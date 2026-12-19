@@ -448,8 +448,8 @@ static thread_local std::unique_ptr<Model> probe_model;
 /* The trunk's format, read off the first dense FFN's w2 (its probe makes the name map, so the
  * block's declare does not probe it again): plain bf16 (the release as stored) or int8 (the IQ8R
  * recipe). Anything else is refused: the release's MXFP8 pairs are not served (), and block fp8 has no recipe here. */
-static int probe_trunk(RadBuilder* b, Model& m, RadBuildCtx* ctx, int world,
-                       const char* exp_split_opt, const char* overlap_opt) {
+static int probe_trunk(RadBuilder* b, Model& m, const Shape& s, const RadBuildCtx* ctx,
+                       int world, const char* exp_split_opt, const char* overlap_opt) {
     bool found_dense = false;
     for (Layer& lay : m.layers) {
         if (lay.bl.ffn != '-') continue;
@@ -948,7 +948,7 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
 
     m.layers.resize(s.blocks.size());
     for (size_t k = 0; k < s.blocks.size(); ++k) m.layers[k].bl = s.blocks[k];
-    RAD_ARCH_TRY(probe_trunk(b, m, ctx, world, exp_split_opt, overlap_opt));
+    RAD_ARCH_TRY(probe_trunk(b, m, s, ctx, world, exp_split_opt, overlap_opt));
     /* A container converted before the head was declared (or with --max-spec 0) has none of its
      * tensors. Only a serve reads a container (rad-convert reads the checkpoint, which has them),
      * so this is a speculative serve: refused by name rather than left to the missing weight.

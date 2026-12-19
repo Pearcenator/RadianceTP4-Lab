@@ -67,6 +67,7 @@ Local checks for this follow-up head:
 - `python3 -B -m unittest discover -s tests -p 'test_check_radiance_*.py'` — passed.
 - `git diff --check` — clean.
 - No C++ was compiled or run on macOS and no local `build/` was created, per constraints; the new `tests/ref_test.cpp` and `libavx/avx_check_hand.cpp` cases are not compiled or run here.
+- Parent Unraid ABI 52 compile feedback reported `libr4d`, `r4d_selftest`, `libavx`, `libref`, and `core` clean, with three `arch/mistrallarge5` compile errors: `WideReadout` used before its definition, missing `Shape` in `probe_trunk`, and a const `RadBuildCtx*` passed to a non-const parameter. Fixed in this commit by moving `WideReadout` above `WideJunction`, passing `const Shape&` into `probe_trunk`, and taking `const RadBuildCtx*` there. The new head has not been compiled on the target yet.
 
 Earlier verification on this branch (before the review follow-up):
 
@@ -80,5 +81,5 @@ PR #9 (`http://192.168.50.196:3001/pearce/radiance-tp4-lab/pulls/9`) was reviewe
 
 ## Open questions
 
-- Parent Unraid ABI 52 build, CTest, strict Stage 2 `radisa`, and `chain_scalar_audit` at the follow-up head are pending; the new libref/libavx/HIP changes and tests have not been target-built yet.
+- Parent Unraid ABI 52 build, CTest, strict Stage 2 `radisa`, and `chain_scalar_audit` at the new head are pending; the latest `mistrallarge5` compile fixes and libref/libavx/HIP changes have not been target-built yet.
 - Confirm the merged `can_overlap()` gating still exercises `v2.11.0`'s TP2 dual-lane overlap path where expected, now that local `op_add` combine is declared for the four-rank fused-junction case.

@@ -328,6 +328,56 @@ struct WideWrite {
     }
 };
 
+/* The final read port and the model's norm, into the plain bf16 plane the head gathers from. */
+struct WideReadout {
+    WideResid::Config cfg{};
+    rad_weight logit = 0, gain = 0;
+    rad_op     op_read = 0, op_norm = 0;
+    rad_buf    S = 0, rd = 0, out = 0;
+
+    int declare_weights(RadBuilder* b, Names& nm, const Geom& g, const WideResid::Config& c,
+                         const char* logit_src, const char* gain_src, rad_buf streams,
+                         rad_buf scratch, rad_buf hidden) {
+        cfg = c;
+        S = streams;
+        rd = scratch;
+        out = hidden;
+        op_read = op_norm = 0;
+        if (!WideResid::config_ok(c) || !logit_src || !gain_src || !S || !rd || !out)
+            return RAD_E_INVAL;
+        const char* ln = nm.f("output_read.logit");
+        const char* gn = nm.f("output_norm.weight");
+        RAD_ARCH_TRY(map_copy(b, ln, logit_src));
+        RAD_ARCH_TRY(map_copy(b, gn, gain_src));
+        logit = decl_w(b, ln, RAD_F32, { c.streams }, RAD_ACCESS_PER_TOKEN, RAD_SHARD_NONE,
+                       grp_model());
+        gain = decl_w(b, gn, RAD_F32, { g.n_embd }, RAD_ACCESS_PER_TOKEN, RAD_SHARD_NONE,
+                      grp_model());
+        return logit && gain ? RAD_OK : RAD_E_INVAL;
+    }
+    int declare_ops(RadBuilder* b, const Geom& g) {
+        op_read = op_norm = 0;
+        op_read = rw(b, RAD_OP(b, "wres_read",
+                               RAD_PARAMS(RAD_RANGE("M", 1, g.max_tok), RAD_INT("n", g.n_embd),
+                                          RAD_INT("streams", cfg.streams),
+                                          RAD_STR("dtype", "bf16")),
+                               RAD_WEIGHTS(logit)),
+                     { S }, { rd });
+        op_norm = rmsnorm_op(b, g.max_tok, g.n_embd, g.eps, gain, rd, out);
+        return op_read && op_norm ? RAD_OK : RAD_E_INVAL;
+    }
+    int declare(RadBuilder* b, Names& nm, const Geom& g, const WideResid::Config& c,
+                const char* logit_src, const char* gain_src, rad_buf streams, rad_buf scratch,
+                rad_buf hidden) {
+        RAD_ARCH_TRY(declare_weights(b, nm, g, c, logit_src, gain_src, streams, scratch, hidden));
+        return declare_ops(b, g);
+    }
+    void step(RadCtx* c, int64_t T) const {
+        RAD_ISSUE_N(c, op_read, T, brows(S, T), RAD_W(logit), brows(rd, T));
+        RAD_ISSUE_N(c, op_norm, T, brows(rd, T), RAD_W(gain), brows(out, T));
+    }
+};
+
 /* A wide-residual junction: the write closing one sublayer (or null at block 0's entry) and the
  * 1 or 2 read ports opening the next. When `wr` reduces over two ranks on the exact wire and the
  * read port(s) produce rotated int8 activations (group 128 or 256), fuses the all-reduce, write
@@ -623,56 +673,6 @@ struct WideJunction {
         if (r[0]) r[0]->step(c, T);
         if (r[1]) r[1]->step(c, T);
         if (ro) ro->step(c, T);
-    }
-};
-
-/* The final read port and the model's norm, into the plain bf16 plane the head gathers from. */
-struct WideReadout {
-    WideResid::Config cfg{};
-    rad_weight logit = 0, gain = 0;
-    rad_op     op_read = 0, op_norm = 0;
-    rad_buf    S = 0, rd = 0, out = 0;
-
-    int declare_weights(RadBuilder* b, Names& nm, const Geom& g, const WideResid::Config& c,
-                         const char* logit_src, const char* gain_src, rad_buf streams,
-                         rad_buf scratch, rad_buf hidden) {
-        cfg = c;
-        S = streams;
-        rd = scratch;
-        out = hidden;
-        op_read = op_norm = 0;
-        if (!WideResid::config_ok(c) || !logit_src || !gain_src || !S || !rd || !out)
-            return RAD_E_INVAL;
-        const char* ln = nm.f("output_read.logit");
-        const char* gn = nm.f("output_norm.weight");
-        RAD_ARCH_TRY(map_copy(b, ln, logit_src));
-        RAD_ARCH_TRY(map_copy(b, gn, gain_src));
-        logit = decl_w(b, ln, RAD_F32, { c.streams }, RAD_ACCESS_PER_TOKEN, RAD_SHARD_NONE,
-                       grp_model());
-        gain = decl_w(b, gn, RAD_F32, { g.n_embd }, RAD_ACCESS_PER_TOKEN, RAD_SHARD_NONE,
-                      grp_model());
-        return logit && gain ? RAD_OK : RAD_E_INVAL;
-    }
-    int declare_ops(RadBuilder* b, const Geom& g) {
-        op_read = op_norm = 0;
-        op_read = rw(b, RAD_OP(b, "wres_read",
-                               RAD_PARAMS(RAD_RANGE("M", 1, g.max_tok), RAD_INT("n", g.n_embd),
-                                          RAD_INT("streams", cfg.streams),
-                                          RAD_STR("dtype", "bf16")),
-                               RAD_WEIGHTS(logit)),
-                     { S }, { rd });
-        op_norm = rmsnorm_op(b, g.max_tok, g.n_embd, g.eps, gain, rd, out);
-        return op_read && op_norm ? RAD_OK : RAD_E_INVAL;
-    }
-    int declare(RadBuilder* b, Names& nm, const Geom& g, const WideResid::Config& c,
-                const char* logit_src, const char* gain_src, rad_buf streams, rad_buf scratch,
-                rad_buf hidden) {
-        RAD_ARCH_TRY(declare_weights(b, nm, g, c, logit_src, gain_src, streams, scratch, hidden));
-        return declare_ops(b, g);
-    }
-    void step(RadCtx* c, int64_t T) const {
-        RAD_ISSUE_N(c, op_read, T, brows(S, T), RAD_W(logit), brows(rd, T));
-        RAD_ISSUE_N(c, op_norm, T, brows(rd, T), RAD_W(gain), brows(out, T));
     }
 };
 

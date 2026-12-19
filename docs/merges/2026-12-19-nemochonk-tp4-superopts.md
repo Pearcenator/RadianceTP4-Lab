@@ -25,7 +25,7 @@ PR #9.
 ## Limits and risks
 
 - Observed locally in this follow-up: YAML validation and the Python config-check unittest suite, plus `git diff --check`. No C++ was compiled or run on macOS, and no local `build/` was created, per the job constraints.
-- Observed from the parent's early target build at the previous head: every `.hip` kernel compiled cleanly, and the `libr4d/r4d_selftest.cpp` struct semicolon was fixed in that head. Not verified at this follow-up head: Unraid ABI 52 compilation of the new libref/libavx/HIP changes, CTest, strict Stage 2 `radisa`, and `chain_scalar_audit`.
+- Observed from the parent's target build at the previous head: every `.hip` kernel compiled cleanly, and `libr4d`, `r4d_selftest`, `libavx`, `libref`, and `core` compiled cleanly. The `mistrallarge5` compile errors it reported (declaration order of `WideReadout`, missing shape argument to `probe_trunk`, and const context mismatch) are fixed in this commit, but no target build has run at this head yet. Not verified at this head: Unraid ABI 52 compilation, CTest, strict Stage 2 `radisa`, and `chain_scalar_audit`.
 - The `live` cap contract is implemented as `min(rows, max(*live, 0))`, so zero or negative writes no rows and values above the row count process every row. Absent `live` (shorter operand list or null tensor) processes every row. This is tested in libref and AVX; target device execution is still to be run by the parent.
 - Group-128 HIP launches keep the existing optimized V8 path when `live` is absent; group-128 with `live` and all group-256 launches use the wave-per-group kernel. The `v2.11.0` two-rank wide-residual path and ABI version 52 are unchanged.
 
