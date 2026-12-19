@@ -836,15 +836,18 @@ struct NemoChonkMoe {
                 op_trunk_ar = decl_all_reduce(b, g, w.out);
                 if (!op_add || !op_trunk_ar) return RAD_E_INVAL;
             } else {
-                /* Combine locally; the wide-residual write reduces the single branch. The 4-rank
-                 * junction op reduces one branch in place, and the 2-rank op adds u2 before its
-                 * all-reduce, so u2 is 0 here. */
-                op_add = rw(b, RAD_OP(b, "add",
-                                      RAD_PARAMS(RAD_RANGE("M", 1, g.max_tok), RAD_INT("n", s.embd),
-                                                 RAD_STR("dtype", "bf16")),
-                                      RAD_NOWEIGHTS),
-                            { w.out, w.sout }, { w.out });
-                if (!op_add) return RAD_E_INVAL;
+                /* Leave the two branch partials to the junction: the 2-rank fused op adds u2
+                 * before its all-reduce, and at TP2 the MTP head combines them itself in
+                 * Ml5Mtp::step_head (op_moe_combine + op_ar_head). The 4-rank junction op
+                 * reduces one branch in place, so it alone needs the local combine. */
+                if (g.world > 2) {
+                    op_add = rw(b, RAD_OP(b, "add",
+                                          RAD_PARAMS(RAD_RANGE("M", 1, g.max_tok),
+                                                     RAD_INT("n", s.embd), RAD_STR("dtype", "bf16")),
+                                          RAD_NOWEIGHTS),
+                                { w.out, w.sout }, { w.out });
+                    if (!op_add) return RAD_E_INVAL;
+                }
                 needs_reduce_ = true;
             }
         } else {
