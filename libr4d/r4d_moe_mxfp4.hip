@@ -2769,6 +2769,7 @@ int body(const RadArgs* a, RadStream stream) {
     const bool decode = m.T / m.topk <= 2;
     const bool compact = decode && m.experts < 5 * 128;
     const bool decode_chain = decode && chain;
+    const bool small_chain = chain && r4d_chain_rows_ok(m.T / m.topk);
     const long tail_row = m.no_zero_tail ? 0 : 1;
     // Validated GLM projections at TP4 and TP8: retain the small/decode path and other models.
     const bool glm_prefill = !m.ag32 && ne == 288 && top == 8 && nn[0] == nn[1] && kk[0] == kk[1] &&
@@ -2877,7 +2878,7 @@ int body(const RadArgs* a, RadStream stream) {
         if (m.N <= 1024 && kk[0] >= 2048) {
             const long gx = ((long)m.N + 15) / 16;
             const long lrows = (long)r4d_cliff_rows((uint32_t)rows, (uint32_t)gx, 4u);
-            return (decode_chain && gx * lrows <= 96)
+            return (small_chain && gx * lrows <= 96)
                        ? R4D_EMIT(stream, (moe_mxfp4_small_kpar_kernel<r4dchain>),
                                   dim3(gx, lrows), dim3(128), 0, (const uint8_t*)aq->data,
                                   (const float*)as->data, w[0]->data, s[0]->data, w[1]->data,
@@ -2893,7 +2894,7 @@ int body(const RadArgs* a, RadStream stream) {
     [&]() {                                                                                        \
         const long gx = ((long)m.N + 64 * (CT) - 1) / (64 * (CT));                                 \
         const long lrows = (long)r4d_cliff_rows((uint32_t)rows, (uint32_t)gx, 4u);                 \
-        return (decode_chain && gx * lrows <= 96)                                                  \
+        return (small_chain && gx * lrows <= 96)                                                   \
                    ? R4D_EMIT(stream, (moe_mxfp4_small_kernel<SK, CT, true, r4dchain>),            \
                               dim3(gx, lrows), dim3(128), 0, (const uint8_t*)aq->data,             \
                               (const float*)as->data, w[0]->data, s[0]->data, w[1]->data,          \
@@ -3065,6 +3066,7 @@ int body_relu2_fp8(const RadArgs* a, RadStream stream) {
     const bool decode = m.T / m.topk <= 2;
     const bool compact = decode && m.experts < 5 * 128;
     const bool decode_chain = decode && chain;
+    const bool small_chain = chain && r4d_chain_rows_ok(m.T / m.topk);
     const long tail_row = m.no_zero_tail ? 0 : 1;
 
     const bool ag32_fast = m.ag32 && nn[0] == nn[1] && kk[0] == kk[1];
@@ -3111,7 +3113,7 @@ int body_relu2_fp8(const RadArgs* a, RadStream stream) {
     [&]() {                                                                                        \
         const long gx = ((long)m.N + 64 * (CT) - 1) / (64 * (CT));                                 \
         const long lrows = (long)r4d_cliff_rows((uint32_t)rows, (uint32_t)gx, 4u);                 \
-        return (decode_chain && gx * lrows <= 96)                                                  \
+        return (small_chain && gx * lrows <= 96)                                                   \
                    ? R4D_EMIT(stream,                                                              \
                               (moe_mxfp4_small_relu2_fp8_kernel<SK, CT, true, r4dchain>),          \
                               dim3(gx, lrows), dim3(128), 0, (const uint8_t*)aq->data,             \

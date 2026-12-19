@@ -143,6 +143,8 @@ struct Sdsa {
     rad_op op_kv_store = 0, op_qnorm = 0, op_iqq = 0, op_idx_store = 0;
     rad_op op_gate = 0, op_score = 0, op_select = 0, op_attn = 0, op_ar = 0;
     rad_op op_cu_fill = 0, op_cu_add0 = 0, op_cu_add = 0;
+    rad_op op_pf_wo = 0, op_pf_wo_v = 0;
+    int64_t pf_wo_v_rows = 2;
     rad_buf pos_pruned = 0, q_pruned = 0, kw_pruned = 0;
     rad_op op_cu_iota = 0, op_pos_sub = 0, op_sel_in = 0, op_sel_kw = 0, op_sel_q = 0;
 
@@ -483,7 +485,7 @@ struct Sdsa {
         return RAD_OK;
     }
 
-    void step(RadCtx* ctx, const RadBatch* batch) const {
+    void step(RadCtx* ctx, const RadBatch* batch, bool allow_pf = true) const {
         if (!ctx || !batch || batch->n_tok < 1) return;
         const int64_t T = batch->n_tok, S = batch->n_seq;
         const RadKVGroupBatch* cb = kv_batch(batch, caches.core);
@@ -509,15 +511,32 @@ struct Sdsa {
             rad_step_fail(ctx, "mistrallarge5 sdsa: block table pitch mismatch or exceeds max_ctx");
             return;
         }
-        const bool take_all = (live_cols <= kTopk);
+        /* When every sequence's causal length in this step is at most kTopk (2048), the top-2048
+         * selection takes every causal key 0..pos regardless of indexer scores. Still write the
+         * indexer key so future >2048 steps see the full history, while skipping the indexer
+         * query norm/quant/GEMM, head-weight cast and score launch. */
+        bool takes_all = false;
+        if (!g.w_bf16 && T <= score_rows) {
+            if (cb->seqused_h) {
+                int64_t max_u = 0;
+                for (int64_t s = 0; s < S; ++s)
+                    max_u = std::max<int64_t>(max_u, cb->seqused_h[s]);
+                takes_all = max_u > 0 && max_u <= kTopk;
+            } else if (batch->max_q_len > 0 && batch->max_ctx_len >= 0) {
+                takes_all = (int64_t)batch->max_ctx_len + batch->max_q_len <= kTopk;
+            }
+        }
+        const bool take_all = (live_cols <= kTopk) || takes_all;
 
         /* 1-2. q | k | v, and K, V into the core cache before anything reads it. */
         qkv.step(ctx, w.in, w.qkv, T);
+        if (allow_pf && (batch->phase == RAD_PHASE_DECODE || batch->draft_pass != 0))
+            prefetch_beside(ctx, op_pf_wo_v && T >= pf_wo_v_rows ? op_pf_wo_v : op_pf_wo, wo.w, T);
         RAD_ISSUE_N(ctx, op_kv_store, T, bcol(w.qkv, local_q, kHeadDim, T),
                     bcol(w.qkv, local_q + kHeadDim, kHeadDim, T),
                     praw(cb->slot_mapping, RAD_I32, T), kv_cache(caches.core, layer));
 
-        /* 3. Indexer query (skipped when live_cols <= kTopk: every causal key fits in top-k). */
+        /* 3. Indexer query (skipped when every causal key fits in top-k). */
         if (!take_all) {
             RAD_ISSUE_N(ctx, op_qnorm, T, brows(w.in.x, T), RAD_W(w_qn_w), RAD_W(w_qn_b),
                         brows(w.qin.x, T));
@@ -535,9 +554,10 @@ struct Sdsa {
                     take_all ? RAD_NONE : bcol(w.kw, kIdxDim, idx_heads, T),
                     take_all ? RAD_NONE : brows(w.gate, T));
 
-        /* 5. Score and select: when live_cols <= kTopk, select emits all causal slots directly
-         * without scoring. Otherwise pack rows tightly into the flat 1D score buffer using
-         * live_cols, capped to kScoreL3Bytes so scores stay L3-resident between score and select. */
+        /* 5. Score and select: when every causal key fits in top-k, select emits all causal slots
+         * directly without scoring. Otherwise pack rows tightly into the flat 1D score buffer
+         * using live_cols, capped to kScoreL3Bytes so scores stay L3-resident between score and
+         * select. */
         if (take_all) {
             RAD_ISSUE_N(ctx, op_select, T, RAD_NONE,
                         praw2(cb->block_table, RAD_I32, S, cb->block_table_pitch),

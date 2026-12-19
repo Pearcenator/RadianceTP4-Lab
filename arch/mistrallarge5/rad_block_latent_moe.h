@@ -313,6 +313,14 @@ struct NemoChonkMoe {
         bool    own_reduce = true;
         /* Cap concurrent lane-1 collective blocks so lane-0 GEMMs keep most CUs during overlap. */
         bool    overlap_lane = false;
+        /* Every rank holds a width slice of all experts instead of whole experts (14e5af03):
+         * even split when expert_ff / world keeps the scale/trellis unit, else parity-balanced
+         * whole-unit slices (ff_lo/ff_hi). */
+        bool    width_split = false;
+        int64_t ff_lo[2] = { 0, 0 }, ff_hi[2] = { 0, 0 };
+        /* Keep MoeQ collective-free (no_reduce = 1) so fc1 + lat_q + moe overlap on lane 1 behind
+         * the mixer; step_finish issues op_lat_ar on lane 0 after joining. */
+        bool    lane1_routed = false;
         /* Probed routed-expert activation wire: true for rotated int8 / IQR trellis experts
          * (had_quant_act_i8g at group 128), false for native OCP MXFP4 (32/ue8m0). */
         bool    expert_a8 = false;
@@ -357,7 +365,7 @@ struct NemoChonkMoe {
     rad_op            op_ar_ln = 0, op_ar_gather_ln = 0;
     NemoChonkRelu2Mlp shared{};
     MoeQ              moe{};
-    rad_op            op_add = 0, op_shared_ar = 0, op_trunk_ar = 0;
+    rad_op            op_add = 0, op_shared_ar = 0, op_trunk_ar = 0, op_lat_ar = 0;
     bool              needs_reduce_ = false;
     bool              fc2_write_x_ = true;
 
@@ -377,6 +385,51 @@ struct NemoChonkMoe {
     static int64_t local_experts(const NemoChonkFfnShape& s, const Config& c) {
         return c.n_expert > 0 ? c.n_expert : s.experts;
     }
+    static int64_t local_expert_ff(const Geom& g, const NemoChonkFfnShape& s, const Config& c) {
+        if (c.width_split && g.world > 1 && c.ff_hi[0] > 0 && c.ff_hi[1] > 0)
+            return std::max(c.ff_hi[0] - c.ff_lo[0], c.ff_hi[1] - c.ff_lo[1]);
+        return (c.width_split && g.world > 1) ? s.expert_ff / g.world : s.expert_ff;
+    }
+    static bool can_split_width(int64_t expert_ff, int world, int64_t unit) {
+        if (world <= 1 || expert_ff <= 0 || unit <= 0 || expert_ff % RAD_SCALE_GROUP != 0)
+            return false;
+        if (expert_ff % world == 0 && (expert_ff / world) % unit == 0) return true;
+        if (expert_ff % unit != 0) return false;
+        const int64_t nt = expert_ff / unit;
+        return (world == 2 && nt >= 2 && nt % 2 == 1) ||
+               (world == 4 && nt >= 4 && nt % 4 == 2);
+    }
+    static int configure_width_split(const Geom& g, const NemoChonkFfnShape& s, int64_t unit,
+                                     Config* c, MoeQ::Config* mc = nullptr) {
+        if (!c) return RAD_E_INVAL;
+        c->ff_lo[0] = c->ff_lo[1] = c->ff_hi[0] = c->ff_hi[1] = 0;
+        if (c->width_split && g.world > 1) {
+            if (unit < RAD_SCALE_GROUP || unit % RAD_SCALE_GROUP != 0) return RAD_E_UNSUPPORTED;
+            if (s.expert_ff % g.world == 0 && (s.expert_ff / g.world) % unit == 0) {
+                /* Even width split across all ranks. */
+            } else if (can_split_width(s.expert_ff, g.world, unit)) {
+                const int64_t nt = s.expert_ff / unit;
+                const int64_t base = nt / g.world, extra = nt % g.world, step = g.world / 2;
+                for (int q = 0; q < 2; ++q) {
+                    const int64_t r = (g.rank + q * step) % g.world;
+                    const int64_t t0 = r * base + std::min<int64_t>(r, extra);
+                    const int64_t t1 = t0 + base + (r < extra ? 1 : 0);
+                    c->ff_lo[q] = t0 * unit;
+                    c->ff_hi[q] = t1 * unit;
+                }
+            } else {
+                return RAD_E_UNSUPPORTED;
+            }
+        }
+        if (mc) {
+            mc->n_ff_exp = local_expert_ff(g, s, *c);
+            mc->ff_lo[0] = c->ff_lo[0];
+            mc->ff_hi[0] = c->ff_hi[0];
+            mc->ff_lo[1] = c->ff_lo[1];
+            mc->ff_hi[1] = c->ff_hi[1];
+        }
+        return RAD_OK;
+    }
 
     static int check_config(const NemoChonkFfnShape& s, const Config& c) {
         const int64_t ne = local_experts(s, c);
@@ -387,6 +440,8 @@ struct NemoChonkMoe {
                     (long long)(c.expert_base + ne));
             return RAD_E_INVAL;
         }
+        if (c.width_split && (ne != s.experts || c.expert_base != 0 || c.calib))
+            return RAD_E_INVAL;
         return RAD_OK;
     }
 
@@ -417,7 +472,11 @@ struct NemoChonkMoe {
         mc.n_expert_all = s.experts;
         mc.expert_base = c.expert_base;
         mc.top_k = s.top_k;
-        mc.n_ff_exp = s.expert_ff;
+        mc.n_ff_exp = local_expert_ff(g, s, c);
+        mc.ff_lo[0] = c.ff_lo[0];
+        mc.ff_hi[0] = c.ff_hi[0];
+        mc.ff_lo[1] = c.ff_lo[1];
+        mc.ff_hi[1] = c.ff_hi[1];
         /* NORMALIZED_SIGMOID: sigmoid scores, the F32 bias added to the scores for selection only
          * (router_bias_space "score"), the kept unbiased scores renormalised then x routed_scale
          * (§4.2). */
@@ -431,7 +490,7 @@ struct NemoChonkMoe {
         mc.relu2_limit = s.clamp;
         mc.relu2_round = c.routed_round ? 1 : 0;
         mc.allow_mxfp4 = 1;
-        mc.no_reduce = 0;   /* the latent all-reduce before the norm (see the header) */
+        mc.no_reduce = c.lane1_routed ? 1 : 0;   /* lane1 keeps MoeQ collective-free; op_lat_ar runs on lane0 */
         mc.rows = pass_rows(g, c);
         mc.probed_expert = c.expert_base;
         if (c.calib) {
@@ -475,6 +534,20 @@ struct NemoChonkMoe {
         return RAD_OK;
     }
 
+    static int64_t probed_width_unit(RadBuilder* b, Names& nm, int l, const NemoChonkFfnShape& s,
+                                     const MoeQ::Config& mc) {
+        if (!mc.expert_iqr) return RAD_SCALE_GROUP;
+        int64_t unit = (s.expert_ff % 512 == 0) ? 512 : (int64_t)RAD_SCALE_GROUP;
+        RadEncoding e{};
+        const char* pn = nm.f("blk.%d.ffn_gate_up_exps.%lld.weight", l,
+                              (long long)(mc.probed_expert + mc.probed_count - 1));
+        if (weight_enc(b, pn, &e) && rad_enc_is(&e, "trellis")) {
+            const RadEncPlane* tp = rad_enc_plane(&e, "trellis");
+            if (tp && tp->block[0] > unit) unit = tp->block[0];
+        }
+        return unit;
+    }
+
     /* The scratch, once for every MoE layer (the routed planes are sized by the shape and Config,
      * which every layer shares); `shortcut`, `in` and `out` are the caller's. */
     static int declare_wire(RadBuilder* b, Names& nm, const Geom& g, const NemoChonkFfnShape& s,
@@ -515,6 +588,17 @@ struct NemoChonkMoe {
         };
         RAD_ARCH_TRY(decl_exp_act(w->lat, "mistrallarge5_moe.latent", s.latent, 0));
 
+        const int64_t eff_w = local_expert_ff(g, s, c);
+        if (c.width_split && g.world > 1) {
+            if (c.ff_hi[0] > 0 || c.ff_hi[1] > 0) {
+                const int64_t w0 = c.ff_hi[0] - c.ff_lo[0], w1 = c.ff_hi[1] - c.ff_lo[1];
+                if (w0 <= 0 || w1 <= 0 || w0 % RAD_SCALE_GROUP || w1 % RAD_SCALE_GROUP ||
+                    c.ff_lo[0] % RAD_SCALE_GROUP || c.ff_lo[1] % RAD_SCALE_GROUP)
+                    return RAD_E_UNSUPPORTED;
+            } else if (s.expert_ff % g.world || eff_w % RAD_SCALE_GROUP) {
+                return RAD_E_UNSUPPORTED;
+            }
+        }
         MoeQ::Wire& m = w->moe;
         m = MoeQ::Wire{};
         m.logits = decl_b(b, nm.f("mistrallarge5_moe.logits"), RAD_F32, { T, s.experts });
@@ -534,19 +618,19 @@ struct NemoChonkMoe {
         /* Ungated: the first GEMM is expert_ff wide, not twice it. Skip the bf16 activation
          * plane when relu2_clamped_quant_fp8 is available (the MXFP4 experts read only eff.q/s,
          * so an unused eff.x would otherwise stay pinned across the entire arena lifetime). */
-        m.egu = decl_b(b, nm.f("mistrallarge5_moe.egu"), RAD_BF16, { slots, s.expert_ff });
+        m.egu = decl_b(b, nm.f("mistrallarge5_moe.egu"), RAD_BF16, { slots, eff_w });
         const bool need_eff_x = c.calib || c.expert_a8 ||
-                                !(s.clamp > 0.0 && (s.expert_ff & 31) == 0 &&
+                                !(s.clamp > 0.0 && (eff_w & 31) == 0 &&
                                   rad_op_declared(b, "relu2_clamped_quant_fp8"));
         if (need_eff_x) {
-            m.eff.x = decl_b(b, nm.f("mistrallarge5_moe.eff"), RAD_BF16, { slots, s.expert_ff });
+            m.eff.x = decl_b(b, nm.f("mistrallarge5_moe.eff"), RAD_BF16, { slots, eff_w });
             if (!m.eff.x) return RAD_E_INVAL;
         }
         m.edn = decl_b(b, nm.f("mistrallarge5_moe.edn"), RAD_BF16, { slots, s.latent });
         if (!m.logits || !m.ids || !m.ew || !m.eoff || !m.ecnt || !m.sorted || !m.inv || !m.egu ||
             !m.edn)
             return RAD_E_INVAL;
-        return decl_exp_act(m.eff, "mistrallarge5_moe.eff", s.expert_ff, slots);
+        return decl_exp_act(m.eff, "mistrallarge5_moe.eff", eff_w, slots);
     }
 
     /* `pre`: the checkpoint's "layers.L", L the index of the mixer before the `E` (MoE tensors are
@@ -638,13 +722,18 @@ struct NemoChonkMoe {
         const bool fuse_ar_ln = !ln_bf16 && g.world == 2 && w.ln.q8_fed && w.ln.q8_rot &&
                                 w.ln.cq() && w.ln.cs() && (s.latent % w.ln.cg() == 0) &&
                                 rad_op_declared(b, "ar_rmsnorm_had_quant_i8g") != 0;
-        if (fuse_ar_ln) ms.cfg.no_reduce = 1;
+        if (fuse_ar_ln || cfg.lane1_routed) ms.cfg.no_reduce = 1;
         Geom ge = gl;
         ge.n_ff_all = s.expert_ff;
         MoeQ::Wire mw = w.moe;
         mw.h = w.lat;
         mw.route = w.shortcut.x;
         RAD_ARCH_TRY(moe.declare(b, nm, ge, l, mw, ms, false, false));
+        op_lat_ar = 0;
+        if (cfg.lane1_routed && g.world > 1 && !fuse_ar_ln) {
+            op_lat_ar = decl_all_reduce(b, gl, w.lat.x);
+            if (!op_lat_ar) return RAD_E_INVAL;
+        }
 
         const bool fc2_needs_x = fc2.reads_x && !(w.ln.q8_fed && fc2.probed_i8);
         fc2_write_x_ = fc2_needs_x;
@@ -747,7 +836,15 @@ struct NemoChonkMoe {
                 op_trunk_ar = decl_all_reduce(b, g, w.out);
                 if (!op_add || !op_trunk_ar) return RAD_E_INVAL;
             } else {
-                /* Caller fuses local (out + sout) + exact all-reduce + wide-residual write. */
+                /* Combine locally; the wide-residual write reduces the single branch. The 4-rank
+                 * junction op reduces one branch in place, and the 2-rank op adds u2 before its
+                 * all-reduce, so u2 is 0 here. */
+                op_add = rw(b, RAD_OP(b, "add",
+                                      RAD_PARAMS(RAD_RANGE("M", 1, g.max_tok), RAD_INT("n", s.embd),
+                                                 RAD_STR("dtype", "bf16")),
+                                      RAD_NOWEIGHTS),
+                            { w.out, w.sout }, { w.out });
+                if (!op_add) return RAD_E_INVAL;
                 needs_reduce_ = true;
             }
         } else {
@@ -820,6 +917,30 @@ struct NemoChonkMoe {
 
     void step_routed_finish(RadCtx* c, int64_t T) const {
         fc2.step(c, w.ln, w.out, T);
+    }
+
+    /* Single-lane lane-1 overlap (lane1_routed): the routed compute ran on lane 1 behind the
+     * mixer with MoeQ collective-free; after joining, reduce the latent sum and finish fc2,
+     * shared and combine on lane 0. */
+    void step_routed(RadCtx* c, const RadBatch* batch) const {
+        step_routed_compute(c, batch, batch->n_tok);
+    }
+    void step_routed_rows(RadCtx* c, int64_t T) const {
+        step_routed_compute(c, nullptr, T);
+    }
+    void step_finish(RadCtx* c, const RadBatch* batch) const {
+        step_finish_rows(c, batch->n_tok);
+    }
+    void step_finish_rows(RadCtx* c, int64_t T) const {
+        if (op_lat_ar) RAD_ISSUE_N(c, op_lat_ar, T * s.latent, brows(w.lat.x, T), RAD_NONE);
+        step_routed_ar_norm(c, T);
+        step_routed_finish(c, T);
+        step_shared(c, T);
+        if (op_shared_ar) RAD_ISSUE_N(c, op_shared_ar, T * s.embd, brows(w.sout, T), RAD_NONE);
+        if (op_add)
+            RAD_ISSUE_N(c, op_add, T, brow_slice(w.out, 0, T, s.embd),
+                        brow_slice(w.sout, 0, T, s.embd), brow_slice(w.out, 0, T, s.embd));
+        if (op_trunk_ar) RAD_ISSUE_N(c, op_trunk_ar, T * s.embd, brows(w.out, T), RAD_NONE);
     }
 
 private:

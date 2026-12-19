@@ -873,7 +873,8 @@ inline int GateQuant::declare(RadBuilder* b, const Geom& g, rad_buf gate_up, con
                 return RAD_OK;
             }
         }
-        if (clipped && !bf16 && !rot && a.q8_fed && a.q8_rot && a.cg() == 128 && (n & 127) == 0 &&
+        if (clipped && !bf16 && !rot && a.q8_fed && a.q8_rot &&
+            (a.cg() == 128 || a.cg() == 256) && n % a.cg() == 0 &&
             rad_op_declared(b, "relu2_clamped_had_quant_i8g")) {
             op = RAD_OP(b, "relu2_clamped_had_quant_i8g",
                         RAD_PARAMS(RAD_RANGE("M", 1, rows), RAD_INT("n", n),
@@ -881,8 +882,9 @@ inline int GateQuant::declare(RadBuilder* b, const Geom& g, rad_buf gate_up, con
                                    RAD_INT("group", a.cg()), RAD_STR("dtype", g.dtype)),
                         RAD_NOWEIGHTS);
             if (op) {
+                const rad_buf rd[2] = { gate_up, active_rows_buf };
                 const rad_buf wr[3] = { a.cq(), a.cs(), a.x };
-                rad_op_reads(b, op, &gate_up, 1);
+                rad_op_reads(b, op, rd, active_rows_buf ? 2 : 1);
                 rad_op_writes(b, op, wr, want_x ? 3 : 2);
                 clamped_fused = true;
                 clamped_fp8 = false;
@@ -1059,7 +1061,9 @@ inline void GateQuant::step(RadCtx* c, rad_buf gate_up, int64_t T, int64_t r0,
                 RAD_ISSUE_N(c, op, rows, brow_slice(gate_up, r0, rows, n),
                             brow_slice(a.cq(), r0, rows, n),
                             brow_slice(a.cs(), r0, rows, n / a.cg()),
-                            want_x ? brow_slice(a.x, r0, rows, n) : RAD_NONE);
+                            want_x ? brow_slice(a.x, r0, rows, n) : RAD_NONE,
+                            active_rows_buf ? brow_slice(active_rows_buf, active_rows_off, 1, 1)
+                                            : RAD_NONE);
             }
             return;
         }
@@ -1598,8 +1602,10 @@ inline int LinearQ::probe(RadBuilder* b, Names& nm, const Geom& g, const char* b
                             std::initializer_list<const char*> src) {
     if (src.size() == 0) return RAD_E_INVAL;
     const char* wn = nm.f("%s.weight", base);
-    RAD_ARCH_TRY(map_linear(b, wn, src));
-    mapped = true;
+    if (!mapped) {
+        RAD_ARCH_TRY(map_linear(b, wn, src));
+        mapped = true;
+    }
     RadEncoding enc{};
     const bool known = weight_enc(b, wn, &enc);
     const bool plain = known && rad_enc_is(&enc, "plain") && enc.n_planes == 1 &&
