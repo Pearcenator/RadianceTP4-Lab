@@ -836,11 +836,12 @@ struct NemoChonkMoe {
                 op_trunk_ar = decl_all_reduce(b, g, w.out);
                 if (!op_add || !op_trunk_ar) return RAD_E_INVAL;
             } else {
-                /* Leave the two branch partials to the junction: the 2-rank fused op adds u2
-                 * before its all-reduce, and at TP2 the MTP head combines them itself in
-                 * Ml5Mtp::step_head (op_moe_combine + op_ar_head). The 4-rank junction op
-                 * reduces one branch in place, so it alone needs the local combine. */
-                if (g.world > 2) {
+                /* Trunk calls keep the local combine (cfg.combine is false there): the wide
+                 * junction and fallback paths may reduce only `red`, so `u2` must be replicated.
+                 * The TP2 MTP head (cfg.combine true) instead combines the two branch partials
+                 * itself in Ml5Mtp::step_head (op_moe_combine + op_ar_head); the 4-rank junction
+                 * op reduces one branch in place and needs the local combine too. */
+                if (g.world != 2 || !cfg.combine) {
                     op_add = rw(b, RAD_OP(b, "add",
                                           RAD_PARAMS(RAD_RANGE("M", 1, g.max_tok),
                                                      RAD_INT("n", s.embd), RAD_STR("dtype", "bf16")),
