@@ -15,6 +15,7 @@
 #include <chrono>
 #include <thread>
 #include <cstdint>
+#include <cstdio>
 #include <cstdlib>
 #include <cstring>
 #include <initializer_list>
@@ -814,6 +815,190 @@ TEST(a_chat_prompt_snapshots_where_its_history_ends) {
     CHECK_EQ(ck, 896);
     CHECK_EQ(sp.sch.plan_chunk(896, 1000, 1024, &ck, 0, &r), 104);
     CHECK_EQ(ck, -1);
+}
+
+namespace {
+/* FULL, WINDOW and LINEAR, with no GDN chunk constraint. Only the FULL group
+ * is prefix-indexed. The checkpoint slot must restore the other groups. */
+struct TailFixture : Fixture {
+    TailFixture() : Fixture(8192, 64, 8192, 81920, true, true) {
+        prog.ops.resize(1);
+        prog.buffers.resize(1);
+        prog.meta.n_vocab = 131072;
+        prog.meta.n_ctx_train = cfg.max_ctx;
+        kv.snap = { 3 };
+        pc.groups = { 0 };
+        cfg.checkpoint_interval = pc.interval = 65536;
+        cfg.prefill_tail_64 = true;
+    }
+};
+}
+
+TEST(linear_tail_margin_checkpoints_before_the_edited_suffix) {
+    for (int target : { 19005, 68001 }) {
+        TailFixture f;
+        REQUIRE_EQ(f.start(), RAD_OK);
+        REQUIRE_EQ(f.sch.geometry().quantum, 16);
+        REQUIRE(!f.sch.geometry().window_ckpt);
+        auto r = f.request(target, 1);
+        r->history_end = target - 8;
+        REQUIRE(f.add(std::move(r)) != 0);
+        std::vector<int> actual;
+        int pos = 0;
+        for (int i = 0; i < 16 && pos < target; ++i) {
+            const auto* b = f.step_req();
+            REQUIRE(b);
+            CHECK_EQ(b->ctx_lens[0], pos);
+            REQUIRE(b->n_tok > 0);
+            if (b->n_checkpoints) {
+                CHECK_EQ(b->n_checkpoints, 1);
+                CHECK_EQ(b->checkpoint_tok[0], b->n_tok - 1);
+                actual.push_back(pos + b->n_tok);
+            }
+            pos += b->n_tok;
+            f.commit_plain();
+        }
+        CHECK_EQ(pos, target);
+        const std::vector<int> expected = target == 19005 ? std::vector<int>{18928}
+                                                          : std::vector<int>{65536, 67920};
+        CHECK(actual == expected);
+        for (int n : { target - 6, target - 3 }) {
+            TailFixture hit;
+            REQUIRE_EQ(hit.start(), RAD_OK);
+            hit.pc.seed(expected.back() + 16);
+            hit.pc.lin = expected.back();
+            hit.pc.src = 3;
+            REQUIRE(hit.submit(n, 1));
+            auto* b = hit.step_req();
+            REQUIRE(b);
+            CHECK_EQ(b->ctx_lens[0], expected.back());
+            CHECK_EQ(hit.sch.plan().e[0].ckpt_restore, 3);
+            CHECK_EQ(b->n_tok, n - expected.back());
+            CHECK_EQ(b->n_checkpoints, 0);
+        }
+    }
+}
+
+TEST(linear_tail_margin_tracks_short_intervals_and_keeps_periodic_snapshots) {
+    TailFixture f;
+    f.cfg.checkpoint_interval = f.pc.interval = 8192;
+    REQUIRE_EQ(f.start(), RAD_OK);
+    auto r = f.request(17789, 1);
+    int64_t ck = -1;
+    for (int start : {0, 8192}) {
+        CHECK_EQ(f.sch.plan_chunk(start, 17789, 8192, &ck, 0, r.get()), 8192);
+        CHECK_EQ(ck, start + 8192);
+    }
+    CHECK_EQ(f.sch.plan_chunk(16384, 17789, 8192, &ck, 0, r.get()), 1328);
+    CHECK_EQ(ck, 17712);
+    for (int end : {8192 + 319, 8192 + 320, 8192 + 335}) {
+        auto chat = f.request(end + 8, 1);
+        chat->history_end = end;
+        f.sch.plan_chunk(8192, end + 8, 8192, &ck, 0, chat.get());
+        CHECK_EQ(ck, end < 8512 ? -1 : 8448);
+    }
+}
+
+TEST(linear_tail_margin_is_opt_in_and_respects_the_resume_policy) {
+    for (int mode = 0; mode < 6; ++mode) {
+        TailFixture f;
+        f.cfg.prefill_tail_64 = mode != 0;
+        f.cfg.prefix_exact = mode == 1;
+        f.cfg.prefill_tail_snapshot = mode != 2;
+        f.cfg.prefix_cache = mode != 3;
+        REQUIRE_EQ(f.start(), RAD_OK);
+        auto r = f.request(19005, 1);
+        if (mode == 4) r->score = true;
+        int64_t ck = -1;
+        const int64_t n = f.sch.plan_chunk(16384, 19005, 8192, &ck, 0, r.get());
+        CHECK_EQ(n, mode == 5 ? 2544 : 2621);
+        CHECK_EQ(ck, mode == 5 ? 18928 : -1);
+    }
+    TailFixture f;
+    REQUIRE_EQ(f.start(), RAD_OK);
+    for (int target : { 2111, 2112, 8193, 65537, 67647, 67648 }) {
+        auto r = f.request(target, 1);
+        int64_t ck = -1;
+        const int start = target > 65536 ? 65536 : 0;
+        const int64_t n = f.sch.plan_chunk(start, target, 8192, &ck, 0, r.get());
+        const int64_t expected = target - start < 2112 ? -1 : (target - 64) / 16 * 16;
+        CHECK_EQ(ck, expected);
+        CHECK_EQ(n + start, expected < 0 ? target : expected);
+    }
+    auto r = f.request(8193, 1);
+    int64_t ck = -1;
+    CHECK_EQ(f.sch.plan_chunk(0, 8193, 8192, &ck, 4096, r.get()), 4096);
+    CHECK_EQ(ck, 4096);
+}
+
+/* When the prefill staging ring is active and a cold prompt's final remainder falls below
+ * stage_rows_, shifting rows from the first chunk brings both ends onto the staging ring
+ * with the same chunk count, intact read-ahead, and no moved checkpoints. */
+TEST(cold_prefill_balances_first_and_final_chunks_for_staging_ring) {
+    for (int n : { 12107, 19004 }) {
+        Fixture f(4096, 64, 8192, 32768);
+        f.cfg.checkpoint_interval = 65536;
+        CHECK_OK(f.start());
+        f.sch.set_stage_rows(4097);
+        REQUIRE(f.submit(n, 1) != 0);
+        int done = 0;
+        const int chunks = (n + 8191) / 8192;
+        for (int i = 0; i < chunks; ++i) {
+            const RadBatch* b = f.step_req();
+            REQUIRE(b != nullptr);
+            const int first = 5120;
+            const int rows = i == 0 ? first : std::min(n - done, 8192);
+            CHECK_EQ(b->n_tok, rows);
+            CHECK(b->n_tok >= 4097);
+            CHECK_EQ(b->max_ctx_len, done);
+            CHECK_EQ(b->n_checkpoints, 0);
+            CHECK_EQ(b->ckpt_cut, 0);
+            CHECK_EQ(b->n_ahead, std::min(n - done - rows, 2 * 8192));
+            if (b->n_ahead) CHECK_EQ(b->token_ids[rows], 1000 + done + rows);
+            done += rows;
+            f.commit_plain();
+        }
+        CHECK_EQ(done, n);
+    }
+    /* When stage_rows_ is 0, or the remainder already arms the ring, or the two ends cannot
+     * both meet stage_rows_, the first chunk stays at the full budget. */
+    for (int tc = 0; tc < 3; ++tc) {
+        Fixture f(4096, 64, 8192, 32768);
+        f.cfg.checkpoint_interval = 65536;
+        CHECK_OK(f.start());
+        if (tc == 1) f.sch.set_stage_rows(4097);  /* n=23067 -> rem=6683 >= 4097 */
+        if (tc == 2) f.sch.set_stage_rows(4097);  /* n=8193  -> cannot give both >= 4097 */
+        const int n = tc == 0 ? 12107 : tc == 1 ? 23067 : 8193;
+        REQUIRE(f.submit(n, 1) != 0);
+        const RadBatch* b = f.step_req();
+        REQUIRE(b != nullptr);
+        CHECK_EQ(b->n_tok, 8192);
+        f.commit_plain();
+    }
+}
+
+TEST(cold_chunk_balance_preserves_exact_shared_history_and_checkpoint_boundaries) {
+    for (int i = 0; i < 6; ++i) {
+        Fixture f(4096, 64, 8192, 32768);
+        f.cfg.checkpoint_interval = i == 3 ? 8192 : 65536;
+        f.cfg.prefix_exact = i == 0;
+        CHECK_OK(f.start());
+        f.sch.set_stage_rows(4097);
+        auto r = f.request(12107, 1);
+        if (i == 1) r->history_end = 12000;
+        if (i == 2) r->checkpoint_at = 6144;
+        if (i == 4) r->checkpoint_at = 10240;
+        REQUIRE(f.add(std::move(r)) != 0);
+        if (i == 5) REQUIRE(f.submit(16, 1) != 0);
+        const RadBatch* b = f.step_req();
+        REQUIRE(b != nullptr);
+        const int64_t q = f.sch.geometry().quantum;
+        const int64_t shared = (8192 - 16) / q * q + 16;
+        CHECK_EQ(b->n_tok, i == 2 ? 6144 : i == 5 ? shared : 8192);
+        CHECK_EQ(b->n_seq, i == 5 ? 2 : 1);
+        CHECK_EQ(b->n_checkpoints, i == 2 || i == 3 ? 1 : 0);
+        f.commit_plain();
+    }
 }
 
 /* The history's end follows the tail's rule (tail_checkpoint): a prompt inside the first interval
@@ -3537,7 +3722,10 @@ TEST(draft_max_lanes_gates_the_block_drafter_above_k_and_resumes_below) {
     CHECK_EQ(f.sch.metrics().running, 3);
 
     /* Three running, K = 2: no row drafts, the step is counted, but every sequence still gets its
-     * context row (the drafter's KV keeps growing) and nothing is left half-staged. */
+     * context row (the drafter's KV keeps growing) and nothing is left half-staged. This fixture's
+     * drafter has no window, the one shape that cannot skip the pass and let a window slide past the
+     * hole (a windowed drafter does skip it: draft_max_lanes_skips_the_context_pass_and_waits_for_
+     * the_window). */
     Scheduler::BlockRow rows[4];
     CHECK_EQ(f.sch.block_begin(8, 7, 0, 99, rows, 4), 0);
     CHECK_EQ(f.sch.metrics().draft_gated_steps, (int64_t)1);
@@ -4043,11 +4231,231 @@ TEST(a_split_drafter_refill_and_the_lane_gate_together) {
     }
     CHECK_EQ(n, 0);                                         /* two decoding > K = 1: gated */
     CHECK(f.sch.metrics().draft_gated_steps > 0);
+    /* Both decode now, so the step is all decode rows: a gated one runs no context pass, and each
+     * sequence's range is invalidated at the committed end rather than stretched over the positions
+     * nothing wrote. */
+    REQUIRE(f.sch.step() != nullptr);
+    {
+        int prefill = 0;
+        for (const StepEntry& e : f.sch.plan().e)
+            if (e.is_prefill) ++prefill;
+        REQUIRE(prefill == 0);
+    }
+    CHECK_EQ(f.sch.block_begin(8, 7, 0, 99, rows, 4), 0);
+    CHECK(f.sch.block_context_skipped());
+    CHECK(f.sch.block_context(1) == nullptr);
+    f.commit_plain(12);
+    f.sch.block_end();
+    int64_t lo = -1, hi = -1;
+    REQUIRE(f.sch.draft_range(a, &lo, &hi));
+    const int64_t at = f.sch.find(a)->n_computed;
+    CHECK_EQ(lo, at);
+    CHECK_EQ(hi, at);
+    REQUIRE(f.sch.draft_range(b, &lo, &hi));
+    CHECK_EQ(lo, f.sch.find(b)->n_computed);
     CHECK_OK(f.sch.cancel(b));
     CHECK_OK(f.sch.reap(b));
-    f.step_commit(12);
-    CHECK_EQ(f.sch.block_begin(8, 7, 0, 99, rows, 4), 1);   /* one left: drafts, hole already refilled */
+    f.step_commit(13);
+    /* One left, at K: the gate is off, but the drafter's window has not slid past the invalidated
+     * point (that takes 511 tokens of decode), so no row is offered and nothing drafts. Refilling
+     * the window takes the ungated steps that follow, not a pass this step skipped. This prompt's
+     * 64-token budget ends long first, so proposals never come back here. */
+    CHECK_EQ(f.sch.block_begin(8, 7, 0, 99, rows, 4), 0);
+    CHECK(!f.sch.block_context_skipped());
+    /* The ungated pass runs again (a row is a row whether or not it may draft) and fills forward
+     * from the committed end; only the proposal is held back. */
+    CHECK(f.sch.block_context(1) != nullptr);
     f.sch.block_end();
+    REQUIRE(f.sch.draft_range(a, &lo, &hi));
+    CHECK_EQ(lo, at);                              /* the floor the gated step left, unmoved */
+    CHECK(hi > lo);                                /* and the skipped positions filled forward */
+}
+
+namespace {
+/* `n` requests of a 16-token prompt with room to decode far past a drafter window, stepped until
+ * each has produced a token, so every one of them decodes from here. */
+void decode_with_room(Fixture& f, uint64_t* ids, int n) {
+    for (int i = 0; i < n; ++i) ids[i] = f.submit(16, 4000);
+    for (int k = 0; k < 8; ++k) {
+        f.step_commit();
+        bool all = true;
+        for (int i = 0; i < n; ++i)
+            if (f.sch.find(ids[i])->output.empty()) all = false;
+        if (all) break;
+    }
+}
+}  /* namespace */
+
+/* --draft-max-lanes, the true zero-draft step: with a windowed drafter and a step of decode rows
+ * only, a gated step runs no pass of the drafter's at all. Its range is invalidated at the
+ * committed end, and proposals stay away until the window has slid a whole window past it. */
+TEST(draft_max_lanes_skips_the_context_pass_and_waits_for_the_window) {
+    const int32_t win = 64;
+    Fixture f(/*blocks=*/4096, /*states=*/64, /*max_tok=*/512, /*max_ctx=*/8192);
+    f.cfg.n_spec = 7;
+    f.cfg.draft_max_lanes = 1;
+    f.prog.drafter.kind = RAD_DRAFT_BLOCK;
+    f.prog.drafter.depth = 7;
+    f.prog.drafter.window = 0;              /* the window lives in the drafter's own group */
+    f.add_draft_window("draft.kv_draft_local", win, /*drafter_flag=*/true);
+    CHECK_OK(f.start());
+    uint64_t ids[3];
+    decode_with_room(f, ids, 3);
+    for (int i = 0; i < 3; ++i) REQUIRE(!f.sch.find(ids[i])->output.empty());
+
+    /* On the card, as the engine stages it: block_begin before the commit, block_end after. Three
+     * decoding over K = 1, every entry a decode row: no row, no context batch, no hidden states
+     * staged. */
+    REQUIRE(f.sch.step() != nullptr);
+    Scheduler::BlockRow rows[4];
+    CHECK_EQ(f.sch.block_begin(8, 7, 0, 99, rows, 4, /*on_card=*/true), 0);
+    CHECK_EQ(f.sch.metrics().draft_gated_steps, (int64_t)1);
+    CHECK(f.sch.block_context_skipped());
+    CHECK(f.sch.block_context(1) == nullptr);
+    CHECK(f.sch.block_query(1) == nullptr);
+    f.commit_plain();
+    f.sch.block_end();
+    CHECK(!f.sch.block_context_skipped());         /* cleared: the next step decides again */
+
+    /* The committed end, and the range emptied there rather than stretched across the skipped
+     * positions. */
+    const int64_t at = f.sch.find(ids[0])->n_computed;
+    int64_t lo = -1, hi = -1;
+    for (int i = 0; i < 3; ++i) {
+        const int64_t n = f.sch.find(ids[i])->n_computed;
+        REQUIRE(f.sch.draft_range(ids[i], &lo, &hi));
+        CHECK_EQ(n, at);
+        CHECK_EQ(lo, n);
+        CHECK_EQ(hi, n);
+    }
+
+    /* The gate drops (one sequence left, at K). No row is offered while the step's reads still
+     * reach the invalidated point, so nothing drafts; the pass itself runs again and fills from
+     * the committed end. The first proposal comes back exactly when the window has slid past the
+     * point: the on-card anchor is next_lo = pre + 1 for a decode row (pre, the committed end
+     * before the step, plus the one token the step computes), and the guard admits it at
+     * next_lo - win + 1 >= at, i.e. next_lo = at + win - 1. */
+    CHECK_OK(f.sch.cancel(ids[1]));
+    CHECK_OK(f.sch.cancel(ids[2]));
+    f.step_commit();
+    CHECK_OK(f.sch.reap(ids[1]));
+    CHECK_OK(f.sch.reap(ids[2]));
+    int64_t resumed = -1, prev_anchor = -1;
+    for (int k = 0; k < 4 * win; ++k) {
+        REQUIRE(f.sch.step() != nullptr);
+        const int64_t pre = f.sch.find(ids[0])->n_computed;
+        const int64_t next_lo = pre + 1;                      /* block_begin(on_card) anchor */
+        const int n = f.sch.block_begin(8, 7, 0, 99, rows, 4, true);
+        CHECK(!f.sch.block_context_skipped());                /* gate off: never a skip now */
+        CHECK(f.sch.block_context(1) != nullptr);             /* the pass refills behind the wait */
+        f.commit_plain();
+        f.sch.block_end();
+        if (k == 0) {
+            CHECK_EQ(n, 0);
+            REQUIRE(f.sch.draft_range(ids[0], &lo, &hi));
+            CHECK_EQ(lo, at);                                 /* the invalidated floor */
+        }
+        if (n > 0) { resumed = next_lo; break; }
+        prev_anchor = next_lo;
+    }
+    CHECK_EQ(resumed, at + (int64_t)win - 1);
+    CHECK_EQ(prev_anchor + 1, resumed);   /* not a token earlier: one short of the guard's edge */
+}
+
+/* A step that keeps a prefill row keeps the context pass, and so keeps draft_hi moving: its hidden
+ * states are the drafter's to read and no later pass can rebuild them. Also the step after a skip
+ * decides anew, so the marker never leaks into a pass. */
+TEST(draft_max_lanes_keeps_the_context_pass_when_the_step_has_a_prefill_row) {
+    Fixture f(/*blocks=*/4096, /*states=*/64, /*max_tok=*/512, /*max_ctx=*/8192);
+    f.cfg.n_spec = 7;
+    f.cfg.draft_max_lanes = 2;
+    f.prog.drafter.kind = RAD_DRAFT_BLOCK;
+    f.prog.drafter.depth = 7;
+    f.prog.drafter.window = 0;
+    f.add_draft_window("draft.kv_draft_local", 64, /*drafter_flag=*/true);
+    CHECK_OK(f.start());
+    uint64_t ids[3];
+    decode_with_room(f, ids, 3);
+
+    /* A gated all-decode step first: that one skips the pass. */
+    REQUIRE(f.sch.step() != nullptr);
+    Scheduler::BlockRow rows[4];
+    CHECK_EQ(f.sch.block_begin(8, 7, 0, 99, rows, 4, true), 0);   /* 3 decoding > K = 2 */
+    CHECK(f.sch.block_context_skipped());
+    CHECK(f.sch.block_context(1) == nullptr);
+    f.commit_plain();
+    f.sch.block_end();
+
+    /* A long prompt beside the three: the plan holds one prefill chunk and still loads the gate
+     * past K, so the context pass runs as before and draft_hi moves over the rows. */
+    const uint64_t slow = f.submit(1500, 64);
+    bool mixed = false;
+    for (int k = 0; k < 8 && !mixed; ++k) {
+        REQUIRE(f.sch.step() != nullptr);
+        int decode = 0, prefill = 0;
+        for (const StepEntry& e : f.sch.plan().e) {
+            if (e.is_prefill) ++prefill;
+            else ++decode;
+        }
+        mixed = prefill > 0 && decode >= 3;
+        if (mixed) break;
+        f.commit_plain();
+    }
+    REQUIRE(mixed);
+    CHECK(f.sch.find(slow)->output.empty());                     /* still mid-prompt */
+    CHECK_EQ(f.sch.block_begin(8, 7, 0, 99, rows, 4, true), 0);   /* gated, but a prefill row is in it */
+    CHECK(!f.sch.block_context_skipped());
+    CHECK(f.sch.block_context(1) != nullptr);
+    CHECK(f.sch.block_query(1) == nullptr);
+    f.commit_plain();
+    f.sch.block_end();
+    int64_t lo = -1, hi = -1;
+    REQUIRE(f.sch.draft_range(ids[0], &lo, &hi));
+    CHECK(hi > lo);                          /* old behaviour: the range keeps growing */
+}
+
+/* Neither a drafter with no window nor a tree can take the zero-draft step: the one would have no
+ * window to slide past the skipped positions (its floor would stop it for good), the other restages
+ * its accepted path from the card. Both keep the context pass when gated. */
+TEST(draft_max_lanes_still_runs_the_context_pass_without_a_window_and_for_a_tree) {
+    {
+        Fixture f;                                              /* no windowed group anywhere */
+        f.start_block_drafter(7, /*max_lanes=*/2);
+        uint64_t ids[3];
+        gate_decode_three(f, ids);
+        REQUIRE(f.sch.step() != nullptr);
+        Scheduler::BlockRow rows[4];
+        CHECK_EQ(f.sch.block_begin(8, 7, 0, 99, rows, 4, true), 0);   /* 3 decoding > K = 2 */
+        CHECK(!f.sch.block_context_skipped());
+        CHECK(f.sch.block_context(1) != nullptr);
+        f.commit_plain();
+        f.sch.block_end();
+        int64_t lo = -1, hi = -1;
+        REQUIRE(f.sch.draft_range(ids[0], &lo, &hi));
+        CHECK(hi > lo);
+    }
+    {
+        Fixture f;
+        f.cfg.n_spec = 7;
+        f.cfg.draft_max_lanes = 2;
+        f.prog.drafter.kind = RAD_DRAFT_BLOCK;
+        f.prog.drafter.depth = 7;
+        f.prog.drafter.window = 512;                            /* a window, and still a tree */
+        f.prog.drafter_tree = true;
+        CHECK_OK(f.start());
+        uint64_t ids[3];
+        gate_decode_three(f, ids);
+        REQUIRE(f.sch.step() != nullptr);
+        Scheduler::BlockRow rows[4];
+        CHECK_EQ(f.sch.block_begin(8, 7, 512, 99, rows, 4, true), 0);
+        CHECK(!f.sch.block_context_skipped());
+        CHECK(f.sch.block_context(1) != nullptr);
+        f.commit_plain();
+        f.sch.block_end();
+        int64_t lo = -1, hi = -1;
+        REQUIRE(f.sch.draft_range(ids[0], &lo, &hi));
+        CHECK(hi > lo);
+    }
 }
 
 TEST(a_prefix_hit_with_no_checkpoint_near_the_cap_is_kept_whole) {
@@ -4594,6 +5002,31 @@ static void share_fixture(Fixture& f, int64_t mode) {
     f.cfg.busy_prefill_chunk = mode;
 }
 
+TEST(deepseek_cold_prefill_finishes_one_short_tail_only_among_peers) {
+    for (int mode : {0, 1, 2, 3}) {
+        Fixture f(8192, 64, 8192, 32768);
+        if (mode != 1) f.prog.meta.arch_id = "deepseek41";
+        f.cfg.checkpoint_interval = 8192;
+        f.cfg.max_seqs = 8;
+        f.cfg.mixed_step_target_ms = 920;
+        f.cfg.prefill_interleave = -1;
+        f.cfg.busy_prefill_chunk = 2048;
+        REQUIRE_EQ(f.start(), RAD_OK);
+        f.submit(mode == 3 ? 9000 : 24000, 256, mode == 2 ? 1 : 0);
+        const auto tail = f.submit(9000, 128);
+        f.step_commit();
+        REQUIRE(f.sch.step() != nullptr);
+        const auto& rows = f.sch.plan().e;
+        if (mode == 0) {
+            REQUIRE_EQ(rows.size(), 1u);
+            CHECK_EQ(rows.front().seq, tail);
+            CHECK_EQ(rows.front().n_tokens, 8192 - 2048);
+        } else {
+            CHECK_EQ(rows.size(), 2u);
+        }
+    }
+}
+
 /* With `off`, once the long prefill owns the step a newly arriving request is not even admitted
  * until it ends. */
 TEST(off_a_long_prefill_keeps_a_new_request_out_of_every_step) {
@@ -5129,6 +5562,29 @@ TEST(prefill_continues_reads_no_committed_plan) {
     CHECK_OK(f.sch.cancel(p));
     CHECK_OK(f.sch.reap(p));
     CHECK(!f.sch.prefill_continues());
+}
+
+TEST(early_arena_lending_checks_the_live_decode_queue_after_commit) {
+    Fixture f;
+    f.cfg.prefill_interleave = 2;
+    CHECK_OK(f.start());
+    CHECK(!f.sch.lone_decode());
+    const uint64_t first = f.submit(4, 16);
+    CHECK(!f.sch.lone_decode());
+    f.step_commit(10);
+    CHECK(f.sch.lone_decode());
+    const uint64_t second = f.submit(2000, 4);
+    CHECK(!f.sch.lone_decode());    /* a queued prompt */
+    f.step_commit(11);
+    CHECK(!f.sch.lone_decode());    /* its first chunk */
+    f.step_commit(12);
+    CHECK(!f.sch.lone_decode());    /* decode interleaved with a partial prompt */
+    CHECK_OK(f.sch.cancel(second));
+    CHECK_OK(f.sch.reap(second));
+    CHECK(f.sch.lone_decode());
+    CHECK_OK(f.sch.cancel(first));
+    CHECK_OK(f.sch.reap(first));
+    CHECK(!f.sch.lone_decode());
 }
 
 TEST(interleave_off_puts_a_chunk_in_every_step) {
@@ -12116,4 +12572,389 @@ TEST(fail_media_item_fails_owning_request_and_cancels_siblings) {
     const Request* got = f.sch.find(id);
     REQUIRE(got != nullptr);
     CHECK_EQ((int)got->state, (int)ReqState::Failed);
+}
+
+/* ------------------------------------------------------------------ --draft-confidence (draft_conf.h) */
+/* The first three replay the fork's tests (John Ventura, radiance-r9700 9f83fe6) at DraftConf::choose,
+ * which keeps the fork's signature. */
+TEST(draft_conf_calibrates_from_outcomes_not_the_logit) {
+    DraftConf c;
+    /* Unmeasured, a bin reads its prior: the logit's own sigmoid. */
+    CHECK_NEAR(c.p(0, 0.0), 0.5, 1e-9);
+    /* A head that claims 0.95 (z = +3) but is right 30% of the time is read at about 0.3. */
+    for (int i = 0; i < 1000; ++i) c.score(0, 3.0, (i % 10) < 3);
+    CHECK_NEAR(c.p(0, 3.0), 0.3, 0.02);
+    /* Other positions and bins are untouched. */
+    CHECK_NEAR(c.p(1, 3.0), DraftConf::sigmoid(3.0), 1e-9);
+    CHECK(c.p(0, -3.0) < 0.1);
+}
+
+TEST(draft_conf_window_trades_expected_tokens_against_measured_rows) {
+    DraftConf c;
+    /* T(R) = 34 + 19 (R - 1) ms, past the recordings. */
+    for (int r = 1; r <= 6; ++r)
+        for (int i = 0; i < DraftConf::kWarm + 8; ++i) c.step_time(r, 34.0 + 19.0 * (r - 1));
+    CHECK_NEAR(c.cost(3), 72.0, 1e-6);
+    float lo[5] = { -4, -4, -4, -4, -4 }, hi[5] = { 5.5f, 5.5f, 5.5f, 5.5f, 5.5f };
+    /* Drafts that are almost never accepted are not verified: the plain step. */
+    CHECK_EQ(c.choose(lo, 5, 5, 0, 0.0), 0);
+    /* Almost sure drafts pay for every row: (1 + ~5) / 129 > 1 / 34. */
+    CHECK_EQ(c.choose(hi, 5, 5, 0, 0.0), 5);
+    /* The cap is the proposal's length and the deployment's. */
+    CHECK_EQ(c.choose(hi, 3, 5, 0, 0.0), 3);
+    CHECK_EQ(c.choose(hi, 5, 2, 0, 0.0), 2);
+    /* A confident first draft and a hopeless second: verify one. */
+    float mixed[5] = { 5.5f, -4, -4, -4, -4 };
+    CHECK_EQ(c.choose(mixed, 5, 5, 0, 0.0), 1);
+    /* A recording is not a sample: the first kWarm steps of a row count leave its price alone. */
+    DraftConf w;
+    for (int i = 0; i < DraftConf::kWarm; ++i) w.step_time(4, 1000.0);
+    CHECK_EQ(w.cost_samples(4), (int64_t)0);
+}
+
+TEST(draft_conf_a_deep_context_session_keeps_one_row_priced_and_drafting_on) {
+    /* A first real session on the fork's lane: 32K-token tool-calling prompts, so the wide verifies
+     * cost far more a row (2:51 3:82 5:207 ms); the line over all widths then had its intercept near
+     * zero and every 1-row sample was clipped to ~0.2 ms, the window chose K = 0, drafting measured
+     * slower than plain and the head gate switched the head off for good. Replayed at the table: the
+     * 1-row price must be its own samples. */
+    DraftConf c;
+    for (int i = 0; i < DraftConf::kWarm + 8; ++i) c.step_time(2, 51.2);
+    for (int i = 0; i < DraftConf::kWarm + 21; ++i) c.step_time(3, 82.4);
+    for (int i = 0; i < DraftConf::kWarm + 1; ++i) c.step_time(5, 206.7);
+    for (int i = 0; i < DraftConf::kWarm + 20; ++i) c.step_time(1, 45.0);
+    CHECK(c.cost(1) > 40.0);
+    CHECK(c.cost(1) < 50.0);
+    /* An unsampled width is never priced below a narrower width's own price. */
+    CHECK(c.cost(4) >= c.cost(3));
+    CHECK(c.cost(2) >= c.cost(1));
+    /* A burst far above a width's own price is clipped to twice it, not taken whole. */
+    c.step_time(1, 5000.0);
+    CHECK(c.cost(1) < 2.0 * 45.0 + 1.0);
+    /* Drafts the table has seen accepted are verified: the window is not stuck at K = 0. */
+    for (int i = 0; i < 400; ++i)
+        for (int j = 0; j < 3; ++j) c.score(j, 4.0, true);
+    float hi[3] = { 4.0f, 4.0f, 4.0f };
+    CHECK(c.choose(hi, 3, 3, 0, 0.0) > 0);
+
+    /* The head gate is off by default: plain steps measuring faster never switch the head off. */
+    DraftConf g;
+    for (int i = 0; i < 4000; ++i) {
+        g.cycle();
+        const bool on = g.head_on();
+        CHECK(on);
+        g.observe_step(on, on, 1.0, 100.0);          /* drafting: 0.01 tok/ms */
+    }
+    CHECK_EQ(g.head_switches(), (int64_t)0);
+    /* Opted in (RADIANCE_DRAFT_HEAD_GATE=1), the same traffic with a faster plain measurement
+     * turns it off: the gate is kept for the record. */
+    DraftConf h;
+    h.head_gate = true;
+    bool was_off = false;
+    for (int i = 0; i < 4000; ++i) {
+        h.cycle();
+        const bool on = h.head_on();
+        h.observe_step(on, on, 1.0, on ? 100.0 : 25.0);
+        was_off = was_off || !on;
+    }
+    CHECK(was_off);
+}
+
+namespace {
+/* T(R) = 34 + 19 (R - 1) ms past the recordings, the fork's test line. */
+void conf_price(DraftConf& c) {
+    for (int r = 1; r <= 12; ++r)
+        for (int i = 0; i < DraftConf::kWarm + 8; ++i) c.step_time(r, 34.0 + 19.0 * (r - 1));
+}
+}  /* namespace */
+
+TEST(draft_conf_choose_all_with_one_sequence_is_the_forks_rule) {
+    DraftConf c;
+    conf_price(c);
+    const float zs[][5] = { { -4, -4, -4, -4, -4 }, { 5.5f, 5.5f, 5.5f, 5.5f, 5.5f },
+                            { 5.5f, -4, -4, -4, -4 }, { 1.0f, 0.5f, 0.0f, -0.5f, -1.0f } };
+    for (const auto& z : zs)
+        for (int cap = 0; cap <= 5; ++cap) {
+            DraftConf a = c, b = c;
+            const int k1 = a.choose(z, 5, cap, 0, 0.0);
+            const DraftConf::Row row{ z, 5, cap };
+            int k2 = -1;
+            b.choose_all(&row, 1, 0, 0.0, &k2);
+            CHECK_EQ(k1, k2);
+            CHECK(k2 <= cap);
+        }
+}
+
+TEST(draft_conf_choose_all_prices_every_sequence_of_the_step_together) {
+    DraftConf c;
+    conf_price(c);
+    float sure[5] = { 5.5f, 5.5f, 5.5f, 5.5f, 5.5f }, hope[5] = { -4, -4, -4, -4, -4 };
+    /* A sequence of sure drafts and one with none: the first verifies its block, the second the
+     * plain row. Priced alone each would do the same, and the pair does not talk either one down. */
+    {
+        const DraftConf::Row rows[2] = { { sure, 5, 5 }, { hope, 5, 5 } };
+        int k[2] = { -1, -1 };
+        DraftConf d = c;
+        d.choose_all(rows, 2, 0, 0.0, k);
+        CHECK_EQ(k[0], 5);
+        CHECK_EQ(k[1], 0);
+    }
+    /* Eight sequences of 60% drafts: alone, 3 or 4 drafts pay; eight deep windows would put 40
+     * rows in a step whose price grows 19 ms a row, so the joint choice cuts them. */
+    {
+        float mid[5] = { 0.4f, 0.4f, 0.4f, 0.4f, 0.4f };   /* p = sigmoid(0.4) = 0.6 */
+        DraftConf alone = c;
+        const int k_alone = alone.choose(mid, 5, 5, 0, 0.0);
+        DraftConf d = c;
+        DraftConf::Row rows[8];
+        int k[8];
+        for (int i = 0; i < 8; ++i) rows[i] = { mid, 5, 5 };
+        d.choose_all(rows, 8, 0, 0.0, k);
+        int total = 0;
+        for (int i = 0; i < 8; ++i) { CHECK(k[i] <= k_alone); total += k[i]; }
+        CHECK(total < 8 * k_alone || k_alone == 0);
+        /* The sequences are alike, so the sweep settles them alike. */
+        for (int i = 1; i < 8; ++i) CHECK_EQ(k[i], k[0]);
+    }
+    /* Rows the step carries beside the drafting ones count: 20 plain decode rows make a deep window
+     * dearer than it is alone (the step's price grows with every row). */
+    {
+        float mid[5] = { 1.5f, 1.5f, 1.5f, 1.5f, 1.5f };
+        DraftConf a = c, b = c;
+        const DraftConf::Row row{ mid, 5, 5 };
+        int k_idle = -1, k_busy = -1;
+        a.choose_all(&row, 1, 0, 0.0, &k_idle);
+        b.choose_all(&row, 1, 20, 20.0, &k_busy);
+        CHECK(k_busy <= k_idle);
+    }
+    /* An empty proposal or a zero cap is the plain row. */
+    {
+        const DraftConf::Row rows[3] = { { nullptr, 0, 5 }, { sure, 0, 5 }, { sure, 5, 0 } };
+        int k[3] = { -1, -1, -1 };
+        DraftConf d = c;
+        d.choose_all(rows, 3, 0, 0.0, k);
+        CHECK_EQ(k[0], 0);
+        CHECK_EQ(k[1], 0);
+        CHECK_EQ(k[2], 0);
+    }
+}
+
+TEST(draft_conf_forced_windows_are_a_measurement_not_the_policy) {
+    DraftConf c;
+    conf_price(c);
+    float sure[5] = { 5.5f, 5.5f, 5.5f, 5.5f, 5.5f }, hope[5] = { -4, -4, -4, -4, -4 };
+    const DraftConf::Row rows[2] = { { hope, 5, 5 }, { sure, 3, 5 } };
+    int k[2];
+    c.force_k = 2;
+    c.choose_all(rows, 2, 0, 0.0, k);
+    CHECK_EQ(k[0], 2);
+    CHECK_EQ(k[1], 2);
+    c.force_k = 4;
+    c.choose_all(rows, 2, 0, 0.0, k);
+    CHECK_EQ(k[0], 4);
+    CHECK_EQ(k[1], 3);               /* clipped to the proposal's length */
+    /* `cycle` walks 0..cap one step at a time. */
+    c.force_k = -2;
+    for (int step = 0; step < 12; ++step) {
+        c.choose_all(rows, 2, 0, 0.0, k);
+        CHECK_EQ(k[0], step % 6);
+    }
+    /* `off` runs no head at all and verifies nothing. */
+    c.force_k = -3;
+    c.choose_all(rows, 2, 0, 0.0, k);
+    CHECK_EQ(k[0], 0);
+    CHECK_EQ(k[1], 0);
+    c.cycle();
+    CHECK(!c.head_on());
+}
+
+TEST(draft_conf_scores_every_draft_against_what_the_sequence_then_emits) {
+    DraftConfSeq s;
+    const int32_t tok[3] = { 7, 7, 9 };
+    const float z[3] = { 1.0f, 2.0f, 3.0f };
+    s.note(10, tok, z, 3);
+    CHECK_EQ(s.pend[0].base, (int64_t)10);
+    CHECK_EQ(s.pend[0].np, 3);
+    /* More than kPend proposals in flight overwrite the oldest, in order. */
+    for (int i = 1; i <= DraftConfSeq::kPend; ++i) s.note(10 + i * 5, tok, z, 3);
+    CHECK_EQ(s.pend[0].base, (int64_t)30);
+    /* A proposal longer than kPos is clipped; an empty one is no proposal. */
+    int32_t big[12] = {};
+    float bz[12] = {};
+    s.note(99, big, bz, 12);
+    CHECK_EQ(s.pend[s.ring == 0 ? DraftConfSeq::kPend - 1 : s.ring - 1].np, (int)DraftConfSeq::kPos);
+    const int before = s.ring;
+    s.note(100, big, bz, 0);
+    CHECK_EQ(s.ring, before);
+    s.reset();
+    for (const auto& p : s.pend) CHECK_EQ(p.base, (int64_t)-1);
+}
+
+TEST(draft_conf_in_the_scheduler_scores_each_draft_against_the_committed_tokens) {
+    setenv("RADIANCE_DRAFT_FORCE_K", "2", 1);
+    Fixture f;
+    f.cfg.draft_conf_file = "head.bin";
+    f.start_block_drafter(7);
+    unsetenv("RADIANCE_DRAFT_FORCE_K");
+    REQUIRE(f.sch.draft_conf_on());
+    const uint64_t a = f.submit(16, 64);
+    for (int k = 0; k < 6 && f.sch.find(a)->output.empty(); ++k) f.step_commit();
+    REQUIRE(!f.sch.find(a)->output.empty());
+
+    /* The forced window: K = 2 of a 5-draft proposal, K = 1 where the proposal holds one. */
+    Scheduler::ConfRow row{ a, nullptr, 5, 5 };
+    const float z5[5] = { 1, 1, 1, 1, 1 };
+    row.z = z5;
+    int k = -1;
+    REQUIRE(f.sch.step() != nullptr);
+    f.sch.conf_choose(&row, 1, &k);
+    CHECK_EQ(k, 2);
+    row.n = 1;
+    f.sch.conf_choose(&row, 1, &k);
+    CHECK_EQ(k, 1);
+    f.commit_plain(7);
+
+    /* The proposal: drafts 7 7 5 for the next three tokens. This fixture commits 7 every step, so
+     * the first two are hits and the third a miss, which ends the proposal. Scored whatever window
+     * was published: no draft was verified here. */
+    const int32_t draft[3] = { 7, 7, 5 };
+    const float z3[3] = { 0.5f, 0.5f, 0.5f };
+    f.sch.conf_note(a, draft, z3, 3);
+    CHECK_EQ(f.sch.draft_conf_scored(), (int64_t)0);
+    f.step_commit(7);
+    CHECK_EQ(f.sch.draft_conf_scored(), (int64_t)1);
+    f.step_commit(7);
+    CHECK_EQ(f.sch.draft_conf_scored(), (int64_t)2);
+    f.step_commit(7);
+    CHECK_EQ(f.sch.draft_conf_scored(), (int64_t)3);
+    f.step_commit(7);
+    CHECK_EQ(f.sch.draft_conf_scored(), (int64_t)3);   /* the proposal is spent */
+    CHECK(f.sch.draft_conf_chosen(2) >= 1);
+}
+
+TEST(draft_conf_off_is_off_and_a_sequence_that_is_not_running_is_not_scored) {
+    Fixture f;
+    f.start_block_drafter(7);
+    CHECK(!f.sch.draft_conf_on());
+    const uint64_t a = f.submit(16, 64);
+    for (int k = 0; k < 6 && f.sch.find(a)->output.empty(); ++k) f.step_commit();
+    const int32_t draft[2] = { 7, 7 };
+    const float z[2] = { 0.5f, 0.5f };
+    f.sch.conf_note(a, draft, z, 2);
+    f.step_commit(7);
+    CHECK_EQ(f.sch.draft_conf_scored(), (int64_t)0);
+    Scheduler::ConfRow row{ a, z, 2, 2 };
+    int k = -1;
+    f.sch.conf_choose(&row, 1, &k);
+    CHECK_EQ(k, 0);
+}
+
+TEST(draft_conf_needs_a_block_drafter_that_chains_and_no_other_window_policy) {
+    {   /* A serial drafter has no head rows. */
+        Fixture f;
+        f.cfg.draft_conf_file = "head.bin";
+        f.cfg.n_spec = 3;
+        f.prog.drafter.kind = RAD_DRAFT_SERIAL;
+        f.prog.drafter.depth = 3;
+        CHECK(f.start() != RAD_OK);
+    }
+    {   /* Speculation off. */
+        Fixture f;
+        f.cfg.draft_conf_file = "head.bin";
+        CHECK(f.start() != RAD_OK);
+    }
+    {   /* The smoothed window and the confidence window both choose the window. */
+        Fixture f;
+        f.cfg.draft_conf_file = "head.bin";
+        f.cfg.draft_window = DraftWindow::Adaptive;
+        f.cfg.n_spec = 7;
+        f.prog.drafter.kind = RAD_DRAFT_BLOCK;
+        f.prog.drafter.depth = 7;
+        CHECK(f.start() != RAD_OK);
+    }
+    {   /* A lookup's proposals carry no head logits. */
+        Fixture f;
+        f.cfg.draft_conf_file = "head.bin";
+        f.cfg.draft_suffix = true;
+        f.cfg.n_spec = 7;
+        f.prog.drafter.kind = RAD_DRAFT_BLOCK;
+        f.prog.drafter.depth = 7;
+        CHECK(f.start() != RAD_OK);
+    }
+}
+
+TEST(draft_conf_head_file_loads_whole_or_not_at_all) {
+    char path[] = "/tmp/draft_conf_head_XXXXXX";
+    const int fd = mkstemp(path);
+    REQUIRE(fd >= 0);
+    close(fd);
+    auto write = [&](const char* magic, uint32_t dim, uint32_t vocab, size_t n_f32, bool extra) {
+        std::FILE* fp = std::fopen(path, "wb");
+        REQUIRE(fp != nullptr);
+        std::fwrite(magic, 1, 8, fp);
+        std::fwrite(&dim, 4, 1, fp);
+        std::fwrite(&vocab, 4, 1, fp);
+        std::vector<float> v(n_f32);
+        for (size_t i = 0; i < n_f32; ++i) v[i] = (float)(i % 7) * 0.25f - 0.5f;
+        std::fwrite(v.data(), 4, n_f32, fp);
+        if (extra) std::fputc(1, fp);
+        std::fclose(fp);
+    };
+    std::string why;
+    DraftConfHead h;
+    write("DSPKCONF", 4, 6, 4 + 6, false);
+    REQUIRE(h.load(path, &why));
+    CHECK_EQ(h.dim, (int64_t)4);
+    CHECK_EQ((int)h.wh.size(), 4);
+    CHECK_EQ((int)h.cm.size(), 6);
+    /* logit = w_h . x + cm[prev], x bf16: 1.0 = 0x3f80, -2.0 = 0xc000, 0.5 = 0x3f00, 0 = 0. */
+    const uint16_t x[4] = { 0x3f80, 0xc000, 0x3f00, 0x0000 };
+    const double want = (double)h.wh[0] * 1.0 + (double)h.wh[1] * -2.0 + (double)h.wh[2] * 0.5 +
+                        (double)h.cm[3];
+    CHECK_NEAR(h.logit(x, 3), want, 1e-6);
+    /* A predecessor outside the table adds nothing. */
+    CHECK_NEAR(h.logit(x, 99), want - (double)h.cm[3], 1e-6);
+    CHECK_NEAR(h.logit(x, -1), want - (double)h.cm[3], 1e-6);
+
+    write("DSPKCONX", 4, 6, 10, false);
+    CHECK(!h.load(path, &why));                /* the magic */
+    write("DSPKCONF", 4, 6, 9, false);
+    CHECK(!h.load(path, &why));                /* short */
+    write("DSPKCONF", 4, 6, 10, true);
+    CHECK(!h.load(path, &why));                /* another layout */
+    write("DSPKCONF", 0, 6, 6, false);
+    CHECK(!h.load(path, &why));                /* no dim */
+    CHECK(!h.load("/nonexistent/head.bin", &why));
+    CHECK_EQ((int)h.wh.size(), 0);
+    std::remove(path);
+}
+
+TEST(draft_conf_static_policy_eliminates_wall_clock_and_history_drift_up_to_block_8) {
+    DraftConf a, b;
+    a.static_policy = true;
+    b.static_policy = true;
+    a.static_row_cost = 0.095;
+    b.static_row_cost = 0.095;
+
+    /* Feed wildly different noisy wall-clock timings and online outcomes into a vs b. */
+    for (int r = 1; r <= 9; ++r)
+        for (int i = 0; i < 20; ++i) {
+            a.step_time(r, 15.0 + 1.5 * r);
+            b.step_time(r, 120.0 - 8.0 * r);
+        }
+    for (int i = 0; i < 500; ++i) {
+        a.score(0, 1.2, true);
+        b.score(0, 1.2, false);
+    }
+
+    const float z8_code[8] = { 3.0f, 2.8f, 2.6f, 2.4f, 2.2f, 2.0f, 1.8f, 1.6f };
+    const float z8_prose[8] = { -1.8f, -2.2f, -2.5f, -3.0f, -3.2f, -3.5f, -3.8f, -4.0f };
+    const DraftConf::Row rows[2] = { { z8_code, 8, 8 }, { z8_prose, 8, 8 } };
+    int ka[2] = { -1, -1 }, kb[2] = { -1, -1 };
+    a.choose_all(rows, 2, 0, 0.0, ka);
+    b.choose_all(rows, 2, 0, 0.0, kb);
+    CHECK_EQ(ka[0], kb[0]);
+    CHECK_EQ(ka[1], kb[1]);
+    CHECK(ka[0] >= 6);         /* high-confidence block-8 code drafts deep */
+    CHECK_EQ(ka[1], 0);        /* low-confidence prose drops to plain 1-row decode */
 }

@@ -755,7 +755,9 @@ private:
      * forward pass alone (kIssueModel: the next step's, issued before this one is read back), or
      * that pass's sampler alone (kIssueSampler, once the host has committed its inputs). Every
      * release must set it; a stale value would make a draft pass issue only its sampler. */
-    enum { kIssueAll = 0, kIssueModel = 1, kIssueSampler = 2 };
+    /* kIssueEarlyModel is model-only, with the matching sampler's tiering tick moved
+     * ahead of the residency snapshot. Only issue_ahead can arm that release. */
+    enum { kIssueAll = 0, kIssueModel = 1, kIssueSampler = 2, kIssueEarlyModel = 3 };
     std::atomic<int>              issue_what_{kIssueAll};
     std::atomic<int>              step_status_{RAD_OK};
     std::atomic<bool>             stopping_{false};
@@ -859,19 +861,19 @@ private:
     void                          flex_room_tick(uint64_t now_ns);
     /* Expert flex (§6.7). Each rank's slab borrows from its own reserved range (Rank::xflex), the
      * top `xflex_bytes_` of it backed; the ceiling is the loan that covers every slot carved there.
-     * xflex_tick grows it while busy, or restores surrendered backing while idle, a GiB
-     * at a time once the
-     * slab has filled what it holds; xflex_give recalls and unbacks it, between steps. */
+     * xflex_tick grows it while busy, or restores surrendered backing while idle, up to a GiB
+     * at a time once the slab has filled what it holds; xflex_give recalls and unbacks it
+     * between steps. */
     std::atomic<int64_t>          xflex_bytes_{0};
     std::atomic<int64_t>          xflex_want_{0};
     ExpertFlexRestore             xflex_restore_;  /* step-loop state, reset on park */
     int64_t                       xflex_cap_ = 0;
     int64_t                       xflex_claimed_ = 0;       /* the claim's expert bytes a card */
     uint64_t                      xflex_ns_ = 0, xflex_busy_ns_ = 0, xflex_retry_ns_ = 0;
-    void                          xflex_tick(bool busy);
+    void                          xflex_tick(bool busy, const std::vector<int>& cards);
     int64_t                       xflex_give(int64_t bytes);
     int64_t                       xflex_settle();
-    int                           xflex_grow_to(int64_t bytes, ExpertMemoryOps& memory);
+    int                           xflex_grow_to(int64_t bytes, ExpertMemoryOps& memory, const std::vector<int>& cards);
     /* run_quiet's handoff to the step loop (quiet_service). */
     std::mutex quiet_call_mu_;  /* one caller owns the pending callback through completion */
     std::mutex                    quiet_mu_;
@@ -1247,6 +1249,29 @@ private:
     /* The proposals a row of the query pass took (block_shape), for finish_block_drafter and
      * issue_ahead's expect_draft. */
     int  block_steps_ = 0;
+    /* --draft-confidence (engine_draft.cpp, sched/draft_conf.h). The folded head (w_h . x[row] +
+     * cm[previous token]: the logit the release's confidence head gives each draft) and the
+     * plugin's persistent head rows (`dspark_head_x`, the block's pre-norm collapsed hidden rows).
+     * issue_block_drafter copies the rows the query pass produced to pinned memory behind the
+     * slots and records conf_ev_; conf_decide waits for it, computes every drafting row's logits
+     * and chooses the windows together (Scheduler::conf_choose) before the step behind the draft
+     * is issued (issue_ahead), so the verify carries conf_k_[i] drafts for row i and the
+     * scheduler, the card's advance and the coupling's bind all agree on it. */
+    int  conf_init();
+    void conf_fini();
+    int  conf_decide();
+    int  conf_logits(int i, const StepSlot& S, int steps, float* z) const;
+    bool conf_on_ = false;
+    DraftConfHead conf_head_;
+    int64_t   conf_dim_ = 0, conf_rows_ = 0;
+    int       conf_block_ = 0;            /* the query block this step's rows were copied at */
+    rad_buf   conf_buf_ = 0;
+    uint16_t* conf_x_host_ = nullptr;     /* pinned [conf_rows_, conf_dim_] bf16 */
+    RadEvent  conf_ev_ = nullptr;
+    bool      conf_pending_ = false;      /* conf_ev_ is armed for this step */
+    std::vector<int32_t> conf_k_;         /* the window chosen for drafting row i; -1 = not chosen */
+    std::vector<float>   conf_z_;         /* [row][kPos] the logits behind it */
+    std::vector<int32_t> conf_got_;       /* logits computed for row i */
     /* Encoder driver (spec §11, core/engine_mm.cpp): encodes every media item the scheduler waits
      * on, in passes of whole segments, and reads it back into the item. Runs between steps, never
      * inside one. */
