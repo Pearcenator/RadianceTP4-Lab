@@ -27,15 +27,17 @@ The arithmetic is the planner's, from this tree:
   * core/fleet/fleet.cpp:767-780       --host-mib caps everything the fleet pins (pools, the
                                        pinned tables, the prefix cache).
 
-Measured anchors the constants below come from (boot logs of Dec 16, 2026):
+Measured anchors the constants below come from (upstream ds41-gh boot logs of Dec 16, 2026;
+not re-measured locally on this v2.11.0 Stage 2B branch):
 claimable / static / elastic / staging ring, in GiB -
 
   * TP1, one card:  30.02 / 8.53 / 21.49 / 5.64 at a 1,024-token chunk
   * TP2, two cards: 29.49 / 5.39 / 24.10 / 2.15
   * TP4, four cards: 25.61 / 3.34 / 22.26 / 0.86
 
-Everything the script prints as "model" is arithmetic, anchored to the Dec 16 boot-log
-figures each cell measured.
+Everything the script prints as "model" is arithmetic, anchored to the upstream ds41-gh
+boot-log figures; the Dec 16-19 performance figures in the generated comments are upstream
+reference measurements, not local v2.11.0 Stage 2B results.
 """
 
 import argparse
@@ -48,7 +50,7 @@ import sys
 #: Whole routed-expert plane, every rank together: 40 shard layers x 384 units + 3 x 128, from
 #: the container's expert slab. Per rank it is this divided by tp.
 EXPERT_PLANE_GIB = 137.56
-#: Elastic VRAM a card after static weights, measured per tp (see the anchors above).
+#: Elastic VRAM a card after static weights, from the upstream ds41-gh boot logs per tp (see above).
 #: tp4 corrected 2026-12-16 03:10 CST from the release gate's own boot of this shape at
 #: gpu-memory-mib 32256 (serve-x-A-off: claimable 29.01, static 3.34, elastic 25.67); the earlier
 #: 22.26 came from a boot with a smaller card budget.
@@ -163,13 +165,15 @@ def shares(p):
     return 100.0 * card / total, 100.0 * host / total, 100.0 * disk / total
 
 
-# All twenty cells have been measured on cards and ship in configs/.
+# All five published TP4 cells ship in configs/; the MEASURED figures are upstream ds41-gh
+# measurements (the tp1-3 rows remain in the table for the dropped community presets).
 PUBLISHED = {(tp, ram) for tp, ram, *_ in CELLS}
 
-#: What each published cell measured, so a plain run of this script reproduces the committed files
-#: byte for byte. (4, 256), (2, 256) and (2, 128) carry Dec 18, 2026 BetterBench 0.6.1 figures from
-#: a 0.0% dropped n-gram page cache; the remaining 17 rows carry Dec 16, 2026 cell-harness figures
-#: (repeat 4 of a 400-token generation and one cold 16,000-token prompt).
+#: Upstream ds41-gh measurements for each published cell (not re-measured locally on this Stage 2B
+#: branch), so a plain run of this script reproduces the committed files byte for byte. (4, 256),
+#: (2, 256) and (2, 128) carry Dec 18, 2026 BetterBench 0.6.1 figures from a 0.0% dropped n-gram
+#: page cache; the remaining 17 rows carry Dec 16, 2026 cell-harness figures (repeat 4 of a
+#: 400-token generation and one cold 16,000-token prompt).
 MEASURED = {
     (4, 256): {"date": "Dec 19 2026 (BetterBench 0.6.1, 0% dropped n-gram cache)", "code": (142.9, 3.06),
                "prose": (79.2, 1.60), "reason": (96.6, 1.94), "pf": 4442},
@@ -220,14 +224,14 @@ def measured_note(cell):
     if not m:
         return None
     lines = [
-        "# Measured %s, %d card%s, server memory capped at this row's RAM: code %s tok/s"
-        % (m["date"], cell[0], "" if cell[0] == 1 else "s", m["code"][0]),
-        "# (%s tokens a step), prose %s tok/s (%s), reasoning %s tok/s (%s); cold"
-        % (m["code"][1], m["prose"][0], "%.2f" % m["prose"][1], m["reason"][0],
+        "# Upstream ds41-gh measurement: %s; %d card%s, server memory capped at this row's RAM:"
+        % (m["date"], cell[0], "" if cell[0] == 1 else "s"),
+        "# code %s tok/s (%s tokens a step), prose %s tok/s (%s), reasoning %s tok/s (%s); cold"
+        % (m["code"][0], m["code"][1], m["prose"][0], "%.2f" % m["prose"][1], m["reason"][0],
            "%.2f" % m["reason"][1]),
-        "# 16,000-token prompt {:,} tok/s".format(m["pf"]) + "."
-        if not (cell[0] == 2) else
-        "# 16,000-token prompt {:,} tok/s prefill.".format(m["pf"]),
+        "# 16,000-token prompt {:,} tok/s".format(m["pf"])
+        + (" prefill." if cell[0] == 2 else "."),
+        "# Not re-measured locally on this v2.11.0 Stage 2B branch.",
     ]
     return lines
 
@@ -274,11 +278,12 @@ def header(p, measured=True, row=None):
         % (p["residents"] + p["ring"], host_hold, p["disk"], card_pct, host_pct, disk_pct),
         "# %s%s." % (where[0].upper(), where[1:]),
         "#",
-        "# Start the server with RADIANCE_DS41_CHAIN=1. The lossless layer-20 prefill skip needs no",
-        "# environment variable (it is on unless RADIANCE_DS41_CED_SKIP=0). At {:,}-token chunks with".format(p["chunk"]),
-        "# {} {:,}-token checkpoint interval at most {} of {} chunks skip layer 21 and up, and a".format(
+        "# Start the server with RADIANCE_DS41_CHAIN=1; docs/GUIDE.md documents the chained-launch",
+        "# and memory flags. The lossless layer-20 prefill skip (RADIANCE_DS41_CED_SKIP) is Stage 2A",
+        "# work and is not implemented in this Stage 2B tree; once Stage 2A lands, at {:,}-token".format(p["chunk"]),
+        "# chunks with {} {:,}-token checkpoint interval, at most {} of {} chunks skip layer 21 and up.".format(
             "an" if "{:,}".format(p["interval"]).startswith("8") else "a", p["interval"], skip_num, skip_den),
-        "# follow-up turn resumes from the tail window snapshot (from 528 tokens up under",
+        "# A follow-up turn resumes from the tail window snapshot (from 528 tokens up under",
         "# prefix-resume: nearest) or the last {:,}-token interval boundary.".format(p["interval"]),
         "#",
         "# %d-token context at %d sequence%s keeps the KV cache at %.1f GiB a card (%.1f KiB a token)."
@@ -290,8 +295,8 @@ def header(p, measured=True, row=None):
         "take any",
         "# host-pool memory you add straight off that page cache.",
         "#",
-        "# Edit the model, template and profile paths before starting; DEEPSEEK41_RDNA4.md has the",
-        "# NVMe, pinning and smoke-test notes.",
+        "# Edit the model, template and profile paths before starting; docs/GUIDE.md covers the",
+        "# placement flags, host pinning, memory checks and DS41 environment notes.",
     ]
     return lines
 
@@ -365,9 +370,10 @@ def cell_yaml(p, measured=True, row=None):
         "    num-speculative-tokens: 5",
         "    draft-coupling: on",
         "    draft-verify: traversal",
-        "    # Verify 3 of the drafter's 5 tokens every step (adaptive depth): the shape release 1",
-        "    # measured. Drafting itself matters more than the depth: with it off this box measured",
-        "    # 62 tok/s at one request against 106 with it on.",
+        "    # Verify 3 of the drafter's 5 tokens every step (adaptive depth): the shape upstream",
+        "    # release 1 measured (ds41-gh, not re-measured on this branch). Drafting itself matters",
+        "    # more than the depth: with it off that box measured 62 tok/s at one request against 106",
+        "    # with it on.",
         "    draft-depth: adaptive",
         "    draft-depth-stop: 0",
         "    draft-depth-min: 3",
