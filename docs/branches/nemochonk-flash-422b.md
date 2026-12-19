@@ -4,7 +4,7 @@
 
 Port Stage 1A of the NemoChonk Flash 422B architecture, quantization, draft-vocabulary and sidecar int8 draft-head support from read-only remote `rnc-gh/main` (`ce35f236`) onto Radiance `v2.11.0` (ABI 52), keeping every `v2.11.0` feature and ABI signature intact. Stage 1B TP4 superopts and YAML configs are out of scope.
 
-Base: `v2.11.0` (`127f1647`). Branch: `feat/nemochonk-flash-422b`.
+Base: `8fae5903` (merged `v2.11.0` plus Stage 0 PR #6). Branch: `feat/nemochonk-flash-422b`. Reconciled with `origin/main` `cfaa2786` (PR #7) in merge commit `f9210bd8`. PR #8.
 
 ## Ported commits
 
@@ -34,11 +34,21 @@ Base: `v2.11.0` (`127f1647`). Branch: `feat/nemochonk-flash-422b`.
 - Local `data/recipes/nemochonk-nano-iq8r-head.recipe` already carried newer group-128 int8/MTP lines (including `mtp.blk.*.ffn_latent_out.weight` and `ffn_down_shexp.weight`); left unchanged. New recipes are `nemochonk-flash-iq3r-s.recipe`, `nemochonk-flash-tier0-iq8r-mxfp4.recipe`, and `nemochonk-nano-iq8r-head-tp4.recipe`, verified with the recipe checker.
 - Added `tests/mistrallarge5_test.cpp` rejected-path block, `tests/mistrallarge5_sdsa_test.cpp`, `tests/gdp_device_test.cpp` lower-bound cases, `tests/ref_test.cpp` cases, and `tests/share_test.cpp` row-order bound update.
 
+## Regression fixes after review
+
+- Parent host run at `60008d49` failed 104 assertions across 10 test names in `mistrallarge5_test.cpp` and 43 assertions in `mistrallarge5_moe_test.cpp`. The first failure was `moe_gemm_q` operand 0 out of range at `tests/mistrallarge5_test.cpp:252`; calibration also read `eff` before it was written.
+- `arch/common/rad_block_moe_q.h`: the port had changed the normal `op_gu` and `op_dn` issue guards from `act_bf16()` to `calib_bf16()`, so MXFP4 took bf16 issue branches against declared quantized operands. Both guards were restored to `act_bf16()`; `calib_bf16()` remains only on the calibration Gram taps. The main `MoeQ::declare` `gq_exp.declare` now requests its bf16 output plane when `c.calib && calib_bf16()`, so the MXFP4 calibration taps have a written `eff.x` (the wire already allocates `eff.x` when calibration can run).
+- `arch/mistrallarge5/rad_block_ml5_mtp.h` and `arch/mistrallarge5/mistrallarge5.cpp`: sequential Flash MTP (`mtp.shortcut_moe=false`) now computes the residual on all T rows, gathers the proposal rows of `r1` once and copies them back (`op_sel_r`, `op_back_r`), matching remote semantics and the expected two `gather_rows` (hidden plus r1). The fused TP2 SDSA AR reduction and multi-sequence history pruning stay gated to `shortcut_moe=true`, preserving the local Nano paths unchanged.
+- Fixed trailing whitespace at `arch/mistrallarge5/mistrallarge5.cpp:223`.
+- Merged `origin/main` (`cfaa2786`, PR #7) with no force. Git auto-merged `core/rad_core.h`; no conflicts remained.
+
 ## Verification
 
+- Host suites with the parent's Apple clang++ command and `test_run.py` after the fixes and after merging `origin/main`: `mistrallarge5` 28,351 checks over 18 cases (1 skipped), `mistrallarge5_sdsa` 158 checks over 6 cases, `mistrallarge5_moe` 433 checks over 9 cases; all passing. Skipped case: `mistrallarge5_declares_on_librefs_vocabulary` (`libref.so` under `$RADIANCE_HOME/kernels` is absent).
 - `python3 -B scripts/check_radiance_recipe.py data/recipes/nemochonk-*.recipe` — passed.
 - `python3 -B -m unittest discover -s tests -p 'test_check_radiance_*.py'` — 76 tests, OK.
-- Static review of every changed hunk against `v2.11.0`; no C++ build or CTest was run on macOS, per task rule. Parent runs the Unraid ABI 52 build, CTest, strict radisa and `:11438` gate. A radisa `--base-ref` PASS alone is not compile proof (a zero-kernel audit can pass when both revisions fail to compile).
+- `git diff --check` — clean. `core/util/json.h` and `core/util/rowpool.cpp` were not touched or committed.
+- Not run: full Unraid ABI 52 build, CTest, strict radisa and the `:11438` gate, and no GPU or live checks. Those remain parent verification; a radisa `--base-ref` PASS alone is not compile proof (a zero-kernel audit can pass when both revisions fail to compile).
 
 ## Changed `.hip` files for Stage 2 radisa
 
