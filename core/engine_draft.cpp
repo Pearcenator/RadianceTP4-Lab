@@ -8,6 +8,7 @@
 
 #include "sample/mtp_couple_evidence.h"
 #include "sched/mtp_couple_bind.h"
+#include "sched/draft_conf.h"
 #include "sched/mtp_couple_plan.h"
 #include "sched/scheduler.h"
 #include "device/device.h"
@@ -249,8 +250,134 @@ int Engine::step_state_init() {
                      depth_cfg_.load_jump_ms[8][3]);
     }
 
+    if (!cfg_.draft_conf_file.empty()) RAD_TRY(conf_init());
+
     RAD_TRY(rad_event_create_as(&step_end_, RAD_EVENT_LOCAL | RAD_EVENT_HOST_WAIT));
     RAD_TRY(rad_event_create_as(&tok_end_, RAD_EVENT_LOCAL | RAD_EVENT_HOST_WAIT));
+    return RAD_OK;
+}
+
+/* --draft-confidence: the folded head (magic "DSPKCONF", u32 dim, u32 vocab, f32 w_h[dim], f32
+ * cm[vocab]; scripts/make-dspark-conf.py) and the plugin's persistent head rows, found by name
+ * like the coupled planes. The file format and this loader are John Ventura's (radiance-r9700,
+ * 9f83fe6). */
+int Engine::conf_init() {
+    const char* path = cfg_.draft_conf_file.c_str();
+    if (!block_drafting()) {
+        RAD_ERR("--draft-confidence %s: this deployment has no block drafter", path);
+        return RAD_E_INVAL;
+    }
+    /* One chain-choosing rule at a time: the engine's depth cuts (--draft-depth adaptive, the
+     * load-aware --draft-depth-load rule) and the tree verify decide the window their own way. */
+    if (tree_ || depth_cfg_.on) {
+        RAD_ERR("--draft-confidence %s: it chooses each step's draft count itself; serve it without "
+                "--draft-depth adaptive / --draft-depth-load and without a draft tree", path);
+        return RAD_E_INVAL;
+    }
+    std::string why;
+    if (!conf_head_.load(path, &why)) { RAD_ERR("--draft-confidence: %s", why.c_str()); return RAD_E_INVAL; }
+    conf_dim_ = conf_head_.dim;
+    const Program& prog = ranks_[0]->program;
+    conf_buf_ = 0;
+    for (size_t i = 0; i < prog.buffers.size(); ++i) {
+        const std::string& name = prog.buffers[i].name;
+        static const char kSuf[] = "dspark_head_x";
+        const size_t n = sizeof kSuf - 1;
+        if (name.size() >= n && name.compare(name.size() - n, n, kSuf) == 0) conf_buf_ = (rad_buf)i;
+    }
+    if (!conf_buf_) {
+        RAD_ERR("--draft-confidence: the model declares no drafter head rows (dspark_head_x); this "
+                "drafter has no confidence head here");
+        return RAD_E_UNSUPPORTED;
+    }
+    const RadBufDecl& d = prog.buffers[conf_buf_].decl;
+    if (d.rank != 2 || d.dtype != RAD_BF16 || d.shape[1] != conf_dim_ || d.kind != RAD_BUF_PERSIST) {
+        RAD_ERR("--draft-confidence: dspark_head_x is not a persistent [rows, %lld] bf16 plane, or "
+                "%s was folded for another model", (long long)conf_dim_, path);
+        return RAD_E_STATE;
+    }
+    if ((int64_t)conf_head_.cm.size() != prog.meta.n_vocab)
+        RAD_WARN("--draft-confidence: %s covers %zu tokens, the model %lld", path, conf_head_.cm.size(),
+                 (long long)prog.meta.n_vocab);
+    conf_rows_ = d.shape[0];
+    conf_x_host_ = static_cast<uint16_t*>(
+        rad_dev_alloc(conf_rows_ * conf_dim_ * (int64_t)sizeof(uint16_t), RAD_MEM_HOST_PINNED));
+    if (!conf_x_host_) return RAD_E_NOMEM;
+    RAD_TRY(rad_event_create_as(&conf_ev_, RAD_EVENT_LOCAL | RAD_EVENT_HOST_WAIT));
+    conf_k_.assign((size_t)cfg_.max_seqs, -1);
+    conf_z_.assign((size_t)cfg_.max_seqs * DraftConfSeq::kPos, 0.0f);
+    conf_got_.assign((size_t)cfg_.max_seqs, 0);
+    conf_on_ = true;
+    RAD_INFO("--draft-confidence: %s (dim %lld, %zu predecessor terms); up to %lld head rows read back "
+             "a step; the window is chosen before the step behind a draft is issued (issue-ahead stays "
+             "on)", path, (long long)conf_dim_, conf_head_.cm.size(), (long long)conf_rows_);
+    return RAD_OK;
+}
+
+void Engine::conf_fini() {
+    if (conf_x_host_) rad_dev_free(conf_x_host_, RAD_MEM_HOST_PINNED);
+    conf_x_host_ = nullptr;
+    if (conf_ev_) rad_event_destroy(conf_ev_);
+    conf_ev_ = nullptr;
+    conf_pending_ = false;
+    conf_on_ = false;
+}
+
+/* The release's confidence head for drafting row i of the step: for draft j (0-based), the logit
+ * w_h . x[row] + cm[previous token], where x is the head's pre-norm hidden row of the block's
+ * position j, `row` the row's place in the query pass (i * block + j, sequence-major, block_query)
+ * and the previous token the one draft j was drafted after: the anchor for j = 0, then draft
+ * j - 1 (S.tok[j], the anchor first: ADV_BTAKE). Returns how many logits were computed. */
+int Engine::conf_logits(int i, const StepSlot& S, int steps, float* z) const {
+    const int m = std::min(steps, (int)DraftConfSeq::kPos);
+    int got = 0;
+    for (int j = 0; j < m; ++j) {
+        const int64_t row = (int64_t)i * conf_block_ + j;
+        if (row >= conf_rows_) break;
+        z[j] = (float)conf_head_.logit(conf_x_host_ + row * conf_dim_, S.tok[j]);
+        got = j + 1;
+    }
+    return got;
+}
+
+/* --draft-confidence: once the query pass's rows and slots have landed, choose every drafting
+ * row's window together and keep the logits for the calibration (finish_block_drafter). Runs after
+ * issue_block_drafter and before issue_ahead, so the step issued ahead verifies the windows chosen
+ * here; the host waits for the query pass for it, which is the one cost of the late choice (the
+ * depth cut's wait is the same shape). A row with no logits, or one the sampler does not allow to
+ * speculate, takes the plain row. */
+int Engine::conf_decide() {
+    if (!conf_on_ || !conf_pending_) return RAD_OK;
+    conf_pending_ = false;
+    /* A short spin first: the pass is usually done by the time the host gets here. */
+    const auto t0 = std::chrono::steady_clock::now();
+    for (;;) {
+        const int q = rad_event_query(conf_ev_);
+        if (q < 0) return q;
+        if (q > 0) break;
+        if (std::chrono::duration_cast<std::chrono::microseconds>(std::chrono::steady_clock::now() - t0)
+                .count() > kDepthSpinUs) {
+            RAD_TRY(rad_event_sync(conf_ev_));
+            break;
+        }
+    }
+    const int steps = block_steps_;
+    const int n = block_rows_;
+    std::vector<Scheduler::ConfRow> rows((size_t)n);
+    Sampler& smp = ranks_[0]->sampler;
+    for (int i = 0; i < n; ++i) {
+        const StepSlot& S = slots_host_[block_row_[(size_t)i].card];
+        float* z = &conf_z_[(size_t)i * DraftConfSeq::kPos];
+        conf_got_[(size_t)i] = conf_logits(i, S, steps, z);
+        Scheduler::ConfRow& r = rows[(size_t)i];
+        r.seq = block_row_[(size_t)i].seq;
+        r.z = z;
+        r.n = conf_got_[(size_t)i];
+        r.cap = smp.allows_speculation(r.seq) ? steps : 0;
+    }
+    std::vector<int> k((size_t)n, 0);
+    sched_.conf_choose(rows.data(), n, k.data());
+    for (int i = 0; i < n; ++i) conf_k_[(size_t)i] = k[(size_t)i];
     return RAD_OK;
 }
 
@@ -276,6 +403,7 @@ void Engine::step_state_fini() {
     for (RadEvent& e : depth_ev_) { if (e) rad_event_destroy(e); e = nullptr; }
     if (depth_log_) std::fclose(depth_log_);
     depth_log_ = nullptr;
+    conf_fini();
     if (step_end_) rad_event_destroy(step_end_);
     step_end_ = nullptr;
     if (tok_end_) rad_event_destroy(tok_end_);
@@ -1156,6 +1284,8 @@ void Engine::block_shape(int* block, int* steps) {
 
 int Engine::issue_block_drafter(int step, StepOut& so) {
     block_rows_ = 0;
+    conf_pending_ = false;
+    if (conf_on_) std::fill(conf_k_.begin(), conf_k_.end(), -1);
     if (!block_drafting()) return RAD_OK;
 
     RAD_TRY(advance_all(ADV_ACCEPT, 0, false));
@@ -1179,8 +1309,12 @@ int Engine::issue_block_drafter(int step, StepOut& so) {
                                      block_row_.data(), (int)block_row_.size(), /*on_card=*/true);
 
     /* The context pass runs even when nothing drafts: a mid-prompt sequence has hidden states the
-     * drafter will need, and skipping would leave a permanent hole in its cache. A tree verify's
-     * context rows store only the accepted path, at its committed positions (ADV_CTXTREE). */
+     * drafter will need, and skipping would leave a permanent hole in its cache. The one exception is
+     * a step --draft-max-lanes gated off whole, all of it decode rows and the drafter's reads
+     * windowed: block_context() answers null there on purpose, block_end() invalidates the range at
+     * the committed end, and the reach guard holds proposals back until the window has slid past it
+     * (Scheduler::block_begin). A tree verify's context rows store only the accepted path, at its
+     * committed positions (ADV_CTXTREE). */
     const RadBatch* const cb = sched_.block_context(step);
     if (cb) {
         if (tree_) RAD_TRY(advance_all(ADV_CTXTREE, 0, false));
@@ -1190,9 +1324,10 @@ int Engine::issue_block_drafter(int step, StepOut& so) {
      * and before the query pass and the step issued ahead (save_checkpoints). */
     if (drafter_snap_) {
         /* This skip applies only under --checkpoint-draft-window. No context pass behind a step
-         * that saves a snapshot (every row reaped or cancelled, say) would leave the drafter's
-         * window in the slot as the previous tenant's pages. Such a checkpoint is not committed
-         * (Scheduler::skip_ckpt_commit), so no hit resumes from it, and is counted; warned once. */
+         * that saves a snapshot (every row reaped or cancelled, a step --draft-max-lanes gated off
+         * whole, say) would leave the drafter's window in the slot as the previous tenant's pages.
+         * Such a checkpoint is not committed (Scheduler::skip_ckpt_commit), so no hit resumes from
+         * it, and is counted; warned once. */
         if (cfg_.checkpoint_draft_window && !cb) {
             for (const StepEntry& e : sched_.plan().e)
                 if (e.ckpt_slot >= 0 && e.ckpt_tok >= 0) {
@@ -1200,9 +1335,12 @@ int Engine::issue_block_drafter(int step, StepOut& so) {
                     if (!ckpt_stale_warned_) {
                         ckpt_stale_warned_ = true;
                         RAD_WARN("step %d saves a checkpoint (slot %d) with no drafter context pass "
-                                 "behind it, so the drafter's window in that slot would be stale: "
-                                 "not committed (radiance:draft_window_stale_ckpt_total; "
-                                 "--checkpoint-draft-window; warned once)", step, (int)e.ckpt_slot);
+                                 "behind it (%s), so the drafter's window in that slot would be "
+                                 "stale: not committed (radiance:draft_window_stale_ckpt_total; "
+                                 "--checkpoint-draft-window; warned once)", step, (int)e.ckpt_slot,
+                                 sched_.block_context_skipped()
+                                     ? "this step was --draft-max-lanes gated off whole"
+                                     : "no live row had one");
                     }
                 }
         }
@@ -1232,12 +1370,30 @@ int Engine::issue_block_drafter(int step, StepOut& so) {
     RAD_TRY(rad_memcpy_async(slots_host_, r0.step_slots,
                              (int64_t)cfg_.max_seqs * (int64_t)sizeof(StepSlot), r0.ctx.stream()));
     block_rows_ = n;
+    /* --draft-confidence: the head rows of the query pass, behind the slots, then the fence
+     * conf_decide waits on. Only what the pass wrote: n sequences of `block` rows. */
+    if (conf_on_) {
+        const void* hx = r0.ctx.buf_ptr(conf_buf_);
+        const int64_t rows = std::min<int64_t>((int64_t)n * block, conf_rows_);
+        if (!hx || rows <= 0) return RAD_E_STATE;
+        conf_block_ = block;
+        RAD_TRY(rad_memcpy_async(conf_x_host_, hx, rows * conf_dim_ * (int64_t)sizeof(uint16_t),
+                                 r0.ctx.stream()));
+        RAD_TRY(rad_event_record(conf_ev_, r0.ctx.stream()));
+        conf_pending_ = true;
+    }
 
     /* --draft-depth adaptive on a block drafter (DFlash2): truncate each row's verified draft
      * count from the running draft-head confidence product before issue_ahead launches verify. */
     if (depth_cfg_.on && mtp_couple_ && !tree_) {
         const int mn = std::min(std::max(depth_cfg_.min, 1), steps);
         const int mx = std::min(depth_cfg_.max > 0 ? depth_cfg_.max : steps, steps);
+        /* min >= max: every row's cut is max whatever the states say, so issue the verify
+         * straight behind the drafter instead of waiting on the host for it. */
+        if (const int k = draft_depth_block_cut_fixed(mn, mx)) {
+            for (int i = 0; i < n; ++i) depth_of_[(size_t)i] = k;
+            return RAD_OK;
+        }
         bool any_coupled = false;
         for (int i = 0; i < n; ++i) {
             if ((couple_draw_stage_[(size_t)i].mode & 0xFFu) == 1u) {
@@ -1360,9 +1516,18 @@ int Engine::finish_block_drafter(const StepOut& so) {
         if (!r0.sampler.allows_speculation(block_row_[(size_t)i].seq)) continue;
         const uint64_t seq = block_row_[(size_t)i].seq;
         const StepSlot& S = slots_host_[block_row_[(size_t)i].card];
-        const int k_use = (depth_cfg_.on && !tree_ && (size_t)i < depth_of_.size() && depth_of_[(size_t)i] > 0)
+        /* --draft-confidence: the window conf_decide chose (0 = a plain row), the one the step issued
+         * ahead was planned with. */
+        const int k_conf = conf_on_ && (size_t)i < conf_k_.size() ? conf_k_[(size_t)i] : -1;
+        const int k_use = k_conf >= 0 ? std::min(k_conf, steps)
+                        : (depth_cfg_.on && !tree_ && (size_t)i < depth_of_.size() && depth_of_[(size_t)i] > 0)
                               ? std::min(depth_of_[(size_t)i], steps)
                               : steps;
+        /* The whole proposal and the logits it was drafted at, scored against what the sequence
+         * emits next whatever window the step took from it (Scheduler::conf_note). */
+        if (k_conf >= 0 && conf_got_[(size_t)i] > 0)
+            sched_.conf_note(seq, d, &conf_z_[(size_t)i * DraftConfSeq::kPos],
+                             std::min(steps, (int)conf_got_[(size_t)i]));
         const int rc = sched_.set_draft(seq, d, k_use, tree_ ? S.par : nullptr);
         if (mtp_couple_)
             RAD_TRY(bind_couple(seq, i, k_use, rc == RAD_OK, block_row_[(size_t)i].card));

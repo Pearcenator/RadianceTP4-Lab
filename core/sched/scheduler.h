@@ -14,6 +14,7 @@
 #pragma once
 #include "batch.h"
 #include "draft.h"
+#include "draft_conf.h"
 #include "lookup.h"
 #include "metrics.h"
 #include "ngram.h"
@@ -91,6 +92,7 @@ struct SchedReq {
      * ctx_len)), and the MTP head drafts against stale pool contents, making greedy output vary
      * per request with speculation on. */
     void drafter_reset() {
+        conf.reset();
         n_draft      = 0;
         draft_next   = 0;
         draft_suffix = false;
@@ -100,6 +102,9 @@ struct SchedReq {
         draft_lo     = 0;
         draft_hi     = 0;
     }
+
+    /* --draft-confidence (draft_conf.h): this sequence's proposals awaiting their score. */
+    DraftConfSeq conf;
 
     /* The adaptive draft window's estimate (--draft-window adaptive, draft.h). Not reset by
      * drafter_reset(): it describes the text, which preemption does not change. */
@@ -410,6 +415,24 @@ public:
      * (draft_cap): the controller's depth, or what the adaptive policy gives the sequence. */
     /* `parents`: a tree drafter's (rad_drafter_tree), node j + 1's parent node, null for a chain. */
     int      set_draft(uint64_t id, const int32_t* tokens, int n, const int32_t* parents = nullptr);
+    /* --draft-confidence (draft_conf.h; the engine's Engine::conf_decide / finish_block_drafter).
+     * conf_choose: the windows of the `n` drafting sequences `rows` of the step now in flight,
+     * chosen together against the step's measured cost; writes k_out[0, n). The rows a sequence
+     * that is not in `rows` carries are priced as plain decode rows. conf_note: a sequence's whole
+     * proposal (`np` tokens with `z[j]` the logit of draft j), called after the commit whatever
+     * window was published; it is scored against the tokens the sequence goes on to emit. */
+    struct ConfRow {
+        uint64_t     seq = 0;
+        const float* z = nullptr;
+        int          n = 0;      /* logits in z */
+        int          cap = 0;    /* the most drafts the step may verify for the sequence */
+    };
+    bool     draft_conf_on() const { return conf_on_; }
+    void     conf_choose(const ConfRow* rows, int n, int* k_out);
+    void     conf_note(uint64_t id, const int32_t* tokens, const float* z, int np);
+    /* Drafts scored so far, and the steps whose window was chosen at K (for tests and the log). */
+    int64_t  draft_conf_scored() const { std::lock_guard<std::mutex> lk(mu_); return conf_.scored(); }
+    int64_t  draft_conf_chosen(int k) const { std::lock_guard<std::mutex> lk(mu_); return conf_.chosen(k); }
 
     /* ---------------------------------------------------------- media the encoder owes
      * A request carrying media is admitted only once every item is encoded; until then it keeps
@@ -420,6 +443,8 @@ public:
     bool     encodes_pending() const;
     bool     encode_due() const;
     bool     has_running() const;
+    /* Between commits, when the arena considers lending its idle pages. */
+    bool     lone_decode() const;
     void     take_encodes(std::vector<std::shared_ptr<mm::Item>>* out);
     void     requeue_encodes(std::vector<std::shared_ptr<mm::Item>>* items);
     /* The end of the pass take_encodes began: its finished items and encoded patches are added
@@ -594,6 +619,8 @@ public:
         if (decoded <= 1 || decoded + 2 <= from) return false;
         return was_on;
     }
+    /* Null when there is nothing to build (`block_` empty) and on a step --draft-max-lanes skipped
+     * whole (block_skip_, the zero-draft path below). */
     const RadBatch* block_context(int step);
     /* The engine saved the checkpoint of `seq` at `pos` without a valid drafter window (no
      * context pass behind its step, or the drafter group's window rows were not held): do not
@@ -607,7 +634,16 @@ public:
      * mark in commit (running or not), so none outlives the step that made it. */
     bool take_ckpt_skip(uint64_t seq, int64_t pos);
     const RadBatch* block_query(int step);
+    /* After commit: move each row's filled drafter range over what its context pass wrote, or, on
+     * a step the gate skipped, invalidate it at the committed end (see block_skip_). Also clears
+     * the block snapshot and the skip marker. */
     void block_end();
+    /* Visible for tests: the block drafter's valid range [draft_lo, draft_hi) of `seq`, false when
+     * no slot holds it. */
+    bool draft_range(uint64_t seq, int64_t* lo, int64_t* hi) const;
+    /* Whether the step between block_begin() and block_end() had its context pass skipped by
+     * --draft-max-lanes (for the checkpoint warning: the two causes read differently). */
+    bool block_context_skipped() const;
 
     const StepPlan&      plan() const { return plan_; }
     const ChunkGeometry& geometry() const { return geo_; }
@@ -747,6 +783,13 @@ private:
     bool          hit_holes_draft_ = true;
     /* --draft-max-lanes: whether the last block_begin found the load above the gate (for the log). */
     bool          draft_gate_off_ = false;
+    /* --draft-max-lanes, the true zero-draft step: the last block_begin found the load above the
+     * gate on a step of decode rows only, beside a drafter whose reads are windowed, so this step
+     * runs neither pass. block_context() answers null rather than building rows, and block_end()
+     * invalidates each row's drafter range at the committed end (draft_lo = draft_hi =
+     * n_computed) rather than moving draft_hi over positions nothing wrote. Cleared by block_end()
+     * and by every block_begin that does not skip. */
+    bool          block_skip_ = false;
     /* (sequence, position) checkpoints this step saved without a valid drafter window
      * (skip_ckpt_commit): collect does not commit them. */
     std::vector<std::pair<uint64_t, int64_t>> ckpt_skip_;
@@ -1058,6 +1101,24 @@ private:
      * throughput window; metrics() decays what it reports by this. */
     std::chrono::steady_clock::time_point last_step_at_ = std::chrono::steady_clock::now();
     int64_t step_prefill_tok_ = 0, step_decode_tok_ = 0;
+    /* RADIANCE_DRAFT_TRACE: one `dt` line a decode step -- query rows, wall ms, tokens emitted and
+     * each sequence's drafted:accepted -- the per-window cost and the per-position acceptance the
+     * window decides on, measured on the live engine. */
+    bool        dtrace_on_ = false;
+    std::string dtrace_;
+    /* --draft-confidence (draft_conf.h): on when the deployment has a block drafter that proposes
+     * a chain and the folded head is given. The window is chosen by the engine before the step
+     * behind a draft is issued (conf_choose), so issue-ahead stays on. */
+    bool        conf_on_ = false;
+    DraftConf   conf_;
+    int64_t     conf_steps_ = 0;
+    /* Whether the head ran behind this step and behind the one before (DraftConf::head_on). */
+    bool        conf_head_now_ = false, conf_head_prev_ = false;
+    /* RADIANCE_DRAFT_WARM_SKIP=B,P (default 32,2): step prices skip the first B drafting steps of
+     * the process and the first P decode steps after each prefill. */
+    int64_t     conf_boot_skip_ = 32, conf_prefill_skip_ = 2, conf_since_prefill_ = 0;
+    void        conf_resolve(SchedReq& s, const Request& r);
+    std::vector<DraftConf::Row> conf_row_;   /* conf_choose's scratch */
     /* The step record, picked once at init: with --diagnose the ring is sized and record_step is
      * written into it, without it step_finished calls a no-op. One indirect call a step, no test
      * of the mode and no ring on the serving path. Callers of step_finished hold mu_. */
