@@ -67,19 +67,20 @@ Local checks for this follow-up head:
 - `python3 -B -m unittest discover -s tests -p 'test_check_radiance_*.py'` — passed.
 - `git diff --check` — clean.
 - No C++ was compiled or run on macOS and no local `build/` was created, per constraints; the new `tests/ref_test.cpp` and `libavx/avx_check_hand.cpp` cases are not compiled or run here.
-- Parent Unraid ABI 52 compile feedback reported `libr4d`, `r4d_selftest`, `libavx`, `libref`, and `core` clean, with three `arch/mistrallarge5` compile errors: `WideReadout` used before its definition, missing `Shape` in `probe_trunk`, and a const `RadBuildCtx*` passed to a non-const parameter. Fixed in this commit by moving `WideReadout` above `WideJunction`, passing `const Shape&` into `probe_trunk`, and taking `const RadBuildCtx*` there. The new head has not been compiled on the target yet.
+- Parent Unraid ABI 52 build report explicitly covers commit `54ff0146` only, not `c4ccad04` or the current head: at `54ff0146`, `libr4d`, `r4d_selftest`, `libavx`, `libref`, and `core` compiled cleanly, and three `arch/mistrallarge5` compile errors were reported (`WideReadout` used before its definition, missing `Shape` in `probe_trunk`, and const `RadBuildCtx*` passed to a non-const parameter). Because `libref`, `libavx`, and HIP changed between `54ff0146` and `c4ccad04`, that build does not validate the live-row changes. The three `mistrallarge5` errors are fixed in this head by moving `WideReadout` above `WideJunction`, passing `const Shape&` into `probe_trunk`, and taking `const RadBuildCtx*` there. No target build has run at `c4ccad04` or the current head.
+- The live-row tests in `tests/ref_test.cpp` and `libavx/avx_check_hand.cpp` were added, not run: they have not been compiled or executed here, or by the `54ff0146` build report (which predates them).
 
 Earlier verification on this branch (before the review follow-up):
 
 - Conflict-marker scan over `arch/`, `libr4d/`, `libavx/`, `libref/`, `tests/`, `abi/`, `kernelcommon/`, `docs/`, and `configs/` — none.
 - `RAD_ABI_VERSION` verified unchanged at 52; no forbidden paths (`libr4d/r4d_hc_bf16.hip`, `arch/deepseek41/`, `core/util/json.h`) modified; no `configs/nemochonk-nano-tp2-128gib.yaml`.
-- Parent early Unraid ABI 52 compile feedback on an earlier branch head: every `.hip` kernel compiled cleanly; the reported `libr4d/r4d_selftest.cpp:33454` struct semicolon is present in this branch (`};` at line 33454). The follow-up head has not been compiled on the target.
+- Parent Unraid ABI 52 build report for `54ff0146` only: every `.hip` kernel compiled cleanly; the reported `libr4d/r4d_selftest.cpp:33454` struct semicolon is present in this branch (`};` at line 33454). This report predates the `c4ccad04` live-row changes and the current head.
 
 ## PR disposition
 
-PR #9 (`http://192.168.50.196:3001/pearce/radiance-tp4-lab/pulls/9`) was reviewed and blocked at `54ff0146` for the `live` operand mismatch. This follow-up commit reconciles the implementations, shape metadata, tests, and records. No merge and no cleanup performed by the worker; target build, CTest, strict Stage 2 `radisa`, and `chain_scalar_audit` at the updated head remain parent verification.
+PR #9 (`http://192.168.50.196:3001/pearce/radiance-tp4-lab/pulls/9`) was reviewed and blocked at `54ff0146` for the `live` operand mismatch. Commits `c4ccad04` (live reconciliation, shape metadata, and added live-row tests) and `28b73c27` (`mistrallarge5` compile fixes) follow up on this branch. No merge and no cleanup performed by the worker; target build, CTest, strict Stage 2 `radisa`, and `chain_scalar_audit` at the latest head remain parent verification.
 
 ## Open questions
 
-- Parent Unraid ABI 52 build, CTest, strict Stage 2 `radisa`, and `chain_scalar_audit` at the new head are pending; the latest `mistrallarge5` compile fixes and libref/libavx/HIP changes have not been target-built yet.
+- Parent Unraid ABI 52 build at the latest head is pending; the `54ff0146` report predates the live-row libref/libavx/HIP changes and does not confirm them. CTest, strict Stage 2 `radisa`, and `chain_scalar_audit` at the latest head are also pending, and the added live-row tests have not been compiled or run.
 - Confirm the merged `can_overlap()` gating still exercises `v2.11.0`'s TP2 dual-lane overlap path where expected, now that local `op_add` combine is declared for the four-rank fused-junction case.

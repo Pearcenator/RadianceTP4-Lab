@@ -19,14 +19,15 @@ PR #9.
 
 ## Recommendations
 
-- Run the target CTest build at the updated head before merging: this follow-up changed libref, libavx, HIP validation, shape metadata, and added tests, and those C++ checks have not run on the target yet.
+- Run the target CTest build at the latest PR head before merging: the live-row changes to libref, libavx, HIP validation, and shape metadata, plus the added tests, have not been compiled or run on the target. The only reported Unraid ABI 52 build is for `54ff0146`, which predates those changes.
 - Keep the TP4 presets as the supported NemoChonk layout. If someone wants TP1/TP2, treat it as community best-effort rather than adding a shipped preset without a validated four-rank layout.
 
 ## Limits and risks
 
 - Observed locally in this follow-up: YAML validation and the Python config-check unittest suite, plus `git diff --check`. No C++ was compiled or run on macOS, and no local `build/` was created, per the job constraints.
-- Observed from the parent's target build at the previous head: every `.hip` kernel compiled cleanly, and `libr4d`, `r4d_selftest`, `libavx`, `libref`, and `core` compiled cleanly. The `mistrallarge5` compile errors it reported (declaration order of `WideReadout`, missing shape argument to `probe_trunk`, and const context mismatch) are fixed in this commit, but no target build has run at this head yet. Not verified at this head: Unraid ABI 52 compilation, CTest, strict Stage 2 `radisa`, and `chain_scalar_audit`.
-- The `live` cap contract is implemented as `min(rows, max(*live, 0))`, so zero or negative writes no rows and values above the row count process every row. Absent `live` (shorter operand list or null tensor) processes every row. This is tested in libref and AVX; target device execution is still to be run by the parent.
+- Observed from the parent's Unraid ABI 52 build report for `54ff0146` only (not `c4ccad04` or the current head): every `.hip` kernel compiled cleanly, and `libr4d`, `r4d_selftest`, `libavx`, `libref`, and `core` compiled cleanly. That report also listed three `mistrallarge5` compile errors (declaration order of `WideReadout`, missing shape argument to `probe_trunk`, and const context mismatch), fixed in `28b73c27`. Because `libref`, `libavx`, and HIP changed after `54ff0146`, that report does not validate the live-row changes.
+- The live-row tests in `tests/ref_test.cpp` and `libavx/avx_check_hand.cpp` were added, not run: they have not been compiled or executed locally or by the `54ff0146` build report. Not verified at the current head: Unraid ABI 52 compilation, CTest, strict Stage 2 `radisa`, and `chain_scalar_audit`.
+- The `live` cap contract is implemented as `min(rows, max(*live, 0))`, so zero or negative writes no rows and values above the row count process every row. Absent `live` (shorter operand list or null tensor) processes every row. Coverage for this was added in libref and AVX, but those cases have not been compiled or run yet, and target device execution is still to be run by the parent.
 - Group-128 HIP launches keep the existing optimized V8 path when `live` is absent; group-128 with `live` and all group-256 launches use the wave-per-group kernel. The `v2.11.0` two-rank wide-residual path and ABI version 52 are unchanged.
 
 ## Where to look
