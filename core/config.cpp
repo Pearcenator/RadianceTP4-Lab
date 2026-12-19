@@ -1061,6 +1061,28 @@ const std::vector<ConfigOpt>& config_opts() {
                 "                                    at load), so a demotion is a copyless drop with no device-\n"
                 "                                    to-host traffic. The host pool must hold the whole expert\n"
                 "                                    plane. Off by default (classic overflow pool)", &Config::copyless_residents),
+        opt_int_z("--place-shadow-slots", "N",
+                "slab slots a slab class holds back for in-flight promotions, out of\n"
+                "                                    the weights budget (32 when unset). Fewer leaves more of it to\n"
+                "                                    resident experts and gives the swaps less room to land in;\n"
+                "                                    placement only, output is unchanged",
+                &Config::place_shadow_slots, 0, 32, "0 (32)"),
+        opt_int("--place-turnover-floor", "N",
+                "lent slots a slab class keeps free while swaps are quiet (32 when unset;\n"
+                "                                    -1 keeps that). A starved promotion still takes the full count\n"
+                "                                    back, so fewer fills more of the loan with resident experts\n"
+                "                                    and costs the first burst of swaps a step. Placement only",
+                &Config::place_turnover_floor, -1, 1 << 20,
+                [](const Config& c) { return c.place_turnover_floor < 0 ? std::string("-1 (32)")
+                                                                          : num_s(c.place_turnover_floor); }),
+        opt_flag("--expert-fast-adapt",
+                 "use short routing history and scaled shadow caps for expert placement\n"
+                 "                                    (no disk tier). Use a decode profile to seed the history.\n"
+                 "                                    Off by default", &Config::expert_fast_adapt),
+        opt_flag("--expert-early-promote",
+                 "run the placement tick before the next pipelined decode\n"
+                 "                                    on one sequence. Adds a host wait. Off by default",
+                 &Config::expert_early_promote),
         opt_int("--checkpoint-interval", "N", "linear-attention state checkpoint interval, in tokens",
                 &Config::checkpoint_interval, 0, INT64_MAX),
         opt_int("--prefill-span", "N",
@@ -1090,6 +1112,10 @@ const std::vector<ConfigOpt>& config_opts() {
                 "                                    runs to the prompt's end, one step fewer, and a next turn\n"
                 "                                    resumes up to an interval earlier",
                 &Config::prefill_tail_snapshot, "on", "off"),
+        opt_flag("--prefill-tail-64",
+                 "leave 64 to 79 trailing tokens after a linear checkpoint\n"
+                 "                                    on 16-token nearest-resume grids. May add one prefill\n"
+                 "                                    step. Off by default", &Config::prefill_tail_64),
         opt_bool("--prefill-span-first", "MODE",
                 "off (default) | on -- whether a lone prefill may span from\n"
                 "                                    its first token; on: the first interval rides the span (its\n"
@@ -1178,6 +1204,14 @@ const std::vector<ConfigOpt>& config_opts() {
                     return true;
                 },
                 [](const Config& c) { return std::string(draft_window_name(c.draft_window)); }),
+        opt_str("--draft-confidence", "FILE",
+                "a block drafter's folded confidence head (DeepSeek-V4.1's DSpark;\n"
+                "                                    scripts/make-dspark-conf.py): each step verifies the 0 .. N\n"
+                "                                    drafts the head's calibrated logits say pay, the window with the\n"
+                "                                    most expected tokens a millisecond at the measured step times.\n"
+                "                                    Every emitted token is the target's own. Serve it without\n"
+                "                                    --draft-window adaptive and --draft-depth adaptive (default off)",
+                &Config::draft_conf_file, "off"),
         opt_auto("--draft-short-from", "N",
                 "a block drafter that also serves a shorter block runs it\n"
                 "from N decoding sequences on (0 never): the long block pays\n"
@@ -2094,6 +2128,19 @@ int config_parse(int argc, char** argv, Config* c) {
         RAD_ERR("--prefill-span-min is the shortest prompt a span is taken for and needs "
                 "--prefill-span above 1");
         return RAD_E_INVAL;
+    }
+    if (c->draft_conf_file == "off") c->draft_conf_file.clear();   /* the shown default */
+    if (!c->draft_conf_file.empty()) {
+        if (c->draft_window == DraftWindow::Adaptive) {
+            RAD_ERR("--draft-confidence and --draft-window adaptive both choose the window; serve one "
+                    "of them");
+            return RAD_E_INVAL;
+        }
+        if (c->draft_depth_adaptive) {
+            RAD_ERR("--draft-confidence and --draft-depth adaptive both choose the chain's depth; "
+                    "serve one of them");
+            return RAD_E_INVAL;
+        }
     }
     if (c->draft_depth_adaptive) {
         if (c->given.count("--draft-coupling") && !c->draft_coupling) {

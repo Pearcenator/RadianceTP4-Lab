@@ -4,6 +4,7 @@
  */
 #include "engine_priv.h"
 #include "place/expert_memory.h"
+#include "place/early_tiering.h"
 #include "gen/driver.h"
 #include "gen/audio_driver.h"
 #include "gen/video_driver.h"
@@ -718,7 +719,7 @@ int64_t Engine::xflex_give(int64_t bytes) {
  * left fewer pages on one rank than the fleet's conservative maximum reports. Never skip those
  * pages just because another rank still has them. A failed grow keeps its partial backing
  * charged and its old loans unchanged; rolling back the whole range could unmap live experts. */
-int Engine::xflex_grow_to(int64_t bytes, ExpertMemoryOps& memory) {
+int Engine::xflex_grow_to(int64_t bytes, ExpertMemoryOps& memory, const std::vector<int>& cards) {
     if (bytes <= 0 || memory.rank_count() != ranks_.size()) return RAD_E_INVAL;
     int64_t missing = 0;
     for (size_t rank = 0; rank < ranks_.size(); ++rank) {
@@ -727,12 +728,12 @@ int Engine::xflex_grow_to(int64_t bytes, ExpertMemoryOps& memory) {
         missing = std::max(missing, bytes - range.committed_bytes(range.size() - bytes, bytes));
     }
     const bool granted = missing > 0;
-    if (granted && !broker_->flex_grow(rank_devices(), missing)) return RAD_E_FULL;
+    if (granted && !broker_->flex_grow(cards, missing)) return RAD_E_FULL;
     struct Reservation {
         VramBroker* broker;
         ~Reservation() { if (broker) broker->flex_done(); }
     } reservation{granted ? broker_ : nullptr};
-    TpCardPause pause(rank_devices());
+    TpCardPause pause(cards);
     for (size_t rank = 0; rank < ranks_.size(); ++rank) {
         int status = memory.select(rank);
         if (status >= 0) {
@@ -775,14 +776,13 @@ int Engine::xflex_grow_to(int64_t bytes, ExpertMemoryOps& memory) {
 }
 
 /* Every tenth of a second on the step loop. While recently busy, or restoring backing a
- * peer's recall removed, the slab grows a GiB at a time into memory the fleet says no model
+ * peer's recall removed, the slab grows by up to a GiB into memory the fleet says no model
  * holds. Idle restoration stops at its previous watermark and never advertises eviction demand.
- * The slab grows
- * again only once the units fill what it already has, leaving no more than the turnover slots and
+ * The slab grows again only once the units fill what it already has, leaving no more than the turnover slots and
  * half a step empty (an empty slot is VRAM nothing uses). A refusal is remembered, so the fleet
  * can make room for it (expert_flex_wanted), and asked again a second later; a backing that fails
  * waits five seconds. */
-void Engine::xflex_tick(bool busy) {
+void Engine::xflex_tick(bool busy, const std::vector<int>& cards) {
     if (xflex_cap_ <= 0 || !broker_) return;
     const uint64_t now = rad_mono_ns();
     if (busy) xflex_busy_ns_ = now;
@@ -806,10 +806,22 @@ void Engine::xflex_tick(bool busy) {
     if (now < xflex_retry_ns_ || (idle_restore && !xflex_restore_.ready(now))) return;
     const Mover& m0 = ranks_[0]->mover;
     const int64_t g = std::max<int64_t>(VMem::granularity(), 1);
-    const int64_t step = std::min<int64_t>(((int64_t)1 << 30) / g * g, limit - usable);
-    /* Still filling: what the loans offer and no unit holds, past the slots kept free for swaps. */
-    const int64_t kept = m0.turnover_bytes();
-    if (usable == cur && m0.flex_offered_bytes() - m0.flex_used_bytes() > kept + step / 2) return;
+    int64_t step = std::min<int64_t>(((int64_t)1 << 30) / g * g, limit - usable);
+    if (usable == cur) {
+        const int64_t spare = m0.flex_offered_bytes() - m0.flex_used_bytes() - m0.turnover_bytes();
+        if (spare > step / 2) return;
+        /* Fit the tail of the tightest card without remapping for every spare page. Only
+         * size ordinary growth here: a repair can need fewer pages than its loan delta.
+         * Room is a hint; flex_grow still reserves the exact bytes across all ranks. */
+        const int64_t chunk = align_up(int64_t{128} << 20, g);
+        if (step > chunk) {
+            const int64_t room = broker_->flex_room(cards);
+            if (room < step) {
+                step = room / chunk * chunk;
+                if (step > 0 && spare > step / 2) return;
+            }
+        }
+    }
     struct RankMemory final : ExpertMemoryOps {
         std::vector<std::unique_ptr<Rank>>& ranks;
         explicit RankMemory(std::vector<std::unique_ptr<Rank>>& r) : ranks(r) {}
@@ -818,7 +830,7 @@ void Engine::xflex_tick(bool busy) {
         int select(size_t rank) override { return rad_dev_set(ranks[rank]->device); }
     } memory(ranks_);
     const int64_t to = usable + step;
-    const int status = xflex_grow_to(to, memory);
+    const int status = step > 0 ? xflex_grow_to(to, memory, cards) : RAD_E_FULL;
     (void)rad_dev_set(ranks_[0]->device);
     if (status < 0) {
         if (status == RAD_E_FULL) {
@@ -1552,6 +1564,7 @@ void Engine::xstats_close() {
 
 /* ------------------------------------------------------------------ the rank thread */
 void Engine::rank_loop(int index) {
+    EarlyTiering tiering;
     Rank& r = *ranks_[(size_t)index];
     if (r.ctx.bind_thread() < 0) {
         RAD_ERR("rank %d: could not bind its device", index);
@@ -1574,11 +1587,21 @@ void Engine::rank_loop(int index) {
                 continue;
             }
             b = mine;
-            const int what = issue_what_.load(std::memory_order_acquire);
+            const int release = issue_what_.load(std::memory_order_acquire);
+            const bool early = release == kIssueEarlyModel;
+            const int what = early ? kIssueModel : release;
+            const bool paired = tiering.take(b->step, what == kIssueSampler);
             /* --expert-stats files each pass's step kind for the drain, which reads it a step or
              * more later. An encoder pass is not a step of the token stream. */
             if (xstats_ && what != kIssueSampler && b->enc == 0)
                 if (XsTally* xs = xstats_->tally(index)) xs->issued(*b);
+            if (early) {
+                /* Before Ctx takes the residency snapshot. Every previous pass has
+                 * returned from run_step and closed its staging pass. Each rank still
+                 * retires only its own completed DMA and keeps its acquire waits. */
+                tiering_dispatch(r, b->step);
+                tiering.arm(b->step);
+            }
             if (what != kIssueSampler && r.ctx.xp_on()) {
                 const uint64_t ep = r.mover.pool_ranges_epoch();
                 if (ep != r.xp_pool_epoch) {
@@ -1616,7 +1639,7 @@ void Engine::rank_loop(int index) {
                 }
             }
             /* Behind the pass, once a step: see tiering_dispatch. */
-            if (s >= 0 && b->draft_pass == 0 && what != kIssueModel)
+            if (s >= 0 && b->draft_pass == 0 && what != kIssueModel && !paired)
                 tiering_dispatch(r, b->step);
 
         }
@@ -1694,7 +1717,9 @@ int Engine::issue_ahead(const RadBatch** out) {
          * every row ran. */
         sched_.expect_draft(serial_row_[(size_t)i].seq, depth_row_nodes(i));
     for (int i = 0; i < block_rows_; ++i) {
-        const int k_exp = (depth_cfg_.on && !tree_ && (size_t)i < depth_of_.size() && depth_of_[(size_t)i] > 0)
+        const int k_conf = conf_on_ && (size_t)i < conf_k_.size() ? conf_k_[(size_t)i] : -1;
+        const int k_exp = k_conf >= 0 ? std::min(k_conf, block_steps_)
+                        : (depth_cfg_.on && !tree_ && (size_t)i < depth_of_.size() && depth_of_[(size_t)i] > 0)
                               ? std::min(depth_of_[(size_t)i], block_steps_)
                               : block_steps_;
         sched_.expect_draft(block_row_[(size_t)i].seq, k_exp);
@@ -1705,7 +1730,18 @@ int Engine::issue_ahead(const RadBatch** out) {
      * and drafts. */
     RAD_TRY(advance_all(ADV_TRUNK, 0, false));
     RAD_TRY(prepare_release(nb));
-    issue_what_.store(kIssueModel, std::memory_order_release);
+    /* All ranks are parked, and mark_step_end has enqueued the prior step's
+     * final event. Give in-flight copies time to land before the next model
+     * snapshot. This host wait is a pacing decision. Only Mover::retire can
+     * establish that a particular copy is ready on a particular rank. */
+    const bool early = cfg_.expert_early_promote && !embedding_ &&
+        EarlyTiering::eligible(*nb, cfg_.tp) &&
+        std::all_of(ranks_.begin(), ranks_.end(), [](const auto& rank) {
+            return EarlyTiering::ready((int)rank->program.meta.n_layers, rank->ctx.n_route_layers(),
+                                       rank->heat.enabled(), rank->mover.dma_active());
+        });
+    if (early) RAD_TRY(rad_event_sync(step_end_));
+    issue_what_.store(early ? kIssueEarlyModel : kIssueModel, std::memory_order_release);
     step_batch_.store(nb, std::memory_order_release);
     barrier_->arrive_and_wait();
     barrier_->arrive_and_wait();
@@ -1890,7 +1926,7 @@ int Engine::step_loop() {
             }
             expire_tick(rad_mono_ns());
             loan_tick(/*idle=*/true);
-            xflex_tick(/*busy=*/false);
+            xflex_tick(/*busy=*/false, tp_cards);
             /* A request (or a cancel, a park, a quiet call) wakes the wait at once; otherwise it
              * lengthens, up to 20 ms, which the periodic idle work above tolerates. Polling at
              * 1 ms woke an idle engine a thousand times a second. */
@@ -2138,6 +2174,11 @@ int Engine::step_loop() {
         if (st < 0) return fail_loop(st);
         st = mark_step_end(b, so);
         if (st < 0) return fail_loop(st);
+        /* --draft-confidence: every drafting row's window, from the query pass's head rows, before
+         * the step behind the draft is issued. Also when that step is not issued ahead: the
+         * calibration needs the logits whatever the window did. */
+        st = conf_decide();
+        if (st < 0) return fail_loop(st);
         /* Then the next step's forward pass, before this step is read back. Its rows continue from
          * the card's acceptance and verify the new drafts; its sampler waits for this step's
          * commit. The card runs straight on while the host waits, commits and stages.
@@ -2313,7 +2354,7 @@ int Engine::step_loop() {
                 }
                 tp_lock.reset();
             }
-            xflex_tick(/*busy=*/true);
+            xflex_tick(/*busy=*/true, tp_cards);
         }
         const uint64_t now = rad_mono_ns();
         arena_tick(now);
@@ -3532,7 +3573,16 @@ int Engine::arena_level(int64_t rows) const { return arena_level_for(arena_rows_
  * step's size. */
 void Engine::arena_tick(uint64_t now_ns) {
     if (arena_rows_.size() <= 1) return;
-    if (arena_last_ < arena_floor_ && now_ns - arena_floor_ns_ > 2000000000ull) {
+    /* With a single decoder, lend idle pages sooner to rebuild its expert set.
+     * This runs after commit, so use the live queues, never the previous plan.
+     * A new arrival still reclaims its pages synchronously in arena_step. */
+    const uint64_t elapsed = now_ns - arena_floor_ns_;
+    if (arena_last_ < arena_floor_ &&
+        (elapsed > 2000000000ull ||
+         (cfg_.expert_fast_adapt && arena_last_ <= 256 && elapsed > 160000000ull &&
+          std::all_of(ranks_.begin(), ranks_.end(), [](const auto& rank) {
+              return rank->plan.adapt_trunk_layers > 0;
+          }) && sched_.lone_decode()))) {
         arena_floor_ = arena_last_;
         arena_floor_ns_ = now_ns;
     }
