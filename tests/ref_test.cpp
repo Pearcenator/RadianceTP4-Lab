@@ -3494,7 +3494,7 @@ TEST(op_vocabulary) {
         /* Raon-1's multi-stream residual (Raon_mHC). */
         "raon_mhc_route", "raon_mhc_agg", "raon_mhc_mix",
         /* NemoChonk's wide residual: the read port and the write port with retention. */
-        "wres_read", "wres_write",
+        "wres_read", "wres_write", "wres_write_read_rmsnorm",
         /* Fused NemoChonk quantisation ops. */
         "relu2_clamped_quant_fp8", "relu2_clamped_had_quant_i8g",
         "wres_read_had_quant_i8g", "gdp_gate_norm_had_quant_i8g",
@@ -5405,6 +5405,87 @@ TEST(op_wres) {
              RAD_E_INVAL);
 }
 
+/* wres_write_read_rmsnorm against the chain it fuses -- wres_write, then a port at a time
+ * wres_read and rmsnorm -- in bf16, with and without the write, one port and two: the streams
+ * byte-identical, every output within one bf16 ulp (the one allowed difference is the order of
+ * the norm's sum of squares), and nearly all of them identical. */
+TEST(op_wres_junction) {
+    const int64_t M = 3, n = 3001, s = 3, hn = s * n;
+    const double mf = 0.1, eps = 1e-5;
+    uint32_t seed = 77;
+    auto draw = [&](int64_t k, float sc) {
+        std::vector<float> v((size_t)k);
+        for (auto& x : v) x = sc * ((float)(lcg32(seed) % 20001) / 10000.0f - 1.0f);
+        return v;
+    };
+    const std::vector<float> st = draw(M * hn, 4.0f), uv = draw(M * n, 2.0f), u2v = draw(M * n, 2.0f);
+    const std::vector<float> g0 = draw(n, 1.5f), g1 = draw(n, 1.5f);
+    const std::vector<float> wl = { -1.1f, 0.2f, 0.9f }, ql = { 2.5f, 1.2f, -0.1f },
+                             r0 = { 9.0f, -1.3f, 0.4f }, r1 = { -0.4f, 0.4f, 1.2f };
+    auto ord = [](float f) {
+        const uint16_t h = f32_to_bf16(f);
+        return (h & 0x8000u) ? -(int64_t)(h & 0x7fffu) : (int64_t)h;
+    };
+    for (int write = 0; write < 2; ++write)
+        for (int ports = 1; ports <= 2; ++ports) {
+            T S1(RAD_BF16, { M, hn }), S2(RAD_BF16, { M, hn });
+            S1.f(st); S2.f(st);
+            T U(RAD_BF16, { M, n }), U2(RAD_BF16, { M, n });
+            U.f(uv); U2.f(u2v);
+            T W(RAD_F32, { s }), Q(RAD_F32, { s }), R0(RAD_F32, { s }), R1(RAD_F32, { s });
+            W.f(wl); Q.f(ql); R0.f(r0); R1.f(r1);
+            T G0(RAD_F32, { n }), G1(RAD_F32, { n });
+            G0.f(g0); G1.f(g1);
+            T RD(RAD_BF16, { M, n }), YA0(RAD_BF16, { M, n }), YA1(RAD_BF16, { M, n });
+            T YB0(RAD_BF16, { M, n }), YB1(RAD_BF16, { M, n });
+            /* The chain. */
+            if (write)
+                CHECK_OK(run("wres_write", A().t(U).t(U2).t(W).t(Q).t(S1).i("M", M).i("n", n)
+                                               .i("streams", s).d("max_forget", mf)
+                                               .s("dtype", "bf16")));
+            for (int p = 0; p < ports; ++p) {
+                CHECK_OK(run("wres_read", A().t(S1).t(p ? R1 : R0).t(RD).i("M", M).i("n", n)
+                                              .i("streams", s).s("dtype", "bf16")));
+                CHECK_OK(run("rmsnorm", A().t(RD).t(p ? G1 : G0).t(p ? YA1 : YA0).i("M", M)
+                                            .i("n", n).d("eps", eps).d("wadd", 0.0)
+                                            .s("dtype", "bf16")));
+            }
+            /* The junction. */
+            A a;
+            if (write) a.t(U).t(U2).t(W).t(Q);
+            else       a.tnull().tnull().tnull().tnull();
+            a.t(S2).t(R0).t(G0).t(YB0);
+            if (ports == 2) a.t(R1).t(G1).t(YB1);
+            a.i("M", M).i("n", n).i("streams", s).d("eps", eps).s("dtype", "bf16");
+            if (write) a.d("max_forget", mf);
+            CHECK_OK(run("wres_write_read_rmsnorm", a));
+            int64_t sdiff = 0, ydiff = 0, worst = 0;
+            for (int64_t i = 0; i < M * hn; ++i) sdiff += S1.at(i) != S2.at(i);
+            for (int p = 0; p < ports; ++p)
+                for (int64_t i = 0; i < M * n; ++i) {
+                    const int64_t d = std::llabs(ord((p ? YA1 : YA0).at(i)) - ord((p ? YB1 : YB0).at(i)));
+                    ydiff += d != 0;
+                    worst = std::max(worst, d);
+                }
+            CHECK_EQ(sdiff, 0);
+            CHECK(worst <= 1);
+            CHECK(ydiff * 100 <= M * n * ports);
+        }
+    /* Refusals: a write missing a logit, a second port missing its gain. */
+    {
+        T S(RAD_BF16, { 1, 3 * 8 }), U(RAD_BF16, { 1, 8 }), W(RAD_F32, { 3 }), R(RAD_F32, { 3 });
+        T G(RAD_F32, { 8 }), Y(RAD_BF16, { 1, 8 }), Y2(RAD_BF16, { 1, 8 });
+        CHECK_EQ(run("wres_write_read_rmsnorm",
+                     A().t(U).tnull().t(W).tnull().t(S).t(R).t(G).t(Y).i("M", 1).i("n", 8)
+                        .i("streams", 3).d("eps", 1e-5).d("max_forget", 0.1).s("dtype", "bf16")),
+                 RAD_E_INVAL);
+        CHECK_EQ(run("wres_write_read_rmsnorm",
+                     A().tnull().tnull().tnull().tnull().t(S).t(R).t(G).t(Y).t(R).tnull().t(Y2)
+                        .i("M", 1).i("n", 8).i("streams", 3).d("eps", 1e-5).s("dtype", "bf16")),
+                 RAD_E_INVAL);
+    }
+}
+
 /* Gemma's gated FFN, on paper: silu_mul's fused layout (gate the first half, up the second) but the
  * gate runs the tanh GELU, not silu. gelu_tanh matches the gemm_nt_bias tanh epilogue and differs
  * from the unary `gelu` (exact erf); the check at 1.0 pins that difference: erf gelu(1) is
@@ -7236,6 +7317,146 @@ TEST(op_gemm_nt_q_relu2_had_i8g_is_the_pair) {
         CHECK_EQ(bad_s, (int64_t)0);
         CHECK_EQ(bad_y, (int64_t)0);
     }
+}
+
+/* relu2_clamped_had_quant_i8g's optional live operand caps the active rows: absent (a shorter
+ * operand list or a null tensor) writes every row; a present live [1] i32 writes
+ * min(rows, max(*live, 0)) rows for both group 128 and group 256, leaving q, scale and optional
+ * out_bf16 rows at or past the cap untouched. Malformed live dtype/shape is refused before any
+ * write. */
+TEST(op_relu2_clamped_had_quant_i8g_live_caps_rows_for_both_groups) {
+    const int64_t M = 3;
+    for (const int64_t g : { 128, 256 }) {
+        const int64_t n = 512, ngrp = n / g;
+        uint32_t rs = 0x9e3779b9u ^ (uint32_t)g;
+        T x(RAD_BF16, { M, n });
+        for (int64_t i = 0; i < M * n; ++i) {
+            rs = rs * 1664525u + 1013904223u;
+            const float v = (float)((int32_t)((rs >> 12) & 0x3ffu) - 512) / 64.0f;
+            st_dt(RAD_BF16, x.t.data, i, v);
+        }
+        const int64_t qbytes = M * n, sbytes = M * ngrp * 4, ybytes = M * n * 2;
+
+        /* Absent live: a 4-operand call and a 5-operand call with a null live tensor agree and
+         * write every row. */
+        T q_ref(RAD_I8, { M, n }), s_ref(RAD_F32, { M, ngrp }), y_ref(RAD_BF16, { M, n });
+        CHECK_OK(run("relu2_clamped_had_quant_i8g",
+                     A().t(x).t(q_ref).t(s_ref).t(y_ref)
+                         .i("M", M).i("n", n).d("limit", 16.0).i("round", 0).i("group", g)
+                         .s("dtype", "bf16")));
+
+        T q_null(RAD_I8, { M, n }), s_null(RAD_F32, { M, ngrp }), y_null(RAD_BF16, { M, n });
+        CHECK_OK(run("relu2_clamped_had_quant_i8g",
+                     A().t(x).t(q_null).t(s_null).t(y_null).tnull()
+                         .i("M", M).i("n", n).d("limit", 16.0).i("round", 0).i("group", g)
+                         .s("dtype", "bf16")));
+        CHECK(std::memcmp(q_ref.t.data, q_null.t.data, (size_t)qbytes) == 0);
+        CHECK(std::memcmp(s_ref.t.data, s_null.t.data, (size_t)sbytes) == 0);
+        CHECK(std::memcmp(y_ref.t.data, y_null.t.data, (size_t)ybytes) == 0);
+
+        /* live=1: row 0 matches the uncapped result; rows 1..M-1 keep their sentinels. */
+        T q(RAD_I8, { M, n }), s(RAD_F32, { M, ngrp }), y(RAD_BF16, { M, n });
+        std::fill(q.mem.begin(), q.mem.end(), (uint8_t)0x5A);
+        std::fill(s.mem.begin(), s.mem.end(), (uint8_t)0x5A);
+        std::fill(y.mem.begin(), y.mem.end(), (uint8_t)0x5A);
+        T live1(RAD_I32, { 1 }); live1.n({ 1 });
+        CHECK_OK(run("relu2_clamped_had_quant_i8g",
+                     A().t(x).t(q).t(s).t(y).t(live1)
+                         .i("M", M).i("n", n).d("limit", 16.0).i("round", 0).i("group", g)
+                         .s("dtype", "bf16")));
+        CHECK(std::memcmp(q.t.data, q_ref.t.data, (size_t)n) == 0);
+        CHECK(std::memcmp(s.t.data, s_ref.t.data, (size_t)(ngrp * 4)) == 0);
+        CHECK(std::memcmp(y.t.data, y_ref.t.data, (size_t)(n * 2)) == 0);
+        for (int64_t i = n; i < qbytes; ++i) CHECK_EQ(q.mem[(size_t)i], (uint8_t)0x5A);
+        for (int64_t i = ngrp * 4; i < sbytes; ++i) CHECK_EQ(s.mem[(size_t)i], (uint8_t)0x5A);
+        for (int64_t i = n * 2; i < ybytes; ++i) CHECK_EQ(y.mem[(size_t)i], (uint8_t)0x5A);
+
+        /* Optional out_bf16 absent: q and scale still cap at row 0 and leave rows 1+ untouched. */
+        T q_no_y(RAD_I8, { M, n }), s_no_y(RAD_F32, { M, ngrp });
+        std::fill(q_no_y.mem.begin(), q_no_y.mem.end(), (uint8_t)0x5A);
+        std::fill(s_no_y.mem.begin(), s_no_y.mem.end(), (uint8_t)0x5A);
+        CHECK_OK(run("relu2_clamped_had_quant_i8g",
+                     A().t(x).t(q_no_y).t(s_no_y).tnull().t(live1)
+                         .i("M", M).i("n", n).d("limit", 16.0).i("round", 0).i("group", g)
+                         .s("dtype", "bf16")));
+        CHECK(std::memcmp(q_no_y.t.data, q_ref.t.data, (size_t)n) == 0);
+        CHECK(std::memcmp(s_no_y.t.data, s_ref.t.data, (size_t)(ngrp * 4)) == 0);
+        for (int64_t i = n; i < qbytes; ++i) CHECK_EQ(q_no_y.mem[(size_t)i], (uint8_t)0x5A);
+        for (int64_t i = ngrp * 4; i < sbytes; ++i) CHECK_EQ(s_no_y.mem[(size_t)i], (uint8_t)0x5A);
+
+        /* Zero and negative live clamp to no rows, leaving every output byte untouched. */
+        for (int v = 0; v >= -3; v -= 3) {
+            T qz(RAD_I8, { M, n }), sz(RAD_F32, { M, ngrp }), yz(RAD_BF16, { M, n });
+            std::fill(qz.mem.begin(), qz.mem.end(), (uint8_t)0x5A);
+            std::fill(sz.mem.begin(), sz.mem.end(), (uint8_t)0x5A);
+            std::fill(yz.mem.begin(), yz.mem.end(), (uint8_t)0x5A);
+            T live(RAD_I32, { 1 }); live.n({ v });
+            CHECK_OK(run("relu2_clamped_had_quant_i8g",
+                         A().t(x).t(qz).t(sz).t(yz).t(live)
+                             .i("M", M).i("n", n).d("limit", 16.0).i("round", 0).i("group", g)
+                             .s("dtype", "bf16")));
+            for (int64_t i = 0; i < qbytes; ++i) CHECK_EQ(qz.mem[(size_t)i], (uint8_t)0x5A);
+            for (int64_t i = 0; i < sbytes; ++i) CHECK_EQ(sz.mem[(size_t)i], (uint8_t)0x5A);
+            for (int64_t i = 0; i < ybytes; ++i) CHECK_EQ(yz.mem[(size_t)i], (uint8_t)0x5A);
+        }
+
+        /* A live cap past M processes every row, matching the absent result. */
+        for (int64_t cap : { M, M + 7 }) {
+            T qb(RAD_I8, { M, n }), sb(RAD_F32, { M, ngrp }), yb(RAD_BF16, { M, n });
+            T live(RAD_I32, { 1 }); live.n({ cap });
+            CHECK_OK(run("relu2_clamped_had_quant_i8g",
+                         A().t(x).t(qb).t(sb).t(yb).t(live)
+                             .i("M", M).i("n", n).d("limit", 16.0).i("round", 0).i("group", g)
+                             .s("dtype", "bf16")));
+            CHECK(std::memcmp(qb.t.data, q_ref.t.data, (size_t)qbytes) == 0);
+            CHECK(std::memcmp(sb.t.data, s_ref.t.data, (size_t)sbytes) == 0);
+            CHECK(std::memcmp(yb.t.data, y_ref.t.data, (size_t)ybytes) == 0);
+        }
+
+        /* Malformed live dtype and empty shape are refused before any write. */
+        T qbad(RAD_I8, { M, n }), sbad(RAD_F32, { M, ngrp }), ybad(RAD_BF16, { M, n });
+        std::fill(qbad.mem.begin(), qbad.mem.end(), (uint8_t)0x5A);
+        std::fill(sbad.mem.begin(), sbad.mem.end(), (uint8_t)0x5A);
+        std::fill(ybad.mem.begin(), ybad.mem.end(), (uint8_t)0x5A);
+        T live_f32(RAD_F32, { 1 }); live_f32.f({ 1.0f });
+        CHECK_EQ(run("relu2_clamped_had_quant_i8g",
+                     A().t(x).t(qbad).t(sbad).t(ybad).t(live_f32)
+                         .i("M", M).i("n", n).d("limit", 16.0).i("round", 0).i("group", g)
+                         .s("dtype", "bf16")),
+                 RAD_E_DTYPE);
+        for (int64_t i = 0; i < qbytes; ++i) CHECK_EQ(qbad.mem[(size_t)i], (uint8_t)0x5A);
+        for (int64_t i = 0; i < sbytes; ++i) CHECK_EQ(sbad.mem[(size_t)i], (uint8_t)0x5A);
+        for (int64_t i = 0; i < ybytes; ++i) CHECK_EQ(ybad.mem[(size_t)i], (uint8_t)0x5A);
+        T live_empty(RAD_I32, { 1 }); live_empty.t.shape[0] = 0;
+        CHECK_EQ(run("relu2_clamped_had_quant_i8g",
+                     A().t(x).t(qbad).t(sbad).t(ybad).t(live_empty)
+                         .i("M", M).i("n", n).d("limit", 16.0).i("round", 0).i("group", g)
+                         .s("dtype", "bf16")),
+                 RAD_E_SHAPE);
+        for (int64_t i = 0; i < qbytes; ++i) CHECK_EQ(qbad.mem[(size_t)i], (uint8_t)0x5A);
+        for (int64_t i = 0; i < sbytes; ++i) CHECK_EQ(sbad.mem[(size_t)i], (uint8_t)0x5A);
+        for (int64_t i = 0; i < ybytes; ++i) CHECK_EQ(ybad.mem[(size_t)i], (uint8_t)0x5A);
+    }
+}
+
+/* Its cold description carries one entry per schema operand: five, with the optional live cap
+ * marked absent so a tool binds it as a null tensor. */
+TEST(op_relu2_clamped_had_quant_i8g_describes_optional_live) {
+    const RadKernelInfo* k = kern("relu2_clamped_had_quant_i8g");
+    REQUIRE(k != nullptr && k->opd_shape != nullptr);
+    A pa; pa.i("M", 3).i("n", 512).i("group", 256).s("dtype", "bf16");
+    const RadArgs* r = pa.get();
+    RadOpdDesc d[5]{};
+    for (int i = 0; i < 5; ++i) REQUIRE_EQ(k->opd_shape(r->p, r->n_p, i, &d[i]), RAD_OK);
+    CHECK_EQ(d[0].dtype, (uint32_t)RAD_BF16);
+    CHECK_EQ(d[1].dtype, (uint32_t)RAD_I8);
+    CHECK_EQ(d[2].dtype, (uint32_t)RAD_F32);
+    CHECK_EQ(d[3].dtype, (uint32_t)RAD_BF16);
+    CHECK_EQ(d[2].rank, 2u);
+    CHECK_EQ(d[2].shape[1], 2LL);
+    CHECK((d[4].flags & RAD_OPD_F_ABSENT) != 0);
+    RadOpdDesc extra{};
+    CHECK_EQ(k->opd_shape(r->p, r->n_p, 5, &extra), RAD_E_SHAPE);
 }
 
 /* gated_quant_fp8 into an int8 `q` (a shared expert's gate in front of its int8 down projection,
@@ -15659,6 +15880,9 @@ std::vector<Geo> geometries() {
         G("wres_read", "M", 3, a.i("M", R).i("n", 8).i("streams", 3).s("dtype", "f32")),
         G("wres_write", "M", 3, a.i("M", R).i("n", 8).i("streams", 3).d("max_forget", 0.1)
                                  .s("dtype", "f32")),
+        G("wres_write_read_rmsnorm", "M", 3, a.i("M", R).i("n", 8).i("streams", 3)
+                                              .d("max_forget", 0.1).d("eps", 1e-5)
+                                              .s("dtype", "f32")),
         G("lili_walk", "M", 2, a.i("M", R).i("steps", 3).i("k", 2).i("n", 8).s("dtype", "f32")
                                 .d("eps", 1e-4).d("scale", 8.0)),
         G("layernorm", "M", 3, a.i("M", R).i("n", 8).d("eps", 1e-6).s("dtype", "f32")),
