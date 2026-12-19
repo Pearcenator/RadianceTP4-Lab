@@ -91,7 +91,7 @@ struct Ml5Mtp {
     DraftHeadQ2 dhead{};
     rad_op op_prev = 0, op_embed = 0, op_embed_ar = 0, op_en = 0, op_hn = 0;
     rad_op op_en_q = 0, op_en_ar = 0, op_en_ar_q = 0, op_hn_q = 0;
-    rad_op op_resid = 0, op_sel_x = 0, op_sel_b = 0, op_ar_ffn = 0;
+    rad_op op_resid = 0, op_sel_x = 0, op_sel_b = 0, op_sel_r = 0, op_back_r = 0, op_ar_ffn = 0;
     rad_op op_moe_combine = 0, op_ar_head = 0, op_final = 0, op_norm = 0, op_final_norm = 0;
     rad_op op_head = 0;
     rad_op op_couple[RAD_MTP_COUPLE_MAX_ROUNDS] = {};
@@ -269,7 +269,7 @@ struct Ml5Mtp {
         const int64_t T = g.max_tok;
         fuse_sdsa_ar = fuse_ar;
         fuse_sdsa_ar_q = false;
-        op_resid = op_sel_x = op_sel_b = op_ar_ffn = 0;
+        op_resid = op_sel_x = op_sel_b = op_sel_r = op_back_r = op_ar_ffn = 0;
         if (fuse_sdsa_ar) {
             op_sel_x = select(b, x0, r1);
             op_sel_b = select(b, w.branch, tmp);
@@ -301,7 +301,7 @@ struct Ml5Mtp {
             }
             return op_ar_ffn ? RAD_OK : RAD_E_INVAL;
         }
-        if (!w.calib) {
+        if (!w.calib && w.shortcut_moe) {
             op_sel_x = select(b, x0, tmp);
             op_sel_b = select(b, w.branch, out);
         }
@@ -310,7 +310,14 @@ struct Ml5Mtp {
                                            RAD_STR("dtype", "bf16")),
                                 RAD_NOWEIGHTS),
                       { x0, tmp, w.branch, out }, { r1 });
-        if ((!w.calib && (!op_sel_x || !op_sel_b)) || !op_resid) return RAD_E_INVAL;
+        if (!w.calib && !w.shortcut_moe) {
+            op_sel_x = select(b, x0, tmp);
+            op_sel_r = select(b, r1, tmp);
+            op_back_r = cast_op(b, T, E, "bf16", "bf16", tmp, r1);
+            if (!op_sel_x || !op_sel_r || !op_back_r) return RAD_E_INVAL;
+        }
+        if ((!w.calib && w.shortcut_moe && (!op_sel_x || !op_sel_b)) || !op_resid)
+            return RAD_E_INVAL;
         RAD_ARCH_TRY(ffn_nq.declare(b, g, fn, r1, w.act, E));
         if (!w.shortcut_moe) return RAD_OK;
         RAD_ARCH_TRY(route_nq.declare(b, g, sn, x0, w.route, E));
@@ -543,6 +550,13 @@ struct Ml5Mtp {
             return;
         }
         const RadOperand ids = praw(batch->draft_out_ids, RAD_I32, L);
+        if (!w.shortcut_moe) {
+            RAD_ISSUE_N(c, op_resid, T, brows(x0, T), brows(w.branch, T), brows(r1, T));
+            RAD_ISSUE_N(c, op_sel_r, L, brows(r1, T), ids, brows(tmp, L));
+            RAD_ISSUE_N(c, op_back_r, L, brows(tmp, L), brows(r1, L));
+            ffn_nq.step(c, L, fn, r1, w.act);
+            return;
+        }
         RAD_ISSUE_N(c, op_sel_x, L, brows(x0, T), ids, brows(tmp, L));
         RAD_ISSUE_N(c, op_sel_b, L, brows(w.branch, T), ids, brows(out, L));
         RAD_ISSUE_N(c, op_resid, L, brows(tmp, L), brows(out, L), brows(r1, L));

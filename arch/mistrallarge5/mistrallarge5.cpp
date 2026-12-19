@@ -220,7 +220,7 @@ static int read_shape(const RadModelMeta* meta, Shape& s) {
         });
         sharing_ok = sharing_ok && (i == 0 || i == s.n_sub);
     }
-    /* The variant keys Flash differs from Nano by. A lower bound on the decay is a Flash key; 
+    /* The variant keys Flash differs from Nano by. A lower bound on the decay is a Flash key;
      * a non-finite or positive one is refused by name. */
     if (s.n_gdp && has(meta, "gdp.decay.lower_bound") &&
         (!std::isfinite(s.gdp.lower_bound) || s.gdp.lower_bound > 0.0)) {
@@ -718,9 +718,10 @@ static int declare_mtp(RadBuilder* b, Model& m, const RadModelMeta* meta, const 
         m.mtp_caches.index = m.sdsa_caches.index;
         hc = &m.mtp_caches;
     }
-    const bool fuse_sdsa_ar = !m.mtp_calib && Ml5Mtp::can_fuse_sdsa_ar(b, g, w.act);
+    const bool fuse_sdsa_ar =
+        !m.mtp_calib && w.shortcut_moe && Ml5Mtp::can_fuse_sdsa_ar(b, g, w.act);
     m.mtp_sdsa_cfg.reduce_out = !fuse_sdsa_ar;
-    m.mtp_sdsa_cfg.prune_history = !m.mtp_calib && g.max_seqs > 1;
+    m.mtp_sdsa_cfg.prune_history = !m.mtp_calib && w.shortcut_moe && g.max_seqs > 1;
     RAD_ARCH_TRY(m.mtp_sdsa.declare(b, m.mtp.nm, g, l, m.sdsa_wire,
                                     m.mtp.nm.ckpt("%s.attention", Ml5Mtp::kPre), hc,
                                     m.mtp_sdsa_cfg));

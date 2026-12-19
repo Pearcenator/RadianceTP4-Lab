@@ -2052,8 +2052,8 @@ inline int MoeQ::declare(RadBuilder* b, Names& nm, const Geom& geom, int l,
         gq_exp.active_rows_off = c.n_expert;
     }
     RAD_ARCH_TRY(gq_exp.declare(b, gx, w.egu, down_eff, c.n_ff_exp, gact, c.rows * c.top_k,
-                                false, rot && (!a8 || down_codebook_fp8), act_limit,
-                                c.swiglu_step != 0, c.swiglu_alpha));
+                                c.calib && calib_bf16(), rot && (!a8 || down_codebook_fp8),
+                                act_limit, c.swiglu_step != 0, c.swiglu_alpha));
     if (gq_skips_tail && cohorts[0].s[0].f == 8 && !gq_exp.clamped_fp8) return RAD_E_STATE;
     /* Fused routed gate_up + SiLU + FWHT-128 + int8 quantisation (moe_gemm_q_gated) when a single
      * two-class i8a8h cohort has no bias, no clamps, no protected experts, and 128-aligned width.
@@ -2889,7 +2889,7 @@ inline void MoeQ::pass(RadCtx* c_, int64_t T, int64_t r0, int64_t rows, bool own
     const bool use_gu_relu2_fp8 = !use_gu_gated && op_gu_relu2_fp8 && !ct_posted && !split_on &&
                                   !op_gu_bias;
     const bool use_gu_fused = use_gu_gated || use_gu_relu2_fp8;
-    if (calib_bf16())
+    if (act_bf16())
         RAD_ISSUE_N(c_, op_gu, rows, brow_slice(w.h.x, r0, rows, g.n_embd),
                     RAD_WTAB(w_gu[0], ne), brows(w.sorted, rows * k), brows(w.eoff, ne + 1),
                     brows(w.egu, rows * k));
@@ -2940,7 +2940,7 @@ inline void MoeQ::pass(RadCtx* c_, int64_t T, int64_t r0, int64_t rows, bool own
      * coupling, chain 1 / 2 / 3 (two / three / four rows): -0.28% / -0.21% / -0.25% a step. */
     const bool sh_dn_first = shared && T >= sh_down_first_lo && T <= sh_down_first_hi;
     if (sh_dn_first) sh_down.step(c_, w.sff, w.sout, T, r0, rows);
-    if (calib_bf16())
+    if (act_bf16())
         RAD_ISSUE_N(c_, op_dn, rows, brows(w.eff.x, rows * k), RAD_WTAB(w_dn[0], ne),
                     brows(w.sorted, rows * k), brows(w.eoff, ne + 1), brows(w.edn, rows * k));
     else if (c.cyclic6) {
