@@ -2290,7 +2290,8 @@ extern "C" int RAD_SHAPES_FN(shape_gated_quant_fp8)(const RadParam* p, int n_p, 
 #if RAD_SHAPES_IS_R4D
     const int64_t g = pi(p, n_p, "group", RAD_SHAPES_SYM(I8_GROUP));
     const uint32_t D = dt_act(p, n_p, "dtype");
-    if (g != RAD_SHAPES_SYM(I8_GROUP) && g != 32) return RAD_E_UNSUPPORTED;
+    if ((g != RAD_SHAPES_SYM(I8_GROUP) && g != 32) || (g == 32 && (n % 32) != 0))
+        return RAD_E_UNSUPPORTED;
 #else
     const int64_t g = pi(p, n_p, "group", RAD_SHAPES_SYM(FP8_BLOCK));
     const uint32_t D = dt_act(p, n_p, "dtype");
@@ -2301,6 +2302,7 @@ extern "C" int RAD_SHAPES_FN(shape_gated_quant_fp8)(const RadParam* p, int n_p, 
         opd((uint32_t)RAD_F8E4M3, M, n),
         opd((uint32_t)RAD_F32, M, (n + g - 1) / g),
         opd(D, M, n),
+        opd_none(),                         /* live -- optional */
     };
     RAD_SHAPE_PICK(l);
 }
@@ -2350,6 +2352,7 @@ extern "C" int RAD_SHAPES_FN(shape_gated_had_quant_i8g)(const RadParam* p, int n
         opd((uint32_t)RAD_I8, M, n),
         opd((uint32_t)RAD_F32, M, (n + g - 1) / g),
         opd(D, M, n),
+        opd_none(),                         /* live -- optional */
     };
     RAD_SHAPE_PICK(l);
 }

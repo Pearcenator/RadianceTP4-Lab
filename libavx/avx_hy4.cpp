@@ -821,22 +821,33 @@ AVX_KERNEL(swiglu_clamped_had_quant_i8g) {
     if (!rad_args_have(a, 3)) return RAD_E_INVAL;
     const int64_t n = p_int(a, "n", 0);
     if (n < 1 || a->t[0].rank != 2 || a->t[0].shape[1] != 2 * n) return RAD_E_SHAPE;
-    const int64_t M = a->t[0].shape[0];
+    const int64_t M_full = a->t[0].shape[0];
+    int64_t M = M_full;
+    if (const RadTensor* lv = rad_arg_in(a, 4)) {
+        if (lv->dtype != RAD_I32 || numel(lv) < 1) return RAD_E_INVAL;
+        const int32_t cap = ((const int32_t*)lv->data)[0];
+        if (cap <= 0) return RAD_OK;
+        if (cap < M) M = cap;
+    }
     std::vector<uint16_t> tmp;
     RadTensor y{};
     if (a->n_t > 3 && a->t[3].data) {
         y = a->t[3];
+        y.shape[0] = M;
     } else {
         tmp.resize((size_t)(M * n));
         y.data = tmp.data(); y.dtype = RAD_BF16; y.rank = 2;
         y.shape[0] = M; y.shape[1] = n; y.stride[0] = n; y.stride[1] = 1;
     }
-    RadTensor tc[2] = { a->t[0], y };
+    RadTensor gu_s = a->t[0]; gu_s.shape[0] = M;
+    RadTensor tc[2] = { gu_s, y };
     RadArgs c = *a;
     c.t = tc; c.n_t = 2;
     const int rc = AVX_FN(avx_swiglu_clamped)(&c, stream);
     if (rc != RAD_OK) return rc;
-    RadTensor tq[3] = { y, a->t[1], a->t[2] };
+    RadTensor qs = a->t[1], ss = a->t[2];
+    qs.shape[0] = M; ss.shape[0] = M;
+    RadTensor tq[3] = { y, qs, ss };
     RadArgs q = *a;
     q.t = tq; q.n_t = 3;
     return AVX_FN(avx_had_quant_act_i8g)(&q, stream);

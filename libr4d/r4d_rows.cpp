@@ -2388,12 +2388,24 @@ static const RadConstraint cArRmsNormQuantI84[] = {
     C_DIV("n", 16), C_LE("n", 30720), C_IN("dtype", "bf16"), C_EQ("world_size", 4), C_P2P,
 };
 static const RadConstraint cArMhcPcn4[] = {
-    C_GE("M", 1),  C_LE("M", 32), C_DIV("n", 16), C_GE("n", 16), C_LE("n", 16384),
+    C_GE("M", 1),  C_LE("M", 96), C_DIV("n", 16), C_GE("n", 16), C_LE("n", 16384),
     C_GE("hc", 2), C_LE("hc", 8), C_IN("dtype", "bf16"), C_EQ("world_size", 4), C_P2P,
 };
 /* Three ranks: the exact wire only. */
 static const RadConstraint cArMhcPcn3[] = {
-    C_GE("M", 1),  C_LE("M", 32), C_DIV("n", 16), C_GE("n", 16), C_LE("n", 16384),
+    C_GE("M", 1),  C_LE("M", 96), C_DIV("n", 16), C_GE("n", 16), C_LE("n", 16384),
+    C_GE("hc", 2), C_LE("hc", 8), C_IN("dtype", "bf16"), C_EQ("world_size", 3), C_P2P,
+    C_EQ("wire", 0),
+};
+static const RadConstraint cArMhcPcnHq4[] = {
+    C_GE("M", 1),  C_LE("M", 96), C_DIV("n", R4D_I8_GROUP), C_GE("n", R4D_I8_GROUP),
+    C_LE("n", 16384), C_EQ("group", R4D_I8_GROUP),
+    C_GE("hc", 2), C_LE("hc", 8), C_IN("dtype", "bf16"), C_EQ("world_size", 4), C_P2P,
+    C_EQ("wire", 0),
+};
+static const RadConstraint cArMhcPcnHq3[] = {
+    C_GE("M", 1),  C_LE("M", 96), C_DIV("n", R4D_I8_GROUP), C_GE("n", R4D_I8_GROUP),
+    C_LE("n", 16384), C_EQ("group", R4D_I8_GROUP),
     C_GE("hc", 2), C_LE("hc", 8), C_IN("dtype", "bf16"), C_EQ("world_size", 3), C_P2P,
     C_EQ("wire", 0),
 };
@@ -5265,7 +5277,7 @@ ROW_DEV_NOTUNE("gemm_i8a8_gated", "gemm_nt_q_gated", "gemm",
     "K-parallel int8 gate_up GEMM with fused SiLU + FWHT-128 + int8 group-128 quantisation: a block per 16-column tile runs KW waves on gate and KW on up, stages bf16(silu(g)*u) to scratch, and the 8th block of each 128-column group rotates and quantises into (q, q_scale)",
     "M <= 64; K a multiple of 128; N a multiple of 256; group 128; dtype i8a8h; act silu",
     "i8 A with f32 scale per (row, 128 K), fragment-order i8 W with bf16 scale per (row, 128 K), rotated int8 codes and f32 scales out; byte-identical to K-parallel gemm_i8a8 + gated_had_quant_i8g",
-    R4D_PRIO_ONLY, cGemmNtQGatedI8, r4d_rad_gemm_i8a8_gated, r4d_rad_gemm_i8a8_gated_scratch, r4d_rad_layout_i8_block, r4d_rad_relayout_i8_block, nullptr, r4d_rad_unrelayout_i8_block),
+    R4D_PRIO_ONLY, cGemmNtQGatedI8, r4d_rad_gemm_i8a8_gated, r4d_rad_gemm_i8a8_gated_scratch, r4d_rad_layout_i8_block, r4d_rad_relayout_i8_block, nullptr, r4d_rad_unrelayout_i8_block, r4d_fuse_gemm_nt_q_gated_iqr),
 
 ROW_DEV_NOTUNE("gemm_i8a8_quant_fp8", "gemm_nt_q_quant_fp8", "gemm",
     "K-parallel int8 GEMM with fused per-32 E4M3 activation quantisation: a block per 32-column group runs KW waves on each 16-row half, reduces in LDS, rounds to bf16, takes the 32-column absmax via one cross-half lane exchange, and writes E4M3 codes and f32 scales (ue8m0 optional) with no global scratch or atomics",
@@ -5741,6 +5753,18 @@ ROW_DEV_NOTUNE("gated_quant_fp8_g32", "gated_quant_fp8", "quant",
     "bf16 in, E4M3 out with an f32 scale per (row, 32 columns) and an optional bf16 out; byte-identical to gated product + quant_act_fp8(group=32)",
     R4D_PRIO_ONLY, cQuantActFp8G32, r4d_rad_gated_quant_fp8, nullptr, nullptr, nullptr, r4d_shape_gated_quant_fp8),
 
+ROW_DEV_NOTUNE("swiglu_clamped_quant_fp8", "swiglu_clamped_quant_fp8", "quant",
+    "asymmetrically clipped SwiGLU and the fp8 activation quantiser in one pass",
+    "positive finite limit; n a multiple of 4; the gated operand is [M][2n], gate then up; group 128; strides in elements; optional live row count",
+    "bf16 in, E4M3 out with an f32 scale per (row, 128 columns) and an optional bf16 out; the codes are taken over the BF16-ROUNDED product",
+    R4D_PRIO_ONLY, cQuantActFp8, r4d_rad_swiglu_clamped_quant_fp8, nullptr, nullptr, nullptr, r4d_shape_gated_quant_fp8, nullptr, r4d_fuse_swiglu_clamped_quant_fp8),
+
+ROW_DEV_NOTUNE("swiglu_clamped_quant_fp8_g32", "swiglu_clamped_quant_fp8", "quant",
+    "swiglu_clamped_quant_fp8 at MXFP's group: one E4M3 scale per 32 columns",
+    "positive finite limit; n a multiple of 32; the gated operand is [M][2n], gate then up; group 32; strides in elements; optional live row count",
+    "bf16 in, E4M3 out with an f32 scale per (row, 32 columns) and an optional bf16 out; the codes are taken over the BF16-ROUNDED product",
+    R4D_PRIO_ONLY, cQuantActFp8G32, r4d_rad_swiglu_clamped_quant_fp8, nullptr, nullptr, nullptr, r4d_shape_gated_quant_fp8, nullptr, r4d_fuse_swiglu_clamped_quant_fp8),
+
 /* The rotated E4M3 twin, used by rotated codebook down projections. */
 ROW_DEV_NOTUNE("gated_had_quant_fp8", "gated_had_quant_fp8", "quant",
     "a bf16-rounded gated product, FWHT128, and the per-group E4M3 activation quantiser",
@@ -5845,6 +5869,18 @@ ROW_DEV("ar_mhc_post_collapse_rmsnorm_4rank_ti8", "ar_mhc_post_collapse_rmsnorm"
     "exactly 4 ranks, all peer-accessible; wire 6 (ti8); M 1..32, n a multiple of 32 (128..16384) and x unpitched 16-byte aligned; hc 2..8; two-shot tiered-int8 all-reduce before mhc_post -> mhc_collapse -> rmsnorm; cudagraph-safe",
     "bf16 in and out; two-shot tiered-int8 all-reduce into x, then mhc_post -> mhc_collapse -> rmsnorm into out, xc, y",
     R4D_PRIO_ONLY + 1, cArMhcPcn4Ti8, ROW(tArQ84), nullptr, r4d_rad_ar_mhc_wide_init, r4d_rad_ar_fini, r4d_rad_ar_mhc_post_collapse_rmsnorm, nullptr, nullptr, nullptr, r4d_shape_ar_mhc_post_collapse_rmsnorm, nullptr, nullptr),
+
+ROW_DEV("ar_mhc_post_collapse_rmsnorm_had_quant_i8g_4rank", "ar_mhc_post_collapse_rmsnorm_had_quant_i8g", "quant",
+    "the four-rank exact all-reduce of x and mhc_post_collapse_rmsnorm_had_quant_i8g (mhc_post -> mhc_collapse -> rmsnorm -> FWHT128 -> i8g) after it, in one kernel",
+    "exactly 4 ranks, all peer-accessible; exact wire only; M 1..96, n a multiple of 128 (n <= 16384), group 128, and x unpitched 16-byte aligned; hc 2..8; one-shot wide by default, with two-shot tail (`tail`) for 5..32 rows; cudagraph-safe",
+    "bf16 in, bf16 out/xc, int8 q, f32 scale, and optional unrotated bf16 out_bf16; byte-identical to all_reduce + mhc_post_collapse_rmsnorm + had_quant_act_i8g",
+    R4D_PRIO_ONLY, cArMhcPcnHq4, ROW(tArQ84), nullptr, r4d_rad_ar_mhc_wide_init, r4d_rad_ar_fini, r4d_rad_ar_mhc_post_collapse_rmsnorm_had_quant_i8g, nullptr, nullptr, nullptr, r4d_shape_ar_mhc_post_collapse_rmsnorm_had_quant_i8g, nullptr, r4d_fuse_ar_mhc_post_collapse_rmsnorm_had_quant_i8g),
+
+ROW_DEV("ar_mhc_post_collapse_rmsnorm_had_quant_i8g_3rank", "ar_mhc_post_collapse_rmsnorm_had_quant_i8g", "quant",
+    "the three-rank exact all-reduce of x and mhc_post_collapse_rmsnorm_had_quant_i8g (mhc_post -> mhc_collapse -> rmsnorm -> FWHT128 -> i8g) after it, in one kernel",
+    "exactly 3 ranks, all peer-accessible; exact wire only; M 1..96, n a multiple of 128 (n <= 16384), group 128, and x unpitched 16-byte aligned; hc 2..8; one-shot wide by default, with two-shot tail (`tail`) for 5..32 rows; cudagraph-safe",
+    "bf16 in, bf16 out/xc, int8 q, f32 scale, and optional unrotated bf16 out_bf16; byte-identical to all_reduce + mhc_post_collapse_rmsnorm + had_quant_act_i8g",
+    R4D_PRIO_ONLY, cArMhcPcnHq3, ROW(tArQ84), nullptr, r4d_rad_ar_mhc_wide_init, r4d_rad_ar_fini, r4d_rad_ar_mhc_post_collapse_rmsnorm_had_quant_i8g, nullptr, nullptr, nullptr, r4d_shape_ar_mhc_post_collapse_rmsnorm_had_quant_i8g, nullptr, r4d_fuse_ar_mhc_post_collapse_rmsnorm_had_quant_i8g),
 
 ROW_DEV("ar_mhc_post_3rank", "ar_mhc_post", "norm",
     "the three-rank exact all-reduce of x and mhc_post after it, in one kernel",
@@ -6754,6 +6790,8 @@ extern "C" int rad_kernel_chain(int i) {
         "ar_mhc_post_collapse_rmsnorm_4rank", "ar_mhc_post_collapse_rmsnorm_4rank_ti8",
         "ar_mhc_post_3rank", "ar_mhc_post_4rank", "ar_mhc_post_4rank_ti8",
         "ar_mhc_post_collapse_rmsnorm_3rank",
+        "ar_mhc_post_collapse_rmsnorm_had_quant_i8g_4rank",
+        "ar_mhc_post_collapse_rmsnorm_had_quant_i8g_3rank",
         /* the 31B's full layers: the windowed attention and its merge (r4d_attn_paged_window.hip,
          * at decode heights) and the int8 quantiser before o_proj; h512 at every TP's gqa */
         "attn_qrow_h512_gqa2_i8kv", "attn_qrow_h512_gqa2_bf16kv",
@@ -6813,7 +6851,8 @@ extern "C" int rad_kernel_chain(int i) {
          * quantisers (the gated one for E4M3 codes too, which the w4 experts read) */
         "hc_write_bf16", "hc_read_bf16", "hc_write_read_bf16",
         "hc_read_e4m3", "hc_write_read_e4m3", "router_gemm_topk_scatter_bf16", "moe_gemm_iqr", "moe_gemm_iqr_mod4",
-        "gemm_iqr_nt_m64", "gemm_iqr_gated", "gated_had_quant_i8g", "gate_had_quant_i8g", "gated_quant_fp8_g32",
+        "gemm_iqr_nt_m64", "gemm_iqr_gated", "gemm_i8a8_gated", "gated_had_quant_i8g", "gate_had_quant_i8g", "gated_quant_fp8_g32",
+        "swiglu_clamped_quant_fp8", "swiglu_clamped_quant_fp8_g32",
                 "gdn_conv_recurrent_update_k128_v128_bf16", "gdn_conv_recurrent_update_had_k128_v128_bf16",
         /* ...and their tree verify forms (TREE instances, the same launch shape) */
         "gdn_conv_recurrent_update_tree_k128_v128_bf16",
@@ -6985,8 +7024,11 @@ extern "C" int rad_kernel_chain(int i) {
         "rmsnorm_rope_roundtrip_fp8_bf16", "rmsnorm_rope_roundtrip_fp4_bf16",
         "rope_rows_roundtrip_fp8_bf16", "rope_rows_roundtrip_fp4_bf16", "mhc_collapse_rmsnorm_bf16",
         "mhc_post_collapse_rmsnorm_bf16",
-        /* the sparse attention and the indexer's candidates (ar_oneshot_3rank_exact is in kChained) */
-        "ds41_attn_sparse_sink_d512_bf16", "ds41_index_candidates",
+        "mhc_collapse_rmsnorm_had_quant_i8g_bf16",
+        "mhc_post_collapse_rmsnorm_had_quant_i8g_bf16",
+        /* the sparse attention and the indexer's candidates and short-context select
+         * (ar_oneshot_3rank_exact is in kChained) */
+        "ds41_attn_sparse_sink_d512_bf16", "ds41_index_candidates", "ds41_index_short_sel",
     };
     static const char* const kChainedDs41Shared[] = {
         /* the GGML-coded linears, lm_head and routed experts (the launcher keeps routed experts
@@ -7041,6 +7083,7 @@ extern "C" int rad_kernel_collective(int i) {
         r4d_rad_ar_hc_write_4rank, r4d_rad_ar_gather_hc_write_4rank,
         r4d_rad_ar_rmsnorm_quant_i8_4rank, r4d_rad_ar_rmsnorm_ihc_junction_4rank,
         r4d_rad_ar_mhc_post_collapse_rmsnorm,
+        r4d_rad_ar_mhc_post_collapse_rmsnorm_had_quant_i8g,
         r4d_rad_ar_mhc_post_4rank,
         r4d_rad_ar_hc_write_6rank, r4d_rad_ar_gather_hc_write_6rank,
     };

@@ -19,6 +19,7 @@
 #include <algorithm>
 #include <cmath>
 #include <climits>
+#include <cstddef>
 #include <cstdint>
 #include <type_traits>
 
@@ -466,7 +467,10 @@ struct HcaAttnMeta {
     long q_r, q_h, o_r, o_h, comp_p, raw_p, raw_t;
     long cbt_r, cbt_c, rbt_r, rbt_c, pos_s, sink_s, used_s;
     float scale;
+    int _pad;
 };
+static_assert(offsetof(HcaAttnMeta, _pad) == 260 && sizeof(HcaAttnMeta) == 264,
+              "HCA kernarg layout must retain the old stride without implicit tail padding");
 
 __device__ __forceinline__ void load16_bf16(const uint16_t* p, float out[16]) {
     if (((uintptr_t)p & 15u) == 0u) {

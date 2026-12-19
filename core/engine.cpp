@@ -1611,7 +1611,10 @@ void Engine::rank_loop(int index) {
                     r.xp_pool_epoch = ep;
                 }
             }
-            int s = what == kIssueSampler ? RAD_OK : r.ctx.run_step(b);
+            /* Only rank 0 runs replicated encoder passes and reads back enc.out; skipping follower
+             * ranks avoids redundant ViT compute and 4x PCIe bus contention under TP4. */
+            const bool enc_follower = b->enc != 0 && index > 0;
+            int s = (what == kIssueSampler || enc_follower) ? RAD_OK : r.ctx.run_step(b);
             if (s < 0) {
                 RAD_ERR("rank %d step %d: %s", index, b->step, r.ctx.step_error());
                 step_status_.store(s, std::memory_order_release);

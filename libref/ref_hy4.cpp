@@ -705,22 +705,31 @@ int ref_swiglu_clamped_had_quant_i8g(const RadArgs* a, RadStream s) {
     if (!have(a, 3)) return RAD_E_INVAL;
     const int64_t n = p_int(a, "n", 0);
     if (n < 1 || a->t[0].rank != 2 || a->t[0].shape[1] != 2 * n) return RAD_E_SHAPE;
-    const int64_t M = a->t[0].shape[0];
+    int64_t M = a->t[0].shape[0];
+    if (a->n_t > 4 && a->t[4].data) {
+        if (a->t[4].dtype != RAD_I32 || numel(&a->t[4]) < 1)
+            return a->t[4].dtype != RAD_I32 ? RAD_E_DTYPE : RAD_E_SHAPE;
+        const int64_t lv = *(const int32_t*)a->t[4].data;
+        M = lv < 0 ? 0 : (lv < M ? lv : M);
+        if (M == 0) return RAD_OK;
+    }
     std::vector<uint16_t> tmp;
-    RadTensor y{};
+    RadTensor gu = a->t[0], q_t = a->t[1], s_t = a->t[2], y{};
+    gu.shape[0] = M; q_t.shape[0] = M; s_t.shape[0] = M;
     if (a->n_t > 3 && a->t[3].data) {
         y = a->t[3];
+        y.shape[0] = M;
     } else {
         tmp.resize((size_t)(M * n));
         y.data = tmp.data(); y.dtype = RAD_BF16; y.rank = 2;
         y.shape[0] = M; y.shape[1] = n; y.stride[0] = n; y.stride[1] = 1;
     }
-    RadTensor tc[2] = { a->t[0], y };
+    RadTensor tc[2] = { gu, y };
     RadArgs c = *a;
     c.t = tc; c.n_t = 2;
     int rc = ref_swiglu_clamped(&c, s);
     if (rc != RAD_OK) return rc;
-    RadTensor tq[3] = { y, a->t[1], a->t[2] };
+    RadTensor tq[3] = { y, q_t, s_t };
     RadArgs q = *a;
     q.t = tq; q.n_t = 3;
     return ref_had_quant_act_i8g(&q, s);

@@ -376,6 +376,10 @@ __global__ __launch_bounds__(256) void ds41_index_score_kernel(DsScoreArgs a) {
                     d1 = __builtin_fmaf(bf16w_hi(w1), k[2 * i + 1], d1);
                     d2 = __builtin_fmaf(bf16w_hi(w2), k[2 * i + 1], d2);
                     d3 = __builtin_fmaf(bf16w_hi(w3), k[2 * i + 1], d3);
+                    /* Keep only one group of eight query words per head live in SGPRs at a time.
+                     * The compiler fence emits no instruction and leaves the FMA order intact. */
+                    if ((i & 7) == 7)
+                        asm volatile("" : "+v"(d0), "+v"(d1), "+v"(d2), "+v"(d3) : : "memory");
                 }
                 const float dd[4] = { d0, d1, d2, d3 };
 #pragma unroll
@@ -1621,10 +1625,8 @@ __global__ __launch_bounds__(128) void ds41_attn_sparse_sink_wm_kernel(DsAttnArg
             ds_v8f sp = (ds_v8f)(0.0f);
 #pragma unroll
             for (int i = 0; i < 8; ++i) sp = ds_wmma(kn[i], qf[i], sp);
-            if (t + 1 < nkt) {
-                if constexpr (LF8) {
-                    ds_dual_ld8(kr, ks, kp[(t + 1) * 16 + kq], (c0 + 64 * hf) / 8, (t + 1) * 16 + kq >= a.win);
-                } else {
+            if constexpr (!LF8) {
+                if (t + 1 < nkt) {
                     const uint16_t* pk = kp[(t + 1) * 16 + kq] + c0 + 64 * hf;
 #pragma unroll
                     for (int i = 0; i < 8; ++i) kn[i] = *(const uint4*)(pk + 8 * i);
@@ -1682,12 +1684,24 @@ __global__ __launch_bounds__(128) void ds41_attn_sparse_sink_wm_kernel(DsAttnArg
                 }
             }
             const uint4 ph = make_uint4(hw[0], hw[1], hw[2], hw[3]);
+            if constexpr (LF8) {
+                /* Retire four transposed key fragments before prefetching the next tile. Each
+                 * output fragment still accumulates the high and then the low probability. */
 #pragma unroll
-            for (int j = 0; j < 8; ++j) o[j] = ds_wmma(kt[j], ph, o[j]);
-            if constexpr (LO) {
-                const uint4 pl = make_uint4(lw[0], lw[1], lw[2], lw[3]);
+                for (int j = 0; j < 8; ++j) {
+                    o[j] = ds_wmma(kt[j], ph, o[j]);
+                    if constexpr (LO) o[j] = ds_wmma(kt[j], make_uint4(lw[0], lw[1], lw[2], lw[3]), o[j]);
+                    if (j == 3 && t + 1 < nkt)
+                        ds_dual_ld8(kr, ks, kp[(t + 1) * 16 + kq], (c0 + 64 * hf) / 8, (t + 1) * 16 + kq >= a.win);
+                }
+            } else {
 #pragma unroll
-                for (int j = 0; j < 8; ++j) o[j] = ds_wmma(kt[j], pl, o[j]);
+                for (int j = 0; j < 8; ++j) o[j] = ds_wmma(kt[j], ph, o[j]);
+                if constexpr (LO) {
+                    const uint4 pl = make_uint4(lw[0], lw[1], lw[2], lw[3]);
+#pragma unroll
+                    for (int j = 0; j < 8; ++j) o[j] = ds_wmma(kt[j], pl, o[j]);
+                }
             }
         }
         /* ---- den over both key halves, the sink, one rounding: lane L holds head L%16 at
@@ -1834,8 +1848,66 @@ int64_t topk_split_bytes(long rows, long C, long K) {
     return (int64_t)rows * nch * K * 8 + (int64_t)rows * nch * 4 + 16;
 }
 
+struct DsShortSelArgs {
+    const int* bt;
+    const int* pos;
+    const int* cu;
+    int* sel;
+    long btr, btc, nblk, ps, cs, selr, selc, row0;
+    int nbt, S, M, Mv, C, K, ratio, cbs;
+};
+
+template <class CH>
+__global__ __launch_bounds__(256) void ds41_index_short_sel_kernel(DsShortSelArgs a) {
+    __shared__ uint32_t wcnt[8];
+    if (CH::on) r4d_chain_wait();
+    const int lane = threadIdx.x & 31, wave = threadIdx.x >> 5;
+    for (long m = blockIdx.x; m < a.M; m += gridDim.x) {
+        int* srow = a.sel + m * a.selr;
+        long reach = 0;
+        int s = 0;
+        if (m < a.Mv) {
+            reach = ((long)a.pos[m * a.ps] + 1) / a.ratio;
+            if (reach > a.C) reach = a.C;
+            if (reach < 0) reach = 0;
+            s = ds_seq_of_row(a.cu, a.cs, a.S, a.row0 + m);
+        }
+        uint32_t out_off = 0;
+        for (long jb = 0; jb < reach && out_off < (uint32_t)a.K; jb += 256) {
+            const long j = jb + threadIdx.x;
+            bool take = false;
+            if (j < reach) {
+                const long col = (j * a.ratio) / a.cbs;
+                if (col < a.nbt) {
+                    const long blk = a.bt[(long)s * a.btr + col * a.btc];
+                    take = (blk >= 0 && blk < a.nblk);
+                }
+            }
+            const uint32_t mask = (uint32_t)__ballot(take);
+            const uint32_t pre = __popc(mask & ((1u << lane) - 1u));
+            if (lane == 0) wcnt[wave] = __popc(mask);
+            __syncthreads();
+            uint32_t wpre = 0, wtot = 0;
+#pragma unroll
+            for (int w = 0; w < 8; ++w) {
+                const uint32_t c = wcnt[w];
+                if (w < wave) wpre += c;
+                wtot += c;
+            }
+            const uint32_t idx = out_off + wpre + pre;
+            if (take && idx < (uint32_t)a.K) srow[(long)idx * a.selc] = (int)j;
+            out_off += wtot;
+            __syncthreads();
+        }
+        const uint32_t fill0 = out_off < (uint32_t)a.K ? out_off : (uint32_t)a.K;
+        for (long t = (long)fill0 + threadIdx.x; t < a.K; t += 256) srow[t * a.selc] = -1;
+    }
+    if (CH::on) r4d_chain_done();
+}
+
 static_assert(sizeof(DsScoreArgs) <= RAD_CHAIN_KARG_OFF && sizeof(DsSplitArgs) <= RAD_CHAIN_KARG_OFF &&
-              sizeof(DsCandArgs) <= RAD_CHAIN_KARG_OFF && sizeof(DsAttnArgs) <= RAD_CHAIN_KARG_OFF,
+              sizeof(DsCandArgs) <= RAD_CHAIN_KARG_OFF && sizeof(DsAttnArgs) <= RAD_CHAIN_KARG_OFF &&
+              sizeof(DsShortSelArgs) <= RAD_CHAIN_KARG_OFF,
               "a chained kernel's arguments end below the engine's record");
 
 /* Whether a pass launches its chained form: the row's `chain` (the engine sets it on a row that
@@ -2482,7 +2554,70 @@ int attn_body(const RadArgs* a, RadStream stream) {
     return ds_chain(a, s.M) ? attn_go<r4dchain>(stream, s, lf8) : attn_go<R4dUnchained>(stream, s, lf8);
 }
 
+int index_short_sel_body(const RadArgs* a, RadStream stream) {
+    if (!a || a->n_t < 5 || !a->t) return RAD_E_INVAL;
+    const RadTensor &kc = a->t[0], &bt = a->t[1], &pos = a->t[2], &cu = a->t[3], &sel = a->t[4];
+    const long long Dm = r4d_geti_or(a, "dim", 0), ratio = r4d_geti_or(a, "ratio", 0);
+    const long long C = r4d_geti_or(a, "width", 0), topk = r4d_geti_or(a, "topk", 0);
+    const long long part = r4d_geti_or(a, "row_part", -1);
+    const int kf = rad_kvf_parse(r4d_gets(a, "key_format"));
+    if (kf != RAD_KVF_BF16 && kf != RAD_KVF_E4M3_UE8M0_32) return R4D_NO(RAD_E_UNSUPPORTED);
+    const bool kf8 = kf == RAD_KVF_E4M3_UE8M0_32;
+    const long long kslots = kf8 ? rad_kvf_bytes(kf, Dm) : Dm;
+    for (int i = 0; i < 5; ++i)
+        if (!a->t[i].data) return R4D_NO(RAD_E_INVAL);
+    const long long npos = r4d_numel(&pos);
+    if (Dm < 1 || ratio < 1 || Dm % ratio || kslots < 1 || kslots % ratio || C < 1 || topk < 1 ||
+        kc.rank != 4 || kc.shape[1] != 1 || kc.shape[3] * ratio != kslots || kc.shape[2] % ratio ||
+        bt.rank != 2 || npos < 1 || r4d_numel(&cu) < 2 || sel.rank != 2 || sel.shape[0] < 1 ||
+        (part < 0 && sel.shape[0] != npos) || sel.shape[1] != topk)
+        return R4D_NO(RAD_E_SHAPE);
+    if (kc.dtype != (kf8 ? RAD_F8E4M3 : RAD_BF16) || bt.dtype != RAD_I32 || pos.dtype != RAD_I32 ||
+        cu.dtype != RAD_I32 || sel.dtype != RAD_I32)
+        return R4D_NO(RAD_E_DTYPE);
+    if (Dm != 128 || ratio > 16) return R4D_NO(RAD_E_UNSUPPORTED);
+    const long ps = lin_stride(pos), cs = lin_stride(cu);
+    if (ps < 0 || cs < 0 || npos > INT_MAX || C > INT_MAX / 2 || topk > INT_MAX ||
+        r4d_numel(&cu) - 1 > INT_MAX || bt.shape[1] > INT_MAX || sel.shape[0] > INT_MAX ||
+        (part > 0 && part > (long long)INT_MAX))
+        return R4D_NO(RAD_E_SHAPE);
+    const long row0 = part > 0 ? (long)part * (long)sel.shape[0] : 0;
+    const long Mv = row0 < (long)npos
+                        ? ((long)npos - row0 < (long)sel.shape[0] ? (long)npos - row0 : (long)sel.shape[0])
+                        : 0;
+    const long r0 = Mv > 0 ? row0 : 0;
+    DsShortSelArgs s{};
+    s.bt = (const int*)bt.data;
+    s.pos = (const int*)pos.data + r0 * ps;
+    s.cu = (const int*)cu.data;
+    s.sel = (int*)sel.data;
+    s.btr = (long)bt.stride[0];
+    s.btc = (long)bt.stride[1];
+    s.nblk = (long)kc.shape[0];
+    s.ps = ps;
+    s.cs = cs;
+    s.selr = (long)sel.stride[0];
+    s.selc = (long)sel.stride[1];
+    s.row0 = row0;
+    s.nbt = (int)bt.shape[1];
+    s.S = (int)(r4d_numel(&cu) - 1);
+    s.M = (int)sel.shape[0];
+    s.Mv = (int)Mv;
+    s.C = (int)C;
+    s.K = (int)topk;
+    s.ratio = (int)ratio;
+    s.cbs = (int)kc.shape[2];
+    const unsigned g = (unsigned)(s.M < 65535 ? s.M : 65535);
+    if (ds_chain(a, s.M))
+        return R4D_EMIT(stream, ds41_index_short_sel_kernel<r4dchain>, dim3(g), dim3(256), 0u, s);
+    return R4D_EMIT(stream, ds41_index_short_sel_kernel<R4dUnchained>, dim3(g), dim3(256), 0u, s);
+}
+
 }  // namespace
+
+extern "C" int r4d_rad_ds41_index_short_sel(const RadArgs* a, RadStream stream) {
+    return index_short_sel_body(a, stream);
+}
 
 extern "C" int r4d_rad_ds41_index_score(const RadArgs* a, RadStream stream) {
     return index_score_body(a, stream);
