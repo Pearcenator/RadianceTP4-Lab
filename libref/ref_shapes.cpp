@@ -954,7 +954,7 @@ SHAPE_FN(relu2_clamped_quant_fp8) {
 SHAPE_FN(relu2_clamped_had_quant_i8g) {
     const uint32_t D = act_dt(p, n_p);
     const int64_t M = G("M"), n = G("n"), ng = scale_groups(n, G("group"));
-    return Opd().t(D, { M, n }).i8({ M, n }).f32({ M, ng }).bf16({ M, n })
+    return Opd().t(D, { M, n }).i8({ M, n }).f32({ M, ng }).bf16({ M, n }).skip()
         .finish("relu2_clamped_had_quant_i8g", operand, out);
 }
 

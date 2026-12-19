@@ -17,7 +17,7 @@ Branch: `feat/nemochonk-tp4-superopts`. Target: `main`. Worktree:
 | --- | --- |
 | `4618143f` | Fused wide-residual junction `wres_write_read_rmsnorm` (local one-launch write + read + RMSNorm), including `abi/rad_op_schemas.h`, `rad_block_wide_resid.h`, `libavx/avx_wres.cpp`, `libref/ref_wres.cpp`, `r4d_nemochonk_elem_bf16.hip`, `r4d_rows.cpp`, `r4d_shapes.cpp`, and tests. Adapted around `v2.11.0`'s existing `wres_read_had_quant_i8g_dual` and two-rank path. |
 | `c7b25946` | Branch all-reduce folded into the wide-residual junction (`ar_wres_write_read_rmsnorm` / `_had_quant_i8g`), adding `libr4d/r4d_ar_wres.hip` and `libr4d/r4d_wres_wrn.h`, `kernelcommon/rad_gpu_fuse.h` chain waits, `r4d_ar_entry.hip` entry points, rows/shapes, and plugin wiring. Kept `v2.11.0`'s two-rank `libr4d/r4d_ar_wres_i8g.hip` and `ar_wres_write_read_had_quant_i8g` path first for Stage 1A parity. |
-| `e9714381` | Fused `relu2_clamped_had_quant_i8g` and zero-spill four-rank IQ8R wide-residual junction kernels; extends `r4d_ar_wres.hip`, `r4d_nemochonk_elem_bf16.hip`, `r4d_wres_wrn.h`, ABI schemas, plugin entries, rows/shapes. |
+| `e9714381` | Extends the inherited `v2.11.0` `relu2_clamped_had_quant_i8g` op with its optional `live` operand, and adds the new fused zero-spill four-rank IQ8R wide-residual junction kernels; extends `r4d_ar_wres.hip`, `r4d_nemochonk_elem_bf16.hip`, `r4d_wres_wrn.h`, ABI schemas, plugin entries, rows/shapes. |
 | `3bd10a24` | Padding-free 280-byte `WrnArgs` for recorded-pass kernarg comparison (`r4d_ar_wres.hip`, `r4d_nemochonk_elem_bf16.hip`, `r4d_wres_wrn.h`). |
 | `8c5acb46` | `dsa_token_score` tiled prefill form at 4, 8 or 16 heads (`libr4d/r4d_ernie_dsa.hip`) and `tests/sdsa_device_test.cpp` coverage. |
 | `14e5af03` | Width-split TP4 experts, four-rank IQ8R wide-residual fusion, sharded `fc2` and `eh_proj`, `lane1` overlap, TP-split DSA indexer, and `r4d_selftest.cpp` / `mistrallarge5_test.cpp` coverage. Preserved `v2.11.0`'s `sel_split` / single-pass `sel1_*` top-2048 selection and split-chain guard. |
@@ -40,6 +40,13 @@ Branch: `feat/nemochonk-tp4-superopts`. Target: `main`. Worktree:
 - World-4 fallback declares optional `op_wrn_arw` with a row cap and a local `op_red` + `op_wrn` path for non-exact/small messages; world-2 exact-wire full-cap path returns after the fused AR op.
 - `arch/common/rad_linear.h` keeps `v2.11.0`'s `GateQuant` fused declarations and adds group-256 support only where `n % group == 0`, avoiding duplicate declarations from the remote merge.
 - Prefetch remains opt-in (`weight-prefetch=on`, no calibration output, prefetch op declared); `pos < 2048` bypass lives in `arch/mistrallarge5/rad_block_sdsa.h`; DSA and MoE chain waits use `r4d_chain_wait()`/`r4d_chain_done()`.
+- **Inherited op vs new ops:** `relu2_clamped_had_quant_i8g` already exists on `v2.11.0` (schema `kRadSo_relu2c_hi8`); Stage 1B extends it with the optional fifth `live` operand and does not replace its existing group-128/256 behavior. The Stage 1B fused wide-residual junctions and their supporting entries are new additions, while `v2.11.0`'s two-rank `ar_wres_write_read_had_quant_i8g` path stays first and intact.
+- **PR #9 review follow-up (`54ff0146` BLOCK):** reconciled the optional `live` operand across HIP, libref, libavx, and shape metadata while keeping the inherited group-128 optimized path and group-256/live paths:
+  - HIP `r4d_rad_relu2_clamped_had_quant_i8g` already clamped device rows to `min(rows, max(*live, 0))` for groups 128 and 256; it now also rejects an empty `live` tensor with `RAD_E_SHAPE` after the existing `RAD_E_DTYPE` check.
+  - `libref` and `libavx` now read operand 4, validate `RAD_I32` (`RAD_E_DTYPE`) and at least one element (`RAD_E_SHAPE`), clamp active rows to `min(rows, max(*live, 0))`, and process only those rows. Absent `live` (shorter operand list or null tensor) continues to process all rows.
+  - `libref/ref_shapes.cpp` now emits the fifth descriptor with `.skip()` so the optional `live` operand is marked absent and the schema operand count matches; `libr4d/r4d_shapes.cpp` already emitted five descriptors with `opd_none()`.
+  - Focused tests in `tests/ref_test.cpp` cover M=3, n=512, groups 128 and 256: absent (4-operand and null tensor), live=1 leaving sentinel q/scale/optional-BF16 bytes untouched beyond row 0 while row 0 matches the uncapped result, optional BF16 absent, zero and negative caps leaving every output byte untouched, caps at/past M matching the uncapped result, malformed dtype/empty shape refusals with no writes, and five-descriptor shape metadata.
+  - `libavx/avx_check_hand.cpp` adds AVX-vs-libref hand cases with sentinel outputs for live=1 on both groups and refusal cases for f32 dtype and empty shape.
 
 ## Changed `.hip` files for Stage 2 `radisa`
 
@@ -54,15 +61,24 @@ Kernel header also added: `libr4d/r4d_wres_wrn.h` (shared row body and `WrnArgs`
 
 ## Verification
 
+Local checks for this follow-up head:
+
 - `python3 -B scripts/check_radiance_yaml.py configs/tp4-nemochonk-*.yaml` — passed.
-- `python3 -B -m unittest discover -s tests -p 'test_check_radiance_*.py'` — 76 tests, OK.
+- `python3 -B -m unittest discover -s tests -p 'test_check_radiance_*.py'` — passed.
 - `git diff --check` — clean.
+- No C++ was compiled or run on macOS and no local `build/` was created, per constraints; the new `tests/ref_test.cpp` and `libavx/avx_check_hand.cpp` cases are not compiled or run here.
+
+Earlier verification on this branch (before the review follow-up):
+
 - Conflict-marker scan over `arch/`, `libr4d/`, `libavx/`, `libref/`, `tests/`, `abi/`, `kernelcommon/`, `docs/`, and `configs/` — none.
 - `RAD_ABI_VERSION` verified unchanged at 52; no forbidden paths (`libr4d/r4d_hc_bf16.hip`, `arch/deepseek41/`, `core/util/json.h`) modified; no `configs/nemochonk-nano-tp2-128gib.yaml`.
-- Early parent Unraid ABI 52 compile feedback: every `.hip` kernel compiled cleanly; the reported `libr4d/r4d_selftest.cpp:33454` struct semicolon is present in this branch (`};` at line 33454).
-- Not run here (per constraints): C++ compilation on macOS, local `build/`, Unraid ABI 52 full build, CTest, strict Stage 2 `radisa`, and `chain_scalar_audit`. Those remain parent verification.
+- Parent early Unraid ABI 52 compile feedback on an earlier branch head: every `.hip` kernel compiled cleanly; the reported `libr4d/r4d_selftest.cpp:33454` struct semicolon is present in this branch (`};` at line 33454). The follow-up head has not been compiled on the target.
+
+## PR disposition
+
+PR #9 (`http://192.168.50.196:3001/pearce/radiance-tp4-lab/pulls/9`) was reviewed and blocked at `54ff0146` for the `live` operand mismatch. This follow-up commit reconciles the implementations, shape metadata, tests, and records. No merge and no cleanup performed by the worker; target build, CTest, strict Stage 2 `radisa`, and `chain_scalar_audit` at the updated head remain parent verification.
 
 ## Open questions
 
-- Parent Unraid ABI 52 build, CTest, strict Stage 2 `radisa`, and `chain_scalar_audit` results are pending; rerun after pulling this commit to confirm no remaining compile or runtime failures.
+- Parent Unraid ABI 52 build, CTest, strict Stage 2 `radisa`, and `chain_scalar_audit` at the follow-up head are pending; the new libref/libavx/HIP changes and tests have not been target-built yet.
 - Confirm the merged `can_overlap()` gating still exercises `v2.11.0`'s TP2 dual-lane overlap path where expected, now that local `op_add` combine is declared for the four-rank fused-junction case.

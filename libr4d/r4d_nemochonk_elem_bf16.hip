@@ -1411,6 +1411,7 @@ extern "C" int r4d_rad_relu2_clamped_had_quant_i8g(const RadArgs* a, RadStream s
     if (x->dtype != RAD_BF16 || q->dtype != RAD_I8 || s->dtype != RAD_F32 ||
         (y && y->dtype != RAD_BF16) || (lv && lv->dtype != RAD_I32))
         return R4D_NO(RAD_E_DTYPE);
+    if (lv && r4d_numel(lv) < 1) return R4D_NO(RAD_E_SHAPE);
     const double limit = r4d_getf(a, "limit", 0.0);
     if (!std::isfinite(limit) || !(limit > 0.0)) return R4D_NO(RAD_E_SHAPE);
     const int round = r4d_geti_or(a, "round", 0) != 0;

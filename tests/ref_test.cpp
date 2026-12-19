@@ -7319,6 +7319,146 @@ TEST(op_gemm_nt_q_relu2_had_i8g_is_the_pair) {
     }
 }
 
+/* relu2_clamped_had_quant_i8g's optional live operand caps the active rows: absent (a shorter
+ * operand list or a null tensor) writes every row; a present live [1] i32 writes
+ * min(rows, max(*live, 0)) rows for both group 128 and group 256, leaving q, scale and optional
+ * out_bf16 rows at or past the cap untouched. Malformed live dtype/shape is refused before any
+ * write. */
+TEST(op_relu2_clamped_had_quant_i8g_live_caps_rows_for_both_groups) {
+    const int64_t M = 3;
+    for (const int64_t g : { 128, 256 }) {
+        const int64_t n = 512, ngrp = n / g;
+        uint32_t rs = 0x9e3779b9u ^ (uint32_t)g;
+        T x(RAD_BF16, { M, n });
+        for (int64_t i = 0; i < M * n; ++i) {
+            rs = rs * 1664525u + 1013904223u;
+            const float v = (float)((int32_t)((rs >> 12) & 0x3ffu) - 512) / 64.0f;
+            st_dt(RAD_BF16, x.t.data, i, v);
+        }
+        const int64_t qbytes = M * n, sbytes = M * ngrp * 4, ybytes = M * n * 2;
+
+        /* Absent live: a 4-operand call and a 5-operand call with a null live tensor agree and
+         * write every row. */
+        T q_ref(RAD_I8, { M, n }), s_ref(RAD_F32, { M, ngrp }), y_ref(RAD_BF16, { M, n });
+        CHECK_OK(run("relu2_clamped_had_quant_i8g",
+                     A().t(x).t(q_ref).t(s_ref).t(y_ref)
+                         .i("M", M).i("n", n).d("limit", 16.0).i("round", 0).i("group", g)
+                         .s("dtype", "bf16")));
+
+        T q_null(RAD_I8, { M, n }), s_null(RAD_F32, { M, ngrp }), y_null(RAD_BF16, { M, n });
+        CHECK_OK(run("relu2_clamped_had_quant_i8g",
+                     A().t(x).t(q_null).t(s_null).t(y_null).tnull()
+                         .i("M", M).i("n", n).d("limit", 16.0).i("round", 0).i("group", g)
+                         .s("dtype", "bf16")));
+        CHECK(std::memcmp(q_ref.t.data, q_null.t.data, (size_t)qbytes) == 0);
+        CHECK(std::memcmp(s_ref.t.data, s_null.t.data, (size_t)sbytes) == 0);
+        CHECK(std::memcmp(y_ref.t.data, y_null.t.data, (size_t)ybytes) == 0);
+
+        /* live=1: row 0 matches the uncapped result; rows 1..M-1 keep their sentinels. */
+        T q(RAD_I8, { M, n }), s(RAD_F32, { M, ngrp }), y(RAD_BF16, { M, n });
+        std::fill(q.mem.begin(), q.mem.end(), (uint8_t)0x5A);
+        std::fill(s.mem.begin(), s.mem.end(), (uint8_t)0x5A);
+        std::fill(y.mem.begin(), y.mem.end(), (uint8_t)0x5A);
+        T live1(RAD_I32, { 1 }); live1.n({ 1 });
+        CHECK_OK(run("relu2_clamped_had_quant_i8g",
+                     A().t(x).t(q).t(s).t(y).t(live1)
+                         .i("M", M).i("n", n).d("limit", 16.0).i("round", 0).i("group", g)
+                         .s("dtype", "bf16")));
+        CHECK(std::memcmp(q.t.data, q_ref.t.data, (size_t)n) == 0);
+        CHECK(std::memcmp(s.t.data, s_ref.t.data, (size_t)(ngrp * 4)) == 0);
+        CHECK(std::memcmp(y.t.data, y_ref.t.data, (size_t)(n * 2)) == 0);
+        for (int64_t i = n; i < qbytes; ++i) CHECK_EQ(q.mem[(size_t)i], (uint8_t)0x5A);
+        for (int64_t i = ngrp * 4; i < sbytes; ++i) CHECK_EQ(s.mem[(size_t)i], (uint8_t)0x5A);
+        for (int64_t i = n * 2; i < ybytes; ++i) CHECK_EQ(y.mem[(size_t)i], (uint8_t)0x5A);
+
+        /* Optional out_bf16 absent: q and scale still cap at row 0 and leave rows 1+ untouched. */
+        T q_no_y(RAD_I8, { M, n }), s_no_y(RAD_F32, { M, ngrp });
+        std::fill(q_no_y.mem.begin(), q_no_y.mem.end(), (uint8_t)0x5A);
+        std::fill(s_no_y.mem.begin(), s_no_y.mem.end(), (uint8_t)0x5A);
+        CHECK_OK(run("relu2_clamped_had_quant_i8g",
+                     A().t(x).t(q_no_y).t(s_no_y).tnull().t(live1)
+                         .i("M", M).i("n", n).d("limit", 16.0).i("round", 0).i("group", g)
+                         .s("dtype", "bf16")));
+        CHECK(std::memcmp(q_no_y.t.data, q_ref.t.data, (size_t)n) == 0);
+        CHECK(std::memcmp(s_no_y.t.data, s_ref.t.data, (size_t)(ngrp * 4)) == 0);
+        for (int64_t i = n; i < qbytes; ++i) CHECK_EQ(q_no_y.mem[(size_t)i], (uint8_t)0x5A);
+        for (int64_t i = ngrp * 4; i < sbytes; ++i) CHECK_EQ(s_no_y.mem[(size_t)i], (uint8_t)0x5A);
+
+        /* Zero and negative live clamp to no rows, leaving every output byte untouched. */
+        for (int v = 0; v >= -3; v -= 3) {
+            T qz(RAD_I8, { M, n }), sz(RAD_F32, { M, ngrp }), yz(RAD_BF16, { M, n });
+            std::fill(qz.mem.begin(), qz.mem.end(), (uint8_t)0x5A);
+            std::fill(sz.mem.begin(), sz.mem.end(), (uint8_t)0x5A);
+            std::fill(yz.mem.begin(), yz.mem.end(), (uint8_t)0x5A);
+            T live(RAD_I32, { 1 }); live.n({ v });
+            CHECK_OK(run("relu2_clamped_had_quant_i8g",
+                         A().t(x).t(qz).t(sz).t(yz).t(live)
+                             .i("M", M).i("n", n).d("limit", 16.0).i("round", 0).i("group", g)
+                             .s("dtype", "bf16")));
+            for (int64_t i = 0; i < qbytes; ++i) CHECK_EQ(qz.mem[(size_t)i], (uint8_t)0x5A);
+            for (int64_t i = 0; i < sbytes; ++i) CHECK_EQ(sz.mem[(size_t)i], (uint8_t)0x5A);
+            for (int64_t i = 0; i < ybytes; ++i) CHECK_EQ(yz.mem[(size_t)i], (uint8_t)0x5A);
+        }
+
+        /* A live cap past M processes every row, matching the absent result. */
+        for (int64_t cap : { M, M + 7 }) {
+            T qb(RAD_I8, { M, n }), sb(RAD_F32, { M, ngrp }), yb(RAD_BF16, { M, n });
+            T live(RAD_I32, { 1 }); live.n({ cap });
+            CHECK_OK(run("relu2_clamped_had_quant_i8g",
+                         A().t(x).t(qb).t(sb).t(yb).t(live)
+                             .i("M", M).i("n", n).d("limit", 16.0).i("round", 0).i("group", g)
+                             .s("dtype", "bf16")));
+            CHECK(std::memcmp(qb.t.data, q_ref.t.data, (size_t)qbytes) == 0);
+            CHECK(std::memcmp(sb.t.data, s_ref.t.data, (size_t)sbytes) == 0);
+            CHECK(std::memcmp(yb.t.data, y_ref.t.data, (size_t)ybytes) == 0);
+        }
+
+        /* Malformed live dtype and empty shape are refused before any write. */
+        T qbad(RAD_I8, { M, n }), sbad(RAD_F32, { M, ngrp }), ybad(RAD_BF16, { M, n });
+        std::fill(qbad.mem.begin(), qbad.mem.end(), (uint8_t)0x5A);
+        std::fill(sbad.mem.begin(), sbad.mem.end(), (uint8_t)0x5A);
+        std::fill(ybad.mem.begin(), ybad.mem.end(), (uint8_t)0x5A);
+        T live_f32(RAD_F32, { 1 }); live_f32.f({ 1.0f });
+        CHECK_EQ(run("relu2_clamped_had_quant_i8g",
+                     A().t(x).t(qbad).t(sbad).t(ybad).t(live_f32)
+                         .i("M", M).i("n", n).d("limit", 16.0).i("round", 0).i("group", g)
+                         .s("dtype", "bf16")),
+                 RAD_E_DTYPE);
+        for (int64_t i = 0; i < qbytes; ++i) CHECK_EQ(qbad.mem[(size_t)i], (uint8_t)0x5A);
+        for (int64_t i = 0; i < sbytes; ++i) CHECK_EQ(sbad.mem[(size_t)i], (uint8_t)0x5A);
+        for (int64_t i = 0; i < ybytes; ++i) CHECK_EQ(ybad.mem[(size_t)i], (uint8_t)0x5A);
+        T live_empty(RAD_I32, { 1 }); live_empty.t.shape[0] = 0;
+        CHECK_EQ(run("relu2_clamped_had_quant_i8g",
+                     A().t(x).t(qbad).t(sbad).t(ybad).t(live_empty)
+                         .i("M", M).i("n", n).d("limit", 16.0).i("round", 0).i("group", g)
+                         .s("dtype", "bf16")),
+                 RAD_E_SHAPE);
+        for (int64_t i = 0; i < qbytes; ++i) CHECK_EQ(qbad.mem[(size_t)i], (uint8_t)0x5A);
+        for (int64_t i = 0; i < sbytes; ++i) CHECK_EQ(sbad.mem[(size_t)i], (uint8_t)0x5A);
+        for (int64_t i = 0; i < ybytes; ++i) CHECK_EQ(ybad.mem[(size_t)i], (uint8_t)0x5A);
+    }
+}
+
+/* Its cold description carries one entry per schema operand: five, with the optional live cap
+ * marked absent so a tool binds it as a null tensor. */
+TEST(op_relu2_clamped_had_quant_i8g_describes_optional_live) {
+    const RadKernelInfo* k = kern("relu2_clamped_had_quant_i8g");
+    REQUIRE(k != nullptr && k->opd_shape != nullptr);
+    A pa; pa.i("M", 3).i("n", 512).i("group", 256).s("dtype", "bf16");
+    const RadArgs* r = pa.get();
+    RadOpdDesc d[5]{};
+    for (int i = 0; i < 5; ++i) REQUIRE_EQ(k->opd_shape(r->p, r->n_p, i, &d[i]), RAD_OK);
+    CHECK_EQ(d[0].dtype, (uint32_t)RAD_BF16);
+    CHECK_EQ(d[1].dtype, (uint32_t)RAD_I8);
+    CHECK_EQ(d[2].dtype, (uint32_t)RAD_F32);
+    CHECK_EQ(d[3].dtype, (uint32_t)RAD_BF16);
+    CHECK_EQ(d[2].rank, 2u);
+    CHECK_EQ(d[2].shape[1], 2LL);
+    CHECK((d[4].flags & RAD_OPD_F_ABSENT) != 0);
+    RadOpdDesc extra{};
+    CHECK_EQ(k->opd_shape(r->p, r->n_p, 5, &extra), RAD_E_SHAPE);
+}
+
 /* gated_quant_fp8 into an int8 `q` (a shared expert's gate in front of its int8 down projection,
  * ActQ::q8_fed) writes quant_act_i8g's codes over the bf16 product, as libr4d's kernel does:
  * scale amax / 127 per group, not E4M3's amax / 448 saturated into int8. Checked against the pair
