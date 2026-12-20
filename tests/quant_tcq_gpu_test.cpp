@@ -149,6 +149,7 @@ TEST(the_card_writes_the_hosts_bytes) {
         { "L16 k4 rb32, the computed code",           16, 4, 32, 256, 256, true,  true,  1.0f, "mad" },
         { "L16 k3 rb32, the computed code",           16, 3, 32, 256, 256, true,  true,  1.0f, "mad" },
         { "L15 k2, one cost buffer, computed",        15, 2, 0,  256, 256, true,  true,  1.0f, "mad" },
+        { "L15 k1, L2 cost buffers, computed",        15, 1, 0,  256, 256, true,  true,  1.0f, "mad" },
     };
     for (const Case& c : cases) {
         std::vector<float> w = draw(c.N * c.K, 500 + (uint64_t)c.L * 16 + (uint64_t)c.k, 6.0f);
