@@ -1631,6 +1631,7 @@ int router_scored_vl_body(const RadArgs* a, RadStream stream) {
     if (!sc) return R4D_NO(RAD_E_UNSUPPORTED);
     int score;
     if (!std::strcmp(sc, "sigmoid")) score = kSigmoid;
+    else if (!std::strcmp(sc, "sigmoid_logit")) score = kSigmoidLogit;
     else if (!std::strcmp(sc, "sqrtsoftplus")) score = kSqrtSoftplus;
     else if (!std::strcmp(sc, "softmax")) score = kSoftmax;
     else return R4D_NO(RAD_E_UNSUPPORTED);

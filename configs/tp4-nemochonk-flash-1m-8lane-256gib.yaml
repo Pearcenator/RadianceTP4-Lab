@@ -1,8 +1,8 @@
 # 4 x 32 GiB Radeon AI PRO R9700 (128 GiB VRAM); 256 GiB installed host RAM.
-# 8-lane 1M-context (1,048,576 tokens) TP4 preset for NemoChonk-Flash-422B-A24B-Preview
-# (176.27 GiB single-cohort layer-banded IQ3R-S). Uses `--kv-streaming on` on the 37 sparse
-# SDSA layers (top-2048 token selection) so 8 concurrent long-context lanes mirror KV in host
-# RAM without evicting the ~101 GiB VRAM expert slab.
+# 8-lane long-context TP4 preset for NemoChonk-Flash-422B-A24B-Preview
+# (176.27 GiB single-cohort layer-banded IQ3R-S). Keeps `kv-streaming: "off"` because
+# `arch/mistrallarge5/rad_block_sdsa.h` does not support KV streaming on sparse SDSA caches
+# and aborts at runtime if KV streaming windows `kv_sdsa_core`.
 # Edit `model:` and `draft-vocab:` paths before starting.
 server:
   host: 127.0.0.1
@@ -24,8 +24,7 @@ models:
     embedding-placement: ram
     vision-tower-placement: ram
     kv-cache-dtype: fp8
-    kv-streaming: "on"
-    kv-host-tokens: 2097152
+    kv-streaming: "off"
     max-model-len: 1048576
     max-num-seqs: 8
     max-num-batched-tokens: 4096

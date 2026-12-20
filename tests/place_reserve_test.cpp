@@ -22,8 +22,11 @@
 #include "mem/pools.h"
 #include "place/mover.h"
 #include "place/planner.h"
+#include "fleet/config.h"
 
 #include <cstdint>
+#include <fstream>
+#include <sstream>
 #include <string>
 #include <vector>
 
@@ -281,4 +284,47 @@ TEST(the_reserve_flags_parse_and_refuse_what_is_out_of_range) {
     CHECK(parse({ "--place-shadow-slots", "-1" }, &bad) != RAD_OK);
     CHECK(parse({ "--place-turnover-floor", "-2" }, &bad) != RAD_OK);
     CHECK(parse({ "--place-turnover-floor", "x" }, &bad) != RAD_OK);
+}
+
+/* The TP4 256 GiB preset ships the trim: its two keys load through the fleet YAML into the Config
+ * the engine is built from (no card, no model file read). */
+TEST(the_tp4_256gib_preset_loads_with_the_trim_keys) {
+    std::string path = __FILE__;
+    path = path.substr(0, path.rfind('/')) + "/../configs/tp4-ds41-256gib.yaml";
+    std::ifstream in(path);
+    REQUIRE(in.good());
+    std::stringstream ss;
+    ss << in.rdbuf();
+    fleet::FleetConfig fc;
+    REQUIRE_EQ(fleet::parse(ss.str(), path, &fc), RAD_OK);
+    REQUIRE_EQ(fc.models.size(), 1u);
+    CHECK_EQ(fc.models[0].cfg.place_shadow_slots, 8ll);
+    CHECK_EQ(fc.models[0].cfg.place_turnover_floor, 8ll);
+    CHECK_EQ(fc.models[0].cfg.tp, 4);
+}
+
+/* The shipping content of the TP4 256 GiB preset: 16 sequences, the vision tower in host RAM, the
+ * decode-hot expert profile named, the sampler defaults and the two aliases all reach the Config
+ * the engine is built from. */
+TEST(the_tp4_256gib_preset_carries_the_shipping_keys) {
+    std::string path = __FILE__;
+    path = path.substr(0, path.rfind('/')) + "/../configs/tp4-ds41-256gib.yaml";
+    std::ifstream in(path);
+    REQUIRE(in.good());
+    std::stringstream ss;
+    ss << in.rdbuf();
+    fleet::FleetConfig fc;
+    REQUIRE_EQ(fleet::parse(ss.str(), path, &fc), RAD_OK);
+    REQUIRE_EQ(fc.models.size(), 1u);
+    const fleet::ModelEntry& m = fc.models[0];
+    CHECK_EQ(m.cfg.max_seqs, 16ll);
+    CHECK(m.cfg.tower_placement == TablePlacement::Ram);
+    CHECK_EQ(m.cfg.expert_profile, std::string("/models/ds41-1214-live-expert-profile-43l.json"));
+    CHECK_NEAR(m.cfg.sample_temp, 1.0f, 1e-6);
+    CHECK_NEAR(m.cfg.sample_top_p, 0.95f, 1e-6);
+    CHECK_EQ(m.cfg.sample_top_k, 20);
+    CHECK_EQ(m.cfg.host_pool_mib, 19456ll);   /* a rank's share of the 77824 at --tp 4 */
+    REQUIRE_EQ(m.aliases.size(), 2u);
+    CHECK_EQ(m.aliases[0], std::string("deepseek41"));
+    CHECK_EQ(m.aliases[1], std::string("deepseek-v4.1-flash-1214"));
 }
