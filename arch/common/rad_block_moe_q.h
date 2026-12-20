@@ -2440,7 +2440,9 @@ inline int MoeQ::declare(RadBuilder* b, Names& nm, const Geom& geom, int l,
         gq_sh.silu_only = c.shared_situ;
         if ((c.situ || c.shared_situ) && c.situ_gate_cap > 0) gq_sh.situ_beta = c.situ_gate_cap;
         if ((c.situ || c.shared_situ) && c.situ_up_cap > 0) gq_sh.situ_linear_beta = c.situ_up_cap;
-        RAD_ARCH_TRY(gq_sh.declare(b, g, w.sgu, w.sff, c.n_ff_shared, sact, c.rows,
+        Geom gsh = g;
+        if (w.sff.q8_fed && sh_down.probed_i8) gsh.w_bf16 = false;
+        RAD_ARCH_TRY(gq_sh.declare(b, gsh, w.sgu, w.sff, c.n_ff_shared, sact, c.rows,
                                    sh_down.reads_x && !(w.sff.q8_fed && sh_down.probed_i8),
                                    false, sh_limit, c.swiglu_step != 0));
         /* An IQR gate_up between the rotated int8 trunk's fed pairs folds SwiGLU and the rotating
