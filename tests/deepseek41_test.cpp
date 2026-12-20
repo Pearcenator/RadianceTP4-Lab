@@ -291,10 +291,11 @@ TEST(ds41_routing_counts_are_persistent_so_the_file_stager_reads_only_what_route
 
 /* A router's f32 projection is held as bf16 and read by gemm_nt_f32's bf16-weight form only where
  * the core says every stored value of it is a bf16 value (rad_weight_bf16_exact). Here layer 0's
- * router is and layer 1's is not: layer 0 declares bf16 and passes w_dtype bf16 to each of its
- * projections (the column share at two and three ranks too), layer 1 keeps stock's f32 weight and
- * ops; with no router exact, nothing changes anywhere. The journal says how many routers were
- * held. */
+ * router is and layer 1's is not: layer 0 declares bf16 and passes w_dtype bf16 to its projection
+ * (v2.11.0 SplitF32Proj runs bf16-weight routers locally on BF16 WMMA rather than column-splitting
+ * with an f32 all_gather), while layer 1 keeps stock's f32 weight and ops (including the column
+ * share at two and three ranks); with no router exact, nothing changes anywhere. The journal says
+ * how many routers were held. */
 TEST(ds41_a_router_goes_bf16_only_where_every_stored_value_is_a_bf16_value) {
     for (int world : { 1, 2, 3 })
         for (bool any : { false, true }) {
@@ -332,9 +333,10 @@ TEST(ds41_a_router_goes_bf16_only_where_every_stored_value_is_a_bf16_value) {
             }
             CHECK_EQ(w0, 1);
             CHECK_EQ(w1, 1);
-            /* One rank runs the projection; two and three ranks also run its column share. */
-            CHECK_EQ(op0, world == 1 ? 1 : 2);
-            CHECK_EQ(op1, op0);
+            /* F32 routers also declare their column share at two and three ranks; BF16 routers
+             * run locally on BF16 WMMA without SplitF32Proj. */
+            CHECK_EQ(op0, (world == 1 || any) ? 1 : 2);
+            CHECK_EQ(op1, world == 1 ? 1 : 2);
             CHECK_EQ(bad, 0);
             int said = 0;   /* Ds41Meta has three layers, each with its router. */
             for (const auto& note : b.notes)
