@@ -536,17 +536,12 @@ void r4dchain_gemm_i8a8_narrow(R4D_NARROW_PARAMS) {
     const int8_t* __restrict__ Bp, const float* __restrict__ Sb, uint16_t* __restrict__ C,     \
     uint32_t rows, uint32_t cols, uint32_t M, uint32_t b_ld, uint32_t sb_ld
 
-/* AQL unbarred occupancy budget on a 64-CU gfx1201 (core/device/aql.cpp chain_room): a launch
- * whose own wave or block count already fills or exceeds the budget can never drop an AQL barrier
- * before or after itself, and chaining it would only add prologue/epilogue atomic contention and
- * prevent subsequent data-independent dispatches from overlapping. */
-constexpr uint32_t kI8ChainMaxWaves  = 384u;
-constexpr uint32_t kI8ChainMaxBlocks = 128u;
-inline bool i8_kpar_chain_ok(bool asked, int64_t M, uint32_t nblk, uint32_t wpb,
-                             uint32_t lds_bytes = 0u) {
-    const uint32_t max_b = (lds_bytes > 32768u) ? (kI8ChainMaxBlocks / 2u) : kI8ChainMaxBlocks;
-    return asked && r4d_chain_rows_ok(M) && nblk < max_b &&
-           (uint64_t)nblk * wpb < kI8ChainMaxWaves;
+/* Drop v2.11.0's occupancy cap (PR #1486): on dedicated single-engine GPUs the CP launches AQL
+ * packets in FIFO order so every block a chained kernel waits on is already scheduled before the
+ * waiting block takes a CU slot. Keeping the occupancy cap unchained most wide decode GEMMs. */
+inline bool i8_kpar_chain_ok(bool asked, int64_t M, uint32_t /*nblk*/, uint32_t /*wpb*/,
+                             uint32_t /*lds_bytes*/ = 0u) {
+    return asked && r4d_chain_rows_ok(M);
 }
 
 typedef uint32_t r4d_u32x4_a8 __attribute__((ext_vector_type(4), aligned(8)));
