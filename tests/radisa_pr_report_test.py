@@ -447,6 +447,24 @@ class IsaGateTest(unittest.TestCase):
         self.assertEqual(rep["status"], "FAIL")
         self.assertIn("refusing self-waiver", err)
 
+    def test_base_ref_never_waives_missing_spill_metadata(self):
+        stripped_s = "\n".join(
+            ln for ln in self.kernel_s.splitlines() if ".vgpr_spill_count" not in ln
+        ) + "\n"
+        def ok_compile(hip_path, out_asm, **_kw):
+            out_asm.parent.mkdir(parents=True, exist_ok=True)
+            out_asm.write_text(stripped_s)
+            return True, "", ["clang++", "-S", "--cuda-device-only", "-o", str(out_asm), str(hip_path)]
+        def missing_meta_radisa(asm_path, **_kw):
+            meta = dict(FULL_META)
+            del meta[".vgpr_spill_count"]
+            return 0, report(kernel_rep(meta)), ""
+        rc, rep, _, _ = self._run_base_ref_repo("// base\n", "// head\n", ok_compile, missing_meta_radisa)
+        self.assertEqual(rc, 1)
+        self.assertEqual(rep["status"], "FAIL")
+        self.assertEqual(rep["pre_existing_failures"], [])
+        self.assertTrue(any(".vgpr_spill_count" in m for m in rep["failures"]))
+
     def test_same_stem_units_in_different_dirs_do_not_collide_on_asm_path(self):
         seen_asm = []
         with tempfile.TemporaryDirectory() as tmp:

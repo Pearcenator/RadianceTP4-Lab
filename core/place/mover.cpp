@@ -166,6 +166,7 @@ int Mover::init(const Program& prog, const Plan& plan, const MoverConfig& cfg, P
     cfg_ = cfg;
     budget_ = budget;
     stats_ = MoverCounters{};
+    reclaim_cooldown_ = 0;
     if (!budget_)
         RAD_WARN("mover: no Pools given; allocating the slab and host pool directly (test only)");
 
@@ -2898,15 +2899,17 @@ int Mover::balance_arena(ByteArena& ar, HeatEngine* heat, bool* touched) {
         }
     }
     if (drained) { *touched = true; return RAD_OK; }
-    if (reclaim_cooldown_ > 0) return RAD_OK;
 
     /* 5. Fast unified fill: promote globally hottest off-card units across BOTH classes into
      * surplus middle buffer AND free covered lent strips (above reserve) in ONE balance() call.
      * When loans exist, also keep own VRAM filled down to a 4*widest frontier cushion even when
      * lent strips are full: own-VRAM promotions free their HostArena backup slot (preventing
-     * unnecessary SSD evictions) and survive prefill recalls. */
-    const int64_t total_fill = std::max<int64_t>(
-        0, (ar.gap() + free_own_bytes + free_flex_slots_bytes + free_lent_bytes) - want_reserve);
+     * unnecessary SSD evictions) and survive prefill recalls. During reclaim_cooldown_, hold off
+     * lent-strip refills (total_fill = 0) while still allowing own-VRAM promotions (own_fill). */
+    const int64_t total_fill = (reclaim_cooldown_ > 0)
+        ? 0
+        : std::max<int64_t>(
+              0, (ar.gap() + free_own_bytes + free_flex_slots_bytes + free_lent_bytes) - want_reserve);
     const int64_t own_fill =
         (has_loans && file_.ok())
             ? std::max<int64_t>(0, (ar.gap() + free_own_bytes) - 4 * ar.widest)
@@ -3139,12 +3142,12 @@ int Mover::idle_tick(HeatEngine* heat) {
 int Mover::reclaim(int lender, int64_t amount, HeatEngine* heat) {
     RAD_TRY(set_loan(lender, amount));
     if (loan_held(lender) <= loan_[lender]) return RAD_OK;
-    reclaim_cooldown_ = kLoanFillCooldown;
     if (!compute_ || !mover_) {
         RAD_ERR("mover: a loan cannot be recalled with no compute stream bound; nothing orders "
                 "the kernels that may still read the slots");
         return RAD_E_STATE;
     }
+    reclaim_cooldown_ = kLoanFillCooldown;
     /* No copy may still be writing a slot: drain the mover's stream, then retire to publish
      * promotions that landed in slots about to be taken back. */
     RAD_TRY(flush_moves());

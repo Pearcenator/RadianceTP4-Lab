@@ -1794,7 +1794,18 @@ const RadBatch* BatchBuilder::build_encoder(const std::vector<EncoderPart>& part
                                             const RadEncoderDecl& enc) {
     if (!mm_on_ || parts.empty() || enc.modalities == 0) return nullptr;
     const int64_t enc_dim = enc.patch_dim;
+    if (enc_dim <= 0 || enc.max_patches <= 0 || enc.max_patches > enc_patches_ ||
+        enc.max_patches > enc_pix_elems_ / enc_dim) {
+        RAD_ERR("encoder pass: declared %lld patches of %lld elements exceeds staging capacity",
+                (long long)enc.max_patches, (long long)enc_dim);
+        return nullptr;
+    }
     const int64_t max_segs = enc.max_patches / (enc.merge > 0 ? enc.merge : 1) + 1;
+    if (max_segs > enc_segs_) {
+        RAD_ERR("encoder pass: declared %lld segments exceeds staging capacity %lld",
+                (long long)max_segs, (long long)enc_segs_);
+        return nullptr;
+    }
     const int64_t max_rows = enc.merge > 0 ? enc.max_patches / enc.merge : enc.max_patches;
     int64_t n_patch = 0, n_seg = 0, max_seg = 0, n_rows = 0;
     enc_cu_host_[0] = 0;
@@ -1807,9 +1818,11 @@ const RadBatch* BatchBuilder::build_encoder(const std::vector<EncoderPart>& part
                     it.n_seg);
             return nullptr;
         }
-        const int64_t np = it.patch_at(p.seg0 + p.n_seg) - it.patch_at(p.seg0);
-        if (it.patch_dim != enc_dim || n_patch + np > enc.max_patches ||
-            n_seg + p.n_seg > max_segs) {
+        const int64_t p0 = it.patch_at(p.seg0);
+        const int64_t np = it.patch_at(p.seg0 + p.n_seg) - p0;
+        if (p0 < 0 || np < 0 || it.patch_dim != enc_dim || n_patch + np > enc.max_patches ||
+            n_seg + p.n_seg > max_segs ||
+            (size_t)(p0 + np) > it.pixels.size() / (size_t)enc_dim) {
             RAD_ERR("encoder pass: %lld patches in %lld segments do not fit the declared pass of "
                     "%lld patches of %lld elements", (long long)(n_patch + np),
                     (long long)(n_seg + p.n_seg), (long long)enc.max_patches, (long long)enc_dim);
@@ -1823,7 +1836,7 @@ const RadBatch* BatchBuilder::build_encoder(const std::vector<EncoderPart>& part
         }
         n_rows += part_rows;
         std::memcpy(enc_pix_host_ + n_patch * enc_dim,
-                    it.pixels.data() + it.patch_at(p.seg0) * enc_dim,
+                    it.pixels.data() + p0 * enc_dim,
                     (size_t)(np * enc_dim) * sizeof(uint16_t));
         n_patch += np;
         for (int32_t q = p.seg0; q < p.seg0 + p.n_seg; ++q) {

@@ -764,7 +764,7 @@ def cmd_isa_gate(args: argparse.Namespace) -> int:
     _unwaivable_kinds = frozenset({"compile", "asm-metadata", "no-kernels", "not-audited", "not-in-asm"})
 
     def _is_unwaivable(kind: str) -> bool:
-        return kind in _unwaivable_kinds or kind.startswith("top:")
+        return kind in _unwaivable_kinds or kind.startswith("top:") or kind.startswith("meta:")
 
     if base_report_arg:
         gate_failures, waived_identical, waived_cold = _classify_against_base(
