@@ -1,0 +1,21 @@
+# 2 x 32 GiB Radeon AI PRO R9700 (64 GiB VRAM, gfx1201, 210 W); fits easily in all_vram at TP2.
+# Hemmingway-1.5 (`gostar77/hemmingway-1.5-iq4r-s-tool-tail-mtp-gptq`, 14 GiB).
+# Edit `model:` path before starting.
+server:
+  host: 127.0.0.1
+  port: 11437
+  kernels: libr4d,spechub,libavx,libgeneric,libref
+memory:
+  gpu-headroom-mib: 96
+models:
+  hemmingway-1.5:
+    preload: true
+    model: /models/hemmingway-1.5-iq4r-s-tool-tail-mtp-gptq/hemmingway-1.5-iq4r-s-tool-tail-mtp-gptq.rad
+    tp: 2
+    max-num-seqs: 8
+    max-model-len: 262144
+    placement: all_vram
+    kv-cache-dtype: i8
+    num-speculative-tokens: auto
+    draft-window: adaptive
+    draft-coupling: "on"

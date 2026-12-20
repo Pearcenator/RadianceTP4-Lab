@@ -1,0 +1,44 @@
+# 4 x 32 GiB Radeon AI PRO R9700 (128 GiB VRAM, gfx1201, 210 W); 128+ GiB host RAM.
+# ERNIE-5.5-Flash-Preview (`ernie55-u21.rad`, 121.4 GiB: IQ8R trunk + IQR-V4 experts + DSpark block-7 drafter).
+# Uses stock v2.11.0 DSpark drafting (the earlier PR #1236 coupled DSpark + RDNA4 HCA/DSA/mHC
+# branch on v2.10.1 is not yet ported onto v2.11.0).
+# Edit `model:` and `override-chat-template:` paths before starting.
+server:
+  host: 127.0.0.1
+  port: 11437
+  kernels: libr4d,spechub,libavx,libgeneric,libref
+memory:
+  gpu-headroom-mib: 64
+  host-mib: 131072
+models:
+  ernie55-u21:
+    aliases: [ernie-5.5-flash, ernie55-flash]
+    model: /models/ernie55-u21/ernie55-u21.rad
+    preload: true
+    tp: 4
+    tp-wire: exact
+    tp-wire-min-kb: 16
+    placement: expert_tiered
+    draft-expert-placement: auto
+    embedding-placement: ram
+    host-pool-mib: 36864
+    copyless-residents: false
+    weights-disk-tier: false
+    max-model-len: 200000
+    max-num-seqs: 8
+    max-num-batched-tokens: 8192
+    checkpoint-interval: 2048
+    prefill-span: 4
+    prefill-span-min: 0
+    prefill-span-first: "on"
+    busy-prefill-chunk: 1088
+    prefill-span-pass: step
+    kv-cache-dtype: bf16
+    prefix-cache-mib: 0
+    prefix-cache-ttl: 0
+    override-chat-template: /models/ernie-5.5-flash-iq8r-dspark-radiance/ernie55-chat-template.jinja
+    num-speculative-tokens: 7
+    deterministic: false
+    temp: 1.0
+    top-p: 0.95
+    top-k: 64
