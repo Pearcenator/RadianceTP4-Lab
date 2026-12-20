@@ -831,10 +831,15 @@ AVX_KERNEL(swiglu_clamped_had_quant_i8g) {
     if (g > 4096) return RAD_E_UNSUPPORTED;
     const int64_t M_full = gu0.shape[0];
     if (gu0.rank != 2 || M_full < 1 || gu0.shape[1] != 2 * n) return RAD_E_SHAPE;
+    if (gu0.dtype != RAD_BF16 && gu0.dtype != RAD_F16 && gu0.dtype != RAD_F32) return RAD_E_DTYPE;
+    if (q0.dtype != RAD_I8 || s0.dtype != RAD_F32 || (ob0 && ob0->dtype != RAD_BF16))
+        return RAD_E_DTYPE;
     const int64_t ngrp = n / g;
-    if ((q0.rank == 2 && (q0.shape[0] < M_full || q0.shape[1] != n)) || numel(&q0) < M_full * n)
+    if ((q0.rank != 1 && q0.rank != 2) ||
+        (q0.rank == 2 && (q0.shape[0] < M_full || q0.shape[1] != n)) || numel(&q0) < M_full * n)
         return RAD_E_SHAPE;
-    if ((s0.rank == 2 && (s0.shape[0] < M_full || s0.shape[1] != ngrp)) || numel(&s0) < M_full * ngrp)
+    if ((s0.rank != 1 && s0.rank != 2) ||
+        (s0.rank == 2 && (s0.shape[0] < M_full || s0.shape[1] != ngrp)) || numel(&s0) < M_full * ngrp)
         return RAD_E_SHAPE;
     if (ob0 && (ob0->rank != 2 || ob0->shape[0] != M_full || ob0->shape[1] != n))
         return RAD_E_SHAPE;

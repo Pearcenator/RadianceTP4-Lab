@@ -7643,6 +7643,25 @@ TEST(op_swiglu_clamped_had_quant_i8g_validates_capacity_and_live) {
         A a; a.t(gu).t(qbad).t(sbad).t(ybad).t(live_empty); base_params(a);
         CHECK_EQ(run("swiglu_clamped_had_quant_i8g", a), RAD_E_SHAPE);
     }
+    /* Invalid output dtypes and rank > 2 must still be rejected even when live=0. */
+    T q_f32(RAD_F32, { M, n }), s_i8(RAD_I8, { M, ngrp }), y_f32(RAD_F32, { M, n });
+    {
+        A a; a.t(gu).t(q_f32).t(sbad).t(ybad).t(live0); base_params(a);
+        CHECK_EQ(run("swiglu_clamped_had_quant_i8g", a), RAD_E_DTYPE);
+    }
+    {
+        A a; a.t(gu).t(qbad).t(s_i8).t(ybad).t(live0); base_params(a);
+        CHECK_EQ(run("swiglu_clamped_had_quant_i8g", a), RAD_E_DTYPE);
+    }
+    {
+        A a; a.t(gu).t(qbad).t(sbad).t(y_f32).t(live0); base_params(a);
+        CHECK_EQ(run("swiglu_clamped_had_quant_i8g", a), RAD_E_DTYPE);
+    }
+    T q_rank3(RAD_I8, { M, 1, n });
+    {
+        A a; a.t(gu).t(q_rank3).t(sbad).t(ybad).t(live1); base_params(a);
+        CHECK_EQ(run("swiglu_clamped_had_quant_i8g", a), RAD_E_SHAPE);
+    }
     for (uint8_t b : qbad.mem) CHECK_EQ(b, (uint8_t)0x5A);
     for (uint8_t b : sbad.mem) CHECK_EQ(b, (uint8_t)0x5A);
     for (uint8_t b : ybad.mem) CHECK_EQ(b, (uint8_t)0x5A);

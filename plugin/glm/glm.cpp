@@ -208,6 +208,7 @@ int rad_glm_swiglu_quant_shape(const RadParam* p, int n_p, int operand, RadOpdDe
 int rad_glm_swiglu_quant_replaces(const RadParam* p, int n_p, uint64_t present, int step,
                                   RadFuseStep* out) {
     if (!out) return RAD_E_INVAL;
+    if (RAD_FUSE_HAS(present, 4)) return RAD_E_UNSUPPORTED;
     const RadParam* M = rad_param_find(p, n_p, "M");
     const RadParam* n = rad_param_find(p, n_p, "n");
     const RadParam* lim = rad_param_find(p, n_p, "limit");

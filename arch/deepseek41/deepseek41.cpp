@@ -4686,6 +4686,36 @@ static int probe(const RadModelMeta* meta, RadArchProbe* out) {
     return RAD_OK;
 }
 
+/* PassTape geometry key: dsp_context (draft_pass < 0) reads the span [last_tap_r0, last_tap_r0 +
+ * last_tap_rn) recorded by the preceding trunk step, which switches from the trailing (window + 32)
+ * suffix to the full T rows whenever the trunk carried ckpt_cut > 0 while block_context's own
+ * ckpt_cut stays 0. Mixing (r0, rn) and forcing the full-chunk ckpt_cut tap to run live prevents
+ * replaying a tail-only recording over rows [0, keep) or tripping a PassTape key collision. */
+static uint64_t pass_key(RadCtx* x, const RadBatch* batch, const int32_t*) {
+    if (!x || !batch) return 0;
+    if (batch->phase == RAD_PHASE_PREFILL || batch->phase == RAD_PHASE_MIXED) return 0;
+    const int r = rad_rank(x);
+    if (r < 0 || r >= MAX_RANKS || !models[r]) return 0;
+    const Model& m = *models[r];
+    if (batch->draft_pass < 0 && m.dsp.on && !m.zero) {
+        int64_t r0 = 0, rn = batch->n_tok;
+        if (m.dsp.last_tap_T == batch->n_tok && m.dsp.last_tap_rn > 0 &&
+            m.dsp.last_tap_r0 + m.dsp.last_tap_rn <= batch->n_tok) {
+            r0 = m.dsp.last_tap_r0;
+            rn = m.dsp.last_tap_rn;
+        }
+        const int64_t keep = m.c.window > 0 ? m.c.window + 32 : 0;
+        if (keep > 0 && batch->n_seq == 1 && batch->n_tok > keep && r0 == 0 && rn == batch->n_tok)
+            return 0;
+        uint64_t h = 0x517cc1b727220a95ull;
+        h ^= (uint64_t)r0 * 0x9e3779b97f4a7c15ull;
+        h = (h ^ (h >> 30)) * 0xbf58476d1ce4e5b9ull;
+        h ^= (uint64_t)rn * 0x94d049bb133111ebull;
+        return h | 1ull;
+    }
+    return 1ull;
+}
+
 /* DSML tool calls with typed argument tags, which the template analysis cannot state. */
 static const RadChatFormat* chat_format(const RadModelMeta*) { return rad::arch::deepseek41_chat_format(); }
 }  // namespace deepseek41
@@ -4696,4 +4726,7 @@ RAD_ARCH_CHAT_FORMAT(deepseek41)
 RAD_ARCH_PLUGIN(deepseek41, "deepseek41", "", "0.1.0",
                 "DeepSeek-V4.1: hyper-connection streams, window + sparse compressed latent "
                 "attention, sqrt(softplus) MoE, Engram")
+extern "C" uint64_t rad_arch_pass_key(RadCtx* c, const RadBatch* batch, const int32_t* used_max_h) {
+    return deepseek41::pass_key(c, batch, used_max_h);
+}
 #endif

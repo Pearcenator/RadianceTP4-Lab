@@ -2438,3 +2438,54 @@ TEST(glm_router_row_split_joins_selected_rows_in_rank_order) {
         for (const auto& is : run.ctx.issues) CHECK(is.op != run.router.gather_ids);
     }
 }
+
+/* dsp_context (draft_pass < 0) switches between tapping the trailing (window + 32) suffix and all
+ * T rows when the preceding trunk chunk carried ckpt_cut > 0, while block_context's own ckpt_cut
+ * stays 0. deepseek41::pass_key must return 0 (run live) on the full-chunk ckpt_cut tap and a
+ * distinct nonzero key for the tail tap so PassTape never replays mismatched rows or aborts. */
+TEST(ds41_dsp_context_pass_key_separates_ckpt_cut_and_tail_taps) {
+    Ds41Meta dm(2, false, true, 3, false, 1, 3);
+    RadBuilder b;
+    b.kv_block = 2;
+    ds41_encs(b);
+    RadBuildCtx c = ds41_ctx(RAD_BF16, 0, 1);
+    c.max_tok = 512;
+    c.max_spec = 3;
+    c.draft_coupling = 1;
+    REQUIRE_EQ(deepseek41::declare(&b, &dm.meta, &c), RAD_OK);
+    auto& m = *deepseek41::models[0];
+    REQUIRE(m.dsp.on);
+    const int64_t keep = m.c.window + 32;
+    const int64_t T = keep + 64;
+
+    RadCtx ctx{};
+    ctx.rank = 0;
+    ctx.world = 1;
+    RadBatch cb{};
+    cb.phase = RAD_PHASE_DECODE;
+    cb.draft_pass = -1;
+    cb.n_seq = 1;
+    cb.n_tok = T;
+    cb.ckpt_cut = 0;
+
+    /* Normal tail tap (trunk had ckpt_cut == 0): nonzero key mixing (T - keep, keep). */
+    m.dsp.last_tap_T = T;
+    m.dsp.last_tap_r0 = T - keep;
+    m.dsp.last_tap_rn = keep;
+    const uint64_t k_tail = deepseek41::pass_key(&ctx, &cb, nullptr);
+    CHECK(k_tail != 0);
+
+    /* Full-chunk tap (trunk had ckpt_cut > 0): must return 0 so PassTape runs dsp_context live. */
+    m.dsp.last_tap_T = T;
+    m.dsp.last_tap_r0 = 0;
+    m.dsp.last_tap_rn = T;
+    CHECK_EQ(deepseek41::pass_key(&ctx, &cb, nullptr), (uint64_t)0);
+
+    /* Decode trunk/query passes remain recordable (nonzero). */
+    RadBatch dec{};
+    dec.phase = RAD_PHASE_DECODE;
+    dec.draft_pass = 0;
+    dec.n_seq = 1;
+    dec.n_tok = 1;
+    CHECK(deepseek41::pass_key(&ctx, &dec, nullptr) != 0);
+}

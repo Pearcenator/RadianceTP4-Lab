@@ -1614,6 +1614,9 @@ int Ctx::async_start(const TapeHost& th, RadStream ls, bool lane1) {
     A->started = true;
     A->had_rp = rp.n > 0 && tp[0].data != nullptr;
     A->th = std::thread([this, A, tp, rp, n, lf, args, e0, e1, ls]() mutable {
+        /* Bind this rank's GPU ordinal on the worker thread so HIP event waits and any device
+         * queries target device_ rather than HIP's default device 0 on TP2/TP4. */
+        (void)rad_dev_set(device_);
         int rc = RAD_OK;
         if (e0) rc = rad_event_sync(e0);
         if (rc >= 0 && e1) rc = rad_event_sync(e1);
@@ -1636,7 +1639,6 @@ int Ctx::async_start(const TapeHost& th, RadStream ls, bool lane1) {
         if (rc >= 0) {
             args.t = tp;                     /* bound as a play binds it */
             rc = lf(&args, ls);
-            rad_dev_host_wrote();
         }
         A->rc = rc;
     });
@@ -1651,6 +1653,7 @@ int Ctx::async_join(int slot) {
     if (!a.started) return RAD_OK;
     a.started = false;
     if (a.th.joinable()) a.th.join();
+    if (a.rc >= 0) rad_dev_host_wrote();
     ++n_host_syncs_;
     if (a.had_rp) ++rowpf_calls_;
     rowpf_pages_ += a.pages;
