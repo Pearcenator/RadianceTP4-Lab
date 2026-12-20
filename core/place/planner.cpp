@@ -959,7 +959,7 @@ int Planner::assign_expert_tiered(Plan* p) {
                 ++n_exp_classes;
                 if (spilled_c[c] > 0) ++n_spilled_classes;
             }
-            if (n_exp_classes > 2 && n_spilled_classes > 0) {
+            if (n_exp_classes > 2 && n_spilled_classes == 2) {
                 for (MoveUnit& mu : p->units) {
                     if (mu.slab_class < 0) continue;
                     const size_t c = (size_t)mu.slab_class;
