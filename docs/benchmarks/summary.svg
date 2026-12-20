@@ -116,14 +116,14 @@
 <text class="mname" x="44" y="456">DeepSeek V4.1 Flash 1214</text>
 <text class="mmeta" x="44" y="472">IQR-V4 · Engram · DSpark</text>
 <rect class="track" x="278" y="447" width="340" height="16" rx="4" />
-<rect x="278" y="447" width="77.6" height="16" rx="4" fill="#e5484d" />
-<text class="val" x="628" y="459">109.8</text>
-<text class="valm" x="278" y="475">TTFT 168 ms</text>
+<rect x="278" y="447" width="76.8" height="16" rx="4" fill="#e5484d" />
+<text class="val" x="628" y="459">108.7</text>
+<text class="valm" x="278" y="475">TTFT 167 ms</text>
 <rect class="track" x="716" y="447" width="290" height="16" rx="4" />
-<rect x="716" y="447" width="70.5" height="16" rx="4" fill="#f59e0b" />
-<text class="val" x="1016" y="459">3,308</text>
+<rect x="716" y="447" width="79.4" height="16" rx="4" fill="#f59e0b" />
+<text class="val" x="1016" y="459">3,724</text>
 <text class="valm" x="716" y="475">@16K prompt</text>
 <line class="grid" x1="28" y1="486" x2="1092" y2="486" />
-<text class="sub" x="28" y="510">Updated Dec 19, 2026 · 10:57 p.m. CST · Source: docs/benchmarks/history.json</text>
+<text class="sub" x="28" y="510">Updated Dec 19, 2026 · 11:59 p.m. CST · Source: docs/benchmarks/history.json</text>
 <text class="valm" x="1092" y="510" text-anchor="end">Interactive history &amp; filters: pearcenator.github.io/RadianceTP4-Lab</text>
 </svg>
