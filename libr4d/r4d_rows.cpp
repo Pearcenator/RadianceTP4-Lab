@@ -6888,6 +6888,7 @@ extern "C" int rad_kernel_chain(int i) {
          * gemm_bf16x12_nt_tiled, stays plain) */
         "gemm_bf16x12_nt_m16", "gemm_bf16x12_nt_m64",
         "ar_oneshot_3rank_exact", "ar_oneshot_4rank_exact", "ar_twoshot_4rank_exact",
+        "ar_oneshot_8rank_exact",
         /* the two-rank one-shot at a decode-sized message, and the rotated wire's row for the
          * messages under its size floor, which the exact kernel carries */
         "ar_oneshot_2rank_exact", "ar_oneshot_2rank_wht6",
@@ -7029,6 +7030,7 @@ extern "C" int rad_kernel_chain(int i) {
         "qsa_work_pool_tail_bf16", "qsa_norm_work_pool_tail_bf16",
         "qsa_norm_work_pool_tail_fp8", "qsa_norm_work_pool_tail_i8",
         "idx_score_bf16", "dfly_sel_i32", "gate_mul_bf16", "had_quant_act_i8g",
+        "dspark_walk_step_f32",
 };
     for (const char* p : kChained)
         if (std::strcmp(k->name, p) == 0) return 2;

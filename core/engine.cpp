@@ -148,6 +148,11 @@ bool tp_gate_contended(const std::vector<int>& cards) {
         }
         auto pit = g_tp_pause.find(c);
         if (pit != g_tp_pause.end() && pit->second > 0) return true;
+        auto git = g_tp_card_gate.find(c);
+        if (git != g_tp_card_gate.end() && git->second) {
+            std::lock_guard<std::mutex> gl(git->second->mu);
+            if (git->second->writers_waiting > 0) return true;
+        }
     }
     return false;
 }
@@ -454,8 +459,11 @@ int Engine::park(int64_t drain_ms, const PageOut& req, PageResult* got, std::str
      * the arena lent keeps the arena copied. */
     /* Reclaim can itself submit copies. Any failure aborts the handoff before paging or
      * discarding memory, and leaves the engine owned and charged for a fenced retry. */
-    auto refuse = [&](int status, const char* operation) {
-        memory_fence_status_.store(status, std::memory_order_release);
+    auto refuse = [&](int status, const char* operation, bool fence_failed = false) {
+        /* Only a failed device fence leaves the step loop unable to trust stream ordering and
+         * forces a fenced retry. Recall/slab/loan errors abort before paging or discarding any
+         * memory and leave the resident model serving after reattach. */
+        if (fence_failed) memory_fence_status_.store(status, std::memory_order_release);
         (void)xflex_settle();
         *why = std::string(operation) + "; memory remains owned";
         hold_release();
@@ -480,7 +488,8 @@ int Engine::park(int64_t drain_ms, const PageOut& req, PageResult* got, std::str
         if (r->ctx.arena_base() && top > fixed && r->mover.loan_held(Mover::kLendArena) == 0)
             spare.push_back({ (const char*)r->ctx.arena_base() + fixed, top - fixed });
     }
-    if (const int rc = drain_streams(); rc < 0) return refuse(rc, "post-recall device fence failed");
+    if (const int rc = drain_streams(); rc < 0)
+        return refuse(rc, "post-recall device fence failed", true);
     int unback_rc = RAD_OK;
     const char* unback_op = nullptr;
     {
@@ -2296,6 +2305,18 @@ int Engine::step_loop() {
             res.first_row = so.first_row.data();
         }
         res.path = so.path.empty() ? nullptr : so.path.data();
+        /* Snapshot the fields tgate_pid_probe_take reads from plan.e[].req before commit():
+         * commit may finish/cancel and release Requests, and the probe runs after it. */
+        tgate_pid_rows_.clear();
+        tgate_pid_rows_.reserve(plan.e.size());
+        for (const StepEntry& e : plan.e) {
+            TgatePidRow row{};
+            row.slot = e.card >= 0 ? e.card : (e.slot >= 0 ? e.slot : -1);
+            row.id = e.req ? e.req->id : 0;
+            row.use_control_vector = e.req && e.req->sp.use_control_vector;
+            row.is_prefill = e.is_prefill;
+            tgate_pid_rows_.push_back(row);
+        }
         st = sched_.commit(res);
         if (t_on) phase_mark(PH_COMMIT);
         if (st < 0) { RAD_ERR("commit: %s", rad_strerror(st)); return fail_loop(st); }
@@ -2474,6 +2495,13 @@ int Engine::stream_probe_issue(const RadBatch* b) {
                     rad_dev_last_error());
             return RAD_E_STATE;
         }
+        /* The copy above already captured this step's overflow latch. Clear it right behind the
+         * copy, before issue_ahead() can enqueue the next resolve on the same stream; clearing it
+         * later in stream_probe_take() would erase an ahead step's overflow before its copy. */
+        if (rad_memset_async(sv->ctl + 3, 0, 4, st) < 0) {
+            RAD_ERR("kv streaming: could not clear the overflow latch: %s", rad_dev_last_error());
+            return RAD_E_STATE;
+        }
     }
     return RAD_OK;
 }
@@ -2486,7 +2514,6 @@ int Engine::stream_probe_take(const RadBatch* b, bool prefill_done, bool request
     if (!b || !stream_ctl_p_ || b->n_kv_groups <= 0) return RAD_OK;
     const size_t n = (size_t)b->n_kv_groups;
     if (stream_prev_.size() < n) stream_prev_.assign(n, StreamRead{});
-    RadStream st = ranks_[0]->ctx.stream();
     bool       overflowed = false;
     std::string overflow_why;
     for (size_t i = 0; i < n; ++i) {
@@ -2533,7 +2560,11 @@ int Engine::stream_probe_take(const RadBatch* b, bool prefill_done, bool request
         (void)sched_.fail_prefilling(overflow_why.c_str());
         for (size_t i = 0; i < n; ++i) {
             const RadKVStream* sv = b->kv[i].stream;
-            if (sv && sv->ctl) (void)rad_memset_async(sv->ctl + 3, 0, 4, st);
+            if (sv && sv->ctl) {
+                /* The card latch was already cleared in stream_probe_issue() behind this step's
+                 * copy; clear the host edge detector with it so a later overflow is reported. */
+                stream_prev_[i].overflow = false;
+            }
         }
     }
     return RAD_OK;
@@ -2977,14 +3008,14 @@ void Engine::tgate_pid_probe_take(const StepPlan& plan, const StepOut& so) {
     const int64_t n_gates = std::min<int64_t>(cvec_.tgate_n_gates, RAD_CONTROL_VECTOR_MAX_TOKEN_GATES);
     if (cvec_.tgate_pid_cfg.size() < (size_t)(n_gates * 5)) return;
 
-    for (size_t i = 0; i < plan.e.size(); ++i) {
-        const StepEntry& e = plan.e[i];
-        const Request* r = e.req;
-        const int32_t slot = e.card >= 0 ? e.card : (e.slot >= 0 ? e.slot : -1);
+    const size_t n_rows = std::min(plan.e.size(), tgate_pid_rows_.size());
+    for (size_t i = 0; i < n_rows; ++i) {
+        const TgatePidRow& e = tgate_pid_rows_[i];
+        const int32_t slot = e.slot;
         if (slot < 0 || (int64_t)slot >= tgate_pid_max_slots_) continue;
         TgatePidSlot& ss = tgate_pid_slots_[(size_t)slot];
 
-        if (!r || !r->sp.use_control_vector) {
+        if (!e.use_control_vector || e.id == 0) {
             ss = TgatePidSlot{};
             continue;
         }
@@ -2993,9 +3024,9 @@ void Engine::tgate_pid_probe_take(const StepPlan& plan, const StepOut& so) {
             ss = TgatePidSlot{};
             continue;
         }
-        if (ss.req_id != r->id) {
+        if (ss.req_id != e.id) {
             ss = TgatePidSlot{};
-            ss.req_id = r->id;
+            ss.req_id = e.id;
         }
         if (e.is_prefill) {
             /* Prefill chunks reset PID history; wait for the first decode step to populate u. */
