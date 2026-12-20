@@ -3008,7 +3008,8 @@ extern "C" int r4d_rad_gemm_i8a8_multi(const RadArgs* a, RadStream stream) {
     const bool wide = grp == (long long)R4D_I8_GROUP_WIDE;
     I8KparSlices S{};
     long long M = -1, K = -1;
-    uint32_t blocks = 0;
+    uint32_t blocks = 0, max_N = 0;
+    bool any_pitched_y = false;
     for (uint32_t i = 0; i < kI8MultiMax; ++i) {
         const long long Ni = r4d_geti_or(a, kN[i], 0);
         if (Ni <= 0) break;
@@ -3042,6 +3043,8 @@ extern "C" int r4d_rad_gemm_i8a8_multi(const RadArgs* a, RadStream stream) {
         S.c[i]  = (uint16_t*)g.y->data;
         S.rows[i]  = (uint32_t)g.N;
         S.c_ld[i]  = (uint32_t)g.y_ld;
+        if (g.y_ld > g.N) any_pitched_y = true;
+        if ((uint32_t)g.N > max_N) max_N = (uint32_t)g.N;
         S.a_ld[i]  = (uint32_t)g.a_ld;
         S.sa_ld[i] = (uint32_t)g.sa_ld;
         blocks += (uint32_t)(g.N / 16);
@@ -3075,10 +3078,13 @@ extern "C" int r4d_rad_gemm_i8a8_multi(const RadArgs* a, RadStream stream) {
     do { if (ngrp >= 4u)      R4D_I8M_NT(4u, sb_);                                             \
          else if (ngrp >= 2u) R4D_I8M_NT(2u, sb_);                                             \
          else                 R4D_I8M_NT(1u, sb_); } while (0)
+    const uint32_t kw8_lim = (M <= 8) ? 3072u : 2048u;
     if (wide) {
         R4D_I8M_KW(256u);
     } else if (ngrp == 6u) {
         R4D_I8M_CH(6u, kBlock, 1u, true);
+    } else if (any_pitched_y && M <= 16 && max_N <= kw8_lim && ngrp >= 8u) {
+        R4D_I8M_CH(8u, kBlock, 1u, false);
     } else if (ngrp >= 4u) {
         R4D_I8M_CH(4u, kBlock, 1u, false);
     } else if (ngrp >= 2u) {

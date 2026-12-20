@@ -1140,6 +1140,7 @@ __global__ __launch_bounds__(32 * WV) void mix_split_retire_kernel(
             __builtin_amdgcn_fence(__ATOMIC_ACQUIRE, "agent");
             mix_finish_row<HC>(part, chunks, o, row);
         }
+        lds_barrier();
     }
     if (CH::on) r4d_chain_done();
 }
@@ -1225,7 +1226,11 @@ int mix_emit(RadStream stream, const RadTensor& h, const RadTensor& fn, const Mi
     if (scratch && scratch_bytes >= need) {
         float* part = (float*)scratch;
         if constexpr (HC <= 4) {
-            if (rows <= 8) {
+            static const bool retire_on = [] {
+                const char* s = std::getenv("RADIANCE_DS41_MIX_RETIRE");
+                return !s || !*s || std::strcmp(s, "0") != 0;
+            }();
+            if (retire_on && rows <= 8) {
                 if (unsigned* ctr = r4d::keyed_block(r4d::Keyed::MhcMix, stream, o.pre,
                                                      8u * 32u * sizeof(unsigned))) {
                     return R4D_CH_EMIT(chain, stream, (mix_split_retire_kernel<HC, 8, kMixSteps, CH>),

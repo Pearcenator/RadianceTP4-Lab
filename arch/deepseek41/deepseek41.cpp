@@ -569,6 +569,8 @@ struct Model {
     bool ar_pcn4 = true;
     bool dedup_q = true;
     bool qkv_multi = true;
+    bool oa_multi_on = true;
+    bool swiglu_quant_on = true;
     bool idx_short = false;
     bool fuse_conn = true;
     bool fuse_qb = true;
@@ -1683,7 +1685,7 @@ static int buffers(RadBuilder* b, Model& m) {
         m.qm_s8_d = db(nm.f("qm_s8_d"), RAD_F32, { qmr, scale_groups(D) });
         m.qm_q8_ql = db(nm.f("qm_q8_ql"), RAD_I8, { qmt, c.q_lora });
         m.qm_s8_ql = db(nm.f("qm_s8_ql"), RAD_F32, { qmt, scale_groups(c.q_lora) });
-        if (m.gr > 1 && m.gr <= 3 && (HD % RAD_SCALE_GROUP) == 0 &&
+        if (m.oa_multi_on && m.gr > 1 && m.gr <= 3 && (HD % RAD_SCALE_GROUP) == 0 &&
             ((HD / m.gr) % RAD_SCALE_GROUP) == 0) {
             m.qm_q8_oa = db(nm.f("qm_q8_oa"), RAD_I8, { qmr, HD });
             m.qm_s8_oa = db(nm.f("qm_s8_oa"), RAD_F32, { qmr, scale_groups(HD) });
@@ -2394,7 +2396,7 @@ static int layer(RadBuilder* b, Model& m, Layer& L, int l) {
                                 RAD_STR("from", "bf16"), RAD_STR("to", "bf16") },
                               {}, { m.oa_g }, { m.oa });
         }
-        if (m.qkv_multi && m.qm_q8_oa && m.qm_s8_oa && m.gr > 1 && m.gr <= 3 &&
+        if (m.qkv_multi && m.oa_multi_on && m.qm_q8_oa && m.qm_s8_oa && m.gr > 1 && m.gr <= 3 &&
             rad_op_declared(b, "gemm_nt_q_multi") && (c.o_rank % 16) == 0 &&
             (gd % RAD_SCALE_GROUP) == 0) {
             const int64_t m_hi = std::min<int64_t>(T, 16);
@@ -2494,7 +2496,7 @@ static int layer(RadBuilder* b, Model& m, Layer& L, int l) {
     s.cfg.router_w_bf16 = 1;
     s.cfg.route_scale = c.route_scale;
     s.cfg.swiglu_limit = c.swiglu_limit;
-    s.cfg.swiglu_quant = 1;
+    s.cfg.swiglu_quant = m.swiglu_quant_on ? 1 : 0;
     s.cfg.shared_ungated = 1;
     s.cfg.shared_one_external = m.shared_one != 0;
     s.cfg.calib = (m.calib_hi > m.calib_lo && l >= m.calib_lo && l < m.calib_hi) ? 1 : 0;
@@ -2523,8 +2525,9 @@ static int layer(RadBuilder* b, Model& m, Layer& L, int l) {
             lmw.h.q8_fed = lmw.h.q8_rot = true;
         }
     }
-    if (!s.cfg.calib && lmw.sff.q8 && lmw.sff.s8 && lmw.sff.g8 == RAD_SCALE_GROUP &&
-        shared_shdown_is_hi8(b, m, l, s) && rad_op_declared(b, "swiglu_clamped_had_quant_i8g"))
+    if (m.swiglu_quant_on && !s.cfg.calib && lmw.sff.q8 && lmw.sff.s8 &&
+        lmw.sff.g8 == RAD_SCALE_GROUP && shared_shdown_is_hi8(b, m, l, s) &&
+        rad_op_declared(b, "swiglu_clamped_had_quant_i8g"))
         lmw.sff.q8_fed = lmw.sff.q8_rot = true;
     DS_TRY(L.moe.declare(b, nm, g, l, lmw, s, false, false));
     /* The coded routed gate_up fills the card on its own at decode, so the shared gate_up and
@@ -2771,7 +2774,7 @@ static int dsp_stage_ops(RadBuilder* b, Model& m, Layer& L, int st_idx) {
                                 RAD_STR("from", "bf16"), RAD_STR("to", "bf16") },
                               {}, { d.oa_g }, { d.oa });
         }
-        if (m.qkv_multi && m.qm_q8_oa && m.qm_s8_oa && m.gr > 1 && m.gr <= 3 &&
+        if (m.qkv_multi && m.oa_multi_on && m.qm_q8_oa && m.qm_s8_oa && m.gr > 1 && m.gr <= 3 &&
             rad_op_declared(b, "gemm_nt_q_multi") && (c.o_rank % 16) == 0 &&
             (gd % RAD_SCALE_GROUP) == 0) {
             const int64_t m_hi = std::min<int64_t>(Q, 16);
@@ -2852,7 +2855,7 @@ static int dsp_stage_ops(RadBuilder* b, Model& m, Layer& L, int st_idx) {
     s.cfg.router_w_bf16 = 1;
     s.cfg.route_scale = c.route_scale;
     s.cfg.swiglu_limit = c.swiglu_limit;
-    s.cfg.swiglu_quant = 1;
+    s.cfg.swiglu_quant = m.swiglu_quant_on ? 1 : 0;
     s.cfg.shared_ungated = 1;
     s.cfg.shared_one_external = d.shared_one != 0;
     s.cfg.allow_mxfp4 = 1;
@@ -2901,8 +2904,9 @@ static int dsp_stage_ops(RadBuilder* b, Model& m, Layer& L, int st_idx) {
             dmw.h.q8_fed = dmw.h.q8_rot = true;
         }
     }
-    if (!s.cfg.calib && dmw.sff.q8 && dmw.sff.s8 && dmw.sff.g8 == RAD_SCALE_GROUP &&
-        shared_shdown_is_hi8(b, m, l, s) && rad_op_declared(b, "swiglu_clamped_had_quant_i8g"))
+    if (m.swiglu_quant_on && !s.cfg.calib && dmw.sff.q8 && dmw.sff.s8 &&
+        dmw.sff.g8 == RAD_SCALE_GROUP && shared_shdown_is_hi8(b, m, l, s) &&
+        rad_op_declared(b, "swiglu_clamped_had_quant_i8g"))
         dmw.sff.q8_fed = dmw.sff.q8_rot = true;
     DS_TRY(L.moe.declare(b, nm, g, l, dmw, s, false, false));
     if (m.trim & kTrimShRouter) L.moe.sh_router_rows = ar_pcn_max_rows();
@@ -3421,6 +3425,10 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
     if (const char* s = std::getenv("RADIANCE_DS41_AR_PCN4")) m.ar_pcn4 = !std::strcmp(s, "1");
     if (const char* s = std::getenv("RADIANCE_DS41_DEDUP_Q")) m.dedup_q = !std::strcmp(s, "1");
     if (const char* s = std::getenv("RADIANCE_DS41_QKV_MULTI")) m.qkv_multi = !std::strcmp(s, "1");
+    if (const char* s = std::getenv("RADIANCE_DS41_OA_MULTI"))
+        m.oa_multi_on = !*s || std::strcmp(s, "0") != 0;
+    if (const char* s = std::getenv("RADIANCE_DS41_SWIGLU_QUANT"))
+        m.swiglu_quant_on = !*s || std::strcmp(s, "0") != 0;
     if (const char* s = std::getenv("RADIANCE_DS41_INDEX_SHORT")) m.idx_short = !std::strcmp(s, "1");
     if (const char* s = std::getenv("RADIANCE_DS41_FUSE_CONN"))
         m.fuse_conn = !*s || std::strcmp(s, "0") != 0;
