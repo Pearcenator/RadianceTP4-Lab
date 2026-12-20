@@ -2122,11 +2122,11 @@ TEST(ds41_iq8r_head_declares_and_issues_at_most_64_rows_a_launch) {
         CHECK_EQ(ct.n, n);
         CHECK_EQ(qa.off_in, first * D);       /* logit_input rows [first, first + n) */
         CHECK_EQ(qa.rows_in, n);
-        CHECK_EQ(qa.off_out, first * D);      /* head_q8 */
-        CHECK_EQ(gm.off_in, first * D);       /* head_q8 */
-        CHECK_EQ(gm.off_out, first * V);      /* head_bf16 */
+        CHECK_EQ(qa.off_out, 0LL);            /* head_q8: 64-row per-slice scratch reused from row 0 */
+        CHECK_EQ(gm.off_in, 0LL);             /* head_q8 */
+        CHECK_EQ(gm.off_out, 0LL);            /* head_bf16: 64-row per-slice scratch reused from row 0 */
         CHECK_EQ(gm.rows_out, n);
-        CHECK_EQ(ct.off_in, first * V);       /* head_bf16 */
+        CHECK_EQ(ct.off_in, 0LL);             /* head_bf16 */
         CHECK_EQ(ct.off_out, first * V);      /* logits */
         CHECK_EQ(ct.rows_out, n);
     }
@@ -2135,8 +2135,27 @@ TEST(ds41_iq8r_head_declares_and_issues_at_most_64_rows_a_launch) {
     for (int slice = 0; slice < 2; ++slice) {
         const long long first = slice * 64, n = slice == 0 ? 64 : 16;
         for (int k = 0; k < 3; ++k) CHECK_EQ(big->drafter[(size_t)slice * 3 + (size_t)k].n, n);
-        CHECK_EQ(big->drafter[(size_t)slice * 3 + 1].off_out, first * V);
+        CHECK_EQ(big->drafter[(size_t)slice * 3 + 1].off_out, 0LL);
         CHECK_EQ(big->drafter[(size_t)slice * 3 + 2].off_out, first * V);
+    }
+    /* Scratch buffers are capped to one slice (64 rows) and the slice loop's input + quant buffers
+     * stay live through the cast op so the arena packer cannot alias logit_input with head_bf16 or
+     * logits across slices. */
+    {
+        const RecBuf* hq = find_b(big->b, "head_q8");
+        const RecBuf* hs = find_b(big->b, "head_s8");
+        const RecBuf* hb = find_b(big->b, "head_bf16");
+        const RecBuf* li = find_b(big->b, "logit_input");
+        REQUIRE(hq && hs && hb && li);
+        CHECK_EQ(hq->d.shape[0], 64LL);
+        CHECK_EQ(hs->d.shape[0], 64LL);
+        CHECK_EQ(hb->d.shape[0], 64LL);
+        const auto& m = *deepseek41::models[0];
+        REQUIRE(m.head_cast > 0 && (size_t)m.head_cast <= big->b.ops.size());
+        const auto& rd = big->b.ops[(size_t)m.head_cast - 1].reads;
+        CHECK(std::find(rd.begin(), rd.end(), m.logit_input) != rd.end());
+        CHECK(std::find(rd.begin(), rd.end(), m.head_q8) != rd.end());
+        CHECK(std::find(rd.begin(), rd.end(), m.head_s8) != rd.end());
     }
 
     /* 48 rows (8 seqs x 6; drafter 8 x 5 = 40), and exactly 64 (16 seqs x 4; drafter 48): no extra

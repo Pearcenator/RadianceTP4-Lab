@@ -883,19 +883,26 @@ static int head_iq8r_declare(RadBuilder* b, Model& m, int64_t rows, rad_buf x, r
                  RAD_INT("group", RAD_I8_GROUP_WIDE), RAD_STR("dtype", "i8a8h") },
                { m.head, m.wsc.at(m.head) }, { m.head_q8, m.head_s8 }, { m.head_bf });
     *cast = cast_op(b, R, V, "bf16", "f32", m.head_bf, y);
-    return *qa && *gemm && *cast ? RAD_OK : RAD_E_INVAL;
+    if (!*qa || !*gemm || !*cast) return RAD_E_INVAL;
+    /* head_iq8r_issue loops qa -> gemm -> cast in kHeadSliceRows-row slices, so `x` stays live
+     * across later slices while gemm/cast write `head_bf` and `y`, and `head_q8`/`head_s8` must
+     * stay disjoint from `y` when slice 2+ overwrites them. Reading them at `*cast` forces every
+     * pair's lifetime to overlap at `*cast` in the arena packer. */
+    const rad_buf keep[] = { x, m.head_q8, m.head_s8 };
+    rad_op_reads(b, *cast, keep, 3);
+    return RAD_OK;
 }
 /* Issue it: the quantiser, the GEMM, the cast, once for each slice of at most kHeadSliceRows rows of
- * `in` [N, n_embd] into `out` [N, n_vocab]. The first slice's operands are the whole-buffer ones
- * (brow_slice at row 0 is brows), so a step of 64 rows or fewer is issued as it always was. */
+ * `in` [N, n_embd] into `out` [N, n_vocab]. The scratch buffers hold one slice and are reused from
+ * row 0 on each iteration, so a step of 64 rows or fewer is issued as it always was. */
 static void head_iq8r_issue(RadCtx* x, const Model& m, rad_op qa, rad_op gemm, rad_op cast, int64_t N,
                             rad_buf in, rad_buf out) {
     const int64_t D = m.c.n_embd, V = m.g.n_vocab;
     for (int64_t first = 0; first < N; first += kHeadSliceRows) {
         const int64_t n = std::min(kHeadSliceRows, N - first);
-        const RadOperand aq = brow_slice(m.head_q8, first, n, D),
-                         as = brow_slice(m.head_s8, first, n, D / RAD_I8_GROUP_WIDE),
-                         bf = brow_slice(m.head_bf, first, n, V);
+        const RadOperand aq = brows(m.head_q8, n),
+                         as = brows(m.head_s8, n),
+                         bf = brows(m.head_bf, n);
         RAD_ISSUE_N(x, qa, n, brow_slice(in, first, n, D), aq, as);
         RAD_ISSUE_N(x, gemm, n, aq, as, RAD_W(m.head), RAD_W(m.wsc.at(m.head)), bf, RAD_NONE, RAD_NONE);
         RAD_ISSUE_N(x, cast, n, bf, brow_slice(out, first, n, V));
@@ -3524,8 +3531,9 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
                 RAD_ACCESS_VOCAB);
     if (!m.token || !m.head) return RAD_E_INVAL;
     if (head_is_iq8r(b, m)) {
-        /* shared by the trunk's head and the drafter's: one pair at the wide group, sized for either */
-        const int64_t HR = std::max<int64_t>(g.max_logit_rows, m.dsp.on ? m.dsp.Q : 0);
+        /* shared by the trunk's head and the drafter's: one slice wide, reused from row 0 each slice */
+        const int64_t HR = std::min<int64_t>(
+            std::max<int64_t>(g.max_logit_rows, m.dsp.on ? m.dsp.Q : 0), kHeadSliceRows);
         m.head_iq8r = true;
         m.head_q8 = decl_b(b, nm.f("head_q8"), RAD_I8, { HR, D });
         m.head_s8 = decl_b(b, nm.f("head_s8"), RAD_F32, { HR, D / RAD_I8_GROUP_WIDE });
