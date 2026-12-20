@@ -1100,6 +1100,14 @@ static bool shared_shgu_compatible_hi8(RadBuilder* b, Model& m, int l, const Moe
         return linear_w8h_group(e) == RAD_SCALE_GROUP;
     return !linear_is_w8(e);
 }
+static bool shared_shdown_is_hi8(RadBuilder* b, Model& m, int l, const MoeQ::Src& s) {
+    if (m.g.n_ff <= 0 || (m.g.n_ff % RAD_SCALE_GROUP) != 0) return false;
+    RadEncoding e{};
+    const char* jn = m.nm.f("blk.%d.ffn_down_shexp.weight", l);
+    if (!weight_enc(b, jn, &e) && (!s.shared_mlp_down || !weight_enc(b, s.shared_mlp_down, &e)))
+        return false;
+    return linear_w8h_form(e) != W8hForm::None && linear_w8h_group(e) == RAD_SCALE_GROUP;
+}
 /* Fused FFN connection + rotated group-128 int8 quantiser: writes both the unrotated bf16 FFN
  * input (for the router) and the rotated int8 pair read by both routed and shared gate_up. */
 static void ffn_conn_hq(RadBuilder* b, const Model& m, Layer& L, int64_t rows, rad_buf in,
@@ -2486,6 +2494,7 @@ static int layer(RadBuilder* b, Model& m, Layer& L, int l) {
     s.cfg.router_w_bf16 = 1;
     s.cfg.route_scale = c.route_scale;
     s.cfg.swiglu_limit = c.swiglu_limit;
+    s.cfg.swiglu_quant = 1;
     s.cfg.shared_ungated = 1;
     s.cfg.shared_one_external = m.shared_one != 0;
     s.cfg.calib = (m.calib_hi > m.calib_lo && l >= m.calib_lo && l < m.calib_hi) ? 1 : 0;
@@ -2514,6 +2523,9 @@ static int layer(RadBuilder* b, Model& m, Layer& L, int l) {
             lmw.h.q8_fed = lmw.h.q8_rot = true;
         }
     }
+    if (!s.cfg.calib && lmw.sff.q8 && lmw.sff.s8 && lmw.sff.g8 == RAD_SCALE_GROUP &&
+        shared_shdown_is_hi8(b, m, l, s) && rad_op_declared(b, "swiglu_clamped_had_quant_i8g"))
+        lmw.sff.q8_fed = lmw.sff.q8_rot = true;
     DS_TRY(L.moe.declare(b, nm, g, l, lmw, s, false, false));
     /* The coded routed gate_up fills the card on its own at decode, so the shared gate_up and
      * mix_f go under the router's projection instead (MoeQ::sh_router_rows). The fused collapse's
@@ -2840,6 +2852,7 @@ static int dsp_stage_ops(RadBuilder* b, Model& m, Layer& L, int st_idx) {
     s.cfg.router_w_bf16 = 1;
     s.cfg.route_scale = c.route_scale;
     s.cfg.swiglu_limit = c.swiglu_limit;
+    s.cfg.swiglu_quant = 1;
     s.cfg.shared_ungated = 1;
     s.cfg.shared_one_external = d.shared_one != 0;
     s.cfg.allow_mxfp4 = 1;
@@ -2888,6 +2901,9 @@ static int dsp_stage_ops(RadBuilder* b, Model& m, Layer& L, int st_idx) {
             dmw.h.q8_fed = dmw.h.q8_rot = true;
         }
     }
+    if (!s.cfg.calib && dmw.sff.q8 && dmw.sff.s8 && dmw.sff.g8 == RAD_SCALE_GROUP &&
+        shared_shdown_is_hi8(b, m, l, s) && rad_op_declared(b, "swiglu_clamped_had_quant_i8g"))
+        dmw.sff.q8_fed = dmw.sff.q8_rot = true;
     DS_TRY(L.moe.declare(b, nm, g, l, dmw, s, false, false));
     if (m.trim & kTrimShRouter) L.moe.sh_router_rows = ar_pcn_max_rows();
     L.post_f = op(b, "mhc_post", hcp, {}, { d.act.x, d.h1, d.post, d.comb }, { d.h0 });

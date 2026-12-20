@@ -938,7 +938,7 @@ inline int GateQuant::declare(RadBuilder* b, const Geom& g, rad_buf gate_up, con
         const bool hi8 = a.q8_fed && a.q8_rot;
         const int64_t rows = max_rows > 0 ? max_rows : g.max_tok;
         const bool oss = alpha > 0.0;
-        if (fuse_clamped && !step && !oss && !bf16 && !a.q8_fed && a.cq() && a.cs() &&
+        if (fuse_clamped && !step && !oss && !bf16 && !a.q8_fed && !a.ue8m0 && a.cq() && a.cs() &&
             rad_op_declared(b, "swiglu_clamped_quant_fp8")) {
             op =
                 RAD_OP(b, "swiglu_clamped_quant_fp8",

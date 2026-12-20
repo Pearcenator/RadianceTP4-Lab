@@ -33992,14 +33992,23 @@ static void ds41_cn_hq_case(const Plugin& pl, const char* name) {
  * the host's). Gates and ups reach past the limit on both sides. */
 static void swiglu_clamped_quant_fp8_case(const Plugin& pl, const char* name) {
     const bool g32 = std::strstr(name, "_g32") != nullptr;
-    const int64_t grp = g32 ? 32 : 128;
+    const bool iq8r = std::strstr(name, "_iq8r") != nullptr;
+    const bool i8 = std::strstr(name, "_i8g") != nullptr || iq8r;
+    const int64_t grp = g32 ? 32 : iq8r ? 256 : 128;
+    const uint32_t qdt = i8 ? RAD_I8 : RAD_F8E4M3;
     const RadKernelInfo* r = find(pl, name);
-    const RadKernelInfo* qa = find(pl, g32 ? "quant_act_fp8_g32" : "quant_act_fp8");
-    if (!r || !qa) { ok(name, false, "row or quant_act_fp8 oracle absent"); return; }
+    const RadKernelInfo* qa = find(pl, iq8r ? "had_quant_act_iq8r"
+                                     : i8   ? "had_quant_act_i8g"
+                                     : g32  ? "quant_act_fp8_g32"
+                                            : "quant_act_fp8");
+    if (!r || !qa) { ok(name, false, "row or quant_act oracle absent"); return; }
     const float lim = 7.0f;
+    const std::vector<int64_t> ns = iq8r ? std::vector<int64_t>{ 256, 2048, 3072 }
+                                  : i8   ? std::vector<int64_t>{ 128, 512, 2304, 3072 }
+                                  : g32  ? std::vector<int64_t>{ 128, 2048, 3072 }
+                                         : std::vector<int64_t>{ 128, 1000, 2048, 3072 };
     for (const int64_t M : { (int64_t)1, (int64_t)7, (int64_t)33 }) {
-        for (const int64_t n : g32 ? std::vector<int64_t>{ 128, 2048, 3072 }
-                                   : std::vector<int64_t>{ 128, 1000, 2048, 3072 }) {
+        for (const int64_t n : ns) {
             const int64_t nkb = (n + grp - 1) / grp;
             std::vector<uint16_t> hgu((size_t)(M * 2 * n));
             for (int64_t i = 0; i < M * 2 * n; ++i)
@@ -34013,13 +34022,13 @@ static void swiglu_clamped_quant_fp8_case(const Plugin& pl, const char* name) {
                                              PS("dtype", "bf16") };
                 if (chain) ps.push_back(PI("chain", 1));
                 for (int k = 0; k < 3; ++k) { st_memset(d_q[k], 0x5a, (size_t)(M * n)); st_memset(d_s[k], 0x5a, (size_t)(M * nkb * 4)); }
-                int rc = launch_row(r, { T(d_gu, RAD_BF16, { M, 2 * n }), T(d_q[0], RAD_F8E4M3, { M, n }),
+                int rc = launch_row(r, { T(d_gu, RAD_BF16, { M, 2 * n }), T(d_q[0], qdt, { M, n }),
                                          T(d_s[0], RAD_F32, { M, nkb }), T(d_y, RAD_BF16, { M, n }) }, ps);
                 if (rc == RAD_OK)
-                    rc = launch_row(r, { T(d_gu, RAD_BF16, { M, 2 * n }), T(d_q[1], RAD_F8E4M3, { M, n }),
+                    rc = launch_row(r, { T(d_gu, RAD_BF16, { M, 2 * n }), T(d_q[1], qdt, { M, n }),
                                          T(d_s[1], RAD_F32, { M, nkb }), T(nullptr, RAD_BF16, {}) }, ps);
                 if (rc == RAD_OK)
-                    rc = launch_row(qa, { T(d_y, RAD_BF16, { M, n }), T(d_q[2], RAD_F8E4M3, { M, n }),
+                    rc = launch_row(qa, { T(d_y, RAD_BF16, { M, n }), T(d_q[2], qdt, { M, n }),
                                           T(d_s[2], RAD_F32, { M, nkb }) },
                                     { PI("M", M), PI("n", n), PI("group", grp), PS("dtype", "bf16") });
                 if (rc != RAD_OK) { ok(nm.c_str(), false, "rc=" + std::to_string(rc)); continue; }
@@ -44318,7 +44327,8 @@ static void device_phase(const Plugin& pl) {
             ar_mhc_group_case(pl, devs, n.c_str(), world);
         }
     }
-    for (const char* n : { "swiglu_clamped_quant_fp8", "swiglu_clamped_quant_fp8_g32" }) {
+    for (const char* n : { "swiglu_clamped_quant_fp8", "swiglu_clamped_quant_fp8_g32",
+                           "swiglu_clamped_had_quant_i8g", "swiglu_clamped_had_quant_iq8r" }) {
         if (!sel(n)) continue;
         if (!g_case) std::printf("\nclamped SwiGLU fused with the fp8 activation quant\n");
         st_set_device(devs[0]);
