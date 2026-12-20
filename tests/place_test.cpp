@@ -6732,4 +6732,42 @@ TEST(pure_prefill_preserves_decode_heat_and_skips_file_pool_eviction) {
     std::remove(path.c_str());
 }
 
+/* Four expert bit-widths (like DS41 U1/U2/U3/U6) where the hot U3/U6 cohorts fit 100% in VRAM
+ * and only U1/U2 spill to pinned host RAM: the 100%-resident hot classes must pin static with
+ * zero shadow slots, and the two spilled classes must engage the two-frontier ByteArena cleanly. */
+TEST(mixed_four_width_pins_hot_classes_and_pools_two_spilled_in_byte_arena) {
+    Fixture f;
+    /* 16 experts per layer across 2 layers: hot e=0 (6 MiB) and e=1 (4 MiB) ranked hottest so they
+     * stay 100% resident; e=2..8 (2 MiB) and e=9..15 (1 MiB) partially spill into host RAM. */
+    Plan plan = expert_plan(
+        f,
+        [](int e) {
+            if (e == 0) return 6 * MiB;
+            if (e == 1) return 4 * MiB;
+            return (e < 9 ? 2 : 1) * MiB;
+        },
+        /*vram_mib=*/48, /*host_mib=*/256);
+    int n_expert = 0, n_pooled = 0, n_static_pinned = 0;
+    for (const SlabClass& sc : plan.classes) {
+        if (sc.kind != 2) continue;
+        ++n_expert;
+        if (sc.pooled) {
+            ++n_pooled;
+        } else {
+            CHECK(!sc.movable);
+            CHECK_EQ(sc.n_shadow, (int64_t)0);
+            CHECK_EQ(sc.n_slots, (int64_t)0);
+            ++n_static_pinned;
+        }
+    }
+    CHECK_EQ(n_expert, 4);
+    CHECK_EQ(n_pooled, 2);
+    CHECK_EQ(n_static_pinned, 2);
+    Mover m;
+    CHECK_OK(m.init(f.prog, plan, MoverConfig{}));
+    HeatEngine h;
+    CHECK_OK(h.init(plan, HeatParams{}));
+    REQUIRE(h.enabled());
+}
+
 RAD_TEST_MAIN()
