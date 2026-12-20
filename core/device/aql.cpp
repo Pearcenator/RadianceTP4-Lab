@@ -1529,8 +1529,18 @@ inline uint64_t waves_of(const hsa_kernel_dispatch_packet_t* p) {
                        (uint64_t)std::max<uint16_t>(p->workgroup_size_z, 1u);
     return blocks_of(p) * ((t + 31u) / 32u);
 }
+inline bool aql_strict_chain_room(const Stream* s) {
+    static const int mode = [] {
+        const char* e = std::getenv("RADIANCE_AQL_CHAIN_ROOM");
+        if (!e || !*e) return -1;
+        return std::strcmp(e, "0") != 0 ? 1 : 0;
+    }();
+    if (mode >= 0) return mode != 0;
+    return card_shared(s);
+}
 inline bool chain_room(const Stream* s, const hsa_kernel_dispatch_packet_t* p,
                        uint64_t pkt_blocks, uint64_t pkt_waves) {
+    if (!aql_strict_chain_room(s)) return true;
     const uint64_t ncu = (s->ord < (int)G().dev.size() && G().dev[(size_t)s->ord].n_cu >= 16u)
                              ? (uint64_t)G().dev[(size_t)s->ord].n_cu
                              : 16u;
@@ -1678,8 +1688,9 @@ int dispatch(Stream* s, const KernelRec* k, dim3 g, dim3 b, void** args, size_t 
      * reaches kChainUnbarredMax so reserve() never wraps onto a live kernarg slot. */
     const uint64_t pkt_blocks = blocks_of(p);
     const uint64_t pkt_waves  = waves_of(p);
+    const bool strict_chain = aql_strict_chain_room(s);
     const bool keep = !(chain && s->prev_chained && !s->plain_inflight && !p->completion_signal.handle &&
-                        !s->peer_inflight && s->unbarred < kChainUnbarredMax &&
+                        !(s->peer_inflight && strict_chain) && s->unbarred < kChainUnbarredMax &&
                         chain_room(s, p, pkt_blocks, pkt_waves));
     /* Without the bit, a kernel that acquires for itself takes none from the packet processor,
      * unless the ring or the host asked for this one. */
@@ -1833,11 +1844,12 @@ struct PlayRun {
          * collective, say) would wait for the chained blocks only. */
         const uint64_t pkt_blocks = blocks_of(p);
         const uint64_t pkt_waves  = waves_of(p);
+        const bool strict_chain = aql_strict_chain_room(s);
         if (chain && s->prev_chained && !s->plain_inflight && !foreign && !done.handle) ordered = false;
-        /* Keep a barrier behind any peer collective (single- or multi-engine) and whenever
-         * cumulative unbarred work would exceed guaranteed CU residency so downstream spinning
-         * blocks cannot starve an upstream chained kernel or collective. */
-        if (chain && s->peer_inflight) ordered = true;
+        /* Keep a barrier behind a peer collective and whenever cumulative unbarred work would
+         * exceed guaranteed CU residency on shared cards (or when RADIANCE_AQL_CHAIN_ROOM=1) so
+         * downstream spinning blocks cannot starve an upstream chained kernel or collective. */
+        if (chain && s->peer_inflight && strict_chain) ordered = true;
         if (chain && !ordered && !chain_room(s, p, pkt_blocks, pkt_waves)) ordered = true;
         if (s->unbarred >= kChainUnbarredMax) ordered = true;
         if (stamp) {
