@@ -59,6 +59,7 @@ struct TcqArgs {
     const float*   s;       /* [nl] the scale each row's values take in this block */
     const float*   rt;      /* [nl] tcq_rb's ratio, or null */
     uint8_t*       back;    /* per run, [rows, Q] each group's cheapest predecessor */
+    float*         bestl;   /* per run, [2, Q] global cost buffers when NB == 0 (L15 k1) */
     int64_t        K, nl, b0, b1;
     int            T;
     bool           fused;   /* tcq_rb's rounding of the exact product (a computed code) */
@@ -101,6 +102,14 @@ __device__ inline void lds_barrier() {
     __builtin_amdgcn_fence(__ATOMIC_ACQUIRE, "workgroup", "local");
 }
 
+/* Workgroup barrier ordering global memory (L0/L1 coherence across both CUs of a WGP on RDNA4)
+ * for NB == 0 forms whose 2 * Q cost buffer lives in device memory instead of LDS. */
+__device__ inline void wg_global_barrier() {
+    __builtin_amdgcn_fence(__ATOMIC_RELEASE, "workgroup");
+    __builtin_amdgcn_s_barrier();
+    __builtin_amdgcn_fence(__ATOMIC_ACQUIRE, "workgroup");
+}
+
 /* (cost, state) a is cheaper than b: the lower cost, a NaN above every number, then the lower
  * state. A total order, so any reduction order finds tcq_viterbi's state. */
 __device__ inline bool cheaper(float ac, int ai, float bc, int bi) {
@@ -127,8 +136,8 @@ __attribute__((amdgpu_waves_per_eu(WPE))) tcq_block(TcqArgs a) {
     extern __shared__ float lds[];
     const int j = (int)threadIdx.x, gj = j / SH, hj = j % SH;
     const int64_t K = a.K;
-    float* bestl = lds;                           /* [NB][Q] */
-    float* xs = bestl + NB * Q;                   /* [T] the column */
+    float* bestl = NB == 0 ? (a.bestl + (size_t)blockIdx.x * (size_t)(2 * Q)) : lds; /* [NB][Q] */
+    float* xs = NB == 0 ? lds : (bestl + NB * Q); /* [T] the column */
     float* ss = xs + a.T;                         /* [T] */
     float* rs = ss + a.T;                         /* [T] */
     float* es = rs + a.T;                         /* [T] the rows' errors */
@@ -177,7 +186,7 @@ __attribute__((amdgpu_waves_per_eu(WPE))) tcq_block(TcqArgs a) {
      * from +inf, which no cost is below, and the lanes combine in predecessor order taking the
      * later only when strictly cheaper: the first of the lowest, as one scan would find. */
     auto step = [&](int r, uint8_t* from) {
-        float* bl = bestl + (NB == 2 ? buf : 0) * Q;
+        float* bl = bestl + (NB == 1 ? 0 : buf) * Q;
         /* one buffer: every thread has read the last step's before any writes this one's */
         if constexpr (NB == 1) lds_barrier();
         /* A packed table is unpacked where it is used: hoisted out of the row loop it would hold
@@ -211,9 +220,10 @@ __attribute__((amdgpu_waves_per_eu(WPE))) tcq_block(TcqArgs a) {
                 from[gj + m * G] = (uint8_t)bt;
             }
         }
-        /* The step exchanges only LDS; `from` is read after the run's last step, behind a full
-         * barrier, so the stores to it need not land before this one. */
-        lds_barrier();
+        /* The step exchanges LDS (NB > 0) or workgroup-coherent L2 global scratch (NB == 0);
+         * `from` is read after the run's last step, behind a full barrier. */
+        if constexpr (NB == 0) wg_global_barrier();
+        else lds_barrier();
         const float x = xs[r], s = ss[r], rt = HR ? rs[r] : 0.0f;
 #pragma unroll
         for (int e = 0; e < E; ++e) {
@@ -353,6 +363,9 @@ struct Form { int L, k; BlockKernel plain, rb; int threads, nb; bool wide; };
 #define LQ_FORM1(l, kb, m, sh, pack, wpe)                                                        \
     { l, kb, tcq_block<l, kb, m, sh, pack, wpe, false, 1>,                                        \
       tcq_block<l, kb, m, sh, pack, wpe, true, 1>, (1 << (l - kb)) * sh / m, 1, (pack) == 2 }
+#define LQ_FORM0(l, kb, m, sh, pack, wpe)                                                        \
+    { l, kb, tcq_block<l, kb, m, sh, pack, wpe, false, 0>,                                        \
+      tcq_block<l, kb, m, sh, pack, wpe, true, 0>, (1 << (l - kb)) * sh / m, 0, (pack) == 2 }
 const Form kForms[] = {
     LQ_FORM(10, 2, 1, 1, false, 1), LQ_FORM(10, 3, 2, 1, false, 1), LQ_FORM(10, 4, 1, 1, false, 1),
     LQ_FORM(10, 5, 1, 1, false, 1),
@@ -361,7 +374,8 @@ const Form kForms[] = {
     LQ_FORM(14, 2, 8, 1, false, 12), LQ_FORM(14, 3, 4, 1, false, 12), LQ_FORM(14, 4, 2, 1, false, 12),
     LQ_FORM(14, 5, 1, 1, false, 12), LQ_FORM(14, 6, 1, 2, false, 12), LQ_FORM(14, 7, 1, 2, true, 1),
     /* 2^16 states: a run's two cost buffers fit the LDS from 4-bit codes up, one at 3 bits; 2^15
-     * states at 2 bits in one; not yet swept */
+     * states at 2 bits in one; 2^15 states at 1 bit (Q=16384) uses two L2-resident device buffers. */
+    LQ_FORM0(15, 1, 16, 1, true, 1),
     LQ_FORM1(15, 2, 8, 1, true, 1), LQ_FORM1(16, 3, 8, 1, true, 1), LQ_FORM(16, 4, 4, 1, true, 1), LQ_FORM(16, 5, 2, 1, true, 1), LQ_FORM(16, 6, 1, 1, true, 1),
     LQ_FORM(16, 7, 1, 2, true, 1),
     /* the wide code's forms: the sweep's shapes, the table at int16 */
@@ -370,6 +384,7 @@ const Form kForms[] = {
 };
 #undef LQ_FORM
 #undef LQ_FORM1
+#undef LQ_FORM0
 
 const Form* pick_form(int L, int k, bool wide) {
     for (const Form& f : kForms)
@@ -463,7 +478,7 @@ int run_rows(const Grid& g, const Form& f, float* w, int32_t* codes, Scales& sca
     const int64_t nl = rb - ra, runs = (nl + T - 1) / T, nb = (K + 127) / 128;
     const size_t lds = (size_t)(f.nb * Q + 5 * T + 64) * sizeof(float);
 
-    DevBuf<float> dw, derr, du, dlut, ds, drt;
+    DevBuf<float> dw, derr, du, dlut, ds, drt, dbestl;
     DevBuf<int32_t> dcodes;
     DevBuf<uint8_t> dback;
     LQ_HIP(dw.alloc((size_t)(nl * K)));
@@ -471,6 +486,7 @@ int run_rows(const Grid& g, const Form& f, float* w, int32_t* codes, Scales& sca
     LQ_HIP(dlut.alloc(g.tcq_lut.size()));
     LQ_HIP(ds.alloc((size_t)(nl * nb)));
     if (g.tcq_rb) LQ_HIP(drt.alloc((size_t)(nl * nb)));
+    if (f.nb == 0) LQ_HIP(dbestl.alloc((size_t)runs * 2 * (size_t)Q));
     LQ_HIP(dback.alloc((size_t)runs * (size_t)T * (size_t)Q));
     if (u) {
         LQ_HIP(derr.alloc((size_t)(2 * nl * 128)));
@@ -542,6 +558,7 @@ int run_rows(const Grid& g, const Form& f, float* w, int32_t* codes, Scales& sca
             a.s = ds.p + bi * nl;
             a.rt = hrb ? drt.p + bi * nl : nullptr;
             a.back = dback.p;
+            a.bestl = f.nb == 0 ? dbestl.p : nullptr;
             a.K = K;
             a.nl = nl;
             a.b0 = b0;
