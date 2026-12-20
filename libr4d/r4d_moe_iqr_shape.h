@@ -16,11 +16,12 @@ constexpr bool moe_parts_fit(long long n, long long k, long long parts, long lon
     return parts == 2 && n == 4608 && k == 5120 && run == 512 && (main || draft);
 }
 
-/* The low-rate packed map shares one weight decode across eight 16-row tiles.
- * Keep the run map for small chunks and other projections. Rows are routed
- * slots across all six choices, including slots outside the current cohort. */
+/* The 1-bit packed map shares one weight decode across eight 16-row tiles.
+ * Keep the run map for small chunks and other projections. 2-bit forms
+ * (L=15/16) already use the full 8/10-tile packed map from v2.11.0 and must
+ * not be restricted here (doing so regresses U2 8K-64K prefill by 2-7%). */
 constexpr bool low_pack_form(unsigned bits, unsigned L) {
-    return (bits == 1 && L == 15) || (bits == 2 && (L == 15 || L == 16));
+    return bits == 1 && L == 15;
 }
 
 /* The trunk's two projection shapes at top six: the fused gate/up as two parts over nine

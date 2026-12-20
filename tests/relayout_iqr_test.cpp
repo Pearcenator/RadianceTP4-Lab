@@ -359,9 +359,11 @@ TEST(iqr_moe_low_rate_packed_map_scope) {
     using r4d_iqr::ds41_projection;
     using r4d_iqr::low_pack_form;
     using r4d_iqr::low_pack_shape;
+    /* Only 1-bit L=15 uses the gated 8-tile low-rate path; 2-bit L=15/16 keeps v2.11.0's full
+     * 8/10-tile packed map across all prefill sizes. */
     CHECK(low_pack_form(1, 15));
-    CHECK(low_pack_form(2, 15));
-    CHECK(low_pack_form(2, 16));
+    CHECK(!low_pack_form(2, 15));
+    CHECK(!low_pack_form(2, 16));
     CHECK(!low_pack_form(1, 16));
     CHECK(!low_pack_form(3, 16));
     CHECK(low_pack_shape(4608, 5120, 2, 24, 6, 6 * 4096));

@@ -877,9 +877,9 @@ constexpr uint32_t kOneWaveMinRows = 20;
 #define R4D_MOEIQR_FORMS(X)                                                                       \
     X(2, 15) X(2, 16) X(3, 16) X(4, 16) X(5, 16) X(6, 16) X(1, 15)
 
-/* The 3- to 6-bit 2^16-state forms and the 1/2-bit low-rate forms. */
+/* The 2- to 6-bit L=15/16 forms (full 8/10-tile packed map) and the 1-bit low-rate form. */
 constexpr bool pack_map_form(uint32_t bits, uint32_t L) {
-    return (L == 16u && bits >= 3u && bits <= 6u) || low_pack_form(bits, L);
+    return ((L == 15u || L == 16u) && bits >= 2u && bits <= 6u) || low_pack_form(bits, L);
 }
 
 struct Launch {
