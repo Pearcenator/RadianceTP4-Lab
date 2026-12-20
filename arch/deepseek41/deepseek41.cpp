@@ -361,8 +361,9 @@ struct Layer {
      * a step takes them only at conn_rows or fewer. */
     rad_op cn_aq = 0, pcn_aq = 0, ar_pcn_aq = 0;
     int64_t conn_rows = 0;
-    /* The same form for pcn_f at three ranks, opted in: the attention's all-reduce with it. */
-    rad_op ar_pcn_f = 0;
+    /* The same form for pcn_f at three/four ranks: the attention's all-reduce with it, plus
+     * had_quant_act_i8g forms feeding both routed and shared rotated-int8 FFN inputs. */
+    rad_op ar_pcn_f = 0, cn_fq = 0, pcn_fq = 0, ar_pcn_fq = 0, quant_fq = 0;
     rad_weight ffn_norm = 0;
     rad_op mix_f = 0, col_f = 0, norm_f = 0, quant_f = 0, post_f = 0;
     MoeQ moe{};
@@ -1087,6 +1088,46 @@ static void conn_hq(RadBuilder* b, const Model& m, Layer& L, int64_t rows, rad_b
                                 { h0, in, xc, m.qm_q8_d, m.qm_s8_d, xn });
     }
     if (L.cn_aq || L.pcn_aq || L.ar_pcn_aq) L.conn_rows = rows;
+}
+/* Whether blk.<l>'s shared gate_up either reads bf16 or accepts rotated group-128 int8 codes. */
+static bool shared_shgu_compatible_hi8(RadBuilder* b, Model& m, int l, const MoeQ::Src& s) {
+    if (m.g.n_ff <= 0) return true;
+    RadEncoding e{};
+    const char* jn = m.nm.f("blk.%d.ffn_gate_up_shexp.weight", l);
+    if (!weight_enc(b, jn, &e) && (!s.shared_mlp_gate || !weight_enc(b, s.shared_mlp_gate, &e)))
+        return true;
+    if (linear_w8h_form(e) != W8hForm::None)
+        return linear_w8h_group(e) == RAD_SCALE_GROUP;
+    return !linear_is_w8(e);
+}
+/* Fused FFN connection + rotated group-128 int8 quantiser: writes both the unrotated bf16 FFN
+ * input (for the router) and the rotated int8 pair read by both routed and shared gate_up. */
+static void ffn_conn_hq(RadBuilder* b, const Model& m, Layer& L, int64_t rows, rad_buf in,
+                        rad_buf h0, rad_buf post, rad_buf comb, rad_buf h1, rad_buf pre,
+                        rad_buf xc, rad_buf q8, rad_buf s8, rad_buf act_x) {
+    const std::vector<RadParam> ps = { RAD_RANGE("M", 1, rows), RAD_INT("n", m.c.n_embd),
+                                       RAD_INT("hc", m.c.hc), RAD_F64("eps", m.c.eps),
+                                       RAD_STR("dtype", "bf16"), RAD_INT("group", RAD_SCALE_GROUP) };
+    if (L.cn_f)
+        L.cn_fq = fused(b, "mhc_collapse_rmsnorm_had_quant_i8g", ps, { L.ffn_norm }, { h1, pre },
+                        { xc, q8, s8, act_x });
+    if (L.pcn_f)
+        L.pcn_fq = fused(b, "mhc_post_collapse_rmsnorm_had_quant_i8g", ps, { L.ffn_norm },
+                         { in, h0, post, comb, pre }, { h1, xc, q8, s8, act_x });
+    if (L.ar_pcn_f && m.g.wire_exact && ar_pcn_max_rows() >= 1) {
+        const int64_t ar_rows = std::min<int64_t>(rows, ar_pcn_max_rows());
+        L.ar_pcn_fq = fused(b, "ar_mhc_post_collapse_rmsnorm_had_quant_i8g",
+                            { RAD_RANGE("M", 1, ar_rows), RAD_INT("n", m.c.n_embd),
+                              RAD_INT("hc", m.c.hc), RAD_F64("eps", m.c.eps),
+                              RAD_INT("world_size", m.g.world), RAD_STR("dtype", "bf16"),
+                              RAD_INT("wire", 0), RAD_INT("group", RAD_SCALE_GROUP) },
+                            { L.ffn_norm }, { in, h0, post, comb, pre },
+                            { h1, in, xc, q8, s8, act_x });
+    }
+    L.quant_fq = op(b, "had_quant_act_i8g",
+                    { RAD_RANGE("M", 1, rows), RAD_INT("n", m.c.n_embd),
+                      RAD_INT("group", RAD_SCALE_GROUP), RAD_STR("dtype", "bf16") },
+                    {}, { act_x }, { q8, s8 });
 }
 /* The row the connection's had_quant form serves to: conn_rows, and ar_pcn_max_rows for the
  * all-reduce one. */
@@ -2460,7 +2501,20 @@ static int layer(RadBuilder* b, Model& m, Layer& L, int l) {
     }
     if ((s.cfg.expert_iqr || s.cfg.expert_i8) && !m.mw.eff.q8)
         DS_TRY(moe_iqr_pairs(b, m, m.mw, "", g.max_tok, c.top_k));
-    DS_TRY(L.moe.declare(b, nm, g, l, m.mw, s, false, false));
+    MoeQ::Wire lmw = m.mw;
+    if (m.fuse_conn && !s.cfg.expert_mx && !s.cfg.calib && (s.cfg.expert_iqr || s.cfg.expert_i8) &&
+        s.cfg.expert_rot && lmw.hr.q8 && lmw.hr.s8 && lmw.hr.g8 == RAD_SCALE_GROUP &&
+        (D % RAD_SCALE_GROUP) == 0 && shared_shgu_compatible_hi8(b, m, l, s)) {
+        ffn_conn_hq(b, m, L, T, m.attn_out, m.h0, m.post, m.comb, m.h1, m.pre_a, m.xcol,
+                    lmw.hr.q8, lmw.hr.s8, m.act.x);
+        if (L.quant_fq) {
+            lmw.h.q8 = lmw.hr.q8;
+            lmw.h.s8 = lmw.hr.s8;
+            lmw.h.g8 = RAD_SCALE_GROUP;
+            lmw.h.q8_fed = lmw.h.q8_rot = true;
+        }
+    }
+    DS_TRY(L.moe.declare(b, nm, g, l, lmw, s, false, false));
     /* The coded routed gate_up fills the card on its own at decode, so the shared gate_up and
      * mix_f go under the router's projection instead (MoeQ::sh_router_rows). The fused collapse's
      * row cap is the decode bound here too. */
@@ -2821,7 +2875,20 @@ static int dsp_stage_ops(RadBuilder* b, Model& m, Layer& L, int st_idx) {
     }
     if ((s.cfg.expert_iqr || s.cfg.expert_i8) && !d.mw.eff.q8)
         DS_TRY(moe_iqr_pairs(b, m, d.mw, "dspark_", d.Q, d.top_k));
-    DS_TRY(L.moe.declare(b, nm, g, l, d.mw, s, false, false));
+    MoeQ::Wire dmw = d.mw;
+    if (m.fuse_conn && !s.cfg.expert_mx && !s.cfg.calib && (s.cfg.expert_iqr || s.cfg.expert_i8) &&
+        s.cfg.expert_rot && dmw.hr.q8 && dmw.hr.s8 && dmw.hr.g8 == RAD_SCALE_GROUP &&
+        (D % RAD_SCALE_GROUP) == 0 && shared_shgu_compatible_hi8(b, m, l, s)) {
+        ffn_conn_hq(b, m, L, Q, d.attn_out, d.h0, d.post, d.comb, d.h1, d.pre_a, d.x,
+                    dmw.hr.q8, dmw.hr.s8, d.act.x);
+        if (L.quant_fq) {
+            dmw.h.q8 = dmw.hr.q8;
+            dmw.h.s8 = dmw.hr.s8;
+            dmw.h.g8 = RAD_SCALE_GROUP;
+            dmw.h.q8_fed = dmw.h.q8_rot = true;
+        }
+    }
+    DS_TRY(L.moe.declare(b, nm, g, l, dmw, s, false, false));
     if (m.trim & kTrimShRouter) L.moe.sh_router_rows = ar_pcn_max_rows();
     L.post_f = op(b, "mhc_post", hcp, {}, { d.act.x, d.h1, d.post, d.comb }, { d.h0 });
     if (!L.mix_a || (!L.col_a && !L.cn_a && !L.pcn_a) || !L.post_a || !L.mix_f ||
@@ -4057,18 +4124,36 @@ static void dsp_query(RadCtx* x, Model& m, const RadBatch* batch) {
         const bool ar_f = L.ar_pcn_f && T <= ar_pcn_max_rows();
         if (L.pf_f && (L.ar_attn || ar_f)) prefetch_beside(x, L.pf_f, L.pf_f_w, T);
         if (L.ar_attn && !ar_f) RAD_ISSUE_N(x, L.ar_attn, T * D, brows(d.attn_out, T), RAD_NONE);
-        if (ar_f)
+        bool fq_fed = false;
+        if (ar_f && L.ar_pcn_fq) {
+            RAD_ISSUE_N(x, L.ar_pcn_fq, T, brows(d.attn_out, T), brows(d.h0, T), brows(d.post, T),
+                        brows(d.comb, T), brows(d.h1, T), brows(d.pre_a, T), brows(d.x, T),
+                        RAD_W(L.ffn_norm), brows(d.mw.hr.q8, T), brows(d.mw.hr.s8, T),
+                        brows(d.act.x, T));
+            fq_fed = true;
+        } else if (ar_f)
             RAD_ISSUE_N(x, L.ar_pcn_f, T, brows(d.attn_out, T), brows(d.h0, T), brows(d.post, T),
                         brows(d.comb, T), brows(d.h1, T), brows(d.pre_a, T), brows(d.x, T),
                         RAD_W(L.ffn_norm), brows(d.act.x, T));
-        else if (L.pcn_f)
+        else if (L.pcn_fq) {
+            RAD_ISSUE_N(x, L.pcn_fq, T, brows(d.attn_out, T), brows(d.h0, T), brows(d.post, T),
+                        brows(d.comb, T), brows(d.h1, T), brows(d.pre_a, T), brows(d.x, T),
+                        RAD_W(L.ffn_norm), brows(d.mw.hr.q8, T), brows(d.mw.hr.s8, T),
+                        brows(d.act.x, T));
+            fq_fed = true;
+        } else if (L.pcn_f)
             RAD_ISSUE_N(x, L.pcn_f, T, brows(d.attn_out, T), brows(d.h0, T), brows(d.post, T),
                         brows(d.comb, T), brows(d.h1, T), brows(d.pre_a, T), brows(d.x, T),
                         RAD_W(L.ffn_norm), brows(d.act.x, T));
         else {
             RAD_ISSUE_N(x, L.post_a, T, brows(d.attn_out, T), brows(d.h0, T), brows(d.post, T),
                         brows(d.comb, T), brows(d.h1, T));
-            if (L.cn_f) {
+            if (L.cn_fq) {
+                RAD_ISSUE_N(x, L.cn_fq, T, brows(d.h1, T), brows(d.pre_a, T), brows(d.x, T),
+                            RAD_W(L.ffn_norm), brows(d.mw.hr.q8, T), brows(d.mw.hr.s8, T),
+                            brows(d.act.x, T));
+                fq_fed = true;
+            } else if (L.cn_f) {
                 RAD_ISSUE_N(x, L.cn_f, T, brows(d.h1, T), brows(d.pre_a, T), brows(d.x, T),
                             RAD_W(L.ffn_norm), brows(d.act.x, T));
             } else {
@@ -4076,6 +4161,9 @@ static void dsp_query(RadCtx* x, Model& m, const RadBatch* batch) {
                 RAD_ISSUE_N(x, L.norm_f, T, brows(d.x, T), RAD_W(L.ffn_norm), brows(d.act.x, T));
             }
         }
+        if (L.quant_fq && !fq_fed)
+            RAD_ISSUE_N(x, L.quant_fq, T, brows(d.act.x, T), brows(d.mw.hr.q8, T),
+                        brows(d.mw.hr.s8, T));
         if (L.quant_f)
             RAD_ISSUE_N(x, L.quant_f, T, brows(d.act.x, T), brows(d.act.q, T), brows(d.act.s, T));
         DspMixBeside dmb{ &L, &d, T };
@@ -4823,14 +4911,31 @@ static void step(RadCtx* x, const RadBatch* batch) {
         }
         /* A wider step keeps the separate all-reduce, on every rank alike (ar_pcn_max_rows). */
         const bool ar_f = L.ar_pcn_f && T <= ar_pcn_max_rows();
+        const RadOperand hr_q =
+            m.mw.hr.q8 ? (part ? brow_slice(m.mw.hr.q8, cw0, N, D) : brows(m.mw.hr.q8, N)) : RAD_NONE;
+        const RadOperand hr_s =
+            m.mw.hr.s8 ? (part ? brow_slice(m.mw.hr.s8, cw0, N, D / RAD_SCALE_GROUP)
+                               : brows(m.mw.hr.s8, N))
+                       : RAD_NONE;
         if (L.pf_f && (L.ar_attn || ar_f))
             prefetch_beside(x, L.pf_f, L.pf_f_w, batch->phase == RAD_PHASE_DECODE ? T : INT64_MAX);
         if (L.ar_attn && !ar_f) RAD_ISSUE_N(x, L.ar_attn, N * D, rw(part, m.attn_out), RAD_NONE);
-        if (ar_f)
+        bool fq_fed = false;
+        if (ar_f && L.ar_pcn_fq) {
+            RAD_ISSUE_N(x, L.ar_pcn_fq, N, rw(part, m.attn_out), rw(part, m.h0), rw(part, m.post),
+                        rw(part, m.comb), rw(part, m.h1), rw(part, m.pre_a), rw(part, m.xcol),
+                        RAD_W(L.ffn_norm), hr_q, hr_s, rw(part, m.act.x));
+            fq_fed = true;
+        } else if (ar_f)
             RAD_ISSUE_N(x, L.ar_pcn_f, N, rw(part, m.attn_out), rw(part, m.h0), rw(part, m.post),
                         rw(part, m.comb), rw(part, m.h1), rw(part, m.pre_a), rw(part, m.xcol),
                         RAD_W(L.ffn_norm), rw(part, m.act.x));
-        else if (L.pcn_f)   /* post_a, col_f and norm_f in one */
+        else if (L.pcn_fq) {
+            RAD_ISSUE_N(x, L.pcn_fq, N, rw(part, m.attn_out), rw(part, m.h0), rw(part, m.post),
+                        rw(part, m.comb), rw(part, m.h1), rw(part, m.pre_a), rw(part, m.xcol),
+                        RAD_W(L.ffn_norm), hr_q, hr_s, rw(part, m.act.x));
+            fq_fed = true;
+        } else if (L.pcn_f)   /* post_a, col_f and norm_f in one */
             RAD_ISSUE_N(x, L.pcn_f, N, rw(part, m.attn_out), rw(part, m.h0), rw(part, m.post),
                         rw(part, m.comb), rw(part, m.h1), rw(part, m.pre_a), rw(part, m.xcol),
                         RAD_W(L.ffn_norm), rw(part, m.act.x));
@@ -4844,6 +4949,10 @@ static void step(RadCtx* x, const RadBatch* batch) {
          * fused post, with nothing). It reads h1 and writes what post_a (fused or not) has read. */
         const auto col_f = [&] {
             if (L.pcn_f) {
+            } else if (L.cn_fq) {
+                RAD_ISSUE_N(x, L.cn_fq, N, rw(part, m.h1), rw(part, m.pre_a), rw(part, m.xcol),
+                            RAD_W(L.ffn_norm), hr_q, hr_s, rw(part, m.act.x));
+                fq_fed = true;
             } else if (L.cn_f) {
                 RAD_ISSUE_N(x, L.cn_f, N, rw(part, m.h1), rw(part, m.pre_a), rw(part, m.xcol),
                             RAD_W(L.ffn_norm), rw(part, m.act.x));
@@ -4853,6 +4962,8 @@ static void step(RadCtx* x, const RadBatch* batch) {
             }
         };
         col_f();
+        if (L.quant_fq && !fq_fed)
+            RAD_ISSUE_N(x, L.quant_fq, N, rw(part, m.act.x), hr_q, hr_s);
         if (L.quant_f)
             RAD_ISSUE_N(x, L.quant_f, N, rw(part, m.act.x), rw(part, m.act.q), rw(part, m.act.s));
         MixBeside mb{ &L, &m, T, part ? cw0 : 0, N };
