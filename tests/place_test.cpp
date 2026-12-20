@@ -2973,8 +2973,10 @@ TEST(a_second_lender_is_recalled_without_touching_the_first) {
     CHECK_EQ(r.m.loan(Mover::kLendKV), 0);
     CHECK_OK(r.m.set_loan(Mover::kLendKV, kv_part));
 
-    /* Re-lent: the arena's slots fill again while the cache's stay put. */
+    /* Re-lent: cooldown holds off refilling immediately after a recall, then fills once elapsed. */
     CHECK_OK(r.m.set_loan(Mover::kLendArena, r.m.loan_ceiling(Mover::kLendArena)));
+    CHECK_OK(r.dispatch());
+    CHECK_EQ(r.m.loan_held(Mover::kLendArena), (int64_t)0);
     for (Deadline dl; !dl.passed();) {
         CHECK_OK(r.dispatch());
         int32_t n = 0;
@@ -6632,12 +6634,20 @@ TEST(expert_pooled_lent_strips_fill_reclaim_and_regrow) {
     CHECK_EQ(m.flex_used_bytes(), (int64_t)0);
     CHECK(m.stats().dropped > 0);
 
-    /* Regrow loan back to 16 -> strips MUST still exist and refill cleanly! */
+    /* Regrow loan back to 16 -> cooldown holds off immediate refill after a recall, then strips
+     * refill cleanly once the 8-balance cooldown elapses. */
     CHECK_OK(m.set_loan(Mover::kLendArena, 16));
     CHECK(m.flex_offered_bytes() > 0);
     CHECK_OK(m.begin_dispatch(6, &h));
     CHECK_OK(m.balance(&h));
-    for (int d = 7; d < 12; ++d) {
+    CHECK_EQ(m.flex_used_bytes(), (int64_t)0);
+    for (int d = 7; d < 16; ++d) {
+        CHECK_OK(rad_stream_sync(compute));
+        CHECK_OK(rad_stream_sync(m.transfer_stream()));
+        CHECK_OK(m.begin_dispatch(d, &h));
+        CHECK_OK(m.balance(&h));
+    }
+    for (int d = 16; d < 22; ++d) {
         CHECK_OK(rad_stream_sync(compute));
         CHECK_OK(rad_stream_sync(m.transfer_stream()));
         CHECK_OK(m.begin_dispatch(d, &h));
