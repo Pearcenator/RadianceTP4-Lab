@@ -7613,7 +7613,8 @@ TEST(op_swiglu_clamped_had_quant_i8g_validates_capacity_and_live) {
         for (uint8_t b : ss.mem) CHECK_EQ(b, (uint8_t)0x5A);
         for (uint8_t b : ys.mem) CHECK_EQ(b, (uint8_t)0x5A);
     };
-    for (const T* lv : { (const T*)nullptr, &live1, &live0 }) {
+    const T* const lives[] = { nullptr, &live1, &live0 };
+    for (const T* lv : lives) {
         check_short(1, M, M, lv);
         check_short(M, 1, M, lv);
         check_short(M, M, 1, lv);
