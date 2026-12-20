@@ -553,7 +553,8 @@ AVX_KERNEL(gated_quant_fp8) {
     if (rows <= 0 || numel(q) < rows * n || numel(s) < rows * ngrp) return RAD_E_SHAPE;
     if (ob && numel(ob) < rows * n) return RAD_E_SHAPE;
     if (const RadTensor* lv = rad_arg_in(a, 4)) {
-        if (lv->dtype != RAD_I32 || numel(lv) < 1) return RAD_E_INVAL;
+        if (lv->dtype != RAD_I32) return RAD_E_DTYPE;
+        if (numel(lv) < 1) return RAD_E_SHAPE;
         const int32_t cap = ((const int32_t*)lv->data)[0];
         if (cap <= 0) return RAD_OK;
         if (cap < rows) rows = cap;

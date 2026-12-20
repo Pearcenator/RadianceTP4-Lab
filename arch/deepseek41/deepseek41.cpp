@@ -1842,7 +1842,7 @@ static int layer(RadBuilder* b, Model& m, Layer& L, int l) {
         /* The last engram layer's ids are the last device op of the step's opening loop, so the cut
          * they ask for is the one that leaves both layers' ids behind it and the gathers in front
          * (engram_async_on above). */
-        if (engram_async_on() && c.ple_index(l + 1) < 0)
+        if (engram_async_on() && !c.ple.empty() && l == c.ple.back())
             eid_p.push_back(RAD_STR("tape_flush", "1"));
         /* The ahead buffer this layer hashes into, so the runtime knows how many ids there are to
          * walk when the gather issues (RowPrefetch::ahead_rows). */

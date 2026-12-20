@@ -720,7 +720,7 @@ extern "C" int gen_shape_gated_quant_fp8(const RadParam* p, int n_p, int operand
     const int64_t M = PI("M"), n = PI("n"), g = PID("group", GEN_I8_GROUP);
     if (g != GEN_I8_GROUP) return RAD_E_UNSUPPORTED;
     const uint32_t D = DT("dtype");
-    GEN_RET(opd(D, M, 2 * n), opd(kFP8, M, n), opd(kF32, M, (n + g - 1) / g), opd(D, M, n));
+    GEN_RET(opd(D, M, 2 * n), opd(kFP8, M, n), opd(kF32, M, (n + g - 1) / g), opd(D, M, n), opd_none());
 }
 
 extern "C" int gen_shape_gather_rows(const RadParam* p, int n_p, int operand, RadOpdDesc* out) {

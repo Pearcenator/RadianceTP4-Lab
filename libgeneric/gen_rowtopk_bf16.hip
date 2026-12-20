@@ -1146,7 +1146,7 @@ extern "C" int gen_rad_rowtopk_f32(const RadArgs* a, RadStream stream) {
   if (!a->scratch || a->scratch_bytes < need) return GEN_NO(RAD_E_SCRATCH);
   unsigned long long* const part = (unsigned long long*)a->scratch;
 
-  if (M == 1 && R == 8 && pairs && N >= 8 && nch <= 64 && off >= 0 && off <= 0x7fffffffLL - (N - 1) &&
+  if (M == 1 && R == 8 && pairs && !ids && N >= 8 && nch <= 64 && off >= 0 && off <= 0x7fffffffLL - (N - 1) &&
       GEN_TOPK_F32_CH == 1024) {
       rc = GEN_EMIT(stream, dsp8_s1, dim3((unsigned)nch), dim3(256), 0, (const float*)x->data, part,
                     (int)N);

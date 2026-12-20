@@ -4737,14 +4737,16 @@ static int gated_quant_fp8_launch(long gu, long y, long q, long s, int M, int n,
              if (live) R4D_GQ_K((r4dchain_gated_quant<a, R, I, SUB, true>));                    \
              else      R4D_GQ_K((r4dchain_gated_quant<a, R, I, SUB, false>));                   \
          } else R4D_GQ_R(a, R, I, SUB); } while (0)
-#define R4D_GQ(a)                                                                               \
-    do { if (g32) { if (ue8m0) R4D_GQ32(a, true); else R4D_GQ32(a, false); }                    \
-         else if (wide) R4D_GQ_C(a, true, true, 2u);                                            \
+#define R4D_GQ_NOG32(a)                                                                         \
+    do { if (wide) R4D_GQ_C(a, true, true, 2u);                                                 \
          else if (rot && i8) R4D_GQ_C(a, true, true, 1u);                                       \
          else if (rot) R4D_GQ_C(a, true, false, 1u);                                            \
          else if (i8) R4D_GQ_R(a, false, true, 1u);                                             \
          else if (a == 4) R4D_GQ_C(a, false, false, 1u);                                        \
          else R4D_GQ_R(a, false, false, 1u); } while (0)
+#define R4D_GQ(a)                                                                               \
+    do { if (g32) { if (ue8m0) R4D_GQ32(a, true); else R4D_GQ32(a, false); }                    \
+         else R4D_GQ_NOG32(a); } while (0)
     if (g32 && mode == 4) {
         if (ch) {
             if (live) R4D_GQ_K((r4dchain_swiglu_clamped_quant_fp8_g32<true>));
@@ -4755,9 +4757,10 @@ static int gated_quant_fp8_launch(long gu, long y, long q, long s, int M, int n,
         }
     } else if (mode == 0) R4D_GQ(0);
     else if (mode == 1)   R4D_GQ(1);
-    else if (mode == 4)   R4D_GQ(4);
+    else if (mode == 4)   R4D_GQ_NOG32(4);
     else                  R4D_GQ(3);
 #undef R4D_GQ
+#undef R4D_GQ_NOG32
 #undef R4D_GQ_C
 #undef R4D_GQ_R
 #undef R4D_GQ32
@@ -5583,7 +5586,10 @@ static int rad_gated_quant_fp8(const RadArgs* a, RadStream stream, bool rot, boo
     const RadTensor* y  = r4d_opt(a, GQ_Y);
     const RadTensor* lv = r4d_opt(a, GQ_LIVE);
     if (!gu || !q || !sc) return R4D_NO(RAD_E_INVAL);
-    if (lv && (lv->dtype != RAD_I32 || r4d_numel(lv) < 1)) return R4D_NO(RAD_E_DTYPE);
+    if (lv) {
+        if (lv->dtype != RAD_I32) return R4D_NO(RAD_E_DTYPE);
+        if (r4d_numel(lv) < 1) return R4D_NO(RAD_E_SHAPE);
+    }
     /* The codes' dtype picks the quantiser: E4M3, or int8 for an int8 down projection. The two
      * rotated ops each take one: E4M3 for a four-bit expert, int8 for a rotated int8 weight. */
     if (q->dtype != RAD_F8E4M3 && q->dtype != RAD_I8) return R4D_NO(RAD_E_DTYPE);
@@ -5643,7 +5649,10 @@ static int rad_swiglu_clamped_quant(const RadArgs* a, RadStream stream, bool rot
     const RadTensor* y  = r4d_opt(a, GQ_Y);
     const RadTensor* lv = r4d_opt(a, GQ_LIVE);
     if (!gu || !q || !sc) return R4D_NO(RAD_E_INVAL);
-    if (lv && (lv->dtype != RAD_I32 || r4d_numel(lv) < 1)) return R4D_NO(RAD_E_DTYPE);
+    if (lv) {
+        if (lv->dtype != RAD_I32) return R4D_NO(RAD_E_DTYPE);
+        if (r4d_numel(lv) < 1) return R4D_NO(RAD_E_SHAPE);
+    }
     if (gu->dtype != RAD_BF16) return R4D_NO(RAD_E_DTYPE);
     if (q->dtype != (rot ? RAD_I8 : RAD_F8E4M3)) return R4D_NO(RAD_E_DTYPE);
     if (sc->dtype != RAD_F32) return R4D_NO(RAD_E_DTYPE);

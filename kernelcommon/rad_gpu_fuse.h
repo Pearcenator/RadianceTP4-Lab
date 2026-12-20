@@ -585,7 +585,7 @@ extern "C" int RAD_FUSE_FN(fuse_gemm_nt_q_gated)(const RadParam* p, int n_p, uin
 #endif
         s.mirror(p, n_p, "M").pint("n", (long long)(N / 2)).mirror(p, n_p, "group")
          .pstr("dtype", "bf16").mirror(p, n_p, "act");
-        return s.wire({ RAD_FUSE_TMP(0), 4, 5, 6 });   /* gate_up, q, scale, out_bf16 */
+        return s.wire({ RAD_FUSE_TMP(0), 4, 5, 6, RAD_FUSE_NONE });   /* gate_up, q, scale, out_bf16, live */
     }
     default:
         return RAD_E_NOTFOUND;
@@ -656,7 +656,7 @@ extern "C" int RAD_FUSE_FN(fuse_gemm_nt_q_gated_mx)(const RadParam* p, int n_p, 
         Step s(out, "gated_quant_fp8");
         s.mirror(p, n_p, "M").pint("n", (long long)(N / 2)).pint("group", 128)
          .pstr("dtype", "bf16").mirror(p, n_p, "act");
-        return s.wire({ RAD_FUSE_TMP(0), 5, 6, 7 });   /* gate_up, q, scale, out_bf16 */
+        return s.wire({ RAD_FUSE_TMP(0), 5, 6, 7, RAD_FUSE_NONE });   /* gate_up, q, scale, out_bf16, live */
     }
     default:
         return RAD_E_NOTFOUND;

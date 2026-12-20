@@ -1201,7 +1201,7 @@ Ctx::LinkTraffic Ctx::traffic() const {
 int Ctx::record_pass(const RadBatch* b, uint64_t key, PassTape* out) {
     *out = PassTape{};
     out->key = key;
-    if (tape_begin() < 0) { arch_step_(this, b); return 0; }
+    if (tape_begin() < 0) { arch_step_(this, b); live_pass_done(); return 0; }
     const int64_t i0 = n_issues_, c0 = ar_calls_.load(), y0 = ar_bytes_.load();
     LinkTraffic tr0;
     const bool tr = traffic_lib(&tr0);
@@ -1210,6 +1210,7 @@ int Ctx::record_pass(const RadBatch* b, uint64_t key, PassTape* out) {
     haz_ops_.clear();
     haz_rng_.clear();
     arch_step_(this, b);
+    live_pass_done();
     tape_cut();
     rec_ = nullptr;
     RadTape t = tape_end(step_status_ >= 0);
@@ -1417,6 +1418,9 @@ int Ctx::play_pass(PassTape& t) {
     auto launch_async = [&]() -> int {
         async_ev_on_[0] = true;
         async_ev_on_[1] = lane1_ != nullptr;
+        /* Record the shared events once before spawning any worker thread so a second host_async
+         * op in the same pass never re-records an event that an earlier worker is syncing on. */
+        RAD_TRY(async_record_events(stream_, lane1_, lane1_ != nullptr));
         for (const TapeStep& s : t.steps) {
             if (s.kind != kTapeHost) continue;
             const TapeHost& th = t.host[(size_t)s.a];
@@ -1424,7 +1428,7 @@ int Ctx::play_pass(PassTape& t) {
             /* The lane the step was recorded on decides the launch stream, as it does for the
              * synchronous path. */
             const RadStream ls = s.lane && lane1_ ? lane1_ : stream_;
-            const int slot = async_start(th, ls, stream_, lane1_, lane1_ != nullptr);
+            const int slot = async_start(th, ls, lane1_ != nullptr);
             if (slot < 0) return slot;
             async_slot[(size_t)s.a] = slot;
         }

@@ -5277,7 +5277,7 @@ ROW_DEV_NOTUNE("gemm_i8a8_gated", "gemm_nt_q_gated", "gemm",
     "K-parallel int8 gate_up GEMM with fused SiLU + FWHT-128 + int8 group-128 quantisation: a block per 16-column tile runs KW waves on gate and KW on up, stages bf16(silu(g)*u) to scratch, and the 8th block of each 128-column group rotates and quantises into (q, q_scale)",
     "M <= 64; K a multiple of 128; N a multiple of 256; group 128; dtype i8a8h; act silu",
     "i8 A with f32 scale per (row, 128 K), fragment-order i8 W with bf16 scale per (row, 128 K), rotated int8 codes and f32 scales out; byte-identical to K-parallel gemm_i8a8 + gated_had_quant_i8g",
-    R4D_PRIO_ONLY, cGemmNtQGatedI8, r4d_rad_gemm_i8a8_gated, r4d_rad_gemm_i8a8_gated_scratch, r4d_rad_layout_i8_block, r4d_rad_relayout_i8_block, nullptr, r4d_rad_unrelayout_i8_block, r4d_fuse_gemm_nt_q_gated_iqr),
+    R4D_PRIO_ONLY, cGemmNtQGatedI8, r4d_rad_gemm_i8a8_gated, r4d_rad_gemm_i8a8_gated_scratch, r4d_rad_layout_i8_block, r4d_rad_relayout_i8_block, nullptr, r4d_rad_unrelayout_i8_block),
 
 ROW_DEV_NOTUNE("gemm_i8a8_quant_fp8", "gemm_nt_q_quant_fp8", "gemm",
     "K-parallel int8 GEMM with fused per-32 E4M3 activation quantisation: a block per 32-column group runs KW waves on each 16-row half, reduces in LDS, rounds to bf16, takes the 32-column absmax via one cross-half lane exchange, and writes E4M3 codes and f32 scales (ue8m0 optional) with no global scratch or atomics",

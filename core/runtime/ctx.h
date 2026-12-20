@@ -952,14 +952,15 @@ private:
     struct HostAsync {
         std::thread th;
         bool        started = false;
+        bool        had_rp = false;
         int         rc = RAD_OK;
         int64_t     pages = 0;
     };
     std::vector<std::unique_ptr<HostAsync>> async_;
     RadEvent  async_ev_[2] = { nullptr, nullptr };   /* the ids of this pass, as submitted */
     bool      async_ev_on_[2] = { false, false };
-    int       async_start(const TapeHost& th, RadStream launch, RadStream s0, RadStream s1,
-                          bool lane1);
+    int       async_record_events(RadStream s0, RadStream s1, bool lane1);
+    int       async_start(const TapeHost& th, RadStream launch, bool lane1);
     int       async_join(int slot);
     void      async_drain();
     /* Read ahead a host gather's rows on the mapped tier (runtime/rowprefetch.h): which tables

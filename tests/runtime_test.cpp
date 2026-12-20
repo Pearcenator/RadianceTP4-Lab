@@ -3857,6 +3857,41 @@ TEST(an_async_host_op_starts_at_the_last_flush_of_its_pass) {
     }
 }
 
+/* Two host_async ops in one pass (DS41's two Engram layers) must both run after the flush on
+ * recorded and played steps without re-recording the shared events while the first thread syncs. */
+static std::atomic<int> g_async_a_runs{ 0 }, g_async_b_runs{ 0 };
+static int k_async_a(const RadArgs*, RadStream) { ++g_async_a_runs; return RAD_OK; }
+static int k_async_b(const RadArgs*, RadStream) { ++g_async_b_runs; return RAD_OK; }
+
+TEST(two_async_host_ops_in_one_pass_share_recorded_events_without_racing) {
+    Fixture f;
+    const rad_buf x = f.add_buffer("x", RAD_BF16, 64, 4, 0);
+    const rad_buf y = f.add_buffer("y", RAD_BF16, 64, 8, 1024);
+    const rad_op pre = f.add_op("rope", "M", { 8192 }, { k_pre }, { "prefill" }, nullptr, {});
+    f.P.ops[pre].base.set_s("tape_flush", "1");
+    const rad_op h1 = f.add_op("rope", "M", { 8192 }, { k_pre }, { "prefill" }, nullptr, {});
+    attach_host_row(f, h1, k_async_a, "async_a");
+    f.P.ops[h1].base.set_s("host_async", "1");
+    const rad_op h2 = f.add_op("rope", "M", { 8192 }, { k_pre }, { "prefill" }, nullptr, {});
+    attach_host_row(f, h2, k_async_b, "async_b");
+    f.P.ops[h2].base.set_s("host_async", "1");
+    CHECK_OK(f.start(nullptr, false, /*record=*/true));
+    CHECK_OK(f.ctx.set_op_domain(h1, RAD_DOMAIN_HOST));
+    CHECK_OK(f.ctx.set_op_domain(h2, RAD_DOMAIN_HOST));
+    g_async_a_runs = 0;
+    g_async_b_runs = 0;
+    for (int i = 0; i < 6; ++i) {
+        CHECK_OK(f.step(1, i, [&](Ctx& c) {
+            const RadOperand o[2] = { RAD_B(x), RAD_B(y) };
+            CHECK_OK(c.issue(pre, o, 2, RAD_N_BATCH));
+            CHECK_OK(c.issue(h1, o, 2, RAD_N_BATCH));
+            CHECK_OK(c.issue(h2, o, 2, RAD_N_BATCH));
+        }));
+    }
+    CHECK_EQ(g_async_a_runs.load(), 6);
+    CHECK_EQ(g_async_b_runs.load(), 6);
+}
+
 
 /* ------------------------------------------------------------------ Engram gather-ahead tests */
 

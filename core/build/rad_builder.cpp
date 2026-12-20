@@ -409,11 +409,14 @@ int Builder::weight_bf16_exact(const char* source) {
     if (st != RAD_OK) return st;
     const RadEncPlane& p = ws.enc.plane[0];
     if (ws.enc.n_planes != 1 || std::strcmp(ws.enc.scheme, "plain") || ws.enc.transform[0] ||
-        p.dtype != RAD_F32 || !ws.plane0 || ws.rank < 1)
+        p.dtype != RAD_F32 || !ws.plane0 || ws.rank < 1 || ws.rank > RAD_MAX_RANK)
         return 0;
     int64_t n = 1;
-    for (uint32_t i = 0; i < ws.rank; ++i) n *= ws.shape[i];
-    if (n < 1 || (uint64_t)n * 4 > ws.plane0_bytes) return 0;
+    for (uint32_t i = 0; i < ws.rank; ++i) {
+        if (ws.shape[i] < 1 || ws.shape[i] > INT64_MAX / n) return 0;
+        n *= ws.shape[i];
+    }
+    if ((uint64_t)n > ws.plane0_bytes / 4) return 0;
     for (int64_t i = 0; i < n; ++i) {
         uint32_t u, r;
         float v;
@@ -787,6 +790,7 @@ rad_op Builder::decl_op(const char* opname, const RadParam* p, int n_p,
      * op (naming the near miss), unknown or repeated key, type mismatch, empty range, and the
      * one-ranged-parameter rule. Its message is written for plugin authors and passed through
      * unchanged. */
+    if (n_p > 0 && !p) return err(RAD_E_INVAL, "%s: null parameter array", opname);
     std::vector<RadParam> kp;   /* the parameters the schema owns: all but the runtime hints */
     kp.reserve((size_t)n_p);
     {

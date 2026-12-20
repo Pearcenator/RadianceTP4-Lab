@@ -7528,6 +7528,117 @@ TEST(op_relu2_clamped_had_quant_i8g_describes_optional_live) {
     CHECK_EQ(k->opd_shape(r->p, r->n_p, 5, &extra), RAD_E_SHAPE);
 }
 
+/* swiglu_clamped_had_quant_i8g validates full descriptor capacity before narrowing or returning on
+ * live <= 0, never enlarges short outputs, leaves rows >= live untouched, and aligns live error
+ * codes with relu2_clamped_had_quant_i8g. Unrelated GELU ops keep 4 schema operands while the five
+ * live-aware ops declare 5. */
+TEST(op_swiglu_clamped_had_quant_i8g_validates_capacity_and_live) {
+    CHECK_EQ(schema("gelu_mul_quant_i8")->n_operands, 4);
+    CHECK_EQ(schema("gelu_mul_quant_i8g")->n_operands, 4);
+    for (const char* op : { "gated_had_quant_fp8", "gated_had_quant_i8g", "gated_quant_fp8",
+                            "swiglu_clamped_had_quant_i8g", "swiglu_clamped_quant_fp8" }) {
+        CHECK_EQ(schema(op)->n_operands, 5);
+    }
+
+    const int64_t M = 3, n = 128, g = 128, ngrp = n / g;
+    uint32_t rs = 0x517cc1b7u;
+    T gu(RAD_BF16, { M, 2 * n });
+    for (int64_t i = 0; i < M * 2 * n; ++i) {
+        rs = rs * 1664525u + 1013904223u;
+        st_dt(RAD_BF16, gu.t.data, i, (float)((int32_t)((rs >> 12) & 0x3ffu) - 512) / 64.0f);
+    }
+    const int64_t qbytes = M * n, sbytes = M * ngrp * 4, ybytes = M * n * 2;
+    auto base_params = [&](A& a) {
+        a.i("M", M).i("n", n).d("limit", 7.0).i("group", g).s("dtype", "bf16");
+    };
+
+    /* Absent live vs null live match and write all M rows. */
+    T q_ref(RAD_I8, { M, n }), s_ref(RAD_F32, { M, ngrp }), y_ref(RAD_BF16, { M, n });
+    {
+        A a; a.t(gu).t(q_ref).t(s_ref).t(y_ref); base_params(a);
+        CHECK_OK(run("swiglu_clamped_had_quant_i8g", a));
+    }
+    T q_null(RAD_I8, { M, n }), s_null(RAD_F32, { M, ngrp }), y_null(RAD_BF16, { M, n });
+    {
+        A a; a.t(gu).t(q_null).t(s_null).t(y_null).tnull(); base_params(a);
+        CHECK_OK(run("swiglu_clamped_had_quant_i8g", a));
+    }
+    CHECK(std::memcmp(q_ref.t.data, q_null.t.data, (size_t)qbytes) == 0);
+    CHECK(std::memcmp(s_ref.t.data, s_null.t.data, (size_t)sbytes) == 0);
+    CHECK(std::memcmp(y_ref.t.data, y_null.t.data, (size_t)ybytes) == 0);
+
+    /* live=1 writes row 0 matching uncapped result and leaves rows 1..M-1 sentinels untouched. */
+    T q1(RAD_I8, { M, n }), s1(RAD_F32, { M, ngrp }), y1(RAD_BF16, { M, n });
+    std::fill(q1.mem.begin(), q1.mem.end(), (uint8_t)0x5A);
+    std::fill(s1.mem.begin(), s1.mem.end(), (uint8_t)0x5A);
+    std::fill(y1.mem.begin(), y1.mem.end(), (uint8_t)0x5A);
+    T live1(RAD_I32, { 1 }); live1.n({ 1 });
+    {
+        A a; a.t(gu).t(q1).t(s1).t(y1).t(live1); base_params(a);
+        CHECK_OK(run("swiglu_clamped_had_quant_i8g", a));
+    }
+    CHECK(std::memcmp(q1.t.data, q_ref.t.data, (size_t)n) == 0);
+    CHECK(std::memcmp(s1.t.data, s_ref.t.data, (size_t)(ngrp * 4)) == 0);
+    CHECK(std::memcmp(y1.t.data, y_ref.t.data, (size_t)(n * 2)) == 0);
+    for (int64_t i = n; i < qbytes; ++i) CHECK_EQ(q1.mem[(size_t)i], (uint8_t)0x5A);
+    for (int64_t i = ngrp * 4; i < sbytes; ++i) CHECK_EQ(s1.mem[(size_t)i], (uint8_t)0x5A);
+    for (int64_t i = n * 2; i < ybytes; ++i) CHECK_EQ(y1.mem[(size_t)i], (uint8_t)0x5A);
+
+    /* live=0 writes nothing on valid full-capacity outputs. */
+    T live0(RAD_I32, { 1 }); live0.n({ 0 });
+    T q0(RAD_I8, { M, n }), s0(RAD_F32, { M, ngrp }), y0(RAD_BF16, { M, n });
+    std::fill(q0.mem.begin(), q0.mem.end(), (uint8_t)0x5A);
+    std::fill(s0.mem.begin(), s0.mem.end(), (uint8_t)0x5A);
+    std::fill(y0.mem.begin(), y0.mem.end(), (uint8_t)0x5A);
+    {
+        A a; a.t(gu).t(q0).t(s0).t(y0).t(live0); base_params(a);
+        CHECK_OK(run("swiglu_clamped_had_quant_i8g", a));
+    }
+    for (int64_t i = 0; i < qbytes; ++i) CHECK_EQ(q0.mem[(size_t)i], (uint8_t)0x5A);
+    for (int64_t i = 0; i < sbytes; ++i) CHECK_EQ(s0.mem[(size_t)i], (uint8_t)0x5A);
+    for (int64_t i = 0; i < ybytes; ++i) CHECK_EQ(y0.mem[(size_t)i], (uint8_t)0x5A);
+
+    /* Short q, short scale, and short out_bf16 must all be rejected with RAD_E_SHAPE before any
+     * write, whether live is absent, live=1, or live=0. */
+    auto check_short = [&](int64_t qm, int64_t sm, int64_t ym, const T* lv) {
+        T qs(RAD_I8, { qm, n }), ss(RAD_F32, { sm, ngrp }), ys(RAD_BF16, { ym, n });
+        std::fill(qs.mem.begin(), qs.mem.end(), (uint8_t)0x5A);
+        std::fill(ss.mem.begin(), ss.mem.end(), (uint8_t)0x5A);
+        std::fill(ys.mem.begin(), ys.mem.end(), (uint8_t)0x5A);
+        A a; a.t(gu).t(qs).t(ss).t(ys);
+        if (lv) a.t(*lv);
+        base_params(a);
+        CHECK_EQ(run("swiglu_clamped_had_quant_i8g", a), RAD_E_SHAPE);
+        for (uint8_t b : qs.mem) CHECK_EQ(b, (uint8_t)0x5A);
+        for (uint8_t b : ss.mem) CHECK_EQ(b, (uint8_t)0x5A);
+        for (uint8_t b : ys.mem) CHECK_EQ(b, (uint8_t)0x5A);
+    };
+    for (const T* lv : { (const T*)nullptr, &live1, &live0 }) {
+        check_short(1, M, M, lv);
+        check_short(M, 1, M, lv);
+        check_short(M, M, 1, lv);
+    }
+
+    /* Bad live dtype and empty live are rejected before any write. */
+    T qbad(RAD_I8, { M, n }), sbad(RAD_F32, { M, ngrp }), ybad(RAD_BF16, { M, n });
+    std::fill(qbad.mem.begin(), qbad.mem.end(), (uint8_t)0x5A);
+    std::fill(sbad.mem.begin(), sbad.mem.end(), (uint8_t)0x5A);
+    std::fill(ybad.mem.begin(), ybad.mem.end(), (uint8_t)0x5A);
+    T live_f32(RAD_F32, { 1 }); live_f32.f({ 1.0f });
+    {
+        A a; a.t(gu).t(qbad).t(sbad).t(ybad).t(live_f32); base_params(a);
+        CHECK_EQ(run("swiglu_clamped_had_quant_i8g", a), RAD_E_DTYPE);
+    }
+    T live_empty(RAD_I32, { 1 }); live_empty.t.shape[0] = 0;
+    {
+        A a; a.t(gu).t(qbad).t(sbad).t(ybad).t(live_empty); base_params(a);
+        CHECK_EQ(run("swiglu_clamped_had_quant_i8g", a), RAD_E_SHAPE);
+    }
+    for (uint8_t b : qbad.mem) CHECK_EQ(b, (uint8_t)0x5A);
+    for (uint8_t b : sbad.mem) CHECK_EQ(b, (uint8_t)0x5A);
+    for (uint8_t b : ybad.mem) CHECK_EQ(b, (uint8_t)0x5A);
+}
+
 /* gated_quant_fp8 into an int8 `q` (a shared expert's gate in front of its int8 down projection,
  * ActQ::q8_fed) writes quant_act_i8g's codes over the bf16 product, as libr4d's kernel does:
  * scale amax / 127 per group, not E4M3's amax / 448 saturated into int8. Checked against the pair

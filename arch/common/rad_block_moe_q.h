@@ -2443,14 +2443,10 @@ inline int MoeQ::declare(RadBuilder* b, Names& nm, const Geom& geom, int l,
         RAD_ARCH_TRY(gq_sh.declare(b, g, w.sgu, w.sff, c.n_ff_shared, sact, c.rows,
                                    sh_down.reads_x && !(w.sff.q8_fed && sh_down.probed_i8),
                                    false, sh_limit, c.swiglu_step != 0));
-        /* An IQR or rotated plain-int8 gate_up between the rotated int8 trunk's fed pairs folds
-         * SwiGLU and the rotating quantiser into its epilogue, to 16 rows: one launch a layer less
-         * than the pair, which stays declared for longer steps, other encodings and clamped products. */
-        const bool sh_gated_ok = sh_gate_up.iqr ||
-            (sh_gate_up.i8 && sh_gate_up.i8_rot && !sh_gate_up.viewed &&
-             sh_gate_up.probed_g8 == RAD_SCALE_GROUP && w.h.g8 == RAD_SCALE_GROUP &&
-             w.sff.g8 == RAD_SCALE_GROUP);
-        if (sh_limit <= 0 && !c.situ && sh_gated_ok && w.h.q8_fed && w.h.q8_rot && w.sff.q8_fed &&
+        /* An IQR gate_up between the rotated int8 trunk's fed pairs folds SwiGLU and the rotating
+         * quantiser into its epilogue, to 16 rows; plain rotated int8 falls through to
+         * decl_gated_fold_i8 below (to 64 rows, K % 128 == 0). */
+        if (sh_limit <= 0 && !c.situ && sh_gate_up.iqr && w.h.q8_fed && w.h.q8_rot && w.sff.q8_fed &&
             w.sff.q8_rot)
             op_sh_gated = decl_gated_fold_iqr(
                 b, c.rows, sh_gate_up.N, sh_gate_up.K, sh_gate_up.w, sh_gate_up.ws,
