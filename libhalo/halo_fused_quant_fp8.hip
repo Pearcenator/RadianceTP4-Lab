@@ -1149,6 +1149,7 @@ static int act_mode(const RadArgs* a, int dflt) {
 
 /* `hi8` (with `rot`): gated_had_quant_i8g, int8 codes only. */
 static int rad_gated_quant_fp8(const RadArgs* a, RadStream stream, bool rot, bool hi8 = false) {
+    if (halo_opt(a, 4)) return HALO_NO(RAD_E_UNSUPPORTED);
     const RadTensor* gu = halo_opt(a, GQ_GU);
     const RadTensor* q  = halo_opt(a, GQ_Q);
     const RadTensor* sc = halo_opt(a, GQ_S);

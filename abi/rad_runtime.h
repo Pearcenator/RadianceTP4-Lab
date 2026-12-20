@@ -406,6 +406,20 @@ typedef struct RadBatch {
      * position and a sequence with no item has an empty range. On such a step mm_rows is null --
      * the rows replace no token -- and n_mm_rows is the total. Null otherwise. */
     const int32_t* mm_cu;
+    /* ---- appended in ABI 52 (the next checkpoint position) ----
+     * Host: how many tokens lie between the end of this step's prefill chunk and the nearest
+     * position at which this same sequence could write a snapshot (an interval or grid
+     * checkpoint, its own Request::checkpoint_at, or where its chat history ends). -1 when none
+     * lies before its prompt ends. 0 when the geometry cannot say, and a plugin must read 0 as
+     * "a snapshot at this chunk's end".
+     *
+     * A snapshot carries the window rows behind its position, and a chunk that runs every layer
+     * writes them with the chain that reaches back `layers * window` tokens. An op that skips
+     * layers over a stretch of the prompt therefore needs to know when the next snapshot may
+     * come, so a snapshot is never taken over rows those skipped chunks would have written
+     * (arch/deepseek41/deepseek41.cpp, ced_skip_after_layer). Only a prefill chunk of the last
+     * entry reports it; every other step reports 0. */
+    int64_t        ckpt_next;
 } RadBatch;
 
 /* What a generator pass carries beside the step batch's own fields, which keep their meanings:

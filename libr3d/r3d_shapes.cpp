@@ -510,7 +510,7 @@ int r3d_shape_gated_had_quant_fp8(const RadParam* p, int n_p, int operand, RadOp
     const int64_t M = gi(p, n_p, "M", 0), n = gi(p, n_p, "n", 0);
     const int64_t ng = scale_groups(n, gi(p, n_p, "group", 0));
     const RadOpdDesc list[] = { opd(D, M, 2 * n), opd((uint32_t)RAD_F8E4M3, M, n),
-                                opd((uint32_t)RAD_F32, M, ng), opd(D, M, n) };
+                                opd((uint32_t)RAD_F32, M, ng), opd(D, M, n), opd_none() };
     R3D_PICK(list);
 }
 
@@ -539,7 +539,7 @@ int r3d_shape_gated_had_quant_i8g(const RadParam* p, int n_p, int operand, RadOp
     const int64_t M = gi(p, n_p, "M", 0), n = gi(p, n_p, "n", 0);
     const int64_t ng = scale_groups(n, gi(p, n_p, "group", 0));
     const RadOpdDesc list[] = { opd(D, M, 2 * n), opd((uint32_t)RAD_I8, M, n),
-                                opd((uint32_t)RAD_F32, M, ng), opd(D, M, n) };
+                                opd((uint32_t)RAD_F32, M, ng), opd(D, M, n), opd_none() };
     R3D_PICK(list);
 }
 
@@ -619,8 +619,9 @@ int r3d_shape_gated_quant_fp8(const RadParam* p, int n_p, int operand, RadOpdDes
         opd(D, M, 2 * n),
         opd((uint32_t)RAD_F8E4M3, M, n),
         opd((uint32_t)RAD_F32, M, ng),
-        opd((uint32_t)RAD_BF16, M, n)
-    };                                                       /* gate_up, q, scale, out_bf16 */
+        opd((uint32_t)RAD_BF16, M, n),
+        opd_none(),
+    };                                                       /* gate_up, q, scale, out_bf16, live */
     R3D_PICK(list);
 }
 

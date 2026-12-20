@@ -195,7 +195,9 @@ int ref_attn_sparse_sink(const RadArgs* a, RadStream) {
     for (int64_t m = 0; m < M; ++m) {
         const int64_t s = seq_of_row(cu, S, m);
         const int64_t p = ld_int(pos.dtype, pos.data, offlin(&pos, m));
-        const int64_t last = ld_int(pos.dtype, pos.data, offlin(&pos, cu_at(&cu, s + 1) - 1));
+        int64_t lr = cu_at(&cu, s + 1) - 1;
+        lr = lr < 0 ? 0 : (lr >= M ? M - 1 : lr);
+        const int64_t last = ld_int(pos.dtype, pos.data, offlin(&pos, lr));
         const int64_t first = last + 1 - ld_int(wused.dtype, wused.data, offlin(&wused, s));
         /* Each key's first element as a (tensor, flat offset) pair; -1 when there is no key. */
         std::vector<const RadTensor*> kt((size_t)nkeys, nullptr);

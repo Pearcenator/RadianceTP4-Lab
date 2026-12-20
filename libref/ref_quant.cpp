@@ -587,9 +587,17 @@ int ref_gated_quant_fp8(const RadArgs* a, RadStream) {
     const int64_t rows = numel(gu) / (2 * n);
     if (rows <= 0 || numel(q) < rows * n || numel(s) < rows * ngrp) return RAD_E_SHAPE;
     if (ob && numel(ob) < rows * n) return RAD_E_SHAPE;
+    const RadTensor* lv = t_in(a, 4);
+    int64_t live_rows = rows;
+    if (lv) {
+        if (lv->dtype != RAD_I32 || numel(lv) < 1)
+            return lv->dtype != RAD_I32 ? RAD_E_DTYPE : RAD_E_SHAPE;
+        const int64_t l = *(const int32_t*)lv->data;
+        live_rows = l < 0 ? 0 : (l < rows ? l : rows);
+    }
 
-    REF_PAR_FOR(rows * n)
-    for (int64_t r = 0; r < rows; ++r) {
+    REF_PAR_FOR(live_rows * n)
+    for (int64_t r = 0; r < live_rows; ++r) {
         std::vector<float> v((size_t)n);
         const int64_t gb = rowoff(gu, r, 2 * n), gs = laststride(gu);
         const int64_t obb = ob ? rowoff(ob, r, n) : 0;

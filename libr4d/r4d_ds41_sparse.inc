@@ -26,6 +26,11 @@ static const RadConstraint cDs41IndexTopk[] = {
     C_GE("M", 1), C_GE("width", 1), C_LE("width", 1073741823), C_GE("topk", 1),
     C_LE("topk", 1073741823), C_GE("ratio", 1),
 };
+static const RadConstraint cDs41IndexShortSel[] = {
+    C_GE("M", 1),     C_EQ("dim", 128),      C_GE("ratio", 1), C_LE("ratio", 16),
+    C_GE("width", 1), C_LE("width", 1073741823), C_GE("topk", 1), C_LE("topk", 2048),
+    C_IN("dtype", "bf16"),
+};
 
 #elif defined(R4D_DS41_ROWS)
 
@@ -69,5 +74,13 @@ static const RadConstraint cDs41IndexTopk[] = {
   RAD_DOMAIN_DEVICE, R4D_PRIO_ONLY, ROW(cDs41IndexTopk), NOTUNE,
   nullptr, nullptr, r4d_rad_ds41_index_topk, r4d_rad_ds41_index_topk_scratch, nullptr, nullptr,
   r4d_shape_index_topk },
+{ "ds41_index_short_sel", "ds41_index_short_sel", "select",
+  "short-context exact bypass for index_score + index_candidates + index_topk when (pos + 1) / "
+  "ratio <= topk: ascending compaction of mapped compressed positions into sel, -1 fill",
+  "dim 128, ratio 1..16, topk <= 2048; one 256-thread block a row",
+  "bf16 or E4M3 index_cache metadata, i32 bt, positions, cu_seqlens and sel",
+  RAD_DOMAIN_DEVICE, R4D_PRIO_ONLY, ROW(cDs41IndexShortSel), NOTUNE,
+  nullptr, nullptr, r4d_rad_ds41_index_short_sel, nullptr, nullptr, nullptr,
+  r4d_shape_index_short_sel },
 
 #endif

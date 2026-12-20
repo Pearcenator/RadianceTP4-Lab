@@ -598,7 +598,9 @@ extern "C" int r3d_rad_gated_quant_fp8(const RadArgs* a, RadStream stream) {
     const RadTensor* q  = r3d_opt(a, GQT_Q);
     const RadTensor* sc = r3d_opt(a, GQT_S);
     const RadTensor* y  = r3d_opt(a, GQT_Y);       /* the product, for a bf16 consumer */
+    const RadTensor* lv = r3d_opt(a, 4);
     if (!gu || !q || !sc) return R3D_NO(RAD_E_INVAL);
+    if (r3d_has(lv)) return R3D_NO(RAD_E_UNSUPPORTED);
     R3D_NEED(dt_bf16(gu));
     R3D_NEED(dt_e4m3(q));
     R3D_NEED(dt_f32(sc));

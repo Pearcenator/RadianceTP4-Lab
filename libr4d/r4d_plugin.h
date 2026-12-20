@@ -715,6 +715,7 @@ int r4d_rad_ar_rmsnorm_quant_i8   (const RadArgs*, RadStream);
 int r4d_rad_ar_rmsnorm_quant_i8g  (const RadArgs*, RadStream);
 int  r4d_rad_ar_rmsnorm_quant_i8_4rank(const RadArgs*, RadStream);
 int  r4d_rad_ar_mhc_post_collapse_rmsnorm(const RadArgs*, RadStream);
+int  r4d_rad_ar_mhc_post_collapse_rmsnorm_had_quant_i8g(const RadArgs*, RadStream);
 int  r4d_rad_ar_mhc_post_3rank(const RadArgs*, RadStream);
 int  r4d_rad_ar_mhc_post_4rank(const RadArgs*, RadStream);
 int r4d_rad_qk_norm_rope_gate     (const RadArgs*, RadStream);
@@ -734,6 +735,8 @@ int r4d_rad_gemm_i8a8_m16  (const RadArgs*, RadStream);
 /* `gemm_nt_q_multi`: up to five int8 linears at one M and K, one K-parallel launch. */
 int r4d_rad_gemm_i8a8_multi(const RadArgs*, RadStream);
 int64_t r4d_rad_gemm_i8a8_m16_scratch(const RadArgs*);
+int r4d_rad_gemm_i8a8_gated(const RadArgs*, RadStream);
+int64_t r4d_rad_gemm_i8a8_gated_scratch(const RadArgs*);
 int r4d_rad_logits_gemm_i8(const RadArgs*, RadStream);
 int r4d_rad_logits_gemm_iqr(const RadArgs*, RadStream);
 /* `logits_gemm_vocab`: the head as width classes of the vocabulary's rows (r4d_logits_vocab.hip). */
@@ -761,6 +764,7 @@ int r4d_rad_quant_act_fp8   (const RadArgs*, RadStream);
 int r4d_rad_rmsnorm_quant_fp8(const RadArgs*, RadStream);
 int r4d_rad_rmsnorm_had_quant_i8g(const RadArgs*, RadStream);
 int r4d_rad_gated_quant_fp8 (const RadArgs*, RadStream);
+int r4d_rad_swiglu_clamped_quant_fp8(const RadArgs*, RadStream);
 int r4d_rad_gated_had_quant_fp8(const RadArgs*, RadStream);
 int r4d_rad_gated_had_quant_i8g(const RadArgs*, RadStream);
 int r4d_rad_gate_quant_fp8  (const RadArgs*, RadStream);
@@ -1052,6 +1056,7 @@ int r4d_shape_ar_ln_had_quant_i8   (const RadParam*, int, int operand, RadOpdDes
 int r4d_shape_ar_rmsnorm_quant_fp8 (const RadParam*, int, int operand, RadOpdDesc*);
 int r4d_shape_ar_rmsnorm      (const RadParam*, int, int operand, RadOpdDesc*);
 int r4d_shape_ar_mhc_post_collapse_rmsnorm(const RadParam*, int, int operand, RadOpdDesc*);
+int r4d_shape_ar_mhc_post_collapse_rmsnorm_had_quant_i8g(const RadParam*, int, int operand, RadOpdDesc*);
 int r4d_shape_ar_rmsnorm_had_quant_i8g (const RadParam*, int, int operand, RadOpdDesc*);
 int r4d_shape_ar_gather_rmsnorm_had_quant_i8g(const RadParam*, int, int operand, RadOpdDesc*);
 int r4d_shape_ar_hc_write          (const RadParam*, int, int operand, RadOpdDesc*);
@@ -1113,6 +1118,7 @@ int r4d_shape_attn_res_mix4    (const RadParam*, int, int operand, RadOpdDesc*);
  * Pure host code, like r4d_rows.cpp, r4d_layout.cpp and r4d_shapes.cpp. */
 int r4d_fuse_rmsnorm_quant_fp8   (const RadParam*, int, uint64_t, int, RadFuseStep*);
 int r4d_fuse_gated_quant_fp8     (const RadParam*, int, uint64_t, int, RadFuseStep*);
+int r4d_fuse_swiglu_clamped_quant_fp8(const RadParam*, int, uint64_t, int, RadFuseStep*);
 int r4d_fuse_router_sigmoid_topk_scatter(const RadParam*, int, uint64_t, int, RadFuseStep*);
 int r4d_fuse_gate_quant_fp8      (const RadParam*, int, uint64_t, int, RadFuseStep*);
 int r4d_fuse_gemm_nt_q_gated_iqr (const RadParam*, int, uint64_t, int, RadFuseStep*);
@@ -1126,6 +1132,7 @@ int r4d_fuse_ar_rmsnorm_quant_fp8(const RadParam*, int, uint64_t, int, RadFuseSt
 int r4d_fuse_ar_rmsnorm(const RadParam*, int, uint64_t, int, RadFuseStep*);
 int r4d_fuse_ar_wres_write_read_rmsnorm(const RadParam*, int, uint64_t, int, RadFuseStep*);
 int r4d_fuse_ar_mhc_post_collapse_rmsnorm(const RadParam*, int, uint64_t, int, RadFuseStep*);
+int r4d_fuse_ar_mhc_post_collapse_rmsnorm_had_quant_i8g(const RadParam*, int, uint64_t, int, RadFuseStep*);
 int r4d_fuse_ar_gather_hc_write  (const RadParam*, int, uint64_t, int, RadFuseStep*);
 int r4d_fuse_attn_paged_gate_quant(const RadParam*, int, uint64_t, int, RadFuseStep*);
 int r4d_fuse_attn_paged_gate_had_quant(const RadParam*, int, uint64_t, int, RadFuseStep*);

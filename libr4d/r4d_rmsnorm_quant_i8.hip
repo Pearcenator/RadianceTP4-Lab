@@ -1057,9 +1057,10 @@ extern "C" int r4d_ar_rmsnorm_quant_i8_4rank(long peer_scratch0, long peer_scrat
         return hipGetLastError() == hipSuccess ? 0 : -4;
     }
 
+    int emit_rc = 0;
 #define R4D_ARQ8W_T(WF, RS, PO, SC, T)                                                            \
-    hipLaunchKernelGGL((ar_rmsnorm_quant_i8_wide_kernel<WF, RS, PO, SC, T, WS>), dim3((uint32_t)nb), \
-                       dim3(T), lds, (hipStream_t)stream, (uint16_t*)x, (uint16_t*)res,          \
+    emit_rc = R4D_EMIT((RadStream)stream, (ar_rmsnorm_quant_i8_wide_kernel<WF, RS, PO, SC, T, WS>), \
+                       dim3((uint32_t)nb), dim3(T), lds, (uint16_t*)x, (uint16_t*)res,            \
                        (const void*)w, (const void*)wp, (const void*)sc, (uint32_t)sc_f32,       \
                        (signed char*)q, (float*)s, (uint16_t*)y, peers, (const int4*)my_scratch, \
                        (unsigned int*)my_flags, (unsigned int*)seq_ctrs, M, (uint32_t)n, eps,    \
@@ -1080,5 +1081,5 @@ extern "C" int r4d_ar_rmsnorm_quant_i8_4rank(long peer_scratch0, long peer_scrat
 #undef R4D_ARQ8W_W
 #undef R4D_ARQ8W
 #undef R4D_ARQ8W_T
-    return hipGetLastError() == hipSuccess ? 0 : -4;
+    return emit_rc == 0 ? 0 : -4;
 }

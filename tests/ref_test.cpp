@@ -13,6 +13,7 @@
  */
 #include "rad_test.h"
 #include "rad_abi.h"
+#include "rad_op_schemas.h"
 #include "../libref/ref_common.h"
 #include "../core/sample/host_ref.h"   /* the host chain, for the whitelist's op-for-op form */
 #include "rad_sample.h"
@@ -3242,6 +3243,29 @@ TEST(gemm_nt_f32_supports_bf16_weights) {
     check_near(y, {2.5f, 2.0f, 1.25f, 2.0f, 0.0f, 1.0f}, 1e-5);
 }
 
+/* On weights that are all bf16 values, the bf16-weight form writes the f32 form's bytes: each weight
+ * narrowed (rad_f32_to_bf16, the loader's rounding) is the same value, widened back to the same
+ * f32 and summed in the same order. */
+TEST(gemm_nt_f32_bf16_weights_of_bf16_values_give_the_f32_weights_bytes) {
+    const int64_t m = 3, n = 7, k = 37;
+    T x(RAD_BF16, { m, k }), w32(RAD_F32, { n, k }), w16(RAD_BF16, { n, k });
+    T y32(RAD_F32, { m, n }), y16(RAD_F32, { m, n });
+    std::vector<float> xv((size_t)(m * k)), wv((size_t)(n * k));
+    for (size_t i = 0; i < xv.size(); ++i) xv[i] = (float)((int)(i * 7919 % 2001) - 1000) / 997;
+    for (size_t i = 0; i < wv.size(); ++i)
+        wv[i] = rad_bf16_to_f32(rad_f32_to_bf16((float)((int)(i * 104729 % 4001) - 2000) / 1531));
+    x.f(xv);
+    w32.f(wv);
+    for (size_t i = 0; i < wv.size(); ++i)
+        ((uint16_t*)w16.t.data)[i] = rad_f32_to_bf16(wv[i]);
+    A a32, a16;
+    a32.t(x).t(w32).t(y32).i("M", m).i("N", n).i("K", k).s("dtype", "bf16");
+    a16.t(x).t(w16).t(y16).i("M", m).i("N", n).i("K", k).s("dtype", "bf16").s("w_dtype", "bf16");
+    REQUIRE_EQ(run("gemm_nt_f32", a32), RAD_OK);
+    REQUIRE_EQ(run("gemm_nt_f32", a16), RAD_OK);
+    CHECK(std::memcmp(y32.t.data, y16.t.data, (size_t)(m * n * 4)) == 0);
+}
+
 TEST(grouped_mxfp4_preserves_e2m1_codes_and_e8m0_scales) {
     T input(RAD_F8E4M3, { 2, 64 });
     std::vector<float> values(128, 1.0f);
@@ -6443,6 +6467,52 @@ constexpr int64_t kNspec = 3;
 
 }  /* namespace */
 
+/* A checkpoint inside a step splits ngram_ids into two pieces at the cut, each hashing its own rows
+ * in place from the committed window: that is how arch/deepseek41's Engram token history snapshots
+ * mid-chunk (rad_ckpt_snap between the pieces). The rows past the cut and the window the second
+ * piece leaves are the one unsplit call's, which is what makes a snapshot taken there exact. */
+TEST(a_split_ngram_step_hashes_the_rows_one_call_would) {
+    const NgK K;
+    const std::vector<int64_t> tok = { 11, 12, 13, 14, 15, 16, 17, 18, 19, 20 };
+    const int64_t M = (int64_t)tok.size(), cut = 6;
+    /* The rows are the step's own and their absolute offsets are in cu: a piece keeps the whole
+     * token vector and names only its rows, so its ids land where the unsplit call's do. */
+    auto call = [&](const std::vector<int64_t>& cu, T& state, T& ids) {
+        T tt(RAD_I32, {M}); tt.n(tok);
+        T tc(RAD_I32, {2}); tc.n(cu);
+        T ci(RAD_I32, {1}); ci.n({ 0 });
+        T hi(RAD_I32, {1}); hi.n({ 1 });         /* warm: read the window as given */
+        A a; a.t(tt).t(state).t(tc).t(K.tm).t(K.tv).t(K.to).t(ci).t(hi).tnull().t(ids)
+             .i("M", M).i("heads", NgK::kHeads).i("ngram", NgK::kNgram).i("eos", NgK::kEos);
+        return run("ngram_ids", a);
+    };
+    const std::vector<int64_t> warm = { 700, 701 };
+
+    T whole_st(RAD_I32, {1, NgK::kCtx}); whole_st.n(warm);
+    T whole_ids(RAD_I32, {M, NgK::kHeads});
+    REQUIRE_EQ(call({ 0, M }, whole_st, whole_ids), RAD_OK);
+
+    T p0_st(RAD_I32, {1, NgK::kCtx}); p0_st.n(warm);
+    T p0_ids(RAD_I32, {M, NgK::kHeads});
+    REQUIRE_EQ(call({ 0, cut }, p0_st, p0_ids), RAD_OK);
+    T p1_st(RAD_I32, {1, NgK::kCtx});
+    p1_st.n({ p0_st.iat(0), p0_st.iat(1) });     /* the window the first piece committed */
+    T p1_ids(RAD_I32, {M, NgK::kHeads});
+    REQUIRE_EQ(call({ cut, M }, p1_st, p1_ids), RAD_OK);
+
+    for (int64_t r = 0; r < M; ++r)
+        for (int64_t h = 0; h < NgK::kHeads; ++h) {
+            const int64_t want = whole_ids.iat(r * NgK::kHeads + h);
+            if (r < cut) CHECK_EQ(p0_ids.iat(r * NgK::kHeads + h), want);
+            else         CHECK_EQ(p1_ids.iat(r * NgK::kHeads + h), want);
+        }
+    /* The window: the last two tokens of the step, from either call. */
+    for (int64_t i = 0; i < NgK::kCtx; ++i) CHECK_EQ(p1_st.iat(i), whole_st.iat(i));
+    CHECK_EQ(whole_st.iat(0), tok[(size_t)M - 2]);
+    CHECK_EQ(whole_st.iat(1), tok[(size_t)M - 1]);
+}
+
+
 TEST(ngram_window_follows_the_committed_history) {
     const NgK K;
     const int64_t W = NgK::kCtx + kNspec;       /* what RAD_KV_CONV sizes: ctx + n_spec */
@@ -7457,6 +7527,144 @@ TEST(op_relu2_clamped_had_quant_i8g_describes_optional_live) {
     CHECK((d[4].flags & RAD_OPD_F_ABSENT) != 0);
     RadOpdDesc extra{};
     CHECK_EQ(k->opd_shape(r->p, r->n_p, 5, &extra), RAD_E_SHAPE);
+}
+
+/* swiglu_clamped_had_quant_i8g validates full descriptor capacity before narrowing or returning on
+ * live <= 0, never enlarges short outputs, leaves rows >= live untouched, and aligns live error
+ * codes with relu2_clamped_had_quant_i8g. Unrelated GELU ops keep 4 schema operands while the five
+ * live-aware ops declare 5. */
+TEST(op_swiglu_clamped_had_quant_i8g_validates_capacity_and_live) {
+    for (const char* op : { "gelu_mul_quant_i8", "gelu_mul_quant_i8g" }) {
+        const RadOpSchema* sc = rad_op_schema_find(op);
+        REQUIRE(sc != nullptr);
+        CHECK_EQ(sc->n_operands, 4);
+    }
+    for (const char* op : { "gated_had_quant_fp8", "gated_had_quant_i8g", "gated_quant_fp8",
+                            "swiglu_clamped_had_quant_i8g", "swiglu_clamped_quant_fp8" }) {
+        const RadOpSchema* sc = rad_op_schema_find(op);
+        REQUIRE(sc != nullptr);
+        CHECK_EQ(sc->n_operands, 5);
+    }
+    REQUIRE(schema("swiglu_clamped_had_quant_i8g") != nullptr);
+    CHECK_EQ(schema("swiglu_clamped_had_quant_i8g")->n_operands, 5);
+
+    const int64_t M = 3, n = 128, g = 128, ngrp = n / g;
+    uint32_t rs = 0x517cc1b7u;
+    T gu(RAD_BF16, { M, 2 * n });
+    for (int64_t i = 0; i < M * 2 * n; ++i) {
+        rs = rs * 1664525u + 1013904223u;
+        st_dt(RAD_BF16, gu.t.data, i, (float)((int32_t)((rs >> 12) & 0x3ffu) - 512) / 64.0f);
+    }
+    const int64_t qbytes = M * n, sbytes = M * ngrp * 4, ybytes = M * n * 2;
+    auto base_params = [&](A& a) {
+        a.i("M", M).i("n", n).d("limit", 7.0).i("group", g).s("dtype", "bf16");
+    };
+
+    /* Absent live vs null live match and write all M rows. */
+    T q_ref(RAD_I8, { M, n }), s_ref(RAD_F32, { M, ngrp }), y_ref(RAD_BF16, { M, n });
+    {
+        A a; a.t(gu).t(q_ref).t(s_ref).t(y_ref); base_params(a);
+        CHECK_OK(run("swiglu_clamped_had_quant_i8g", a));
+    }
+    T q_null(RAD_I8, { M, n }), s_null(RAD_F32, { M, ngrp }), y_null(RAD_BF16, { M, n });
+    {
+        A a; a.t(gu).t(q_null).t(s_null).t(y_null).tnull(); base_params(a);
+        CHECK_OK(run("swiglu_clamped_had_quant_i8g", a));
+    }
+    CHECK(std::memcmp(q_ref.t.data, q_null.t.data, (size_t)qbytes) == 0);
+    CHECK(std::memcmp(s_ref.t.data, s_null.t.data, (size_t)sbytes) == 0);
+    CHECK(std::memcmp(y_ref.t.data, y_null.t.data, (size_t)ybytes) == 0);
+
+    /* live=1 writes row 0 matching uncapped result and leaves rows 1..M-1 sentinels untouched. */
+    T q1(RAD_I8, { M, n }), s1(RAD_F32, { M, ngrp }), y1(RAD_BF16, { M, n });
+    std::fill(q1.mem.begin(), q1.mem.end(), (uint8_t)0x5A);
+    std::fill(s1.mem.begin(), s1.mem.end(), (uint8_t)0x5A);
+    std::fill(y1.mem.begin(), y1.mem.end(), (uint8_t)0x5A);
+    T live1(RAD_I32, { 1 }); live1.n({ 1 });
+    {
+        A a; a.t(gu).t(q1).t(s1).t(y1).t(live1); base_params(a);
+        CHECK_OK(run("swiglu_clamped_had_quant_i8g", a));
+    }
+    CHECK(std::memcmp(q1.t.data, q_ref.t.data, (size_t)n) == 0);
+    CHECK(std::memcmp(s1.t.data, s_ref.t.data, (size_t)(ngrp * 4)) == 0);
+    CHECK(std::memcmp(y1.t.data, y_ref.t.data, (size_t)(n * 2)) == 0);
+    for (int64_t i = n; i < qbytes; ++i) CHECK_EQ(q1.mem[(size_t)i], (uint8_t)0x5A);
+    for (int64_t i = ngrp * 4; i < sbytes; ++i) CHECK_EQ(s1.mem[(size_t)i], (uint8_t)0x5A);
+    for (int64_t i = n * 2; i < ybytes; ++i) CHECK_EQ(y1.mem[(size_t)i], (uint8_t)0x5A);
+
+    /* live=0 writes nothing on valid full-capacity outputs. */
+    T live0(RAD_I32, { 1 }); live0.n({ 0 });
+    T q0(RAD_I8, { M, n }), s0(RAD_F32, { M, ngrp }), y0(RAD_BF16, { M, n });
+    std::fill(q0.mem.begin(), q0.mem.end(), (uint8_t)0x5A);
+    std::fill(s0.mem.begin(), s0.mem.end(), (uint8_t)0x5A);
+    std::fill(y0.mem.begin(), y0.mem.end(), (uint8_t)0x5A);
+    {
+        A a; a.t(gu).t(q0).t(s0).t(y0).t(live0); base_params(a);
+        CHECK_OK(run("swiglu_clamped_had_quant_i8g", a));
+    }
+    for (int64_t i = 0; i < qbytes; ++i) CHECK_EQ(q0.mem[(size_t)i], (uint8_t)0x5A);
+    for (int64_t i = 0; i < sbytes; ++i) CHECK_EQ(s0.mem[(size_t)i], (uint8_t)0x5A);
+    for (int64_t i = 0; i < ybytes; ++i) CHECK_EQ(y0.mem[(size_t)i], (uint8_t)0x5A);
+
+    /* Short q, short scale, and short out_bf16 must all be rejected with RAD_E_SHAPE before any
+     * write, whether live is absent, live=1, or live=0. */
+    auto check_short = [&](int64_t qm, int64_t sm, int64_t ym, const T* lv) {
+        T qs(RAD_I8, { qm, n }), ss(RAD_F32, { sm, ngrp }), ys(RAD_BF16, { ym, n });
+        std::fill(qs.mem.begin(), qs.mem.end(), (uint8_t)0x5A);
+        std::fill(ss.mem.begin(), ss.mem.end(), (uint8_t)0x5A);
+        std::fill(ys.mem.begin(), ys.mem.end(), (uint8_t)0x5A);
+        A a; a.t(gu).t(qs).t(ss).t(ys);
+        if (lv) a.t(*lv);
+        base_params(a);
+        CHECK_EQ(run("swiglu_clamped_had_quant_i8g", a), RAD_E_SHAPE);
+        for (uint8_t b : qs.mem) CHECK_EQ(b, (uint8_t)0x5A);
+        for (uint8_t b : ss.mem) CHECK_EQ(b, (uint8_t)0x5A);
+        for (uint8_t b : ys.mem) CHECK_EQ(b, (uint8_t)0x5A);
+    };
+    const T* const lives[] = { nullptr, &live1, &live0 };
+    for (const T* lv : lives) {
+        check_short(1, M, M, lv);
+        check_short(M, 1, M, lv);
+        check_short(M, M, 1, lv);
+    }
+
+    /* Bad live dtype and empty live are rejected before any write. */
+    T qbad(RAD_I8, { M, n }), sbad(RAD_F32, { M, ngrp }), ybad(RAD_BF16, { M, n });
+    std::fill(qbad.mem.begin(), qbad.mem.end(), (uint8_t)0x5A);
+    std::fill(sbad.mem.begin(), sbad.mem.end(), (uint8_t)0x5A);
+    std::fill(ybad.mem.begin(), ybad.mem.end(), (uint8_t)0x5A);
+    T live_f32(RAD_F32, { 1 }); live_f32.f({ 1.0f });
+    {
+        A a; a.t(gu).t(qbad).t(sbad).t(ybad).t(live_f32); base_params(a);
+        CHECK_EQ(run("swiglu_clamped_had_quant_i8g", a), RAD_E_DTYPE);
+    }
+    T live_empty(RAD_I32, { 1 }); live_empty.t.shape[0] = 0;
+    {
+        A a; a.t(gu).t(qbad).t(sbad).t(ybad).t(live_empty); base_params(a);
+        CHECK_EQ(run("swiglu_clamped_had_quant_i8g", a), RAD_E_SHAPE);
+    }
+    /* Invalid output dtypes and rank > 2 must still be rejected even when live=0. */
+    T q_f32(RAD_F32, { M, n }), s_i8(RAD_I8, { M, ngrp }), y_f32(RAD_F32, { M, n });
+    {
+        A a; a.t(gu).t(q_f32).t(sbad).t(ybad).t(live0); base_params(a);
+        CHECK_EQ(run("swiglu_clamped_had_quant_i8g", a), RAD_E_DTYPE);
+    }
+    {
+        A a; a.t(gu).t(qbad).t(s_i8).t(ybad).t(live0); base_params(a);
+        CHECK_EQ(run("swiglu_clamped_had_quant_i8g", a), RAD_E_DTYPE);
+    }
+    {
+        A a; a.t(gu).t(qbad).t(sbad).t(y_f32).t(live0); base_params(a);
+        CHECK_EQ(run("swiglu_clamped_had_quant_i8g", a), RAD_E_DTYPE);
+    }
+    T q_rank3(RAD_I8, { M, 1, n });
+    {
+        A a; a.t(gu).t(q_rank3).t(sbad).t(ybad).t(live1); base_params(a);
+        CHECK_EQ(run("swiglu_clamped_had_quant_i8g", a), RAD_E_SHAPE);
+    }
+    for (uint8_t b : qbad.mem) CHECK_EQ(b, (uint8_t)0x5A);
+    for (uint8_t b : sbad.mem) CHECK_EQ(b, (uint8_t)0x5A);
+    for (uint8_t b : ybad.mem) CHECK_EQ(b, (uint8_t)0x5A);
 }
 
 /* gated_quant_fp8 into an int8 `q` (a shared expert's gate in front of its int8 down projection,
@@ -14783,6 +14991,63 @@ TEST(qsa_tail_store_writes_the_last_ring_tokens_into_the_sequences_slot) {
         CHECK_EQ(at(0, row, 0), -100.0f);
         CHECK_EQ(at(2, row, 0), -100.0f);
     }
+}
+
+/* A checkpoint inside a chunk splits qsa_tail_store into two pieces at the cut, the second reading
+ * the ring the first left (arch/deepseek41's compressor tail, and rad_qsa.h's own split). The
+ * piece before the cut writes its own last `ring` rows, so the ring it leaves is the state at the
+ * cut; the piece after it writes the same slots for every residue the end needs -- its rows are
+ * one ring further on and hold the same tokens -- so the ring after both pieces is the unsplit
+ * call's. */
+TEST(a_split_qsa_tail_store_leaves_the_unsplit_call_s_ring) {
+    const int64_t n = 2, ratio = 4, ring = 6, slots = 3, rows_n = 14, cut = 9;
+    std::vector<float> kv;
+    for (int64_t t = 0; t < rows_n; ++t) {
+        kv.push_back((float)(t + 1));
+        kv.push_back(-(float)(t + 1));
+    }
+    std::vector<int64_t> posv;
+    for (int64_t t = 0; t < rows_n; ++t) posv.push_back(10 + t);   /* wraps the ring twice */
+    T k(RAD_BF16, {rows_n, n}); k.f(kv);
+    T pos(RAD_I32, {rows_n}); pos.n(posv);
+    T sx(RAD_I32, {1, 2}); sx.n({ 2, 0 });
+    const std::vector<float> init((size_t)(slots * ring * n), -100.0f);
+
+    /* The rows are the step's own and their positions are absolute, so a piece names its rows in
+     * cu and keeps the whole key and position tensors, as the plugin passes the full batch. */
+    auto call = [&](const std::vector<int64_t>& cu, T& st) {
+        T c(RAD_I32, {(int64_t)cu.size()}); c.n(cu);
+        A a; a.t(k).t(pos).t(c).t(st).t(sx).i("M", rows_n).i("n", n).i("ratio", ratio)
+             .i("ring", ring).i("seqs", 1).s("dtype", "bf16");
+        return run("qsa_tail_store", a);
+    };
+    auto at = [&](const T& st, int64_t row, int64_t d) { return st.at((2 * ring + row) * n + d); };
+
+    T whole(RAD_BF16, {slots, 1, ring, n}); whole.f(init);
+    REQUIRE_EQ(call({ 0, rows_n }, whole), RAD_OK);
+    T p0(RAD_BF16, {slots, 1, ring, n}); p0.f(init);
+    REQUIRE_EQ(call({ 0, cut }, p0), RAD_OK);
+
+    /* The ring at the cut: the piece's own last `ring` rows, which an unsplit store would not have
+     * reached yet, so the snapshot is not the step's end state. */
+    for (int64_t t = cut - ring; t < cut; ++t)
+        CHECK_EQ(at(p0, posv[(size_t)t] % ring, 0), (float)(t + 1));
+    int64_t differs = 0;
+    for (int64_t row = 0; row < ring; ++row) differs += at(p0, row, 0) != at(whole, row, 0);
+    CHECK(differs > 0);
+
+    /* The piece after the cut, from that ring: every slot is the unsplit store's. */
+    std::vector<float> mid;
+    for (int64_t i = 0; i < slots * ring * n; ++i) mid.push_back(p0.at(i));
+    T p1(RAD_BF16, {slots, 1, ring, n}); p1.f(mid);
+    REQUIRE_EQ(call({ cut, rows_n }, p1), RAD_OK);
+    for (int64_t row = 0; row < ring; ++row) {
+        CHECK_EQ(at(p1, row, 0), at(whole, row, 0));
+        CHECK_EQ(at(p1, row, 1), at(whole, row, 1));
+    }
+    /* And the last ring rows are the step's last tokens, on their own residues. */
+    for (int64_t t = rows_n - ring; t < rows_n; ++t)
+        CHECK_EQ(at(whole, posv[(size_t)t] % ring, 0), (float)(t + 1));
 }
 
 /* qsa_work over a batch whose first sequence starts mid-block: block 2 takes positions 8..10 from

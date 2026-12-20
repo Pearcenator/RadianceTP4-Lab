@@ -17,10 +17,12 @@
 #include "build/startup.h"
 #include "mem/kv.h"
 #include "rad_internal.h"
+#include "rad_plugin.h"
 
 #include <cstdlib>
 #include <cstring>
 #include <functional>
+#include <map>
 #include <memory>
 #include <string>
 #include <vector>
@@ -534,6 +536,62 @@ TEST(schema_mismatches_are_named) {
     CHECK(has(b.errors().back(), "2 weight operands declared"));
 
     CHECK_EQ(b.status(), RAD_E_SCHEMA);
+}
+
+/* Runtime hints (rad_builder.cpp kRuntimeHints) are read by the runtime off the resolved geometry,
+ * not by a kernel, so no schema declares them. Declared the way an architecture plugin does,
+ * through decl_op: accepted, carried into every band's geometry where issue.cpp reads them, and
+ * the kernel picked per band is the one picked without them. A misspelt hint, a hint of the wrong
+ * type and a repeated hint are still refused. */
+TEST(runtime_hints_reach_the_geometry_without_a_schema_entry) {
+    NEED_PLUGIN(reg)
+    Builder b(reg, make_meta(), make_ctx());
+    rad_weight w = decl_w(b, "w");
+    const rad_op plain = decl_gemm(b, w);
+    const RadParam p[] = { RAD_RANGE("M", 1, 8192), RAD_INT("N", 4096), RAD_INT("K", 4096),
+                           RAD_STR("dtype", "bf16"), RAD_STR("tape_flush", "1"),
+                           RAD_STR("host_async", "1"), RAD_INT("ahead_buf", 7) };
+    const rad_op h = b.decl_op("t_gemm", p, 7, &w, 1);
+    REQUIRE(h != RAD_NULL_HANDLE);
+    CHECK_OK(b.status());
+
+    const OpInfo* o = b.program().op(h);
+    const OpInfo* o0 = b.program().op(plain);
+    REQUIRE_EQ(o->bands.size(), o0->bands.size());
+    int resolved = 0;
+    for (size_t i = 0; i < o->bands.size(); ++i) {
+        const Resolved& r = o->bands[i].dom[RAD_DOMAIN_DEVICE];
+        const Resolved& r0 = o0->bands[i].dom[RAD_DOMAIN_DEVICE];
+        CHECK_EQ((bool)r, (bool)r0);
+        if (!r || !r0) continue;
+        ++resolved;
+        CHECK_EQ(std::string(r.row->info->name), std::string(r0.row->info->name));
+        const char* tf = rad_param_gets(r.geom.params(), r.geom.n_params(), "tape_flush", nullptr);
+        const char* ha = rad_param_gets(r.geom.params(), r.geom.n_params(), "host_async", nullptr);
+        CHECK(tf && std::string(tf) == "1");
+        CHECK(ha && std::string(ha) == "1");
+        long long ab = -1;
+        CHECK(r.geom.get_i("ahead_buf", &ab));
+        CHECK_EQ(ab, 7LL);
+    }
+    CHECK(resolved > 0);
+
+    Builder bad(reg, make_meta(), make_ctx());
+    rad_weight wb = decl_w(bad, "w");
+    const RadParam typo[] = { RAD_RANGE("M", 1, 8192), RAD_INT("N", 4096), RAD_INT("K", 4096),
+                              RAD_STR("dtype", "bf16"), RAD_STR("tape_flushh", "1") };
+    CHECK_EQ(bad.decl_op("t_gemm", typo, 5, &wb, 1), RAD_NULL_HANDLE);
+    CHECK(has(bad.errors().back(), "no parameter 'tape_flushh' in this op's schema"));
+    const RadParam type[] = { RAD_RANGE("M", 1, 8192), RAD_INT("N", 4096), RAD_INT("K", 4096),
+                              RAD_STR("dtype", "bf16"), RAD_INT("host_async", 1) };
+    CHECK_EQ(bad.decl_op("t_gemm", type, 5, &wb, 1), RAD_NULL_HANDLE);
+    CHECK(has(bad.errors().back(), "runtime hint 'host_async' must be a string"));
+    const RadParam twice[] = { RAD_RANGE("M", 1, 8192), RAD_INT("N", 4096), RAD_INT("K", 4096),
+                               RAD_STR("dtype", "bf16"), RAD_INT("ahead_buf", 1),
+                               RAD_INT("ahead_buf", 2) };
+    CHECK_EQ(bad.decl_op("t_gemm", twice, 6, &wb, 1), RAD_NULL_HANDLE);
+    CHECK(has(bad.errors().back(), "'ahead_buf' is given twice"));
+    CHECK_EQ(bad.status(), RAD_E_SCHEMA);
 }
 
 /* declare_scores binds the scored readout: bf16 hidden rows and a bf16 head table of the same
@@ -1359,6 +1417,68 @@ TEST(a_routing_table_is_a_persistent_i32_buffer) {
     CHECK_OK(rad_route_table(&b, tab));
     CHECK_EQ(b.program().route_table, tab);
     CHECK_EQ(rad_route_table(&b, tab2), RAD_E_STATE);
+}
+
+/* rad_weight_bf16_exact reads the stored plane: 1 for a plain f32 plane whose every value is a bf16
+ * value, 0 once one value is not -- low bits set, or a signalling NaN with them clear, which the
+ * narrowing would quieten -- and 0 for a plane of another dtype or a source that cannot show its
+ * bytes at declare (a checkpoint, a recipe). A weight the model lacks is RAD_E_NOTFOUND. */
+TEST(a_weight_is_bf16_exact_only_when_every_stored_value_survives_the_narrowing) {
+    std::vector<uint32_t> v(6 * 5);
+    for (size_t i = 0; i < v.size(); ++i)
+        v[i] = (uint32_t)((0x3f80u + 37u * (uint32_t)i) | (i % 2 ? 0x8000u : 0u)) << 16;
+    v[3] = 0;
+    v[4] = 0x80000000u;                     /* Negative zero is a bf16 value. */
+    v[5] = 0x7f800000u;                     /* So is infinity. */
+    v[6] = 0x7fc00000u;                     /* The narrowing keeps a quiet NaN. */
+    std::vector<uint32_t> snan = v;
+    snan[7] = 0x7f810000u;                  /* It quietens a signalling NaN, so not exact. */
+    auto plain = [](uint32_t dt) {
+        WeightSource ws;
+        std::strcpy(ws.enc.scheme, "plain");
+        ws.enc.n_planes = 1;
+        std::strcpy(ws.enc.plane[0].role, "codes");
+        ws.enc.plane[0].dtype = dt;
+        ws.rank = 2;
+        ws.shape[0] = 6;
+        ws.shape[1] = 5;
+        return ws;
+    };
+    std::map<std::string, WeightSource> src;
+    src["w"] = plain(RAD_F32);
+    src["w"].plane0 = (const uint8_t*)v.data();
+    src["w"].plane0_bytes = v.size() * 4;
+    src["snan"] = src["w"];
+    src["snan"].plane0 = (const uint8_t*)snan.data();
+    src["bf16"] = plain(RAD_BF16);
+    src["bf16"].plane0 = (const uint8_t*)v.data();
+    src["bf16"].plane0_bytes = v.size() * 4;
+    src["unread"] = plain(RAD_F32);          /* A checkpoint shows no bytes at declare. */
+    src["short"] = src["w"];
+    src["short"].plane0_bytes = v.size() * 4 - 4;
+    Registry reg;
+    Builder b(reg, make_meta(), make_ctx());
+    b.set_sources([&](const std::string& name, const Program&, WeightSource* out) {
+        const auto it = src.find(name);
+        if (it == src.end()) return RAD_E_NOTFOUND;
+        *out = it->second;
+        return RAD_OK;
+    });
+    CHECK_EQ(rad_weight_bf16_exact(&b, "w"), 1);
+    CHECK_EQ(rad_weight_bf16_exact(&b, "snan"), 0);
+    CHECK_EQ(rad_weight_bf16_exact(&b, "bf16"), 0);
+    CHECK_EQ(rad_weight_bf16_exact(&b, "unread"), 0);
+    CHECK_EQ(rad_weight_bf16_exact(&b, "short"), 0);
+    CHECK_EQ(rad_weight_bf16_exact(&b, "missing"), RAD_E_NOTFOUND);
+    CHECK_EQ(rad_weight_bf16_exact(nullptr, "w"), RAD_E_INVAL);
+    CHECK_EQ(rad_weight_bf16_exact(&b, ""), RAD_E_INVAL);
+    v[17] |= 1;                             /* One value off the bf16 grid is read again. */
+    CHECK_EQ(rad_weight_bf16_exact(&b, "w"), 0);
+    v[17] &= ~0xffffu;
+    v[29] |= 0x8000u;                       /* The last value has its rounding bit alone. */
+    CHECK_EQ(rad_weight_bf16_exact(&b, "w"), 0);
+    v[29] &= ~0xffffu;
+    CHECK_EQ(rad_weight_bf16_exact(&b, "w"), 1);
 }
 
 /* A block drafter's proposal pitch is its row pitch, which the engine reads row s at: left at 0 it
@@ -2958,6 +3078,36 @@ TEST(optional_op_declines_host_only_match_on_device_backend) {
         CHECK(h != RAD_NULL_HANDLE);
         CHECK(!b.program().ops[h].optional_declined);
         CHECK_OK(b.finish());
+    }
+}
+
+/* A fixed-block drafter (e.g. DSpark block 5) may declare depth <= max_spec when --draft-suffix
+ * widens the verify window (max_spec = 16), while depth > max_spec and serial depth != max_spec
+ * remain rejected. */
+TEST(a_block_drafter_fits_inside_a_wider_suffix_verify_window) {
+    Registry reg;
+    RadBuildCtx ctx = make_ctx();
+    ctx.max_spec = 16;
+    const RadBufDecl bd = buf_2d(RAD_I32, 256, 5);
+    {
+        Builder b(reg, make_meta(), ctx);
+        RadDrafterDecl d = block_drafter("dspark", 5, rad_decl_buffer(&b, "prop", &bd), 5);
+        d.block = 5;
+        CHECK_OK(rad_declare_drafter(&b, &d));
+        CHECK_EQ(b.program().drafter.depth, 5);
+        CHECK_EQ(b.program().drafter.block, 5);
+    }
+    {
+        Builder b(reg, make_meta(), ctx);
+        const RadBufDecl bd17 = buf_2d(RAD_I32, 256, 17);
+        RadDrafterDecl d = block_drafter("dspark", 17, rad_decl_buffer(&b, "prop", &bd17), 17);
+        d.block = 17;
+        CHECK_EQ(rad_declare_drafter(&b, &d), RAD_E_INVAL);
+    }
+    {
+        Builder b(reg, make_meta(), ctx);
+        RadDrafterDecl d = serial_drafter("mtp", 5);
+        CHECK_EQ(rad_declare_drafter(&b, &d), RAD_E_INVAL);
     }
 }
 

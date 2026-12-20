@@ -1469,7 +1469,7 @@ static int embed_planes_impl(const RadArgs* a) {
         lut[c] = tab ? ld_elem(tb->data, tb->dtype, c) : ld_elem(&b, RAD_F8E4M3, 0);
     }
     const int64_t ss = laststride(sc);
-#if AVX_LEVEL >= 3
+#if AVX_LEVEL >= 2
     const bool vec = cdt == RAD_U4 && tab && E % 16 == 0 && G % 16 == 0;
 #endif
 
@@ -1531,6 +1531,32 @@ static int embed_planes_impl(const RadArgs* a) {
                 const __m512 v = _mm512_permutexvar_ps(ix, tv);
                 const __m512 sv = _mm512_set1_ps(ldt(sc, sb + (i / G) * ss));
                 _mm512_storeu_ps(s + i, _mm512_mul_ps(_mm512_mul_ps(v, sv), mv));
+            }
+            out_row(x, xb, E, s);
+            continue;
+        }
+#elif AVX_LEVEL >= 2
+        if (vec) {
+            const __m256 tv0 = _mm256_loadu_ps(lut);
+            const __m256 tv1 = _mm256_loadu_ps(lut + 8);
+            const __m256 mv = _mm256_set1_ps(mult);
+            const __m256i odd = _mm256_set_epi32(4, 0, 4, 0, 4, 0, 4, 0);
+            const __m256i lo4 = _mm256_set1_epi32(15);
+            const __m256i seven = _mm256_set1_epi32(7);
+            for (int64_t i = 0; i < E; i += 16) {
+                const __m256 sv = _mm256_set1_ps(ldt(sc, sb + (i / G) * ss));
+                for (int h = 0; h < 2; ++h) {
+                    uint32_t w32;
+                    std::memcpy(&w32, row + i / 2 + h * 4, sizeof w32);
+                    const __m128i b4 = _mm_cvtsi32_si128((int)w32);
+                    const __m256i d = _mm256_cvtepu8_epi32(_mm_unpacklo_epi8(b4, b4));
+                    const __m256i ix = _mm256_and_si256(_mm256_srlv_epi32(d, odd), lo4);
+                    const __m256 p0 = _mm256_permutevar8x32_ps(tv0, ix);
+                    const __m256 p1 = _mm256_permutevar8x32_ps(tv1, ix);
+                    const __m256 mask = _mm256_castsi256_ps(_mm256_cmpgt_epi32(ix, seven));
+                    const __m256 v = _mm256_blendv_ps(p0, p1, mask);
+                    _mm256_storeu_ps(s + i + h * 8, _mm256_mul_ps(_mm256_mul_ps(v, sv), mv));
+                }
             }
             out_row(x, xb, E, s);
             continue;

@@ -1074,8 +1074,20 @@ int sink_body(const RadArgs* a, RadStream stream) {
     const auto* sp = (const float*)sk.data;
     auto* op = (uint16_t*)o.data;
     auto* scr = (float*)a->scratch;
+    const unsigned grid_y = (unsigned)((heads + 16 * hg - 1) / (16 * hg));
+    /* Parallel chained merge_sink<r4dchain> (rows * heads blocks) beats serial 16-head last-block
+     * reduction by -1.6 to -1.9 ms/step on Hy4Flash TP4 (bit-identical). Opt-in via RADIANCE_MLA_SINK_LR=1. */
+    static const bool env_lr = []() -> bool {
+        const char* s = std::getenv("RADIANCE_MLA_SINK_LR");
+        return s && !std::strcmp(s, "1");
+    }();
     unsigned* ctr = nullptr;
-    const bool last_reduce = false;
+    bool last_reduce = false;
+    if (env_lr && splits > 1 && !fused && rows <= kMaxMlaSinkRows && rows * (long)grid_y <= kMaxMlaSinkCtr) {
+        ctr = r4d::keyed_block(r4d::Keyed::MlaSink, (const void*)stream, (const void*)o.data,
+                               (size_t)kMaxMlaSinkCtr * sizeof(unsigned));
+        last_reduce = ctr != nullptr;
+    }
     const bool chain = r4d_geti_or(a, "chain", 0) != 0 && rows <= 64;   /* decode heights */
 #define SINK_EMIT4(HG, WD, K8, FU, CH, KB, LR)                                                     \
     R4D_EMIT(stream, (mla_sink_rows<HG, WD, K8, SEL, FU, CH, KB, LR>),                             \

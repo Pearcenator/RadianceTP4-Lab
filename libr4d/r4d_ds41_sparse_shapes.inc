@@ -89,3 +89,24 @@ extern "C" int r4d_shape_index_topk(const RadParam* p, int n_p, int operand, Rad
     };
     R4D_PICK(l);
 }
+
+extern "C" int r4d_shape_index_short_sel(const RadParam* p, int n_p, int operand, RadOpdDesc* out) {
+    const int64_t M = pi(p, n_p, "M"), Dm = pi(p, n_p, "dim"), ratio = pi(p, n_p, "ratio");
+    const int64_t C = pi(p, n_p, "width"), k = pi(p, n_p, "topk");
+    if (M <= 0 || Dm < 1 || ratio < 1 || Dm % ratio || C < 1 || k < 1) return RAD_E_UNSUPPORTED;
+    const uint32_t D = dt_act(p, n_p, "dtype");
+    const int64_t ncb = C + 1;
+    const RadParam* kfp = rad_param_find(p, n_p, "key_format");
+    const int kf = rad_kvf_parse(kfp && kfp->kind == RAD_P_STR ? kfp->sval : nullptr);
+    const int64_t kslots = kf > 0 ? rad_kvf_bytes(kf, Dm) : Dm;
+    if (kf < 0 || kslots < 1 || kslots % ratio) return RAD_E_UNSUPPORTED;
+    const int64_t part = pi(p, n_p, "row_part"), Mq = part > 0 ? (part + 1) * M : M;
+    const RadOpdDesc l[] = {
+        opd(kf > 0 ? (uint32_t)RAD_F8E4M3 : D, ncb, 1, ratio, kslots / ratio),
+        opd_idx(1, ncb, ncb),
+        opd_idx(Mq, 0, Mq),
+        opd_idx(2, 0, Mq, -1, (uint32_t)RAD_OPD_F_IDX_CU),
+        opd((uint32_t)RAD_I32, M, k),
+    };
+    R4D_PICK(l);
+}
