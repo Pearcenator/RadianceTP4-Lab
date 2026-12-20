@@ -159,6 +159,17 @@ struct Sdsa {
     static bool fp8_kv_default(const Geom& g) {
         return g.kv_dtype && (!std::strcmp(g.kv_dtype, "fp8_e4m3") || !std::strcmp(g.kv_dtype, "fp8_ds"));
     }
+    /* Prefer canonical single-scoped `nm.f("%s.weight", stem)` (v2.11.0+ containers and
+     * rad-convert). Fall back to the v2.10.1 doubled-scope name (`mtp.mtp.blk.*`) when only that
+     * encoding exists in the container so existing Nano 95B / Flash 422B .rad files keep loading. */
+    static const char* resolve_stem(RadBuilder* b, Names& nm, const char* stem) {
+        RadEncoding e{};
+        if (weight_enc(b, nm.f("%s.weight", stem), &e)) return stem;
+        const char* legacy = nm.f("%s", stem);
+        if (std::strcmp(legacy, stem) != 0 && weight_enc(b, nm.f("%s.weight", legacy), &e))
+            return legacy;
+        return stem;
+    }
 
     /* An activation the trunk's linears read: its bf16 plane, and the trunk's codes unless the
      * linears are bf16 (ActQ::declare_trunk: an IQ8R trunk's rotated int8 pair, or a block-FP8
@@ -256,11 +267,15 @@ struct Sdsa {
 
         /* 1. q | k | v. A rank owns its query heads and the whole K and V head: a span per row part
          * (AttnQ's replicated-KV form). */
-        char qkv_stem[64], wqb_stem[64], wkw_stem[64], wo_stem[64];
-        std::snprintf(qkv_stem, sizeof qkv_stem, "blk.%d.attn_qkv", l);
-        std::snprintf(wqb_stem, sizeof wqb_stem, "blk.%d.attn_idx_wq_b", l);
-        std::snprintf(wkw_stem, sizeof wkw_stem, "blk.%d.attn_idx_wkw", l);
-        std::snprintf(wo_stem,  sizeof wo_stem,  "blk.%d.attn_output", l);
+        char qkv_buf[64], wqb_buf[64], wkw_buf[64], wo_buf[64];
+        std::snprintf(qkv_buf, sizeof qkv_buf, "blk.%d.attn_qkv", l);
+        std::snprintf(wqb_buf, sizeof wqb_buf, "blk.%d.attn_idx_wq_b", l);
+        std::snprintf(wkw_buf, sizeof wkw_buf, "blk.%d.attn_idx_wkw", l);
+        std::snprintf(wo_buf,  sizeof wo_buf,  "blk.%d.attn_output", l);
+        const char* qkv_stem = resolve_stem(b, nm, qkv_buf);
+        const char* wqb_stem = resolve_stem(b, nm, wqb_buf);
+        const char* wkw_stem = resolve_stem(b, nm, wkw_buf);
+        const char* wo_stem  = resolve_stem(b, nm, wo_buf);
         RAD_ARCH_TRY(qkv.declare(b, nm, g, qkv_stem, local_q + 2 * kHeadDim,
                                  embd, RAD_SHARD_ROW, wg,
                                  { nm.ckpt("%s.wq.weight", ckpt), nm.ckpt("%s.wk.weight", ckpt),
