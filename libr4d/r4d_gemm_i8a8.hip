@@ -1032,7 +1032,7 @@ __device__ __forceinline__ void gemm_i8_kpar2_accum(
 /* `rt` is the block's 16-row weight tile: its blockIdx.x, or its place in a slice of the
  * several-weight form (gemm_i8_kpar_multi_kernel). */
 template <uint32_t KW, uint32_t SB, uint32_t NT, bool SINGLE = false, class CH = R4dUnchained>
-__device__ __forceinline__ void gemm_i8_kpar_body(R4D_I8KPAR_PARAMS, uint32_t rt) {
+__device__ __forceinline__ void gemm_i8_kpar_body(R4D_I8KPAR_PARAMS, uint32_t rt, uint32_t c_ld) {
     const uint32_t tid = threadIdx.x, lane = tid & (kWave - 1u);
     const uint32_t wave = __builtin_amdgcn_readfirstlane(tid / kWave);
 
@@ -1046,7 +1046,7 @@ __device__ __forceinline__ void gemm_i8_kpar_body(R4D_I8KPAR_PARAMS, uint32_t rt
         for (uint32_t j = 0u; j < NT; ++j) {
             const uint32_t tok = j * 16u + col;
             if (tok < M)
-                *(uint4*)(C + (size_t)tok * rows + rt * 16u + acc_row(lane, 0)) =
+                *(uint4*)(C + (size_t)tok * c_ld + rt * 16u + acc_row(lane, 0)) =
                     make_uint4(bf16x2_rne(out[j][0], out[j][1]), bf16x2_rne(out[j][2], out[j][3]),
                                bf16x2_rne(out[j][4], out[j][5]), bf16x2_rne(out[j][6], out[j][7]));
         }
@@ -1091,7 +1091,7 @@ __device__ __forceinline__ void gemm_i8_kpar_body(R4D_I8KPAR_PARAMS, uint32_t rt
             }
             const uint32_t tok = wave * 16u + col;
             if (tok < M)
-                *(uint4*)(C + (size_t)tok * rows + rt * 16u + acc_row(lane, 0)) =
+                *(uint4*)(C + (size_t)tok * c_ld + rt * 16u + acc_row(lane, 0)) =
                     make_uint4(bf16x2_rne(a0.x, a0.y), bf16x2_rne(a0.z, a0.w),
                                bf16x2_rne(a1.x, a1.y), bf16x2_rne(a1.z, a1.w));
             return;
@@ -1123,7 +1123,7 @@ __device__ __forceinline__ void gemm_i8_kpar_body(R4D_I8KPAR_PARAMS, uint32_t rt
             }
             const uint32_t tok = j * 16u + col;
             if (tok < M)
-                *(uint4*)(C + (size_t)tok * rows + rt * 16u + acc_row(lane, 0)) =
+                *(uint4*)(C + (size_t)tok * c_ld + rt * 16u + acc_row(lane, 0)) =
                     make_uint4(bf16x2_rne(a0.x, a0.y), bf16x2_rne(a0.z, a0.w),
                                bf16x2_rne(a1.x, a1.y), bf16x2_rne(a1.z, a1.w));
         }
@@ -1139,7 +1139,7 @@ void gemm_i8_kpar_kernel(R4D_I8KPAR_PARAMS) {
         if (blockIdx.x >= (rows >> 4)) return;
     }
     gemm_i8_kpar_body<KW, SB, NT, SINGLE, CH>(Ap, Sa, Bp, Sb, C, rows, cols, M, b_ld, sb_ld,
-                                              blockIdx.x);
+                                              blockIdx.x, rows);
     if constexpr (CH::on) r4d_chain_done();
 }
 
@@ -1268,7 +1268,7 @@ struct I8KparSlices {
     const int8_t*   a[kI8MultiMax];
     const float*    as[kI8MultiMax];
     uint16_t*       c[kI8MultiMax];
-    uint32_t        rows[kI8MultiMax], a_ld[kI8MultiMax], sa_ld[kI8MultiMax], end[kI8MultiMax];
+    uint32_t        rows[kI8MultiMax], c_ld[kI8MultiMax], a_ld[kI8MultiMax], sa_ld[kI8MultiMax], end[kI8MultiMax];
     uint32_t        n;
 };
 
@@ -1282,7 +1282,7 @@ void gemm_i8_kpar_multi_kernel(I8KparSlices S, uint32_t cols, uint32_t M) {
     uint32_t s = 0, beg = 0;
     while (s + 1u < S.n && b >= S.end[s]) beg = S.end[s++];
     gemm_i8_kpar_body<KW, SB, NT, SINGLE, CH>(S.w[s], S.ws[s], S.a[s], S.as[s], S.c[s], S.rows[s],
-                                              cols, M, S.a_ld[s], S.sa_ld[s], b - beg);
+                                              cols, M, S.a_ld[s], S.sa_ld[s], b - beg, S.c_ld[s]);
     if constexpr (CH::on) r4d_chain_done();
 }
 
@@ -2643,8 +2643,8 @@ static int gemm_8a8_tiled(long a, long ascale, long wq, long ws, long c, int M, 
 }
 
 /* The operands of an int8 linear, with the activation's dtype checked. */
-static int i8_gemm_ops_checked(const RadArgs* a, I8GemmOps* g) {
-    const int rc = i8_gemm_ops(a, g);
+static int i8_gemm_ops_checked(const RadArgs* a, I8GemmOps* g, bool allow_y_pitch = false) {
+    const int rc = i8_gemm_ops(a, g, allow_y_pitch);
     if (rc != RAD_OK) return rc;
     if (g->a->dtype != RAD_I8) return R4D_NO(RAD_E_DTYPE);
     return RAD_OK;
@@ -3026,11 +3026,12 @@ extern "C" int r4d_rad_gemm_i8a8_multi(const RadArgs* a, RadStream stream) {
         sub.t = t;
         sub.n_t = 5;
         I8GemmOps g;
-        const int rc = i8_gemm_ops_checked(&sub, &g);
+        const int rc = i8_gemm_ops_checked(&sub, &g, true);
         if (rc != RAD_OK) return rc;
         if (g.N != Ni || g.N % 16 || g.K % grp) return R4D_NO(RAD_E_SHAPE);
         if ((M >= 0 && g.M != M) || (K >= 0 && g.K != K)) return R4D_NO(RAD_E_SHAPE);
-        if ((((uintptr_t)g.y->data) & 15u) || (((uintptr_t)g.a->data) & 7u) || (g.a_ld & 7))
+        if ((((uintptr_t)g.y->data) & 15u) || (g.y_ld & 7) || g.y_ld < g.N ||
+            (((uintptr_t)g.a->data) & 7u) || (g.a_ld & 7))
             return R4D_NO(RAD_E_ALIGN);
         M = g.M;
         K = g.K;
@@ -3040,6 +3041,7 @@ extern "C" int r4d_rad_gemm_i8a8_multi(const RadArgs* a, RadStream stream) {
         S.as[i] = (const float*)g.ascale->data;
         S.c[i]  = (uint16_t*)g.y->data;
         S.rows[i]  = (uint32_t)g.N;
+        S.c_ld[i]  = (uint32_t)g.y_ld;
         S.a_ld[i]  = (uint32_t)g.a_ld;
         S.sa_ld[i] = (uint32_t)g.sa_ld;
         blocks += (uint32_t)(g.N / 16);
