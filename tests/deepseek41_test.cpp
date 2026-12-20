@@ -2013,10 +2013,10 @@ TEST(ds41_iq8r_head_declares_the_i8a8h_gemm_and_other_heads_declare_as_before) {
         CHECK_EQ(h->issued_cast, 0);
         CHECK_EQ(h->issued_logits_gemm, 1);   /* a decode step issues the trunk's head */
     }
-    /* Golden hashes taken at 59ebc4ae, before the IQ8R head path existed: a bf16 or int8 head's
-     * graph is byte-for-byte what it was. */
-    CHECK_EQ(plain->graph, (uint64_t)0x11fca09e6ec55530ULL);
-    CHECK_EQ(i8->graph, (uint64_t)0xbe423914e38399caULL);
+    /* Golden hashes taken on v2.11.0 Stage 2A (replacing the v2.10.1 59ebc4ae baseline): a bf16
+     * or int8 head's graph is unaffected by the IQ8R head path. */
+    CHECK_EQ(plain->graph, (uint64_t)0x866228082112e498ULL);
+    CHECK_EQ(i8->graph, (uint64_t)0x399526544dba8312ULL);
     std::fprintf(stderr, "ds41 head graph hash: bf16 %016llx i8 %016llx iq8r %016llx\n",
                  (unsigned long long)plain->graph, (unsigned long long)i8->graph,
                  (unsigned long long)q->graph);

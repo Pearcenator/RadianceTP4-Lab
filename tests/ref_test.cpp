@@ -13,6 +13,7 @@
  */
 #include "rad_test.h"
 #include "rad_abi.h"
+#include "rad_op_schemas.h"
 #include "../libref/ref_common.h"
 #include "../core/sample/host_ref.h"   /* the host chain, for the whitelist's op-for-op form */
 #include "rad_sample.h"
@@ -7533,12 +7534,19 @@ TEST(op_relu2_clamped_had_quant_i8g_describes_optional_live) {
  * codes with relu2_clamped_had_quant_i8g. Unrelated GELU ops keep 4 schema operands while the five
  * live-aware ops declare 5. */
 TEST(op_swiglu_clamped_had_quant_i8g_validates_capacity_and_live) {
-    CHECK_EQ(schema("gelu_mul_quant_i8")->n_operands, 4);
-    CHECK_EQ(schema("gelu_mul_quant_i8g")->n_operands, 4);
+    for (const char* op : { "gelu_mul_quant_i8", "gelu_mul_quant_i8g" }) {
+        const RadOpSchema* sc = rad_op_schema_find(op);
+        REQUIRE(sc != nullptr);
+        CHECK_EQ(sc->n_operands, 4);
+    }
     for (const char* op : { "gated_had_quant_fp8", "gated_had_quant_i8g", "gated_quant_fp8",
                             "swiglu_clamped_had_quant_i8g", "swiglu_clamped_quant_fp8" }) {
-        CHECK_EQ(schema(op)->n_operands, 5);
+        const RadOpSchema* sc = rad_op_schema_find(op);
+        REQUIRE(sc != nullptr);
+        CHECK_EQ(sc->n_operands, 5);
     }
+    REQUIRE(schema("swiglu_clamped_had_quant_i8g") != nullptr);
+    CHECK_EQ(schema("swiglu_clamped_had_quant_i8g")->n_operands, 5);
 
     const int64_t M = 3, n = 128, g = 128, ngrp = n / g;
     uint32_t rs = 0x517cc1b7u;
