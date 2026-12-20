@@ -1073,4 +1073,131 @@ TEST(mistrallarge5_serves_tp4_mixed_group_trunk_calib_and_iqr_experts) {
     }
 }
 
+/* MTP SDSA + latent-MoE linears resolve both canonical v2.11.0 single-scoped names
+ * (`mtp.blk.<l>.*`) and legacy v2.10.1 doubled-scope names (`mtp.mtp.blk.<l>.*`) consistently
+ * across probe and declare, including mixed group-128 MTP `ffn_latent_out` on a group-256 trunk. */
+TEST(mistrallarge5_mtp_resolves_canonical_and_legacy_v210_linear_names) {
+    Chonk f;
+    f.kv.set("moe.expert_hidden_dim", "1024");
+    f.kv.set("moe.expert_latent_dim", "256");
+    RadEncoding iq8r = rad_enc_affine(RAD_I8, RAD_U8, 1, 256);
+    rad_enc_add_plane(&iq8r, "scale.1", RAD_BF16, 1, 0);
+    rad_enc_copy_str(iq8r.transform, "fwht128");
+    RadEncoding i8_128 = rad_enc_affine(RAD_I8, RAD_BF16, 1, 128);
+    rad_enc_copy_str(i8_128.transform, "fwht128");
+    const RadEncoding mx = rad_enc_affine(RAD_FP4E2M1, RAD_E8M0, 1, 32);
+    const RadEncoding bf16 = rad_enc_plain(RAD_BF16);
+
+    for (bool legacy_mtp : { false, true }) {
+        RadBuilder b;
+        const std::string pre = legacy_mtp ? "mtp.mtp.blk.9." : "mtp.blk.9.";
+        /* Exact container-like table with NO catchall so missing names return false from
+         * rad_weight_encoding, reproducing real .rad serving for both v2.11.0 and v2.10.1 files. */
+        b.encs = {
+            { "token_embd.weight", bf16 },
+            { "output_norm.weight", bf16 },
+            { "mtp.eh_proj.weight", bf16 },
+            { "mtp.enorm.weight", bf16 },
+            { "mtp.hnorm.weight", bf16 },
+            { "mtp.output_norm.weight", bf16 },
+            { "mtp.blk.9.attn_norm.weight", bf16 },
+            { "mtp.blk.9.ffn_norm.weight", bf16 },
+            { "mtp.blk.9.route_norm.weight", bf16 },
+            { "mtp.blk.9.ffn_latent_norm.weight", bf16 },
+            { "mtp.blk.9.attn_idx_qnorm", bf16 },
+            { "mtp.blk.9.attn_idx_knorm", bf16 },
+            { "mtp.mtp.blk.9.glm_router", bf16 },
+            { "mtp.blk.9.ffn_gate_up_exps", mx },
+            { "mtp.blk.9.ffn_down_exps", mx },
+            { pre + "attn_qkv.weight", iq8r },
+            { pre + "attn_output.weight", iq8r },
+            { pre + "attn_idx_wq_b.weight", iq8r },
+            { pre + "attn_idx_wkw.weight", bf16 },
+            { pre + "ffn_latent_in.weight", iq8r },
+            { pre + "ffn_latent_out.weight", i8_128 },
+            { pre + "ffn_up_shexp.weight", iq8r },
+            { pre + "ffn_down_shexp.weight", iq8r },
+            /* Trunk layers (indices 0..8). */
+            { "blk.0.", iq8r },
+            { "blk.1.", iq8r },
+            { "blk.2.", iq8r },
+            { "blk.3.", iq8r },
+            { "blk.4.", iq8r },
+            { "blk.5.", iq8r },
+            { "blk.6.", iq8r },
+            { "blk.7.", iq8r },
+            { "blk.8.", iq8r },
+        };
+        /* Override non-IQ8R trunk tensors ahead of the per-layer catchalls ("M-M*EMEM-").
+         * Keep attn_output ahead of output.weight since arch_fakes matches by substring. */
+        b.encs.insert(b.encs.begin(), {
+            { "blk.3.attn_output.weight", iq8r },
+            { "blk.0.gdp_out.weight", i8_128 },
+            { "blk.2.gdp_out.weight", i8_128 },
+            { "blk.5.gdp_out.weight", i8_128 },
+            { "blk.7.gdp_out.weight", i8_128 },
+            { "blk.3.attn_idx_wkw.weight", bf16 },
+            { "blk.3.ffn_gate_up_exps", mx },
+            { "blk.3.ffn_down_exps", mx },
+            { "blk.5.ffn_gate_up_exps", mx },
+            { "blk.5.ffn_down_exps", mx },
+            { "blk.3.glm_router", bf16 },
+            { "blk.5.glm_router", bf16 },
+            { "norm.weight", bf16 },
+            { "norm.bias", bf16 },
+            { "attn_read", bf16 },
+            { "attn_write", bf16 },
+            { "ffn_read", bf16 },
+            { "ffn_write", bf16 },
+            { "route_read", bf16 },
+            { "gdp_a_log", bf16 },
+            { "gdp_dt_bias", bf16 },
+            { "gdp_conv", bf16 },
+            { "gdp_norm", bf16 },
+        });
+        RadBuildCtx ctx = build_ctx(0, 4);
+        ctx.max_spec = 3;
+        REQUIRE_EQ(mistrallarge5::declare(&b, f.meta(), &ctx), RAD_OK);
+        const auto& m = *mistrallarge5::models[0];
+        REQUIRE(m.have_mtp);
+        CHECK(m.mtp_moe_cfg.ln_i8);
+        CHECK_EQ(m.mtp_moe_cfg.ln_g8, (int64_t)128);
+        CHECK(m.mtp_moe_cfg.sff_i8);
+        CHECK_EQ(m.mtp_moe_cfg.sff_g8, (int64_t)256);
+        CHECK(m.own_mtp_moe_wire);
+        CHECK(find_w(b, pre + "attn_qkv.weight") != nullptr);
+        CHECK(find_w(b, pre + "attn_output.weight") != nullptr);
+        CHECK(find_w(b, pre + "attn_idx_wq_b.weight") != nullptr);
+        CHECK(find_w(b, pre + "attn_idx_wkw.weight") != nullptr);
+        CHECK(find_w(b, pre + "ffn_latent_in.weight") != nullptr);
+        CHECK(find_w(b, pre + "ffn_latent_out.weight") != nullptr);
+        CHECK(find_w(b, pre + "ffn_up_shexp.weight") != nullptr);
+        CHECK(find_w(b, pre + "ffn_down_shexp.weight") != nullptr);
+
+        /* Exercise coupled shortlist drafting: declare_mtp must populate w.dq..w.couple_state
+         * before m.mtp.declare_inputs copies Wire by value. (Uses world=1 so arch_fakes'
+         * permutation check accepts the 0..127 shortlist ids.) */
+        RadBuilder bc;
+        bc.encs = b.encs;
+        const std::string vpath = "/tmp/ml5_mtp_test_vocab.txt";
+        {
+            std::ofstream vf(vpath);
+            for (int i = 0; i < 128; ++i) vf << i << "\n";
+        }
+        RadParam opts[2] = { RAD_STR("draft-vocab", vpath.c_str()), RAD_INT("draft-vocab-rows", 128) };
+        RadModelMeta cmeta = *f.meta();
+        cmeta.options = opts;
+        cmeta.n_options = 2;
+        RadBuildCtx cctx = build_ctx(0, 1);
+        cctx.max_spec = 3;
+        cctx.draft_coupling = 1;
+        REQUIRE_EQ(mistrallarge5::declare(&bc, &cmeta, &cctx), RAD_OK);
+        const auto& mc = *mistrallarge5::models[0];
+        REQUIRE(mc.have_mtp);
+        CHECK(mc.mtp.q2);
+        CHECK(mc.mtp.sl_head != 0);
+        CHECK(mc.mtp.op_couple[0] != 0);
+    }
+}
+
 RAD_TEST_MAIN()

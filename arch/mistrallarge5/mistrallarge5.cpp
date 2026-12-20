@@ -756,7 +756,6 @@ static int declare_mtp(RadBuilder* b, Model& m, const RadModelMeta* meta, const 
         w.head_src = weight_enc(b, own, &de) ? own : m.nm.f("output.weight");
         w.vocab = m.draft_vocab;
     }
-    RAD_ARCH_TRY(m.mtp.declare_inputs(b, g, w, l));
     const bool sl = w.coupled && !w.vocab.empty();
     const char* q2_opt = rad_param_gets(meta->options, meta->n_options, "mtp-draft-head-q2", "on");
     const bool q2_off = std::strcmp(q2_opt, "off") == 0 ||
@@ -800,6 +799,7 @@ static int declare_mtp(RadBuilder* b, Model& m, const RadModelMeta* meta, const 
                         "(U2) in the container\n");
         return RAD_E_UNSUPPORTED;
     }
+    RAD_ARCH_TRY(m.mtp.declare_inputs(b, g, w, l));
 
     /* A cache group holds one row format: when the MTP head keeps bf16 beside an fp8 trunk, it
      * gets its own core group while continuing to share the FP8 indexer cache group. */
@@ -969,11 +969,14 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
         m.mtp_moe_cfg.own_reduce = true;
         m.mtp_moe_cfg.lane1_routed = false;
         m.mtp_moe_cfg.overlap_lane = false;
+        char mtp_lat_out[64], mtp_sh_dn[64];
+        std::snprintf(mtp_lat_out, sizeof mtp_lat_out, "blk.%d.ffn_latent_out", ml);
+        std::snprintf(mtp_sh_dn,   sizeof mtp_sh_dn,   "blk.%d.ffn_down_shexp", ml);
         RAD_ARCH_TRY(m.mtp_moe.fc2.probe(
-            b, m.mtp.nm, m.g, m.mtp.nm.f("blk.%d.ffn_latent_out", ml),
+            b, m.mtp.nm, m.g, NemoChonkMoe::resolve_stem(b, m.mtp.nm, mtp_lat_out),
             { m.mtp.nm.ckpt("%s.routed_expert_up_proj.weight", Ml5Mtp::kPre) }));
         RAD_ARCH_TRY(m.mtp_moe.shared.down.probe(
-            b, m.mtp.nm, m.g, m.mtp.nm.f("blk.%d.ffn_down_shexp", ml),
+            b, m.mtp.nm, m.g, NemoChonkMoe::resolve_stem(b, m.mtp.nm, mtp_sh_dn),
             { m.mtp.nm.ckpt("%s.shared_experts.w2.weight", Ml5Mtp::kPre) }));
         m.mtp_moe_cfg.ln_probed = true;
         m.mtp_moe_cfg.ln_i8 = m.mtp_moe.fc2.probed_i8;

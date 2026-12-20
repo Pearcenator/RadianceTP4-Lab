@@ -379,6 +379,18 @@ struct NemoChonkMoe {
                !op_shared_ar && !op_add && !op_trunk_ar;
     }
 
+    /* Prefer canonical single-scoped `nm.f("%s.weight", stem)` (v2.11.0+ containers and
+     * rad-convert). Fall back to the v2.10.1 doubled-scope name (`mtp.mtp.blk.*`) when only that
+     * encoding exists in the container so existing Nano 95B / Flash 422B .rad files keep loading. */
+    static const char* resolve_stem(RadBuilder* b, Names& nm, const char* stem) {
+        RadEncoding e{};
+        if (weight_enc(b, nm.f("%s.weight", stem), &e)) return stem;
+        const char* legacy = nm.f("%s", stem);
+        if (std::strcmp(legacy, stem) != 0 && weight_enc(b, nm.f("%s.weight", legacy), &e))
+            return legacy;
+        return stem;
+    }
+
     static int64_t pass_rows(const Geom& g, const Config& c) {
         return c.rows > 0 && c.rows < g.max_tok ? c.rows : g.max_tok;
     }
@@ -667,11 +679,15 @@ struct NemoChonkMoe {
 
         /* ---- routed_expert_down_proj: hidden -> latent over the shortcut, then the latent's
          * MXFP8 codes for the experts' first GEMM. */
-        char lat_in[64], lat_out[64], sh_up[64], sh_dn[64];
-        std::snprintf(lat_in,  sizeof lat_in,  "blk.%d.ffn_latent_in", l);
-        std::snprintf(lat_out, sizeof lat_out, "blk.%d.ffn_latent_out", l);
-        std::snprintf(sh_up,   sizeof sh_up,   "blk.%d.ffn_up_shexp", l);
-        std::snprintf(sh_dn,   sizeof sh_dn,   "blk.%d.ffn_down_shexp", l);
+        char lat_in_buf[64], lat_out_buf[64], sh_up_buf[64], sh_dn_buf[64];
+        std::snprintf(lat_in_buf,  sizeof lat_in_buf,  "blk.%d.ffn_latent_in", l);
+        std::snprintf(lat_out_buf, sizeof lat_out_buf, "blk.%d.ffn_latent_out", l);
+        std::snprintf(sh_up_buf,   sizeof sh_up_buf,   "blk.%d.ffn_up_shexp", l);
+        std::snprintf(sh_dn_buf,   sizeof sh_dn_buf,   "blk.%d.ffn_down_shexp", l);
+        const char* lat_in  = resolve_stem(b, nm, lat_in_buf);
+        const char* lat_out = resolve_stem(b, nm, lat_out_buf);
+        const char* sh_up   = resolve_stem(b, nm, sh_up_buf);
+        const char* sh_dn   = resolve_stem(b, nm, sh_dn_buf);
         RAD_ARCH_TRY(fc1.declare(b, nm, g, lat_in, s.latent, s.embd,
                                  RAD_SHARD_NONE, grp,
                                  { nm.ckpt("%s.routed_expert_down_proj.weight", pre) },
