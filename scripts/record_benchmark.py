@@ -73,7 +73,7 @@ MODEL_CATALOG: dict[str, dict[str, Any]] = {
     "mistral-flash-422b": {
         "name": "Mistral Flash 422B",
         "short": "Mistral Flash 422B",
-        "quant": "IQ3R-S · expert_tiered · MTP-3",
+        "quant": "IQ3R (3.52 bpw) · expert_tiered · MTP-3",
         "tp": 4,
         "config": "configs/tp4-nemochonk-flash-256gib.yaml",
         "color": "#ec4899",
@@ -97,7 +97,7 @@ MODEL_CATALOG: dict[str, dict[str, Any]] = {
     "muse-glimmer-1.5": {
         "name": "Muse Glimmer 1.5 30B",
         "short": "Muse Glimmer 1.5",
-        "quant": "30B multimodal · TP4 all_vram",
+        "quant": "IQ8R · TP4 all_vram · DFlash2-15",
         "tp": 4,
         "config": "configs/tp4-muse-glimmer-1.5.yaml",
         "color": "#94a3b8",
