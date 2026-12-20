@@ -403,9 +403,11 @@ struct TableFile {
     const uint8_t*             hi    = nullptr;
     long long                  off   = 0;
     std::shared_ptr<OpenFile>  file;
-    /* Lock-free fast cache for this mapping's single row width (owned by `file->caches`). */
+    /* Lock-free fast caches for up to two row widths on this mapping (e.g. codes + scale planes). */
     mutable std::atomic<long long> cached_rb{0};
     mutable std::atomic<RowCache*> cached_rc{nullptr};
+    mutable std::atomic<long long> cached_rb2{0};
+    mutable std::atomic<RowCache*> cached_rc2{nullptr};
 
     int       fd() const    { return file ? file->fd : -1; }
     long long align() const { return file ? file->align : 0; }
@@ -414,11 +416,18 @@ struct TableFile {
         if (!file) return nullptr;
         if (cached_rb.load(std::memory_order_relaxed) == n)
             if (RowCache* c = cached_rc.load(std::memory_order_acquire)) return c;
+        if (cached_rb2.load(std::memory_order_relaxed) == n)
+            if (RowCache* c = cached_rc2.load(std::memory_order_acquire)) return c;
         std::shared_ptr<RowCache> sp = file->cache_for(n);
         if (!sp) return nullptr;
         RowCache* raw = sp.get();
-        cached_rb.store(n, std::memory_order_relaxed);
-        cached_rc.store(raw, std::memory_order_release);
+        if (cached_rc.load(std::memory_order_relaxed) == nullptr) {
+            cached_rb.store(n, std::memory_order_relaxed);
+            cached_rc.store(raw, std::memory_order_release);
+        } else {
+            cached_rb2.store(n, std::memory_order_relaxed);
+            cached_rc2.store(raw, std::memory_order_release);
+        }
         return raw;
     }
 };
@@ -626,12 +635,12 @@ struct ReadRing {
     size_t         sq_sz = 0, cq_sz = 0, sqe_sz = 0;
     int            err      = 0;     /* errno from a failed init(), for ring_refusal() */
 
-    /* SINGLE_ISSUER and DEFER_TASKRUN: the ring is thread-local, and its thread only waits for
-     * batches it has just submitted, so completions run when it asks for them. */
-    bool init() {
+    /* SINGLE_ISSUER and DEFER_TASKRUN when thread-local; flags=0 for pooled rings shared across
+     * transient async_start worker threads without per-step io_uring_setup churn. */
+    bool init(bool single_issuer = true) {
         io_uring_params p;
         std::memset(&p, 0, sizeof p);
-        p.flags = IORING_SETUP_SINGLE_ISSUER | IORING_SETUP_DEFER_TASKRUN;
+        p.flags = single_issuer ? (IORING_SETUP_SINGLE_ISSUER | IORING_SETUP_DEFER_TASKRUN) : 0u;
         const long r = syscall(__NR_io_uring_setup, kEntries, &p);
         /* Sync-read mode keeps one span at a time. */
         if (r < 0) { err = errno; entries = 1; return false; }
@@ -728,7 +737,479 @@ struct ReadRing {
         }
         return status;
     }
+
+    /* Reads mixed-width spans (e.g. codes + scale planes of embed_lookup_planes) from one O_DIRECT
+     * descriptor in a single io_uring_enter batch, writing each aligned span at `dst_off[i]`. */
+    struct MixedSpan {
+        uint64_t  key;
+        long long len;
+        size_t    dst_off;
+    };
+
+    int read_spans_mixed(const TableFile& tf, const MixedSpan* sp, unsigned count,
+                         uint8_t* bounce, bool sync_pread) {
+        const long long A = tf.align();
+        const int tfd = tf.fd();
+        if (sync_pread || fd < 0) {
+            for (unsigned i = 0; i < count; ++i) {
+                const long long a   = (long long)sp[i].key & ~(A - 1);
+                const long long len = (((long long)sp[i].key + sp[i].len + A - 1) & ~(A - 1)) - a;
+                uint8_t* dst = bounce + sp[i].dst_off;
+                for (long long off = 0; off < len;) {
+                    const ssize_t got = ::pread(tfd, dst + off, (size_t)(len - off),
+                                                (off_t)(a + off));
+                    if (got <= 0) return RAD_E_IO;
+                    off += got;
+                }
+            }
+            return RAD_OK;
+        }
+        unsigned tail = __atomic_load_n(sq_tail, __ATOMIC_RELAXED);
+        for (unsigned i = 0; i < count; ++i) {
+            const long long a = (long long)sp[i].key & ~(A - 1);
+            const long long e = ((long long)sp[i].key + sp[i].len + A - 1) & ~(A - 1);
+            const unsigned idx = tail & *sq_mask;
+            io_uring_sqe* s = &sqes[idx];
+            std::memset(s, 0, sizeof *s);
+            s->opcode    = IORING_OP_READ;
+            s->fd        = tfd;
+            s->off       = (uint64_t)a;
+            s->addr      = (uint64_t)(uintptr_t)(bounce + sp[i].dst_off);
+            s->len       = (unsigned)(e - a);
+            s->user_data = (uint64_t)(e - a);
+            sq_array[idx] = idx;
+            ++tail;
+        }
+        __atomic_store_n(sq_tail, tail, __ATOMIC_RELEASE);
+        int status = RAD_OK;
+        unsigned to_submit = count, got = 0;
+        while (got < count) {
+            const long rc = syscall(__NR_io_uring_enter, fd, to_submit, count - got,
+                                    IORING_ENTER_GETEVENTS, nullptr, (size_t)0);
+            if (rc < 0 && errno != EINTR && errno != EAGAIN && errno != EBUSY) return RAD_E_IO;
+            if (rc > 0) to_submit -= (unsigned)rc < to_submit ? (unsigned)rc : to_submit;
+            unsigned h = __atomic_load_n(cq_head, __ATOMIC_RELAXED);
+            const unsigned tl = __atomic_load_n(cq_tail, __ATOMIC_ACQUIRE);
+            for (; h != tl; ++h, ++got) {
+                const io_uring_cqe& c = cqes[h & *cq_mask];
+                if (c.res < 0 || (uint64_t)c.res != c.user_data) status = RAD_E_IO;
+            }
+            __atomic_store_n(cq_head, h, __ATOMIC_RELEASE);
+        }
+        return status;
+    }
 };
+
+/* Rows read from table files by this process, every thread together (avx_ngram_reads). */
+std::atomic<uint64_t> g_rows_read{0};
+
+/* The decode regime: a step wants a hundred-odd rows now, and never waits on the reader thread's
+ * read. */
+constexpr long long kOnDemandMaxRows = 4096;
+
+/* Decode-sized gathers reading now. The reader thread starts no batch while any is (see the reader
+ * below); such a gather never waits on another thread's claim, so the pause cannot close a
+ * cycle. */
+std::atomic<int> g_urgent_reads{0};
+
+/* The read-ahead reader thread's owner tag (0 before it starts): a decode gather reads a row that
+ * thread holds directly instead of waiting on it, so the g_urgent_reads pause cannot close a
+ * cycle. */
+std::atomic<uint64_t> g_reader_tag{0};
+
+struct UrgentReads {
+    UrgentReads() { g_urgent_reads.fetch_add(1, std::memory_order_acq_rel); }
+    ~UrgentReads() {
+        if (g_urgent_reads.fetch_sub(1, std::memory_order_acq_rel) == 1)
+            g_urgent_reads.notify_all();
+    }
+};
+
+/* Reusable pool of non-SINGLE_ISSUER io_uring rings + aligned bounce buffers for two-plane
+ * gathers: Ctx::async_start spawns transient worker threads on decode steps, so pooling avoids
+ * per-step io_uring_setup / mmap / aligned_alloc churn. */
+struct PlanesRing {
+    ReadRing ring;
+    bool     sync_pread = false;
+    uint8_t* bounce = nullptr;
+    size_t   bounce_bytes = 0;
+    size_t   bounce_align = 0;
+
+    PlanesRing() {
+        if (!ring.init(/*single_issuer=*/false)) {
+            sync_pread = true;
+            ring.entries = 64;
+        }
+    }
+    ~PlanesRing() { std::free(bounce); }
+
+    uint8_t* bounce_for(size_t bytes, size_t align) {
+        if (align < 4096) align = 4096;
+        if (bytes > bounce_bytes || align > bounce_align) {
+            std::free(bounce);
+            bounce = static_cast<uint8_t*>(
+                std::aligned_alloc(align, (bytes + align - 1) & ~(align - 1)));
+            bounce_bytes = bounce ? bytes : 0;
+            bounce_align = bounce ? align : 0;
+        }
+        return bounce;
+    }
+};
+
+struct PlanesRingPool {
+    std::mutex                               mu;
+    std::vector<std::unique_ptr<PlanesRing>> free_rings;
+
+    std::unique_ptr<PlanesRing> acquire() {
+        std::lock_guard<std::mutex> lk(mu);
+        if (!free_rings.empty()) {
+            auto r = std::move(free_rings.back());
+            free_rings.pop_back();
+            return r;
+        }
+        return std::make_unique<PlanesRing>();
+    }
+    void release(std::unique_ptr<PlanesRing> r) {
+        if (!r) return;
+        std::lock_guard<std::mutex> lk(mu);
+        if (free_rings.size() < 16) free_rings.push_back(std::move(r));
+    }
+};
+
+PlanesRingPool& planes_ring_pool() {
+    static PlanesRingPool& pool = *new PlanesRingPool();
+    return pool;
+}
+
+struct ScopedPlanesRing {
+    std::unique_ptr<PlanesRing> r;
+    ScopedPlanesRing() : r(planes_ring_pool().acquire()) {}
+    ~ScopedPlanesRing() { planes_ring_pool().release(std::move(r)); }
+};
+
+struct PlaneReadReq {
+    uint64_t  key;
+    long long m;
+    int64_t   slot;      /* >= 0: cache slot; < 0: direct buffer index -(slot + 1) */
+    uint8_t   plane;     /* 0 = codes, 1 = scale */
+};
+
+struct PlanesGatherState {
+    std::vector<int64_t>        slot_c, slot_s;
+    std::vector<int32_t>        dir_c, dir_s;
+    std::vector<uint8_t>        direct_c, direct_s;
+    std::vector<PlaneReadReq>   reads;
+    std::vector<ReadRing::MixedSpan> spans;
+    std::vector<long long>      waits_c, waits_s;
+    std::vector<long long>      later_c, later_s;
+    std::vector<long long>      again_m;
+    std::vector<uint8_t>        need_again_c, need_again_s;
+    std::vector<const uint8_t*> csrc, ssrc;
+    std::vector<uint16_t*>      dst;
+    std::vector<long long>      dm;
+    std::vector<uint64_t>       dwc, dws;
+};
+
+inline PlanesGatherState& planes_gather_state() {
+    static thread_local PlanesGatherState st;
+    return st;
+}
+
+int read_and_publish_planes(const TableFile& tf, RowCache& rc_c, RowCache& rc_s,
+                            PlanesRing& pr, PlanesGatherState& st,
+                            const PlaneReadReq* reads, size_t total,
+                            long long cn, long long sn) {
+    if (total == 0) return RAD_OK;
+    const long long A = tf.align();
+    const long long cstride = ((cn + A - 1) / A + 1) * A;
+    const long long sstride = ((sn + A - 1) / A + 1) * A;
+    const unsigned max_batch = pr.ring.entries ? pr.ring.entries : 64u;
+    for (size_t b = 0; b < total;) {
+        const unsigned cnt = (unsigned)(total - b < max_batch ? total - b : max_batch);
+        st.spans.resize(cnt);
+        size_t bytes = 0;
+        for (unsigned i = 0; i < cnt; ++i) {
+            const PlaneReadReq& r = reads[b + i];
+            const long long len = r.plane == 0 ? cn : sn;
+            const long long str = r.plane == 0 ? cstride : sstride;
+            st.spans[i] = { r.key, len, bytes };
+            bytes += (size_t)str;
+        }
+        uint8_t* bounce = pr.bounce_for(bytes, (size_t)A);
+        const int rs = bounce ? pr.ring.read_spans_mixed(tf, st.spans.data(), cnt, bounce,
+                                                         pr.sync_pread)
+                              : RAD_E_NOMEM;
+        if (rs != RAD_OK) {
+            bool pub_c = false, pub_s = false;
+            for (size_t i = b; i < total; ++i) {
+                if (reads[i].slot < 0) continue;
+                if (reads[i].plane == 0) {
+                    rc_c.word[reads[i].slot].store(RowCache::EMPTY, std::memory_order_release);
+                    pub_c = true;
+                } else {
+                    rc_s.word[reads[i].slot].store(RowCache::EMPTY, std::memory_order_release);
+                    pub_s = true;
+                }
+            }
+            if (pub_c) rc_c.notify_published();
+            if (pub_s) rc_s.notify_published();
+            return rs;
+        }
+        g_rows_read.fetch_add(cnt, std::memory_order_relaxed);
+        bool pub_c = false, pub_s = false;
+        for (unsigned i = 0; i < cnt; ++i) {
+            const PlaneReadReq& r = reads[b + i];
+            const long long len = r.plane == 0 ? cn : sn;
+            const uint8_t* row = bounce + st.spans[i].dst_off + (r.key & (uint64_t)(A - 1));
+            if (r.slot >= 0) {
+                RowCache& rc = r.plane == 0 ? rc_c : rc_s;
+                std::memcpy(rc.data + (size_t)r.slot * (size_t)len, row, (size_t)len);
+                rc.ref[r.slot].store(1, std::memory_order_relaxed);
+                rc.word[r.slot].store(RowCache::ready(r.key), std::memory_order_release);
+                if (r.plane == 0) pub_c = true;
+                else pub_s = true;
+            } else {
+                const size_t di = (size_t)(-(r.slot + 1));
+                if (r.plane == 0)
+                    std::memcpy(st.direct_c.data() + di * (size_t)cn, row, (size_t)cn);
+                else
+                    std::memcpy(st.direct_s.data() + di * (size_t)sn, row, (size_t)sn);
+            }
+        }
+        if (pub_c) rc_c.notify_published();
+        if (pub_s) rc_s.notify_published();
+        b += cnt;
+    }
+    return RAD_OK;
+}
+
+int gather_planes_cached(const TableFile& tf, RowCache& rc_c, RowCache& rc_s,
+                         const avx::PlanesGather& q, avx::PlanesDecode decode,
+                         const avx::PlanesDecodeCtx* ctx) {
+    PlanesGatherState& st = planes_gather_state();
+    const uint64_t me = owner_tag();
+    if (!me) return RAD_E_UNSUPPORTED;
+
+    const long long M = q.M, cn = q.code_row_bytes, sn = q.scale_row_bytes;
+    const long long base_c = tf.off + (long long)(q.codes - tf.lo);
+    const long long base_s = tf.off + (long long)(q.scale - tf.lo);
+    auto pad    = [&](int64_t id) { return id < 0 || id >= q.n_vocab; };
+    auto key_c  = [&](long long m) { return (uint64_t)(base_c + q.ids[m] * cn); };
+    auto key_s  = [&](long long m) { return (uint64_t)(base_s + q.ids[m] * sn); };
+
+    st.slot_c.assign((size_t)M, -1);
+    st.slot_s.assign((size_t)M, -1);
+    st.dir_c.assign((size_t)M, -1);
+    st.dir_s.assign((size_t)M, -1);
+    st.direct_c.clear();
+    st.direct_s.clear();
+    st.reads.clear();
+    st.waits_c.clear();
+    st.waits_s.clear();
+    st.later_c.clear();
+    st.later_s.clear();
+    st.again_m.clear();
+
+    auto alloc_direct = [&](uint8_t plane, long long m) -> int64_t {
+        if (plane == 0) {
+            const int32_t idx = (int32_t)(st.direct_c.size() / (size_t)cn);
+            st.direct_c.resize((size_t)(idx + 1) * (size_t)cn);
+            st.dir_c[m] = idx;
+            return -(int64_t)idx - 1;
+        }
+        const int32_t idx = (int32_t)(st.direct_s.size() / (size_t)sn);
+        st.direct_s.resize((size_t)(idx + 1) * (size_t)sn);
+        st.dir_s[m] = idx;
+        return -(int64_t)idx - 1;
+    };
+
+    auto claim_one = [&](uint8_t plane, long long m) {
+        RowCache& rc = plane == 0 ? rc_c : rc_s;
+        const uint64_t key = plane == 0 ? key_c(m) : key_s(m);
+        int64_t s = -1;
+        const RowCache::Found f = rc.find_or_claim(key, me, &s);
+        if (plane == 0) st.slot_c[m] = s;
+        else st.slot_s[m] = s;
+        if (f == RowCache::CLAIMED) {
+            st.reads.push_back({ key, m, s, plane });
+        } else if (f == RowCache::THEIRS) {
+            if (plane == 0) st.waits_c.push_back(m);
+            else st.waits_s.push_back(m);
+        } else if (f == RowCache::NONE) {
+            if (plane == 0) st.slot_c[m] = -1;
+            else st.slot_s[m] = -1;
+            const int64_t dslot = alloc_direct(plane, m);
+            st.reads.push_back({ key, m, dslot, plane });
+        }
+        /* HIT and MINE both have `slot` set to a slot that is READY now or will be published
+         * by `me` in Phase 2 before Phase 4 reads it. */
+    };
+
+    ScopedPlanesRing spr;
+    const long long ws = q.world_size > 1 ? q.world_size : 1;
+
+    if (M <= kOnDemandMaxRows) {
+        /* Decode regime: each rank claims its own m % ws == rank slice across both planes first,
+         * batch-reads them in one io_uring_enter, then claims any still-unclaimed leftovers. */
+        const long long my_share = q.rank >= 0 ? (q.rank % ws) : 0;
+        for (long long m = 0; m < M; ++m) {
+            if (pad(q.ids[m])) {
+                std::memset(q.out + m * q.x_ld, 0, (size_t)q.n_embd * sizeof(uint16_t));
+                continue;
+            }
+            if (m % ws == my_share) {
+                claim_one(0, m);
+                claim_one(1, m);
+                continue;
+            }
+            for (uint8_t pl = 0; pl < 2; ++pl) {
+                RowCache& rc = pl == 0 ? rc_c : rc_s;
+                const uint64_t key = pl == 0 ? key_c(m) : key_s(m);
+                int64_t s = -1;
+                const RowCache::Found f = rc.lookup(key, &s);
+                if (pl == 0) st.slot_c[m] = s;
+                else st.slot_s[m] = s;
+                if (f == RowCache::HIT) {
+                    rc.ref[s].store(1, std::memory_order_relaxed);
+                } else if (f == RowCache::THEIRS) {
+                    if (pl == 0) st.waits_c.push_back(m);
+                    else st.waits_s.push_back(m);
+                } else {
+                    if (pl == 0) st.later_c.push_back(m);
+                    else st.later_s.push_back(m);
+                }
+            }
+        }
+        {
+            const UrgentReads urgent;
+            int rs = read_and_publish_planes(tf, rc_c, rc_s, *spr.r, st,
+                                             st.reads.data(), st.reads.size(), cn, sn);
+            if (rs != RAD_OK) return rs;
+            st.reads.clear();
+            for (long long m : st.later_c) claim_one(0, m);
+            for (long long m : st.later_s) claim_one(1, m);
+            rs = read_and_publish_planes(tf, rc_c, rc_s, *spr.r, st,
+                                         st.reads.data(), st.reads.size(), cn, sn);
+            if (rs != RAD_OK) return rs;
+        }
+    } else {
+        /* Prefill regime: ranks start at staggered offsets so misses split evenly across TP ranks. */
+        const long long first = q.rank > 0 && q.rank < ws ? M * q.rank / ws : 0;
+        auto at = [&](long long j) { return first + j < M ? first + j : first + j - M; };
+        for (long long j = 0; j < M; ++j) {
+            if (j + kPrefetchRows < M) {
+                const long long mp = at(j + kPrefetchRows);
+                if (!pad(q.ids[mp])) {
+                    __builtin_prefetch(rc_c.set_line(key_c(mp)));
+                    __builtin_prefetch(rc_s.set_line(key_s(mp)));
+                }
+            }
+            const long long m = at(j);
+            if (pad(q.ids[m])) {
+                std::memset(q.out + m * q.x_ld, 0, (size_t)q.n_embd * sizeof(uint16_t));
+                continue;
+            }
+            claim_one(0, m);
+            claim_one(1, m);
+        }
+        const int rs = read_and_publish_planes(tf, rc_c, rc_s, *spr.r, st,
+                                               st.reads.data(), st.reads.size(), cn, sn);
+        if (rs != RAD_OK) return rs;
+    }
+
+    /* Phase 3: Wait for other ranks' claims AFTER all of our own claims on both caches are
+     * published (deadlock-free). Evicted or released slots fall back to direct reads below. */
+    st.reads.clear();
+    auto drain_waits = [&](uint8_t plane, RowCache& rc, std::vector<long long>& waits) {
+        while (!waits.empty()) {
+            const uint32_t e = rc.published.load(std::memory_order_acquire);
+            size_t keep = 0;
+            for (long long m : waits) {
+                const uint64_t key = plane == 0 ? key_c(m) : key_s(m);
+                const int64_t  s   = plane == 0 ? st.slot_c[m] : st.slot_s[m];
+                const uint64_t x   = rc.word[s].load(std::memory_order_acquire);
+                if (x == RowCache::ready(key)) continue;
+                if ((x & 3) == RowCache::LOADING && (x >> 10) == key) {
+                    waits[keep++] = m;
+                    continue;
+                }
+                if (plane == 0) st.slot_c[m] = -1;
+                else st.slot_s[m] = -1;
+                const int64_t dslot = alloc_direct(plane, m);
+                st.reads.push_back({ key, m, dslot, plane });
+            }
+            waits.resize(keep);
+            if (keep) rc.wait_published(e);
+        }
+    };
+    drain_waits(0, rc_c, st.waits_c);
+    drain_waits(1, rc_s, st.waits_s);
+    if (!st.reads.empty()) {
+        const int rs = read_and_publish_planes(tf, rc_c, rc_s, *spr.r, st,
+                                               st.reads.data(), st.reads.size(), cn, sn);
+        if (rs != RAD_OK) return rs;
+    }
+
+    /* Phase 4: Build source pointers, decode, and verify cache seqlocks across both planes. */
+    st.csrc.clear();
+    st.ssrc.clear();
+    st.dst.clear();
+    st.dm.clear();
+    st.dwc.clear();
+    st.dws.clear();
+    for (long long m = 0; m < M; ++m) {
+        if (pad(q.ids[m])) continue;
+        const uint8_t* cp = st.dir_c[m] >= 0
+            ? st.direct_c.data() + (size_t)st.dir_c[m] * (size_t)cn
+            : rc_c.data + (size_t)st.slot_c[m] * (size_t)cn;
+        const uint8_t* sp = st.dir_s[m] >= 0
+            ? st.direct_s.data() + (size_t)st.dir_s[m] * (size_t)sn
+            : rc_s.data + (size_t)st.slot_s[m] * (size_t)sn;
+        st.csrc.push_back(cp);
+        st.ssrc.push_back(sp);
+        st.dst.push_back(q.out + m * q.x_ld);
+        st.dm.push_back(m);
+        st.dwc.push_back(st.dir_c[m] >= 0 ? 0ull : RowCache::ready(key_c(m)));
+        st.dws.push_back(st.dir_s[m] >= 0 ? 0ull : RowCache::ready(key_s(m)));
+    }
+    if (!st.csrc.empty()) {
+        decode(st.csrc.data(), st.ssrc.data(), st.dst.data(), (int64_t)st.csrc.size(), ctx);
+        std::atomic_thread_fence(std::memory_order_acquire);
+        st.reads.clear();
+        for (size_t i = 0; i < st.dm.size(); ++i) {
+            const long long m = st.dm[i];
+            const bool bad_c = st.dwc[i] != 0ull &&
+                rc_c.word[st.slot_c[m]].load(std::memory_order_relaxed) != st.dwc[i];
+            const bool bad_s = st.dws[i] != 0ull &&
+                rc_s.word[st.slot_s[m]].load(std::memory_order_relaxed) != st.dws[i];
+            if (!bad_c && !bad_s) continue;
+            st.again_m.push_back(m);
+            if (st.dir_c[m] < 0) {
+                const int64_t dslot = alloc_direct(0, m);
+                st.reads.push_back({ key_c(m), m, dslot, 0 });
+            }
+            if (st.dir_s[m] < 0) {
+                const int64_t dslot = alloc_direct(1, m);
+                st.reads.push_back({ key_s(m), m, dslot, 1 });
+            }
+        }
+        if (!st.again_m.empty()) {
+            const int rs = read_and_publish_planes(tf, rc_c, rc_s, *spr.r, st,
+                                                   st.reads.data(), st.reads.size(), cn, sn);
+            if (rs != RAD_OK) return rs;
+            st.csrc.clear();
+            st.ssrc.clear();
+            st.dst.clear();
+            for (long long m : st.again_m) {
+                st.csrc.push_back(st.direct_c.data() + (size_t)st.dir_c[m] * (size_t)cn);
+                st.ssrc.push_back(st.direct_s.data() + (size_t)st.dir_s[m] * (size_t)sn);
+                st.dst.push_back(q.out + m * q.x_ld);
+            }
+            decode(st.csrc.data(), st.ssrc.data(), st.dst.data(), (int64_t)st.csrc.size(), ctx);
+        }
+    }
+    return RAD_OK;
+}
 
 /* This thread's ring, created on its first gather over a file and destroyed at thread exit (each
  * rank thread has its own, so they never contend). Null if it could not be made, with the errno in
@@ -783,9 +1264,6 @@ int ring_errno() {
     return e;
 }
 
-/* Rows read from table files by this process, every thread together (avx_ngram_reads). */
-std::atomic<uint64_t> g_rows_read{0};
-
 /* Reads `reads[0, total)` through the ring in batches: rows with a slot are copied into the cache
  * and published READY; rows without one are decoded directly into their output rows. On a failed
  * read, every unpublished claim is released (word back to EMPTY) so no thread waits on it. */
@@ -829,33 +1307,6 @@ int read_and_publish(const TableFile& tf, RowCache& rc, ReadRing& rr, Gather& g,
     }
     return RAD_OK;
 }
-
-/* The decode regime: a step wants a hundred-odd rows now, and never waits on the reader thread's
- * read. Rows READY in the cache decode from it; a missing row whose slot is free to take is claimed
- * and read into the cache, so the ranks' gathers and the later steps that meet the same trigram
- * find it READY instead of reading the file again (Flash-Next decode at c4 lost 2.5% when these
- * reads were never cached); a row the reader thread holds, or one with no slot, is read straight
- * into its output row, and one another rank's gather is reading is waited for. The ranks split a
- * step's missing rows between them (gather_ondemand). */
-constexpr long long kOnDemandMaxRows = 4096;
-
-/* Decode-sized gathers reading now. The reader thread starts no batch while any is (see the reader
- * below); such a gather never waits on another thread's claim, so the pause cannot close a
- * cycle. */
-std::atomic<int> g_urgent_reads{0};
-
-/* The read-ahead reader thread's owner tag (0 before it starts): a decode gather reads a row that
- * thread holds directly instead of waiting on it, so the g_urgent_reads pause cannot close a
- * cycle. */
-std::atomic<uint64_t> g_reader_tag{0};
-
-struct UrgentReads {
-    UrgentReads() { g_urgent_reads.fetch_add(1, std::memory_order_acq_rel); }
-    ~UrgentReads() {
-        if (g_urgent_reads.fetch_sub(1, std::memory_order_acq_rel) == 1)
-            g_urgent_reads.notify_all();
-    }
-};
 
 int gather_ondemand(const TableFile& tf, RowCache& rc, ReadRing& rr, const avx::RowGather& q,
                     avx::RowDecode decode, const avx::DecodeTab* lut) {
@@ -1562,6 +2013,52 @@ int avx::row_gather(const RowGather& q, RowDecode decode) {
     return RAD_OK;
 }
 
+bool avx::engram_odirect_on() {
+    const char* v = std::getenv("RADIANCE_ENGRAM_ODIRECT");
+    return v && *v && std::strcmp(v, "0") != 0;
+}
+
+int avx::row_gather_planes(const PlanesGather& q, PlanesDecode decode, const PlanesDecodeCtx* ctx) {
+    if (!decode || !ctx || !q.ids || !q.codes || !q.scale || !q.out || q.M <= 0 || q.n_embd <= 0 ||
+        q.n_vocab <= 0 || q.code_row_bytes <= 0 || q.scale_row_bytes <= 0)
+        return RAD_E_INVAL;
+
+#if defined(__linux__)
+    int ferr_c = RAD_OK, ferr_s = RAD_OK;
+    const TableFile* tf_c = table_file(q.codes, q.n_vocab * q.code_row_bytes, q.instance, &ferr_c);
+    const TableFile* tf_s = tf_c && tf_c->fd() >= 0
+        ? table_file(q.scale, q.n_vocab * q.scale_row_bytes, q.instance, &ferr_s)
+        : nullptr;
+    if (tf_c && tf_s && tf_c->fd() >= 0 && tf_c->file == tf_s->file) {
+        RowCache* rc_c = tf_c->row_cache_fast(q.code_row_bytes);
+        RowCache* rc_s = tf_c->row_cache_fast(q.scale_row_bytes);
+        if (rc_c && rc_s)
+            return gather_planes_cached(*tf_c, *rc_c, *rc_s, q, decode, ctx);
+    }
+#endif
+
+    /* Memory fallback (heap test buffers, RAM-placed tables, or filesystems without O_DIRECT). */
+    static thread_local std::vector<const uint8_t*> mem_c, mem_s;
+    static thread_local std::vector<uint16_t*>      mem_d;
+    mem_c.clear();
+    mem_s.clear();
+    mem_d.clear();
+    for (long long m = 0; m < q.M; ++m) {
+        const int64_t id = q.ids[m];
+        uint16_t* dst = q.out + m * q.x_ld;
+        if (id < 0 || id >= q.n_vocab) {
+            std::memset(dst, 0, (size_t)q.n_embd * sizeof(uint16_t));
+            continue;
+        }
+        mem_c.push_back(q.codes + id * q.code_row_bytes);
+        mem_s.push_back(q.scale + id * q.scale_row_bytes);
+        mem_d.push_back(dst);
+    }
+    if (!mem_c.empty())
+        decode(mem_c.data(), mem_s.data(), mem_d.data(), (int64_t)mem_c.size(), ctx);
+    return RAD_OK;
+}
+
 /* ====================== the table's encoding and its one scale ======================
  *
  * Checked at declare (spec §4.3).
@@ -1640,6 +2137,21 @@ extern "C" int avx_init_ngram(const RadParam* p, int n_p, int rank, int world_si
 #else
     (void)p;
     (void)n_p;
+#endif
+    return RAD_OK;
+}
+
+extern "C" int avx_init_planes(const RadParam* p, int n_p, int rank, int world_size, void** out) {
+    (void)p;
+    (void)n_p;
+    (void)rank;
+    (void)world_size;
+    if (out) *out = nullptr;
+#if defined(__linux__)
+    if (out) {
+        *out = new (std::nothrow) NgramInst();
+        if (!*out) return RAD_E_NOMEM;
+    }
 #endif
     return RAD_OK;
 }

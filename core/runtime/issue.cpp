@@ -1134,16 +1134,19 @@ int Ctx::issue_body(rad_op h, const RadOperand* opd, int n_opd, int64_t n) {
                 }
     }
     RowPrefetch rowpf{};
+    const bool skip_planes_rp = engram_odirect_on_ && ip.row && ip.row->info &&
+                                ip.row->info->op &&
+                                std::strcmp(ip.row->info->op, "embed_lookup_planes") == 0;
     const bool ga_eligible = gather_ahead_on_ && dom == RAD_DOMAIN_HOST && p.row_gather &&
                              !(ip.row && ip.row->fetches_rows);
     if (ga_eligible) {
-        if (row_prefetch_on_) {
+        if (row_prefetch_on_ && !skip_planes_rp) {
             row_prefetch_plan(ip.args, opd, n_opd, t, &rowpf);
             /* Gather-ahead reads the ahead ids itself; do not also start the AHEAD page walk on
              * this op (it would walk pages for rows the helper is about to read into its slot). */
             rowpf.ahead_buf = -1;
         }
-    } else if (dom == RAD_DOMAIN_HOST && p.row_gather && row_prefetch_on_ &&
+    } else if (dom == RAD_DOMAIN_HOST && p.row_gather && row_prefetch_on_ && !skip_planes_rp &&
                !(ip.row && ip.row->fetches_rows)) {
         row_prefetch_plan(ip.args, opd, n_opd, t, &rowpf);
     }

@@ -1028,6 +1028,7 @@ private:
         bool                         started = false;
     };
     bool      gather_ahead_on_ = false;
+    bool      engram_odirect_on_ = false;
     std::unique_ptr<GatherAheadState> gather_ahead_;
     std::atomic<int64_t> ga_jobs_{0}, ga_hits_{0}, ga_misses_{0}, ga_bytes_{0};
     void      gather_ahead_worker();
