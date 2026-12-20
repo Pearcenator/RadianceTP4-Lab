@@ -23,6 +23,8 @@
 #include <algorithm>
 #include <string>
 
+#include "vision_cache.h"
+
 namespace rad {
 
 void* Engine::PinnedBytes::reserve(int64_t want) {
@@ -106,6 +108,19 @@ int Engine::run_encodes() {
 
     /* Pick the encoder of the first unencoded item and run at most one pass so concurrent decode
      * sequences are not stalled across a multi-item or multi-segment backlog. */
+    const bool reuse = ds41vision::budget() && !(dump_dir && *dump_dir) &&
+                       prog.encoder.span_rows && prog.encoder.patch_dim == 592;
+    if (reuse && !vision_cache_) {
+        try { vision_cache_ = std::make_shared<ds41vision::Cache>(ds41vision::budget()); }
+        catch (const std::bad_alloc&) { /* Continue with the normal encoder. */ }
+    }
+    if (reuse && vision_cache_) {
+        int64_t hits = 0;
+        for (auto& ip : items)
+            if (vision_cache_->restore(ip, prog.encoder)) ++hits;
+        if (hits) RAD_INFO("DS41 vision cache reused %lld image(s), %zu bytes retained",
+                           (long long)hits, vision_cache_->bytes());
+    }
     mm::Item* first_unencoded = nullptr;
     for (auto& ip : items) {
         if (!ip->encoded) { first_unencoded = ip.get(); break; }
@@ -485,6 +500,14 @@ int Engine::run_encodes() {
         n_patches = np;
         for (const BatchBuilder::EncoderPart& p : parts) {
             mm::Item& it = *const_cast<mm::Item*>(p.item);
+            if (reuse && vision_cache_ && !audio && p.seg0 == 0 && p.n_seg == 1) {
+                for (const auto& ip : items) {
+                    if (ip.get() == &it) {
+                        vision_cache_->remember(ip, enc);
+                        break;
+                    }
+                }
+            }
             it.seg_done = p.seg0 + p.n_seg;
             if (it.seg_done >= it.n_seg && !it.encoded) {
                 it.encoded = true;
