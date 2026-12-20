@@ -1712,10 +1712,8 @@ __global__ __launch_bounds__(128) void ds41_attn_sparse_sink_wm_kernel(DsAttnArg
             ds_v8f sp = (ds_v8f)(0.0f);
 #pragma unroll
             for (int i = 0; i < 8; ++i) sp = ds_wmma(kn[i], qf[i], sp);
-            if (t + 1 < nkt) {
-                if constexpr (LF8) {
-                    ds_dual_ld8(kr, ks, kp[(t + 1) * 16 + kq], (c0 + 64 * hf) / 8, (t + 1) * 16 + kq >= a.win, a.cslot*a.ratio==288);
-                } else {
+            if constexpr (!LF8) {
+                if (t + 1 < nkt) {
                     const uint16_t* pk = kp[(t + 1) * 16 + kq] + c0 + 64 * hf;
 #pragma unroll
                     for (int i = 0; i < 8; ++i) kn[i] = *(const uint4*)(pk + 8 * i);
@@ -1781,7 +1779,7 @@ __global__ __launch_bounds__(128) void ds41_attn_sparse_sink_wm_kernel(DsAttnArg
                     o[j] = ds_wmma(kt[j], ph, o[j]);
                     if constexpr (LO) o[j] = ds_wmma(kt[j], make_uint4(lw[0], lw[1], lw[2], lw[3]), o[j]);
                     if (j == 3 && t + 1 < nkt)
-                        ds_dual_ld8(kr, ks, kp[(t + 1) * 16 + kq], (c0 + 64 * hf) / 8, (t + 1) * 16 + kq >= a.win);
+                        ds_dual_ld8(kr, ks, kp[(t + 1) * 16 + kq], (c0 + 64 * hf) / 8, (t + 1) * 16 + kq >= a.win, a.cslot*a.ratio==288);
                 }
             } else {
 #pragma unroll
