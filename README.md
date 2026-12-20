@@ -1,16 +1,53 @@
-# RadianceTP4-Lab (Unofficial 4x R9700 TP4 Fork)
+# RadianceTP4-Lab (Unofficial 4x R9700 TP4 Lab)
 
 > **Personal lab fork** of [StillDeadcode/radiance](https://codeberg.org/StillDeadcode/radiance) — **not** an official Radiance repository.
-> All changes here are built for a **4x AMD Radeon AI PRO R9700 (128 GiB VRAM, `gfx1201`)** TP4 fleet with the goal of upstreaming clean improvements back into main Radiance, and rebasing onto each new upstream Radiance release (currently **v2.11.0**, `127f1647`, **ABI 52**).
+>
+> Everything here is tuned and verified on a **4x AMD Radeon AI PRO R9700 (128 GiB VRAM, `gfx1201`, ROCm 7.2, 210 W / -70 mV, 256 GiB host RAM)** setup. The goal of this repo is to test TP4 optimizations, publish reproducible configs for anyone running a similar 4x R9700 box, rebase onto each new upstream Radiance release, and upstream clean fixes back into main Radiance. Currently based on **Radiance v2.11.0** (`127f1647`, **ABI 52**).
 
-### Active Production Fleet & TP4 Configs
+## Active Production Models & Verified Configs
 
-- **DeepSeek-V4.1-Flash** (`IQR-V4`, [HF container](https://huggingface.co/Pearcenator/DeepSeek-V4.1-Flash-1214-YOCO-RCO-IQR-V4-RAD)): [`configs/tp4-ds41-256gib.yaml`](configs/tp4-ds41-256gib.yaml) (also `64gib`, `96gib`, `128gib`, `192gib` RAM tiers)
-- **NemoChonk-Flash-422B-A24B-Preview** (`IQ3R-S`, [HF container](https://huggingface.co/Pearcenator/NemoChonk-Flash-422B-IQ3R-S-RAD)): [`configs/tp4-nemochonk-flash-256gib.yaml`](configs/tp4-nemochonk-flash-256gib.yaml), [`configs/tp4-nemochonk-flash-128gib.yaml`](configs/tp4-nemochonk-flash-128gib.yaml), [`configs/tp4-nemochonk-flash-1m-8lane-256gib.yaml`](configs/tp4-nemochonk-flash-1m-8lane-256gib.yaml)
-- **NemoChonk-Nano-95B-A7B-Preview** (`all_vram`, [upstream IQ8R-RTN](https://huggingface.co/StillDeadcode/mistral-5-nano-iq8r-rtn) or [TP4 HF container](https://huggingface.co/Pearcenator/NemoChonk-Nano-95B-IQ8R-Head-TP4-RAD)): [`configs/tp4-nemochonk-nano-allvram.yaml`](configs/tp4-nemochonk-nano-allvram.yaml)
-- **Qwen4-35B-A3B** (stock v2.11.0 `qwen4exp` + DFlash2, [upstream IQ8R-RTN](https://huggingface.co/StillDeadcode/qwen4-35b-a3b-iq8r-rtn)): see [`docs/QWEN4-35B.md`](docs/QWEN4-35B.md)
+Measured on this single unified v2.11.0 build (`BetterBench 0.6.1`, `--decode --passes 5 --warmup 2 --seed 42`, 210 W per card, single-stream median weighted decode tok/s):
 
-Full fleet notes, build instructions, ABI/plugin rebuild notes (`RadBatch` 560 to 568 bytes), and rebase policy live in **[`TP4-LAB.md`](TP4-LAB.md)** and **[`docs/NEMOCHONK.md`](docs/NEMOCHONK.md)**. Upstream Radiance documentation follows below.
+| Model | Role / Quant | Container / Weights | Weighted Decode | Code / Reasoning | TTFT p50 | Required Env / Notes | TP4 Config |
+| --- | --- | --- | ---: | ---: | ---: | --- | --- |
+| **Qwen 4 35B OpenCast** *(default live)* | 35B-A3B MoE (`IQ6R` + MTP-11 + OpenCast v5.8b) | Local IQ6R + `.ocast` v2 (or [StillDeadcode IQ8R-RTN](https://huggingface.co/StillDeadcode/qwen4-35b-a3b-iq8r-rtn)) | **481.3 tok/s** | 531.3 / 412.6 | 28 ms | `OPENCAST_BUNDLE=...` + `RADIANCE_HC_QUANT_E4M3=1`, ABI 52 Release `opencast.so` | [`configs/tp4-qwen4-35b-opencast.yaml`](configs/tp4-qwen4-35b-opencast.yaml) |
+| **Qwen 3.8 Flash Next** | MoE (`IQR-V4`, 114 GiB, `all_vram`, i8 KV) | [StillDeadcode/qwen3.8-next-flash-iqr-v4](https://huggingface.co/StillDeadcode/qwen3.8-next-flash-iqr-v4) | **331.6 tok/s** | 366.3 / 264.0 | 50 ms | `RADIANCE_HC_QUANT_E4M3=1` | [`configs/tp4-qwen38-flash-next.yaml`](configs/tp4-qwen38-flash-next.yaml) |
+| **Mistral Nano 95B** | 95B-A7B latent MoE (`IQ8R`, `all_vram`, MTP-4) | [StillDeadcode/mistral-5-nano-iq8r-rtn](https://huggingface.co/StillDeadcode/mistral-5-nano-iq8r-rtn) or [Pearcenator TP4 RAD](https://huggingface.co/Pearcenator/NemoChonk-Nano-95B-IQ8R-Head-TP4-RAD) | **310.6 tok/s** | 314.3 / 282.5 | 36 ms | Includes ROCm 7.2 `mqa_attn_sparse_h256` `H<=8` fix | [`configs/tp4-nemochonk-nano-allvram.yaml`](configs/tp4-nemochonk-nano-allvram.yaml) |
+| **Hy4 Flash Auto Router** | 220B MoE (`IQR-V4`, 141 GiB, CAST v3 `hy4:auto`) | Local `hy4-flash-iqr-v4-np.rad` + CAST v3 GGUF | **193.9 tok/s** | 207.9 / 164.2 | 52 ms | Requires `glm` kernel plugin in `server.kernels` | [`configs/tp4-hy4-flash-ar.yaml`](configs/tp4-hy4-flash-ar.yaml) |
+| **ERNIE 5.5 Flash Preview** | MoE (`IQ8R` + `IQR-V4`, 121 GiB, DSpark-7) | Local `ernie55-u21.rad` (or [gostar77 IQ8R + DSpark](https://huggingface.co/gostar77/ernie-5.5-flash-iq8r-dspark-radiance)) | **146.7 tok/s** | 176.9 / 108.9 | 87 ms | Stock v2.11.0 DSpark (`host-pool-mib: 36864`); earlier v2.10.1 PR #1236 coupled-DSpark branch (190.6 tok/s) pending v2.11.0 port | [`configs/tp4-ernie55-flash.yaml`](configs/tp4-ernie55-flash.yaml) |
+| **Mistral Flash 422B** | 422B-A24B latent MoE (`IQ3R-S`, 176 GiB, MTP-3) | [Pearcenator/NemoChonk-Flash-422B-IQ3R-S-RAD](https://huggingface.co/Pearcenator/NemoChonk-Flash-422B-IQ3R-S-RAD) | **135.5 tok/s** | 137.0 / 130.5 | 141 ms | Also `128gib` and `1m-8lane-256gib` presets | [`configs/tp4-nemochonk-flash-256gib.yaml`](configs/tp4-nemochonk-flash-256gib.yaml) |
+| **Hemmingway 1.5** | 27B fine-tune (`IQ4R-S`, 14 GiB, TP2 `all_vram`) | [gostar77/hemmingway-1.5-iq4r-s-tool-tail-mtp-gptq](https://huggingface.co/gostar77/hemmingway-1.5-iq4r-s-tool-tail-mtp-gptq) | **126.7 tok/s** | 125.8 / 108.2 | 89 ms | Runs on TP2 (`all_vram`) with adaptive MTP-5 | [`configs/tp4-hemmingway-1.5.yaml`](configs/tp4-hemmingway-1.5.yaml) |
+| **DeepSeek V4.1 Flash 1214** | MoE + MLA + Engram + DSpark (`IQR-V4`, 259 GiB) | [Pearcenator/DeepSeek-V4.1-Flash-1214-YOCO-RCO-IQR-V4-RAD](https://huggingface.co/Pearcenator/DeepSeek-V4.1-Flash-1214-YOCO-RCO-IQR-V4-RAD) | **109.8 tok/s** | 113.0 / 96.5 | 169 ms | `RADIANCE_DS41_CHAIN=1`; also `64/96/128/192gib` RAM presets | [`configs/tp4-ds41-256gib.yaml`](configs/tp4-ds41-256gib.yaml) |
+| **Muse Glimmer 1.5 30B** | 30B multimodal (`museglimmer`, TP4 `all_vram`) | `meta-models/Muse-Glimmer-1.5-30B` (or [StillDeadcode IQ8R](https://huggingface.co/StillDeadcode/muse-glimmer-30b-iq8r-dflash)) | *pending download* | — | — | Validated preset; benchmark pending local `.rad` build | [`configs/tp4-muse-glimmer-1.5.yaml`](configs/tp4-muse-glimmer-1.5.yaml) |
+
+## Quick Build & Serve (4x R9700, `gfx1201`)
+
+```sh
+cmake -S . -B build -G Ninja \
+  -DCMAKE_BUILD_TYPE=Release \
+  -DRAD_WITH_FFMPEG=ON \
+  -DRAD_GPU_TARGETS=gfx1201
+cmake --build build -j
+
+# Example: serve Qwen 4 35B OpenCast (edit model/vector paths in configs/tp4-qwen4-35b-opencast.yaml)
+RADIANCE_HOME=$PWD/build/radiance_home \
+OPENCAST_BUNDLE=/path/to/control-vector.ocast \
+RADIANCE_HC_QUANT_E4M3=1 \
+  ./build/bin/radiance --config configs/tp4-qwen4-35b-opencast.yaml
+```
+
+> **ABI note:** `RAD_ABI_VERSION` is `52`, with `RadBatch` extended by `ckpt_next` (560 to 568 bytes). Build `radiance`, in-tree plugins (`build/radiance_home/kernels/*.so`), and any out-of-tree plugin (such as v2 `opencast.so`) against the same checkout.
+
+## Consolidated Single-Model Repos
+
+Earlier single-model experiment repos are archived and redirect here:
+- `Pearcenator/RadianceDeepSeek41` -> [`configs/tp4-ds41-256gib.yaml`](configs/tp4-ds41-256gib.yaml)
+- `Pearcenator/RadianceNemoChonk` -> [`configs/tp4-nemochonk-flash-256gib.yaml`](configs/tp4-nemochonk-flash-256gib.yaml) / [`configs/tp4-nemochonk-nano-allvram.yaml`](configs/tp4-nemochonk-nano-allvram.yaml)
+- `Pearcenator/RadianceErnie55` -> [`configs/tp4-ernie55-flash.yaml`](configs/tp4-ernie55-flash.yaml)
+- `Pearcenator/RadianceQwen4` -> [`configs/tp4-qwen4-35b-opencast.yaml`](configs/tp4-qwen4-35b-opencast.yaml)
+- `Pearcenator/RadianceHy4Flash` -> [`configs/tp4-hy4-flash-ar.yaml`](configs/tp4-hy4-flash-ar.yaml)
+
+Full hardware notes, patch summary over stock v2.11.0, OpenCast v2 plugin build steps, and rebase policy live in **[`TP4-LAB.md`](TP4-LAB.md)** and **[`docs/NEMOCHONK.md`](docs/NEMOCHONK.md)**. Upstream Radiance documentation follows below.
 
 ---
 
