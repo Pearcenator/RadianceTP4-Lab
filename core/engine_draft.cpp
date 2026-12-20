@@ -178,6 +178,13 @@ int Engine::step_state_init() {
         depth_cfg_.lag  = cfg_.draft_depth_lag;
         depth_cfg_.stat = cfg_.draft_depth_stat;
         depth_cfg_.stop = cfg_.draft_depth_stop;
+        depth_nosync_ = [] {
+            const char* v = std::getenv("RADIANCE_DS41_DEPTH_NOSYNC");
+            return v && *v && std::strcmp(v, "0") != 0;
+        }();
+        if (depth_nosync_)
+            RAD_INFO("--draft-depth adaptive (nosync): lock-free EMA block cut enabled "
+                     "(RADIANCE_DS41_DEPTH_NOSYNC=1; zero host event sync before issue_ahead)");
         depth_cfg_.lawless = std::min(3, depth_cfg_.max);
         /* --draft-depth-lawless N (1 .. RAD_MTP_COUPLE_MAX_ROUNDS): a coupled block drafter's row
          * with no law (such as every greedy row) verifies N of its drafts via
@@ -1314,8 +1321,8 @@ int Engine::issue_block_drafter(int step, StepOut& so) {
                              (int64_t)cfg_.max_seqs * (int64_t)sizeof(StepSlot), r0.ctx.stream()));
     block_rows_ = n;
 
-    /* --draft-depth adaptive on a block drafter (DFlash2): truncate each row's verified draft
-     * count from the running draft-head confidence product before issue_ahead launches verify. */
+    /* --draft-depth adaptive on a block drafter (DFlash2/DSpark): truncate each row's verified
+     * draft count from the draft-head confidence product before issue_ahead launches verify. */
     if (depth_cfg_.on && mtp_couple_ && !tree_) {
         const int mn = std::min(std::max(depth_cfg_.min, 1), steps);
         const int mx = std::min(depth_cfg_.max > 0 ? depth_cfg_.max : steps, steps);
@@ -1333,10 +1340,23 @@ int Engine::issue_block_drafter(int step, StepOut& so) {
             }
         }
         /* Greedy / uncoupled batches need no device confidence readback: skip the host GPU sync
-         * so issue_ahead overlaps trunk verify dispatch with the running DFlash2 context+query. */
+         * so issue_ahead overlaps trunk verify dispatch with the running block drafter. */
         if (!any_coupled) {
             const int k_greedy = df2_lawless_ > 0 ? std::min(std::max(df2_lawless_, mn), mx) : mx;
             for (int i = 0; i < n; ++i) depth_of_[(size_t)i] = k_greedy;
+            return RAD_OK;
+        }
+        /* Lock-free EMA mode (RADIANCE_DS41_DEPTH_NOSYNC=1): use each sequence's previous
+         * completed step's confidence cut so issue_ahead never stalls on rad_event_sync(). */
+        if (depth_nosync_) {
+            for (int i = 0; i < n; ++i) {
+                const uint64_t seq = block_row_[(size_t)i].seq;
+                auto it = depth_ema_.find(seq);
+                const int k_est = it != depth_ema_.end()
+                    ? std::min(mx, std::max(mn, (int)std::lround(it->second)))
+                    : mx;
+                depth_of_[(size_t)i] = k_est;
+            }
             return RAD_OK;
         }
         RAD_TRY(rad_event_record(depth_ev_[0], r0.ctx.stream()));
@@ -1458,6 +1478,43 @@ int Engine::finish_block_drafter(const StepOut& so) {
         const int rc = sched_.set_draft(seq, d, k_use, tree_ ? S.par : nullptr);
         if (mtp_couple_)
             RAD_TRY(bind_couple(seq, i, k_use, rc == RAD_OK, block_row_[(size_t)i].card));
+        /* Lock-free EMA update (RADIANCE_DS41_DEPTH_NOSYNC=1): couple_readback_ has already
+         * landed with slots_host_ (zero extra sync), so update the sequence's adaptive cut for
+         * the next step AFTER set_draft/bind_couple consumed this step's depth_of_[i]. */
+        if (depth_nosync_ && depth_cfg_.on && mtp_couple_ && !tree_) {
+            const int mn = std::min(std::max(depth_cfg_.min, 1), steps);
+            const int mx = std::min(depth_cfg_.max > 0 ? depth_cfg_.max : steps, steps);
+            if (mn < mx) {
+                int k_eff = mn;
+                if (df2_lawless_ > 0) {
+                    k_eff = draft_depth_block_cut(couple_readback_ + i, couple_rows_, mn, mx,
+                                                  depth_cfg_.stat, depth_cfg_.stop, df2_lawless_);
+                } else {
+                    double conf = 1.0;
+                    for (int r = 1; r <= mx; ++r) {
+                        const RadMtpCoupleState& cs =
+                            couple_readback_[(size_t)(r - 1) * (size_t)couple_rows_ + (size_t)i];
+                        if (cs.status != 1 || cs.count <= 0) { k_eff = mx; break; }
+                        double q = cs.q[0];
+                        if (depth_cfg_.stat == DRAFT_DEPTH_TOP) {
+                            for (int j = 1; j < cs.count && j < 8; ++j)
+                                if (cs.q[j] > q) q = cs.q[j];
+                        } else {
+                            for (int j = 0; j < cs.count && j < 8; ++j)
+                                if (cs.ids[j] == cs.x) { q = cs.q[j]; break; }
+                        }
+                        q = std::min(1.0, std::max(0.0, q));
+                        if (r <= mn) { k_eff = r; conf *= q; }
+                        else if (conf >= depth_cfg_.stop) { k_eff = r; conf *= q; }
+                        else break;
+                    }
+                }
+                if (depth_ema_.size() > 1024) depth_ema_.clear();
+                auto it = depth_ema_.find(seq);
+                if (it == depth_ema_.end()) depth_ema_[seq] = (double)k_eff;
+                else it->second = 0.65 * (double)k_eff + 0.35 * it->second;
+            }
+        }
     }
     return RAD_OK;
 }
