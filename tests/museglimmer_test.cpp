@@ -706,6 +706,151 @@ TEST(a_museglimmer_encoder_pass_issues_the_tower_and_nothing_else) {
     CHECK(c2.issues.empty());
 }
 
+/* Muse Glimmer 1.5 (`video_compression_ratio: 4`, `use_ij_pos_encoding: true`): images keep the
+ * exact 1.0 2x2 merge path (`Rn = Pn / 4`), while video passes insert 2x2 spatial average pooling
+ * (`pixtral_merge` -> `pool_cols(k=4)` -> `pixtral_merge` on pooled coordinates) before the
+ * adapter (`Rn = Pn / 16`). Mixed image+video passes and unsupported ratios are refused. */
+TEST(museglimmer_15_video_compression_pools_video_only_and_keeps_images_unchanged) {
+    MetaKV mk = with_vision(muse_meta());
+    mk.set("vision_config.use_ij_pos_encoding", "true")
+      .set("vision_config.video_compression_ratio", "4");
+    RadBuilder b;
+    RadBuildCtx ctx = muse_ctx(0, 1, 64);
+    REQUIRE_EQ(museglimmer::declare(&b, mk.meta(), &ctx), RAD_OK);
+    CHECK(b_h(b, "v.vcrd") != 0);
+
+    static uint16_t pix[64 * 1176];
+    static int32_t coord[4 * 64];
+    static const int32_t cu[] = { 0, 32, 64 };
+    static const int32_t sh[] = { 8, 8 }, sw[] = { 4, 4 };
+    RadBatch img{};
+    img.enc         = RAD_MM_IMAGE;
+    img.enc_n_patch = 64;
+    img.enc_pixels  = pix;
+    img.enc_coord   = coord;
+    img.enc_n_seg   = 2;
+    img.enc_cu      = cu;
+    img.enc_seg_h   = sh;
+    img.enc_seg_w   = sw;
+    img.enc_max_seg = 32;
+    RadCtx ci{ .b = &b, .batch = &img };
+    ci.rank = 0; ci.world = 1;
+    museglimmer::step(&ci, &img);
+    CHECK_LINT(b, &ci);
+    CHECK(ci.step_fail.empty());
+    /* Image passes stay identical to Muse Glimmer 1.0: no pool_cols, 16 output rows. */
+    CHECK_EQ(join(issued_ops(b, ci)), join(vision_ops()));
+    CHECK_EQ(ci.issues.back().n, 16);
+
+    /* Video pass: two 8x4 segments -> pooled to two 4x2 segments (16 pooled patches) -> 4 rows. */
+    RadBatch vid = img;
+    vid.enc = RAD_MM_VIDEO;
+    RadCtx cv{ .b = &b, .batch = &vid };
+    cv.rank = 0; cv.world = 1; cv.capture_copies = true;
+    museglimmer::step(&cv, &vid);
+    CHECK_LINT(b, &cv);
+    CHECK(cv.step_fail.empty());
+    std::vector<std::string> want_vid = vision_ops();
+    auto mg_it = std::find(want_vid.begin(), want_vid.end(), "pixtral_merge");
+    REQUIRE(mg_it != want_vid.end());
+    want_vid.insert(mg_it + 1, { "pool_cols", "pixtral_merge" });
+    CHECK_EQ(join(issued_ops(b, cv)), join(want_vid));
+    const RecIssue* mg1 = issue_of(b, cv, "pixtral_merge", 0);
+    const RecIssue* vp  = issue_of(b, cv, "pool_cols", 0);
+    const RecIssue* mg2 = issue_of(b, cv, "pixtral_merge", 1);
+    REQUIRE(mg1 && vp && mg2);
+    CHECK_EQ(mg1->n, 64);
+    CHECK_EQ(mg1->opd[2].rows, 16);
+    CHECK_EQ(vp->n, 16);
+    CHECK_EQ(vp->opd[0].rows, 16);
+    CHECK_EQ(vp->opd[1].rows, 16);
+    CHECK_EQ(mg2->n, 16);
+    CHECK_EQ(mg2->opd[1].handle, b_h(b, "v.vcrd"));
+    CHECK_EQ(mg2->opd[1].rows, 4);
+    CHECK_EQ(mg2->opd[1].cols, 16);
+    CHECK_EQ(mg2->opd[2].rows, 4);
+    CHECK_EQ(cv.issues.back().n, 4);
+    /* Verify the staged pooled coordinates: two 4x2 segments laid out across 4 planes of R=16. */
+    REQUIRE_EQ(cv.copy_data.size(), (size_t)1);
+    CHECK_EQ(cv.copy_data[0].buf, b_h(b, "v.vcrd"));
+    REQUIRE_EQ(cv.copy_data[0].data.size(), (size_t)(4 * 16 * sizeof(int32_t)));
+    const int32_t* vcrd = reinterpret_cast<const int32_t*>(cv.copy_data[0].data.data());
+    for (int s = 0; s < 2; ++s)
+        for (int r = 0; r < 4; ++r)
+            for (int col = 0; col < 2; ++col) {
+                const int at = s * 8 + r * 2 + col;
+                CHECK_EQ(vcrd[0 * 16 + at], r);
+                CHECK_EQ(vcrd[1 * 16 + at], col);
+                CHECK_EQ(vcrd[2 * 16 + at], 4);
+                CHECK_EQ(vcrd[3 * 16 + at], 2);
+            }
+
+    /* Mixed image+video passes are refused when video compression is active. */
+    RadBatch mix = img;
+    mix.enc = RAD_MM_IMAGE | RAD_MM_VIDEO;
+    RadCtx cm{ .b = &b, .batch = &mix };
+    museglimmer::step(&cm, &mix);
+    CHECK(!cm.step_fail.empty());
+    CHECK(cm.issues.empty());
+
+    /* Invalid compressed-video segment grid fails upfront with zero GPU ops issued. */
+    static const int32_t bad_h[] = { 6, 10 }, bad_w[] = { 4, 4 };
+    RadBatch bad_vid = vid;
+    bad_vid.enc_seg_h = bad_h;
+    bad_vid.enc_seg_w = bad_w;
+    RadCtx cbv{ .b = &b, .batch = &bad_vid };
+    museglimmer::step(&cbv, &bad_vid);
+    CHECK(!cbv.step_fail.empty());
+    CHECK(cbv.issues.empty());
+
+    /* Fallback metadata key (`processor.video_processor.video_compression_ratio`) and
+     * shape_probe with max_tok < 16 both declare cleanly. */
+    {
+        MetaKV fmk = with_vision(muse_meta());
+        fmk.set("processor.video_processor.video_compression_ratio", "4");
+        RadBuilder fb;
+        RadBuildCtx pctx = muse_ctx(0, 1, 64);
+        pctx.shape_probe = 1;
+        pctx.max_tok = 4;
+        REQUIRE_EQ(museglimmer::declare(&fb, fmk.meta(), &pctx), RAD_OK);
+        CHECK(b_h(fb, "v.vcrd") != 0);
+    }
+
+    /* Int8 vision linears with video_compression_ratio = 4 pass arena lint on video passes. */
+    {
+        const RadEncoding i8 = rad_enc_affine(RAD_I8, RAD_BF16, 1, 128);
+        MetaKV qmk = with_vision(muse_meta());
+        qmk.set("vision_config.hidden_size", "128").set("out_hidden_size", "512")
+           .set("vision_config.num_attention_heads", "8")
+           .set("vision_config.video_compression_ratio", "4");
+        RadBuilder qb;
+        for (int l = 0; l < 4; ++l)
+            for (const char* name : { "qkv", "proj", "fc1", "fc2" })
+                qb.encs.push_back({ "v.blk." + std::to_string(l) + "." + name + ".weight", i8 });
+        for (const char* name : { "v.mlp.fc1.weight", "v.mlp.fc2.weight", "v.proj.weight" })
+            qb.encs.push_back({ name, i8 });
+        RadBuildCtx qctx = muse_ctx(0, 1, 64);
+        REQUIRE_EQ(museglimmer::declare(&qb, qmk.meta(), &qctx), RAD_OK);
+        RadCtx qv{ .b = &qb, .batch = &vid };
+        qv.rank = 0; qv.world = 1;
+        museglimmer::step(&qv, &vid);
+        CHECK_LINT(qb, &qv);
+        CHECK(qv.step_fail.empty());
+        CHECK_EQ(qv.issues.back().n, 4);
+    }
+
+    /* Unsupported / non-square video_compression_ratio values are refused consistently with
+     * VisionConfig::from_meta (`RAD_E_INVAL` for non-squares, `RAD_E_UNSUPPORTED` for >4). */
+    for (const auto& bad : std::vector<std::pair<const char*, int>>{
+             { "0", RAD_E_INVAL }, { "2", RAD_E_INVAL }, { "9", RAD_E_UNSUPPORTED },
+             { "4294967300", RAD_E_INVAL }, { "9223372036854775807", RAD_E_INVAL } }) {
+        MetaKV bmk = with_vision(muse_meta());
+        bmk.set("vision_config.video_compression_ratio", bad.first);
+        RadBuilder bb;
+        CHECK_EQ(museglimmer::declare(&bb, bmk.meta(), &ctx), bad.second);
+    }
+}
+
 /* A prefill chunk whose tokens 1..4 are a picture's rows: the trunk scatters them over the lookup
  * before the embedding's reduction, so the reduction counts each row once. */
 TEST(a_museglimmer_step_with_a_picture_scatters_its_rows_before_the_reduction) {
@@ -1599,18 +1744,98 @@ TEST(museglimmer_ct_serves_an_iq8r_trunk) {
             CHECK_EQ((int64_t)lg->w[0], w_h(b, "output.weight"));
             CHECK_EQ(find_w(b, "blk.0.attn_norm.weight")->d.dtype, (uint32_t)RAD_F32);
 
-            /* Decode and a 200-row prefill issue every producer and GEMM once a layer. */
+            /* Decode and a 200-row prefill issue every producer and GEMM once a layer.
+             * At world 2, the 15 internal sandwich junctions fuse into
+             * ar_rmsnorm_post_had_quant_i8g (leaving layer 0's pre-norm and the embed/last ARs). */
             for (int pass = 0; pass < 2; ++pass) {
                 auto k = pass == 0 ? kit(b, { 1, 1, 1, 1 }, {}) : kit(b, {}, { 200 });
                 auto v = step_checked(b, k.get(), rank, world);
                 const std::vector<std::string> is = issued_ops(b, *v[0]);
-                CHECK_EQ(count_issued(is, "rmsnorm_had_quant_i8g"), 16);
+                const int fused = world == 2 ? 15 : 0;
+                CHECK_EQ(count_issued(is, "ar_rmsnorm_post_had_quant_i8g"), fused);
+                CHECK_EQ(count_issued(is, "rmsnorm_had_quant_i8g"), 16 - fused);
                 CHECK_EQ(count_issued(is, "gated_had_quant_i8g"), 8);
                 CHECK_EQ(count_issued(is, "had_quant_act_i8g"), 8);
-                CHECK_EQ(count_issued(is, "gemm_nt_q"), 56);
-                CHECK_EQ(count_issued(is, "all_reduce"), world > 1 ? 1 + 16 : 0);
+                CHECK_EQ(count_issued(is, "gemm_nt_q"), pass == 0 ? 24 : 56);
+                CHECK_EQ(count_issued(is, "gemm_nt_q_multi"), pass == 0 ? 8 : 0);
+                CHECK_EQ(count_issued(is, "all_reduce"), world > 1 ? 1 + 16 - fused : 0);
             }
         }
+}
+
+TEST(museglimmer_ct_iq8r_fuses_sandwich_junctions) {
+    /* World 2 with distinct eps (1e-5) and post_eps (1e-8), wadd 1.0, group 256, exact wire,
+     * and out_bf16 omitted (4 writes: x, res, q8, s8). */
+    RadBuilder b;
+    b.encs = muse_iq8r_encs();
+    RadBuildCtx ctx = muse_ctx(0, 2);
+    REQUIRE_EQ(museglimmer_ct::declare(&b, muse_meta_iq8r().meta(), &ctx), RAD_OK);
+    const museglimmer_ct::Model& m = museglimmer_ct::g_model[rad_build_slot(&ctx)];
+    CHECK(m.fuse_junc);
+    CHECK_EQ(count_op(b, "ar_rmsnorm_post_had_quant_i8g"), 15);
+    for (const RecOp& o : b.ops) {
+        if (o.op != "ar_rmsnorm_post_had_quant_i8g") continue;
+        CHECK_EQ(pint(&o, "n"), 256);
+        CHECK_EQ(pint(&o, "group"), 256);
+        CHECK_EQ(pint(&o, "world_size"), 2);
+        CHECK_EQ(pint(&o, "wire"), 0);
+        CHECK(near(pflt(&o, "wadd"), 1.0, 1e-12));
+        CHECK(near(pflt(&o, "eps"), 1e-5, 1e-9));
+        CHECK(near(pflt(&o, "post_eps"), 1e-8, 1e-12));
+        CHECK_EQ(o.reads.size(), (size_t)2);
+        CHECK_EQ(o.writes.size(), (size_t)4);
+        CHECK_EQ(o.w.size(), (size_t)2);
+    }
+
+    /* Undeclared ar_rmsnorm_post_had_quant_i8g falls back cleanly to unfused ops. */
+    RadBuilder bf;
+    bf.undeclared = { "ar_rmsnorm_post_had_quant_i8g" };
+    bf.encs = muse_iq8r_encs();
+    RadBuildCtx ctxf = muse_ctx(0, 2);
+    REQUIRE_EQ(museglimmer_ct::declare(&bf, muse_meta_iq8r().meta(), &ctxf), RAD_OK);
+    CHECK(!museglimmer_ct::g_model[rad_build_slot(&ctxf)].fuse_junc);
+    CHECK_EQ(count_op(bf, "ar_rmsnorm_post_had_quant_i8g"), 0);
+    auto kf = kit(bf, { 1, 1, 1, 1 }, {});
+    auto vf = step_checked(bf, kf.get(), 0, 2);
+    const std::vector<std::string> isf = issued_ops(bf, *vf[0]);
+    CHECK_EQ(count_issued(isf, "rmsnorm_had_quant_i8g"), 16);
+    CHECK_EQ(count_issued(isf, "all_reduce"), 17);
+
+    /* World 4 fuses decode/verify heights (<= 32) and falls back to unfused above 32. */
+    MetaKV mk4 = muse_meta_iq8r();
+    RadModelMeta mm4 = *mk4.meta();
+    mm4.n_head = 128; mm4.n_head_kv = 8; mm4.n_ff = 19968;
+    mk4 = MetaKV(mm4);
+    set_layer_sched(mk4);
+    RadBuilder b4;
+    b4.encs = muse_iq8r_encs();
+    RadBuildCtx ctx4 = muse_ctx(0, 4);
+    REQUIRE_EQ(museglimmer_ct::declare(&b4, mk4.meta(), &ctx4), RAD_OK);
+    CHECK(museglimmer_ct::g_model[rad_build_slot(&ctx4)].fuse_junc);
+    auto k4_dec = kit(b4, {}, { 16 });
+    auto v4_dec = step_checked(b4, k4_dec.get(), 0, 4);
+    const std::vector<std::string> is4d = issued_ops(b4, *v4_dec[0]);
+    CHECK_EQ(count_issued(is4d, "ar_rmsnorm_post_had_quant_i8g"), 15);
+    CHECK_EQ(count_issued(is4d, "all_reduce"), 2);
+    /* Verify last layer's j_am uses sp=2 (full residual for unfused op_fadd/final_norm) while
+     * earlier untappable layers use sp=1. */
+    const museglimmer_ct::Model& m4 = museglimmer_ct::g_model[rad_build_slot(&ctx4)];
+    REQUIRE(m4.layers.back().j_am.op_sp != 0);
+    REQUIRE(m4.layers.front().j_am.op_sp != 0);
+    auto op_by_h = [](const RadBuilder& rb, rad_op h) -> const RecOp* {
+        return (h >= 1 && (size_t)h <= rb.ops.size()) ? &rb.ops[(size_t)h - 1] : nullptr;
+    };
+    const RecOp* last_sp = op_by_h(b4, m4.layers.back().j_am.op_sp);
+    const RecOp* first_sp = op_by_h(b4, m4.layers.front().j_am.op_sp);
+    REQUIRE(last_sp != nullptr && first_sp != nullptr);
+    CHECK_EQ(pint(last_sp, "sp"), 2);
+    CHECK_EQ(pint(first_sp, "sp"), 1);
+    auto k4_pre = kit(b4, {}, { 200 });
+    auto v4_pre = step_checked(b4, k4_pre.get(), 0, 4);
+    const std::vector<std::string> is4p = issued_ops(b4, *v4_pre[0]);
+    CHECK_EQ(count_issued(is4p, "ar_rmsnorm_post_had_quant_i8g"), 0);
+    CHECK_EQ(count_issued(is4p, "rmsnorm_had_quant_i8g"), 16);
+    CHECK_EQ(count_issued(is4p, "all_reduce"), 17);
 }
 
 /* Where no loaded library declares the rotating norm or the rotating gated product (the CPU
@@ -1698,6 +1923,66 @@ TEST(museglimmer_ct_refuses_a_mixed_or_malformed_iq8r_trunk) {
         CHECK_EQ(declare_rc(muse_linears(bad), mk.meta()), RAD_E_DTYPE);
     }
     CHECK_EQ(declare_rc(muse_iq8r_encs(), muse_meta_quant().meta()), RAD_E_UNSUPPORTED);
+}
+
+/* When the even TP share of n_ff cuts IQ8R's 256-column group (e.g. Muse Glimmer 1.5's 19968 =
+ * 78 * 256 at TP4 gives 4992 = 19.5 * 256), the FFN splits by whole 256-column blocks instead:
+ * ranks 0,1 take 20 blocks (5120) and ranks 2,3 take 19 blocks (4864), partitioning n_ff_all
+ * without overlap or gap. If n_ff_all itself is not a multiple of 256, declare still refuses. */
+TEST(museglimmer_ct_iq8r_splits_uneven_ffn_on_block_boundaries) {
+    MetaKV mk = muse_meta_iq8r();
+    RadModelMeta mm = *mk.meta();
+    mm.n_head = 128;      /* 128 * 8 = 1024; 256 per rank at TP4 */
+    mm.n_head_kv = 8;     /* 2 KV heads * 8 = 16 rows per rank at TP4 */
+    mm.n_ff = 19968;      /* 78 * 256: even TP4 is 4992 (not divisible by 256) */
+    mk = MetaKV(mm);
+    set_layer_sched(mk);
+
+    const int world = 4;
+    const int64_t want_lo[4] = { 0, 5120, 10240, 15104 };
+    const int64_t want_hi[4] = { 5120, 10240, 15104, 19968 };
+    int64_t covered = 0;
+
+    for (int rank = 0; rank < world; ++rank) {
+        RadBuilder b;
+        b.encs = muse_iq8r_encs();
+        RadBuildCtx ctx = muse_ctx(rank, world);
+        REQUIRE_EQ(museglimmer_ct::declare(&b, mk.meta(), &ctx), RAD_OK);
+
+        const int64_t width = want_hi[rank] - want_lo[rank];
+        const museglimmer_ct::Model& m = museglimmer_ct::g_model[rad_build_slot(&ctx)];
+        CHECK_EQ(m.g.n_ff, width);
+        CHECK_EQ(m.g.n_ff % 256, 0);
+        CHECK_EQ(find_b(b, "gate_up")->d.shape[1], 2 * width);
+        CHECK_EQ(find_b(b, "ffn")->d.shape[1], width);
+        CHECK_EQ(find_b(b, "ffn.s8")->d.shape[1], width / 256);
+
+        const RecWeight* guw = find_w(b, "blk.0.ffn_gate_up.weight");
+        const RecWeight* dnw = find_w(b, "blk.0.ffn_down.weight");
+        REQUIRE(guw != nullptr);
+        REQUIRE(dnw != nullptr);
+        CHECK_EQ(guw->d.shape[0], 2 * width);
+        CHECK_EQ(guw->d.row_parts[0], width);
+        CHECK_EQ(guw->d.row_parts[1], width);
+        CHECK_EQ(guw->span_lo, want_lo[rank]);
+        CHECK_EQ(guw->span_hi, want_hi[rank]);
+        CHECK_EQ(dnw->d.shape[1], width);
+        CHECK_EQ(dnw->span_lo, want_lo[rank]);
+        CHECK_EQ(dnw->span_hi, want_hi[rank]);
+
+        CHECK_EQ(want_lo[rank], covered);
+        covered = want_hi[rank];
+    }
+    CHECK_EQ(covered, 19968);
+
+    /* When n_ff_all itself is not divisible by rot_group (256), declare still refuses. */
+    MetaKV bad = mk;
+    bad.m.n_ff = 19968 - 128; /* 19840: divisible by 4 (4960), not by 256 */
+    RadBuilder b_bad;
+    b_bad.encs = muse_iq8r_encs();
+    RadBuildCtx ctx_bad = muse_ctx(0, world);
+    CHECK_EQ(stderr_of_rc([&] { return museglimmer_ct::declare(&b_bad, bad.meta(), &ctx_bad); }),
+             RAD_E_UNSUPPORTED);
 }
 
 /* ==================================================================== 6. the DFlash drafter */
