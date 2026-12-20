@@ -350,6 +350,127 @@ class IsaGateTest(unittest.TestCase):
                                "--clangxx", "/none/clang++", "--out-dir", str(Path(tmp) / "out"), str(src)])
         return rc, None, None, err.getvalue()
 
+    def _run_base_ref_repo(self, base_hip_text, head_hip_text, fake_compile, fake_radisa, base_ref="HEAD~1"):
+        import subprocess
+        with tempfile.TemporaryDirectory() as tmp:
+            repo, out = Path(tmp) / "repo", Path(tmp) / "out"
+            repo.mkdir()
+            def git(*a):
+                subprocess.run(["git", *a], cwd=str(repo), check=True, capture_output=True, text=True)
+            git("init", "-q", "-b", "main")
+            git("config", "user.name", "Test")
+            git("config", "user.email", "test@example.invalid")
+            hip = repo / "lib" / "k.hip"
+            hip.parent.mkdir(parents=True)
+            hip.write_text(base_hip_text)
+            git("add", ".")
+            git("commit", "-qm", "base")
+            if head_hip_text is not None:
+                hip.write_text(head_hip_text)
+                git("add", ".")
+                git("commit", "-qm", "head")
+            md = Path(tmp) / "summary.md"
+            argv = ["isa-gate", "--base-ref", base_ref, "--radiance-dir", str(repo),
+                    "--suite-dir", str(repo), "--clangxx", "/none/clang++",
+                    "--rocm-include", str(repo), "--out-dir", str(out), "--summary-md", str(md),
+                    str(hip)]
+            err = io.StringIO()
+            with patch.object(rpr, "_compile_hip_to_gfx1201_asm", fake_compile), \
+                    patch.object(rpr, "_run_radisa_check", fake_radisa), \
+                    contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(err):
+                rc = rpr.main(argv)
+            return rc, json.loads((out / "radisa_pr_report.json").read_text()), md.read_text(), err.getvalue()
+
+    def test_base_ref_never_waives_compile_failure_on_both_refs(self):
+        def bad_compile(hip_path, out_asm, **_kw):
+            return False, "fatal error: missing hip_runtime.h", ["clang++", str(hip_path)]
+        def unused_radisa(**_kw):
+            raise AssertionError("radisa should not run when compile failed")
+        rc, rep, md, _ = self._run_base_ref_repo("// base\n", "// head\n", bad_compile, unused_radisa)
+        self.assertEqual(rc, 1)
+        self.assertEqual(rep["status"], "FAIL")
+        self.assertEqual(rep["units_compiled"], 0)
+        self.assertEqual(rep["kernels_checked"], 0)
+        self.assertEqual(rep["pre_existing_failures"], [])
+        self.assertTrue(any("compilation failed" in m for m in rep["failures"]))
+        self.assertIn("0/1", md)
+
+    def test_base_ref_never_waives_radisa_parse_error_on_both_refs(self):
+        def ok_compile(hip_path, out_asm, **_kw):
+            out_asm.parent.mkdir(parents=True, exist_ok=True)
+            out_asm.write_text(self.kernel_s)
+            return True, "", ["clang++", "-S", "--cuda-device-only", "-o", str(out_asm), str(hip_path)]
+        def broken_radisa(asm_path, **_kw):
+            return 2, {"schema": "radisa-check-v1", "status": "FAIL",
+                       "findings": [{"rule": "RADISA_PARSE", "severity": "error", "message": "crash"}],
+                       "kernels": []}, "crash"
+        rc, rep, _, _ = self._run_base_ref_repo("// base\n", "// head\n", ok_compile, broken_radisa)
+        self.assertEqual(rc, 1)
+        self.assertEqual(rep["status"], "FAIL")
+        self.assertEqual(rep["pre_existing_failures"], [])
+        self.assertTrue(any("RADISA_PARSE" in m for m in rep["failures"]))
+
+    def test_base_ref_blocks_worsened_spill_and_waives_equal_spill(self):
+        def ok_compile(hip_path, out_asm, **_kw):
+            out_asm.parent.mkdir(parents=True, exist_ok=True)
+            is_head = "HEAD_MARK" in Path(hip_path).read_text()
+            out_asm.write_text(self.kernel_s + ("\n; HEAD_MARK\n" if is_head else "\n; BASE_MARK\n"))
+            return True, "", ["clang++", "-S", "--cuda-device-only", "-o", str(out_asm), str(hip_path)]
+        # Worsened spill: base 4B/1 -> head 256B/64 must FAIL.
+        def worse_radisa(asm_path, **_kw):
+            is_head = "HEAD_MARK" in Path(asm_path).read_text()
+            meta = dict(FULL_META, **{".private_segment_fixed_size": 256 if is_head else 4,
+                                      ".vgpr_spill_count": 64 if is_head else 1})
+            return 0, report(kernel_rep(meta)), ""
+        rc, rep, _, _ = self._run_base_ref_repo("// BASE_MARK\n", "// HEAD_MARK\n", ok_compile, worse_radisa)
+        self.assertEqual(rc, 1)
+        self.assertEqual(rep["status"], "FAIL")
+        self.assertEqual(rep["pre_existing_failures"], [])
+        # Equal spill: base 4B/1 -> head 4B/1 is waived as pre-existing.
+        def equal_radisa(asm_path, **_kw):
+            meta = dict(FULL_META, **{".private_segment_fixed_size": 4, ".vgpr_spill_count": 1})
+            return 0, report(kernel_rep(meta)), ""
+        rc2, rep2, _, _ = self._run_base_ref_repo("// BASE_MARK\n", "// HEAD_MARK\n", ok_compile, equal_radisa)
+        self.assertEqual(rc2, 0, rep2["failures"])
+        self.assertEqual(len(rep2["pre_existing_failures"]), 1)
+
+    def test_base_ref_same_commit_as_head_refuses_self_waiver(self):
+        def ok_compile(hip_path, out_asm, **_kw):
+            out_asm.parent.mkdir(parents=True, exist_ok=True)
+            out_asm.write_text(self.kernel_s)
+            return True, "", ["clang++", "-S", "--cuda-device-only", "-o", str(out_asm), str(hip_path)]
+        def spill_radisa(asm_path, **_kw):
+            meta = dict(FULL_META, **{".private_segment_fixed_size": 16, ".vgpr_spill_count": 2})
+            return 0, report(kernel_rep(meta)), ""
+        rc, rep, _, err = self._run_base_ref_repo("// same\n", None, ok_compile, spill_radisa, base_ref="HEAD")
+        self.assertEqual(rc, 1)
+        self.assertEqual(rep["status"], "FAIL")
+        self.assertIn("refusing self-waiver", err)
+
+    def test_same_stem_units_in_different_dirs_do_not_collide_on_asm_path(self):
+        seen_asm = []
+        with tempfile.TemporaryDirectory() as tmp:
+            src, out = Path(tmp) / "src", Path(tmp) / "out"
+            for rel in ("a/foo.hip", "b/foo.hip"):
+                p = src / rel
+                p.parent.mkdir(parents=True, exist_ok=True)
+                p.write_text(f"// {rel}\n")
+            def fake_compile(hip_path, out_asm, **_kw):
+                seen_asm.append(out_asm.name)
+                out_asm.parent.mkdir(parents=True, exist_ok=True)
+                out_asm.write_text(self.kernel_s)
+                return True, "", ["clang++", "-S", "--cuda-device-only", "-o", str(out_asm), str(hip_path)]
+            def fake_radisa(asm_path, **_kw):
+                return 0, report(kernel_rep()), ""
+            with patch.object(rpr, "_compile_hip_to_gfx1201_asm", fake_compile), \
+                    patch.object(rpr, "_run_radisa_check", fake_radisa), \
+                    contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(io.StringIO()):
+                rc = rpr.main(["isa-gate", "--radiance-dir", str(src), "--suite-dir", str(src),
+                               "--clangxx", "/none/clang++", "--rocm-include", str(src),
+                               "--out-dir", str(out), str(src / "a/foo.hip"), str(src / "b/foo.hip")])
+            self.assertEqual(rc, 0)
+            self.assertEqual(len(set(seen_asm)), 2, seen_asm)
+
 
 if __name__ == "__main__":
     unittest.main()

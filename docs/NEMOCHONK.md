@@ -16,7 +16,7 @@ Ready-to-run YAML server presets validated with `radiance --check` are included 
 
 - [`configs/tp4-nemochonk-nano-allvram.yaml`](../configs/tp4-nemochonk-nano-allvram.yaml) (4x 32 GB VRAM, `all_vram`, `131K` ctx, `spec=4`)
 - [`configs/tp4-nemochonk-flash-256gib.yaml`](../configs/tp4-nemochonk-flash-256gib.yaml) (4x 32 GB VRAM + 256 GiB RAM, `262K` ctx, `16` seqs, `spec=3`)
-- [`configs/tp4-nemochonk-flash-1m-8lane-256gib.yaml`](../configs/tp4-nemochonk-flash-1m-8lane-256gib.yaml) (4x 32 GB VRAM + 256 GiB RAM, `1M` ctx, `8` concurrent lanes via `--kv-streaming on`, `spec=3`)
+- [`configs/tp4-nemochonk-flash-1m-8lane-256gib.yaml`](../configs/tp4-nemochonk-flash-1m-8lane-256gib.yaml) (4x 32 GB VRAM + 256 GiB RAM, `1M` max-model-len, `8` lanes, `kv-streaming: off` while SDSA sparse-KV streaming is unsupported, `spec=3`)
 - [`configs/tp4-nemochonk-flash-128gib.yaml`](../configs/tp4-nemochonk-flash-128gib.yaml) (4x 32 GB VRAM + 128 GiB RAM, `131K` ctx, `8` seqs, `spec=3`)
 
 Edit the `model:` and `draft-vocab:` paths in the preset before starting, then check and serve:

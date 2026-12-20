@@ -734,7 +734,6 @@ int Planner::assign_layer_offload(Plan* p) {
  * staging -- leaves the policy off. */
 static void fast_adapt(const PlannerInput& in, Plan* p, std::vector<int64_t>* caps) {
     if (!in.config || !in.config->expert_fast_adapt) return;
-    const Config& cfg = *in.config;
     const auto& m = in.program->meta;
     if (!p->dynamic || m.n_layers <= 0 || m.n_expert <= 0 || m.n_expert_used <= 0) {
         RAD_INFO("placement: --expert-fast-adapt left off (%s)",

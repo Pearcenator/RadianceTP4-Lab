@@ -2898,6 +2898,7 @@ int Mover::balance_arena(ByteArena& ar, HeatEngine* heat, bool* touched) {
         }
     }
     if (drained) { *touched = true; return RAD_OK; }
+    if (reclaim_cooldown_ > 0) return RAD_OK;
 
     /* 5. Fast unified fill: promote globally hottest off-card units across BOTH classes into
      * surplus middle buffer AND free covered lent strips (above reserve) in ONE balance() call.
@@ -2980,6 +2981,7 @@ int Mover::balance_arena(ByteArena& ar, HeatEngine* heat, bool* touched) {
 int Mover::balance(HeatEngine* heat) {
     if (!plan_ || !plan_->dynamic) return RAD_OK;
     bool touched = false;
+    const bool allow_fill = reclaim_cooldown_ <= 0;
 
     for (ByteArena* ar : arenas())
         RAD_TRY(balance_arena(*ar, heat, &touched));
@@ -3108,11 +3110,15 @@ int Mover::balance(HeatEngine* heat) {
          * trying to hand back. */
         if (drained) { touched = true; continue; }
 
-        /* ---- Then fill every free slot past the working reserve and the turnover slots. */
-        const int64_t room = cp.slab.n_free() - cp.n_work - turn;
-        RAD_TRY(fill(c, room, heat));
-        if (room > 0) touched = true;
+        /* ---- Then fill every free slot past the working reserve and the turnover slots, unless
+         * a recent loan recall is still in cooldown. */
+        if (allow_fill) {
+            const int64_t room = cp.slab.n_free() - cp.n_work - turn;
+            RAD_TRY(fill(c, room, heat));
+            if (room > 0) touched = true;
+        }
     }
+    if (reclaim_cooldown_ > 0) --reclaim_cooldown_;
     if (!touched) return flush_moves();
     count_flex();
     return flush_moves();
@@ -3133,6 +3139,7 @@ int Mover::idle_tick(HeatEngine* heat) {
 int Mover::reclaim(int lender, int64_t amount, HeatEngine* heat) {
     RAD_TRY(set_loan(lender, amount));
     if (loan_held(lender) <= loan_[lender]) return RAD_OK;
+    reclaim_cooldown_ = kLoanFillCooldown;
     if (!compute_ || !mover_) {
         RAD_ERR("mover: a loan cannot be recalled with no compute stream bound; nothing orders "
                 "the kernels that may still read the slots");
