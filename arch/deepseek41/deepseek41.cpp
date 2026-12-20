@@ -472,6 +472,8 @@ struct Model {
     int64_t work = 0, cmax = 0;
     /* --calib-layers, hi exclusive. Both 0: the tap is off. */
     int calib_lo = 0, calib_hi = 0;
+    std::string calib_out;
+    long long calib_tokens = 0;
     /* The indexer scores a step's rows in runs of at most `irows` rows into one [irows, cmax] score
      * plane (index_runs()), at most `iparts` runs a step; `kwords` is index_candidates' keep, a bit
      * a block of the candidate layer's width, i32 words a row (0: the model has no candidates). */
@@ -2499,7 +2501,12 @@ static int layer(RadBuilder* b, Model& m, Layer& L, int l) {
     s.cfg.swiglu_quant = m.swiglu_quant_on ? 1 : 0;
     s.cfg.shared_ungated = 1;
     s.cfg.shared_one_external = m.shared_one != 0;
-    s.cfg.calib = (m.calib_hi > m.calib_lo && l >= m.calib_lo && l < m.calib_hi) ? 1 : 0;
+    s.cfg.calib = (m.calib_hi > m.calib_lo && l >= m.calib_lo && l < m.calib_hi &&
+                   calib_layer_on(l)) ? 1 : 0;
+    if (s.cfg.calib) {
+        s.cfg.calib_out = m.calib_out;
+        s.cfg.calib_rows_target = m.calib_tokens;
+    }
     DS_TRY(shared_iqr_pair(b, m, L, l, s, m.mw, "", g.max_tok));
     if (l == 0 && m.moe_cfg0.probed_layer == 0)
         copy_probed_moe(m.moe_cfg0, &s.cfg);
@@ -2859,7 +2866,12 @@ static int dsp_stage_ops(RadBuilder* b, Model& m, Layer& L, int st_idx) {
     s.cfg.shared_ungated = 1;
     s.cfg.shared_one_external = d.shared_one != 0;
     s.cfg.allow_mxfp4 = 1;
-    s.cfg.calib = (m.calib_hi > m.calib_lo && l >= m.calib_lo && l < m.calib_hi) ? 1 : 0;
+    s.cfg.calib = (m.calib_hi > m.calib_lo && l >= m.calib_lo && l < m.calib_hi &&
+                   calib_layer_on(l)) ? 1 : 0;
+    if (s.cfg.calib) {
+        s.cfg.calib_out = m.calib_out;
+        s.cfg.calib_rows_target = m.calib_tokens;
+    }
     if (!s.cfg.calib && g.world >= 2) {
         std::vector<int> drate((size_t)d.n_expert, 0);
         DS_TRY(MoeQ::rate_groups(b, nm, l, d.n_expert, &drate));
@@ -3632,9 +3644,16 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
                        { m.tmap }, {}, { m.ctok });
     }
     m.layers.resize((size_t)c.n_layer);
-    if (ctx->calib_dir && ctx->calib_dir[0]) {
-        m.calib_lo = ctx->calib_layer_lo;
-        m.calib_hi = ctx->calib_layer_hi > ctx->calib_layer_lo ? ctx->calib_layer_hi : (int)c.n_layer;
+    {
+        const char* cdir = (ctx->calib_dir && ctx->calib_dir[0]) ? ctx->calib_dir : calib_dir();
+        if (cdir && cdir[0]) {
+            m.calib_out = cdir;
+            m.calib_tokens = ctx->calib_tokens;
+            m.calib_lo = ctx->calib_layer_lo;
+            const int total_layers = (int)c.n_layer + (int)gi(meta, "nextn_predict_layers", 0);
+            m.calib_hi = ctx->calib_layer_hi > ctx->calib_layer_lo ? ctx->calib_layer_hi
+                                                                   : total_layers;
+        }
     }
     for (int l = 0; l < c.n_layer; ++l) DS_TRY(layer(b, m, m.layers[(size_t)l], l));
     {
