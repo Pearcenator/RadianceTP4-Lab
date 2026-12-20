@@ -1222,6 +1222,11 @@ private:
 
     /* Each lender's loan in its own measure, and the totals the dashboard reads. */
     int64_t              loan_[kLenders] = {};
+    /* Balance steps to wait before refilling lent slots after a recall actually evicted held
+     * units: prevents alternating prefill/decode chunks from copying gigabytes into temporary
+     * arena/KV loans only to drop them on the next prefill chunk. */
+    static constexpr int kLoanFillCooldown = 8;
+    int                  reclaim_cooldown_ = 0;
     std::atomic<int64_t> flex_used_{0};
     std::atomic<int64_t> flex_offered_{0};
     /* Where the last free record was found. Records free up roughly in the order they were

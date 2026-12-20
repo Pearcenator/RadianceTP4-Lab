@@ -270,16 +270,28 @@ discover_stage2_hip_files() {
   fi
 
   local has_header_change=0
+  local -a changed_headers=()
   if [[ -n "${diff_ref}" ]]; then
-    git -C "${RADIANCE_DIR}" rev-parse --verify "${diff_ref}^{commit}" >/dev/null || return 1
+    git -c safe.directory='*' -C "${RADIANCE_DIR}" rev-parse --verify "${diff_ref}^{commit}" >/dev/null || return 1
     while IFS= read -r rel; do
       [[ -z "${rel}" ]] && continue
-      if [[ "${rel}" =~ ^(libr4d|libgeneric)/.*\.hip$ && -f "${RADIANCE_DIR}/${rel}" ]]; then
+      if [[ "${rel}" =~ ^(libr4d|libgeneric|plugin)/.*\.hip$ && -f "${RADIANCE_DIR}/${rel}" ]]; then
         files+=("${RADIANCE_DIR}/${rel}")
-      elif [[ "${rel}" =~ ^(libr4d|libgeneric|kernelcommon|abi)/.*\.(h|hpp|cuh)$ ]]; then
+      elif [[ "${rel}" =~ ^(libr4d|libgeneric|kernelcommon|abi|plugin)/.*\.(h|hpp|cuh|inc)$ ]]; then
         has_header_change=1
+        changed_headers+=("${rel}")
       fi
     done < <(git -c safe.directory='*' -C "${RADIANCE_DIR}" diff --name-only "${diff_ref}...HEAD")
+  fi
+
+  if [[ ${#changed_headers[@]} -gt 0 ]]; then
+    local hdr base inc_hip
+    for hdr in "${changed_headers[@]}"; do
+      base="$(basename "${hdr}")"
+      while IFS= read -r inc_hip; do
+        [[ -n "${inc_hip}" && -f "${RADIANCE_DIR}/${inc_hip}" ]] && files+=("${RADIANCE_DIR}/${inc_hip}")
+      done < <(git -c safe.directory='*' -C "${RADIANCE_DIR}" grep -l -F -- "${base}" -- 'libr4d/*.hip' 'libgeneric/*.hip' 'plugin/**/*.hip' 2>/dev/null || true)
+    done
   fi
 
   if [[ ${has_header_change} -eq 1 || ${SKIP_IF_UNCHANGED} -eq 0 ]]; then
@@ -356,7 +368,12 @@ EOF
     fi
   fi
   if [[ -n "${diff_ref}" ]]; then
-    extra_args+=(--base-ref "${diff_ref}")
+    local head_sha base_sha
+    head_sha="$(git -c safe.directory='*' -C "${RADIANCE_DIR}" rev-parse --verify HEAD^{commit} 2>/dev/null || true)"
+    base_sha="$(git -c safe.directory='*' -C "${RADIANCE_DIR}" rev-parse --verify "${diff_ref}^{commit}" 2>/dev/null || true)"
+    if [[ -n "${base_sha}" && "${base_sha}" != "${head_sha}" ]]; then
+      extra_args+=(--base-ref "${diff_ref}")
+    fi
   fi
 
   local cc_dir="${OUT_DIR}/stage2_cc"

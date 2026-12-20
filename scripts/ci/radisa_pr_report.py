@@ -522,7 +522,8 @@ def cmd_isa_gate(args: argparse.Namespace) -> int:
 
         def _proc(hip_path: Path) -> Dict[str, Any]:
             rel_unit = str(hip_path.relative_to(root_dir)) if hip_path.is_relative_to(root_dir) else hip_path.name
-            asm_path = asm_out_dir / f"{hip_path.stem}.gfx1201.s"
+            unit_tag = hashlib.sha256(rel_unit.encode("utf-8")).hexdigest()[:8]
+            asm_path = asm_out_dir / f"{hip_path.stem}.{unit_tag}.gfx1201.s"
             ok, err_msg, cmd_used = _compile_hip_to_gfx1201_asm(
                 hip_path=hip_path,
                 out_asm=asm_path,
@@ -532,7 +533,7 @@ def cmd_isa_gate(args: argparse.Namespace) -> int:
                 extra_flags=extra_flags,
             )
             if not ok:
-                return {"unit": rel_unit, "hip_path": hip_path, "compile_ok": False, "error": err_msg, "cmd": cmd_used}
+                return {"unit": rel_unit, "unit_tag": unit_tag, "hip_path": hip_path, "compile_ok": False, "error": err_msg, "cmd": cmd_used}
             asm_stats = _parse_asm_per_kernel_stats(asm_path)
             rc, radisa_rep, radisa_stderr = _run_radisa_check(
                 asm_path=asm_path,
@@ -543,6 +544,7 @@ def cmd_isa_gate(args: argparse.Namespace) -> int:
             )
             return {
                 "unit": rel_unit,
+                "unit_tag": unit_tag,
                 "hip_path": hip_path,
                 "asm_path": asm_path,
                 "compile_ok": True,
@@ -571,7 +573,7 @@ def cmd_isa_gate(args: argparse.Namespace) -> int:
             i = 0
             while i < len(cc_cmd):
                 if cc_cmd[i] == "-o" and i + 1 < len(cc_cmd):
-                    cc_clean.extend(["-c", "-o", str(asm_out_dir / f"{res['hip_path'].stem}.o")])
+                    cc_clean.extend(["-c", "-o", str(asm_out_dir / f"{res['hip_path'].stem}.{res['unit_tag']}.o")])
                     i += 2
                     continue
                 cc_clean.append(cc_cmd[i])
@@ -757,54 +759,108 @@ def cmd_isa_gate(args: argparse.Namespace) -> int:
     waived_cold: List[Dict[str, Any]] = []
     base_label = (args.base_label or "").strip() or base_report_arg
     base_ref = (args.base_ref or "").strip()
+    # Failures that represent broken builds, broken tools, or missing kernel coverage are never
+    # waivable as "pre-existing" under --base-ref.
+    _unwaivable_kinds = frozenset({"compile", "asm-metadata", "no-kernels", "not-audited", "not-in-asm"})
+
+    def _is_unwaivable(kind: str) -> bool:
+        return kind in _unwaivable_kinds or kind.startswith("top:") or kind.startswith("meta:")
+
     if base_report_arg:
         gate_failures, waived_identical, waived_cold = _classify_against_base(
             raw_failures, all_rows, base_rows, unit_results, base_msgs)
     elif raw_failures and base_ref and not re.fullmatch(r"0+", base_ref):
         rev_proc = subprocess.run(
-            ["git", "-c", "safe.directory=*", "-C", str(radiance_dir), "rev-parse", "--verify", base_ref],
+            ["git", "-c", "safe.directory=*", "-C", str(radiance_dir), "rev-parse", "--verify", f"{base_ref}^{{commit}}"],
             capture_output=True, text=True,
         )
-        if rev_proc.returncode == 0:
+        head_proc = subprocess.run(
+            ["git", "-c", "safe.directory=*", "-C", str(radiance_dir), "rev-parse", "--verify", "HEAD^{commit}"],
+            capture_output=True, text=True,
+        )
+        same_commit = (
+            rev_proc.returncode == 0
+            and head_proc.returncode == 0
+            and rev_proc.stdout.strip() == head_proc.stdout.strip()
+        )
+        if same_commit:
+            print(
+                f"[radisa-gate] Note: base_ref '{base_ref}' resolves to HEAD ({head_proc.stdout.strip()[:12]}); "
+                "refusing self-waiver",
+                file=sys.stderr,
+            )
+            gate_failures = [f["msg"] for f in raw_failures]
+        elif rev_proc.returncode == 0:
             import shutil
             import tempfile
             from collections import Counter
 
-            failing_units = sorted({f["unit"] for f in raw_failures})
-            tmp_wt_root = Path(tempfile.mkdtemp(prefix="radisa_base_"))
-            tmp_wt = tmp_wt_root / "wt"
-            base_out = tmp_wt_root / "out"
-            base_out.mkdir(parents=True, exist_ok=True)
+            waivable_units = sorted({f["unit"] for f in raw_failures if not _is_unwaivable(f["key"][2])})
             base_counts: Counter = Counter()
-            try:
-                wt_add = subprocess.run(
-                    ["git", "-c", "safe.directory=*", "-C", str(radiance_dir),
-                     "worktree", "add", "--detach", str(tmp_wt), base_ref],
-                    capture_output=True, text=True,
-                )
-                if wt_add.returncode == 0:
-                    base_files = [tmp_wt / u for u in failing_units if (tmp_wt / u).is_file()]
-                    if base_files:
-                        _, base_failures, _, _ = _audit_units(tmp_wt, base_files, base_out)
-                        base_counts = Counter(bf["key"] for bf in base_failures)
-                else:
-                    print(f"[radisa-gate] Note: could not check base_ref '{base_ref}': {wt_add.stderr.strip()}")
-            finally:
-                subprocess.run(
-                    ["git", "-c", "safe.directory=*", "-C", str(radiance_dir),
-                     "worktree", "remove", "--force", str(tmp_wt)],
-                    capture_output=True, text=True,
-                )
-                shutil.rmtree(tmp_wt_root, ignore_errors=True)
+            base_row_map: Dict[Tuple[str, str], Dict[str, Any]] = {}
+            if waivable_units:
+                tmp_wt_root = Path(tempfile.mkdtemp(prefix="radisa_base_"))
+                tmp_wt = tmp_wt_root / "wt"
+                base_out = tmp_wt_root / "out"
+                base_out.mkdir(parents=True, exist_ok=True)
+                try:
+                    wt_add = subprocess.run(
+                        ["git", "-c", "safe.directory=*", "-C", str(radiance_dir),
+                         "worktree", "add", "--detach", str(tmp_wt), base_ref],
+                        capture_output=True, text=True,
+                    )
+                    if wt_add.returncode == 0:
+                        base_files = [tmp_wt / u for u in waivable_units if (tmp_wt / u).is_file()]
+                        if base_files:
+                            b_rows, base_failures, _, _ = _audit_units(tmp_wt, base_files, base_out)
+                            base_counts = Counter(
+                                bf["key"] for bf in base_failures if not _is_unwaivable(bf["key"][2])
+                            )
+                            base_row_map = {
+                                (r["unit"], r["kernel_full"]): r
+                                for r in b_rows
+                                if not r.get("host_only")
+                            }
+                    else:
+                        print(f"[radisa-gate] Note: could not check base_ref '{base_ref}': {wt_add.stderr.strip()}")
+                finally:
+                    subprocess.run(
+                        ["git", "-c", "safe.directory=*", "-C", str(radiance_dir),
+                         "worktree", "remove", "--force", str(tmp_wt)],
+                        capture_output=True, text=True,
+                    )
+                    shutil.rmtree(tmp_wt_root, ignore_errors=True)
 
+            cand_row_map = {
+                (r["unit"], r["kernel_full"]): r
+                for r in all_rows
+                if not r.get("host_only")
+            }
             seen_counts: Counter = Counter()
             for f in raw_failures:
                 key = f["key"]
-                seen_counts[key] += 1
-                if base_counts.get(key, 0) >= seen_counts[key]:
-                    pre_existing_failures.append(f["msg"])
-                else:
+                unit, kname, kind = key
+                if _is_unwaivable(kind):
                     gate_failures.append(f["msg"])
+                    continue
+                seen_counts[key] += 1
+                if base_counts.get(key, 0) < seen_counts[key]:
+                    gate_failures.append(f["msg"])
+                    continue
+                if kind == "spill":
+                    c_row = cand_row_map.get((unit, kname))
+                    b_row = base_row_map.get((unit, kname))
+                    cp = c_row.get("private_bytes") if c_row else None
+                    cv = c_row.get("vgpr_spills") if c_row else None
+                    bp = b_row.get("private_bytes") if b_row else None
+                    bv = b_row.get("vgpr_spills") if b_row else None
+                    if (
+                        cp is None or cv is None or bp is None or bv is None
+                        or cp > bp or cv > bv
+                    ):
+                        gate_failures.append(f["msg"])
+                        continue
+                pre_existing_failures.append(f["msg"])
         else:
             gate_failures = [f["msg"] for f in raw_failures]
     else:
@@ -818,12 +874,16 @@ def cmd_isa_gate(args: argparse.Namespace) -> int:
 
     kernel_rows = [r for r in all_rows if not r.get("host_only")]
     host_only_units = [r["unit"] for r in all_rows if r.get("host_only")]
+    units_compiled = sum(1 for r in unit_results if r.get("compile_ok"))
+    if hip_files and not kernel_rows and len(host_only_units) < len(hip_files) and not gate_failures:
+        gate_failures.append("zero kernels audited across non-host-only HIP units")
 
     # Write JSON report
     report_json = {
         "schema": "radisa-pr-gate/2",
         "status": "FAIL" if gate_failures else "PASS",
         "units_checked": len(hip_files),
+        "units_compiled": units_compiled,
         "kernels_checked": len(kernel_rows),
         "host_only_units": host_only_units,
         "failures": gate_failures,
@@ -843,7 +903,7 @@ def cmd_isa_gate(args: argparse.Namespace) -> int:
     md_lines = [
         "### GFX1201 (`radisa`) Static ISA Gate",
         "",
-        f"- **Units compiled on CPU (`--offload-arch=gfx1201`):** {len(hip_files)}",
+        f"- **Units compiled on CPU (`--offload-arch=gfx1201`):** {units_compiled}/{len(hip_files)}",
         f"- **Kernels audited:** {len(kernel_rows)}",
         f"- **Host-only units (0 kernels):** {len(host_only_units)}",
         f"- **Gate Verdict:** **{'FAIL' if gate_failures else 'PASS'}** ({len(gate_failures)} failure(s))",
