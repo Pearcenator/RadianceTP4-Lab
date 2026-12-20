@@ -1,3 +1,19 @@
+# RadianceTP4-Lab (Unofficial 4x R9700 TP4 Fork)
+
+> **Personal lab fork** of [StillDeadcode/radiance](https://codeberg.org/StillDeadcode/radiance) — **not** an official Radiance repository.
+> All changes here are built for a **4x AMD Radeon AI PRO R9700 (128 GiB VRAM, `gfx1201`)** TP4 fleet with the goal of upstreaming clean improvements back into main Radiance, and rebasing onto each new upstream Radiance release (currently **v2.11.0**, `127f1647`, **ABI 52**).
+
+### Active Production Fleet & TP4 Configs
+
+- **DeepSeek-V4.1-Flash** (`IQR-V4`, [HF container](https://huggingface.co/Pearcenator/DeepSeek-V4.1-Flash-1214-YOCO-RCO-IQR-V4-RAD)): [`configs/tp4-ds41-256gib.yaml`](configs/tp4-ds41-256gib.yaml) (also `64gib`, `96gib`, `128gib`, `192gib` RAM tiers)
+- **NemoChonk-Flash-422B-A24B-Preview** (`IQ3R-S`, [HF container](https://huggingface.co/Pearcenator/NemoChonk-Flash-422B-IQ3R-S-RAD)): [`configs/tp4-nemochonk-flash-256gib.yaml`](configs/tp4-nemochonk-flash-256gib.yaml), [`configs/tp4-nemochonk-flash-128gib.yaml`](configs/tp4-nemochonk-flash-128gib.yaml), [`configs/tp4-nemochonk-flash-1m-8lane-256gib.yaml`](configs/tp4-nemochonk-flash-1m-8lane-256gib.yaml)
+- **NemoChonk-Nano-95B-A7B-Preview** (`all_vram`, [upstream IQ8R-RTN](https://huggingface.co/StillDeadcode/mistral-5-nano-iq8r-rtn) or [TP4 HF container](https://huggingface.co/Pearcenator/NemoChonk-Nano-95B-IQ8R-Head-TP4-RAD)): [`configs/tp4-nemochonk-nano-allvram.yaml`](configs/tp4-nemochonk-nano-allvram.yaml)
+- **Qwen4-35B-A3B** (stock v2.11.0 `qwen4exp` + DFlash2, [upstream IQ8R-RTN](https://huggingface.co/StillDeadcode/qwen4-35b-a3b-iq8r-rtn)): see [`docs/QWEN4-35B.md`](docs/QWEN4-35B.md)
+
+Full fleet notes, build instructions, ABI/plugin rebuild notes (`RadBatch` 560 to 568 bytes), and rebase policy live in **[`TP4-LAB.md`](TP4-LAB.md)** and **[`docs/NEMOCHONK.md`](docs/NEMOCHONK.md)**. Upstream Radiance documentation follows below.
+
+---
+
 # radiance
 
 An inference server for AMD GPUs written in C++20 and HIP. It serves language and vision-language models, embeddings, rerankers, speech recognition, text-to-speech, music, image, video and 3D generation behind one process and one port.
