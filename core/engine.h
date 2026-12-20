@@ -1096,6 +1096,12 @@ private:
     RadMtpCoupleState* depth_rb_ = nullptr;             /* pinned [rounds, couple_rows_] */
     std::vector<DraftDepthRow> depth_row_;
     std::vector<int32_t>       depth_of_;
+    /* RADIANCE_DS41_DEPTH_NOSYNC=1: lock-free adaptive block cut on coupled block drafters.
+     * Uses each sequence's EMA of the prior completed step's confidence cut (updated in
+     * finish_block_drafter after couple_readback_ has already landed) so issue_ahead never blocks
+     * on rad_event_sync(depth_ev_[0]). */
+    bool                       depth_nosync_ = false;
+    std::unordered_map<uint64_t, double> depth_ema_;
     /* --draft-depth-lawless N on a coupled block drafter: issue_block_drafter cuts each row's
      * verify with draft_depth_block_cut (a row with no law verifies N drafts). 0: off, verify all
      * drafts the block produced. */
