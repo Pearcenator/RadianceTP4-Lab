@@ -144,6 +144,53 @@
       gap: 8px;
     }
 
+    .toolbar-split {
+      display: flex;
+      flex-wrap: wrap;
+      align-items: center;
+      justify-content: space-between;
+      gap: 10px;
+    }
+
+    .seg {
+      display: inline-flex;
+      border: 1px solid var(--border);
+      border-radius: 8px;
+      overflow: hidden;
+      background: var(--surface);
+    }
+    .seg button {
+      font-family: var(--mono);
+      font-size: 0.74rem;
+      font-weight: 600;
+      padding: 5px 10px;
+      border: 0;
+      border-right: 1px solid var(--border);
+      background: transparent;
+      color: var(--muted);
+      cursor: pointer;
+    }
+    .seg button:last-child { border-right: 0; }
+    .seg button:hover { color: var(--text); }
+    .seg button[aria-pressed="true"] {
+      background: var(--chip-active);
+      color: var(--text);
+    }
+    .search-input {
+      font-family: var(--mono);
+      font-size: 0.78rem;
+      padding: 6px 10px;
+      border-radius: 8px;
+      border: 1px solid var(--border);
+      background: var(--bg);
+      color: var(--text);
+      min-width: 220px;
+    }
+    .search-input:focus-visible {
+      outline: 2px solid #58a6ff;
+      outline-offset: 1px;
+    }
+
     .filter-label {
       font-family: var(--mono);
       font-size: 0.72rem;
@@ -520,9 +567,24 @@
       <div class="filter-row" id="modelFilters">
         <span class="filter-label">Models</span>
       </div>
-      <div class="filter-row">
-        <span class="filter-label">Timeline Metric</span>
-        <div class="tabs" id="metricTabs" role="tablist" aria-label="Timeline metric"></div>
+      <div class="toolbar-split">
+        <div class="filter-row">
+          <span class="filter-label">Timeline Metric</span>
+          <div class="tabs" id="metricTabs" role="tablist" aria-label="Timeline metric"></div>
+        </div>
+        <div class="filter-row">
+          <span class="filter-label">View</span>
+          <div class="seg" id="densityToggle" role="group" aria-label="Timeline density">
+            <button type="button" data-density="daily" aria-pressed="true">Daily Best</button>
+            <button type="button" data-density="all" aria-pressed="false">All Runs</button>
+          </div>
+          <div class="seg" id="rangeToggle" role="group" aria-label="Date range">
+            <button type="button" data-range="all" aria-pressed="true">All</button>
+            <button type="button" data-range="14d" aria-pressed="false">14d</button>
+            <button type="button" data-range="7d" aria-pressed="false">7d</button>
+            <button type="button" data-range="48h" aria-pressed="false">48h</button>
+          </div>
+        </div>
       </div>
     </section>
 
@@ -562,7 +624,10 @@
     <section class="panel" aria-label="Run ledger">
       <div class="panel-head">
         <h2>BetterBench Run Ledger</h2>
-        <span class="hint" id="ledgerCount">0 runs</span>
+        <div class="filter-row">
+          <input class="search-input" id="ledgerSearch" type="search" placeholder="Filter version, label, model…" aria-label="Filter ledger runs">
+          <span class="hint" id="ledgerCount">0 runs</span>
+        </div>
       </div>
       <div class="table-wrap">
         <table>
@@ -571,6 +636,7 @@
               <th><button type="button" data-sort="timestamp_utc">Date (Central)</button></th>
               <th><button type="button" data-sort="model_key">Model</button></th>
               <th><button type="button" data-sort="radiance_version">Radiance</button></th>
+              <th><button type="button" data-sort="label">Run / Notes</button></th>
               <th class="num"><button type="button" data-sort="decode">Decode tok/s</button></th>
               <th class="num"><button type="button" data-sort="code">Code</button></th>
               <th class="num"><button type="button" data-sort="reasoning">Reasoning</button></th>
@@ -582,6 +648,7 @@
           <tbody id="ledgerBody"></tbody>
         </table>
       </div>
+      <div id="ledgerMoreWrap" style="margin-top:12px;text-align:center;"></div>
     </section>
 
     <footer>
@@ -610,6 +677,10 @@
       data: null,
       selectedModels: new Set(),
       metricId: "decode",
+      density: "daily",
+      range: "all",
+      search: "",
+      ledgerLimit: 50,
       focusedModel: null,
       detailTab: "decode",
       sortKey: "timestamp_utc",
@@ -647,7 +718,49 @@
     }
 
     function filteredRuns() {
-      return state.data.runs.filter(r => state.selectedModels.has(r.model_key));
+      let runs = state.data.runs.filter(r => state.selectedModels.has(r.model_key));
+      if (state.range !== "all" && runs.length) {
+        const latestMs = Math.max(...state.data.runs.map(r => new Date(r.timestamp_utc).getTime()));
+        const days = state.range === "14d" ? 14 : state.range === "7d" ? 7 : 2;
+        const cutoff = latestMs - days * 86400 * 1000;
+        runs = runs.filter(r => new Date(r.timestamp_utc).getTime() >= cutoff);
+      }
+      return runs;
+    }
+
+    function timelinePoints(runs, m) {
+      const valid = runs
+        .map(r => ({ run: r, val: m.get(r), t: new Date(r.timestamp_utc).getTime() }))
+        .filter(p => p.val != null);
+      if (state.density === "all") return valid;
+
+      // Daily best per model, always preserving explicit milestone/latest runs
+      const byModel = new Map();
+      for (const p of valid) {
+        const key = p.run.model_key;
+        if (!byModel.has(key)) byModel.set(key, []);
+        byModel.get(key).push(p);
+      }
+      const out = [];
+      for (const [, arr] of byModel.entries()) {
+        arr.sort((a, b) => a.t - b.t);
+        const latest = arr[arr.length - 1];
+        const byDay = new Map();
+        for (const p of arr) {
+          const day = p.run.date_cst || p.run.timestamp_utc.slice(0, 10);
+          const cur = byDay.get(day);
+          const better = !cur || (m.higherBetter ? p.val > cur.val : p.val < cur.val);
+          if (better) byDay.set(day, p);
+        }
+        const chosen = new Map();
+        for (const p of byDay.values()) chosen.set(p.run.id, p);
+        if (latest) chosen.set(latest.run.id, latest);
+        for (const p of arr) {
+          if (p.run.milestone) chosen.set(p.run.id, p);
+        }
+        out.push(...chosen.values());
+      }
+      return out;
     }
 
     function latestRunsByModel(runs) {
@@ -776,12 +889,11 @@
 
     function renderTimeline(runs) {
       const m = metricObj();
-      document.getElementById("timelineTitle").textContent = `Performance Over Time · ${m.label}`;
       const shell = document.getElementById("timelineShell");
       const tooltip = document.getElementById("tooltip");
-      const pts = runs
-        .map(r => ({ run: r, val: m.get(r), t: new Date(r.timestamp_utc).getTime() }))
-        .filter(p => p.val != null);
+      const pts = timelinePoints(runs, m);
+      document.getElementById("timelineTitle").textContent =
+        `Performance Over Time · ${m.label} (${state.density === "daily" ? `${pts.length} daily best of ${runs.length} runs` : `${pts.length} runs`})`;
 
       shell.querySelectorAll("svg, .empty").forEach(el => el.remove());
 
@@ -872,10 +984,11 @@
           });
         }
 
+        const ptR = state.density === "all" && series.length > 25 ? 3.5 : 5.5;
         for (const p of series) {
           const cx = sx(p.t), cy = sy(p.val);
           const hit = add("circle", {
-            cx, cy, r: 6, fill: meta.color, stroke: "var(--surface)", "stroke-width": 2,
+            cx, cy, r: ptR, fill: meta.color, stroke: "var(--surface)", "stroke-width": ptR > 4 ? 1.8 : 1,
             style: "cursor:pointer"
           });
           const showTip = () => {
@@ -1038,9 +1151,20 @@
 
     function renderLedger(runs) {
       const tbody = document.getElementById("ledgerBody");
-      document.getElementById("ledgerCount").textContent = `${runs.length} run${runs.length === 1 ? "" : "s"}`;
-      if (!runs.length) {
-        tbody.innerHTML = `<tr><td colspan="9" style="text-align:center;color:var(--muted);padding:24px;">No runs selected.</td></tr>`;
+      const moreWrap = document.getElementById("ledgerMoreWrap");
+      const q = state.search.trim().toLowerCase();
+      const visibleBase = q
+        ? runs.filter(r => {
+            const meta = modelMeta(r.model_key);
+            return `${meta.name} ${r.radiance_version} ${r.label} ${r.date_cst} ${r.notes || ""}`.toLowerCase().includes(q);
+          })
+        : runs;
+
+      document.getElementById("ledgerCount").textContent =
+        `${visibleBase.length} run${visibleBase.length === 1 ? "" : "s"}${q ? ` matching "${state.search.trim()}"` : ""}`;
+      if (!visibleBase.length) {
+        tbody.innerHTML = `<tr><td colspan="10" style="text-align:center;color:var(--muted);padding:24px;">No runs match the current filters.</td></tr>`;
+        moreWrap.innerHTML = "";
         return;
       }
 
@@ -1050,6 +1174,7 @@
           case "timestamp_utc": return r.timestamp_utc;
           case "model_key": return modelMeta(r.model_key).name;
           case "radiance_version": return r.radiance_version || "";
+          case "label": return r.label || "";
           case "decode": return r.decode?.weighted_tps ?? -1;
           case "code": return r.decode?.categories?.code?.decode_tps ?? -1;
           case "reasoning": return r.decode?.categories?.reasoning?.decode_tps ?? -1;
@@ -1064,14 +1189,15 @@
         }
       };
 
-      const sorted = [...runs].sort((a, b) => {
+      const sorted = [...visibleBase].sort((a, b) => {
         const av = valFor(a, state.sortKey), bv = valFor(b, state.sortKey);
         if (av < bv) return -1 * state.sortDir;
         if (av > bv) return 1 * state.sortDir;
         return 0;
       });
 
-      tbody.innerHTML = sorted.map(r => {
+      const shown = sorted.slice(0, state.ledgerLimit);
+      tbody.innerHTML = shown.map(r => {
         const meta = modelMeta(r.model_key);
         const p = priors.get(r.id);
         let deltaHtml = `<span class="delta-flat">baseline</span>`;
@@ -1085,6 +1211,7 @@
             <td class="mono">${esc(fmtDateTimeCST(r.timestamp_utc))}</td>
             <td><span class="dot" style="display:inline-block;width:8px;height:8px;border-radius:50%;background:${esc(meta.color)};margin-right:7px"></span><strong>${esc(meta.name)}</strong></td>
             <td class="mono">${esc(r.radiance_version)}</td>
+            <td class="mono" style="max-width:240px;overflow:hidden;text-overflow:ellipsis;" title="${esc(r.label)}">${esc(r.label)}</td>
             <td class="num"><strong>${r.decode?.weighted_tps != null ? r.decode.weighted_tps.toFixed(1) : "—"}</strong></td>
             <td class="num">${r.decode?.categories?.code?.decode_tps != null ? r.decode.categories.code.decode_tps.toFixed(1) : "—"}</td>
             <td class="num">${r.decode?.categories?.reasoning?.decode_tps != null ? r.decode.categories.reasoning.decode_tps.toFixed(1) : "—"}</td>
@@ -1094,6 +1221,16 @@
           </tr>
         `;
       }).join("");
+
+      if (sorted.length > state.ledgerLimit) {
+        moreWrap.innerHTML = `<button class="btn" id="showAllLedgerBtn" type="button">Show all ${sorted.length} runs (showing ${shown.length})</button>`;
+        document.getElementById("showAllLedgerBtn").addEventListener("click", () => {
+          state.ledgerLimit = sorted.length;
+          renderLedger(runs);
+        });
+      } else {
+        moreWrap.innerHTML = "";
+      }
     }
 
     function renderAll() {
@@ -1128,6 +1265,33 @@
       document.getElementById("detailPrefillBtn").addEventListener("click", () => {
         state.detailTab = "prefill";
         renderDetail(filteredRuns());
+      });
+
+      document.querySelectorAll("#densityToggle button").forEach(btn => {
+        btn.addEventListener("click", () => {
+          state.density = btn.getAttribute("data-density");
+          document.querySelectorAll("#densityToggle button").forEach(b =>
+            b.setAttribute("aria-pressed", String(b === btn))
+          );
+          renderAll();
+        });
+      });
+
+      document.querySelectorAll("#rangeToggle button").forEach(btn => {
+        btn.addEventListener("click", () => {
+          state.range = btn.getAttribute("data-range");
+          state.ledgerLimit = 50;
+          document.querySelectorAll("#rangeToggle button").forEach(b =>
+            b.setAttribute("aria-pressed", String(b === btn))
+          );
+          renderAll();
+        });
+      });
+
+      document.getElementById("ledgerSearch").addEventListener("input", e => {
+        state.search = e.target.value;
+        state.ledgerLimit = 50;
+        renderLedger(filteredRuns());
       });
 
       document.querySelectorAll("th button[data-sort]").forEach(btn => {

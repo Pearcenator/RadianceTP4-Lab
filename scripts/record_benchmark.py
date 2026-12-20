@@ -330,7 +330,10 @@ def save_history(path: Path, hist: dict[str, Any]) -> None:
     hist["updated_utc"] = latest_ts.strftime("%Y-%m-%dT%H:%M:%SZ")
     hist["updated_cst"] = format_central(latest_ts)
     path.parent.mkdir(parents=True, exist_ok=True)
-    path.write_text(json.dumps(hist, indent=2) + "\n")
+    if len(hist["runs"]) > 50:
+        path.write_text(json.dumps(hist, separators=(",", ":")) + "\n")
+    else:
+        path.write_text(json.dumps(hist, indent=2) + "\n")
 
 
 def latest_by_model(hist: dict[str, Any]) -> dict[str, dict[str, Any]]:
