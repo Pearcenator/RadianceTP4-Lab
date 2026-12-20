@@ -752,6 +752,11 @@ struct ReplyFormat::Impl {
     /* Each tag split into its core and the whitespace around it that is optional to match. */
     std::string open_core, open_trail, close_core, close_trail, ns_core, ns_trail, end_core,
                 end_trail, co_core, co_trail, section_open_core, section_close_core;
+    /* Muse-style channel headers: `to=RECIPIENT<|message|>`. When the reasoning and content
+     * openers share a prefix and suffix around recipient names, a reply may open on any
+     * recipient header (`to=NAME<|message|>`), e.g. a tool channel with no reasoning. */
+    bool        open_recipient = false;
+    std::string open_prefix, open_suffix;
     /* What begins a call in content. First the format's own opener: call_open's core, or
      * name_prefix when calls are not wrapped. A wrapped format also takes name_prefix alone,
      * second, since models often write a call without its wrapper; a wrapper written without
@@ -850,6 +855,36 @@ int ReplyFormat::compile(const ChatFormat& f, std::shared_ptr<const ReplyFormat>
         m.text_markers.push_back(m.section_open_core);
         m.section_close_hit = m.text_markers.size();
         m.text_markers.push_back(m.section_close_core);
+    }
+    /* Muse's channels: reasoning_open and content_open are `to=self<|message|>` and
+     * `to=user<|message|>`, sharing `to=` and `<|message|>` around a recipient name. A reply may
+     * open on any recipient (`to=NAME<|message|>`), e.g. a tool call with no reasoning before it. */
+    if (!m.section_open_core.empty() && !m.open_core.empty() && !f.content_open.empty() &&
+        m.open_core.compare(0, 3, "to=") == 0 && f.content_open.compare(0, 3, "to=") == 0) {
+        const std::string& co = f.content_open;
+        const size_t max_pre = std::min(m.open_core.size(), co.size());
+        size_t pre = 0;
+        while (pre < max_pre && m.open_core[pre] == co[pre]) ++pre;
+        size_t suf = 0;
+        while (suf + pre < max_pre &&
+               m.open_core[m.open_core.size() - 1 - suf] == co[co.size() - 1 - suf])
+            ++suf;
+        auto name_slot = [](const std::string& s, size_t a, size_t b) {
+            if (a >= b) return false;
+            for (size_t i = a; i < b; ++i) {
+                const unsigned char c = (unsigned char)s[i];
+                if (!((c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') ||
+                      (c >= '0' && c <= '9') || c == '_' || c == '.' || c == '-'))
+                    return false;
+            }
+            return true;
+        };
+        if (pre >= 3 && suf > 0 && name_slot(m.open_core, pre, m.open_core.size() - suf) &&
+            name_slot(co, pre, co.size() - suf)) {
+            m.open_recipient = true;
+            m.open_prefix = m.open_core.substr(0, pre);
+            m.open_suffix = m.open_core.substr(m.open_core.size() - suf);
+        }
     }
     m.name_end = f.arg_name_suffix + f.arg_value_prefix;
     if (f.typed_tags()) m.name_end_json = f.arg_name_suffix + f.arg_json_value_prefix;
@@ -980,6 +1015,9 @@ struct Tool {
  * one or this long, whichever is longer. */
 constexpr size_t kCloseWs   = 24;
 constexpr size_t kLookName  = 64;
+/* The most bytes held between tool-call sections: whitespace and a channel header
+ * (`<|eom|><|start|>assistant to=NAME<|message|>`). */
+constexpr size_t kFrameHold = 256;
 
 /* DeepSeek-V4.1's unconstrained output has been seen to write DSML tags with the typed argument
  * tags but without the `invoke` prefix on the first call (`<skill_view">`), or with a bare
@@ -1187,7 +1225,7 @@ size_t ReplyParser::hold_bound() const {
     }
     const size_t think_hold_cap = impl_->defer ? (size_t(32) << 10) : 0;
     return F.longest + frame + std::max(term, kFenceOpen.size()) + ValueOut::kHead + 1 +
-           3 * 3 + ValueOut::kScalar + look + think_hold_cap;
+           3 * 3 + ValueOut::kScalar + look + think_hold_cap + kFrameHold;
 }
 
 bool ReplyParser::holds_calls_in_reasoning() const { return impl_->defer; }
@@ -1400,6 +1438,7 @@ enum class St : uint8_t {
     AfterEnd,     /* after call_end: whitespace, then call_close */
     AfterEndLit,  /* call_close */
     AfterCall,    /* after a call: whitespace, dropped */
+    Channel,      /* between closed call sections: drop channel framing */
     RfWs,         /* before the document: whitespace, dropped */
     RfFence,      /* "```json" */
     RfFenceWs,    /* whitespace after the fence, dropped */
@@ -1435,6 +1474,8 @@ struct ReplyStream::Impl {
         content.init(P.terminators.empty() ? nullptr : &P.terms, &P.terminators);
         st = P.pure ? St::Text : St::LeadWs;
         think_hold_on = P.calls && !F.f.reasoning_breaks.empty();
+        seg_on = think_hold_on && !F.section_open_core.empty() &&
+                 F.close_core.rfind("<|eom|><|start|>assistant", 0) == 0;
         harmony_init();
         frame_init();
         if (P.anywhere) {
@@ -1477,12 +1518,24 @@ struct ReplyStream::Impl {
      * section closes. Deferring CallEnd keeps truncation consistent with the one-shot parse. */
     size_t pending_section_call = (size_t)-1;
 
+    /* St::Channel: between a closed call section and the next section, a channel header
+     * (`<|eom|>[<|start|>assistant][ws]to=NAME<|message|>`) and the whitespace around it are
+     * framing, not answer content. Bytes are held while they could still be that header and read
+     * again as content if they are not. */
+    enum class SegSt : uint8_t { Lead, Eom, AfterEom, Start, ToWs, To, Name, Msg };
+    SegSt       seg_st = SegSt::Lead;
+    std::string seg;
+    size_t      seg_pos = 0;
+    bool        seg_name = false, seg_after = false, seg_on = false;
+
     /* delimiter scan */
     uint16_t    ds = 0;
     std::string hold;
     /* literal match */
     std::string lhold;
     size_t      lpos = 0, trail = 0;
+    uint8_t     co_stage = 0;           /* St::ContentOpen: 0 prefix, 1 recipient, 2 suffix */
+    bool        co_named = false;
     /* a call being opened */
     St          origin = St::Text;
     /* `loose`: opened by something the grammar does not open a call with (name_prefix alone, or
@@ -1746,6 +1799,137 @@ struct ReplyStream::Impl {
         content.add(p, n, msg.content);
     }
 
+    /* ------------------------------------------------------- between call sections */
+
+    void segment_begin() {
+        seg.clear();
+        seg_pos = 0;
+        seg_name = seg_after = false;
+        seg_st = SegSt::Lead;
+        st = St::Channel;
+    }
+
+    /* The held bytes are not a channel header: read them again as content. */
+    void segment_release() {
+        const std::string again = std::move(seg);
+        seg.clear();
+        seg_pos = 0;
+        seg_name = seg_after = false;
+        seg_st = SegSt::Lead;
+        st = St::Text;
+        if (!again.empty()) read_again(again);
+    }
+
+    /* One byte in St::Channel. */
+    void segment_byte(char ch) {
+        static const std::string eom = "<|eom|>", start = "<|start|>assistant",
+                                   to = "to=", msg = "<|message|>";
+        const unsigned char c = (unsigned char)ch;
+        switch (seg_st) {
+        case SegSt::Lead:
+            if (is_ws(c)) {
+                if (seg_after) return;   /* framing whitespace after a header */
+                seg.push_back(ch);
+                if (seg.size() > kFrameHold) segment_release();
+                return;
+            }
+            if (ch == '<') {
+                seg.push_back(ch);
+                seg_st = SegSt::Eom;
+                seg_pos = 1;
+                return;
+            }
+            seg.push_back(ch);
+            segment_release();
+            return;
+        case SegSt::Eom:
+            seg.push_back(ch);
+            if (seg_pos < eom.size() && eom[seg_pos] == ch) {
+                if (++seg_pos == eom.size()) { seg_st = SegSt::AfterEom; seg_pos = 0; }
+            } else {
+                segment_release();
+            }
+            return;
+        case SegSt::AfterEom:
+            if (ch == '<') {
+                seg.push_back(ch);
+                seg_st = SegSt::Start;
+                seg_pos = 1;
+            } else if (is_ws(c)) {
+                seg.push_back(ch);
+                seg_st = SegSt::ToWs;
+                seg_pos = 0;
+            } else if (ch == 't') {
+                seg.push_back(ch);
+                seg_st = SegSt::To;
+                seg_pos = 1;
+            } else {
+                seg.push_back(ch);
+                segment_release();
+            }
+            return;
+        case SegSt::Start:
+            seg.push_back(ch);
+            if (seg_pos < start.size() && start[seg_pos] == ch) {
+                if (++seg_pos == start.size()) { seg_st = SegSt::ToWs; seg_pos = 0; }
+            } else {
+                segment_release();
+            }
+            return;
+        case SegSt::ToWs:
+            if (is_ws(c)) {
+                seg.push_back(ch);
+                if (seg.size() > kFrameHold) segment_release();
+            } else if (ch == 't') {
+                seg.push_back(ch);
+                seg_st = SegSt::To;
+                seg_pos = 1;
+            } else {
+                seg.push_back(ch);
+                segment_release();
+            }
+            return;
+        case SegSt::To:
+            seg.push_back(ch);
+            if (seg_pos < to.size() && to[seg_pos] == ch) {
+                if (++seg_pos == to.size()) { seg_st = SegSt::Name; seg_pos = 0; seg_name = false; }
+            } else {
+                segment_release();
+            }
+            return;
+        case SegSt::Name:
+            if (is_name_byte(c)) {
+                seg.push_back(ch);
+                seg_name = true;
+                if (seg.size() > kFrameHold) segment_release();
+            } else if (seg_name && ch == '<') {
+                seg.push_back(ch);
+                seg_st = SegSt::Msg;
+                seg_pos = 1;
+            } else {
+                seg.push_back(ch);
+                segment_release();
+            }
+            return;
+        case SegSt::Msg:
+            seg.push_back(ch);
+            if (seg_pos < msg.size() && msg[seg_pos] == ch) {
+                if (++seg_pos == msg.size()) {
+                    /* The header is framing: drop it and keep watching for another or the next
+                     * section opener. */
+                    seg.clear();
+                    seg_pos = 0;
+                    seg_name = false;
+                    seg_after = true;
+                    seg_st = SegSt::Lead;
+                }
+            } else {
+                segment_release();
+            }
+            return;
+        }
+    }
+
     void args_out(std::string_view s) {
         std::string& a = msg.calls.back().arguments;
         for (char ch : s) {
@@ -1902,6 +2086,9 @@ struct ReplyStream::Impl {
         if (section_active) { lenient(); return; }
         section_active = true;
         section_calls_at_open = calls;
+        /* Whitespace after a section opener before its calls is framing, not content that
+         * follows the calls of the previous section. */
+        post_call = false;
     }
 
     void close_section() {
@@ -2662,9 +2849,55 @@ struct ReplyStream::Impl {
 
         case St::ContentOpen: {
             const unsigned char c = (unsigned char)*p;
-            if (lpos < F.f.content_open.size() && (unsigned char)F.f.content_open[lpos] == c) {
+            if (!F.open_recipient) {
+                if (lpos < F.f.content_open.size() &&
+                    (unsigned char)F.f.content_open[lpos] == c) {
+                    lhold.push_back((char)c);
+                    if (++lpos == F.f.content_open.size()) {
+                        lhold.clear();
+                        answer_opened();
+                        st = after_think();
+                    }
+                    return p + 1;
+                }
+                /* Not the header: what was held is content (or the start of the document). */
+                st = after_think();
+                read_again(lhold);
+                lhold.clear();
+                return p;
+            }
+            const std::string& prefix = F.open_prefix;
+            const std::string& suffix = F.open_suffix;
+            if (co_stage == 0) {
+                if (lpos < prefix.size() && (unsigned char)prefix[lpos] == c) {
+                    lhold.push_back((char)c);
+                    if (++lpos == prefix.size()) {
+                        co_stage = 1;
+                        co_named = false;
+                    }
+                    return p + 1;
+                }
+            } else if (co_stage == 1) {
+                if (is_name_byte(c) && lhold.size() < prefix.size() + kFrameHold) {
+                    lhold.push_back((char)c);
+                    co_named = true;
+                    return p + 1;
+                }
+                if (co_named && !suffix.empty() && (unsigned char)suffix[0] == c) {
+                    lhold.push_back((char)c);
+                    trail = 1;
+                    if (trail == suffix.size()) {
+                        lhold.clear();
+                        answer_opened();
+                        st = after_think();
+                    } else {
+                        co_stage = 2;
+                    }
+                    return p + 1;
+                }
+            } else if (trail < suffix.size() && (unsigned char)suffix[trail] == c) {
                 lhold.push_back((char)c);
-                if (++lpos == F.f.content_open.size()) {
+                if (++trail == suffix.size()) {
                     lhold.clear();
                     answer_opened();
                     st = after_think();
@@ -2828,6 +3061,7 @@ struct ReplyStream::Impl {
                     text_out(marker.data(), marker.size());
                 } else {
                     close_section();
+                    if (seg_on) segment_begin();
                 }
             } else if ((size_t)hit == F.think_open_hit) {
                 /* A reasoning block opens again, later in the reply. */
@@ -3189,6 +3423,11 @@ struct ReplyStream::Impl {
             if (p < e) { post_call = true; ds = 0; hold.clear(); st = St::Text; }
             return p;
 
+        case St::Channel: {
+            segment_byte(*p);
+            return p + 1;
+        }
+
         case St::ObjStart:
             while (p < e && is_ws((unsigned char)*p)) ++p;
             if (p == e) return p;
@@ -3540,6 +3779,9 @@ struct ReplyStream::Impl {
     St after_no_block() {
         if (F.f.content_open.empty()) return after_think();
         lpos = 0;
+        trail = 0;
+        co_stage = 0;
+        co_named = false;
         return St::ContentOpen;
     }
     St after_think() const { return P.opt.response_format ? St::RfWs : St::Text; }
@@ -4052,11 +4294,19 @@ struct ReplyStream::Impl {
             refeed.clear();
             run(again, fed >= again.size() ? fed - again.size() : 0);
         };
+        /* A channel header the reply ended inside is content, as it was read. */
+        auto finish_channel = [&] {
+            if (st != St::Channel) return;
+            segment_release();
+            rerun();
+        };
+        finish_channel();
         /* The reply ended inside an open block with a call opener held: the close never came, so
          * it was a call. */
         if (st == St::ThinkHeld) {
             release_held();
             rerun();
+            finish_channel();
         }
         /* The reply ended while a close was being decided: it was one. */
         while (st == St::ObjQLook) {
@@ -4517,7 +4767,7 @@ ReplyHeld ReplyStream::held() const {
     /* A loose call's first argument name is read into lhold too, and is a tag name: its bytes
      * are in `att` already, counted as structure. */
     const size_t lhold = m.st == St::OpenPeekArg ? 0 : m.lhold.size();
-    h.delimiter = m.hold.size() + lhold + m.val.held() + m.content.held_other() +
+    h.delimiter = m.hold.size() + lhold + m.seg.size() + m.val.held() + m.content.held_other() +
                   (m.msg.reasoning.size() > m.sent_r ? m.msg.reasoning.size() - m.sent_r : 0) +
                   (m.msg.content.size() > m.sent_c ? m.msg.content.size() - m.sent_c : 0) +
                   (m.msg.calls.empty() || m.msg.calls.back().arguments.size() <= m.sent_a
