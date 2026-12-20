@@ -40588,6 +40588,8 @@ static void device_phase(const Plugin& pl) {
             { "attn_decode_h128_gqa16_bf16kv", 128, 16, 4, "bf16", 0, 256 },
             { "attn_decode_h128_gqa16_i8", 128, 16, 8, "i8", 0, 256 },
             { "attn_decode_h128_gqa16_bf16kv", 128, 16, 8, "bf16", 0, 256 },
+            { "attn_decode_h128_gqa16_i8", 128, 16, 16, "i8", 0, 256 },
+            { "attn_decode_h128_gqa16_bf16kv", 128, 16, 16, "bf16", 0, 256 },
         };
         for (const auto& c : kNum) attn_numeric_case(pl, c.nm, c.hd, c.gqa, c.q, c.kv, c.win, c.ctx, c.bs, c.qex);
         /* Rotated int4 and int6 caches at gqa 12 and gqa 6 (4-token pages). */
@@ -40631,6 +40633,7 @@ static void device_phase(const Plugin& pl) {
         static const SplitGeo kSplitG2 = { 2, 4, 16, "r4d_attn_prefill_h256_gqa2" };
         static const SplitGeo kSplitG2Kv2 = { 2, 2, 16, "r4d_attn_prefill_h256_gqa2" };
         static const SplitGeo kSplitH128G8 = { 8, 1, 16, "r4d_attn_prefill_h128_gqa8_bs16", 128 };
+        static const SplitGeo kSplitH128G16 = { 16, 1, 16, "r4d_attn_prefill_h128_gqa16_bs16", 128 };
         static const struct { const SplitGeo* g; const char* row; const char* kv; } split_rows[] = {
             { &kSplitG6, "attn_prefill_h256_gqa6_i8", "i8" },
             { &kSplitG6, "attn_prefill_h256_gqa6_bf16kv", "bf16" },
@@ -40646,6 +40649,8 @@ static void device_phase(const Plugin& pl) {
             { &kSplitG2, "attn_prefill_h256_gqa2_bf16kv", "bf16" },
             { &kSplitH128G8, "attn_prefill_h128_gqa8_i8", "i8" },
             { &kSplitH128G8, "attn_prefill_h128_gqa8_bf16kv", "bf16" },
+            { &kSplitH128G16, "attn_prefill_h128_gqa16_i8", "i8" },
+            { &kSplitH128G16, "attn_prefill_h128_gqa16_bf16kv", "bf16" },
         };
         struct SplitSpec { std::vector<SplitSeq> seqs; int force; bool law; int64_t lead = 0, tail = 0, dmax = 0; };
         const SplitSpec split_specs[] = {
@@ -40661,8 +40666,14 @@ static void device_phase(const Plugin& pl) {
             { { { 53, 12000 } }, 16, true, 8, 0 }, { { { 64, 9000 }, { 11, 8192 } }, 6, true, 3, 0 },
         };
         for (const auto& sr : split_rows) {
-            for (const auto& sp : split_specs)
-                attn_split_case(pl, *sr.g, sr.row, sr.kv, sp.seqs, sp.force, sp.law, sp.lead, sp.tail, sp.dmax);
+            for (const auto& sp : split_specs) {
+                /* At gqa 16 (BQ = 24), 640 rows is 27 query tiles on 32 WGPs: S = 2 does not beat
+                 * S = 1, so the law rightly leaves it unsplit. */
+                const bool expect_split =
+                    sp.law && !(sr.g->gqa == 16 && sp.seqs.size() == 1 && sp.seqs[0].q == 640);
+                attn_split_case(pl, *sr.g, sr.row, sr.kv, sp.seqs, sp.force, expect_split, sp.lead,
+                                sp.tail, sp.dmax);
+            }
             attn_split_scratch_case(pl, *sr.g, sr.row, sr.kv);
             if (!std::strcmp(sr.kv, "bf16")) attn_prefill_rows_case(pl, *sr.g, sr.row);
         }
@@ -40676,6 +40687,7 @@ static void device_phase(const Plugin& pl) {
             { &kSplitG8, "attn_prefill_h256_gqa8_i8", "attn_decode_h256_gqa8_i8", "i8" },
             { &kSplitG4, "attn_prefill_h256_gqa4_i8", "attn_decode_h256_gqa4_i8", "i8" },
             { &kSplitG2Kv2, "attn_prefill_h256_gqa2_i8", "attn_decode_h256_gqa2_i8", "i8" },
+            { &kSplitH128G16, "attn_prefill_h128_gqa16_i8", "attn_decode_h128_gqa16_i8", "i8" },
         };
         for (const auto& mr : mixed_rows)
             for (const auto& c : { std::make_pair(15, 5), std::make_pair(15, 10), std::make_pair(3, 1),
@@ -40687,6 +40699,8 @@ static void device_phase(const Plugin& pl) {
         for (int64_t keys : { 120, 700, 2048 }) {
             attn_verify_bits_case(pl, "attn_decode_h128_gqa16_bf16kv", 16, "bf16", 8, keys);
             attn_verify_bits_case(pl, "attn_decode_h128_gqa16_i8", 16, "i8", 8, keys);
+            attn_verify_bits_case(pl, "attn_decode_h128_gqa16_bf16kv", 16, "bf16", 16, keys);
+            attn_verify_bits_case(pl, "attn_decode_h128_gqa16_i8", 16, "i8", 16, keys);
             attn_verify_bits_case(pl, "attn_decode_h128_gqa8_bf16kv", 8, "bf16", 8, keys);
         }
         attn_verify_sweep(pl, "attn_decode_h128_gqa16_bf16kv", 16, "bf16");

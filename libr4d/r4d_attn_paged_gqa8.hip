@@ -57,6 +57,12 @@ using std::max;
 #ifndef R4D_ATTN_H256
 #define R4D_ATTN_H256 1
 #endif
+/* Prefill KV split on head_dim 128 (r4d_attn_prefill_split.h), off unless the including unit
+ * enables it (gqa 16 at 1 KV head/rank, where a 16-row DFlash2 verify or short prefill chunk
+ * is a single query tile). */
+#ifndef R4D_ATTN_H128_SPLIT
+#define R4D_ATTN_H128_SPLIT 0
+#endif
 /* A unit that instantiates a ratio a second time at another page size tags its entry points
  * (`_bs4`: r4d_rad_attn_decode_h256_gqa4_bs4_bf16), so the two units link side by side. Empty by
  * default: every other unit's names are unchanged. */
@@ -326,7 +332,13 @@ static int g8_decode_launch(const R4DArgs* a, RadStream stream,
     else if (nw == 1) G8_LAUNCH(1, O_V8);
     else if (nw == 2) G8_LAUNCH(2, 0);
     else if (nw == 3) G8_LAUNCH(3, 0);
-    else if constexpr (MAX_ROWS > 64) {
+    else if constexpr (MAX_ROWS > 128) {
+        /* Nine to sixteen waves take sixteen (e.g. DFlash2 block_size=16 at gqa=16); a wave past
+         * the last query row computes a copy of it and stores nothing. */
+        if (nw > 8)      G8_LAUNCH(16, 0);
+        else if (nw > 4) G8_LAUNCH(8, 0);
+        else             G8_LAUNCH(4, 0);
+    } else if constexpr (MAX_ROWS > 64) {
         /* Five to eight waves take eight; a wave past the last query row computes a copy of it and
          * stores nothing. */
         if (nw > 4) G8_LAUNCH(8, 0);
@@ -477,7 +489,6 @@ extern "C" int G8_H128_HOOK(R4D_ATTN_GQA, G8_BLOCK_SIZE, _last_splits)(void) {
 }
 #undef G8_H128_HOOK
 #undef G8_H128_HOOK_
-
 static int64_t g8_prefill_h128_scratch(const RadArgs* a, long long row) {
     return r4d_prefill_scratch(a, 128, row, G8_P_BQ, G8_P_TILE);
 }

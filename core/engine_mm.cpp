@@ -112,7 +112,8 @@ int Engine::run_encodes() {
     }
     if (!first_unencoded) return RAD_OK;
 
-    const bool audio = first_unencoded->kind == mm::Kind::Audio;
+    const mm::Kind pass_kind = first_unencoded->kind;
+    const bool audio = pass_kind == mm::Kind::Audio;
     const RadEncoderDecl& enc = audio ? prog.audio_encoder : prog.encoder;
     const std::string& enc_name = audio ? prog.audio_encoder_name : prog.encoder_name;
     if (enc.modalities == 0) {
@@ -197,7 +198,7 @@ int Engine::run_encodes() {
     for (auto& ip : items) {
         mm::Item& it = *ip;
         if (it.cancelled.load(std::memory_order_acquire) ||
-            it.encoded || (it.kind == mm::Kind::Audio) != audio) continue;
+            it.encoded || it.kind != pass_kind) continue;
         if (it.seg_done == 0 && it.embd.empty() && cache_lookup(it)) {
             ++n_items;
             continue;
