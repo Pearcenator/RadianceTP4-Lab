@@ -1,0 +1,1160 @@
+<!doctype html>
+<html lang="en" data-theme="dark">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>RadianceTP4-Lab · Production Model Benchmarks</title>
+  <meta name="description" content="Interactive BetterBench 0.6.1 decode, prefill, and latency history for Pearcenator/RadianceTP4-Lab on 4x AMD Radeon AI PRO R9700 (gfx1201, 210 W).">
+  <style>
+    :root {
+      --bg: #0d1117;
+      --surface: #161b22;
+      --surface-2: #1c222b;
+      --border: #262c36;
+      --border-strong: #374151;
+      --text: #e6edf3;
+      --muted: #8b949e;
+      --accent: #e5484d;
+      --prefill: #f59e0b;
+      --good: #3fb950;
+      --warn: #f85149;
+      --grid: #21262d;
+      --chip-bg: #161b22;
+      --chip-active: #212836;
+      --shadow: 0 12px 32px rgba(0, 0, 0, 0.35);
+      --sans: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, Helvetica, Arial, sans-serif;
+      --mono: ui-monospace, SFMono-Regular, "SF Mono", Menlo, Consolas, monospace;
+    }
+
+    html[data-theme="light"] {
+      --bg: #f6f8fa;
+      --surface: #ffffff;
+      --surface-2: #f3f4f6;
+      --border: #d0d7de;
+      --border-strong: #9ca3af;
+      --text: #1f2328;
+      --muted: #59636e;
+      --accent: #cf222e;
+      --prefill: #b45309;
+      --good: #1a7f37;
+      --warn: #cf222e;
+      --grid: #eaeef2;
+      --chip-bg: #ffffff;
+      --chip-active: #eef2f7;
+      --shadow: 0 10px 24px rgba(31, 35, 40, 0.12);
+    }
+
+    * { box-sizing: border-box; }
+    body {
+      margin: 0;
+      background: var(--bg);
+      color: var(--text);
+      font-family: var(--sans);
+      line-height: 1.45;
+      -webkit-font-smoothing: antialiased;
+    }
+
+    a { color: #58a6ff; text-decoration: none; }
+    a:hover { text-decoration: underline; }
+    html[data-theme="light"] a { color: #0969da; }
+
+    .wrap {
+      max-width: 1280px;
+      margin: 0 auto;
+      padding: 24px 20px 56px;
+    }
+
+    header {
+      display: flex;
+      flex-wrap: wrap;
+      justify-content: space-between;
+      align-items: flex-start;
+      gap: 16px;
+      padding-bottom: 18px;
+      border-bottom: 1px solid var(--border);
+      margin-bottom: 20px;
+    }
+
+    .brand h1 {
+      margin: 0;
+      font-size: 1.45rem;
+      font-weight: 700;
+      letter-spacing: -0.02em;
+      display: flex;
+      align-items: center;
+      gap: 10px;
+      flex-wrap: wrap;
+    }
+
+    .tag {
+      font-family: var(--mono);
+      font-size: 0.72rem;
+      font-weight: 600;
+      padding: 3px 9px;
+      border-radius: 999px;
+      background: var(--surface);
+      border: 1px solid var(--border);
+      color: var(--muted);
+    }
+
+    .brand p {
+      margin: 6px 0 0;
+      color: var(--muted);
+      font-size: 0.9rem;
+    }
+
+    .header-actions {
+      display: flex;
+      align-items: center;
+      gap: 10px;
+      flex-wrap: wrap;
+    }
+
+    .btn {
+      font-family: var(--sans);
+      font-size: 0.82rem;
+      font-weight: 600;
+      color: var(--text);
+      background: var(--surface);
+      border: 1px solid var(--border);
+      border-radius: 8px;
+      padding: 7px 12px;
+      cursor: pointer;
+      display: inline-flex;
+      align-items: center;
+      gap: 6px;
+    }
+    .btn:hover { border-color: var(--border-strong); background: var(--surface-2); }
+    .btn:focus-visible, .chip:focus-visible, .tab:focus-visible, th button:focus-visible {
+      outline: 2px solid #58a6ff;
+      outline-offset: 2px;
+    }
+
+    .controls {
+      display: flex;
+      flex-direction: column;
+      gap: 12px;
+      margin-bottom: 20px;
+    }
+
+    .filter-row {
+      display: flex;
+      flex-wrap: wrap;
+      align-items: center;
+      gap: 8px;
+    }
+
+    .filter-label {
+      font-family: var(--mono);
+      font-size: 0.72rem;
+      text-transform: uppercase;
+      letter-spacing: 0.06em;
+      color: var(--muted);
+      margin-right: 4px;
+    }
+
+    .chip {
+      display: inline-flex;
+      align-items: center;
+      gap: 7px;
+      font-family: var(--sans);
+      font-size: 0.82rem;
+      font-weight: 500;
+      padding: 5px 11px;
+      border-radius: 999px;
+      border: 1px solid var(--border);
+      background: var(--chip-bg);
+      color: var(--muted);
+      cursor: pointer;
+      transition: border-color 120ms ease, background 120ms ease, color 120ms ease;
+    }
+    .chip:hover { border-color: var(--border-strong); color: var(--text); }
+    .chip[aria-pressed="true"] {
+      background: var(--chip-active);
+      border-color: var(--border-strong);
+      color: var(--text);
+      font-weight: 600;
+    }
+    .chip .dot {
+      width: 8px;
+      height: 8px;
+      border-radius: 50%;
+      flex-shrink: 0;
+    }
+    .chip[aria-pressed="false"] .dot { opacity: 0.35; }
+
+    .tabs {
+      display: flex;
+      flex-wrap: wrap;
+      gap: 6px;
+    }
+    .tab {
+      font-family: var(--mono);
+      font-size: 0.78rem;
+      font-weight: 600;
+      padding: 6px 12px;
+      border-radius: 8px;
+      border: 1px solid var(--border);
+      background: var(--surface);
+      color: var(--muted);
+      cursor: pointer;
+    }
+    .tab:hover { color: var(--text); border-color: var(--border-strong); }
+    .tab[aria-selected="true"] {
+      color: #ffffff;
+      background: var(--accent);
+      border-color: var(--accent);
+    }
+
+    .kpi-grid {
+      display: grid;
+      grid-template-columns: repeat(4, minmax(0, 1fr));
+      gap: 12px;
+      margin-bottom: 18px;
+    }
+
+    .kpi {
+      background: var(--surface);
+      border: 1px solid var(--border);
+      border-radius: 10px;
+      padding: 14px 16px;
+    }
+    .kpi .label {
+      font-family: var(--mono);
+      font-size: 0.71rem;
+      text-transform: uppercase;
+      letter-spacing: 0.06em;
+      color: var(--muted);
+    }
+    .kpi .value {
+      font-family: var(--mono);
+      font-variant-numeric: tabular-nums;
+      font-size: 1.5rem;
+      font-weight: 700;
+      margin-top: 4px;
+      letter-spacing: -0.02em;
+    }
+    .kpi .sub {
+      font-size: 0.8rem;
+      color: var(--muted);
+      margin-top: 3px;
+      white-space: nowrap;
+      overflow: hidden;
+      text-overflow: ellipsis;
+    }
+
+    .panel {
+      background: var(--surface);
+      border: 1px solid var(--border);
+      border-radius: 10px;
+      padding: 18px 20px;
+      margin-bottom: 18px;
+    }
+
+    .panel-head {
+      display: flex;
+      flex-wrap: wrap;
+      justify-content: space-between;
+      align-items: baseline;
+      gap: 10px;
+      margin-bottom: 14px;
+    }
+
+    .panel-head h2 {
+      margin: 0;
+      font-size: 1rem;
+      font-weight: 700;
+    }
+
+    .panel-head .hint {
+      font-size: 0.8rem;
+      color: var(--muted);
+    }
+
+    .chart-shell {
+      position: relative;
+      width: 100%;
+    }
+
+    .chart-shell svg {
+      display: block;
+      width: 100%;
+      height: auto;
+    }
+
+    .tooltip {
+      position: absolute;
+      pointer-events: none;
+      background: var(--surface-2);
+      border: 1px solid var(--border-strong);
+      border-radius: 8px;
+      padding: 10px 12px;
+      font-size: 0.8rem;
+      box-shadow: var(--shadow);
+      z-index: 20;
+      min-width: 220px;
+      max-width: 300px;
+      opacity: 0;
+      transition: opacity 80ms ease;
+    }
+    .tooltip.show { opacity: 1; }
+    .tooltip .tt-title { font-weight: 700; margin-bottom: 4px; display: flex; align-items: center; gap: 6px; }
+    .tooltip .tt-meta { font-family: var(--mono); font-size: 0.72rem; color: var(--muted); margin-bottom: 6px; }
+    .tooltip .tt-row {
+      display: flex;
+      justify-content: space-between;
+      gap: 12px;
+      font-family: var(--mono);
+      font-variant-numeric: tabular-nums;
+      font-size: 0.76rem;
+      padding: 1px 0;
+    }
+
+    .two-col {
+      display: grid;
+      grid-template-columns: 1.15fr 1fr;
+      gap: 18px;
+      margin-bottom: 18px;
+    }
+    .two-col .panel { margin-bottom: 0; }
+
+    .snap-list { display: flex; flex-direction: column; gap: 10px; }
+    .snap-row {
+      padding: 10px 12px;
+      border-radius: 8px;
+      border: 1px solid var(--border);
+      background: var(--bg);
+      cursor: pointer;
+    }
+    .snap-row:hover { border-color: var(--border-strong); }
+    .snap-row.active { border-color: var(--accent); }
+    .snap-top {
+      display: flex;
+      justify-content: space-between;
+      align-items: baseline;
+      gap: 8px;
+      margin-bottom: 6px;
+    }
+    .snap-name {
+      font-weight: 600;
+      font-size: 0.88rem;
+      display: flex;
+      align-items: center;
+      gap: 7px;
+    }
+    .snap-ver {
+      font-family: var(--mono);
+      font-size: 0.72rem;
+      color: var(--muted);
+    }
+    .bar-pair {
+      display: grid;
+      grid-template-columns: 64px 1fr 78px;
+      align-items: center;
+      gap: 8px;
+      margin-top: 4px;
+    }
+    .bar-lbl {
+      font-family: var(--mono);
+      font-size: 0.72rem;
+      color: var(--muted);
+    }
+    .bar-track {
+      height: 10px;
+      border-radius: 4px;
+      background: var(--surface-2);
+      overflow: hidden;
+    }
+    .bar-fill {
+      height: 100%;
+      border-radius: 4px;
+    }
+    .bar-val {
+      font-family: var(--mono);
+      font-variant-numeric: tabular-nums;
+      font-size: 0.78rem;
+      font-weight: 600;
+      text-align: right;
+    }
+
+    .detail-switch {
+      display: flex;
+      gap: 6px;
+    }
+    .detail-switch button {
+      font-family: var(--mono);
+      font-size: 0.74rem;
+      padding: 4px 10px;
+      border-radius: 6px;
+      border: 1px solid var(--border);
+      background: var(--bg);
+      color: var(--muted);
+      cursor: pointer;
+    }
+    .detail-switch button[aria-selected="true"] {
+      color: var(--text);
+      border-color: var(--border-strong);
+      background: var(--surface-2);
+      font-weight: 600;
+    }
+
+    .cat-grid {
+      display: flex;
+      flex-direction: column;
+      gap: 8px;
+      margin-top: 10px;
+    }
+    .cat-row {
+      display: grid;
+      grid-template-columns: 112px 1fr 158px;
+      align-items: center;
+      gap: 10px;
+    }
+    .cat-name {
+      font-family: var(--mono);
+      font-size: 0.78rem;
+      color: var(--muted);
+    }
+    .cat-val {
+      font-family: var(--mono);
+      font-variant-numeric: tabular-nums;
+      font-size: 0.78rem;
+      text-align: right;
+      white-space: nowrap;
+    }
+    .cat-sub { color: var(--muted); }
+
+    .table-wrap {
+      overflow-x: auto;
+    }
+
+    table {
+      width: 100%;
+      border-collapse: collapse;
+      font-size: 0.84rem;
+    }
+    th, td {
+      padding: 9px 10px;
+      border-bottom: 1px solid var(--border);
+      text-align: left;
+      white-space: nowrap;
+    }
+    th {
+      font-family: var(--mono);
+      font-size: 0.72rem;
+      text-transform: uppercase;
+      letter-spacing: 0.05em;
+      color: var(--muted);
+    }
+    th button {
+      all: unset;
+      cursor: pointer;
+      display: inline-flex;
+      align-items: center;
+      gap: 4px;
+    }
+    th button:hover { color: var(--text); }
+    td.num, th.num {
+      text-align: right;
+      font-family: var(--mono);
+      font-variant-numeric: tabular-nums;
+    }
+    td.mono {
+      font-family: var(--mono);
+      font-size: 0.78rem;
+      color: var(--muted);
+    }
+    .delta-pos { color: var(--good); font-weight: 600; }
+    .delta-neg { color: var(--warn); font-weight: 600; }
+    .delta-flat { color: var(--muted); }
+
+    .empty {
+      padding: 36px 16px;
+      text-align: center;
+      color: var(--muted);
+      border: 1px dashed var(--border);
+      border-radius: 8px;
+    }
+
+    footer {
+      margin-top: 22px;
+      color: var(--muted);
+      font-size: 0.8rem;
+      display: flex;
+      flex-wrap: wrap;
+      justify-content: space-between;
+      gap: 10px;
+    }
+
+    @media (max-width: 960px) {
+      .kpi-grid { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+      .two-col { grid-template-columns: 1fr; }
+    }
+    @media (max-width: 560px) {
+      .kpi-grid { grid-template-columns: 1fr; }
+      .cat-row { grid-template-columns: 106px 1fr 78px; }
+      .cat-sub { display: none; }
+    }
+    @media (prefers-reduced-motion: reduce) {
+      *, *::before, *::after { transition: none !important; animation: none !important; }
+    }
+  </style>
+</head>
+<body>
+  <div class="wrap">
+    <header>
+      <div class="brand">
+        <h1>
+          RadianceTP4-Lab Benchmarks
+          <span class="tag">4x R9700 · gfx1201 · 210 W</span>
+        </h1>
+        <p id="subtitle">Loading BetterBench 0.6.1 history…</p>
+      </div>
+      <div class="header-actions">
+        <a class="btn" href="https://github.com/Pearcenator/RadianceTP4-Lab" target="_blank" rel="noopener">GitHub Repo</a>
+        <button class="btn" id="themeBtn" type="button" aria-label="Toggle color theme">Light Mode</button>
+      </div>
+    </header>
+
+    <section class="controls" aria-label="Dashboard filters">
+      <div class="filter-row" id="modelFilters">
+        <span class="filter-label">Models</span>
+      </div>
+      <div class="filter-row">
+        <span class="filter-label">Timeline Metric</span>
+        <div class="tabs" id="metricTabs" role="tablist" aria-label="Timeline metric"></div>
+      </div>
+    </section>
+
+    <section class="kpi-grid" id="kpiGrid" aria-label="Summary metrics"></section>
+
+    <section class="panel" aria-label="Performance over time">
+      <div class="panel-head">
+        <h2 id="timelineTitle">Performance Over Time</h2>
+        <span class="hint">Hover any point for full run metrics · Times shown in Central Time (CST/CDT)</span>
+      </div>
+      <div class="chart-shell" id="timelineShell">
+        <div class="tooltip" id="tooltip" role="status" aria-live="polite"></div>
+      </div>
+    </section>
+
+    <section class="two-col">
+      <div class="panel" aria-label="Latest model snapshot">
+        <div class="panel-head">
+          <h2>Latest Snapshot · Decode &amp; Prefill</h2>
+          <span class="hint">Click a model to inspect breakdown</span>
+        </div>
+        <div class="snap-list" id="snapshotList"></div>
+      </div>
+
+      <div class="panel" aria-label="Selected model breakdown">
+        <div class="panel-head">
+          <h2 id="detailTitle">Model Breakdown</h2>
+          <div class="detail-switch" role="tablist">
+            <button id="detailDecodeBtn" type="button" role="tab" aria-selected="true">Decode Categories</button>
+            <button id="detailPrefillBtn" type="button" role="tab" aria-selected="false">Prefill Depths</button>
+          </div>
+        </div>
+        <div id="detailBody"></div>
+      </div>
+    </section>
+
+    <section class="panel" aria-label="Run ledger">
+      <div class="panel-head">
+        <h2>BetterBench Run Ledger</h2>
+        <span class="hint" id="ledgerCount">0 runs</span>
+      </div>
+      <div class="table-wrap">
+        <table>
+          <thead>
+            <tr>
+              <th><button type="button" data-sort="timestamp_utc">Date (Central)</button></th>
+              <th><button type="button" data-sort="model_key">Model</button></th>
+              <th><button type="button" data-sort="radiance_version">Radiance</button></th>
+              <th class="num"><button type="button" data-sort="decode">Decode tok/s</button></th>
+              <th class="num"><button type="button" data-sort="code">Code</button></th>
+              <th class="num"><button type="button" data-sort="reasoning">Reasoning</button></th>
+              <th class="num"><button type="button" data-sort="prefill">Prefill 16K</button></th>
+              <th class="num"><button type="button" data-sort="ttft">TTFT p50</button></th>
+              <th class="num"><button type="button" data-sort="delta">vs Prior</button></th>
+            </tr>
+          </thead>
+          <tbody id="ledgerBody"></tbody>
+        </table>
+      </div>
+    </section>
+
+    <footer>
+      <span>Data source: <a href="benchmarks/history.json">docs/benchmarks/history.json</a> · Generated by <code>scripts/record_benchmark.py</code></span>
+      <span>Unofficial personal TP4 lab fork of <a href="https://codeberg.org/StillDeadcode/radiance" target="_blank" rel="noopener">StillDeadcode/radiance</a></span>
+    </footer>
+  </div>
+
+  <script>
+    const METRICS = [
+      { id: "decode", label: "Weighted Decode (tok/s)", unit: "tok/s", higherBetter: true,
+        get: r => r.decode?.weighted_tps ?? null, fmt: v => v.toFixed(1) },
+      { id: "prefill", label: "Prefill 16K (tok/s)", unit: "tok/s", higherBetter: true,
+        get: r => r.prefill?.headline_tps ?? null, fmt: v => Math.round(v).toLocaleString() },
+      { id: "code", label: "Code Decode (tok/s)", unit: "tok/s", higherBetter: true,
+        get: r => r.decode?.categories?.code?.decode_tps ?? null, fmt: v => v.toFixed(1) },
+      { id: "reasoning", label: "Reasoning Decode (tok/s)", unit: "tok/s", higherBetter: true,
+        get: r => r.decode?.categories?.reasoning?.decode_tps ?? null, fmt: v => v.toFixed(1) },
+      { id: "update_p50", label: "Update p50 (ms)", unit: "ms", higherBetter: false,
+        get: r => r.decode?.update_p50_ms ?? null, fmt: v => v.toFixed(1) },
+      { id: "ttft", label: "TTFT p50 (ms)", unit: "ms", higherBetter: false,
+        get: r => r.decode?.ttft_p50_ms ?? null, fmt: v => v.toFixed(0) },
+    ];
+
+    const state = {
+      data: null,
+      selectedModels: new Set(),
+      metricId: "decode",
+      focusedModel: null,
+      detailTab: "decode",
+      sortKey: "timestamp_utc",
+      sortDir: -1,
+    };
+
+    const fmtDateTimeCST = iso => {
+      const d = new Date(iso);
+      const dateStr = new Intl.DateTimeFormat("en-US", {
+        timeZone: "America/Chicago", month: "short", day: "numeric", year: "numeric"
+      }).format(d);
+      const timeStr = new Intl.DateTimeFormat("en-US", {
+        timeZone: "America/Chicago", hour: "numeric", minute: "2-digit",
+        hour12: true, timeZoneName: "short"
+      }).format(d).replace("AM", "a.m.").replace("PM", "p.m.");
+      return `${dateStr} · ${timeStr}`;
+    };
+
+    const fmtShortDateCST = iso => new Intl.DateTimeFormat("en-US", {
+      timeZone: "America/Chicago", month: "short", day: "numeric"
+    }).format(new Date(iso));
+
+    function esc(s) {
+      return String(s ?? "").replace(/[&<>"']/g, c => ({
+        "&": "&amp;", "<": "&lt;", ">": "&gt;", "\"": "&quot;", "'": "&#39;"
+      }[c]));
+    }
+
+    function metricObj() {
+      return METRICS.find(m => m.id === state.metricId) || METRICS[0];
+    }
+
+    function modelMeta(key) {
+      return state.data.models[key] || { name: key, short: key, color: "#94a3b8", quant: "" };
+    }
+
+    function filteredRuns() {
+      return state.data.runs.filter(r => state.selectedModels.has(r.model_key));
+    }
+
+    function latestRunsByModel(runs) {
+      const map = new Map();
+      for (const r of runs) {
+        const prev = map.get(r.model_key);
+        if (!prev || r.timestamp_utc >= prev.timestamp_utc) map.set(r.model_key, r);
+      }
+      return map;
+    }
+
+    function priorRunMap() {
+      const byModel = new Map();
+      const prior = new Map();
+      for (const r of state.data.runs) {
+        const prev = byModel.get(r.model_key) || null;
+        prior.set(r.id, prev);
+        byModel.set(r.model_key, r);
+      }
+      return prior;
+    }
+
+    function renderFilters() {
+      const box = document.getElementById("modelFilters");
+      const activeKeys = Object.keys(state.data.models).filter(k =>
+        state.data.runs.some(r => r.model_key === k)
+      );
+      const allOn = activeKeys.every(k => state.selectedModels.has(k));
+
+      box.innerHTML = `<span class="filter-label">Models</span>`;
+
+      const allBtn = document.createElement("button");
+      allBtn.type = "button";
+      allBtn.className = "chip";
+      allBtn.setAttribute("aria-pressed", String(allOn));
+      allBtn.textContent = allOn ? "All Selected" : "Select All";
+      allBtn.addEventListener("click", () => {
+        if (allOn) state.selectedModels.clear();
+        else activeKeys.forEach(k => state.selectedModels.add(k));
+        renderAll();
+      });
+      box.appendChild(allBtn);
+
+      for (const key of activeKeys) {
+        const m = modelMeta(key);
+        const on = state.selectedModels.has(key);
+        const btn = document.createElement("button");
+        btn.type = "button";
+        btn.className = "chip";
+        btn.setAttribute("aria-pressed", String(on));
+        btn.innerHTML = `<span class="dot" style="background:${esc(m.color)}"></span>${esc(m.short || m.name)}`;
+        btn.addEventListener("click", (ev) => {
+          if (ev.shiftKey) {
+            state.selectedModels = new Set([key]);
+          } else if (state.selectedModels.has(key)) {
+            state.selectedModels.delete(key);
+          } else {
+            state.selectedModels.add(key);
+          }
+          if (state.selectedModels.has(key)) state.focusedModel = key;
+          renderAll();
+        });
+        box.appendChild(btn);
+      }
+    }
+
+    function renderMetricTabs() {
+      const box = document.getElementById("metricTabs");
+      box.innerHTML = "";
+      for (const m of METRICS) {
+        const btn = document.createElement("button");
+        btn.type = "button";
+        btn.className = "tab";
+        btn.role = "tab";
+        btn.setAttribute("aria-selected", String(m.id === state.metricId));
+        btn.textContent = m.label;
+        btn.addEventListener("click", () => {
+          state.metricId = m.id;
+          renderAll();
+        });
+        box.appendChild(btn);
+      }
+    }
+
+    function renderKPIs(runs) {
+      const grid = document.getElementById("kpiGrid");
+      const latest = Array.from(latestRunsByModel(runs).values());
+      const bestDec = latest.filter(r => r.decode?.weighted_tps != null)
+        .sort((a, b) => b.decode.weighted_tps - a.decode.weighted_tps)[0];
+      const bestPf = latest.filter(r => r.prefill?.headline_tps != null)
+        .sort((a, b) => b.prefill.headline_tps - a.prefill.headline_tps)[0];
+      const bestTtft = latest.filter(r => r.decode?.ttft_p50_ms != null)
+        .sort((a, b) => a.decode.ttft_p50_ms - b.decode.ttft_p50_ms)[0];
+
+      const cards = [
+        {
+          label: "Fastest Weighted Decode",
+          val: bestDec ? `${bestDec.decode.weighted_tps.toFixed(1)} tok/s` : "—",
+          sub: bestDec ? `${modelMeta(bestDec.model_key).name} (${bestDec.radiance_version})` : "Select a model"
+        },
+        {
+          label: "Fastest 16K Cold Prefill",
+          val: bestPf ? `${Math.round(bestPf.prefill.headline_tps).toLocaleString()} tok/s` : "—",
+          sub: bestPf ? `${modelMeta(bestPf.model_key).name} (@${Math.round((bestPf.prefill.headline_depth || 16000)/1000)}K)` : "No prefill runs in filter"
+        },
+        {
+          label: "Lowest TTFT p50",
+          val: bestTtft ? `${bestTtft.decode.ttft_p50_ms.toFixed(0)} ms` : "—",
+          sub: bestTtft ? `${modelMeta(bestTtft.model_key).name}` : "Select a model"
+        },
+        {
+          label: "Tracked BetterBench Runs",
+          val: `${runs.length}`,
+          sub: state.data.updated_cst ? `Updated ${state.data.updated_cst}` : ""
+        }
+      ];
+
+      grid.innerHTML = cards.map(c => `
+        <div class="kpi">
+          <div class="label">${esc(c.label)}</div>
+          <div class="value">${esc(c.val)}</div>
+          <div class="sub">${esc(c.sub)}</div>
+        </div>
+      `).join("");
+    }
+
+    function renderTimeline(runs) {
+      const m = metricObj();
+      document.getElementById("timelineTitle").textContent = `Performance Over Time · ${m.label}`;
+      const shell = document.getElementById("timelineShell");
+      const tooltip = document.getElementById("tooltip");
+      const pts = runs
+        .map(r => ({ run: r, val: m.get(r), t: new Date(r.timestamp_utc).getTime() }))
+        .filter(p => p.val != null);
+
+      shell.querySelectorAll("svg, .empty").forEach(el => el.remove());
+
+      if (!pts.length) {
+        const empty = document.createElement("div");
+        empty.className = "empty";
+        empty.textContent = "No runs match the current model and metric selection. Click 'Select All' above to restore models.";
+        shell.appendChild(empty);
+        return;
+      }
+
+      const W = 1160, H = 330;
+      const pad = { top: 20, right: 24, bottom: 42, left: 66 };
+      const plotW = W - pad.left - pad.right;
+      const plotH = H - pad.top - pad.bottom;
+
+      const minT = Math.min(...pts.map(p => p.t));
+      const maxT = Math.max(...pts.map(p => p.t));
+      const spanT = Math.max(maxT - minT, 3600 * 1000);
+      const minV = 0;
+      const rawMaxV = Math.max(...pts.map(p => p.val));
+      const ySteps = 5;
+      const niceStep = v => {
+        const rough = (v * 1.1) / ySteps || 1;
+        const pow = Math.pow(10, Math.floor(Math.log10(rough)));
+        const norm = rough / pow;
+        const step = norm <= 1 ? 1 : norm <= 1.2 ? 1.2 : norm <= 1.5 ? 1.5 : norm <= 2 ? 2 : norm <= 2.5 ? 2.5 : norm <= 5 ? 5 : 10;
+        return step * pow;
+      };
+      const yStep = niceStep(rawMaxV);
+      const maxV = yStep * ySteps;
+
+      const sx = t => pad.left + ((t - minT) / spanT) * plotW;
+      const sy = v => pad.top + plotH - ((v - minV) / (maxV - minV)) * plotH;
+
+      const ns = "http://www.w3.org/2000/svg";
+      const svg = document.createElementNS(ns, "svg");
+      svg.setAttribute("viewBox", `0 0 ${W} ${H}`);
+
+      const add = (tag, attrs, parent = svg) => {
+        const el = document.createElementNS(ns, tag);
+        for (const [k, v] of Object.entries(attrs)) el.setAttribute(k, String(v));
+        parent.appendChild(el);
+        return el;
+      };
+
+      // Horizontal grid lines + Y ticks
+      for (let i = 0; i <= ySteps; i++) {
+        const val = yStep * i;
+        const y = sy(val);
+        add("line", { x1: pad.left, y1: y, x2: W - pad.right, y2: y, stroke: "var(--grid)", "stroke-width": 1 });
+        const txt = add("text", {
+          x: pad.left - 10, y: y + 4, "text-anchor": "end",
+          fill: "var(--muted)", "font-family": "var(--mono)", "font-size": 11
+        });
+        txt.textContent = val >= 1000 ? `${(val / 1000).toFixed(1)}k` : val.toFixed(0);
+      }
+
+      // X ticks (up to 6 evenly spaced dates)
+      const xTicks = 5;
+      for (let i = 0; i <= xTicks; i++) {
+        const t = minT + (spanT / xTicks) * i;
+        const x = sx(t);
+        add("line", { x1: x, y1: pad.top, x2: x, y2: H - pad.bottom, stroke: "var(--grid)", "stroke-width": 1, "stroke-dasharray": "3 4" });
+        const txt = add("text", {
+          x, y: H - pad.bottom + 20, "text-anchor": "middle",
+          fill: "var(--muted)", "font-family": "var(--mono)", "font-size": 11
+        });
+        txt.textContent = fmtShortDateCST(new Date(t).toISOString());
+      }
+
+      // Group points by model
+      const byModel = new Map();
+      for (const p of pts) {
+        if (!byModel.has(p.run.model_key)) byModel.set(p.run.model_key, []);
+        byModel.get(p.run.model_key).push(p);
+      }
+
+      const priors = priorRunMap();
+
+      for (const [key, series] of byModel.entries()) {
+        series.sort((a, b) => a.t - b.t);
+        const meta = modelMeta(key);
+        if (series.length > 1) {
+          const d = series.map((p, idx) => `${idx === 0 ? "M" : "L"}${sx(p.t).toFixed(1)},${sy(p.val).toFixed(1)}`).join(" ");
+          add("path", {
+            d, fill: "none", stroke: meta.color, "stroke-width": 2.4, "stroke-linejoin": "round", "stroke-linecap": "round"
+          });
+        }
+
+        for (const p of series) {
+          const cx = sx(p.t), cy = sy(p.val);
+          const hit = add("circle", {
+            cx, cy, r: 6, fill: meta.color, stroke: "var(--surface)", "stroke-width": 2,
+            style: "cursor:pointer"
+          });
+          const showTip = () => {
+            const r = p.run;
+            const prev = priors.get(r.id);
+            const prevVal = prev ? m.get(prev) : null;
+            let deltaStr = "baseline";
+            if (prevVal != null && prevVal > 0) {
+              const pct = ((p.val - prevVal) / prevVal) * 100;
+              deltaStr = `${pct >= 0 ? "+" : ""}${pct.toFixed(1)}% vs prior`;
+            }
+            tooltip.innerHTML = `
+              <div class="tt-title"><span class="dot" style="display:inline-block;width:8px;height:8px;border-radius:50%;background:${esc(meta.color)}"></span>${esc(meta.name)}</div>
+              <div class="tt-meta">${esc(fmtDateTimeCST(r.timestamp_utc))} · ${esc(r.radiance_version)}</div>
+              <div class="tt-row"><span>${esc(m.label)}</span><strong>${esc(m.fmt(p.val))} ${esc(m.unit)}</strong></div>
+              <div class="tt-row"><span>Change</span><span>${esc(deltaStr)}</span></div>
+              ${r.decode?.weighted_tps != null ? `<div class="tt-row"><span>Weighted Decode</span><span>${r.decode.weighted_tps.toFixed(1)} tok/s</span></div>` : ""}
+              ${r.prefill?.headline_tps != null ? `<div class="tt-row"><span>Prefill 16K</span><span>${Math.round(r.prefill.headline_tps).toLocaleString()} tok/s</span></div>` : ""}
+              ${r.decode?.ttft_p50_ms != null ? `<div class="tt-row"><span>TTFT p50</span><span>${r.decode.ttft_p50_ms.toFixed(0)} ms</span></div>` : ""}
+              ${r.label ? `<div class="tt-meta" style="margin-top:6px;margin-bottom:0">${esc(r.label)}</div>` : ""}
+            `;
+            const rect = shell.getBoundingClientRect();
+            const px = (cx / W) * rect.width;
+            const py = (cy / H) * rect.height;
+            const left = px > rect.width * 0.65 ? Math.max(8, px - 250) : Math.min(rect.width - 240, px + 14);
+            const top = Math.max(8, Math.min(rect.height - 150, py - 24));
+            tooltip.style.left = `${left}px`;
+            tooltip.style.top = `${top}px`;
+            tooltip.classList.add("show");
+          };
+          hit.addEventListener("mouseenter", showTip);
+          hit.addEventListener("focus", showTip);
+          hit.addEventListener("mouseleave", () => tooltip.classList.remove("show"));
+          hit.addEventListener("click", () => {
+            state.focusedModel = key;
+            renderAll();
+          });
+        }
+      }
+
+      shell.insertBefore(svg, tooltip);
+    }
+
+    function renderSnapshot(runs) {
+      const box = document.getElementById("snapshotList");
+      const latest = Array.from(latestRunsByModel(runs).values())
+        .sort((a, b) => (b.decode?.weighted_tps ?? 0) - (a.decode?.weighted_tps ?? 0));
+
+      if (!latest.length) {
+        box.innerHTML = `<div class="empty">No models selected.</div>`;
+        return;
+      }
+
+      if (!state.focusedModel || !latest.some(r => r.model_key === state.focusedModel)) {
+        state.focusedModel = latest[0].model_key;
+      }
+
+      const maxDec = Math.max(...latest.map(r => r.decode?.weighted_tps ?? 0), 100);
+      const maxPf = Math.max(...latest.map(r => r.prefill?.headline_tps ?? 0), 1000);
+
+      box.innerHTML = "";
+      for (const r of latest) {
+        const meta = modelMeta(r.model_key);
+        const dec = r.decode?.weighted_tps ?? null;
+        const pf = r.prefill?.headline_tps ?? null;
+        const row = document.createElement("div");
+        row.className = `snap-row${r.model_key === state.focusedModel ? " active" : ""}`;
+        row.tabIndex = 0;
+        row.innerHTML = `
+          <div class="snap-top">
+            <span class="snap-name"><span class="dot" style="display:inline-block;width:8px;height:8px;border-radius:50%;background:${esc(meta.color)}"></span>${esc(meta.name)}</span>
+            <span class="snap-ver">${esc(r.radiance_version)} · ${esc(fmtShortDateCST(r.timestamp_utc))}</span>
+          </div>
+          <div class="bar-pair">
+            <span class="bar-lbl">Decode</span>
+            <div class="bar-track"><div class="bar-fill" style="width:${dec ? (dec / maxDec * 100).toFixed(1) : 0}%;background:var(--accent)"></div></div>
+            <span class="bar-val">${dec != null ? `${dec.toFixed(1)} t/s` : "—"}</span>
+          </div>
+          <div class="bar-pair">
+            <span class="bar-lbl">Prefill</span>
+            <div class="bar-track"><div class="bar-fill" style="width:${pf ? (pf / maxPf * 100).toFixed(1) : 0}%;background:var(--prefill)"></div></div>
+            <span class="bar-val">${pf != null ? `${Math.round(pf).toLocaleString()} t/s` : "—"}</span>
+          </div>
+        `;
+        const select = () => { state.focusedModel = r.model_key; renderAll(); };
+        row.addEventListener("click", select);
+        row.addEventListener("keydown", e => { if (e.key === "Enter" || e.key === " ") { e.preventDefault(); select(); } });
+        box.appendChild(row);
+      }
+    }
+
+    function renderDetail(runs) {
+      const title = document.getElementById("detailTitle");
+      const body = document.getElementById("detailBody");
+      const latest = latestRunsByModel(runs);
+      const run = state.focusedModel ? latest.get(state.focusedModel) : null;
+
+      document.getElementById("detailDecodeBtn").setAttribute("aria-selected", String(state.detailTab === "decode"));
+      document.getElementById("detailPrefillBtn").setAttribute("aria-selected", String(state.detailTab === "prefill"));
+
+      if (!run) {
+        title.textContent = "Model Breakdown";
+        body.innerHTML = `<div class="empty">Select a model to inspect its category and prefill depth curves.</div>`;
+        return;
+      }
+
+      const meta = modelMeta(run.model_key);
+      title.textContent = `${meta.name} · ${run.radiance_version}`;
+
+      if (state.detailTab === "decode") {
+        const cats = run.decode?.categories || {};
+        const order = ["code", "file_edit", "json", "math", "summarization", "reasoning", "chat", "prose"];
+        const rows = order.filter(k => cats[k]).map(k => ({ name: k, ...cats[k] }));
+        if (!rows.length) {
+          body.innerHTML = `<div class="empty">No per-category decode data on this run.</div>`;
+          return;
+        }
+        const maxV = Math.max(...rows.map(r => r.decode_tps || 0), 50);
+        body.innerHTML = `
+          <div style="font-size:0.8rem;color:var(--muted);margin-bottom:8px;">
+            ${esc(meta.quant)} · Weighted <strong>${run.decode.weighted_tps?.toFixed(1)} tok/s</strong> · Update p50 ${run.decode.update_p50_ms?.toFixed(1) ?? "—"} ms · TTFT ${run.decode.ttft_p50_ms?.toFixed(0) ?? "—"} ms
+          </div>
+          <div class="cat-grid">
+            ${rows.map(r => `
+              <div class="cat-row">
+                <span class="cat-name">${esc(r.name)}</span>
+                <div class="bar-track"><div class="bar-fill" style="width:${((r.decode_tps || 0) / maxV * 100).toFixed(1)}%;background:${esc(meta.color)}"></div></div>
+                <span class="cat-val">${r.decode_tps?.toFixed(1) ?? "—"} t/s${r.tok_per_update ? `<span class="cat-sub"> · ${r.tok_per_update.toFixed(2)}/st</span>` : ""}</span>
+              </div>
+            `).join("")}
+          </div>
+        `;
+      } else {
+        const depths = run.prefill?.depths || {};
+        const keys = Object.keys(depths).sort((a, b) => Number(a) - Number(b));
+        if (!keys.length) {
+          body.innerHTML = `<div class="empty">No prefill depth sweep recorded for this run yet.</div>`;
+          return;
+        }
+        const maxV = Math.max(...keys.map(k => depths[k].pp_tps || 0), 500);
+        body.innerHTML = `
+          <div style="font-size:0.8rem;color:var(--muted);margin-bottom:8px;">
+            Cold prompt processing across context depths · Peak <strong>${Math.round(run.prefill.peak_tps || 0).toLocaleString()} tok/s</strong>
+          </div>
+          <div class="cat-grid">
+            ${keys.map(k => {
+              const d = depths[k];
+              return `
+                <div class="cat-row">
+                  <span class="cat-name">${Math.round(Number(k) / 1000)}K tok</span>
+                  <div class="bar-track"><div class="bar-fill" style="width:${((d.pp_tps || 0) / maxV * 100).toFixed(1)}%;background:var(--prefill)"></div></div>
+                  <span class="cat-val">${Math.round(d.pp_tps || 0).toLocaleString()} t/s<span class="cat-sub"> · ${d.ttft_p50_ms ? `${(d.ttft_p50_ms/1000).toFixed(2)}s` : "—"}</span></span>
+                </div>
+              `;
+            }).join("")}
+          </div>
+        `;
+      }
+    }
+
+    function renderLedger(runs) {
+      const tbody = document.getElementById("ledgerBody");
+      document.getElementById("ledgerCount").textContent = `${runs.length} run${runs.length === 1 ? "" : "s"}`;
+      if (!runs.length) {
+        tbody.innerHTML = `<tr><td colspan="9" style="text-align:center;color:var(--muted);padding:24px;">No runs selected.</td></tr>`;
+        return;
+      }
+
+      const priors = priorRunMap();
+      const valFor = (r, key) => {
+        switch (key) {
+          case "timestamp_utc": return r.timestamp_utc;
+          case "model_key": return modelMeta(r.model_key).name;
+          case "radiance_version": return r.radiance_version || "";
+          case "decode": return r.decode?.weighted_tps ?? -1;
+          case "code": return r.decode?.categories?.code?.decode_tps ?? -1;
+          case "reasoning": return r.decode?.categories?.reasoning?.decode_tps ?? -1;
+          case "prefill": return r.prefill?.headline_tps ?? -1;
+          case "ttft": return r.decode?.ttft_p50_ms ?? 999999;
+          case "delta": {
+            const p = priors.get(r.id);
+            if (!p?.decode?.weighted_tps || !r.decode?.weighted_tps) return -9999;
+            return ((r.decode.weighted_tps - p.decode.weighted_tps) / p.decode.weighted_tps) * 100;
+          }
+          default: return r.timestamp_utc;
+        }
+      };
+
+      const sorted = [...runs].sort((a, b) => {
+        const av = valFor(a, state.sortKey), bv = valFor(b, state.sortKey);
+        if (av < bv) return -1 * state.sortDir;
+        if (av > bv) return 1 * state.sortDir;
+        return 0;
+      });
+
+      tbody.innerHTML = sorted.map(r => {
+        const meta = modelMeta(r.model_key);
+        const p = priors.get(r.id);
+        let deltaHtml = `<span class="delta-flat">baseline</span>`;
+        if (p?.decode?.weighted_tps && r.decode?.weighted_tps) {
+          const pct = ((r.decode.weighted_tps - p.decode.weighted_tps) / p.decode.weighted_tps) * 100;
+          const cls = pct > 0.5 ? "delta-pos" : pct < -0.5 ? "delta-neg" : "delta-flat";
+          deltaHtml = `<span class="${cls}">${pct >= 0 ? "+" : ""}${pct.toFixed(1)}%</span>`;
+        }
+        return `
+          <tr>
+            <td class="mono">${esc(fmtDateTimeCST(r.timestamp_utc))}</td>
+            <td><span class="dot" style="display:inline-block;width:8px;height:8px;border-radius:50%;background:${esc(meta.color)};margin-right:7px"></span><strong>${esc(meta.name)}</strong></td>
+            <td class="mono">${esc(r.radiance_version)}</td>
+            <td class="num"><strong>${r.decode?.weighted_tps != null ? r.decode.weighted_tps.toFixed(1) : "—"}</strong></td>
+            <td class="num">${r.decode?.categories?.code?.decode_tps != null ? r.decode.categories.code.decode_tps.toFixed(1) : "—"}</td>
+            <td class="num">${r.decode?.categories?.reasoning?.decode_tps != null ? r.decode.categories.reasoning.decode_tps.toFixed(1) : "—"}</td>
+            <td class="num">${r.prefill?.headline_tps != null ? Math.round(r.prefill.headline_tps).toLocaleString() : "—"}</td>
+            <td class="num">${r.decode?.ttft_p50_ms != null ? `${r.decode.ttft_p50_ms.toFixed(0)} ms` : "—"}</td>
+            <td class="num">${deltaHtml}</td>
+          </tr>
+        `;
+      }).join("");
+    }
+
+    function renderAll() {
+      const runs = filteredRuns();
+      renderFilters();
+      renderMetricTabs();
+      renderKPIs(runs);
+      renderTimeline(runs);
+      renderSnapshot(runs);
+      renderDetail(runs);
+      renderLedger(runs);
+    }
+
+    async function init() {
+      const themeBtn = document.getElementById("themeBtn");
+      const applyTheme = t => {
+        document.documentElement.setAttribute("data-theme", t);
+        themeBtn.textContent = t === "dark" ? "Light Mode" : "Dark Mode";
+      };
+      if (window.matchMedia && window.matchMedia("(prefers-color-scheme: light)").matches) {
+        applyTheme("light");
+      }
+      themeBtn.addEventListener("click", () => {
+        const cur = document.documentElement.getAttribute("data-theme");
+        applyTheme(cur === "dark" ? "light" : "dark");
+      });
+
+      document.getElementById("detailDecodeBtn").addEventListener("click", () => {
+        state.detailTab = "decode";
+        renderDetail(filteredRuns());
+      });
+      document.getElementById("detailPrefillBtn").addEventListener("click", () => {
+        state.detailTab = "prefill";
+        renderDetail(filteredRuns());
+      });
+
+      document.querySelectorAll("th button[data-sort]").forEach(btn => {
+        btn.addEventListener("click", () => {
+          const k = btn.getAttribute("data-sort");
+          if (state.sortKey === k) state.sortDir *= -1;
+          else { state.sortKey = k; state.sortDir = k === "model_key" || k === "ttft" ? 1 : -1; }
+          renderLedger(filteredRuns());
+        });
+      });
+
+      try {
+        const resp = await fetch("benchmarks/history.json", { cache: "no-store" });
+        if (!resp.ok) throw new Error(`HTTP ${resp.status}`);
+        state.data = await resp.json();
+        for (const r of state.data.runs) state.selectedModels.add(r.model_key);
+        document.getElementById("subtitle").textContent =
+          `BetterBench 0.6.1 · ROCm 7.2 · Last updated ${state.data.updated_cst || ""}`;
+        renderAll();
+      } catch (err) {
+        document.getElementById("subtitle").textContent = `Could not load docs/benchmarks/history.json (${err.message}).`;
+        document.getElementById("timelineShell").innerHTML =
+          `<div class="empty">Unable to fetch <code>benchmarks/history.json</code>. Serve via GitHub Pages or <code>python3 -m http.server -d docs</code>.</div>`;
+      }
+    }
+
+    init();
+  </script>
+</body>
+</html>
