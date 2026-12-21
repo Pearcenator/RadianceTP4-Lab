@@ -89,7 +89,7 @@ MODEL_CATALOG: dict[str, dict[str, Any]] = {
     "deepseek-v41-flash": {
         "name": "DeepSeek V4.1 Flash 1214",
         "short": "DeepSeek V4.1",
-        "quant": "IQR-V4 · Engram · DSpark",
+        "quant": "V2 1.83 bpw · MXFP4 DSpark · RAM Engram",
         "tp": 4,
         "config": "configs/tp4-ds41-256gib.yaml",
         "color": "#f59e0b",
@@ -391,8 +391,8 @@ def render_summary_svg(hist: dict[str, Any], svg_path: Path) -> None:
     height = header_h + col_header_h + len(rows) * row_h + footer_h
 
     name_x = pad_x
-    dec_x = 278
-    dec_w = 340
+    dec_x = 306
+    dec_w = 312
     pf_x = 716
     pf_w = 290
 
@@ -420,7 +420,7 @@ def render_summary_svg(hist: dict[str, Any], svg_path: Path) -> None:
         "</defs>",
         f'<rect class="bg" x="0.5" y="0.5" width="{width-1}" height="{height-1}" rx="10" />',
         f'<text class="title" x="{pad_x}" y="34">RadianceTP4-Lab · Production Model Speeds (4x R9700, 210 W)</text>',
-        f'<text class="sub" x="{pad_x}" y="56">Unified Radiance v2.11.0 (PRs #14-#16) · BetterBench 0.6.1 single-stream weighted decode &amp; 16K cold prefill</text>',
+        f'<text class="sub" x="{pad_x}" y="56">Unified Radiance v2.11.0 + DS41 V2 Wave 7C · BetterBench 26.12.2.2 weighted decode &amp; 16K cold prefill</text>',
         f'<rect class="badge" x="{width - pad_x - 196}" y="20" width="196" height="24" rx="12" />',
         f'<text class="badge-txt" x="{width - pad_x - 98}" y="35.5" text-anchor="middle">gfx1201 · 128 GiB VRAM</text>',
         f'<line class="grid" x1="{pad_x}" y1="{header_h - 6}" x2="{width - pad_x}" y2="{header_h - 6}" />',

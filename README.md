@@ -10,7 +10,7 @@
 
 **[Open Interactive Benchmark Dashboard (filter by model, decode/prefill curves, and history over time)](https://pearcenator.github.io/RadianceTP4-Lab/)** · Raw ledger: [`docs/benchmarks/history.json`](docs/benchmarks/history.json)
 
-Measured on this single unified v2.11.0 + Wave 1 + Glimmer 1.5 build (`BetterBench v26.12.2.2`, `--decode --passes 5 --warmup 2 --seed 42` plus `--prefill` 2K–64K sweep, 210 W per card; Hy4 Flash AR from `0.6.1`):
+Measured on this single unified v2.11.0 + DS41 V2 Wave 7C build (`BetterBench v26.12.2.2`, `--decode` + `--prefill` 2K–64K sweep, 210 W / -70 mV per card; DeepSeek V2 verified at 20 passes/cat, `temp 1.0`, cold prefix cache; Hy4 Flash AR from `0.6.1`):
 
 | Model | Role / Quant | Container / Weights | Weighted Decode | Prefill 16K | Code / Reasoning | TTFT p50 | Required Env / Notes | TP4 Config |
 | --- | --- | --- | ---: | ---: | ---: | ---: | --- | --- |
@@ -22,7 +22,7 @@ Measured on this single unified v2.11.0 + Wave 1 + Glimmer 1.5 build (`BetterBen
 | **ERNIE 5.5 Flash Preview** | MoE (`IQ8R` + `IQR-V4`, 121 GiB, DSpark-7) | Local `ernie55-u21.rad` (or [gostar77 IQ8R + DSpark](https://huggingface.co/gostar77/ernie-5.5-flash-iq8r-dspark-radiance)) | **158.1 tok/s** | **2,120 tok/s** | 176.3 / 148.0 | 87 ms | Stock v2.11.0 DSpark + `#1483` fused GEMM + `#1486` (`host-pool-mib: 36864`) | [`configs/tp4-ernie55-flash.yaml`](configs/tp4-ernie55-flash.yaml) |
 | **Mistral Flash 422B** | 422B-A24B latent MoE (`IQ3R`, 3.52 bpw, 176 GiB, MTP-3) | [Pearcenator/NemoChonk-Flash-422B-IQ3R-RAD](https://huggingface.co/Pearcenator/NemoChonk-Flash-422B-IQ3R-RAD) | **139.0 tok/s** | **2,828 tok/s** | 142.6 / 128.6 | 139 ms | Also `128gib` and `1m-8lane-256gib` presets | [`configs/tp4-nemochonk-flash-256gib.yaml`](configs/tp4-nemochonk-flash-256gib.yaml) |
 | **Hemmingway 1.5** | 27B fine-tune (`IQ4R-S`, 14 GiB, TP2 `all_vram`) | [gostar77/hemmingway-1.5-iq4r-s-tool-tail-mtp-gptq](https://huggingface.co/gostar77/hemmingway-1.5-iq4r-s-tool-tail-mtp-gptq) | **133.1 tok/s** | **3,870 tok/s** | 127.4 / 110.6 | 87 ms | Runs on TP2 (`all_vram`) with adaptive MTP-5 + `#1486` (+5.7%) | [`configs/tp4-hemmingway-1.5.yaml`](configs/tp4-hemmingway-1.5.yaml) |
-| **DeepSeek V4.1 Flash 1214** | MoE + MLA + Engram + DSpark (`IQR-V4`, 259 GiB) | [Pearcenator/DeepSeek-V4.1-Flash-1214-YOCO-RCO-IQR-V4-RAD](https://huggingface.co/Pearcenator/DeepSeek-V4.1-Flash-1214-YOCO-RCO-IQR-V4-RAD) | **112.0 tok/s** | **3,743 tok/s** | 116.4 / 92.7 | 166 ms | `RADIANCE_DS41_CHAIN=1` + CED skip (`4,199 tok/s` 32K) + `#1486/#1493` | [`configs/tp4-ds41-256gib.yaml`](configs/tp4-ds41-256gib.yaml) |
+| **DeepSeek V4.1 Flash 1214 V2** | MoE + MLA + RAM Engram + MXFP4 DSpark (`1.83 bpw` IQR-V4, 236.1 GiB, `0.0116` 16K KLD) | [Pearcenator/DeepSeek-V4.1-Flash-1214-IQR-V4-1.83bpw-RAD](https://huggingface.co/Pearcenator/DeepSeek-V4.1-Flash-1214-IQR-V4-1.83bpw-RAD) *(V1: [YOCO-RCO](https://huggingface.co/Pearcenator/DeepSeek-V4.1-Flash-1214-YOCO-RCO-IQR-V4-RAD))* | **125.4 tok/s** | **5,899 tok/s** | 123.9 / 100.5 | 114 ms | Zero env vars needed (5 lossless DS41 flags default-ON); **6,405 tok/s** 64K prefill, **277.8 tok/s** @ c=16; TP2+128 GiB: **58.3 tok/s** / **3,040** 16K; opt-in `RADIANCE_DS41_EFFORT_TIERS=1` (`low=25, med=50, high=75, max=100`) | [`configs/tp4-ds41-256gib.yaml`](configs/tp4-ds41-256gib.yaml) / [20-cell matrix](configs/tp2-ds41-128gib.yaml) |
 
 ## Quick Build & Serve (4x R9700, `gfx1201`)
 

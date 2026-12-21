@@ -13,7 +13,7 @@
 
 ## Active Production Models (9 Models, Unified v2.11.0 Build)
 
-All 9 production models were verified end-to-end on this unified v2.11.0 + Wave 1 + Glimmer 1.5 build (`BetterBench v26.12.2.2`, `--decode --passes 5 --warmup 2 --seed 42`, 210 W per card; Hy4 Flash AR from `0.6.1`):
+All 9 production models were verified end-to-end on this unified v2.11.0 + DS41 V2 Wave 7C build (`BetterBench v26.12.2.2`, 210 W / -70 mV per card; DeepSeek V2 verified at 20 passes/cat, `temp 1.0`; Hy4 Flash AR from `0.6.1`):
 
 | Model | Role / Quant | Container / Weights | Weighted Decode | Code / Reasoning | Update p99 | TTFT p50 | Primary Config |
 | --- | --- | --- | ---: | ---: | ---: | ---: | --- |
@@ -25,13 +25,13 @@ All 9 production models were verified end-to-end on this unified v2.11.0 + Wave 
 | **ERNIE 5.5 Flash Preview** | MoE (`IQ8R` + `IQR-V4`, 121 GiB, DSpark-7) | Local `ernie55-u21.rad` (or [gostar77 IQ8R + DSpark](https://huggingface.co/gostar77/ernie-5.5-flash-iq8r-dspark-radiance)) | **158.1 tok/s** | 176.3 / 148.0 | 32.1 ms | 87 ms | [`configs/tp4-ernie55-flash.yaml`](configs/tp4-ernie55-flash.yaml) |
 | **Mistral Flash 422B** | 422B-A24B latent MoE (`IQ3R`, 3.52 bpw, 176 GiB, MTP-3) | [Pearcenator/NemoChonk-Flash-422B-IQ3R-RAD](https://huggingface.co/Pearcenator/NemoChonk-Flash-422B-IQ3R-RAD) | **139.0 tok/s** | 142.6 / 128.6 | 22.3 ms | 139 ms | [`configs/tp4-nemochonk-flash-256gib.yaml`](configs/tp4-nemochonk-flash-256gib.yaml) |
 | **Hemmingway 1.5** | 27B fine-tune (`IQ4R-S`, 14 GiB, TP2 `all_vram`) | [gostar77/hemmingway-1.5-iq4r-s-tool-tail-mtp-gptq](https://huggingface.co/gostar77/hemmingway-1.5-iq4r-s-tool-tail-mtp-gptq) | **133.1 tok/s** | 127.4 / 110.6 | 26.2 ms | 87 ms | [`configs/tp4-hemmingway-1.5.yaml`](configs/tp4-hemmingway-1.5.yaml) |
-| **DeepSeek V4.1 Flash 1214** | MoE + MLA + Engram + DSpark (`IQR-V4`, 259 GiB) | [Pearcenator/DeepSeek-V4.1-Flash-1214-YOCO-RCO-IQR-V4-RAD](https://huggingface.co/Pearcenator/DeepSeek-V4.1-Flash-1214-YOCO-RCO-IQR-V4-RAD) | **112.0 tok/s** | 116.4 / 92.7 | 26.7 ms | 166 ms | [`configs/tp4-ds41-256gib.yaml`](configs/tp4-ds41-256gib.yaml) |
+| **DeepSeek V4.1 Flash 1214 V2** | MoE + MLA + RAM Engram + MXFP4 DSpark (`1.83 bpw` IQR-V4, 236.1 GiB) | [Pearcenator/DeepSeek-V4.1-Flash-1214-IQR-V4-1.83bpw-RAD](https://huggingface.co/Pearcenator/DeepSeek-V4.1-Flash-1214-IQR-V4-1.83bpw-RAD) | **125.4 tok/s** | 123.9 / 100.5 | 25.3 ms | 114 ms | [`configs/tp4-ds41-256gib.yaml`](configs/tp4-ds41-256gib.yaml) |
 
 ### Required Runtime Environment Variables
 
 - **Qwen 4 35B OpenCast:** `OPENCAST_BUNDLE=/path/to/control-vector.ocast` and `RADIANCE_HC_QUANT_E4M3=1` (halves HyperConnection mixing weight bandwidth on `gfx1201`).
 - **Qwen 3.8 Flash Next:** `RADIANCE_HC_QUANT_E4M3=1`.
-- **DeepSeek V4.1 Flash 1214:** `RADIANCE_DS41_CHAIN=1` (chains shared decode rows; CED prefill skip is enabled by default).
+- **DeepSeek V4.1 Flash 1214 V2:** Zero manual env vars required (`PREFETCH_KB=16384`, `CHAIN_MAX_ROWS=64`, `DEC_MAP_MIN=64`, `ENGRAM_AHEAD`, `EP_BALANCE`, CED skip, and automatic `CONF_HEAD` are all default-ON; set `=0` to opt out). Optional `RADIANCE_DS41_EFFORT_TIERS=1` (or YAML `reasoning-effort-map: "low=25,medium=50,high=75,max=100"`) maps UI effort buttons to distinct thinking tiers.
 - **ERNIE 5.5 Flash Preview:** Runs stock v2.11.0 DSpark (`draft-expert-placement: auto`, `host-pool-mib: 36864`). The earlier v2.10.1 PR #1236 branch (`pearce/ernie-r2101`, coupled DSpark + RDNA4 WMMA HCA/DSA/mHC, 190.6 tok/s) is not yet ported onto v2.11.0.
 
 ## Shipped TP4 Configs (`configs/tp4-*.yaml`)
@@ -41,7 +41,7 @@ All 15 TP4 presets are validated with `python3 scripts/check_radiance_yaml.py co
 - **Qwen / OpenCast:** [`configs/tp4-qwen4-35b-opencast.yaml`](configs/tp4-qwen4-35b-opencast.yaml), [`configs/tp4-qwen38-flash-next.yaml`](configs/tp4-qwen38-flash-next.yaml), [`configs/tp4-hemmingway-1.5.yaml`](configs/tp4-hemmingway-1.5.yaml)
 - **Hy4 / ERNIE / Muse:** [`configs/tp4-hy4-flash-ar.yaml`](configs/tp4-hy4-flash-ar.yaml), [`configs/tp4-ernie55-flash.yaml`](configs/tp4-ernie55-flash.yaml), [`configs/tp4-muse-glimmer-1.5.yaml`](configs/tp4-muse-glimmer-1.5.yaml)
 - **NemoChonk (`mistrallarge5`):** [`configs/tp4-nemochonk-nano-allvram.yaml`](configs/tp4-nemochonk-nano-allvram.yaml), [`configs/tp4-nemochonk-flash-128gib.yaml`](configs/tp4-nemochonk-flash-128gib.yaml), [`configs/tp4-nemochonk-flash-256gib.yaml`](configs/tp4-nemochonk-flash-256gib.yaml), [`configs/tp4-nemochonk-flash-1m-8lane-256gib.yaml`](configs/tp4-nemochonk-flash-1m-8lane-256gib.yaml) (details in [`docs/NEMOCHONK.md`](docs/NEMOCHONK.md))
-- **DeepSeek V4.1 Flash (5 RAM tiers):** [`configs/tp4-ds41-64gib.yaml`](configs/tp4-ds41-64gib.yaml), [`configs/tp4-ds41-96gib.yaml`](configs/tp4-ds41-96gib.yaml), [`configs/tp4-ds41-128gib.yaml`](configs/tp4-ds41-128gib.yaml), [`configs/tp4-ds41-192gib.yaml`](configs/tp4-ds41-192gib.yaml), [`configs/tp4-ds41-256gib.yaml`](configs/tp4-ds41-256gib.yaml)
+- **DeepSeek V4.1 Flash V2 (full 20-cell matrix across `tp1..tp4` x `64..256 GiB` RAM, generated by `tools/ds41_presets.py`):** Empirically verified [`configs/tp4-ds41-256gib.yaml`](configs/tp4-ds41-256gib.yaml) (125.4 t/s decode, 6,405 t/s 64K prefill, 277.8 t/s @ c=16) and [`configs/tp2-ds41-128gib.yaml`](configs/tp2-ds41-128gib.yaml) (58.3 t/s decode, 3,040 t/s 16K prefill, 0 NVMe spill), plus 18 derived presets under `configs/tp{1..4}-ds41-{64..256}gib.yaml`.
 
 ## Summary of Changes Over Stock v2.11.0
 
