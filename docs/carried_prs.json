@@ -76,6 +76,13 @@
       "notes": "Eliminates staging bottlenecks on large TP4 prefill batches"
     },
     {
+      "number": 1595,
+      "author": "gostar",
+      "area": "NemoChonk / libr4d",
+      "summary": "Support group=256 (IQ8R) in wres_read_had_quant_i8g{,_dual}",
+      "notes": "Fuses wide-residual read + RMSNorm + FWHT128 + per-256 int8 quantisation on IQ8R Nano 95B and Flash 422B"
+    },
+    {
       "number": 1592,
       "author": "gostar",
       "area": "NemoChonk / libr4d",
