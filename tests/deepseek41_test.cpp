@@ -310,7 +310,7 @@ TEST(ds41_a_router_goes_bf16_only_where_every_stored_value_is_a_bf16_value) {
             RadBuilder b;
             b.kv_block = 2;
             ds41_encs(b);
-            if (any) b.bf16_exact = { "blk.0.glm_router.weight" };
+            if (any) b.encs.emplace_back("blk.0.glm_router.weight", rad_enc_plain(RAD_BF16));
             const RadBuildCtx build = ds41_ctx(RAD_BF16, world - 1, world);
             int rc = RAD_OK;
             const std::string err = stderr_of([&] { rc = deepseek41::declare(&b, mk.meta(), &build); });
