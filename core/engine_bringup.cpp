@@ -2424,7 +2424,8 @@ int Engine::plan() {
              * under TP. */
             WeightFootprint wf;
             weight_footprint(r->program, &wf, TablePlacement::Vram, TablePlacement::Disk,
-                             device_is_host(), file_ != nullptr);
+                             device_is_host(), file_ != nullptr, /*file_relayout=*/true,
+                             cfg_.place_shadow_slots);
             /* The expert prefetch's stream, ring and buffers, when it can run: experts in a pinned
              * pool, one rank, not --deterministic, and a spare DMA engine (asked before the free
              * reading below, so its queue is already counted there). */

@@ -204,7 +204,7 @@ static void resolve_sites(const Program& prog, std::vector<uint8_t>* host_ok,
  * before a Planner exists. Keep in step with those two; resolve_sites is shared. */
 void weight_footprint(const Program& prog, WeightFootprint* out, TablePlacement embedding,
                       TablePlacement ngram, bool host_backend, bool container,
-                      bool file_relayout) {
+                      bool file_relayout, int64_t shadow_slots) {
     if (!out) return;
     *out = WeightFootprint{};
 
@@ -305,10 +305,13 @@ void weight_footprint(const Program& prog, WeightFootprint* out, TablePlacement 
         if (mu.layer >= 0 && !mu.mapped) out->layer_unit_max = std::max(out->layer_unit_max, b);
         if (mu.expert >= 0 && mu.layer >= 0) out->routed = true;
     }
-    /* build_classes: one expert slab class a stride. */
+    /* build_classes: one expert slab class a stride. Honour --place-shadow-slots when set so
+     * low-shadow configs (e.g. 4 on TP2/TP4) do not reserve 32 slots of VRAM headroom. */
+    const int64_t sh = shadow_slots > 0
+                           ? std::min<int64_t>(shadow_slots, RAD_PLACE_SHADOW_SLOTS)
+                           : (int64_t)RAD_PLACE_SHADOW_SLOTS;
     for (int64_t s : expert_strides)
-        out->expert_spare += (int64_t)(RAD_PLACE_SHADOW_SLOTS + RAD_PLACE_STAGE_RING) * s +
-                             RAD_ALIGN_UNIT;
+        out->expert_spare += (sh + RAD_PLACE_STAGE_RING) * s + RAD_ALIGN_UNIT;
     for (const auto& le : layer_experts)
         out->expert_layer_max = std::max(out->expert_layer_max, le.second);
     out->ngram_host = out->ngram > 0 && ngram_host;

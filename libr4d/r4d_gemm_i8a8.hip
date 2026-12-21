@@ -3062,7 +3062,7 @@ extern "C" int r4d_rad_gemm_i8a8_multi(const RadArgs* a, RadStream stream) {
         S.n = i + 1;
     }
     if (S.n == 0) return R4D_NO(RAD_E_SHAPE);
-    const long long max_m = wide ? 64 : 16;
+    const long long max_m = 64;
     if (M < 1 || M > max_m) return R4D_NO(RAD_E_SHAPE);
     const bool chain = r4d_geti_or(a, "chain", 0) != 0;
     const uint32_t ngrp = (uint32_t)(K / grp);
@@ -3079,28 +3079,24 @@ extern "C" int r4d_rad_gemm_i8a8_multi(const RadArgs* a, RadStream stream) {
         R4D_I8M_E(kw_, sb_, nt_, sg_, R4dUnchained,                                            \
                   dim3(r4d_cliff_rows(blocks, 1u, kw_)));                                      \
 } while (0)
-#define R4D_I8M_NT(kw_, sb_)                                                                  \
-    do { if (knt == 2u)      R4D_I8M_CH(kw_, sb_, 2u, false);                                  \
-         else if (knt == 3u) R4D_I8M_CH(kw_, sb_, 3u, false);                                  \
-         else if (knt == 4u) R4D_I8M_CH(kw_, sb_, 4u, false);                                  \
-         else                R4D_I8M_CH(kw_, sb_, 1u, false); } while (0)
+#define R4D_I8M_NT(kw_, sb_, sg_)                                                             \
+    do { if (knt == 2u)      R4D_I8M_CH(kw_, sb_, 2u, sg_);                                    \
+         else if (knt == 3u) R4D_I8M_CH(kw_, sb_, 3u, sg_);                                    \
+         else if (knt == 4u) R4D_I8M_CH(kw_, sb_, 4u, sg_);                                    \
+         else                R4D_I8M_CH(kw_, sb_, 1u, sg_); } while (0)
 #define R4D_I8M_KW(sb_)                                                                       \
-    do { if (ngrp >= 4u)      R4D_I8M_NT(4u, sb_);                                             \
-         else if (ngrp >= 2u) R4D_I8M_NT(2u, sb_);                                             \
-         else                 R4D_I8M_NT(1u, sb_); } while (0)
+    do { if (ngrp >= 4u)      R4D_I8M_NT(4u, sb_, false);                                      \
+         else if (ngrp >= 2u) R4D_I8M_NT(2u, sb_, false);                                      \
+         else                 R4D_I8M_NT(1u, sb_, false); } while (0)
     const uint32_t kw8_lim = (M <= 8) ? 3072u : 2048u;
     if (wide) {
         R4D_I8M_KW(256u);
     } else if (ngrp == 6u) {
-        R4D_I8M_CH(6u, kBlock, 1u, true);
+        R4D_I8M_NT(6u, kBlock, true);
     } else if (any_pitched_y && M <= 16 && max_N <= kw8_lim && ngrp >= 8u) {
         R4D_I8M_CH(8u, kBlock, 1u, false);
-    } else if (ngrp >= 4u) {
-        R4D_I8M_CH(4u, kBlock, 1u, false);
-    } else if (ngrp >= 2u) {
-        R4D_I8M_CH(2u, kBlock, 1u, false);
     } else {
-        R4D_I8M_CH(1u, kBlock, 1u, false);
+        R4D_I8M_KW(kBlock);
     }
 #undef R4D_I8M_KW
 #undef R4D_I8M_NT

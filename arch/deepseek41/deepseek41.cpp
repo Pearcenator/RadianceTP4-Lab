@@ -25,6 +25,7 @@
  * blk.{n_layer}.. with `nextn_predict_layers`) runs on the block-drafter protocol: see struct Dsp.
  * A weight stored in a retired format (block fp8, MXFP4) is refused by name, the drafter's
  * included; `num-speculative-tokens: 0` serves the model without the drafter. */
+#include <arch/rad_block_hc.h>
 #include <arch/rad_block_moe_q.h>
 #include "rad_deepseek41_chat.h"
 #include <arch/rad_expert_split.h>
@@ -367,6 +368,7 @@ struct Layer {
     rad_weight ffn_norm = 0;
     rad_op mix_f = 0, col_f = 0, norm_f = 0, quant_f = 0, post_f = 0;
     MoeQ moe{};
+    HcProject proj{};
     /* A DSpark target layer: the hc mean of its input streams (after its Engram) into column slice
      * `tap_col` of the drafter's source rows. */
     rad_op tap = 0;
@@ -579,6 +581,9 @@ struct Model {
     bool gather_ahead = true;
     bool split_index = true;
     bool prefill_pipe = false;
+    bool cvec_has_pid = false;
+    const RadControlVector* cvec = nullptr;
+    rad_buf proj_on = 0, row_gates = 0;
     /* RADIANCE_DS41_STEP_TRIM: a bit for each trim of the step's op program (kTrim*), none of
      * which changes a byte of the output. Default 7 (all bits: step_trims); 0 is the stock program.
      * shortcut: an environment variable read at declare; a config key if it becomes the default. */
@@ -2049,20 +2054,21 @@ static int layer(RadBuilder* b, Model& m, Layer& L, int l) {
                                         RAD_STR("dtype", "bf16") };
     L.mix_a = op(b, "mhc_mix", mixp, { L.hc_a_fn, L.hc_a_scale, L.hc_a_base }, { m.h0 },
                  { m.pre_a, m.post, m.comb });
+    const bool prev_steered = l > 0 && m.layers[(size_t)(l - 1)].proj.steered();
     if (!m.zero) {
         L.attn_norm = w("blk.%d.attn_norm.weight", RAD_F32, { D });
         /* The previous layer's post_f writes h0 straight into this collapse unless an Engram
-         * block (above) rewrites h0 between them. */
-        if (l > 0 && !L.e_ids)
+         * block (above) rewrites h0 between them or the previous layer carries HcProject steering. */
+        if (l > 0 && !L.e_ids && !prev_steered)
             L.pcn_a = post_collapse_norm(b, m, T, L.attn_norm, m.act.x, m.h1, m.h0, m.pre_f,
                                          m.xcol, m.xn);
-        if (l > 0 && !L.e_ids && ar_pcn_world(m)) {
+        if (l > 0 && !L.e_ids && !prev_steered && ar_pcn_world(m)) {
             const int wmode = (!g.wire_exact && g.world == 4) ? 6 : 0;
             L.ar_pcn_a = ar_post_collapse_norm(b, m, T, wmode, L.attn_norm, m.act.x, m.h1, m.post,
                                                m.comb, m.h0, m.pre_f, m.xcol, m.xn);
         }
         if (!L.pcn_a) L.cn_a = collapse_norm(b, m, T, L.attn_norm, m.h0, m.pre_f, m.xcol, m.xn);
-    } else if (l > 0 && !L.e_ids && ar_pcn_world(m)) {
+    } else if (l > 0 && !L.e_ids && !prev_steered && ar_pcn_world(m)) {
         /* The fused form is a collective: every rank launches that kernel or none does. So an
          * attention-zero rank declares it too, with the attention norm's gain it otherwise
          * never loads; nothing on this rank reads the xn it writes, and its collapse stands in
@@ -2567,6 +2573,8 @@ static int layer(RadBuilder* b, Model& m, Layer& L, int l) {
      * row cap is the decode bound here too. */
     if (m.trim & kTrimShRouter) L.moe.sh_router_rows = ar_pcn_max_rows();
     L.post_f = op(b, "mhc_post", hcp, {}, { m.act.x, m.h1, m.post, m.comb }, { m.h0 });
+    DS_TRY(L.proj.declare(b, nm.f("blk.%d", l), g, l, m.cvec, m.proj_on, m.h0, c.hc, 0,
+                          m.row_gates));
     return RAD_OK;
 }
 
@@ -3694,7 +3702,12 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
                                                                    : total_layers;
         }
     }
+    m.cvec = ctx->cvec;
+    m.cvec_has_pid = ctx->cvec && ctx->cvec->tgate_has_pid != 0;
+    m.proj_on = HcProject::declare_mask(b, nm.f("projection_on"), g, ctx->cvec);
+    m.row_gates = HcProject::declare_row_gates(b, nm.f("cvec_row_gates"), g, ctx->cvec);
     for (int l = 0; l < c.n_layer; ++l) DS_TRY(layer(b, m, m.layers[(size_t)l], l));
+    m.cvec = nullptr;
     {
         int routers = 0, held = 0;
         for (const Layer& L : m.layers)
@@ -3707,12 +3720,16 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
     /* A layer whose next consumer declared the fused form can hand it the sum. The MoE block
      * skips its own all-reduce only while the step is inside that form's row cap, so a wide
      * prefill still reduces on its own and the plain post_collapse_norm runs. */
-    m.pcn_fin = post_collapse_norm(b, m, T, m.final_gain, m.act.x, m.h1, m.h0, m.pre_f, m.xcol,
-                                   m.final_hidden);
-    if (m.pcn_fin && !m.layers.empty() && g.world == 4 && m.ar_pcn4) {
-        const int wmode = (!g.wire_exact && g.world == 4) ? 6 : 0;
-        m.ar_pcn_fin = ar_post_collapse_norm(b, m, T, wmode, m.final_gain, m.act.x, m.h1, m.post,
-                                             m.comb, m.h0, m.pre_f, m.xcol, m.final_hidden);
+    const bool last_steered = !m.layers.empty() && m.layers.back().proj.steered();
+    if (!last_steered) {
+        m.pcn_fin = post_collapse_norm(b, m, T, m.final_gain, m.act.x, m.h1, m.h0, m.pre_f, m.xcol,
+                                       m.final_hidden);
+        if (m.pcn_fin && !m.layers.empty() && g.world == 4 && m.ar_pcn4) {
+            const int wmode = (!g.wire_exact && g.world == 4) ? 6 : 0;
+            m.ar_pcn_fin = ar_post_collapse_norm(b, m, T, wmode, m.final_gain, m.act.x, m.h1,
+                                                 m.post, m.comb, m.h0, m.pre_f, m.xcol,
+                                                 m.final_hidden);
+        }
     }
     if (ar_pcn_world(m)) {
         const bool ti8 = !m.g.wire_exact && m.g.world == 4;
@@ -4502,7 +4519,8 @@ static void step(RadCtx* x, const RadBatch* batch) {
 
     /* Set where the previous layer's tail issued a connection's had_quant form (conn_hq). */
     bool conn_fed = false;
-    const CedWindow cwin = ced_compact_range(c, batch);
+    const CedWindow cwin = (m.cvec_has_pid && batch->control_vector) ? CedWindow{}
+                                                                     : ced_compact_range(c, batch);
     const int64_t cw0 = cwin.r0;
     const bool cpart = cwin.rn > 0 && cwin.rn < T;
     const int32_t* const cpositions = batch->positions + (intptr_t)cw0;
@@ -5229,6 +5247,7 @@ static void step(RadCtx* x, const RadBatch* batch) {
         else
             RAD_ISSUE_N(x, L.post_f, N, rw(part, m.act.x), rw(part, m.h1), rw(part, m.post),
                         rw(part, m.comb), rw(part, m.h0));
+        if (L.proj.steered_step(batch)) L.proj.step(x, batch, part ? cw0 : 0, N);
     }
     if (ced_skip_after >= 0) return;
     const int64_t N_t = cpart ? cwin.rn : T;
@@ -5281,6 +5300,7 @@ static int probe(const RadModelMeta* meta, RadArchProbe* out) {
      * this plugin issues, and the ones it shares with other plugins at RADIANCE_DS41_CHAIN=1
      * (rad_kernel_chain). */
     out->chain_pays = RAD_CHAIN_ALWAYS;
+    out->control_vector_ok = 1;
     return RAD_OK;
 }
 

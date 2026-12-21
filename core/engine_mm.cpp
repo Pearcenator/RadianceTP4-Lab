@@ -171,7 +171,8 @@ int Engine::run_encodes() {
         return k;
     };
     auto cache_lookup = [&](mm::Item& it) -> bool {
-        if (enc.align_dim > 0 || enc.bound_dim > 0) return false;
+        if (enc.align_dim > 0 || enc.bound_dim > 0 || enc.span_rows != 0 || !it.types.empty())
+            return false;
         if (it.key_hi == 0 && it.key_lo == 0) return false;
         const auto hit = mm_cache_idx_.find(cache_key_of(it));
         if (hit == mm_cache_idx_.end()) return false;
@@ -185,7 +186,8 @@ int Engine::run_encodes() {
         return true;
     };
     auto cache_store = [&](const mm::Item& it) {
-        if (enc.align_dim > 0 || enc.bound_dim > 0) return;
+        if (enc.align_dim > 0 || enc.bound_dim > 0 || enc.span_rows != 0 || !it.types.empty())
+            return;
         if ((it.key_hi == 0 && it.key_lo == 0) || it.embd.empty()) return;
         int64_t bytes = (int64_t)(it.embd.size() * sizeof(uint16_t));
         for (const auto& plane : it.aux_embd) bytes += (int64_t)(plane.size() * sizeof(uint16_t));
