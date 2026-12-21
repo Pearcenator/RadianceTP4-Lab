@@ -1434,7 +1434,20 @@ inline int MoeQ::declare(RadBuilder* b, Names& nm, const Geom& geom, int l,
         const GlmRouter::Src rs{ src.router, src.router_bias, src.router_bias_vl };
         Geom rg = g;
         if (c.router_k) rg.n_embd = c.router_k;
-        RAD_ARCH_TRY(glm_router.declare(b, nm, rg, l, nm.f("blk.%d.glm_router", l), rc, wire, rs));
+        /* GlmRouter::declare scopes `name` via nm.f("%s.weight", name), so pass an unscoped stem
+         * to get canonical single-scoped `mtp.blk.<l>.glm_router.*` on v2.11.0+ containers, while
+         * falling back to the legacy v2.10.1 doubled-scope name (`mtp.mtp.blk.<l>.glm_router.*`)
+         * when only that encoding exists in an older .rad container. */
+        const char* rstem = nm.ckpt("blk.%d.glm_router", l);
+        {
+            RadEncoding re{};
+            if (!weight_enc(b, nm.f("%s.weight", rstem), &re)) {
+                const char* legacy = nm.f("blk.%d.glm_router", l);
+                if (std::strcmp(legacy, rstem) != 0 && weight_enc(b, nm.f("%s.weight", legacy), &re))
+                    rstem = legacy;
+            }
+        }
+        RAD_ARCH_TRY(glm_router.declare(b, nm, rg, l, rstem, rc, wire, rs));
         w_router = glm_router.projection;
         const int32_t* rorder = c.router_order ? c.router_order
                                   : (label_ids.empty() ? nullptr : label_ids.data());
