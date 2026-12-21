@@ -692,8 +692,7 @@ static int probe_trunk(RadBuilder* b, Model& m, const Shape& s, const RadBuildCt
     /* Keep shortcut-overlap opt-in under auto: opening a second AQL queue (lane1) on multi-rank
      * gfx1201 triggers MES multi-queue scheduling stalls (+100% decode regression on Flash 422B
      * expert_tiered and intermittent -34% slow boots on Nano 95B all_vram). */
-    m.lane1_overlap = s.n_moe > 0 && !m.calib_out_dir && !std::strcmp(overlap_opt, "on");
-    m.moe_cfg.lane1_routed = m.lane1_overlap;
+    m.lane1_overlap = false;
 
     bool probed_first_moe = false;
     for (size_t li = 0; li < m.layers.size(); ++li) {
@@ -1054,12 +1053,6 @@ static int declare_mtp(RadBuilder* b, Model& m, const RadModelMeta* meta, const 
     RAD_ARCH_TRY(m.mtp_sdsa.declare(b, m.mtp.nm, g, l, m.sdsa_wire,
                                     m.mtp.nm.ckpt("%s.attention", Ml5Mtp::kPre), hc,
                                     m.mtp_sdsa_cfg));
-    if (m.weight_pf && m.mtp_sdsa.wo.w) {
-        m.mtp_sdsa.op_pf_wo = decl_prefetch(b, m.mtp_sdsa.wo.w, kMixerOutPrefetchBytes);
-        m.mtp_sdsa.op_pf_wo_v = decl_prefetch(b, m.mtp_sdsa.wo.w, kMixerOutPrefetchBytes,
-                                              kPrefetchBlocksVerify);
-        m.mtp_sdsa.pf_wo_v_rows = kVerifyRows;
-    }
     RAD_ARCH_TRY(m.mtp.declare_join(b, fuse_sdsa_ar));
     /* The head sums routed + shared itself (one stream, no wide write to do it). At TP2 on the
      * exact wire with ar_rmsnorm available, leave the TP-sharded routed + shared reduction to
@@ -1228,7 +1221,6 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
         m.mtp_moe_cfg = m.moe_cfg;
         m.mtp_moe_cfg.combine = true;
         m.mtp_moe_cfg.own_reduce = true;
-        m.mtp_moe_cfg.lane1_routed = false;
         m.mtp_moe_cfg.overlap_lane = false;
         char mtp_lat_out[64], mtp_sh_dn[64];
         std::snprintf(mtp_lat_out, sizeof mtp_lat_out, "blk.%d.ffn_latent_out", ml);
@@ -1269,7 +1261,6 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
                 m.mtp_moe_cfg.width_split = false;
                 RAD_ARCH_TRY(NemoChonkMoe::expert_window(s.moe, world, ctx->rank,
                                                           &m.mtp_moe_cfg));
-                m.mtp_moe_cfg.lane1_routed = false;
                 if (m.mtp_moe_cfg.expert_base == 0) {
                     m.probed_mtp_moe.cfg.n_expert = m.mtp_moe_cfg.n_expert;
                     m.probed_mtp_moe.cfg.expert_base = 0;
@@ -1452,17 +1443,6 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
     if (lane1_win) RAD_ARCH_TRY(rad_lane1_window_end(b));
     if (m.weight_pf) {
         for (Layer& lay : m.layers) {
-            if (lay.bl.mixer == 'M' && lay.gdp.out.w) {
-                lay.gdp.op_pf_out = decl_prefetch(b, lay.gdp.out.w, kMixerOutPrefetchBytes);
-                lay.gdp.op_pf_out_v = decl_prefetch(b, lay.gdp.out.w, kMixerOutPrefetchBytes,
-                                                    kPrefetchBlocksVerify);
-                lay.gdp.pf_out_v_rows = kVerifyRows;
-            } else if (lay.bl.mixer != 'M' && lay.sdsa.wo.w) {
-                lay.sdsa.op_pf_wo = decl_prefetch(b, lay.sdsa.wo.w, kMixerOutPrefetchBytes);
-                lay.sdsa.op_pf_wo_v = decl_prefetch(b, lay.sdsa.wo.w, kMixerOutPrefetchBytes,
-                                                    kPrefetchBlocksVerify);
-                lay.sdsa.pf_wo_v_rows = kVerifyRows;
-            }
             if (lay.bl.ffn == 'E' && lay.moe.moe.glm_router.projection) {
                 lay.op_pf_router = decl_prefetch(b, lay.moe.moe.glm_router.projection,
                                                  kRouterPrefetchBytes);
@@ -1608,8 +1588,8 @@ static void step(RadCtx* c, const RadBatch* batch) {
             l.moe.step_routed(c, batch);
             rad_lane(c, 0);
         }
-        if (l.bl.mixer == 'M') l.gdp.step(c, batch, !ov);
-        else                   l.sdsa.step(c, batch, !ov);
+        if (l.bl.mixer == 'M') l.gdp.step(c, batch);
+        else                   l.sdsa.step(c, batch);
         if (!l.bl.ffn) continue;
         if (!ov && batch->phase == RAD_PHASE_DECODE && l.bl.ffn == 'E' &&
             l.moe.moe.glm_router.projection)
