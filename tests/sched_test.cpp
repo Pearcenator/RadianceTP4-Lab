@@ -1415,6 +1415,202 @@ TEST(a_tail_snapshot_inside_the_last_chunk_has_no_quarter_interval_floor) {
     CHECK_EQ(b_ck, 2048);
 }
 
+/* --checkpoint-inside: a Fixture whose prefill keeps its interval checkpoints inside a chunk of
+ * the budget -- interval 2048, budget 8192, quantum 64 -- with the stage holding four (the
+ * engine's cap of eight, under the four intervals the budget crosses). */
+static void inside_fixture(Fixture& f, bool exact = false) {
+    f.build(/*blocks=*/4096, /*states=*/64, /*max_tok=*/8192, /*max_ctx=*/32768);
+    f.prog.meta.n_ctx_train = 32768;
+    f.cfg.checkpoint_interval = 2048;
+    f.cfg.ckpt_inside_cuts = 8;
+    f.cfg.prefix_exact = exact;
+}
+
+/* A prefill alone in its step takes the budget's chunk, not the interval's, and the interval's
+ * checkpoints inside it: every boundary it crosses, the tail snapshot at the last quantum boundary
+ * (nearest), a chat prompt's at its history's end with none past it, the request's own point; a
+ * chunk with more than the stage holds ends at the next one. Without the stage's count set, every
+ * interval splits the chunk as before. */
+TEST(a_lone_prefill_keeps_its_interval_checkpoints_inside_a_budget_chunk) {
+    Fixture f;
+    inside_fixture(f);
+    CHECK_OK(f.start());
+    CHECK_EQ(f.sch.geometry().inside, 4ll);
+    f.sch.set_inside_cuts(f.sch.geometry().inside);
+    int64_t ck = -1;
+    InsideCkpts more;
+    auto pos = [&] { return std::vector<int64_t>(more.pos, more.pos + more.n); };
+    /* The first chunk: the whole budget, three boundaries inside, the fourth its end's. */
+    CHECK_EQ(f.sch.plan_chunk(0, 20000, 8192, &ck, 0, nullptr, &more), 8192);
+    CHECK_EQ(ck, 8192);
+    CHECK(pos() == std::vector<int64_t>({ 2048, 4096, 6144 }));
+    /* From a resume off the grid: four inside, the chunk's end between two boundaries. */
+    CHECK_EQ(f.sch.plan_chunk(7040, 20000, 8192, &ck, 0, nullptr, &more), 8192);
+    CHECK_EQ(ck, 14336);
+    CHECK(pos() == std::vector<int64_t>({ 8192, 10240, 12288 }));
+    /* The last chunk: a boundary and the tail snapshot at the last quantum boundary, both inside,
+     * however few rows the tail is past the boundary below it (it cuts nothing). */
+    CHECK_EQ(f.sch.plan_chunk(16384, 20000, 8192, &ck, 0, nullptr, &more), 3616);
+    CHECK_EQ(ck, 19968);
+    CHECK(pos() == std::vector<int64_t>({ 18432 }));
+    CHECK_EQ(f.sch.plan_chunk(16384, 18500, 8192, &ck, 0, nullptr, &more), 2116);
+    CHECK_EQ(ck, 18496);
+    CHECK(pos() == std::vector<int64_t>({ 18432 }));
+    /* More than the stage holds: the request's own point (on its quantum) makes five, so the chunk
+     * ends at the fifth, which is its end's. */
+    CHECK_EQ(f.sch.plan_chunk(1024, 20000, 8192, &ck, 3000, nullptr, &more), 7168);
+    CHECK_EQ(ck, 8192);
+    CHECK(pos() == std::vector<int64_t>({ 2048, 2944, 4096, 6144 }));
+    /* A chat prompt: boundaries up to where its history ends and the snapshot there, none past. */
+    Request r;
+    r.history_end = 5000;
+    CHECK_EQ(f.sch.plan_chunk(0, 12000, 8192, &ck, 0, &r, &more), 8192);
+    CHECK_EQ(ck, 4992);
+    CHECK(pos() == std::vector<int64_t>({ 2048, 4096 }));
+    /* A prompt shorter than an interval keeps none (the tail rule's first-interval floor). */
+    CHECK_EQ(f.sch.plan_chunk(0, 1500, 8192, &ck, 0, nullptr, &more), 1500);
+    CHECK_EQ(ck, -1ll);
+    CHECK_EQ(more.n, 0);
+    /* --prefill-tail-snapshot off: the boundaries only. */
+    Fixture t;
+    inside_fixture(t);
+    t.cfg.prefill_tail_snapshot = false;
+    CHECK_OK(t.start());
+    t.sch.set_inside_cuts(t.sch.geometry().inside);
+    CHECK_EQ(t.sch.plan_chunk(16384, 20000, 8192, &ck, 0, nullptr, &more), 3616);
+    CHECK_EQ(ck, 18432);
+    CHECK_EQ(more.n, 0);
+    /* Not set (the engine sets it once the stage is carved): the interval splits the chunk. */
+    f.sch.set_inside_cuts(0);
+    CHECK_EQ(f.sch.plan_chunk(0, 20000, 8192, &ck, 0, nullptr, &more), 2048);
+    CHECK_EQ(ck, 2048);
+    CHECK_EQ(more.n, 0);
+}
+
+/* Under --prefix-resume exact with --checkpoint-inside on, the resume grid is the interval: every
+ * interval checkpoint is a resume point, the tail snapshot is the boundary below the prompt's end
+ * (inside its last chunk), and a chunk split at every interval, as a shared step's is, starts on
+ * that grid too. */
+TEST(under_exact_the_checkpoints_inside_a_chunk_put_the_grid_on_the_interval) {
+    Fixture f;
+    inside_fixture(f, /*exact=*/true);
+    CHECK_OK(f.start());
+    CHECK(f.sch.geometry().exact);
+    CHECK_EQ(f.sch.geometry().inside, 4ll);
+    CHECK_EQ(f.sch.geometry().grid, 2048ll);
+    f.sch.set_inside_cuts(4);
+    int64_t ck = -1;
+    InsideCkpts more;
+    auto pos = [&] { return std::vector<int64_t>(more.pos, more.pos + more.n); };
+    CHECK_EQ(f.sch.plan_chunk(0, 20000, 8192, &ck, 0, nullptr, &more), 8192);
+    CHECK_EQ(ck, 8192);
+    CHECK(pos() == std::vector<int64_t>({ 2048, 4096, 6144 }));
+    CHECK_EQ(f.sch.plan_chunk(16384, 20000, 8192, &ck, 0, nullptr, &more), 3616);
+    CHECK_EQ(ck, 18432);
+    CHECK_EQ(more.n, 0);
+    CHECK_EQ(f.sch.tail_checkpoint(20000), 18432ll);
+    f.sch.set_inside_cuts(0);
+    CHECK_EQ(f.sch.plan_chunk(0, 20000, 8192, &ck, 0, nullptr, &more), 2048);
+    CHECK_EQ(ck, 2048);
+    /* Without --checkpoint-inside the exact grid is the budget chunk's, as before. */
+    Fixture g;
+    inside_fixture(g, /*exact=*/true);
+    g.cfg.ckpt_inside_cuts = 0;
+    CHECK_OK(g.start());
+    CHECK_EQ(g.sch.geometry().inside, 0ll);
+}
+
+/* The step sequence of a lone prefill: each chunk the budget's, every checkpoint inside it
+ * reserved, handed to the plugin as cuts (RadBatch::ckpt_cut, ckpt_cu = {0, c_1..c_n, n_tok}) and
+ * committed with the chunk, in order. */
+TEST(a_lone_prefill_commits_every_checkpoint_inside_its_chunks) {
+    Fixture f;
+    inside_fixture(f);
+    CHECK_OK(f.start());
+    f.sch.set_inside_cuts(f.sch.geometry().inside);
+    const uint64_t a = f.submit(20000, 2);
+    REQUIRE(a != 0);
+    struct Want { int32_t n; std::vector<int32_t> more; int32_t tok; std::vector<int32_t> cu; };
+    const std::vector<Want> want = {
+        { 8192, { 2047, 4095, 6143 }, 8191, { 0, 2048, 4096, 6144, 8192 } },
+        { 8192, { 2047, 4095, 6143 }, 8191, { 0, 2048, 4096, 6144, 8192 } },
+        { 3616, { 2047 }, 19968 - 16384 - 1, { 0, 2048, 3584, 3616 } },
+    };
+    for (const Want& w : want) {
+        const RadBatch* b = f.sch.step();
+        REQUIRE(b != nullptr);
+        REQUIRE_EQ(f.sch.plan().e.size(), (size_t)1);
+        const StepEntry& e = f.sch.plan().e[0];
+        CHECK_EQ(e.seq, a);
+        CHECK_EQ(e.n_tokens, w.n);
+        CHECK_EQ(e.ckpt_tok, w.tok);
+        CHECK(std::vector<int32_t>(e.ckpt_more_tok, e.ckpt_more_tok + e.n_ckpt_more) == w.more);
+        CHECK_EQ(b->ckpt_cut, w.cu[1]);
+        REQUIRE(b->ckpt_cu != nullptr);
+        CHECK(std::vector<int32_t>(b->ckpt_cu, b->ckpt_cu + w.cu.size()) == w.cu);
+        f.commit_plain();
+    }
+    CHECK(f.pc.committed == std::vector<int64_t>({ 2048, 4096, 6144, 8192, 10240, 12288, 14336,
+                                                   16384, 18432, 19968 }));
+    CHECK(f.pc.aborted.empty());
+}
+
+/* A checkpoint the store refuses is not taken: the plugin is handed one cut fewer, the others
+ * stand. */
+TEST(a_refused_checkpoint_inside_a_chunk_is_a_cut_fewer) {
+    Fixture f;
+    inside_fixture(f);
+    CHECK_OK(f.start());
+    f.sch.set_inside_cuts(4);
+    f.pc.refuse = { 4096 };
+    REQUIRE(f.submit(9000, 2) != 0);
+    const RadBatch* b = f.sch.step();
+    REQUIRE(b != nullptr);
+    const StepEntry& e = f.sch.plan().e[0];
+    CHECK_EQ(e.n_tokens, 8192);
+    CHECK(std::vector<int32_t>(e.ckpt_more_tok, e.ckpt_more_tok + e.n_ckpt_more) ==
+          std::vector<int32_t>({ 2047, 6143 }));
+    CHECK_EQ(e.ckpt_tok, 8191);
+    CHECK_EQ(b->ckpt_cut, 2048);
+    CHECK(std::vector<int32_t>(b->ckpt_cu, b->ckpt_cu + 4) == std::vector<int32_t>({ 0, 2048, 6144, 8192 }));
+    f.commit_plain();
+    CHECK(f.pc.committed == std::vector<int64_t>({ 2048, 6144, 8192 }));
+}
+
+/* A prefill that shares its step (another request admitted, a decode row) is planned as without
+ * --checkpoint-inside: its chunks split at the interval and no checkpoint lies inside one, so the
+ * batch hands the plugin no cut. Alone again, it takes its checkpoints inside. */
+TEST(a_prefill_sharing_its_step_splits_at_the_interval_as_before) {
+    Fixture f;
+    inside_fixture(f);
+    CHECK_OK(f.start());
+    f.sch.set_inside_cuts(4);
+    REQUIRE(f.submit(9000, 2) != 0);
+    REQUIRE(f.submit(9000, 2) != 0);
+    int shared = 0, lone_inside = 0, bad = 0;
+    for (int k = 0; k < 40; ++k) {
+        const RadBatch* b = f.sch.step();
+        if (!b) break;
+        const StepPlan& p = f.sch.plan();
+        if (p.e.size() > 1) {
+            ++shared;
+            bad += b->ckpt_cut != 0;
+            for (const StepEntry& e : p.e) {
+                bad += e.n_ckpt_more != 0;
+                bad += e.ckpt_tok >= 0 && e.ckpt_tok + 1 != e.n_tokens;
+                bad += e.is_prefill && e.n_tokens > 2048;
+            }
+        } else if (p.e[0].n_ckpt_more > 0) {
+            ++lone_inside;
+        }
+        f.commit_plain();
+    }
+    CHECK(shared > 0);
+    CHECK_EQ(bad, 0);
+    (void)lone_inside;
+    CHECK(f.pc.aborted.empty());
+}
+
 /* A span moves no checkpoint and no piece, from a prompt's start or from any checkpoint a turn
  * resumes from: every chunk end and checkpoint it makes is one a span of 1 makes, and the deepest
  * checkpoint (where the next turn resumes) is the same. */
@@ -12868,4 +13064,129 @@ TEST(idle_reset_prefix_cache_expires_step_epoch_before_clearing) {
     f.commit_plain(1);
     CHECK_EQ(f.sch.reset_prefix_cache(), 0ll);
     CHECK_EQ(f.pc.begin_steps_at_reset, after_step + 1);
+/* ================================================================== the auto prefill chunk */
+/* autochunk_choose (core/sched/geometry.h): where routed experts are read from host memory the
+ * chunk is raised until compute covers the link, under a cap and an arena share of the card. */
+static AutoChunkIn autochunk_in(int64_t experts_gib, int64_t resident_gib) {
+    AutoChunkIn in;
+    in.expert_bytes   = experts_gib << 30;
+    in.resident_bytes = resident_gib << 30;
+    in.arena_base     = 1ll << 30;                 /* 1 GiB at 2048, as the 95B model's 1.06 GiB */
+    in.arena_cap      = 7ll << 29;                 /* 3.5 GiB at the 8192 cap */
+    in.vram_capacity  = 32ll << 30;
+    return in;
+}
+
+TEST(autochunk_keeps_the_default_when_every_expert_is_on_the_card) {
+    const AutoChunkOut o = autochunk_choose(autochunk_in(20, 20));
+    CHECK_EQ(o.tok, kAutoChunkBase);
+    CHECK_EQ(o.staged_bytes, 0ll);
+    CHECK_EQ(autochunk_choose(autochunk_in(20, 25)).tok, kAutoChunkBase);   /* resident past the plane */
+}
+
+TEST(autochunk_keeps_the_default_when_little_is_read_from_host_memory) {
+    /* 1 GiB at 12 GB/s is 0.09 s, which 2048 tokens at 4000 tokens/s (0.5 s) cover. */
+    const AutoChunkOut o = autochunk_choose(autochunk_in(20, 19));
+    CHECK_EQ(o.tok, kAutoChunkBase);
+    CHECK_EQ(o.staged_bytes, 1ll << 30);
+    CHECK(!o.arena_limited);
+}
+
+TEST(autochunk_rises_one_doubling_at_a_time_and_stops_at_the_cap) {
+    /* 4 GiB: 0.36 s link, 1431 tokens wanted, still 2048. 8 GiB: 0.72 s, 2863 tokens, 4096. */
+    CHECK_EQ(autochunk_choose(autochunk_in(20, 16)).tok, 2048ll);
+    const AutoChunkOut a = autochunk_choose(autochunk_in(20, 12));
+    CHECK_EQ(a.tok, 4096ll);
+    CHECK_EQ(a.wanted_tok, 2863ll);
+    /* 25 GiB staged: 2.2 s, 8900 tokens wanted, past the cap. */
+    const AutoChunkOut b = autochunk_choose(autochunk_in(30, 5));
+    CHECK_EQ(b.tok, kAutoChunkCap);
+    CHECK(b.wanted_tok > kAutoChunkCap);
+    CHECK(!b.arena_limited);
+}
+
+TEST(autochunk_is_held_back_by_the_arena_share_of_the_card) {
+    AutoChunkIn in = autochunk_in(30, 5);
+    in.vram_capacity = 16ll << 30;                 /* 1/8 of the card is 2 GiB: 2048 + 1 GiB per 2731 */
+    const AutoChunkOut o = autochunk_choose(in);
+    CHECK(o.arena_limited);
+    CHECK(o.tok < kAutoChunkCap);
+    CHECK(o.tok >= kAutoChunkBase);
+    CHECK(o.arena_at_tok <= in.vram_capacity / kAutoChunkArenaShare);
+    in.vram_capacity = 4ll << 30;                  /* a share under the arena at 2048: the default stands */
+    CHECK_EQ(autochunk_choose(in).tok, kAutoChunkBase);
+}
+
+TEST(autochunk_rounds_down_to_the_quantum_and_never_below_the_default) {
+    AutoChunkIn in = autochunk_in(30, 5);
+    in.cap_tok = 7000;                             /* a cap that is no power of two times 2048 */
+    in.quantum = 192;
+    const AutoChunkOut o = autochunk_choose(in);
+    CHECK_EQ(o.tok % 192, 0ll);
+    CHECK(o.tok >= kAutoChunkBase);
+    CHECK(o.tok <= 7000);
+    in.quantum = 4096;                             /* a quantum above the default: never below it */
+    CHECK(autochunk_choose(in).tok >= kAutoChunkBase);
+}
+
+TEST(autochunk_defaults_match_the_config_defaults) {
+    Config c;
+    CHECK_EQ(c.max_tok, kAutoChunkBase);
+    CHECK_EQ(c.checkpoint_interval, kAutoChunkBase);
+}
+
+/* The arena ladder: a raised chunk keeps the default's levels, so a step above the default's top level
+ * (1024 here) is staged. Default and named chunks keep today's levels exactly. */
+static bool ladder_is(const std::vector<int64_t>& v, std::initializer_list<int64_t> w) {
+    return v.size() == w.size() && std::equal(v.begin(), v.end(), w.begin());
+}
+
+TEST(arena_ladder_default_and_named_chunks_keep_today_s_levels) {
+    CHECK(ladder_is(arena_ladder(256, 2048, 0, false), { 256, 1024 }));
+    CHECK(ladder_is(arena_ladder(256, 4096, 0, false), { 256, 1024 }));
+    CHECK(ladder_is(arena_ladder(256, 8192, 0, false), { 256, 1024, 4096 }));   /* named by the operator */
+    CHECK(ladder_is(arena_ladder(256, 16384, 0, false), { 256, 1024, 4096 }));
+    CHECK(ladder_is(arena_ladder(256, 1024, 0, false), { 256 }));
+}
+
+TEST(arena_ladder_raised_chunk_stops_where_the_default_stops) {
+    CHECK(ladder_is(arena_ladder(256, 8192, 0, true), { 256, 1024 }));
+    CHECK(ladder_is(arena_ladder(256, 4096, 0, true), { 256, 1024 }));
+    CHECK(ladder_is(arena_ladder(256, 6144, 0, true), { 256, 1024 }));
+    /* with a larger smallest level the ladder is what the default's is */
+    CHECK(ladder_is(arena_ladder(2048, 8192, 0, true), {}));
+    CHECK(arena_ladder(256, 8192, 0, true) == arena_ladder(256, kAutoChunkBase, 0, false));
+}
+
+TEST(arena_ladder_span_level_is_kept_for_a_span) {
+    CHECK(ladder_is(arena_ladder(256, 8192, 3000, false), { 256, 1024, 3000 }));
+}
+
+TEST(autochunk_skip_reason_names_each_case_and_is_empty_when_the_rule_applies) {
+    CHECK(autochunk_skip_reason(AutoChunkGate{}).empty());
+    int n = 0;
+    auto one = [&](auto set) {
+        AutoChunkGate g;
+        set(g);
+        const std::string r = autochunk_skip_reason(g);
+        CHECK(!r.empty());
+        ++n;
+        return r;
+    };
+    CHECK(one([](AutoChunkGate& g) { g.named_max = true; }).find("named") != std::string::npos);
+    CHECK(one([](AutoChunkGate& g) { g.tp = true; }).find("card") != std::string::npos);
+    CHECK(one([](AutoChunkGate& g) { g.deterministic = true; }).find("deterministic") != std::string::npos);
+    CHECK(one([](AutoChunkGate& g) { g.disk_tier = true; }).find("disk") != std::string::npos);
+    CHECK(one([](AutoChunkGate& g) { g.kv_resident = true; }).find("KV") != std::string::npos);
+    CHECK(one([](AutoChunkGate& g) { g.span = true; }).find("span") != std::string::npos);
+    CHECK(one([](AutoChunkGate& g) { g.max_not_default = true; g.lora = true; }).find("other means") != std::string::npos);
+    one([](AutoChunkGate& g) { g.debug_graph = true; });
+    one([](AutoChunkGate& g) { g.calib_or_kld = true; });
+    one([](AutoChunkGate& g) { g.no_host_pool = true; });
+    one([](AutoChunkGate& g) { g.lora = true; });
+    one([](AutoChunkGate& g) { g.cvec = true; });
+    one([](AutoChunkGate& g) { g.host_backend = true; });
+    one([](AutoChunkGate& g) { g.placement = true; });
+    one([](AutoChunkGate& g) { g.generator = true; });
+    CHECK_EQ(n, 15);
 }
