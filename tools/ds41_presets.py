@@ -240,7 +240,7 @@ def effective_budget(p):
     """Right-sized memory.host-mib, host-pool-mib, prefix-cache-mib and disk-tier flag."""
     is_tp4_256 = p["cell"] == (4, 256)
     pool_mib = 77824 if is_tp4_256 else p["pool"]
-    prefix_mib = 8192 if is_tp4_256 else p["prefix_mib"]
+    prefix_mib = 49152 if is_tp4_256 else p["prefix_mib"]
     # Cap memory.host-mib to actual pinned allocations + 16 GiB checkpoint-slot headroom so 192/256 GiB
     # presets boot cleanly on slightly smaller hosts (e.g. 224 GiB, iGPU carveouts, ZFS) without OOM.
     needed_pin_mib = ((pool_mib + p["pins_mib"] + prefix_mib + 16 * GIB + 1023) // 1024) * 1024

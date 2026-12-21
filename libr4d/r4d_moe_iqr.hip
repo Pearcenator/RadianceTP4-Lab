@@ -970,9 +970,8 @@ int launch_form(const Launch& g, RadStream stream) {
                           g.c[2], g.c[3], g.sorted, g.off, g.y, (const uint32_t*)g.map, g.T,      \
                           g.N / ((g.mode >> 8) & 0xffu), g.n_expert, g.inv_k, g.x_ld, g.xs_ld,    \
                           g.y_ld, g.mode, g.run_tiles, g.inv_ft)
-            if constexpr (low_pack_form(F::B, F::L)) R4D_MOEIQR_PK(kPackTiles);
-            else if (g.pack_tiles == 10u) R4D_MOEIQR_PK(10u);
-            else                          R4D_MOEIQR_PK(kPackTiles);
+            if (g.pack_tiles == 10u) R4D_MOEIQR_PK(10u);
+            else                     R4D_MOEIQR_PK(kPackTiles);
 #undef R4D_MOEIQR_PK
         }
     } else if (g.map && g.dec_map) {
@@ -1158,16 +1157,22 @@ int moe_iqr_launch(const RadArgs* a, RadStream stream, int ncls) {
          * its bytes are the run map's. */
         const bool split_on = split && split->data && split->dtype == RAD_I32;
         const long long capp = split_on ? pack_cap_split(T, n_expert) : pack_cap(T, n_expert);
+        static const bool u1_pack10 = []() {
+            const char* e = getenv("RADIANCE_DS41_U1_PACK10");
+            return e && e[0] == '1';
+        }();
         const bool low = low_pack_form(fm.bits, fm.L);
-        const bool eligible = !low || pin == kPackTiles ||
-            low_pack_shape(N, K, parts, n_expert, top_k, T);
+        const bool low_ok = u1_pack10
+            ? (T >= n_expert * 64 && ds41_projection(N, K, parts, n_expert, top_k))
+            : low_pack_shape(N, K, parts, n_expert, top_k, T);
+        const bool eligible = !low || pin == kPackTiles || low_ok;
         g.packed = pack_map_form(fm.bits, fm.L) && eligible &&
                    (split_on || (pin ? pin == kPackTiles : T >= kPackMinRowsPerExpert * n_expert)) &&
                    (unsigned long long)M * (unsigned long long)a_ld + (unsigned long long)K <
                        (1ull << 32) &&
                    (unsigned long long)Ms * (unsigned long long)as_ld < (1ull << 32) &&
                    a->scratch_bytes >= r4d_moe_blockmap_bytes(capp);
-        const uint32_t auto_pt = (!low && K >= 1024 && T >= n_expert * 64) ? 10u : kPackTiles;
+        const uint32_t auto_pt = ((!low || u1_pack10) && K >= 1024 && T >= n_expert * 64) ? 10u : kPackTiles;
         g.pack_tiles = (pin == kPackTiles) ? kPackTiles : auto_pt;
         /* Chain the run-map pair (blockmap + moe_iqr_kernel) for decode/verify steps on small
          * mixed-rate cohorts (e.g. 24-32 U3/U4 experts), matching r4d_moe.hip's T <= 1024 gate. */
