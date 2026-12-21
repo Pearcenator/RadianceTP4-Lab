@@ -6465,11 +6465,12 @@ TEST(expert_pooled_lent_strips_fill_reclaim_and_regrow) {
     CHECK_EQ(m.flex_used_bytes(), (int64_t)0);
     CHECK(m.stats().dropped > 0);
 
-    /* Regrow loan back to 16 -> strips MUST still exist and refill cleanly! */
+    /* Regrow loan back to 16 -> strips MUST still exist and refill cleanly once
+     * the post-recall cooldown expires! */
     CHECK_OK(m.set_loan(Mover::kLendArena, 16));
     CHECK(m.flex_offered_bytes() > 0);
     CHECK_OK(m.begin_dispatch(6, &h));
-    CHECK_OK(m.balance(&h));
+    for (int cd = 0; cd <= 8; ++cd) CHECK_OK(m.balance(&h));
     for (int d = 7; d < 12; ++d) {
         CHECK_OK(rad_stream_sync(compute));
         CHECK_OK(rad_stream_sync(m.transfer_stream()));
