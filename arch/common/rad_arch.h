@@ -353,13 +353,14 @@ struct CalibExperts {
      * `.weight`; libquant looks for it before the pooled `<stem>`. A never-routed expert's file
      * has `rows` 0. */
     bool write(const char* dir, const char* stem, int64_t expert_base, uint32_t domain,
-               int rank) const {
+               int rank, const int32_t* expert_ids = nullptr) const {
         std::vector<float> h((size_t)(k * k));
         bool ok = true;
         for (int64_t e = 0; e < ne; ++e) {
             unpack(e, h.data());
+            const int64_t ge = expert_ids ? (int64_t)expert_ids[e] : (expert_base + e);
             char what[256];
-            std::snprintf(what, sizeof what, "%s.%lld", stem, (long long)(expert_base + e));
+            std::snprintf(what, sizeof what, "%s.%lld", stem, (long long)ge);
             ok = calib_write_host_to(dir, h.data(), k, rows[(size_t)e], what, domain, rank) && ok;
         }
         return ok;

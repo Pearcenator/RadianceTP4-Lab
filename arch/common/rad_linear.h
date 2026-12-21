@@ -751,13 +751,19 @@ struct GateQuant {
     bool   situ = false;
     double situ_beta = 4.0, situ_linear_beta = 25.0;
 
+    /* Optional device scalar holding live row count (`eoff[n_reg]` under EP) so the fused
+     * gated-quantiser kernel skips dropped rows past live. */
+    bool   live_ok = false;
+
     /* `step`: with `limit`, clip after the SiLU (`swiglu_step`, Ling-3.0) rather than before it
      * (`swiglu_clamped`, GLM-5.3). `alpha > 0`: GPT-OSS clamped SwiGLU (`swiglu_oss`) with
      * `(up + 1) * gate * sigmoid(alpha * gate)`. Neither has a fused quantiser, so the pair runs. */
     int  declare(RadBuilder* b, const Geom& g, rad_buf gate_up, const ActQ& act, int64_t n,
                  const char* act_name = "silu", int64_t max_rows = 0, bool bf16_out = true,
-                 bool rot = false, double limit = 0, bool step = false, double alpha = 0);
-    void step(RadCtx* c, rad_buf gate_up, int64_t T, int64_t r0 = 0, int64_t rows = 0) const;
+                 bool rot = false, double limit = 0, bool step = false, double alpha = 0,
+                 rad_buf live_buf = 0);
+    void step(RadCtx* c, rad_buf gate_up, int64_t T, int64_t r0 = 0, int64_t rows = 0,
+              RadOperand live_op = RAD_NONE) const;
 };
 
 /* `rot` selects a different op (`gated_had_quant_fp8`), whose rotated codes only a weight stored
@@ -765,10 +771,12 @@ struct GateQuant {
  * bf16 output is unrotated either way. */
 inline int GateQuant::declare(RadBuilder* b, const Geom& g, rad_buf gate_up, const ActQ& act,
                                  int64_t n, const char* act_name, int64_t max_rows,
-                                 bool bf16_out, bool rot, double limit, bool step, double alpha) {
+                                 bool bf16_out, bool rot, double limit, bool step, double alpha,
+                                 rad_buf live_buf) {
     a = act;
     want_x = bf16_out;
     op_quant = 0;
+    live_ok = false;
     this->n = n;
     /* bf16 linears and `silu_only` read the product itself: `silu_mul` into the bf16 plane only,
      * and no rotation. */
@@ -799,8 +807,10 @@ inline int GateQuant::declare(RadBuilder* b, const Geom& g, rad_buf gate_up, con
                             RAD_NOWEIGHTS);
             if (op) {
                 if (want_x && !a.x) return RAD_E_INVAL;
+                live_ok = (live_buf != 0);
+                const rad_buf rd[2] = { gate_up, live_buf };
                 const rad_buf wr[3] = { a.cq(), a.cs(), a.x };
-                rad_op_reads(b, op, &gate_up, 1);
+                rad_op_reads(b, op, rd, live_ok ? 2 : 1);
                 rad_op_writes(b, op, wr, want_x ? 3 : 2);
                 return RAD_OK;
             }
@@ -873,7 +883,8 @@ inline int GateQuant::declare(RadBuilder* b, const Geom& g, rad_buf gate_up, con
                 return RAD_OK;
             }
         }
-        if (clipped && !bf16 && !rot && a.q8_fed && a.q8_rot && a.cg() == 128 && (n & 127) == 0 &&
+        if (clipped && !bf16 && !rot && a.q8_fed && a.q8_rot &&
+            (a.cg() == 128 || a.cg() == 256) && n % a.cg() == 0 &&
             rad_op_declared(b, "relu2_clamped_had_quant_i8g")) {
             op = RAD_OP(b, "relu2_clamped_had_quant_i8g",
                         RAD_PARAMS(RAD_RANGE("M", 1, rows), RAD_INT("n", n),
@@ -881,8 +892,9 @@ inline int GateQuant::declare(RadBuilder* b, const Geom& g, rad_buf gate_up, con
                                    RAD_INT("group", a.cg()), RAD_STR("dtype", g.dtype)),
                         RAD_NOWEIGHTS);
             if (op) {
+                const rad_buf rd[2] = { gate_up, active_rows_buf };
                 const rad_buf wr[3] = { a.cq(), a.cs(), a.x };
-                rad_op_reads(b, op, &gate_up, 1);
+                rad_op_reads(b, op, rd, active_rows_buf ? 2 : 1);
                 rad_op_writes(b, op, wr, want_x ? 3 : 2);
                 clamped_fused = true;
                 clamped_fp8 = false;
@@ -926,25 +938,27 @@ inline int GateQuant::declare(RadBuilder* b, const Geom& g, rad_buf gate_up, con
         const bool hi8 = a.q8_fed && a.q8_rot;
         const int64_t rows = max_rows > 0 ? max_rows : g.max_tok;
         const bool oss = alpha > 0.0;
-        if (fuse_clamped && !step && !oss && !bf16 && !a.q8_fed && a.cq() && a.cs() &&
+        if (fuse_clamped && !step && !oss && !bf16 && !a.q8_fed && !a.ue8m0 && a.cq() && a.cs() &&
             rad_op_declared(b, "swiglu_clamped_quant_fp8")) {
             op =
                 RAD_OP(b, "swiglu_clamped_quant_fp8",
                        RAD_PARAMS(RAD_RANGE("M", 1, rows), RAD_INT("n", n), RAD_F64("limit", limit),
-                                  RAD_INT("group", RAD_SCALE_GROUP), RAD_STR("dtype", g.dtype)),
+                                  RAD_INT("group", a.cg()), RAD_STR("dtype", g.dtype)),
                        RAD_NOWEIGHTS);
             if (op) {
+                live_ok = (live_buf != 0);
+                const rad_buf rd[2] = { gate_up, live_buf };
                 const rad_buf wr[3] = { a.cq(), a.cs(), a.x };
-                rad_op_reads(b, op, &gate_up, 1);
+                rad_op_reads(b, op, rd, live_ok ? 2 : 1);
                 rad_op_writes(b, op, wr, want_x ? 3 : 2);
                 clamped_fused = true;
                 clamped_fp8 = false;
                 return RAD_OK;
             }
         }
-        /* Its rotated int8 twin, for an i8a8h consumer: declared only by the GLM kernel plugin
-         * (plugin/glm), byte-identical to swiglu_clamped + had_quant_act_i8g at the consumer's
-         * group. Without that plugin the pair below is issued as before. */
+        /* Its rotated int8 twin, for an i8a8h consumer: byte-identical to swiglu_clamped +
+         * had_quant_act_i8g at the consumer's group. Without a fused kernel the pair below is
+         * issued as before. */
         if (fuse_clamped && !step && !oss && !bf16 && hi8 && a.cq() && a.cs() &&
             rad_op_declared(b, "swiglu_clamped_had_quant_i8g")) {
             op = RAD_OP(b, "swiglu_clamped_had_quant_i8g",
@@ -953,8 +967,10 @@ inline int GateQuant::declare(RadBuilder* b, const Geom& g, rad_buf gate_up, con
                                    RAD_STR("dtype", g.dtype)),
                         RAD_NOWEIGHTS);
             if (op) {
+                live_ok = (live_buf != 0);
+                const rad_buf rd[2] = { gate_up, live_buf };
                 const rad_buf wr[3] = { a.cq(), a.cs(), a.x };
-                rad_op_reads(b, op, &gate_up, 1);
+                rad_op_reads(b, op, rd, live_ok ? 2 : 1);
                 rad_op_writes(b, op, wr, want_x ? 3 : 2);
                 clamped_fused = true;
                 clamped_fp8 = false;
@@ -1037,14 +1053,16 @@ inline int GateQuant::declare(RadBuilder* b, const Geom& g, rad_buf gate_up, con
         return op && op_q ? RAD_OK : RAD_E_INVAL;
     }
     if (!op) return RAD_E_INVAL;
+    live_ok = (live_buf != 0);
+    const rad_buf rd[2] = { gate_up, live_buf };
     const rad_buf wr[3] = { a.cq(), a.cs(), a.x };
-    rad_op_reads (b, op, &gate_up, 1);
+    rad_op_reads (b, op, rd, live_ok ? 2 : 1);
     rad_op_writes(b, op, wr, want_x ? 3 : 2);
     return RAD_OK;
 }
 
 inline void GateQuant::step(RadCtx* c, rad_buf gate_up, int64_t T, int64_t r0,
-                               int64_t rows) const {
+                               int64_t rows, RadOperand live_op) const {
     if (rows <= 0) rows = T - r0;
     if (ungated) {
         if (clamped_fused) {
@@ -1059,7 +1077,9 @@ inline void GateQuant::step(RadCtx* c, rad_buf gate_up, int64_t T, int64_t r0,
                 RAD_ISSUE_N(c, op, rows, brow_slice(gate_up, r0, rows, n),
                             brow_slice(a.cq(), r0, rows, n),
                             brow_slice(a.cs(), r0, rows, n / a.cg()),
-                            want_x ? brow_slice(a.x, r0, rows, n) : RAD_NONE);
+                            want_x ? brow_slice(a.x, r0, rows, n) : RAD_NONE,
+                            active_rows_buf ? brow_slice(active_rows_buf, active_rows_off, 1, 1)
+                                            : RAD_NONE);
             }
             return;
         }
@@ -1075,10 +1095,17 @@ inline void GateQuant::step(RadCtx* c, rad_buf gate_up, int64_t T, int64_t r0,
         return;
     }
     if (clamped_fused) {
-        RAD_ISSUE_N(c, op, rows, brow_slice(gate_up, r0, rows, 2 * n),
-                    brow_slice(a.cq(), r0, rows, n),
-                    brow_slice(a.cs(), r0, rows, n / a.cg()),
-                    want_x ? brow_slice(a.x, r0, rows, n) : RAD_NONE);
+        if (live_ok && live_op.kind != RAD_OPK_NONE) {
+            RAD_ISSUE_N(c, op, rows, brow_slice(gate_up, r0, rows, 2 * n),
+                        brow_slice(a.cq(), r0, rows, n),
+                        brow_slice(a.cs(), r0, rows, n / a.cg()),
+                        want_x ? brow_slice(a.x, r0, rows, n) : RAD_NONE, live_op);
+        } else {
+            RAD_ISSUE_N(c, op, rows, brow_slice(gate_up, r0, rows, 2 * n),
+                        brow_slice(a.cq(), r0, rows, n),
+                        brow_slice(a.cs(), r0, rows, n / a.cg()),
+                        want_x ? brow_slice(a.x, r0, rows, n) : RAD_NONE);
+        }
         return;
     }
     if (clipped) {
@@ -1098,10 +1125,17 @@ inline void GateQuant::step(RadCtx* c, rad_buf gate_up, int64_t T, int64_t r0,
                         brow_slice(a.cs(), r0, rows, n / a.cg()));
         return;
     }
-    RAD_ISSUE_N(c, op, rows, brow_slice(gate_up, r0, rows, 2 * n),
-                brow_slice(a.cq(), r0, rows, n),
-                brow_slice(a.cs(), r0, rows, n / a.cg()),
-                want_x ? brow_slice(a.x, r0, rows, n) : RAD_NONE);
+    if (live_ok && live_op.kind != RAD_OPK_NONE) {
+        RAD_ISSUE_N(c, op, rows, brow_slice(gate_up, r0, rows, 2 * n),
+                    brow_slice(a.cq(), r0, rows, n),
+                    brow_slice(a.cs(), r0, rows, n / a.cg()),
+                    want_x ? brow_slice(a.x, r0, rows, n) : RAD_NONE, live_op);
+    } else {
+        RAD_ISSUE_N(c, op, rows, brow_slice(gate_up, r0, rows, 2 * n),
+                    brow_slice(a.cq(), r0, rows, n),
+                    brow_slice(a.cs(), r0, rows, n / a.cg()),
+                    want_x ? brow_slice(a.x, r0, rows, n) : RAD_NONE);
+    }
 }
 
 /* A linear's stacked row parts (RadWeightDecl::row_parts) in weight rows (`w`) and in the rows of
@@ -1598,8 +1632,10 @@ inline int LinearQ::probe(RadBuilder* b, Names& nm, const Geom& g, const char* b
                             std::initializer_list<const char*> src) {
     if (src.size() == 0) return RAD_E_INVAL;
     const char* wn = nm.f("%s.weight", base);
-    RAD_ARCH_TRY(map_linear(b, wn, src));
-    mapped = true;
+    if (!mapped) {
+        RAD_ARCH_TRY(map_linear(b, wn, src));
+        mapped = true;
+    }
     RadEncoding enc{};
     const bool known = weight_enc(b, wn, &enc);
     const bool plain = known && rad_enc_is(&enc, "plain") && enc.n_planes == 1 &&
@@ -2449,7 +2485,7 @@ inline rad_op decl_gated_fold_iqr(RadBuilder* b, int64_t rows, int64_t N, int64_
                                   std::initializer_list<rad_buf> writes, int64_t* gated_rows) {
     if (rows <= 0 || N % 256 || K % 256) return 0;
     const int64_t hi = rows < 16 ? rows : 16;
-    const rad_op op = rw(b, RAD_OP(b, "gemm_nt_q_gated",
+    const rad_op op = rw(b, RAD_OP_OPT(b, "gemm_nt_q_gated",
                              RAD_PARAMS(RAD_RANGE("M", 1, hi), RAD_INT("N", N), RAD_INT("K", K),
                                         RAD_INT("group", RAD_SCALE_GROUP),
                                         RAD_STR("dtype", "i8a8h"),
