@@ -1784,6 +1784,8 @@ TEST(gdp_lower_bound_clamps_step0_log_decay) {
     A bad = u.args("gdp_update", u.q, u.k, u.v, u.a, u.b);
     bad.d("lower_bound", 0.5);
     CHECK_EQ(run("gdp_update", bad), RAD_E_SHAPE);
+}
+
 /* A checkpoint inside a prefill step (--checkpoint-inside) runs gdp_chunk a piece at a time over
  * the step's operands, the state handed on through the slot as between two chunks (has_init from
  * the second piece on). Cut where the uncut run's 64-step blocks already end -- a multiple of 64

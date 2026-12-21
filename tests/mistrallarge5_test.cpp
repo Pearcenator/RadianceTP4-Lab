@@ -316,6 +316,9 @@ TEST(mistrallarge5_junction_reduces_unfused) {
         CHECK_EQ(ars, want_ar);
         CHECK_EQ(writes, 10);
         CHECK_EQ(count_issued(is, "ar_wres_write_read_rmsnorm"), 0);
+    }
+}
+
 /* Checkpoints inside a prefill step (--checkpoint-inside, rad_ckpt_cuts): with the batch's cuts
  * every GDP mixer runs its convolution and recurrence once a piece (ple_conv, gdp_chunk) and
  * snapshots both its caches after every piece but the last, checkpoint k after piece k, so the
