@@ -21,6 +21,7 @@
 // With the packets' acquire on, a probe of 1024-block readers saw one launch in 1800 read a stale
 // value without it.
 #pragma once
+#include <cstdlib>
 #include <hip/hip_runtime.h>
 #include "rad_abi.h"
 
@@ -176,7 +177,18 @@ __device__ __forceinline__ void r4d_chain_done() {
 }
 #endif
 
-/* A chained launch only at steps of up to 32 token rows: above that the waiting blocks hold room
- * a wide predecessor needs. */
+/* A chained launch only at steps of up to 32 token rows by default (tunable via
+ * RADIANCE_DS41_CHAIN_MAX_ROWS in 1..256 for high-concurrency c4..c16 sweeps). */
 constexpr long long kR4dChainMaxRows = 32;
-inline bool r4d_chain_rows_ok(long long rows) { return rows <= kR4dChainMaxRows; }
+inline long long r4d_chain_max_rows() {
+    static const long long cap = []() -> long long {
+        const char* s = std::getenv("RADIANCE_DS41_CHAIN_MAX_ROWS");
+        if (!s || !*s) return kR4dChainMaxRows;
+        long long v = std::atoll(s);
+        if (v < 1) return 1;
+        if (v > 256) return 256;
+        return v;
+    }();
+    return cap;
+}
+inline bool r4d_chain_rows_ok(long long rows) { return rows <= r4d_chain_max_rows(); }

@@ -991,6 +991,17 @@ int launch_form(const Launch& g, RadStream stream) {
     return rc;
 }
 
+static inline long long moe_iqr_dec_map_min(long long n_expert, long long top_k) {
+    if (n_expert >= 512 && top_k >= 8) return 64;
+    static const long long env_min = []() -> long long {
+        const char* s = std::getenv("RADIANCE_DS41_DEC_MAP_MIN");
+        if (!s || !*s) return 240;
+        long long v = std::atoll(s);
+        return (v >= 16 && v <= 240) ? v : 240;
+    }();
+    return env_min;
+}
+
 /* moe_gemm_q's operands (r4d_moe.hip's moe_gemm_launch): [0] a [1] a_scale [2] w [3] w_scale
  * [4] sorted [5] off, then the further classes' tables and y. */
 int moe_iqr_launch(const RadArgs* a, RadStream stream, int ncls) {
@@ -1117,7 +1128,7 @@ int moe_iqr_launch(const RadArgs* a, RadStream stream, int ncls) {
 
     /* Compact 16-row run map inside the decode band: precomputing the live run list once cuts
      * per-block find_run overhead on batched decode and 512-expert top_k>=8 verify steps. */
-    const long long dec_map_min = (n_expert >= 512 && top_k >= 8) ? 64 : 240;
+    const long long dec_map_min = moe_iqr_dec_map_min(n_expert, top_k);
     if (band) {
         g.dot_wide = r4d_geti_or(a, "dot_wide", 0) != 0;
         const long long dcap = r4d_moe_blockmap_cap(T, n_expert, kRows);
@@ -1216,7 +1227,7 @@ int64_t moe_iqr_scratch(const RadArgs* a) {
     if (n_expert <= 0 || n_expert > (long long)kMaxExpert || top_k <= 0 || M <= 0) return 0;
     const long long T = M * top_k;
     if (r4d_moe_in_decode_band(T, n_expert)) {
-        const long long dec_map_min = (n_expert >= 512 && top_k >= 8) ? 64 : 240;
+        const long long dec_map_min = moe_iqr_dec_map_min(n_expert, top_k);
         if (T >= dec_map_min) return r4d_moe_blockmap_bytes(r4d_moe_blockmap_cap(T, n_expert, kRows));
         return 0;
     }

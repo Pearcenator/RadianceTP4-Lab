@@ -278,7 +278,8 @@ __global__ __launch_bounds__(256) void ds41_index_score_decode(DsScoreArgs a) {
     const int e = wave / 4 * 32 + (threadIdx.x & 31), h0 = (wave % 4) * N;
     const long j = (long)blockIdx.x * EPB + e, m = blockIdx.y;
     const long reach = ((long)a.pos[m * a.ps] + 1) / a.ratio;
-    const long blk = j < a.C && j < reach && j < a.nbt ? a.bt[j] : -1;
+    const int seq = a.S == 1 ? 0 : ds_seq_of_row(a.cu, a.cs, a.S, m);
+    const long blk = j < a.C && j < reach && j < a.nbt ? a.bt[(long)seq * a.btr + j] : -1;
     const bool valid = blk >= 0 && blk < a.nblk;
     float* part = (float*)r4d_ds41_sparse_dyn;
     if (valid) {
@@ -1920,7 +1921,7 @@ long lin_stride(const RadTensor& t) {
 bool aligned(const void* p, unsigned bytes) { return ((uintptr_t)p & (uintptr_t)(bytes - 1)) == 0; }
 
 constexpr int kDsChunk = 8192;                       /* index_topk's split: positions a chunk */
-constexpr int kDsSplitRows = 16;                     /* ... at up to this many rows */
+constexpr int kDsSplitRows = 96;                     /* ... at up to this many rows (covers c1..c16) */
 constexpr int kDsSplitMinChunks = 4;                 /* ... over at least this many chunks */
 constexpr int kDsSplitMaxK = 2048;
 
@@ -2092,7 +2093,7 @@ int index_score_body(const RadArgs* a, RadStream stream) {
     s.cbs = (int)kc.shape[2];
     s.slot = (int)(kslots / ratio);
     s.wscale = wscale;
-    if (kf == RAD_KVF_E4M3_UE8M0_32 && s.S == 1 && s.M == s.Mv && !s.row0 && s.M <= 8 && H == 32 &&
+    if (kf == RAD_KVF_E4M3_UE8M0_32 && s.S >= 1 && s.M == s.Mv && !s.row0 && s.M <= kWmRows && H == 32 &&
         s.C >= 2048 && s.C <= 262145 && s.cbs == ratio && ratio <= 2 &&
         s.btc == 1 && s.wc == 1 && s.scs == 1 && s.qr % 8 == 0 && aligned(s.q, 16)) {
         const dim3 grid((unsigned)((s.C + 63) / 64), (unsigned)s.M);
@@ -2405,7 +2406,7 @@ int index_topk_body(const RadArgs* a, RadStream stream) {
      * chunks the merged row also fits in one workgroup. Use only the
      * existing split scratch, with the usual fallback when unavailable. */
     // The ordinary path wins at 2048 columns on gfx1201, including chained launches.
-    const bool reg = t.K == 512 && t.M <= 8 && t.C > 2048 && t.C <= 16 * kDsChunk &&
+    const bool reg = t.K == 512 && t.M <= 32 && t.C > 2048 && t.C <= 16 * kDsChunk &&
                      (t.ratio == 1 || t.ratio == 2);
     if (reg && t.C <= kDsChunk) {
         DsSplitArgs sp{ t, nullptr, nullptr, 1, kDsChunk };

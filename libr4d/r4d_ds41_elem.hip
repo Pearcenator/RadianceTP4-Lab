@@ -1326,9 +1326,9 @@ int mix_emit(RadStream stream, const RadTensor& h, const RadTensor& fn, const Mi
                 const char* s = std::getenv("RADIANCE_DS41_MIX_RETIRE");
                 return !s || !*s || std::strcmp(s, "0") != 0;
             }();
-            if (retire_on && rows <= 24) {
+            if (retire_on && rows <= 128) {
                 if (unsigned* ctr = r4d::keyed_block(r4d::Keyed::MhcMix, stream, o.pre,
-                                                     8u * 32u * sizeof(unsigned))) {
+                                                     32u * 32u * sizeof(unsigned))) {
                     if (rows <= 8) {
                         return R4D_CH_EMIT(chain, stream,
                                            (mix_split_retire_kernel<HC, 8, kMixSteps, CH>),
