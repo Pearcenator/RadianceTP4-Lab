@@ -147,7 +147,9 @@ struct Wres4Args {
   int             wbf16;
   int             rbf16;
   float           mf;
+  int             pad = 0;
 };
+static_assert(sizeof(Wres4Args) == 88, "Wres4Args must have no implicit tail padding");
 
 template <bool PIECED, class CH = R4dUnchained, bool WRES = false>
 __global__ void twoshot_4rank_coded_u4_kernel(

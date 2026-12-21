@@ -549,6 +549,9 @@ int build(ArInst* in, int rank, int world, long long max_numel, int dtype_code, 
         const long coded = align16(RAD_AR_FN(ar_coded2_bytes)(in->slot_bytes / 16));
         if (coded > in->slot_bytes) in->slot_bytes = coded;
     }
+    /* Four-rank bf16 coded two-shot requires at least one coded chunk per region (2 * 2304 B). */
+    if (world == 4 && dtype_code == 0 && !host && in->slot_bytes < 4608)
+        in->slot_bytes = 4608;
 #endif
     in->slot16 = in->slot_bytes / 16;
     if (world == 8) {

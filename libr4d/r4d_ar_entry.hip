@@ -188,6 +188,7 @@ extern "C" int r4d_rad_ar_wres_write_4rank(const RadArgs* a, RadStream s) {
     if (in->world != 4) return RAD_E_SHAPE;
     if (in->dtype != 0) return RAD_E_DTYPE;
     if (!a || a->n_t < 5) return RAD_E_INVAL;
+    if (r4d_geti_or(a, "wire", 0) != 0) return RAD_E_SHAPE;
     const RadTensor* u  = r4d_opt(a, 0);
     const RadTensor* u2 = r4d_opt(a, 1);
     const RadTensor* wl = r4d_opt(a, 2);
@@ -196,6 +197,7 @@ extern "C" int r4d_rad_ar_wres_write_4rank(const RadArgs* a, RadStream s) {
     if (!u || !wl || !rl || !st || !u->data || !wl->data || !rl->data || !st->data)
         return RAD_E_INVAL;
     if (u2 && !u2->data) u2 = nullptr;
+    if (u->data == st->data || (u2 && u2->data == st->data)) return RAD_E_INVAL;
     if (u->dtype != RAD_BF16 || st->dtype != RAD_BF16 || (u2 && u2->dtype != RAD_BF16))
         return RAD_E_DTYPE;
     if ((wl->dtype != RAD_F32 && wl->dtype != RAD_BF16) ||
@@ -212,7 +214,8 @@ extern "C" int r4d_rad_ar_wres_write_4rank(const RadArgs* a, RadStream s) {
     const long long uld = r4d_rows_pitch(u, n, &urows);
     const long long u2ld = u2 ? r4d_rows_pitch(u2, n, &u2rows) : n;
     if (sld < 0 || uld < 0 || u2ld < 0) return RAD_E_STRIDE;
-    if (M <= 0 || urows < M || (u2 && u2rows < M)) return RAD_E_SHAPE;
+    if (M <= 0 || M > 0x7fffffffLL || urows < M || (u2 && u2rows < M)) return RAD_E_SHAPE;
+    if (M * n > in->max_numel) return RAD_E_SCRATCH;
     if (uld != n || u2ld != n || (sld & 7)) return RAD_E_STRIDE;
     if (((uintptr_t)u->data & 15u) || ((uintptr_t)st->data & 15u) ||
         (u2 && ((uintptr_t)u2->data & 15u)))
@@ -226,7 +229,7 @@ extern "C" int r4d_rad_ar_wres_write_4rank(const RadArgs* a, RadStream s) {
     }
     R4dArCfg cfgv;
     r4d_cfg_ar(a, &cfgv);
-    const long chain = (long)r4d_geti_or(a, "chain", 0);
+    const long chain = (rows_w == M && M <= 64) ? ar_chain(a, M * n) : 0L;
     int nb = cfgv.nblocks > 0 ? cfgv.nblocks : 32;
     if (nb > in->max_blocks) nb = in->max_blocks;
     if (nb < 1) nb = 1;
