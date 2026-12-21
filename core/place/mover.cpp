@@ -166,6 +166,7 @@ int Mover::init(const Program& prog, const Plan& plan, const MoverConfig& cfg, P
     cfg_ = cfg;
     budget_ = budget;
     stats_ = MoverCounters{};
+    reclaim_cooldown_ = 0;
     if (!budget_)
         RAD_WARN("mover: no Pools given; allocating the slab and host pool directly (test only)");
 
@@ -480,9 +481,10 @@ int Mover::init(const Program& prog, const Plan& plan, const MoverConfig& cfg, P
          * retire), not the ~3 steps a D2H demotion does, so the turnover free slots are sized
          * 1x shadow instead of RAD_PLACE_TURNOVER_SLOTS/SHADOW (5x). The rest is filled with
          * residents, raising the hit rate. Classic model keeps the 3-step sizing. */
+        const int64_t shadow_ref = cfg.shadow_ref > 0 ? cfg.shadow_ref : RAD_PLACE_SHADOW_SLOTS;
         const int64_t turn_cap = cfg.copyless_residents
                                      ? shadow
-                                     : shadow * RAD_PLACE_TURNOVER_SLOTS / RAD_PLACE_SHADOW_SLOTS;
+                                     : shadow * RAD_PLACE_TURNOVER_SLOTS / shadow_ref;
         cp.n_turn = std::min<int64_t>(std::max(cfg.turnover_slots, 0), turn_cap);
         /* Under MoverConfig::turnover_adaptive the kept-free count starts at its floor: a fresh
          * placement fills what it can at once, and the first burst of swaps lands in the shadow
@@ -490,6 +492,8 @@ int Mover::init(const Program& prog, const Plan& plan, const MoverConfig& cfg, P
         cp.turn_now = cfg.turnover_adaptive
                           ? std::min<int64_t>(cp.n_turn, std::max(cfg.turnover_floor, 0))
                           : cp.n_turn;
+        if (plan.adapt_trunk_layers > 0 && cfg.turnover_adaptive)
+            cp.turn_now = std::min<int64_t>(cp.turn_now, 4);
         total_turn += cp.n_turn;
         cp.slab.init(slab_slots, sc.stride);
         total_slab += slab_slots;
@@ -1827,6 +1831,7 @@ int Mover::issue(const Swap& s, HeatEngine* heat) {
         }
     }
 
+    bool slab_starved = false;
     auto one = [&](int32_t unit, bool promote) -> bool {
         if (unit < 0) return false;
         UnitState& us = unit_[(size_t)unit];
@@ -1872,6 +1877,7 @@ int Mover::issue(const Swap& s, HeatEngine* heat) {
              * expert_tiered's shadow-slot semantics, and spill into covered lent strips. */
             const int64_t slot = slab_take(cp, true, true);
             if (slot < 0) {
+                slab_starved = true;
                 ++stats_.starved_slab;
                 /* The slots kept free were too few for this step's swaps: all of them, for a
                  * while (balance). */
@@ -1909,7 +1915,7 @@ int Mover::issue(const Swap& s, HeatEngine* heat) {
     };
 
     const bool up = one(eff.promote, true);
-    const bool down = one(eff.demote, false);
+    const bool down = (eff.promote >= 0 && !up && !slab_starved) ? false : one(eff.demote, false);
     /* A half-issued swap is legal: the halves supply each other, so the missing one goes out on
      * a later dispatch. A unit no move will publish must not stay busy, or the heat engine would
      * never consider it again, with no counter showing why. */
@@ -1968,9 +1974,9 @@ int Mover::lend_from(int lender, const std::vector<LoanStrip>& strips) {
             const int64_t btot = want_bytes[c] +
                                  ((c1 >= 0 && (size_t)c1 < nc) ? want_bytes[(size_t)c1] : 0);
             want_bytes[c] = btot;
-            weight[c] = (double)btot;
+            weight[c] = (double)btot * plan_->classes[c].loan_weight;
         } else if (cp.stride > 0) {
-            weight[c] = (double)want_bytes[c];
+            weight[c] = (double)want_bytes[c] * plan_->classes[c].loan_weight;
         }
     }
 
@@ -2922,9 +2928,12 @@ int Mover::balance_arena(ByteArena& ar, HeatEngine* heat, bool* touched) {
      * surplus middle buffer AND free covered lent strips (above reserve) in ONE balance() call.
      * When loans exist, also keep own VRAM filled down to a 4*widest frontier cushion even when
      * lent strips are full: own-VRAM promotions free their HostArena backup slot (preventing
-     * unnecessary SSD evictions) and survive prefill recalls. */
-    const int64_t total_fill = std::max<int64_t>(
-        0, (ar.gap() + free_own_bytes + free_flex_slots_bytes + free_lent_bytes) - want_reserve);
+     * unnecessary SSD evictions) and survive prefill recalls. During reclaim_cooldown_, hold off
+     * lent-strip refills (total_fill = 0) while still allowing own-VRAM promotions (own_fill). */
+    const int64_t total_fill = (reclaim_cooldown_ > 0)
+        ? 0
+        : std::max<int64_t>(
+              0, (ar.gap() + free_own_bytes + free_flex_slots_bytes + free_lent_bytes) - want_reserve);
     const int64_t own_fill =
         (has_loans && file_.ok())
             ? std::max<int64_t>(0, (ar.gap() + free_own_bytes) - 4 * ar.widest)
@@ -2999,6 +3008,7 @@ int Mover::balance_arena(ByteArena& ar, HeatEngine* heat, bool* touched) {
 int Mover::balance(HeatEngine* heat) {
     if (!plan_ || !plan_->dynamic) return RAD_OK;
     bool touched = false;
+    const bool allow_fill = reclaim_cooldown_ <= 0;
 
     for (ByteArena* ar : arenas())
         RAD_TRY(balance_arena(*ar, heat, &touched));
@@ -3064,9 +3074,14 @@ int Mover::balance(HeatEngine* heat) {
              * RAD_PLACE_TURNOVER_SLOTS), between the floor and the configured count; all of
              * them while a starved promotion is recent. The mean is over every class, so a
              * class keeps a little more than its own share asks for. */
-            const int64_t floor_ = std::min<int64_t>(cp.n_turn, std::max(cfg_.turnover_floor, 0));
-            const int64_t want = turn_boost_ > 0 ? cp.n_turn : std::min<int64_t>(
-                cp.n_turn, std::max<int64_t>(floor_, (int64_t)std::lround(3.0f * demand_mean_)));
+            /* Keep more loans working in short-history mode. The donor cap (n_turn),
+             * free-list accounting and recall thresholds remain unchanged. */
+            const bool fast = plan_->adapt_trunk_layers > 0;
+            const int64_t cap = fast ? std::min<int64_t>(cp.n_turn, 8) : cp.n_turn;
+            const int floor_slots = fast ? std::min(cfg_.turnover_floor, 4) : cfg_.turnover_floor;
+            const int64_t floor_ = std::min<int64_t>(cap, std::max(floor_slots, 0));
+            const int64_t want = turn_boost_ > 0 ? cap : std::min<int64_t>(
+                cap, std::max<int64_t>(floor_, (int64_t)std::lround(3.0f * demand_mean_)));
             cp.turn_now = want >= cp.turn_now ? want : std::max(want, cp.turn_now - kTurnShrink);
         } else {
             cp.turn_now = cp.n_turn;
@@ -3122,11 +3137,15 @@ int Mover::balance(HeatEngine* heat) {
          * trying to hand back. */
         if (drained) { touched = true; continue; }
 
-        /* ---- Then fill every free slot past the working reserve and the turnover slots. */
-        const int64_t room = cp.slab.n_free() - cp.n_work - turn;
-        RAD_TRY(fill(c, room, heat));
-        if (room > 0) touched = true;
+        /* ---- Then fill every free slot past the working reserve and the turnover slots, unless
+         * a recent loan recall is still in cooldown. */
+        if (allow_fill) {
+            const int64_t room = cp.slab.n_free() - cp.n_work - turn;
+            RAD_TRY(fill(c, room, heat));
+            if (room > 0) touched = true;
+        }
     }
+    if (reclaim_cooldown_ > 0) --reclaim_cooldown_;
     if (!touched) return flush_moves();
     count_flex();
     return flush_moves();
@@ -3152,6 +3171,7 @@ int Mover::reclaim(int lender, int64_t amount, HeatEngine* heat) {
                 "the kernels that may still read the slots");
         return RAD_E_STATE;
     }
+    reclaim_cooldown_ = kLoanFillCooldown;
     /* No copy may still be writing a slot: drain the mover's stream, then retire to publish
      * promotions that landed in slots about to be taken back. */
     RAD_TRY(flush_moves());

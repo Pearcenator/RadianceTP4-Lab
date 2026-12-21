@@ -1192,6 +1192,24 @@ struct Config {
      * planner charges both the slab and the host copy; the mover keeps the pool slot on promotion.
      * Off by default (the classic overflow pool). --copyless-residents. */
     bool    copyless_residents = false;
+    /* --expert-fast-adapt: short-history placement and scaled shadow caps for MoE expert tiering. */
+    bool    expert_fast_adapt = false;
+    /* --expert-early-promote: wait for previous decode work before taking the
+     * next pipelined trunk's residency snapshot. */
+    bool    expert_early_promote = false;
+
+    /* The expert slab's standing working reserve, per slab class, trimmed for a rank whose
+     * experts mostly sit in the host pool (every free slot there is a resident expert not held).
+     * Placement only: no kernel, scale or output byte changes. 0 and -1 keep today's counts.
+     *   --place-shadow-slots N: shadow slots a class holds back for in-flight promotions, out of
+     *     the weights budget (planner.h RAD_PLACE_SHADOW_SLOTS, 32; 0 keeps that). The most
+     *     turnover slots a class keeps free scale with it, so the ceiling stays three steps of
+     *     the move budget.
+     *   --place-turnover-floor N: lent slots a class keeps free while the swaps are quiet
+     *     (MoverConfig::turnover_floor, default RAD_PLACE_SHADOW_SLOTS; -1 keeps that). A
+     *     starved promotion still takes the full count back. */
+    int64_t place_shadow_slots = 0;
+    int64_t place_turnover_floor = -1;
 
     std::string placement = "auto";    /* all_vram | layer_offload | expert_tiered | auto */
     /* --embedding-placement and --ngram-placement as given (see TablePlacement), and their
@@ -1404,6 +1422,10 @@ struct Config {
     int     spec_ngram_min = 2;
     int     spec_ngram_max = 4;
     DraftWindow draft_window = kDraftWindowDefault;   /* --draft-window */
+    /* --draft-confidence FILE: the folded confidence head (scripts/make-dspark-conf.py) of a block
+     * drafter that states each draft's chance of acceptance (DeepSeek-V4.1's DSpark). Each step
+     * verifies the drafts the head's calibrated logits say pay (sched/draft_conf.h). Empty: off. */
+    std::string draft_conf_file;
     /* A block drafter's short block (rad_drafter_short_block) from this many decoding sequences in
      * the step just run; 0 never. -1, auto: never for a chain, and from two for a tree
      * (rad_drafter_tree), whose nodes are verify rows every drafting sequence pays for. Ignored

@@ -47,7 +47,8 @@ std::vector<TableSpan> table_copy_spans(int64_t n, int nt, int64_t align) {
 }
 
 bool table_copy_keep_cache(int64_t n, int64_t mem_total, const char* env) {
-    if (!env || env[0] != '1' || env[1]) return false;
+    if (env && env[0] == '1' && !env[1]) return true;
+    if (env && env[0] == '0' && !env[1]) return false;
     return mem_total > 0 && n <= mem_total / 2;
 }
 
@@ -86,23 +87,16 @@ int table_copy_fill(const RadFile& file, const uint8_t* src, int64_t n, int64_t 
      *
      * The container's pages are dropped behind each piece, for the reason RadFile::drop_range
      * gives: a buffered read of more than fits in memory builds reclaim pressure that slows the
-     * read itself. RADIANCE_TABLE_KEEP_CACHE=1 keeps them instead when the table fits in memory
-     * twice, so the next start of the model may copy part of it from memory rather than reading
-     * the drive again. How much is still cached by then depends on the host's other memory use
-     * (14-57% of a 47.68 GiB table at the next start, on a 216 GiB host), so it is not the
-     * default. */
+     * read itself. That stays the case for a table too large to be held twice. A table that fits
+     * in memory twice keeps its pages, so the next start of the model copies from memory instead
+     * of reading the drive again (a cold read ran at 0.4-0.6 GB/s here, a cached one at over 10).
+     * RADIANCE_TABLE_KEEP_CACHE=1 or 0 overrides the rule. */
     const int nt = (int)std::max(1u, std::min(16u, std::thread::hardware_concurrency()));
     const int64_t piece = (int64_t)64 << 20;
     const char* env = std::getenv("RADIANCE_TABLE_KEEP_CACHE");
     if (env && *env && std::strcmp(env, "0") != 0 && std::strcmp(env, "1") != 0)
-        RAD_WARN("placement: RADIANCE_TABLE_KEEP_CACHE=%s is not 0 or 1; the container's pages "
-                 "are dropped", env);
-    const int64_t mem_total = mem_total_bytes();
-    const bool keep = table_copy_keep_cache(n, mem_total, env);
-    if (!keep && env && !std::strcmp(env, "1"))
-        RAD_INFO("placement: RADIANCE_TABLE_KEEP_CACHE=1, but the table (%s) does not fit in "
-                 "memory twice (MemTotal %s); the container's pages are dropped",
-                 humanb(n).c_str(), mem_total > 0 ? humanb(mem_total).c_str() : "unknown");
+        RAD_WARN("placement: RADIANCE_TABLE_KEEP_CACHE=%s is not 0 or 1; the rule decides", env);
+    const bool keep = table_copy_keep_cache(n, mem_total_bytes(), env);
     const int64_t resident = table_copy_resident(src, n);
     const std::vector<TableSpan> spans = table_copy_spans(n, nt, huge);
     std::atomic<int> err{RAD_OK};
@@ -136,7 +130,7 @@ int table_copy_fill(const RadFile& file, const uint8_t* src, int64_t n, int64_t 
 }
 
 int table_copy_make(const RadFile& file, const uint8_t* src, int64_t n, int64_t foff,
-                    TableCopy* out, std::string* why, TableCopyStats* stats) {
+                    TableCopy* out, std::string* why) {
     if (!out || !why || !src || n <= 0) return RAD_E_INVAL;
     *out = TableCopy{};
     const size_t huge = (size_t)2 << 20;
@@ -153,7 +147,7 @@ int table_copy_make(const RadFile& file, const uint8_t* src, int64_t n, int64_t 
         ::munmap(m, sz);
         return RAD_E_NOMEM;
     }
-    const int rc = table_copy_fill(file, src, n, foff, static_cast<uint8_t*>(m), why, stats);
+    const int rc = table_copy_fill(file, src, n, foff, static_cast<uint8_t*>(m), why);
     if (rc != RAD_OK) {
         ::munlock(m, sz);
         ::munmap(m, sz);

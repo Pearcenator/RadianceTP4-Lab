@@ -1428,6 +1428,170 @@ AVX_KERNEL(embed_lookup)   { return embed_impl<false>(a); }
  * to sixteen dwords whose odd lanes shift down a nibble, and vpermps looks the codes up. Every
  * other form, and every level below, takes the element loop. The row's pages are libref's either
  * way: the core reads them ahead (core/runtime/rowprefetch.cpp). */
+/* Direct-to-bf16 batch row decoder for embed_lookup_planes (shared by both the O_DIRECT row
+ * cache path and the contiguous mmap/RAM path). Vectorises both u4+table (iq4_nl) and fp8_e4m3
+ * (DeepSeek-V4.1 native Engram) at AVX-512 and AVX2 with zero f32 scratch bounce, matching
+ * libref's two-multiply order (v * scale) * mult to the bit. */
+static void decode_planes_rows_bf16(const uint8_t* const* csrc, const uint8_t* const* ssrc,
+                                    uint16_t* const* dst, int64_t count,
+                                    const PlanesDecodeCtx* ctx) {
+    const int64_t  E    = ctx->n_embd;
+    const int64_t  G    = ctx->group;
+    const uint32_t cdt  = ctx->code_dtype;
+    const uint32_t sdt  = ctx->scale_dtype;
+    const bool     tab  = ctx->has_table;
+    const float    mult = ctx->mult;
+    const float*   lut  = ctx->lut;
+    const bool     fp8  = cdt == RAD_F8E4M3 && !tab;
+    const int      bits = (cdt == RAD_U4 || cdt == RAD_I4) ? 4 : 8;
+    const int      nl   = tab ? (1 << bits) : (fp8 ? 256 : 0);
+#if AVX_LEVEL >= 1
+    const int64_t  cb   = rad_dtype_bytes(cdt, E);
+    const int64_t  sb_b = rad_dtype_bytes(sdt, E / G);
+#endif
+    const bool     vec_u4  = cdt == RAD_U4 && tab && E % 16 == 0 && G % 16 == 0;
+    const bool     vec_fp8 = fp8 && E % 16 == 0 && G % 16 == 0;
+
+#ifdef _OPENMP
+    const int ep_team = ctx->omp_threads > 1 ? ctx->omp_threads : 1;
+    const bool par = count >= 192 && count * E >= 30720 && ep_team > 1;
+    #pragma omp parallel for schedule(static) if(par || avx_par_forced()) num_threads(ep_team)
+#endif
+    for (int64_t r = 0; r < count; ++r) {
+#if AVX_LEVEL >= 1
+        if (r + 4 < count) {
+            const uint8_t* pc = csrc[r + 4];
+            for (int64_t off = 0; off < cb; off += 64)
+                _mm_prefetch((const char*)(pc + off), _MM_HINT_T0);
+            const uint8_t* ps = ssrc[r + 4];
+            for (int64_t off = 0; off < sb_b; off += 64)
+                _mm_prefetch((const char*)(ps + off), _MM_HINT_T0);
+        }
+#endif
+        const uint8_t* row  = csrc[r];
+        const uint8_t* srow = ssrc[r];
+        uint16_t*      d    = dst[r];
+#if AVX_LEVEL >= 3
+        if (vec_u4) {
+            const __m512  tv  = _mm512_loadu_ps(lut);
+            const __m512  mv  = _mm512_set1_ps(mult);
+            const __m512i odd = _mm512_set_epi32(4, 0, 4, 0, 4, 0, 4, 0, 4, 0, 4, 0, 4, 0, 4, 0);
+            const __m512i lo4 = _mm512_set1_epi32(15);
+            for (int64_t i = 0; i < E; i += 16) {
+                uint64_t w;
+                std::memcpy(&w, row + i / 2, sizeof w);
+                const __m128i b  = _mm_cvtsi64_si128((long long)w);
+                const __m512i dw = _mm512_cvtepu8_epi32(_mm_unpacklo_epi8(b, b));
+                const __m512i ix = _mm512_and_si512(_mm512_srlv_epi32(dw, odd), lo4);
+                const __m512  v  = _mm512_permutexvar_ps(ix, tv);
+                const __m512  sv = _mm512_set1_ps(ld_elem(srow, sdt, i / G));
+                const __m512  f  = _mm512_mul_ps(_mm512_mul_ps(v, sv), mv);
+                _mm256_storeu_si256((__m256i*)(d + i), _mm512_cvtepi32_epi16(bf16_round_bits(f)));
+            }
+            continue;
+        }
+        if (vec_fp8) {
+            const __m512i c7f   = _mm512_set1_epi32(0x7f);
+            const __m512i cbias = _mm512_set1_epi32(120 << 23);
+            const __m512i c8    = _mm512_set1_epi32(8);
+            const __m512i c80   = _mm512_set1_epi32(0x80);
+            const __m512  chalf = _mm512_set1_ps(0.0078125f);
+            const __m512  ctwo  = _mm512_set1_ps(2.0f);
+            const __m512  cnan  = _mm512_castsi512_ps(_mm512_set1_epi32(0x7fc00000));
+            const __m512  mv    = _mm512_set1_ps(mult);
+            for (int64_t i = 0; i < E; i += 16) {
+                const __m512i b   = _mm512_cvtepu8_epi32(_mm_loadu_si128((const __m128i*)(row + i)));
+                const __m512i mag = _mm512_and_si512(b, c7f);
+                const __m512i u   = _mm512_add_epi32(_mm512_slli_epi32(mag, 20), cbias);
+                __m512 f = _mm512_castsi512_ps(u);
+                const __mmask16 sub = _mm512_cmplt_epi32_mask(mag, c8);
+                f = _mm512_mask_blend_ps(sub, f, _mm512_mul_ps(_mm512_sub_ps(f, chalf), ctwo));
+                f = _mm512_mask_blend_ps(_mm512_cmpeq_epi32_mask(mag, c7f), f, cnan);
+                const __m512i sign = _mm512_slli_epi32(_mm512_and_si512(b, c80), 24);
+                const __m512  v    = _mm512_castsi512_ps(_mm512_or_si512(_mm512_castps_si512(f), sign));
+                const __m512  sv   = _mm512_set1_ps(ld_elem(srow, sdt, i / G));
+                const __m512  res  = _mm512_mul_ps(_mm512_mul_ps(v, sv), mv);
+                _mm256_storeu_si256((__m256i*)(d + i), _mm512_cvtepi32_epi16(bf16_round_bits(res)));
+            }
+            continue;
+        }
+#elif AVX_LEVEL >= 2
+        if (vec_u4) {
+            const __m256  tv0   = _mm256_loadu_ps(lut);
+            const __m256  tv1   = _mm256_loadu_ps(lut + 8);
+            const __m256  mv    = _mm256_set1_ps(mult);
+            const __m256i odd   = _mm256_set_epi32(4, 0, 4, 0, 4, 0, 4, 0);
+            const __m256i lo4   = _mm256_set1_epi32(15);
+            const __m256i seven = _mm256_set1_epi32(7);
+            for (int64_t i = 0; i < E; i += 16) {
+                const __m256 sv = _mm256_set1_ps(ld_elem(srow, sdt, i / G));
+                for (int h = 0; h < 2; ++h) {
+                    uint32_t w32;
+                    std::memcpy(&w32, row + i / 2 + h * 4, sizeof w32);
+                    const __m128i b4   = _mm_cvtsi32_si128((int)w32);
+                    const __m256i dw   = _mm256_cvtepu8_epi32(_mm_unpacklo_epi8(b4, b4));
+                    const __m256i ix   = _mm256_and_si256(_mm256_srlv_epi32(dw, odd), lo4);
+                    const __m256  p0   = _mm256_permutevar8x32_ps(tv0, ix);
+                    const __m256  p1   = _mm256_permutevar8x32_ps(tv1, ix);
+                    const __m256  mask = _mm256_castsi256_ps(_mm256_cmpgt_epi32(ix, seven));
+                    const __m256  v    = _mm256_blendv_ps(p0, p1, mask);
+                    const __m256  res  = _mm256_mul_ps(_mm256_mul_ps(v, sv), mv);
+                    const __m256i bw   = bf16_round_bits(res);
+                    _mm_storeu_si128((__m128i*)(d + i + h * 8),
+                                     _mm_packus_epi32(_mm256_castsi256_si128(bw),
+                                                      _mm256_extracti128_si256(bw, 1)));
+                }
+            }
+            continue;
+        }
+        if (vec_fp8) {
+            const __m256i c7f   = _mm256_set1_epi32(0x7f);
+            const __m256i cbias = _mm256_set1_epi32(120 << 23);
+            const __m256i c8    = _mm256_set1_epi32(8);
+            const __m256i c80   = _mm256_set1_epi32(0x80);
+            const __m256  chalf = _mm256_set1_ps(0.0078125f);
+            const __m256  ctwo  = _mm256_set1_ps(2.0f);
+            const __m256  cnan  = _mm256_castsi256_ps(_mm256_set1_epi32(0x7fc00000));
+            const __m256  mv    = _mm256_set1_ps(mult);
+            for (int64_t i = 0; i < E; i += 16) {
+                const __m256 sv = _mm256_set1_ps(ld_elem(srow, sdt, i / G));
+                for (int h = 0; h < 2; ++h) {
+                    const __m256i b   = _mm256_cvtepu8_epi32(_mm_loadl_epi64((const __m128i*)(row + i + h * 8)));
+                    const __m256i mag = _mm256_and_si256(b, c7f);
+                    const __m256i u   = _mm256_add_epi32(_mm256_slli_epi32(mag, 20), cbias);
+                    __m256 f = _mm256_castsi256_ps(u);
+                    const __m256i sub = _mm256_cmpgt_epi32(c8, mag);
+                    f = _mm256_blendv_ps(f, _mm256_mul_ps(_mm256_sub_ps(f, chalf), ctwo),
+                                         _mm256_castsi256_ps(sub));
+                    f = _mm256_blendv_ps(f, cnan, _mm256_castsi256_ps(_mm256_cmpeq_epi32(mag, c7f)));
+                    const __m256i sign = _mm256_slli_epi32(_mm256_and_si256(b, c80), 24);
+                    const __m256  v    = _mm256_castsi256_ps(_mm256_or_si256(_mm256_castps_si256(f), sign));
+                    const __m256  res  = _mm256_mul_ps(_mm256_mul_ps(v, sv), mv);
+                    const __m256i bw   = bf16_round_bits(res);
+                    _mm_storeu_si128((__m128i*)(d + i + h * 8),
+                                     _mm_packus_epi32(_mm256_castsi256_si128(bw),
+                                                      _mm256_extracti128_si256(bw, 1)));
+                }
+            }
+            continue;
+        }
+#endif
+        (void)vec_u4;
+        (void)vec_fp8;
+        for (int64_t i = 0; i < E; ++i) {
+            int code;
+            if (bits == 8) {
+                code = cdt == RAD_I8 ? (int)(int8_t)row[i] : (int)row[i];
+            } else {
+                const int u = (row[i >> 1] >> ((i & 1) * 4)) & 15;
+                code = cdt == RAD_I4 ? (u ^ 8) - 8 : u;
+            }
+            const float v = nl ? lut[code] : (float)code;
+            d[i] = rad_f32_to_bf16((v * ld_elem(srow, sdt, i / G)) * mult);
+        }
+    }
+}
+
 static int embed_planes_impl(const RadArgs* a) {
     if (a->n_t < 5 || !rad_arg_in(a, 0) || !rad_arg_in(a, 1) || !rad_arg_in(a, 2) ||
         !rad_arg_in(a, 4))
@@ -1462,22 +1626,87 @@ static int embed_planes_impl(const RadArgs* a) {
 
     /* The table's values as f32, read the way libref reads them (element `code`); E4M3 codes
      * look up all 256 of their own values, decoded once a call. */
-    float lut[256];
+    PlanesDecodeCtx pctx{};
+    pctx.n_embd      = E;
+    pctx.group       = G;
+    pctx.code_dtype  = cdt;
+    pctx.scale_dtype = sc->dtype;
+    pctx.has_table   = tab;
+    pctx.mult        = mult;
     const int nl = tab ? 1 << bits : fp8 ? 256 : 0;
     for (int c = 0; c < nl; ++c) {
         const uint8_t b = (uint8_t)c;
-        lut[c] = tab ? ld_elem(tb->data, tb->dtype, c) : ld_elem(&b, RAD_F8E4M3, 0);
+        pctx.lut[c] = tab ? ld_elem(tb->data, tb->dtype, c) : ld_elem(&b, RAD_F8E4M3, 0);
     }
+    const float* lut = pctx.lut;
     const int64_t ss = laststride(sc);
-#if AVX_LEVEL >= 3
-    const bool vec = cdt == RAD_U4 && tab && E % 16 == 0 && G % 16 == 0;
-#endif
 
 #ifdef _OPENMP
     const int ws = a->world_size > 1 ? a->world_size : 1;
     const int ep_team = avx_par_forced() ? avx_team_size() : std::max(1, avx_team_size() / ws);
 #else
     const int ep_team = 1;
+#endif
+    pctx.omp_threads = ep_team;
+
+    /* Served bf16 path with contiguous planes (DeepSeek-V4.1 Engram, both iq4_nl and native E4M3):
+     * uses direct-to-bf16 SIMD decode, and when RADIANCE_ENGRAM_ODIRECT=1 fetches misses through
+     * the shared O_DIRECT + io_uring dual-plane row cache. */
+    const int64_t sc_rb = rad_dtype_bytes(sc->dtype, E / G);
+    int64_t x_ld = -1;
+    if (x->dtype == RAD_BF16) {
+        if (rad_tensor_is_contiguous(x))                                 x_ld = E;
+        else if (x->rank == 2 && x->shape[1] == E && x->stride[1] == 1)  x_ld = x->stride[0];
+    }
+    if (x_ld >= E && sc_rb > 0 && rad_tensor_is_contiguous(cd) && rad_tensor_is_contiguous(sc) &&
+        engram_odirect_on()) {
+        static thread_local std::vector<int64_t> adj_ids;
+        adj_ids.resize((size_t)M);
+        for (int64_t m = 0; m < M; ++m) adj_ids[(size_t)m] = ldi(tok, offlin(tok, m)) - voff;
+        PlanesGather pg{};
+        pg.ids             = adj_ids.data();
+        pg.M               = M;
+        pg.codes           = (const uint8_t*)cd->data;
+        pg.code_row_bytes  = rb;
+        pg.scale           = (const uint8_t*)sc->data;
+        pg.scale_row_bytes = sc_rb;
+        pg.n_vocab         = V;
+        pg.n_embd          = E;
+        pg.out             = (uint16_t*)x->data;
+        pg.x_ld            = x_ld;
+        pg.rank            = a->rank;
+        pg.world_size      = a->world_size;
+        pg.instance        = a->instance;
+        return row_gather_planes(pg, decode_planes_rows_bf16, &pctx);
+    }
+
+    if (x_ld >= E && sc_rb > 0 && rad_tensor_is_contiguous(cd) && rad_tensor_is_contiguous(sc)) {
+        static thread_local std::vector<const uint8_t*> mc, ms;
+        static thread_local std::vector<uint16_t*>      md;
+        mc.clear();
+        ms.clear();
+        md.clear();
+        const uint8_t* cbase = (const uint8_t*)cd->data;
+        const uint8_t* sbase = (const uint8_t*)sc->data;
+        uint16_t*      obase = (uint16_t*)x->data;
+        for (int64_t m = 0; m < M; ++m) {
+            const int64_t id = ldi(tok, offlin(tok, m)) - voff;
+            uint16_t* dst = obase + m * x_ld;
+            if (id < 0 || id >= V) {
+                std::memset(dst, 0, (size_t)E * sizeof(uint16_t));
+                continue;
+            }
+            mc.push_back(cbase + id * rb);
+            ms.push_back(sbase + id * sc_rb);
+            md.push_back(dst);
+        }
+        if (!mc.empty())
+            decode_planes_rows_bf16(mc.data(), ms.data(), md.data(), (int64_t)mc.size(), &pctx);
+        return RAD_OK;
+    }
+
+#if AVX_LEVEL >= 2
+    const bool vec = cdt == RAD_U4 && tab && E % 16 == 0 && G % 16 == 0;
 #endif
     const bool par_decode = M >= 192 && M * E >= 30720 && ep_team > 1;
 #if AVX_LEVEL >= 1
@@ -1531,6 +1760,32 @@ static int embed_planes_impl(const RadArgs* a) {
                 const __m512 v = _mm512_permutexvar_ps(ix, tv);
                 const __m512 sv = _mm512_set1_ps(ldt(sc, sb + (i / G) * ss));
                 _mm512_storeu_ps(s + i, _mm512_mul_ps(_mm512_mul_ps(v, sv), mv));
+            }
+            out_row(x, xb, E, s);
+            continue;
+        }
+#elif AVX_LEVEL >= 2
+        if (vec) {
+            const __m256 tv0 = _mm256_loadu_ps(lut);
+            const __m256 tv1 = _mm256_loadu_ps(lut + 8);
+            const __m256 mv = _mm256_set1_ps(mult);
+            const __m256i odd = _mm256_set_epi32(4, 0, 4, 0, 4, 0, 4, 0);
+            const __m256i lo4 = _mm256_set1_epi32(15);
+            const __m256i seven = _mm256_set1_epi32(7);
+            for (int64_t i = 0; i < E; i += 16) {
+                const __m256 sv = _mm256_set1_ps(ldt(sc, sb + (i / G) * ss));
+                for (int h = 0; h < 2; ++h) {
+                    uint32_t w32;
+                    std::memcpy(&w32, row + i / 2 + h * 4, sizeof w32);
+                    const __m128i b4 = _mm_cvtsi32_si128((int)w32);
+                    const __m256i d = _mm256_cvtepu8_epi32(_mm_unpacklo_epi8(b4, b4));
+                    const __m256i ix = _mm256_and_si256(_mm256_srlv_epi32(d, odd), lo4);
+                    const __m256 p0 = _mm256_permutevar8x32_ps(tv0, ix);
+                    const __m256 p1 = _mm256_permutevar8x32_ps(tv1, ix);
+                    const __m256 mask = _mm256_castsi256_ps(_mm256_cmpgt_epi32(ix, seven));
+                    const __m256 v = _mm256_blendv_ps(p0, p1, mask);
+                    _mm256_storeu_ps(s + i + h * 8, _mm256_mul_ps(_mm256_mul_ps(v, sv), mv));
+                }
             }
             out_row(x, xb, E, s);
             continue;

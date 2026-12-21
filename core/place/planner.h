@@ -139,6 +139,7 @@ struct SlabClass {
     int64_t     n_slots = 0;     /* resident slots the planner bought in VRAM */
     int64_t     n_shadow = 0;    /* spare slots for in-flight promotions; see mover.h */
     int64_t     n_stage = 0;     /* the staging ring; see RAD_PLACE_STAGE_RING */
+    double      loan_weight = 1.0; /* relative share of lendable bytes, after weighting by demand */
     bool        movable = false;
 };
 
@@ -214,6 +215,9 @@ public:
      * breaks bitwise reproducibility (spec §17). The heat engine stays off and the mover allocates
      * no shadow slots when it is false. */
     bool     dynamic = true;
+
+    /* Nonzero only for --expert-fast-adapt. Separates the trunk and drafter's profile priors. */
+    int32_t  adapt_trunk_layers = 0;
 
     std::vector<Placement> weight;         /* by rad_weight; index 0 is the sentinel */
     std::vector<MoveUnit>  units;
@@ -419,7 +423,7 @@ struct WeightFootprint {
  * them so the budget and the planner count alike. */
 void weight_footprint(const Program& prog, WeightFootprint* out, TablePlacement embedding,
                       TablePlacement ngram, bool host_backend, bool container,
-                      bool file_relayout = true);
+                      bool file_relayout = true, int64_t shadow_slots = 0);
 
 /* The bytes --vision-tower-placement ram moves off one rank's card. With the embedding in RAM,
  * pin_embedding pins the towers' lookup tables first and pin_towers skips them, so they count

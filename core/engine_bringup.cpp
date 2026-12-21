@@ -1273,6 +1273,7 @@ RadBuildCtx Engine::build_ctx(int rank, int64_t max_tok) const {
     bc.gen_max_refs   = cfg_.image_gen_max_refs;
     bc.state_dtype = cfg_.state_cache_dtype == "f16" ? RAD_F16 : 0;
     bc.draft_coupling = cfg_.draft_coupling ? 1 : 0;
+    if (!cfg_.draft_conf_file.empty()) setenv("RADIANCE_DS41_CONF_HEAD", "1", 0);
     bc.tp_wire_min_bytes = cfg_.tp_wire_min_kb * 1024;
     bc.expert_file_tier = cfg_.weights_disk_tier ? 1 : 0;
     bc.scope      = "";
@@ -1835,9 +1836,17 @@ int Engine::declare() {
         }
         /* A block drafter (DFlash2): its pass and its buffers are declared for the block the
          * verify window names (num-speculative-tokens picks it), so the window stays the block's
-         * and a suffix chain is cut to it. Its context pass mirrors every row the trunk verified,
-         * so a suffix step leaves no hole in its cache. */
-        if (pb.draft_depth_fixed && cfg_.draft_suffix_max > cfg_.n_spec) {
+         * and a suffix chain is cut to it. DeepSeek-V4.1's DSpark sizes its query pass at
+         * dspark.block_size (5) and its verify/context rings at max_spec, so --draft-suffix-max
+         * may widen the verify window past DSpark's block while block_context mirrors every
+         * verified suffix row with zero window lockout. */
+        const bool ds41 = meta_.arch_id && std::strcmp(meta_.arch_id, "deepseek41") == 0;
+        if (ds41 && pb.draft_depth > 0 && cfg_.n_spec != pb.draft_depth) {
+            RAD_ERR("--draft-suffix on: deepseek41's DSpark head drafts %d tokens "
+                    "(--num-speculative-tokens %d or auto)", pb.draft_depth, pb.draft_depth);
+            return RAD_E_UNSUPPORTED;
+        }
+        if (pb.draft_depth_fixed && !ds41 && cfg_.draft_suffix_max > cfg_.n_spec) {
             RAD_WARN("--draft-suffix-max %d: a block drafter's verify window is its block, %d draft(s); "
                      "a suffix step verifies at most that many", cfg_.draft_suffix_max, cfg_.n_spec);
             cfg_.draft_suffix_max = cfg_.n_spec;
@@ -2450,7 +2459,8 @@ int Engine::plan() {
              * under TP. */
             WeightFootprint wf;
             weight_footprint(r->program, &wf, TablePlacement::Vram, TablePlacement::Disk,
-                             device_is_host(), file_ != nullptr);
+                             device_is_host(), file_ != nullptr, /*file_relayout=*/true,
+                             cfg_.place_shadow_slots);
             /* The expert prefetch's stream, ring and buffers, when it can run: experts in a pinned
              * pool, one rank, not --deterministic, and a spare DMA engine (asked before the free
              * reading below, so its queue is already counted there). */
@@ -2483,6 +2493,7 @@ int Engine::plan() {
             arena_plan_bytes(r->program, nullptr, &f.arena);
             f.statics = wf.statics;
             f.experts = wf.experts;
+            f.expert_spare = wf.expert_spare;
             wfs.push_back(wf);
             /* The cache lends where units move and the pool can return blocks in place. */
             f.lends = VMem::supported() && !cfg_.deterministic &&
