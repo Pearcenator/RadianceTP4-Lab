@@ -1118,8 +1118,37 @@ void apply_template_defaults(const json& b, const OaiLimits& lim, ChatRenderOpti
     opt->reasoning_format = lim.reasoning_format;
 }
 
+/* Pure integer strings in "1".."100" serialize as JSON integers so templates such as DeepSeek-V4.1's
+ * minja template accept mapped or default numeric effort values (e.g. reasoning-effort-map low=25). */
+static std::string effort_json_value(const std::string& s) {
+    if (!s.empty() && s.size() <= 3) {
+        int v = 0;
+        bool digits = true;
+        for (char c : s) {
+            if (c < '0' || c > '9') { digits = false; break; }
+            v = v * 10 + (c - '0');
+        }
+        if (digits && v >= 1 && v <= 100) return json(v).dump();
+    }
+    return json(s).dump();
+}
+
+static bool ds41_effort_tiers_on() {
+    const char* s = std::getenv("RADIANCE_DS41_EFFORT_TIERS");
+    return s && *s && std::strcmp(s, "0") != 0;
+}
+
+static void apply_optin_effort_tiers(std::string* effort) {
+    if (!effort || effort->empty() || !ds41_effort_tiers_on()) return;
+    if (*effort == "low")         *effort = "25";
+    else if (*effort == "medium") *effort = "50";
+    else if (*effort == "high")   *effort = "75";
+    else if (*effort == "max")    *effort = "100";
+}
+
 void map_reasoning_effort(const OaiLimits& lim, ChatRenderOptions* opt) {
-    if (lim.reasoning_effort_map.empty()) return;
+    const bool tiers = ds41_effort_tiers_on();
+    if (lim.reasoning_effort_map.empty() && !tiers) return;
     auto it = opt->template_kwargs.find("reasoning_effort");
     if (it == opt->template_kwargs.end()) return;
     /* The kwarg is client text re-parsed as JSON: bound it like a body, a string of brackets
@@ -1127,15 +1156,23 @@ void map_reasoning_effort(const OaiLimits& lim, ChatRenderOptions* opt) {
     bool over = false, deep = false;
     const json v = parse_json_bounded(it->second, 0, &over, &deep);
     if (over || deep || !v.is_string()) return;
-    auto m = lim.reasoning_effort_map.find(v.get<std::string>());
-    if (m == lim.reasoning_effort_map.end()) return;
-    if (is_off_effort(m->second)) {
-        /* By value: the entry is erased or rewritten under it. */
-        const std::string word = m->second;
-        opt->template_kwargs.erase(it);
-        apply_off_effort(lim.template_off_efforts, word, /*replace=*/true, opt);
-    } else {
-        it->second = json(m->second).dump();
+    std::string cur = v.get<std::string>();
+    auto m = lim.reasoning_effort_map.find(cur);
+    if (m != lim.reasoning_effort_map.end()) {
+        if (is_off_effort(m->second)) {
+            /* By value: the entry is erased or rewritten under it. */
+            const std::string word = m->second;
+            opt->template_kwargs.erase(it);
+            apply_off_effort(lim.template_off_efforts, word, /*replace=*/true, opt);
+        } else {
+            it->second = effort_json_value(m->second);
+        }
+        return;
+    }
+    if (tiers) {
+        std::string mapped = cur;
+        apply_optin_effort_tiers(&mapped);
+        if (mapped != cur) it->second = effort_json_value(mapped);
     }
 }
 
@@ -1343,6 +1380,8 @@ static int parse_thinking(const json& b, const OaiLimits& lim, ChatRenderOptions
     if (auto m = lim.reasoning_effort_map.find(effort);
         !effort.empty() && m != lim.reasoning_effort_map.end())
         effort = m->second;
+    else
+        apply_optin_effort_tiers(&effort);
     /* The deployment's default, where the request is silent. "none" and "minimal" act as an
      * enable_thinking default, dropped by any word about thinking; a level is an effort default,
      * dropped by an effort. The two words keep that rule on a template that takes them as
@@ -1356,7 +1395,7 @@ static int parse_thinking(const json& b, const OaiLimits& lim, ChatRenderOptions
     if (!effort.empty()) {
         if (is_off_effort(effort))
             apply_off_effort(lim.template_off_efforts, effort, /*replace=*/false, opt);
-        else opt->template_kwargs.emplace("reasoning_effort", json(effort).dump());
+        else opt->template_kwargs.emplace("reasoning_effort", effort_json_value(effort));
     }
     effective_effort->clear();
     if (auto it = opt->template_kwargs.find("reasoning_effort"); it != opt->template_kwargs.end()) {
