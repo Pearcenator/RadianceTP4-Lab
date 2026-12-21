@@ -1025,7 +1025,9 @@ inline int MoeQ::declare(RadBuilder* b, Names& nm, const Geom& geom, int l,
     g = geom; c = src.cfg; w = wire; layer = l;
     ar_out = ar_out_;
     if (!w.h.cq() && !w.h.cs() && ar_out && ar_out_take == kArOutNorm) ar_out_take = kArOutExact;
-    if (c.router_score && *c.router_score) c.router_fuse = 0;
+    if (c.router_score && *c.router_score &&
+        !(std::strcmp(c.router_score, "sigmoid_logit") == 0 && c.n_group <= 1))
+        c.router_fuse = 0;
     const double sh_limit = c.shared_swiglu_limit < 0 ? c.swiglu_limit : c.shared_swiglu_limit;
     /* 0 means not expert-parallel: this rank owns every expert. */
     if (c.n_expert_all <= 0) c.n_expert_all = c.n_expert;
