@@ -3574,7 +3574,7 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
     m.head = lw(b, m, nm.f("output.weight"), g.n_vocab, D, grp_model(), RAD_SHARD_ROW, v0, v1, false,
                 RAD_ACCESS_VOCAB);
     if (!m.token || !m.head) return RAD_E_INVAL;
-    if (m.wsc.count(m.head) || head_is_iq8r(b, m)) {
+    if (head_is_iq8r(b, m) || (m.wsc.count(m.head) && m.wrb.count(m.head) && m.wrb.at(m.head) > 1)) {
         /* shared by the trunk's head and the drafter's: one slice wide, reused from row 0 each slice */
         const int64_t HR = std::min<int64_t>(
             std::max<int64_t>(g.max_logit_rows, m.dsp.on ? m.dsp.Q : 0), kHeadSliceRows);

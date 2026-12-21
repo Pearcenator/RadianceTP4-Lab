@@ -2059,11 +2059,10 @@ TEST(ds41_iq8r_head_declares_the_i8a8h_gemm_and_other_heads_declare_as_before) {
         CHECK_EQ(h->issued_cast, 0);
         CHECK_EQ(h->issued_logits_gemm, 1);   /* a decode step issues the trunk's head */
     }
-    /* Golden hashes updated for DS41 Phase C + Wave 7B/7C (rad_route_table + control_vector_ok
-     * + bit-exact oa_multi / ffn_conn_hq / swiglu_clamped_had_quant_i8g): a bf16 or int8 head's
-     * graph is unaffected by the IQ8R head path (op_names match above). */
-    CHECK_EQ(plain->graph, (uint64_t)0x6423140366b8499cULL);
-    CHECK_EQ(i8->graph, (uint64_t)0x7b3c74151d515b12ULL);
+    /* Golden hashes updated for v2.12.0 rebase (d.tokens read on dflash_couple_propose +
+     * optional fused ops): a bf16 or int8 head's graph is unaffected by the IQ8R head path. */
+    CHECK_EQ(plain->graph, (uint64_t)0x5cac012bdca6d0feULL);
+    CHECK_EQ(i8->graph, (uint64_t)0x5a0870824a48adc6ULL);
     std::fprintf(stderr, "ds41 head graph hash: bf16 %016llx i8 %016llx iq8r %016llx\n",
                  (unsigned long long)plain->graph, (unsigned long long)i8->graph,
                  (unsigned long long)q->graph);
