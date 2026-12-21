@@ -13064,6 +13064,8 @@ TEST(idle_reset_prefix_cache_expires_step_epoch_before_clearing) {
     f.commit_plain(1);
     CHECK_EQ(f.sch.reset_prefix_cache(), 0ll);
     CHECK_EQ(f.pc.begin_steps_at_reset, after_step + 1);
+}
+
 /* ================================================================== the auto prefill chunk */
 /* autochunk_choose (core/sched/geometry.h): where routed experts are read from host memory the
  * chunk is raised until compute covers the link, under a cap and an arena share of the card. */

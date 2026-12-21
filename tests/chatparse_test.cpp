@@ -3998,6 +3998,9 @@ TEST(muse_quoted_atem_inside_code_fence_stays_content) {
         CHECK_EQ(m3.calls[0].arguments, std::string("{\"subject_id\":\"S-003\"}"));
         CHECK(m3.content.find("```") != std::string::npos);
         CHECK_EQ(stream_all(*rp, then_real), std::string());
+    }
+}
+
 /* tool_choice "required" or a named tool on Muse's channels. The plugin declares no grammar
  * triggers (no lazy grammar: see rad_museglimmer_chat.h), but a required or named call is a
  * grammar over the whole reply, active from the first token, so it is built anyway. Each call is
