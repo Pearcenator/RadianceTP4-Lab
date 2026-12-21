@@ -227,9 +227,8 @@ def header(p):
         "# %s%s." % (where[0].upper(), where[1:]),
         "# Context: %d tok x %d seqs (%.1f GiB KV/card at fp8); n-gram Engram table (103 GiB): %s."
         % (p["ctx"], p["seqs"], p["kv_gib"], ngram),
-        "# Leaves ~%d GiB unpinned RAM for OS + page cache. Recommended env flags:" % unpinned_gib,
-        "#   RADIANCE_DS41_PREFETCH_KB=16384 RADIANCE_DS41_CHAIN_MAX_ROWS=64 RADIANCE_DS41_DEC_MAP_MIN=64",
-        "#   RADIANCE_DS41_ENGRAM_AHEAD=1 RADIANCE_DS41_EP_BALANCE=1 RADIANCE_DS41_CONF_HEAD=1",
+        "# Leaves ~%d GiB unpinned RAM for OS + page cache. Zero manual env vars needed:" % unpinned_gib,
+        "#   PREFETCH_KB=16384, CHAIN_MAX_ROWS=64, DEC_MAP_MIN=64, ENGRAM_AHEAD, EP_BALANCE, and CONF_HEAD are default-ON (opt-out via =0).",
         "",
     ]
     return lines
