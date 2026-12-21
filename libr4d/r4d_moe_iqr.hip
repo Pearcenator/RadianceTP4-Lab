@@ -1169,6 +1169,9 @@ int moe_iqr_launch(const RadArgs* a, RadStream stream, int ncls) {
                    a->scratch_bytes >= r4d_moe_blockmap_bytes(capp);
         const uint32_t auto_pt = (!low && K >= 1024 && T >= n_expert * 64) ? 10u : kPackTiles;
         g.pack_tiles = (pin == kPackTiles) ? kPackTiles : auto_pt;
+        /* Chain the run-map pair (blockmap + moe_iqr_kernel) for decode/verify steps on small
+         * mixed-rate cohorts (e.g. 24-32 U3/U4 experts), matching r4d_moe.hip's T <= 1024 gate. */
+        g.chain = !g.packed && r4d_geti_or(a, "chain", 0) != 0 && T <= 1024;
         int rc;
         if (g.packed) {
             cap = capp;
@@ -1178,7 +1181,7 @@ int moe_iqr_launch(const RadArgs* a, RadStream stream, int ncls) {
                           skip_tail ? 1u : 0u);
         } else {
             rc = r4d_moe_blockmap_emit(stream, g.off, g.n_expert, g.T, kRows * kMapTiles,
-                                       (uint32_t)cap, g.map, skip_tail);
+                                       (uint32_t)cap, g.map, skip_tail, g.chain);
         }
         if (rc != RAD_OK) return rc;
         const long long grid_cap = g.packed
