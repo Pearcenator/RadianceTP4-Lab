@@ -48,7 +48,7 @@ models:
     prefill-span-min: 0
     prefill-span-first: on
     prefill-span-pass: step
-    prefix-cache-mib: 512
+    prefix-cache-mib: 0
     prefix-cache-ttl: 0
     prefix-resume: nearest
     kv-cache-dtype: fp8

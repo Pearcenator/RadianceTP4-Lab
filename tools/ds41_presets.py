@@ -91,7 +91,14 @@ CELLS = [
 #: Host RAM kept outside --host-mib for OS, driver allocations, and NVMe Engram page cache.
 OS_RESERVE_GIB = {64: 10, 96: 12, 128: 16, 192: 20, 256: 24}
 #: Prefix cache host tier (counted inside --host-mib beside the pools).
-PREFIX_MIB = {64: 512, 96: 1024, 128: 2048, 192: 4096, 256: 8192}
+#: Kept at 0 on <=128 GiB hosts running ngram-placement: disk so unpinned RAM maximizes Linux OS
+#: page cache for the 103 GiB Engram table instead of starving it and causing NVMe faults.
+PREFIX_MIB = {64: 0, 96: 0, 128: 0, 192: 4096, 256: 8192}
+
+#: Named specialty presets emitted alongside the 20-cell matrix.
+EXTRA_PRESETS = {
+    "tp4-ds41-128gib-4x512k": (4, 128, 524288, 4, 4096, 65536),
+}
 
 GIB = 1024
 
@@ -357,7 +364,12 @@ def main():
             written += 1
 
     if args.out:
-        print("wrote %d preset files to %s (2 empirically benchmarked + 18 derived)" % (written, args.out))
+        for name, spec in EXTRA_PRESETS.items():
+            p = plan(*spec)
+            with open(os.path.join(args.out, name + ".yaml"), "w") as f:
+                f.write(cell_yaml(p))
+            written += 1
+        print("wrote %d preset files to %s (2 empirically benchmarked + %d derived)" % (written, args.out, written - 2))
     if args.hf:
         os.makedirs(args.hf, exist_ok=True)
         for name, (tp, ram) in HF.items():

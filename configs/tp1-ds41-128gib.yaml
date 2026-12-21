@@ -33,7 +33,7 @@ models:
     embedding-placement: ram
     vision-tower-placement: ram     # read once per image; saves 926 MiB VRAM/card
     ngram-placement: disk
-    host-pool-mib: 110592   # non-VRAM routed experts across all ranks
+    host-pool-mib: 112640   # non-VRAM routed experts across all ranks
     weights-disk-tier: false        # refuses boot instead of silently spilling experts onto NVMe
     expert-profile: /models/ds41-1214-live-expert-profile-43l.json
     expert-pin-top: 0.0245
@@ -48,7 +48,7 @@ models:
     prefill-span-min: 0
     prefill-span-first: on
     prefill-span-pass: step
-    prefix-cache-mib: 2048
+    prefix-cache-mib: 0
     prefix-cache-ttl: 0
     prefix-resume: nearest
     kv-cache-dtype: fp8
