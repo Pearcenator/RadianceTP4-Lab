@@ -1447,7 +1447,6 @@ inline int MoeQ::declare(RadBuilder* b, Names& nm, const Geom& geom, int l,
         rc.norm = c.norm_topk;
         rc.route_scale = c.route_scale;
         rc.score = c.router_score;
-        rc.w_bf16 = c.router_w_bf16;
         rc.groups = c.n_group;
         rc.topk_groups = c.topk_group;
         rc.vl = src.router_bias_vl != nullptr ? 1 : 0;
