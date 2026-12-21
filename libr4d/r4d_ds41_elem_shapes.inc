@@ -206,9 +206,17 @@ extern "C" int r4d_shape_mhc_post_collapse_rmsnorm(const RadParam* p, int n_p, i
 extern "C" int r4d_shape_ar_mhc_post_collapse_rmsnorm(const RadParam* p, int n_p, int operand,
                                                       RadOpdDesc* out) {
     const int64_t M = pi(p, n_p, "M", 1), n = pi(p, n_p, "n"), ws = pi(p, n_p, "world_size", 4);
-    if ((ws != 3 && ws != 4 && ws != 6) || M <= 0 || M > 32 || n <= 0 || n > 16384 || (n % 16) != 0)
+    if ((ws != 3 && ws != 4 && ws != 6) || M <= 0 || M > 96 || n <= 0 || n > 16384 || (n % 16) != 0)
         return RAD_E_UNSUPPORTED;
     return r4d_shape_mhc_post_collapse_rmsnorm(p, n_p, operand, out);
+}
+
+extern "C" int r4d_shape_ar_mhc_post_collapse_rmsnorm_had_quant_i8g(const RadParam* p, int n_p,
+                                                                    int operand,
+                                                                    RadOpdDesc* out) {
+    const int64_t M = pi(p, n_p, "M", 1), ws = pi(p, n_p, "world_size", 4);
+    if ((ws != 3 && ws != 4) || M <= 0 || M > 96) return RAD_E_UNSUPPORTED;
+    return r4d_shape_mhc_post_collapse_rmsnorm_had_quant_i8g(p, n_p, operand, out);
 }
 
 /* ---- ds41_vit_rope2d / ds41_pack3x3 / router_scored_topk_vl (the tower's own geometry) ---- */
@@ -262,5 +270,35 @@ extern "C" int r4d_shape_router_scored_topk_vl(const RadParam* p, int n_p, int o
     const uint32_t D = dt_act(p, n_p, "dtype");
     const RadOpdDesc l[] = { opd(D, M, ne), opd((uint32_t)RAD_F32, ne), opd((uint32_t)RAD_F32, ne),
                              opd((uint32_t)RAD_I32, M), opd_idx(M, k, ne), opd(D, M, k) };
+    R4D_PICK(l);
+}
+
+extern "C" int r4d_shape_mhc_collapse_rmsnorm_had_quant_i8g(const RadParam* p, int n_p, int operand,
+                                                            RadOpdDesc* out) {
+    const int64_t M = pi(p, n_p, "M"), n = pi(p, n_p, "n"), hc = pi(p, n_p, "hc");
+    const int64_t grp = pi(p, n_p, "group") ? pi(p, n_p, "group") : 128;
+    if (M < 1 || n < 128 || n > 16384 || (n % 128) || grp != 128 || hc < 2 || hc > 8)
+        return RAD_E_UNSUPPORTED;
+    const uint32_t D = dt_act(p, n_p, "dtype"), W = (uint32_t)RAD_F32;
+    const RadOpdDesc l[] = {
+        opd(D, M, hc * n), opd((uint32_t)RAD_F32, M, hc), opd(D, M, n), opd(W, n),
+        opd((uint32_t)RAD_I8, M, n), opd((uint32_t)RAD_F32, M, n / 128), opd(D, M, n),
+    };
+    R4D_PICK(l);
+}
+
+extern "C" int r4d_shape_mhc_post_collapse_rmsnorm_had_quant_i8g(const RadParam* p, int n_p,
+                                                                 int operand, RadOpdDesc* out) {
+    const int64_t M = pi(p, n_p, "M"), n = pi(p, n_p, "n"), hc = pi(p, n_p, "hc");
+    const int64_t grp = pi(p, n_p, "group") ? pi(p, n_p, "group") : 128;
+    if (M < 1 || M > 65535 || n < 128 || n > 16384 || (n % 128) || grp != 128 || hc < 2 || hc > 8)
+        return RAD_E_UNSUPPORTED;
+    const uint32_t D = dt_act(p, n_p, "dtype"), W = (uint32_t)RAD_F32;
+    const RadOpdDesc l[] = {
+        opd(D, M, n), opd(D, M, hc * n), opd((uint32_t)RAD_F32, M, hc),
+        opd((uint32_t)RAD_F32, M, hc * hc), opd(D, M, hc * n), opd((uint32_t)RAD_F32, M, hc),
+        opd(D, M, n), opd(W, n), opd((uint32_t)RAD_I8, M, n), opd((uint32_t)RAD_F32, M, n / 128),
+        opd(D, M, n),
+    };
     R4D_PICK(l);
 }

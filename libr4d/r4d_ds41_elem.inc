@@ -105,10 +105,19 @@ static const RadConstraint cDs41RopeRtFp4[] = {
 static const RadConstraint cDs41CollapseNorm[] = {
     C_GE("M", 1), C_GE("n", 1), C_GE("hc", 2), C_LE("hc", 8), C_IN("dtype", "bf16"),
 };
+static const RadConstraint cDs41CollapseNormHq[] = {
+    C_GE("M", 1),   C_GE("n", 128),  C_LE("n", 16384),   C_DIV("n", 128),
+    C_GE("hc", 2),  C_LE("hc", 8),   C_EQ("group", 128), C_IN("dtype", "bf16"),
+};
 /* mhc_post_bf16's range (cMhcPlain). */
 static const RadConstraint cDs41PostCollapseNorm[] = {
     C_GE("M", 1),  C_LE("M", 65535), C_GE("n", 1),          C_LE("n", 16384),
     C_GE("hc", 2), C_LE("hc", 8),    C_IN("dtype", "bf16"),
+};
+static const RadConstraint cDs41PostCollapseNormHq[] = {
+    C_GE("M", 1),   C_LE("M", 65535), C_GE("n", 128),     C_LE("n", 16384),
+    C_DIV("n", 128), C_GE("hc", 2),   C_LE("hc", 8),      C_EQ("group", 128),
+    C_IN("dtype", "bf16"),
 };
 
 #elif defined(R4D_DS41_ROWS)
@@ -243,5 +252,21 @@ static const RadConstraint cDs41PostCollapseNorm[] = {
   R4D_PRIO_ONLY, ROW(cDs41PostCollapseNorm), NOTUNE, nullptr, nullptr,
   r4d_rad_mhc_post_collapse_rmsnorm, nullptr, nullptr, nullptr,
   r4d_shape_mhc_post_collapse_rmsnorm, nullptr, r4d_fuse_mhc_post_collapse_rmsnorm },
+{ "mhc_collapse_rmsnorm_had_quant_i8g_bf16", "mhc_collapse_rmsnorm_had_quant_i8g", "norm",
+  "x = sum over streams of pre[j] h[j], y = rmsnorm(x), then had_quant_act_i8g(y) via LDS in one pass",
+  "any M, n 128..16384 % 128 == 0, group 128, hc 2..8; workgroup a row, LDS-staged q8_row_had_i8g",
+  "bf16 h, x and optional y, f32 pre and scale, f32 or bf16 w, i8 q", RAD_DOMAIN_DEVICE,
+  R4D_PRIO_ONLY, ROW(cDs41CollapseNormHq), NOTUNE, nullptr, nullptr,
+  r4d_rad_mhc_collapse_rmsnorm_had_quant_i8g, nullptr, nullptr, nullptr,
+  r4d_shape_mhc_collapse_rmsnorm_had_quant_i8g, nullptr,
+  r4d_fuse_mhc_collapse_rmsnorm_had_quant_i8g },
+{ "mhc_post_collapse_rmsnorm_had_quant_i8g_bf16", "mhc_post_collapse_rmsnorm_had_quant_i8g", "norm",
+  "mhc_post_collapse_rmsnorm then had_quant_act_i8g(y) via LDS in one pass",
+  "M 1..65535, n 128..16384 % 128 == 0, group 128, hc 2..8; workgroup a row, LDS-staged q8_row_had_i8g",
+  "bf16 x, h, out, xc and optional y, f32 post, comb, pre and scale, f32 or bf16 w, i8 q",
+  RAD_DOMAIN_DEVICE, R4D_PRIO_ONLY, ROW(cDs41PostCollapseNormHq), NOTUNE, nullptr, nullptr,
+  r4d_rad_mhc_post_collapse_rmsnorm_had_quant_i8g, nullptr, nullptr, nullptr,
+  r4d_shape_mhc_post_collapse_rmsnorm_had_quant_i8g, nullptr,
+  r4d_fuse_mhc_post_collapse_rmsnorm_had_quant_i8g },
 
 #endif

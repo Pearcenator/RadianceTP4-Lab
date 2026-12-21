@@ -21,7 +21,9 @@
 #include "r4d_chain.h"
 #include "r4d_common.h"
 #include "r4d_emit.h"
+#include "r4d_keyed.h"
 #include "r4d_plugin.h"
+#include "r4d_q8.h"
 #include "rad_kv_fp8.h"
 
 #include <climits>
@@ -1020,14 +1022,10 @@ __global__ __launch_bounds__(32 * WV) void mix_split_kernel(const uint16_t* h, l
     if (CH::on) r4d_chain_done();
 }
 
-#define DS_MIX_FINISH_PARAMS                                                                       \
-    const float* part, int chunks, MixOut o, long rows
 template <int HC>
-__device__ __forceinline__ void mix_finish_run(DS_MIX_FINISH_PARAMS) {
+__device__ __forceinline__ void mix_finish_row(const float* part, int chunks, MixOut o, long row) {
     constexpr int MIX = HC * (HC + 2), Q = (MIX + 32) / 32, CU = 32;
     const int lane = threadIdx.x & 31;
-    const long row = (long)blockIdx.x * 4 + (threadIdx.x >> 5);
-    if (row >= rows) return;
     const MixPre<HC> pr = mix_pre<HC>(lane, o);
     const bool vec = (chunks & 3) == 0 && ((uintptr_t)part & 15) == 0;
     float d[Q];
@@ -1064,6 +1062,193 @@ __device__ __forceinline__ void mix_finish_run(DS_MIX_FINISH_PARAMS) {
     }
     mix_finish<HC>(d, lane, row, o, pr);
 }
+
+/* Single-launch split-K + atomic last-WG retirement for decode heights (rows <= 8, HC <= 4):
+ * preserves the exact 20-WG chunk parallelism and chunk summation order of mix_split_kernel +
+ * mix_finish_kernel while eliminating the dependent mix_finish_kernel launch (86/step on DS41). */
+template <int HC, int WV, int TS, class CH>
+__global__ __launch_bounds__(32 * WV) void mix_split_retire_kernel(
+    const uint16_t* h, long hp, const float* fn, long fp, float* part, unsigned* ctr, MixOut o,
+    int chunks, long rows) {
+    if (CH::on) r4d_chain_wait();
+    constexpr int MIX = HC * (HC + 2), S = MIX + 1, JW = (MIX + WV - 1) / WV;
+    const int tid = threadIdx.x, lane = tid & 31, wave = tid >> 5, chunk = blockIdx.x;
+    const long row = (long)blockIdx.y;
+    if (row < rows) {
+        const int c0 = chunk * kMixCols;
+        const float* wr[JW];
+#pragma unroll
+        for (int q = 0; q < JW; ++q) {
+            const int j = wave + WV * q;
+            wr[q] = fn + (long)(j < MIX ? j : 0) * fp;
+        }
+        const uint16_t* hr = h + row * hp;
+        float acc[JW + 1];
+#pragma unroll
+        for (int q = 0; q <= JW; ++q) acc[q] = 0.0f;
+        auto walk = [&](auto full, auto sq) {
+            constexpr bool FULL = decltype(full)::value, SQ = decltype(sq)::value;
+#pragma unroll 1
+            for (int t0 = 0; t0 < kMixCols / 32; t0 += TS) {
+                float v[TS], w[TS][JW];
+#pragma unroll
+                for (int u = 0; u < TS; ++u) {
+                    const int col = c0 + (t0 + u) * 32 + lane;
+                    const bool in = FULL || col < o.width;
+                    const int cc = in ? col : 0;
+                    v[u] = in ? ds_bf(hr[cc]) : 0.0f;
+#pragma unroll
+                    for (int q = 0; q < JW; ++q) w[u][q] = in ? wr[q][cc] : 0.0f;
+                }
+#pragma unroll
+                for (int u = 0; u < TS; ++u) {
+#pragma unroll
+                    for (int q = 0; q < JW; ++q) acc[q] += v[u] * w[u][q];
+                    if (SQ) acc[JW] += v[u] * v[u];
+                }
+            }
+        };
+        const bool full = c0 + kMixCols <= o.width, sq = wave == MIX % WV;
+        if (full) {
+            if (sq) walk(std::true_type{}, std::true_type{});
+            else walk(std::true_type{}, std::false_type{});
+        } else {
+            if (sq) walk(std::false_type{}, std::true_type{});
+            else walk(std::false_type{}, std::false_type{});
+        }
+#pragma unroll
+        for (int q = 0; q <= JW; ++q) {
+            const int j = q < JW ? wave + WV * q : MIX;
+            if (q < JW ? j >= MIX : !sq) continue;
+            const float s = r4d_wave_sum(acc[q]);
+            if (!lane) part[(row * S + j) * chunks + chunk] = s;
+        }
+        __builtin_amdgcn_fence(__ATOMIC_RELEASE, "agent");
+        __shared__ unsigned s_last;
+        lds_barrier();
+        if (tid == 0) {
+            const bool last =
+                __hip_atomic_fetch_add(&ctr[row * 32], 1u, __ATOMIC_ACQ_REL,
+                                       __HIP_MEMORY_SCOPE_AGENT) + 1u == (unsigned)chunks;
+            if (last)
+                __hip_atomic_store(&ctr[row * 32], 0u, __ATOMIC_RELAXED,
+                                   __HIP_MEMORY_SCOPE_AGENT);
+            s_last = last ? 1u : 0u;
+        }
+        lds_barrier();
+        if (s_last && wave == 0) {
+            __builtin_amdgcn_fence(__ATOMIC_ACQUIRE, "agent");
+            mix_finish_row<HC>(part, chunks, o, row);
+        }
+        lds_barrier();
+    }
+    if (CH::on) r4d_chain_done();
+}
+
+/* Single-launch batched split-K + atomic last-WG retirement for verify/concurrency heights
+ * (9 <= rows <= 24, HC <= 4, R = 4): keeps mix_split_kernel<HC, 4, 8, 4>'s 4x fn weight reuse
+ * and exact chunk summation order while retiring all nr <= 4 rows in parallel across waves
+ * 0..nr-1 of the last chunk WG, eliminating mix_finish_kernel (86 launches/step on Block-8/c2/c4). */
+template <int HC, int R, int WV, int TS, class CH>
+__global__ __launch_bounds__(32 * WV) void mix_split_retire_batch_kernel(
+    const uint16_t* h, long hp, const float* fn, long fp, float* part, unsigned* ctr, MixOut o,
+    int chunks, long rows) {
+    if (CH::on) r4d_chain_wait();
+    constexpr int MIX = HC * (HC + 2), S = MIX + 1, JW = (MIX + WV - 1) / WV;
+    const int tid = threadIdx.x, lane = tid & 31, wave = tid >> 5, chunk = blockIdx.x;
+    const long tile = (long)blockIdx.y, r0 = tile * R;
+    if (r0 < rows) {
+        const int nr = (r0 + R <= rows) ? R : (int)(rows - r0);
+        const int c0 = chunk * kMixCols;
+        const float* wr[JW];
+#pragma unroll
+        for (int q = 0; q < JW; ++q) {
+            const int j = wave + WV * q;
+            wr[q] = fn + (long)(j < MIX ? j : 0) * fp;
+        }
+        const uint16_t* hr[R];
+#pragma unroll
+        for (int r = 0; r < R; ++r) hr[r] = h + (r < nr ? r0 + r : r0) * hp;
+        float acc[JW + 1][R];
+#pragma unroll
+        for (int q = 0; q <= JW; ++q)
+#pragma unroll
+            for (int r = 0; r < R; ++r) acc[q][r] = 0.0f;
+        auto walk = [&](auto full, auto sq) {
+            constexpr bool FULL = decltype(full)::value, SQ = decltype(sq)::value;
+#pragma unroll 1
+            for (int t0 = 0; t0 < kMixCols / 32; t0 += TS) {
+                float v[TS][R], w[TS][JW];
+#pragma unroll
+                for (int u = 0; u < TS; ++u) {
+                    const int col = c0 + (t0 + u) * 32 + lane;
+                    const bool in = FULL || col < o.width;
+                    const int cc = in ? col : 0;
+#pragma unroll
+                    for (int r = 0; r < R; ++r) v[u][r] = in ? ds_bf(hr[r][cc]) : 0.0f;
+#pragma unroll
+                    for (int q = 0; q < JW; ++q) w[u][q] = in ? wr[q][cc] : 0.0f;
+                }
+#pragma unroll
+                for (int u = 0; u < TS; ++u) {
+#pragma unroll
+                    for (int q = 0; q < JW; ++q)
+#pragma unroll
+                        for (int r = 0; r < R; ++r) acc[q][r] += v[u][r] * w[u][q];
+                    if (SQ)
+#pragma unroll
+                        for (int r = 0; r < R; ++r) acc[JW][r] += v[u][r] * v[u][r];
+                }
+            }
+        };
+        const bool full = c0 + kMixCols <= o.width, sq = wave == MIX % WV;
+        if (full) {
+            if (sq) walk(std::true_type{}, std::true_type{});
+            else walk(std::true_type{}, std::false_type{});
+        } else {
+            if (sq) walk(std::false_type{}, std::true_type{});
+            else walk(std::false_type{}, std::false_type{});
+        }
+#pragma unroll
+        for (int q = 0; q <= JW; ++q) {
+            const int j = q < JW ? wave + WV * q : MIX;
+            if (q < JW ? j >= MIX : !sq) continue;
+#pragma unroll
+            for (int r = 0; r < R; ++r) {
+                const float s = r4d_wave_sum(acc[q][r]);
+                if (!lane && r < nr) part[((r0 + r) * S + j) * chunks + chunk] = s;
+            }
+        }
+        __builtin_amdgcn_fence(__ATOMIC_RELEASE, "agent");
+        __shared__ unsigned s_last;
+        lds_barrier();
+        if (tid == 0) {
+            const bool last =
+                __hip_atomic_fetch_add(&ctr[tile * 32], 1u, __ATOMIC_ACQ_REL,
+                                       __HIP_MEMORY_SCOPE_AGENT) + 1u == (unsigned)chunks;
+            if (last)
+                __hip_atomic_store(&ctr[tile * 32], 0u, __ATOMIC_RELAXED,
+                                   __HIP_MEMORY_SCOPE_AGENT);
+            s_last = last ? 1u : 0u;
+        }
+        lds_barrier();
+        if (s_last && wave < nr) {
+            __builtin_amdgcn_fence(__ATOMIC_ACQUIRE, "agent");
+            mix_finish_row<HC>(part, chunks, o, r0 + wave);
+        }
+        lds_barrier();
+    }
+    if (CH::on) r4d_chain_done();
+}
+
+#define DS_MIX_FINISH_PARAMS                                                                       \
+    const float* part, int chunks, MixOut o, long rows
+template <int HC>
+__device__ __forceinline__ void mix_finish_run(DS_MIX_FINISH_PARAMS) {
+    const long row = (long)blockIdx.x * 4 + (threadIdx.x >> 5);
+    if (row >= rows) return;
+    mix_finish_row<HC>(part, chunks, o, row);
+}
 template <int HC, class CH>
 __global__ __launch_bounds__(128) void mix_finish_kernel(DS_MIX_FINISH_PARAMS) {
     if (CH::on) r4d_chain_wait_vec();
@@ -1081,6 +1266,21 @@ __device__ __forceinline__ void mix_fused_run(DS_MIX_FUSED_PARAMS) {
     const int lane = threadIdx.x & 31;
     const long row = (long)blockIdx.x * 4 + (threadIdx.x >> 5);
     if (row >= rows) return;
+    if constexpr (HC == 8) {
+        // A lane only consumes its own reduced columns. Keep their chunk sums in order.
+        float d[Q] = {};
+        for (int c = 0; c < chunks; ++c) {
+            float acc[MIX + 1][1];
+            mix_chunk<HC, 1>(h, hp, fn, fp, o.width, row, 1, c, lane, acc);
+#pragma unroll
+            for (int j = 0; j <= MIX; ++j) {
+                const float s = r4d_wave_sum(acc[j][0]);
+                if (lane == (j & 31)) d[j / 32] += s;
+            }
+        }
+        mix_finish<HC>(d, lane, row, o, mix_pre<HC>(lane, o));
+        return;
+    }
     const MixPre<HC> pr = mix_pre<HC>(lane, o);
     float tot[MIX + 1];
 #pragma unroll
@@ -1121,6 +1321,31 @@ int mix_emit(RadStream stream, const RadTensor& h, const RadTensor& fn, const Mi
     const unsigned fin = (unsigned)((rows + 3) / 4);
     if (scratch && scratch_bytes >= need) {
         float* part = (float*)scratch;
+        if constexpr (HC <= 4) {
+            static const bool retire_on = [] {
+                const char* s = std::getenv("RADIANCE_DS41_MIX_RETIRE");
+                return !s || !*s || std::strcmp(s, "0") != 0;
+            }();
+            if (retire_on && rows <= 128) {
+                if (unsigned* ctr = r4d::keyed_block(r4d::Keyed::MhcMix, stream, o.pre,
+                                                     32u * 32u * sizeof(unsigned))) {
+                    if (rows <= 8) {
+                        return R4D_CH_EMIT(chain, stream,
+                                           (mix_split_retire_kernel<HC, 8, kMixSteps, CH>),
+                                           dim3((unsigned)chunks, (unsigned)rows), dim3(256), 0,
+                                           (const uint16_t*)h.data, (long)h.stride[0],
+                                           (const float*)fn.data, (long)fn.stride[0], part, ctr, o,
+                                           (int)chunks, rows);
+                    }
+                    return R4D_CH_EMIT(chain, stream,
+                                       (mix_split_retire_batch_kernel<HC, 4, 8, 4, CH>),
+                                       dim3((unsigned)chunks, (unsigned)((rows + 3) / 4)),
+                                       dim3(256), 0, (const uint16_t*)h.data, (long)h.stride[0],
+                                       (const float*)fn.data, (long)fn.stride[0], part, ctr, o,
+                                       (int)chunks, rows);
+                }
+            }
+        }
         // Rows a wave keeps (its sums' registers), and the fastest split per height on gfx1201
         // (n 5120, hc 4): one row up to 8, four rows 4 steps up to 24, then eight (measured faster
         // on gfx1201 silicon at rows=4096/8192 than LDS staging because L2 serves h at 3x occupancy).
@@ -1378,10 +1603,12 @@ __device__ __forceinline__ void entry_store_fp8_run(DS_ENTRY_STORE_FP8_PARAMS) {
         for (int i = 0; i < nb; ++i) v[i] = ds_bf(xr[i]);
         uint8_t c[32];
         uint8_t* e = cache + pg * ne;
-        e[n + b] = rad_kvf_pack_block(f, v, c);
-        for (int i = 0; i < nb; ++i) e[(long)b * nb + i] = c[i];
+        const int stride = rad_kvf_packed(f) ? nb/2 : nb;
+        const long base = (long)nblk * stride;
+        e[base + b] = rad_kvf_pack_block(f, v, c);
+        for (int i = 0; i < stride; ++i) e[(long)b * stride + i] = c[i];
         if (b == nblk - 1)
-            for (long i = n + nblk; i < ne; ++i) e[i] = 0;
+            for (long i = base + nblk; i < ne; ++i) e[i] = 0;
     }
 }
 template <class CH>
@@ -1638,6 +1865,7 @@ int router_scored_vl_body(const RadArgs* a, RadStream stream) {
     if (!sc) return R4D_NO(RAD_E_UNSUPPORTED);
     int score;
     if (!std::strcmp(sc, "sigmoid")) score = kSigmoid;
+    else if (!std::strcmp(sc, "sigmoid_logit")) score = kSigmoidLogit;
     else if (!std::strcmp(sc, "sqrtsoftplus")) score = kSqrtSoftplus;
     else if (!std::strcmp(sc, "softmax")) score = kSoftmax;
     else return R4D_NO(RAD_E_UNSUPPORTED);
@@ -2206,6 +2434,215 @@ __global__ __launch_bounds__(THR) void post_collapse_norm_kernel(DS_POST_COLLAPS
 }
 #undef DS_POST_COLLAPSE_NORM_PARAMS
 
+#define DS_COLLAPSE_NORM_HQ_PARAMS                                                                 \
+    const uint16_t* __restrict__ h, long hp, const float* __restrict__ pre, long pp, long pst,     \
+    uint16_t* __restrict__ x, uint32_t x_ld, const void* __restrict__ w, int8_t* __restrict__ q,   \
+    uint32_t q_ld, float* __restrict__ sc_out, uint32_t s_ld, uint16_t* __restrict__ y,            \
+    uint32_t y_ld, uint32_t n, int hc, float eps, float wadd, float mult, uint32_t M
+template <bool WF32, uint32_t THR, int HCM>
+__device__ __forceinline__ void collapse_norm_hq_run(DS_COLLAPSE_NORM_HQ_PARAMS) {
+    extern __shared__ __attribute__((aligned(16))) uint16_t y_lds[];
+    __shared__ float lds[THR / kFzWave];
+    const uint32_t m = blockIdx.x;
+    if (m >= M) return;
+    const uint16_t* __restrict__ hr = h + (long)m * hp;
+    const float* __restrict__ pr = pre + (long)m * pp;
+    uint16_t* __restrict__ xr = x + (size_t)m * x_ld;
+    float pj[HCM];
+#pragma unroll
+    for (int j = 0; j < HCM; ++j) pj[j] = pr[(long)(j < hc ? j : hc - 1) * pst];
+    const bool one = n <= (uint32_t)kFzCols * THR;
+    float xv[kFzCols], gv[kFzCols];
+    float ss = 0.0f;
+#pragma unroll 1
+    for (uint32_t i0 = threadIdx.x; i0 < n; i0 += (uint32_t)kFzCols * THR) {
+        uint32_t hv[kFzCols][HCM];
+#pragma unroll
+        for (int c = 0; c < kFzCols; ++c) {
+            const uint32_t i = min(i0 + (uint32_t)c * THR, n - 1);
+#pragma unroll
+            for (int j = 0; j < HCM; ++j) hv[c][j] = hr[(long)(j < hc ? j : hc - 1) * n + i];
+            gv[c] = WF32 ? ((const float*)w)[i] : bf16_to_f32(((const uint16_t*)w)[i]);
+        }
+#pragma unroll
+        for (int c = 0; c < kFzCols; ++c) {
+            const uint32_t i = i0 + (uint32_t)c * THR;
+            float v = 0;
+#pragma unroll
+            for (int j = 0; j < HCM; ++j)
+                if (j < hc) v += pj[j] * ds_bf((uint16_t)hv[c][j]);
+            const uint16_t b = ds_bf16(v);
+            xv[c] = bf16_to_f32(b);
+            if (i < n) {
+                xr[i] = b;
+                ss += xv[c] * xv[c];
+            }
+        }
+    }
+    ss = fz_block_sum<THR / kFzWave>(ss, lds);
+    const float s = rsqrtf(ss / (float)n + eps);
+    uint16_t* __restrict__ yr = y ? y + (size_t)m * y_ld : nullptr;
+    if (one) {
+#pragma unroll
+        for (int c = 0; c < kFzCols; ++c) {
+            const uint32_t i = threadIdx.x + (uint32_t)c * THR;
+            if (i < n) {
+                const uint16_t hb = f32_to_bf16(xv[c] * s * (gv[c] + wadd) * mult);
+                y_lds[i] = hb;
+                if (yr) yr[i] = hb;
+            }
+        }
+    } else {
+#pragma unroll 1
+        for (uint32_t i0 = threadIdx.x; i0 < n; i0 += (uint32_t)kFzCols * THR) {
+            uint16_t xb[kFzCols];
+#pragma unroll
+            for (int c = 0; c < kFzCols; ++c) {
+                const uint32_t i = min(i0 + (uint32_t)c * THR, n - 1);
+                xb[c] = xr[i];
+                gv[c] = WF32 ? ((const float*)w)[i] : bf16_to_f32(((const uint16_t*)w)[i]);
+            }
+#pragma unroll
+            for (int c = 0; c < kFzCols; ++c) {
+                const uint32_t i = i0 + (uint32_t)c * THR;
+                if (i < n) {
+                    const uint16_t hb = f32_to_bf16(bf16_to_f32(xb[c]) * s * (gv[c] + wadd) * mult);
+                    y_lds[i] = hb;
+                    if (yr) yr[i] = hb;
+                }
+            }
+        }
+    }
+    lds_barrier();
+    q8_row_had_i8g<THR>(y_lds, (signed char*)(q + (size_t)m * q_ld), sc_out + (size_t)m * s_ld, n);
+}
+template <bool WF32, uint32_t THR, int HCM, class CH>
+__global__ __launch_bounds__(THR) void collapse_norm_hq_kernel(DS_COLLAPSE_NORM_HQ_PARAMS) {
+    if (CH::on) r4d_chain_wait();
+    collapse_norm_hq_run<WF32, THR, HCM>(h, hp, pre, pp, pst, x, x_ld, w, q, q_ld, sc_out, s_ld,
+                                         y, y_ld, n, hc, eps, wadd, mult, M);
+    if (CH::on) r4d_chain_done();
+}
+#undef DS_COLLAPSE_NORM_HQ_PARAMS
+
+#define DS_POST_COLLAPSE_NORM_HQ_PARAMS                                                            \
+    const uint16_t* __restrict__ xin, long xp, const uint16_t* __restrict__ h, long hp,            \
+    const float* __restrict__ post, long ptp, const float* __restrict__ comb, long cbp,            \
+    uint16_t* __restrict__ out, long op, const float* __restrict__ pre, long pp, long pst,         \
+    uint16_t* __restrict__ x, uint32_t x_ld, const void* __restrict__ w, int8_t* __restrict__ q,   \
+    uint32_t q_ld, float* __restrict__ sc_out, uint32_t s_ld, uint16_t* __restrict__ y,            \
+    uint32_t y_ld, uint32_t n, int hc, float eps, float wadd, float mult, uint32_t M
+template <bool WF32, uint32_t THR, int HCM>
+__device__ __forceinline__ void post_collapse_norm_hq_run(DS_POST_COLLAPSE_NORM_HQ_PARAMS) {
+    extern __shared__ __attribute__((aligned(16))) uint16_t y_lds[];
+    __shared__ float lds[THR / kFzWave];
+    const uint32_t m = blockIdx.x;
+    if (m >= M) return;
+    const uint16_t* __restrict__ xir = xin + (long)m * xp;
+    const uint16_t* __restrict__ hr = h + (long)m * hp;
+    const float* __restrict__ por = post + (long)m * ptp;
+    const float* __restrict__ cbr = comb + (long)m * cbp;
+    uint16_t* __restrict__ outr = out + (long)m * op;
+    const float* __restrict__ pr = pre + (long)m * pp;
+    uint16_t* __restrict__ xr = x + (size_t)m * x_ld;
+    float pok[HCM], cjk[HCM][HCM], pk[HCM];
+#pragma unroll
+    for (int k = 0; k < HCM; ++k) {
+        const int kk = k < hc ? k : hc - 1;
+        pok[k] = por[kk];
+        pk[k] = pr[(long)kk * pst];
+#pragma unroll
+        for (int j = 0; j < HCM; ++j)
+            cjk[j][k] = cbr[(j < hc ? j : hc - 1) * hc + kk];
+    }
+    const bool one = n <= (uint32_t)kFzCols * THR;
+    float xv[kFzCols], gv[kFzCols];
+    float ss = 0.0f;
+#pragma unroll 1
+    for (uint32_t i0 = threadIdx.x; i0 < n; i0 += (uint32_t)kFzCols * THR) {
+        uint32_t xi[kFzCols];
+        uint32_t hv[kFzCols][HCM];
+#pragma unroll
+        for (int c = 0; c < kFzCols; ++c) {
+            const uint32_t i = min(i0 + (uint32_t)c * THR, n - 1);
+            xi[c] = xir[i];
+#pragma unroll
+            for (int j = 0; j < HCM; ++j) hv[c][j] = hr[(long)(j < hc ? j : hc - 1) * n + i];
+            gv[c] = WF32 ? ((const float*)w)[i] : bf16_to_f32(((const uint16_t*)w)[i]);
+        }
+#pragma unroll
+        for (int c = 0; c < kFzCols; ++c) {
+            const uint32_t i = i0 + (uint32_t)c * THR;
+            const float xf = bf16_to_f32((uint16_t)xi[c]);
+            float vc = 0;
+#pragma unroll
+            for (int k = 0; k < HCM; ++k)
+                if (k < hc) {
+                    float acc = 0;
+#pragma unroll
+                    for (int j = 0; j < HCM; ++j)
+                        if (j < hc) acc += cjk[j][k] * bf16_to_f32((uint16_t)hv[c][j]);
+                    acc += pok[k] * xf;
+                    const uint16_t ob = f32_to_bf16(acc);
+                    if (i < n) outr[(long)k * n + i] = ob;
+                    vc += pk[k] * ds_bf(ob);
+                }
+            const uint16_t xb = ds_bf16(vc);
+            xv[c] = bf16_to_f32(xb);
+            if (i < n) {
+                xr[i] = xb;
+                ss += xv[c] * xv[c];
+            }
+        }
+    }
+    ss = fz_block_sum<THR / kFzWave>(ss, lds);
+    const float s = rsqrtf(ss / (float)n + eps);
+    uint16_t* __restrict__ yr = y ? y + (size_t)m * y_ld : nullptr;
+    if (one) {
+#pragma unroll
+        for (int c = 0; c < kFzCols; ++c) {
+            const uint32_t i = threadIdx.x + (uint32_t)c * THR;
+            if (i < n) {
+                const uint16_t hb = f32_to_bf16(xv[c] * s * (gv[c] + wadd) * mult);
+                y_lds[i] = hb;
+                if (yr) yr[i] = hb;
+            }
+        }
+    } else {
+#pragma unroll 1
+        for (uint32_t i0 = threadIdx.x; i0 < n; i0 += (uint32_t)kFzCols * THR) {
+            uint16_t xb[kFzCols];
+#pragma unroll
+            for (int c = 0; c < kFzCols; ++c) {
+                const uint32_t i = min(i0 + (uint32_t)c * THR, n - 1);
+                xb[c] = xr[i];
+                gv[c] = WF32 ? ((const float*)w)[i] : bf16_to_f32(((const uint16_t*)w)[i]);
+            }
+#pragma unroll
+            for (int c = 0; c < kFzCols; ++c) {
+                const uint32_t i = i0 + (uint32_t)c * THR;
+                if (i < n) {
+                    const uint16_t hb = f32_to_bf16(bf16_to_f32(xb[c]) * s * (gv[c] + wadd) * mult);
+                    y_lds[i] = hb;
+                    if (yr) yr[i] = hb;
+                }
+            }
+        }
+    }
+    lds_barrier();
+    q8_row_had_i8g<THR>(y_lds, (signed char*)(q + (size_t)m * q_ld), sc_out + (size_t)m * s_ld, n);
+}
+template <bool WF32, uint32_t THR, int HCM, class CH>
+__global__ __launch_bounds__(THR) void post_collapse_norm_hq_kernel(
+    DS_POST_COLLAPSE_NORM_HQ_PARAMS) {
+    if (CH::on) r4d_chain_wait();
+    post_collapse_norm_hq_run<WF32, THR, HCM>(xin, xp, h, hp, post, ptp, comb, cbp, out, op, pre,
+                                              pp, pst, x, x_ld, w, q, q_ld, sc_out, s_ld, y, y_ld,
+                                              n, hc, eps, wadd, mult, M);
+    if (CH::on) r4d_chain_done();
+}
+#undef DS_POST_COLLAPSE_NORM_HQ_PARAMS
+
 // quant_rt_body's format and scale names.
 bool fz_quant_fmt(const RadArgs* a, int* fmt, int* sc) {
     const char* fs = r4d_gets(a, "format");
@@ -2454,6 +2891,134 @@ int post_collapse_norm_body(const RadArgs* a, RadStream stream) {
 #undef FZ_PCN
 }
 
+int collapse_norm_hq_body(const RadArgs* a, RadStream stream) {
+    if (!a || a->n_t < 6) return RAD_E_INVAL;
+    const long n = (long)r4d_geti_or(a, "n", 0), hc = (long)r4d_geti_or(a, "hc", 0);
+    const long grp = (long)r4d_geti_or(a, "group", 128);
+    if (n <= 0 || n > kFzMaxN || (n % 128) != 0 || grp != 128 || hc < 2 || hc > 8 ||
+        hc * n > INT_MAX)
+        return R4D_NO(RAD_E_SHAPE);
+    const RadTensor &h = a->t[0], &pre = a->t[1], &x = a->t[2], &w = a->t[3];
+    const RadTensor &q = a->t[4], &sc = a->t[5];
+    const RadTensor* y = (a->n_t > 6 && a->t[6].data) ? &a->t[6] : nullptr;
+    if (!w.data || !q.data || !sc.data) return R4D_NO(RAD_E_INVAL);
+    if (h.rank != 2 || h.shape[0] < 1) return R4D_NO(RAD_E_SHAPE);
+    const long rows = h.shape[0], ng = n / 128;
+    if (h.dtype != RAD_BF16 || pre.dtype != RAD_F32 || x.dtype != RAD_BF16 ||
+        q.dtype != RAD_I8 || sc.dtype != RAD_F32 || (y && y->dtype != RAD_BF16))
+        return R4D_NO(RAD_E_DTYPE);
+    if (!mat(h, RAD_BF16, rows, hc * n) || !mat_s(pre, RAD_F32, rows, hc) ||
+        !mat(x, RAD_BF16, rows, n))
+        return R4D_NO(RAD_E_SHAPE);
+    if (!r4d_aligned(q.data, 4)) return R4D_NO(RAD_E_ALIGN);
+    if (!r4d_contig(&w)) return R4D_NO(RAD_E_STRIDE);
+    if (w.dtype != RAD_F32 && w.dtype != RAD_BF16) return R4D_NO(RAD_E_DTYPE);
+    if (r4d_numel(&w) < n) return R4D_NO(RAD_E_SHAPE);
+    long long Mq = 0, Ms = 0, My = 0;
+    const long long q_ld = r4d_rows_pitch(&q, n, &Mq);
+    const long long s_ld = r4d_rows_pitch(&sc, ng, &Ms);
+    if (q_ld < 0 || (q_ld % 4) != 0 || s_ld < 0) return R4D_NO(RAD_E_STRIDE);
+    if (Mq < rows || Ms < rows || rows > INT_MAX) return R4D_NO(RAD_E_SHAPE);
+    long long y_ld = 0;
+    if (y) {
+        y_ld = r4d_rows_pitch(y, n, &My);
+        if (y_ld < 0) return R4D_NO(RAD_E_STRIDE);
+        if (My < rows) return R4D_NO(RAD_E_SHAPE);
+    }
+    const float eps = (float)r4d_getf(a, "eps", 1e-6), wadd = (float)r4d_getf(a, "wadd", 0.0);
+    const float mult = (float)r4d_getf(a, "mult", 1.0);
+    int thr = r4d_act_threads((int)rows, (int)n);
+    if (hc > 4 && thr > 512) thr = 512;
+    const uint32_t lds = (uint32_t)(n * sizeof(uint16_t));
+    const bool chain = ds_chain(a, rows);
+#define FZ_CNHQ(WF, T, HM)                                                                         \
+    R4D_CH_EMIT(chain, stream, (collapse_norm_hq_kernel<WF, T, HM, CH>),                           \
+                dim3(r4d_cliff_rows((uint32_t)rows, 1, T / kFzWave)), dim3(T), lds,                \
+                (const uint16_t*)h.data, (long)h.stride[0], (const float*)pre.data,                \
+                (long)pre.stride[0], (long)pre.stride[1], (uint16_t*)x.data,                       \
+                (uint32_t)x.stride[0], (const void*)w.data, (int8_t*)q.data, (uint32_t)q_ld,       \
+                (float*)sc.data, (uint32_t)s_ld, y ? (uint16_t*)y->data : nullptr, (uint32_t)y_ld, \
+                (uint32_t)n, (int)hc, eps, wadd, mult, (uint32_t)rows)
+#define FZ_CNHQ_T4(WF)                                                                             \
+    return thr == 1024 ? FZ_CNHQ(WF, 1024, 4) : thr == 512 ? FZ_CNHQ(WF, 512, 4) : FZ_CNHQ(WF, 256, 4)
+#define FZ_CNHQ_T8(WF) return thr == 512 ? FZ_CNHQ(WF, 512, 8) : FZ_CNHQ(WF, 256, 8)
+#define FZ_CNHQ_W(WF)                                                                              \
+    do { if (hc <= 4) FZ_CNHQ_T4(WF); FZ_CNHQ_T8(WF); } while (0)
+    if (w.dtype == RAD_F32) FZ_CNHQ_W(true);
+    FZ_CNHQ_W(false);
+#undef FZ_CNHQ_W
+#undef FZ_CNHQ_T8
+#undef FZ_CNHQ_T4
+#undef FZ_CNHQ
+}
+
+int post_collapse_norm_hq_body(const RadArgs* a, RadStream stream) {
+    if (!a || a->n_t < 10) return RAD_E_INVAL;
+    const long n = (long)r4d_geti_or(a, "n", 0), hc = (long)r4d_geti_or(a, "hc", 0);
+    const long grp = (long)r4d_geti_or(a, "group", 128);
+    if (n <= 0 || n > 16384 || (n % 128) != 0 || grp != 128 || hc < 2 || hc > 8)
+        return R4D_NO(RAD_E_SHAPE);
+    const RadTensor &xi = a->t[0], &h = a->t[1], &po = a->t[2], &cb = a->t[3], &o = a->t[4];
+    const RadTensor &pre = a->t[5], &x = a->t[6], &w = a->t[7], &q = a->t[8], &sc = a->t[9];
+    const RadTensor* y = (a->n_t > 10 && a->t[10].data) ? &a->t[10] : nullptr;
+    if (!w.data || !q.data || !sc.data) return R4D_NO(RAD_E_INVAL);
+    if (xi.rank != 2 || xi.shape[0] < 1 || xi.shape[0] > 65535) return R4D_NO(RAD_E_SHAPE);
+    const long rows = xi.shape[0], ng = n / 128;
+    if (xi.dtype != RAD_BF16 || h.dtype != RAD_BF16 || po.dtype != RAD_F32 || cb.dtype != RAD_F32 ||
+        o.dtype != RAD_BF16 || pre.dtype != RAD_F32 || x.dtype != RAD_BF16 ||
+        q.dtype != RAD_I8 || sc.dtype != RAD_F32 || (y && y->dtype != RAD_BF16))
+        return R4D_NO(RAD_E_DTYPE);
+    if (!mat(xi, RAD_BF16, rows, n) || !mat(h, RAD_BF16, rows, hc * n) ||
+        !mat(po, RAD_F32, rows, hc) || !mat(cb, RAD_F32, rows, hc * hc) ||
+        !mat(o, RAD_BF16, rows, hc * n) || o.data == h.data || !mat_s(pre, RAD_F32, rows, hc) ||
+        !mat(x, RAD_BF16, rows, n))
+        return R4D_NO(RAD_E_SHAPE);
+    if (!r4d_aligned(q.data, 4)) return R4D_NO(RAD_E_ALIGN);
+    if (!r4d_contig(&w)) return R4D_NO(RAD_E_STRIDE);
+    if (w.dtype != RAD_F32 && w.dtype != RAD_BF16) return R4D_NO(RAD_E_DTYPE);
+    if (r4d_numel(&w) < n) return R4D_NO(RAD_E_SHAPE);
+    long long Mq = 0, Ms = 0, My = 0;
+    const long long q_ld = r4d_rows_pitch(&q, n, &Mq);
+    const long long s_ld = r4d_rows_pitch(&sc, ng, &Ms);
+    if (q_ld < 0 || (q_ld % 4) != 0 || s_ld < 0) return R4D_NO(RAD_E_STRIDE);
+    if (Mq < rows || Ms < rows) return R4D_NO(RAD_E_SHAPE);
+    long long y_ld = 0;
+    if (y) {
+        y_ld = r4d_rows_pitch(y, n, &My);
+        if (y_ld < 0) return R4D_NO(RAD_E_STRIDE);
+        if (My < rows) return R4D_NO(RAD_E_SHAPE);
+    }
+    const float eps = (float)r4d_getf(a, "eps", 1e-6), wadd = (float)r4d_getf(a, "wadd", 0.0);
+    const float mult = (float)r4d_getf(a, "mult", 1.0);
+    int thr = r4d_act_threads((int)rows, (int)n);
+    if (hc > 4 && thr > 512) thr = 512;
+    const uint32_t lds = (uint32_t)(n * sizeof(uint16_t));
+    const bool chain = ds_chain(a, rows);
+#define FZ_PCNHQ(WF, T, HM)                                                                        \
+    R4D_CH_EMIT(chain, stream, (post_collapse_norm_hq_kernel<WF, T, HM, CH>),                      \
+                dim3(r4d_cliff_rows((uint32_t)rows, 1, T / kFzWave)), dim3(T), lds,                \
+                (const uint16_t*)xi.data, (long)xi.stride[0], (const uint16_t*)h.data,             \
+                (long)h.stride[0], (const float*)po.data, (long)po.stride[0],                      \
+                (const float*)cb.data, (long)cb.stride[0], (uint16_t*)o.data, (long)o.stride[0],   \
+                (const float*)pre.data, (long)pre.stride[0], (long)pre.stride[1],                  \
+                (uint16_t*)x.data, (uint32_t)x.stride[0], (const void*)w.data, (int8_t*)q.data,    \
+                (uint32_t)q_ld, (float*)sc.data, (uint32_t)s_ld,                                   \
+                y ? (uint16_t*)y->data : nullptr, (uint32_t)y_ld, (uint32_t)n, (int)hc, eps, wadd, \
+                mult, (uint32_t)rows)
+#define FZ_PCNHQ_T4(WF)                                                                            \
+    return thr == 1024 ? FZ_PCNHQ(WF, 1024, 4)                                                     \
+                       : thr == 512 ? FZ_PCNHQ(WF, 512, 4) : FZ_PCNHQ(WF, 256, 4)
+#define FZ_PCNHQ_T8(WF) return thr == 512 ? FZ_PCNHQ(WF, 512, 8) : FZ_PCNHQ(WF, 256, 8)
+#define FZ_PCNHQ_W(WF)                                                                             \
+    do { if (hc <= 4) FZ_PCNHQ_T4(WF); FZ_PCNHQ_T8(WF); } while (0)
+    if (w.dtype == RAD_F32) FZ_PCNHQ_W(true);
+    FZ_PCNHQ_W(false);
+#undef FZ_PCNHQ_W
+#undef FZ_PCNHQ_T8
+#undef FZ_PCNHQ_T4
+#undef FZ_PCNHQ
+}
+
 /* ===================== ds41_vit_rope2d / ds41_pack3x3 (the tower's own geometry, ref_pixtral.cpp)
  * rope2d: one workgroup a row. Each column i of the rotary half carries (axis, j) -- axis = i /
  * (D/4) picks coord[0] or coord[1], and the angle is pos * theta^(-2j/(D/2)) -- so the two axes
@@ -2658,4 +3223,10 @@ extern "C" int r4d_rad_mhc_collapse_rmsnorm(const RadArgs* a, RadStream s) {
 }
 extern "C" int r4d_rad_mhc_post_collapse_rmsnorm(const RadArgs* a, RadStream s) {
     return post_collapse_norm_body(a, s);
+}
+extern "C" int r4d_rad_mhc_collapse_rmsnorm_had_quant_i8g(const RadArgs* a, RadStream s) {
+    return collapse_norm_hq_body(a, s);
+}
+extern "C" int r4d_rad_mhc_post_collapse_rmsnorm_had_quant_i8g(const RadArgs* a, RadStream s) {
+    return post_collapse_norm_hq_body(a, s);
 }

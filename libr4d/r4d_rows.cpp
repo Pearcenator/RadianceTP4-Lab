@@ -2110,7 +2110,7 @@ static const RadConstraint cGemmNtI8A8M16[] = {
 /* The slices' own N (multiples of 16, as the K-parallel tile's) and src are checked at launch: a
  * constraint on an absent optional key does not hold. */
 static const RadConstraint cGemmNtQMultiI8[] = {
-    C_GE("M", 1), C_LE("M", 16), C_DIV("K", 128), C_DIV("N0", 16),
+    C_GE("M", 1), C_LE("M", 64), C_DIV("K", 128), C_DIV("N0", 16),
     C_IN("group", "128 256"),
     C_IN("dtype", "i8a8 i8a8h"),
 };
@@ -2440,12 +2440,24 @@ static const RadConstraint cArRmsNormQuantI84[] = {
     C_DIV("n", 16), C_LE("n", 30720), C_IN("dtype", "bf16"), C_EQ("world_size", 4), C_P2P,
 };
 static const RadConstraint cArMhcPcn4[] = {
-    C_GE("M", 1),  C_LE("M", 32), C_DIV("n", 16), C_GE("n", 16), C_LE("n", 16384),
+    C_GE("M", 1),  C_LE("M", 96), C_DIV("n", 16), C_GE("n", 16), C_LE("n", 16384),
     C_GE("hc", 2), C_LE("hc", 8), C_IN("dtype", "bf16"), C_EQ("world_size", 4), C_P2P,
 };
 /* Three ranks: the exact wire only. */
 static const RadConstraint cArMhcPcn3[] = {
-    C_GE("M", 1),  C_LE("M", 32), C_DIV("n", 16), C_GE("n", 16), C_LE("n", 16384),
+    C_GE("M", 1),  C_LE("M", 96), C_DIV("n", 16), C_GE("n", 16), C_LE("n", 16384),
+    C_GE("hc", 2), C_LE("hc", 8), C_IN("dtype", "bf16"), C_EQ("world_size", 3), C_P2P,
+    C_EQ("wire", 0),
+};
+static const RadConstraint cArMhcPcnHq4[] = {
+    C_GE("M", 1),  C_LE("M", 96), C_DIV("n", R4D_I8_GROUP), C_GE("n", R4D_I8_GROUP),
+    C_LE("n", 16384), C_EQ("group", R4D_I8_GROUP),
+    C_GE("hc", 2), C_LE("hc", 8), C_IN("dtype", "bf16"), C_EQ("world_size", 4), C_P2P,
+    C_EQ("wire", 0),
+};
+static const RadConstraint cArMhcPcnHq3[] = {
+    C_GE("M", 1),  C_LE("M", 96), C_DIV("n", R4D_I8_GROUP), C_GE("n", R4D_I8_GROUP),
+    C_LE("n", 16384), C_EQ("group", R4D_I8_GROUP),
     C_GE("hc", 2), C_LE("hc", 8), C_IN("dtype", "bf16"), C_EQ("world_size", 3), C_P2P,
     C_EQ("wire", 0),
 };
@@ -2876,6 +2888,21 @@ static const RadConstraint cU8Row4[]    = { C_IN("dtype", "u8"), C_DIV("n", 4) }
 /* l2_clip: bf16 activations and scale, i32 positions, groups of at least one column. */
 static const RadConstraint cKvStore[]   = { C_GE("block_size", 1), C_IN("kv_dtype", "bf16") };
 /* The E4M3 store, which GLM-5.3's latent attention cache takes (four columns a thread). */
+/* The scaled window is a distinct kv_store row. Retain the BF16 input halves. */
+static const RadConstraint cKvWindowUE32[] = {
+    C_GE("block_size", 1), C_EQ("head_dim", 256), C_EQ("n_head_kv", 1),
+    C_IN("kv_dtype", "e4m3_ue8m0_32")
+};
+static int ds1214_window_store_shape(const RadParam* p,int np,int i,RadOpdDesc* out) {
+    if(!p || !out || i<0 || i>3 || rad_param_geti(p,np,"head_dim",0)!=256 ||
+       rad_param_geti(p,np,"n_head_kv",0)!=1) return RAD_E_UNSUPPORTED;
+    int rc=r4d_shape_kv_store(p,np,i,out);
+    if(rc==RAD_OK && i==3) {
+        out->dtype=RAD_F8E4M3;
+        out->shape[3]=528;
+    }
+    return rc;
+}
 static const RadConstraint cKvStoreFp8[] = { C_GE("block_size", 1), C_IN("kv_dtype", "fp8_e4m3") };
 static const RadConstraint cKvStoreStreamedFp8[] = { C_GE("block_size", 1),
                                                      C_IN("kv_dtype", "fp8_e4m3"),
@@ -3441,6 +3468,12 @@ ROW_DEV_NOTUNE("attn_combine_h256_f32", "attn_combine", "attn",
 
 /* The same rotation with one angle a (token, pair) and every head turned with it, at prefill row
  * counts: the angle does not depend on the head, so a thread owns one pair of one token. */
+
+ROW_DEV_NOTUNE("kv_store_ds41_ue8m0_32", "kv_store", "attn",
+    "store a DeepSeek 512-value rotated window row as 512 E4M3 codes and 16 UE8M0 scales",
+    "one head, head_dim=256, 528 bytes per token and mapped slots only",
+    "BF16 input halves, E4M3 bytes, I32 slot mapping",
+    R4D_PRIO_ONLY, cKvWindowUE32, r4d_rad_kv_store_fp8, nullptr, nullptr, nullptr, ds1214_window_store_shape),
 
 ROW_DEV_NOTUNE("kv_store_fp8", "kv_store", "attn",
     "scatter k and v into a paged E4M3 cache (GLM-5.3's latent attention), one workgroup a token",
@@ -5385,7 +5418,7 @@ ROW_DEV_NOTUNE("gemm_i8a8_nt_m16", "gemm_nt_q", "gemm",
 
 ROW_DEV_NOTUNE("gemm_i8a8_multi_m16", "gemm_nt_q_multi", "gemm",
     "up to five gemm_i8a8_nt_m16 K-parallel tiles in one launch, a block a 16-row tile of one slice's weight; each slice's output is that linear's K-parallel bytes",
-    "M <= 16; K a multiple of group (128 or 256); each N a multiple of 16; every y 16-byte aligned",
+    "M <= 64; K a multiple of group (128 or 256); each N a multiple of 16; every y 16-byte aligned",
     "gemm_i8a8_nt_m16's: i8 A with an f32 scale per (row, group K), i8 W with a bf16 scale per ROW per group K, bf16 C",
     R4D_PRIO_ONLY, cGemmNtQMultiI8, r4d_rad_gemm_i8a8_multi, nullptr, r4d_rad_layout_i8_multi, r4d_rad_relayout_i8_multi, nullptr, r4d_rad_unrelayout_i8_multi),
 
@@ -5869,6 +5902,30 @@ ROW_DEV_NOTUNE("gated_quant_fp8_g32", "gated_quant_fp8", "quant",
     "bf16 in, E4M3 out with an f32 scale per (row, 32 columns) and an optional bf16 out; byte-identical to gated product + quant_act_fp8(group=32)",
     R4D_PRIO_ONLY, cQuantActFp8G32, r4d_rad_gated_quant_fp8, nullptr, nullptr, nullptr, r4d_shape_gated_quant_fp8),
 
+ROW_DEV_NOTUNE("swiglu_clamped_quant_fp8", "swiglu_clamped_quant_fp8", "quant",
+    "asymmetrically clipped SwiGLU and the fp8 activation quantiser in one pass",
+    "positive finite limit; n a multiple of 4; the gated operand is [M][2n], gate then up; group 128; strides in elements; optional live row count",
+    "bf16 in, E4M3 out with an f32 scale per (row, 128 columns) and an optional bf16 out; the codes are taken over the BF16-ROUNDED product",
+    R4D_PRIO_ONLY, cQuantActFp8, r4d_rad_swiglu_clamped_quant_fp8, nullptr, nullptr, nullptr, r4d_shape_gated_quant_fp8, nullptr, r4d_fuse_swiglu_clamped_quant_fp8),
+
+ROW_DEV_NOTUNE("swiglu_clamped_quant_fp8_g32", "swiglu_clamped_quant_fp8", "quant",
+    "swiglu_clamped_quant_fp8 at MXFP's group: one E4M3 scale per 32 columns",
+    "positive finite limit; n a multiple of 32; the gated operand is [M][2n], gate then up; group 32; strides in elements; optional live row count",
+    "bf16 in, E4M3 out with an f32 scale per (row, 32 columns) and an optional bf16 out; the codes are taken over the BF16-ROUNDED product",
+    R4D_PRIO_ONLY, cQuantActFp8G32, r4d_rad_swiglu_clamped_quant_fp8, nullptr, nullptr, nullptr, r4d_shape_gated_quant_fp8, nullptr, r4d_fuse_swiglu_clamped_quant_fp8),
+
+ROW_DEV_NOTUNE("swiglu_clamped_had_quant_i8g", "swiglu_clamped_had_quant_i8g", "quant",
+    "asymmetrically clipped SwiGLU, a 128-wide Hadamard along n, and the per-(row, 128) int8 quantiser in one pass",
+    "positive finite limit; n a multiple of 128; the gated operand is [M][2n], gate then up; group 128; strides in elements; optional live row count",
+    "bf16 in, int8 out with an f32 scale per (row, 128 columns) and an optional unrotated bf16 out; byte-identical to swiglu_clamped + had_quant_act_i8g",
+    R4D_PRIO_ONLY, cHadQuantActFp8, r4d_rad_swiglu_clamped_had_quant_i8g, nullptr, nullptr, nullptr, r4d_shape_gated_had_quant_i8g),
+
+ROW_DEV_NOTUNE("swiglu_clamped_had_quant_iq8r", "swiglu_clamped_had_quant_i8g", "quant",
+    "swiglu_clamped_had_quant_i8g at IQ8R's group: one int8 scale per 256 columns, each 128-wide half rotated on its own",
+    "positive finite limit; n a multiple of 256 and group 256; otherwise as swiglu_clamped_had_quant_i8g",
+    "bf16 in, int8 out with an f32 scale per (row, 256 columns) and an optional unrotated bf16 out; byte-identical to swiglu_clamped + had_quant_act_i8g",
+    R4D_PRIO_ONLY, cHadQuantActIq8r, r4d_rad_swiglu_clamped_had_quant_i8g, nullptr, nullptr, nullptr, r4d_shape_gated_had_quant_i8g),
+
 /* The rotated E4M3 twin, used by rotated codebook down projections. */
 ROW_DEV_NOTUNE("gated_had_quant_fp8", "gated_had_quant_fp8", "quant",
     "a bf16-rounded gated product, FWHT128, and the per-group E4M3 activation quantiser",
@@ -5979,6 +6036,18 @@ ROW_DEV("ar_mhc_post_collapse_rmsnorm_4rank_ti8", "ar_mhc_post_collapse_rmsnorm"
     "exactly 4 ranks, all peer-accessible; wire 6 (ti8); M 1..32, n a multiple of 32 (128..16384) and x unpitched 16-byte aligned; hc 2..8; two-shot tiered-int8 all-reduce before mhc_post -> mhc_collapse -> rmsnorm; cudagraph-safe",
     "bf16 in and out; two-shot tiered-int8 all-reduce into x, then mhc_post -> mhc_collapse -> rmsnorm into out, xc, y",
     R4D_PRIO_ONLY + 1, cArMhcPcn4Ti8, ROW(tArQ84), nullptr, r4d_rad_ar_mhc_wide_init, r4d_rad_ar_fini, r4d_rad_ar_mhc_post_collapse_rmsnorm, nullptr, nullptr, nullptr, r4d_shape_ar_mhc_post_collapse_rmsnorm, nullptr, nullptr),
+
+ROW_DEV("ar_mhc_post_collapse_rmsnorm_had_quant_i8g_4rank", "ar_mhc_post_collapse_rmsnorm_had_quant_i8g", "quant",
+    "the four-rank exact all-reduce of x and mhc_post_collapse_rmsnorm_had_quant_i8g (mhc_post -> mhc_collapse -> rmsnorm -> FWHT128 -> i8g) after it, in one kernel",
+    "exactly 4 ranks, all peer-accessible; exact wire only; M 1..96, n a multiple of 128 (n <= 16384), group 128, and x unpitched 16-byte aligned; hc 2..8; one-shot wide by default, with two-shot tail (`tail`) for 5..32 rows; cudagraph-safe",
+    "bf16 in, bf16 out/xc, int8 q, f32 scale, and optional unrotated bf16 out_bf16; byte-identical to all_reduce + mhc_post_collapse_rmsnorm + had_quant_act_i8g",
+    R4D_PRIO_ONLY, cArMhcPcnHq4, ROW(tArQ84), nullptr, r4d_rad_ar_mhc_wide_init, r4d_rad_ar_fini, r4d_rad_ar_mhc_post_collapse_rmsnorm_had_quant_i8g, nullptr, nullptr, nullptr, r4d_shape_ar_mhc_post_collapse_rmsnorm_had_quant_i8g, nullptr, r4d_fuse_ar_mhc_post_collapse_rmsnorm_had_quant_i8g),
+
+ROW_DEV("ar_mhc_post_collapse_rmsnorm_had_quant_i8g_3rank", "ar_mhc_post_collapse_rmsnorm_had_quant_i8g", "quant",
+    "the three-rank exact all-reduce of x and mhc_post_collapse_rmsnorm_had_quant_i8g (mhc_post -> mhc_collapse -> rmsnorm -> FWHT128 -> i8g) after it, in one kernel",
+    "exactly 3 ranks, all peer-accessible; exact wire only; M 1..96, n a multiple of 128 (n <= 16384), group 128, and x unpitched 16-byte aligned; hc 2..8; one-shot wide by default, with two-shot tail (`tail`) for 5..32 rows; cudagraph-safe",
+    "bf16 in, bf16 out/xc, int8 q, f32 scale, and optional unrotated bf16 out_bf16; byte-identical to all_reduce + mhc_post_collapse_rmsnorm + had_quant_act_i8g",
+    R4D_PRIO_ONLY, cArMhcPcnHq3, ROW(tArQ84), nullptr, r4d_rad_ar_mhc_wide_init, r4d_rad_ar_fini, r4d_rad_ar_mhc_post_collapse_rmsnorm_had_quant_i8g, nullptr, nullptr, nullptr, r4d_shape_ar_mhc_post_collapse_rmsnorm_had_quant_i8g, nullptr, r4d_fuse_ar_mhc_post_collapse_rmsnorm_had_quant_i8g),
 
 ROW_DEV("ar_mhc_post_3rank", "ar_mhc_post", "norm",
     "the three-rank exact all-reduce of x and mhc_post after it, in one kernel",
@@ -6915,6 +6984,8 @@ extern "C" int rad_kernel_chain(int i) {
         "ar_mhc_post_collapse_rmsnorm_4rank", "ar_mhc_post_collapse_rmsnorm_4rank_ti8",
         "ar_mhc_post_3rank", "ar_mhc_post_4rank", "ar_mhc_post_4rank_ti8",
         "ar_mhc_post_collapse_rmsnorm_3rank", "ar_mhc_post_collapse_rmsnorm_6rank",
+        "ar_mhc_post_collapse_rmsnorm_had_quant_i8g_4rank",
+        "ar_mhc_post_collapse_rmsnorm_had_quant_i8g_3rank",
         /* the 31B's full layers: the windowed attention and its merge (r4d_attn_paged_window.hip,
          * at decode heights) and the int8 quantiser before o_proj; h512 at every TP's gqa */
         "attn_qrow_h512_gqa2_i8kv", "attn_qrow_h512_gqa2_bf16kv",
@@ -6975,7 +7046,9 @@ extern "C" int rad_kernel_chain(int i) {
          * quantisers (the gated one for E4M3 codes too, which the w4 experts read) */
         "hc_write_bf16", "hc_read_bf16", "hc_write_read_bf16",
         "hc_read_e4m3", "hc_write_read_e4m3", "router_gemm_topk_scatter_bf16", "moe_gemm_iqr", "moe_gemm_iqr_mod4",
-        "gemm_iqr_nt_m64", "gemm_iqr_gated", "gated_had_quant_i8g", "gate_had_quant_i8g", "gated_quant_fp8_g32",
+        "gemm_iqr_nt_m64", "gemm_iqr_gated", "gemm_i8a8_gated", "gated_had_quant_i8g", "gate_had_quant_i8g", "gated_quant_fp8_g32",
+        "swiglu_clamped_quant_fp8", "swiglu_clamped_quant_fp8_g32",
+        "swiglu_clamped_had_quant_i8g", "swiglu_clamped_had_quant_iq8r",
                 "gdn_conv_recurrent_update_k128_v128_bf16", "gdn_conv_recurrent_update_had_k128_v128_bf16",
         /* ...and their tree verify forms (TREE instances, the same launch shape) */
         "gdn_conv_recurrent_update_tree_k128_v128_bf16",
@@ -7143,6 +7216,7 @@ extern "C" int rad_kernel_chain(int i) {
         return s && !std::strcmp(s, "1");
     }();
     static const char* const kChainedDs41Own[] = {
+        "kv_store_ds41_ue8m0_32",
         /* the GGML-coded embedding, the elementwise rows of a layer and of the pass's ends */
         "embed_lookup_ggml_qk256", "embed_lookup_ggml_qk32", "token_map_i32", "stream_gate_add_bf16",
         "quant_roundtrip_fp8_bf16", "quant_roundtrip_fp4_bf16", "mhc_mix_bf16",
@@ -7150,8 +7224,12 @@ extern "C" int rad_kernel_chain(int i) {
         "rmsnorm_rope_roundtrip_fp8_bf16", "rmsnorm_rope_roundtrip_fp4_bf16",
         "rope_rows_roundtrip_fp8_bf16", "rope_rows_roundtrip_fp4_bf16", "mhc_collapse_rmsnorm_bf16",
         "mhc_post_collapse_rmsnorm_bf16",
-        /* the sparse attention and the indexer's candidates (ar_oneshot_3rank_exact is in kChained) */
-        "ds41_attn_sparse_sink_d512_bf16", "ds41_index_candidates",
+        "mhc_collapse_rmsnorm_had_quant_i8g_bf16",
+        "mhc_post_collapse_rmsnorm_had_quant_i8g_bf16",
+        /* the sparse attention and the indexer's candidates and short-context select
+         * (ar_oneshot_3rank_exact is in kChained) */
+        "ds41_attn_sparse_sink_d512_bf16", "ds41_attn_sparse_sink_d512_packed",
+        "ds41_index_candidates", "ds41_index_short_sel",
     };
     static const char* const kChainedDs41Shared[] = {
         /* the GGML-coded linears, lm_head and routed experts (the launcher keeps routed experts
@@ -7208,6 +7286,7 @@ extern "C" int rad_kernel_collective(int i) {
         r4d_rad_ar_hc_write_4rank, r4d_rad_ar_gather_hc_write_4rank,
         r4d_rad_ar_rmsnorm_quant_i8_4rank, r4d_rad_ar_rmsnorm_ihc_junction_4rank,
         r4d_rad_ar_mhc_post_collapse_rmsnorm,
+        r4d_rad_ar_mhc_post_collapse_rmsnorm_had_quant_i8g,
         r4d_rad_ar_mhc_post_4rank,
         r4d_rad_ar_hc_write_6rank, r4d_rad_ar_gather_hc_write_6rank,
     };

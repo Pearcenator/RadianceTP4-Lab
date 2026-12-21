@@ -549,9 +549,16 @@ AVX_KERNEL(gated_quant_fp8) {
     int64_t g = p_int(a, "group", 0);
     if (g <= 0 || g > n) g = n;
     const int64_t ngrp = (n + g - 1) / g;
-    const int64_t rows = numel(gu) / (2 * n);
+    int64_t rows = numel(gu) / (2 * n);
     if (rows <= 0 || numel(q) < rows * n || numel(s) < rows * ngrp) return RAD_E_SHAPE;
     if (ob && numel(ob) < rows * n) return RAD_E_SHAPE;
+    if (const RadTensor* lv = rad_arg_in(a, 4)) {
+        if (lv->dtype != RAD_I32) return RAD_E_DTYPE;
+        if (numel(lv) < 1) return RAD_E_SHAPE;
+        const int32_t cap = ((const int32_t*)lv->data)[0];
+        if (cap <= 0) return RAD_OK;
+        if (cap < rows) rows = cap;
+    }
 
     AVX_PARALLEL_FOR_IF(rows * n >= AVX_PAR_MIN)
     for (int64_t r = 0; r < rows; ++r) {
@@ -640,6 +647,7 @@ AVX_KERNEL(relu2_clamped_had_quant_i8g) {
     if (!rad_args_have(a, 3)) return RAD_E_INVAL;
     const RadTensor *x = &a->t[0], *q = &a->t[1], *s = &a->t[2];
     const RadTensor* ob = rad_arg_in(a, 3);
+    const RadTensor* lv = rad_arg_in(a, 4);
     if (q->dtype != RAD_I8) return RAD_E_DTYPE;
     const int64_t n = p_int(a, "n", 0);
     const float limit = p_f32(a, "limit", 0.0f);
@@ -651,9 +659,16 @@ AVX_KERNEL(relu2_clamped_had_quant_i8g) {
     const int64_t rows = numel(x) / n;
     if (rows <= 0 || numel(q) < rows * n || numel(s) < rows * ngrp) return RAD_E_SHAPE;
     if (ob && numel(ob) < rows * n) return RAD_E_SHAPE;
+    int64_t active = rows;
+    if (lv) {
+        if (lv->dtype != RAD_I32) return RAD_E_DTYPE;
+        if (numel(lv) < 1) return RAD_E_SHAPE;
+        const int64_t v = (int64_t)((const int32_t*)lv->data)[0];
+        active = v < 0 ? 0 : (v < rows ? v : rows);
+    }
 
-    AVX_PARALLEL_FOR_IF(rows * n >= AVX_PAR_MIN)
-    for (int64_t r = 0; r < rows; ++r) {
+    AVX_PARALLEL_FOR_IF(active * n >= AVX_PAR_MIN)
+    for (int64_t r = 0; r < active; ++r) {
         float* xbuf = scratch_f32((size_t)n);
         float* vbuf = scratch_f32_b((size_t)n);
         float* codes = scratch_f32_c((size_t)n);

@@ -261,7 +261,7 @@ extern "C" int gen_rad_quant_act_i8(const RadArgs* args, RadStream stream) {
     /* The chained form where the row resolved with `chain`, at decode heights. */
     const bool chain = gen_geti_or(args, "chain", 0) != 0 && M <= 64;
     if (vec16_ok) {
-      const bool ch_v = chain && (uint64_t)M * vec_nw <= 384u;
+      const bool ch_v = chain;
       const uint32_t gx = ch_v ? (uint32_t)M : gen_cliff_rows((uint32_t)M, 1u, vec_nw);
       return ch_v
           ? GEN_EMIT(stream, (gen_quant_act_i8_vec16_kernel<false, r4dchain>), dim3(gx),
@@ -302,7 +302,7 @@ extern "C" int gen_rad_quant_act_i8(const RadArgs* args, RadStream stream) {
 
   const bool chain = gen_geti_or(args, "chain", 0) != 0 && M <= 64;
   if (vec16_ok && group >= 16 && group <= 512 && (group & (group - 1)) == 0) {
-    const bool ch_v = chain && (uint64_t)M * vec_nw <= 384u;
+    const bool ch_v = chain;
     const uint32_t gx = ch_v ? (uint32_t)M : gen_cliff_rows((uint32_t)M, 1u, vec_nw);
     return ch_v
         ? GEN_EMIT(stream, (gen_quant_act_i8_vec16_kernel<true, r4dchain>), dim3(gx),

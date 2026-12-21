@@ -13,6 +13,12 @@ static const RadConstraint cDs41AttnSparseSink[] = {
     C_GE("ratio", 0),   C_LE("ratio", 64), C_GE("topk", 0),  C_LE("topk", 2048),
     C_IN("dtype", "bf16"),
 };
+static const RadConstraint cDs41AttnPacked[] = {
+    C_GE("M", 1),       C_GE("heads", 1), C_EQ("dim", 512), C_GE("window", 1), C_LE("window", 1024),
+    C_GE("ratio", 0),   C_LE("ratio", 64), C_GE("topk", 0),  C_LE("topk", 2048),
+    C_IN("dtype", "bf16"),
+    C_IN("window_format", "e4m3_ue8m0_32"),
+};
 /* 128-wide index keys held in registers, a slot dim/ratio wide read 16 bytes at a time. */
 static const RadConstraint cDs41IndexScore[] = {
     C_GE("M", 1),     C_GE("heads", 1), C_EQ("dim", 128),      C_GE("ratio", 1), C_LE("ratio", 16),
@@ -25,6 +31,11 @@ static const RadConstraint cDs41IndexCand[] = {
 static const RadConstraint cDs41IndexTopk[] = {
     C_GE("M", 1), C_GE("width", 1), C_LE("width", 1073741823), C_GE("topk", 1),
     C_LE("topk", 1073741823), C_GE("ratio", 1),
+};
+static const RadConstraint cDs41IndexShortSel[] = {
+    C_GE("M", 1),     C_EQ("dim", 128),      C_GE("ratio", 1), C_LE("ratio", 16),
+    C_GE("width", 1), C_LE("width", 1073741823), C_GE("topk", 1), C_LE("topk", 2048),
+    C_IN("dtype", "bf16"),
 };
 
 #elif defined(R4D_DS41_ROWS)
@@ -41,6 +52,13 @@ static const RadConstraint cDs41IndexTopk[] = {
   "sinks; i32 tables, positions, selections",
   RAD_DOMAIN_DEVICE, R4D_PRIO_ONLY, ROW(cDs41AttnSparseSink), NOTUNE,
   nullptr, nullptr, r4d_rad_ds41_attn_sparse_sink, nullptr, nullptr, nullptr,
+  r4d_shape_attn_sparse_sink },
+{ "ds41_attn_sparse_sink_d512_packed", "attn_sparse_sink_packed", "attn",
+  "DeepSeek sparse attention over a packed E4M3/UE8M0 window and optional compressed cache",
+  "dim 512, window <= 1024, topk <= 2048, ratio 0..64",
+  "bf16 q and output, window rows 528 bytes, latent_format controls compressed rows",
+  RAD_DOMAIN_DEVICE, R4D_PRIO_ONLY, ROW(cDs41AttnPacked), NOTUNE,
+  nullptr, nullptr, r4d_rad_ds41_attn_sparse_sink, r4d_ds41_window_scratch, nullptr, nullptr,
   r4d_shape_attn_sparse_sink },
 { "ds41_index_score_d128_bf16", "index_score", "attn",
   "indexer score sum_h relu(q_h.k_j) w_h over a paged index cache, libref's roundings and order "
@@ -69,5 +87,13 @@ static const RadConstraint cDs41IndexTopk[] = {
   RAD_DOMAIN_DEVICE, R4D_PRIO_ONLY, ROW(cDs41IndexTopk), NOTUNE,
   nullptr, nullptr, r4d_rad_ds41_index_topk, r4d_rad_ds41_index_topk_scratch, nullptr, nullptr,
   r4d_shape_index_topk },
+{ "ds41_index_short_sel", "ds41_index_short_sel", "select",
+  "short-context exact bypass for index_score + index_candidates + index_topk when (pos + 1) / "
+  "ratio <= topk: ascending compaction of mapped compressed positions into sel, -1 fill",
+  "dim 128, ratio 1..16, topk <= 2048; one 256-thread block a row",
+  "bf16 or E4M3 index_cache metadata, i32 bt, positions, cu_seqlens and sel",
+  RAD_DOMAIN_DEVICE, R4D_PRIO_ONLY, ROW(cDs41IndexShortSel), NOTUNE,
+  nullptr, nullptr, r4d_rad_ds41_index_short_sel, nullptr, nullptr, nullptr,
+  r4d_shape_index_short_sel },
 
 #endif
