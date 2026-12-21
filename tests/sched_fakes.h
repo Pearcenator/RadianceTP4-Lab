@@ -634,7 +634,11 @@ struct FakePC : IPrefixCache {
         return 0;
     }
     void commit_checkpoint(const Request&, int64_t pos) override { committed.push_back(pos); }
-    int reserve_checkpoint(const Request&, int64_t, int32_t* slot_out) override {
+    std::unordered_set<int32_t> wanted;
+    int reserve_checkpoint(const Request&, int64_t, int32_t* slot_out,
+                           const PrefixCache::QueueProbe& queued = {}) override {
+        wanted.clear();
+        if (queued) queued(wanted);
         ++reserved;
         *slot_out = next_slot++;
         return RAD_OK;
