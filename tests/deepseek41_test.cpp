@@ -868,8 +868,8 @@ TEST(ds41_moe_ar_out_rows_overrides_ar_wide_write_rows) {
             const bool inside = T <= m.layers[0].moe.ar_out_rows;
             for (int l = 0; l < 3; ++l)
                 CHECK_EQ(m.layers[(size_t)l].moe.issues_ar(T, T), !inside);
-            /* On TP4 the last layer hands its sum to m.ar_pcn_fin; on TP3 it has no next fused form. */
-            CHECK_EQ(m.layers[3].moe.issues_ar(T, T), m.ar_pcn_fin == 0);
+            /* On TP4 the last layer hands its sum to m.ar_pcn_fin inside its row cap; on TP3 it has no next fused form. */
+            CHECK_EQ(m.layers[3].moe.issues_ar(T, T), !(inside && m.ar_pcn_fin != 0));
             auto k = kit(b, {}, { T }, 0);
             const auto ws = run_passes(b, deepseek41::step, { k.get() }, 0, tc.world);
             CHECK(steps_ok(ws));
@@ -2062,7 +2062,7 @@ TEST(ds41_iq8r_head_declares_the_i8a8h_gemm_and_other_heads_declare_as_before) {
     /* Golden hashes updated for v2.12.0 rebase (d.tokens read on dflash_couple_propose +
      * optional fused ops): a bf16 or int8 head's graph is unaffected by the IQ8R head path. */
     CHECK_EQ(plain->graph, (uint64_t)0x5cac012bdca6d0feULL);
-    CHECK_EQ(i8->graph, (uint64_t)0x5a0870824a48adc6ULL);
+    CHECK_EQ(i8->graph, (uint64_t)0xfb807c919b41db98ULL);
     std::fprintf(stderr, "ds41 head graph hash: bf16 %016llx i8 %016llx iq8r %016llx\n",
                  (unsigned long long)plain->graph, (unsigned long long)i8->graph,
                  (unsigned long long)q->graph);

@@ -814,6 +814,9 @@ const std::map<std::string, std::vector<std::string>>& legal_values() {
         { "--diagnose-prefill", { "1024,4096", "--diagnose", "/d" } },
         { "--diagnose-corpus", { "/c.jsonl", "--diagnose", "/d" } },
         { "--diagnose-baseline", { "/b.json", "--diagnose", "/d" } },
+        { "--place-shadow-slots", { "4" } },
+        { "--place-turnover-floor", { "8" } },
+        { "--draft-confidence", { "/c.bin" } },
     };
     return v;
 }

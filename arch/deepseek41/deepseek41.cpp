@@ -4362,7 +4362,7 @@ static void dsp_query(RadCtx* x, Model& m, const RadBatch* batch) {
     RAD_ISSUE_N(x, d.select, S, brows(d.cand_, N), brows(d.unary, N), RAD_NONE,
                 praw(batch->token_ids, RAD_I32, T), RAD_W(d.mk1), RAD_W(d.mk2),
                 brows(d.tokens, S));
-    if (d.couple && batch->seq_ids) {
+    if (d.couple) {
         RAD_ISSUE_N(x, d.couple, S, brows(d.cand_, N), brows(d.unary, N), RAD_NONE,
                     praw(batch->token_ids, RAD_I32, T), RAD_W(d.mk1), RAD_W(d.mk2),
                     praw(batch->seq_ids, RAD_I32, S), brows(d.couple_draws, S),
