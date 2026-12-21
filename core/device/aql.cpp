@@ -5745,7 +5745,7 @@ bool lock_pieces(char* p, int64_t len, int64_t bytes, std::vector<hsa_agent_t>& 
 /* The range pin_pieces locks, before anything is faulted in or locked: private anonymous memory
  * on a 2 MiB boundary of `*len` bytes (bytes to 4 KiB), huge-paged, preferring the card's node,
  * not forked, locked against swap as pages arrive. Null with the error set. */
-char* reserve_pinned(int64_t bytes, int64_t* len_out, const char* who) {
+char* reserve_pinned(int64_t bytes, int64_t* len_out, const char* who, int* node_out = nullptr) {
     const int64_t align = RAD_ALIGN_POOL;
     const int64_t len = align_up(bytes, 4096);
     /* Map one alignment extra and trim both ends so the range starts on a 2 MiB boundary: a
@@ -5763,6 +5763,7 @@ char* reserve_pinned(int64_t bytes, int64_t* len_out, const char* who) {
     char* const p = (char*)at;
 
     const int target_node = pinned_host_numa_node();
+    if (node_out) *node_out = target_node;
     prefer_numa_node(p, len, target_node);
     if (len >= ((int64_t)2 << 20)) {
         ::madvise(p, (size_t)len, MADV_HUGEPAGE);
@@ -5780,7 +5781,8 @@ void* pin_pieces(int64_t bytes) {
     if (!svm_in_place()) return pin_whole(bytes, cards);
 
     int64_t len = 0;
-    char* const p = reserve_pinned(bytes, &len, "rad_dev_alloc");
+    int target_node = -1;
+    char* const p = reserve_pinned(bytes, &len, "rad_dev_alloc", &target_node);
     if (!p) return nullptr;
     prefault(p, len);
 
@@ -5835,6 +5837,7 @@ void* pin_pieces_file(int64_t bytes, int fd, int64_t foff) {
     (void)::madvise(p, (size_t)len, MADV_DONTFORK);
     lock_against_swap(p, len, "the shared file range");
     const int target_node = pinned_host_numa_node();
+    if (node_out) *node_out = target_node;
     prefer_numa_node(p, len, target_node);
 
     if (!lock_pieces(p, len, bytes, cards, "rad_dev_map_file")) {
@@ -5923,6 +5926,7 @@ void* a_map_file(int fd, int64_t foff, int64_t bytes) {
 struct PinRange {
     char*        p = nullptr;
     int64_t      len = 0;
+    int          target_node = -1;
     rad::PinJob  job;
 };
 std::mutex g_jobs_mu;
@@ -5934,7 +5938,8 @@ constexpr int64_t kOverlapMin = (int64_t)1 << 30;
 void* a_alloc_begin(int64_t bytes, int kind) {
     if (!pinned_kind(kind) || bytes < kOverlapMin || !svm_in_place()) return a_alloc(bytes, kind);
     int64_t len = 0;
-    char* const p = reserve_pinned(bytes, &len, "rad_dev_alloc");
+    int target_node = -1;
+    char* const p = reserve_pinned(bytes, &len, "rad_dev_alloc", &target_node);
     if (!p) return nullptr;
     /* Every page is present before the lock thread starts. The lock (the driver's SVM and HMM
      * registration) and a page fault in the same process contend: with the faults left to the
@@ -5945,7 +5950,7 @@ void* a_alloc_begin(int64_t bytes, int kind) {
      * (mostly this fault-in) took 29-33 s without the back-off and 2-3 s with it, cold. */
     prefault(p, len, 16, true);
     PinRange* const job = new PinRange;
-    job->p = p; job->len = len;
+    job->p = p; job->len = len; job->target_node = target_node;
     std::string why;
     if (!job->job.start([p, len, bytes](std::string* w) {
             std::vector<hsa_agent_t> cards;
@@ -5982,7 +5987,7 @@ bool pin_job_join(void* p, bool* had) {
     const bool ok = job->job.join(&why);
     if (ok) {
         std::lock_guard<std::mutex> lk(g_pinned_mu);
-        g_pinned.emplace((uintptr_t)job->p, Pinned{job->len, nullptr});
+        g_pinned.emplace((uintptr_t)job->p, Pinned{job->len, nullptr, job->target_node});
     } else {
         device_set_error("%s", why.c_str());
         loc_forget();
