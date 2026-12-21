@@ -34,6 +34,7 @@
  */
 #include "cvt.h"
 #include "device.h"
+#include "pin_job.h"
 
 #if defined(RAD_HAVE_HIP) && RAD_HAVE_HIP
 
@@ -5571,19 +5572,66 @@ const char* hsa_why(hsa_status_t st) {
  * not yet present on the calling thread, page by page, and the kernel's zeroing of fresh pages
  * is most of a lock's cost: a 4 GiB pin takes 0.33 s locked as it is, 0.21 s faulted in by four
  * threads first (13 -> 20 GB/s; a 64 MiB pin 4.4 -> 2.2 ms). Locking the pieces in parallel
- * gains nothing, the driver serialises them. Small ranges are not worth a thread. */
-void prefault(char* p, int64_t len) {
+ * gains nothing, the driver serialises them. Small ranges are not worth a thread.
+ *
+ * `backoff` is asked for only by a_alloc_begin (rad_dev_alloc_begin, whose one caller outside the
+ * tests is the n-gram table's copy).
+ * Every other pinned range waits out the kernel's compaction for its chance of huge pages, as
+ * before: the cards may stream from them, and streaming from a 4 KiB-page pool made prefill
+ * slower (kPinPiece). */
+void prefault(char* p, int64_t len, int kThreads = 4, bool backoff = false) {
     constexpr int64_t kMin = (int64_t)16 << 20;
-    constexpr int kThreads = 4;
     if (len < kMin) return;
     const int64_t per = align_up((len + kThreads - 1) / kThreads, (int64_t)RAD_ALIGN_POOL);
-    auto touch = [p, len](int64_t lo, int64_t hi) {
-        for (int64_t o = lo; o < std::min(hi, len); o += 4096) ((volatile char*)p)[o] = 0;
+    std::atomic<int64_t> stalls{0}, skipped{0};
+    auto touch = [p, len, backoff, &stalls, &skipped](int64_t lo, int64_t hi) {
+        hi = std::min(hi, len);
+        if (!backoff) {
+            for (int64_t o = lo; o < hi; o += 4096) ((volatile char*)p)[o] = 0;
+            return;
+        }
+        /* The range asks for huge pages, so a page fault that finds none free makes the kernel
+         * compact memory on the spot, tens of ms of the thread's time, and on a host whose free
+         * memory is mostly small pieces it fails and gives a 4 KiB page anyway: 24 GiB took 18 s
+         * that way (1.3 GiB/s) and 1.4 s once the stalls were skipped, with the same share of
+         * huge pages. A 2 MiB unit whose first touch took more than kStall of the thread's CPU
+         * time (not counting time it was descheduled) stalled; the next kBackoff units are
+         * faulted without the huge-page advice, and it is restored after, so the kernel may
+         * still merge them later. */
+        constexpr double kStall = 0.005;
+        constexpr int64_t kUnit = RAD_ALIGN_POOL, kBackoff = 512;
+        auto cpu = [] {
+            timespec ts{};
+            ::clock_gettime(CLOCK_THREAD_CPUTIME_ID, &ts);
+            return (double)ts.tv_sec + (double)ts.tv_nsec * 1e-9;
+        };
+        int64_t o = lo;
+        while (o < hi) {
+            const int64_t end = std::min(o + kUnit, hi);
+            const double t0 = cpu();
+            ((volatile char*)p)[o] = 0;
+            const bool slow = end - o == kUnit && cpu() - t0 > kStall;
+            for (int64_t q = o + 4096; q < end; q += 4096) ((volatile char*)p)[q] = 0;
+            o = end;
+            if (!slow || o >= hi) continue;
+            stalls.fetch_add(1, std::memory_order_relaxed);
+            const int64_t n = std::min(kBackoff * kUnit, hi - o);
+            const bool ok = ::madvise(p + o, (size_t)n, MADV_NOHUGEPAGE) == 0;
+            for (int64_t q = o; q < o + n; q += 4096) ((volatile char*)p)[q] = 0;
+            if (ok) (void)::madvise(p + o, (size_t)n, MADV_HUGEPAGE);
+            skipped.fetch_add(n, std::memory_order_relaxed);
+            o += n;
+        }
     };
-    std::thread th[kThreads - 1];
-    for (int t = 1; t < kThreads; ++t) th[t - 1] = std::thread(touch, t * per, (t + 1) * per);
+    std::vector<std::thread> th((size_t)kThreads - 1);
+    for (int t = 1; t < kThreads; ++t) th[(size_t)t - 1] = std::thread(touch, t * per, (t + 1) * per);
     touch(0, per);
     for (std::thread& x : th) if (x.joinable()) x.join();
+    if (stalls.load() > 0)
+        RAD_INFO("device: faulting in %s of pinned host memory: the kernel stalled %lld times "
+                 "compacting memory for huge pages (free memory is in small pieces); %s of the "
+                 "range was then faulted in with 4 KiB pages",
+                 humanb(len).c_str(), (long long)stalls.load(), humanb(skipped.load()).c_str());
 }
 
 /* Whether the driver offers the SVM API, so a locked piece is mapped in place. */
@@ -5694,11 +5742,10 @@ bool lock_pieces(char* p, int64_t len, int64_t bytes, std::vector<hsa_agent_t>& 
     return true;
 }
 
-void* pin_pieces(int64_t bytes) {
-    std::vector<hsa_agent_t> cards;
-    for (const Dev& d : G().dev) cards.push_back(d.agent);
-    if (!svm_in_place()) return pin_whole(bytes, cards);
-
+/* The range pin_pieces locks, before anything is faulted in or locked: private anonymous memory
+ * on a 2 MiB boundary of `*len` bytes (bytes to 4 KiB), huge-paged, preferring the card's node,
+ * not forked, locked against swap as pages arrive. Null with the error set. */
+char* reserve_pinned(int64_t bytes, int64_t* len_out, const char* who) {
     const int64_t align = RAD_ALIGN_POOL;
     const int64_t len = align_up(bytes, 4096);
     /* Map one alignment extra and trim both ends so the range starts on a 2 MiB boundary: a
@@ -5706,7 +5753,7 @@ void* pin_pieces(int64_t bytes) {
     void* m = ::mmap(nullptr, (size_t)(len + align), PROT_READ | PROT_WRITE,
                      MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
     if (m == MAP_FAILED) {
-        device_set_error("rad_dev_alloc(%s): mmap: %s", humanb(bytes).c_str(), std::strerror(errno));
+        device_set_error("%s(%s): mmap: %s", who, humanb(bytes).c_str(), std::strerror(errno));
         return nullptr;
     }
     const uintptr_t lo = (uintptr_t)m;
@@ -5723,6 +5770,18 @@ void* pin_pieces(int64_t bytes) {
     }
     (void)::madvise(p, (size_t)len, MADV_DONTFORK);
     lock_against_swap(p, len, "the pinned range");
+    *len_out = len;
+    return p;
+}
+
+void* pin_pieces(int64_t bytes) {
+    std::vector<hsa_agent_t> cards;
+    for (const Dev& d : G().dev) cards.push_back(d.agent);
+    if (!svm_in_place()) return pin_whole(bytes, cards);
+
+    int64_t len = 0;
+    char* const p = reserve_pinned(bytes, &len, "rad_dev_alloc");
+    if (!p) return nullptr;
     prefault(p, len);
 
     if (!lock_pieces(p, len, bytes, cards, "rad_dev_alloc")) {
@@ -5853,11 +5912,102 @@ void* a_map_file(int fd, int64_t foff, int64_t bytes) {
     return p;
 }
 
+/* ---- a pinned range whose lock runs while the caller fills it (rad_dev_alloc_begin)
+ *
+ * Locking a range costs about 0.4 s per GiB in the driver, one piece after another, whatever the
+ * threads; filling the n-gram table from a drive costs as much again. Done one after the other
+ * they add up; the lock does not wait for the data, so a thread locks the pieces while the caller
+ * reads into the range. The pages are faulted in first (a fault beside the lock stalls), so the
+ * caller's writes fault nothing, and the lock takes pages as they are. The range is not
+ * registered as pinned, nor usable by a card, until rad_dev_alloc_finish has joined the lock. */
+struct PinRange {
+    char*        p = nullptr;
+    int64_t      len = 0;
+    rad::PinJob  job;
+};
+std::mutex g_jobs_mu;
+std::map<uintptr_t, PinRange*> g_jobs;
+
+/* Smaller ranges lock in less time than a thread takes to be worth it. */
+constexpr int64_t kOverlapMin = (int64_t)1 << 30;
+
+void* a_alloc_begin(int64_t bytes, int kind) {
+    if (!pinned_kind(kind) || bytes < kOverlapMin || !svm_in_place()) return a_alloc(bytes, kind);
+    int64_t len = 0;
+    char* const p = reserve_pinned(bytes, &len, "rad_dev_alloc");
+    if (!p) return nullptr;
+    /* Every page is present before the lock thread starts. The lock (the driver's SVM and HMM
+     * registration) and a page fault in the same process contend: with the faults left to the
+     * readers, a cold start of a 47.68 GiB table took 75-79 s of read against 39 s without the
+     * lock. A read into present pages faults nothing. Faulted by 16 threads, 11-16 GB/s on a host
+     * with free memory; where the kernel stalls compacting memory for huge pages, this range (and
+     * no other) backs off from them: on one fragmented host, setting up a 47.68 GiB table's range
+     * (mostly this fault-in) took 29-33 s without the back-off and 2-3 s with it, cold. */
+    prefault(p, len, 16, true);
+    PinRange* const job = new PinRange;
+    job->p = p; job->len = len;
+    std::string why;
+    if (!job->job.start([p, len, bytes](std::string* w) {
+            std::vector<hsa_agent_t> cards;
+            for (const Dev& d : G().dev) cards.push_back(d.agent);
+            if (lock_pieces(p, len, bytes, cards, "rad_dev_alloc")) return true;
+            *w = rad_dev_last_error();   /* the error is this thread's */
+            return false;
+        }, &why)) {
+        device_set_error("rad_dev_alloc(%s): %s", humanb(bytes).c_str(), why.c_str());
+        ::munmap(p, (size_t)len);
+        delete job;
+        return nullptr;
+    }
+    {
+        std::lock_guard<std::mutex> lk(g_jobs_mu);
+        g_jobs.emplace((uintptr_t)p, job);
+    }
+    note_alloc(p, bytes, kind);
+    return p;
+}
+
+/* Joins the lock of `p` and takes its job off. *had false: `p` has none (it was locked whole). On a
+ * failed lock the range is unmapped and forgotten, and false is returned with the error set. */
+bool pin_job_join(void* p, bool* had) {
+    PinRange* job = nullptr;
+    {
+        std::lock_guard<std::mutex> lk(g_jobs_mu);
+        auto it = g_jobs.find((uintptr_t)p);
+        if (it != g_jobs.end()) { job = it->second; g_jobs.erase(it); }
+    }
+    *had = job != nullptr;
+    if (!job) return true;
+    std::string why;
+    const bool ok = job->job.join(&why);
+    if (ok) {
+        std::lock_guard<std::mutex> lk(g_pinned_mu);
+        g_pinned.emplace((uintptr_t)job->p, Pinned{job->len, nullptr});
+    } else {
+        device_set_error("%s", why.c_str());
+        loc_forget();
+        note_free(p);
+        ::munmap(job->p, (size_t)job->len);
+    }
+    delete job;
+    return ok;
+}
+
+int a_alloc_finish(void* p) {
+    bool had = false;
+    return pin_job_join(p, &had) ? RAD_OK : RAD_E_NOMEM;
+}
+
 /* Every free invalidates locate()'s cache first. */
 void (*g_hip_free)(void*, int) = nullptr;
 void a_free(void* p, int kind) {
     loc_forget();
     if (!p) return;
+    {   /* a range whose lock is still running (or failed) is joined first */
+        bool had = false;
+        if (!pin_job_join(p, &had)) return;
+        if (had) { note_free(p); unpin_pieces(p); return; }
+    }
     note_free(p);
     if (pinned_kind(kind)) unpin_pieces(p);
     else if (g_hip_free) g_hip_free(p, kind);
@@ -6098,6 +6248,8 @@ const DeviceBackend* aql_backend_if_present(void) {
         g_aql.stream_counts = a_stream_counts;
         g_aql.stream_trim = a_stream_trim;
         g_aql.alloc = a_alloc;
+        g_aql.alloc_begin = a_alloc_begin;
+        g_aql.alloc_finish = a_alloc_finish;
         g_aql.map_file = a_map_file;
         g_aql.free = a_free;
         g_aql.host_ptr = a_host_ptr;

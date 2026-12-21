@@ -326,22 +326,25 @@ static void report_pool_refusal(int rank, int device, const Pools& pools, const 
         bool lifted = false;
         const int64_t cap = amdgpu_pin_cap(&lifted);
         /* With room under both limits the refusal is not about size; do not advise shrinking. */
-        const int64_t pool = cfg.host_pool_total_mib() * 1024 * 1024;
+        const int64_t pool = cfg.host_pool_total_mib_for_rank(rank) * 1024 * 1024;
         std::string tables, advice = "Lower --host-pool-mib";
         if (cfg.embedding_host_mib) {
             tables += fmt(" and the token embedding's %lld MiB", (long long)cfg.embedding_host_mib);
             advice += ", keep the embedding on the card with --embedding-placement vram";
         }
         if (cfg.tower_host_mib) {
-            tables += fmt(" and the encoder towers' %lld MiB", (long long)cfg.tower_host_mib);
+            tables += fmt(" and the encoder towers' %lld MiB (shared)", (long long)cfg.tower_host_mib);
             advice += ", keep the encoder towers on the card with --vision-tower-placement vram";
         }
-        const int64_t want = (int64_t)cfg.tp * pool + pinned + mapped;
+        const int64_t want = (int64_t)cfg.tp * (cfg.host_pool_mib + cfg.embedding_host_mib) * 1024 * 1024 +
+                             cfg.tower_host_mib * 1024 * 1024 + pinned + mapped;
         const bool fits = avail >= 0 && want <= avail && (lifted || (cap > 0 && want <= cap));
         RAD_ERR("host: --host-pool-mib %lld%s is %d rank(s)' pools together, %s pinned; this "
                 "process had taken %s of pinned host memory before rank %d's pool. The amdgpu "
                 "driver caps what every process together pins at %s, and %s of RAM is available. %s",
-                (long long)(cfg.host_pool_mib * cfg.tp), tables.c_str(), cfg.tp, humanb((int64_t)cfg.tp * pool).c_str(),
+                (long long)(cfg.host_pool_mib * cfg.tp), tables.c_str(), cfg.tp,
+                humanb((int64_t)cfg.tp * (cfg.host_pool_mib + cfg.embedding_host_mib) * 1024 * 1024 +
+                       cfg.tower_host_mib * 1024 * 1024).c_str(),
                 humanb(pinned + mapped).c_str(), rank,
                 lifted    ? "no limit (amdgpu.no_system_mem_limit)"
                 : cap > 0 ? fmt("%s (RAM less 1/64 and 1.5 GiB)", humanb(cap).c_str()).c_str()
@@ -430,6 +433,13 @@ int64_t lockable_bytes(int64_t still, int64_t margin, std::string* limit) {
     return std::max<int64_t>(most, 0);
 }
 
+/* A copy that left the container's pages in the page cache (table_copy_keep_cache) names them to
+ * the file, so the drop that ends the weight load (RadFile::drop_blob_cache) does not take them
+ * back: the table is read in no other way, and the next start copies it from memory. */
+void Engine::keep_container_pages(const uint8_t* src, int64_t n, const TableCopyStats& st) {
+    if (st.kept && file_) file_->keep_cached(src, n);
+}
+
 /* The copy is table_copy_make's (core/format/table_copy.h), or for a card, table_copy_fill into
  * pinned memory every card maps (rad_dev_alloc RAD_MEM_HOST_MAPPED, locked in pieces). With
  * --ngram-placement ram=DIR the pinned memory is a file in DIR mapped shared (core/format/
@@ -465,7 +475,9 @@ int Engine::copy_table(const uint8_t* src, int64_t n, int64_t foff, bool card, v
             return RAD_E_NOMEM;
         }
         if (s.filler) {
-            rc = table_copy_fill(*file_, src, n, foff, static_cast<uint8_t*>(base), why);
+            TableCopyStats fst;
+            rc = table_copy_fill(*file_, src, n, foff, static_cast<uint8_t*>(base), why, &fst);
+            if (rc == RAD_OK) keep_container_pages(src, n, fst);
             if (rc == RAD_OK) rc = table_share_mark_ready(&s, n, id, why);
         } else {
             rc = table_copy_check(src, n, static_cast<const uint8_t*>(base), why);
@@ -484,23 +496,53 @@ int Engine::copy_table(const uint8_t* src, int64_t n, int64_t foff, bool card, v
                  "%s in %.1f s", humanb(n).c_str(), s.path.c_str(),
                  s.filler ? "filled" : "reused (probes match)", since());
     } else if (card) {
-        base = rad_dev_alloc(n, RAD_MEM_HOST_MAPPED);
+        /* The lock of the pinned range (about 0.4 s a GiB) goes on while the table is read into
+         * it, unless RADIANCE_TABLE_PIN_OVERLAP=0: reading and locking then take the sum of their
+         * times rather than the longer. The cards read nothing of it before the lock is joined. */
+        bool overlap = true;
+        if (const char* e = std::getenv("RADIANCE_TABLE_PIN_OVERLAP"); e && *e) {
+            if (std::strcmp(e, "0") == 0) overlap = false;
+            else if (std::strcmp(e, "1") != 0)
+                RAD_WARN("placement: RADIANCE_TABLE_PIN_OVERLAP=%s is not 0 or 1; ignored (the lock "
+                         "overlaps the read)", e);
+        }
+        base = overlap ? rad_dev_alloc_begin(n, RAD_MEM_HOST_MAPPED)
+                       : rad_dev_alloc(n, RAD_MEM_HOST_MAPPED);
         if (!base) {
             *why = fmt("pinning %s: %s", humanb(n).c_str(), rad_dev_last_error());
             return RAD_E_NOMEM;
         }
-        const int rc = table_copy_fill(*file_, src, n, foff, static_cast<uint8_t*>(base), why);
+        const double reserved_s = since();
+        TableCopyStats st;
+        const int rc = table_copy_fill(*file_, src, n, foff, static_cast<uint8_t*>(base), why, &st);
+        const double filled_s = since();
         if (rc != RAD_OK) {
             rad_dev_free(base, RAD_MEM_HOST_MAPPED);
             return rc;
         }
+        if (overlap && rad_dev_alloc_finish(base) != RAD_OK) {
+            *why = fmt("pinning %s: %s", humanb(n).c_str(), rad_dev_last_error());
+            return RAD_E_NOMEM;
+        }
+        const double locked_s = since() - filled_s;   /* the lock's time beyond the read */
         card_copies_.push_back(base);
-        RAD_INFO("placement: n-gram table copied into pinned memory the cards read, %s in %.1f s",
-                 humanb(n).c_str(), since());
+        keep_container_pages(src, n, st);
+        RAD_INFO("placement: n-gram table copied into pinned memory the cards read, %s in %.1f s "
+                 "(%s; read %.1f s by %d readers; %s of the container was in the page cache, kept "
+                 "there: %s)",
+                 humanb(n).c_str(), since(),
+                 overlap ? fmt("range set up %.1f s, pinned alongside the read, %.1f s of it after "
+                               "the read", reserved_s, locked_s).c_str()
+                         : fmt("pinning %.1f s", reserved_s).c_str(),
+                 st.seconds, st.threads,
+                 st.resident < 0 ? "an unknown amount" : humanb(st.resident).c_str(),
+                 st.kept ? "yes" : "no");
     } else {
         TableCopy tc;
-        const int rc = table_copy_make(*file_, src, n, foff, &tc, why);
+        TableCopyStats st;
+        const int rc = table_copy_make(*file_, src, n, foff, &tc, why, &st);
         if (rc != RAD_OK) return rc;
+        keep_container_pages(src, n, st);
         table_copies_.push_back(tc);
         base = tc.base;
         RAD_INFO("placement: n-gram table copied into locked memory, %s in %.1f s",
@@ -655,12 +697,12 @@ int Engine::resolve_table_placement(const std::vector<VramFacts>& facts,
             return RAD_E_INVAL;
         }
         std::string why;
-        const int64_t pin = (int64_t)cfg_.tp * align_up(tower_max, (int64_t)MiB);
+        const int64_t pin = align_up(tower_max, (int64_t)MiB);
         if (!lockable_room(pin, pools_still + (int64_t)cfg_.tp * cfg_.embedding_host_mib * MiB,
                            host_margin_bytes(), false, &why)) {
-            RAD_ERR("--vision-tower-placement ram: the encoder towers (%s a rank, pinned on every "
-                    "rank) cannot be held in host memory: %s. Use vram.", humanb(tower_max).c_str(),
-                    why.c_str());
+            RAD_ERR("--vision-tower-placement ram: the encoder towers (%s, shared across %d "
+                    "rank(s)) cannot be held in host memory: %s. Use vram.",
+                    humanb(tower_max).c_str(), cfg_.tp, why.c_str());
             return RAD_E_NOMEM;
         }
     }
@@ -671,8 +713,8 @@ int Engine::resolve_table_placement(const std::vector<VramFacts>& facts,
     std::string ng_why;
     /* The fastest tier with room: the card (every rank holds the whole table), then a RAM copy,
      * then the container. */
-    const int64_t still = (int64_t)cfg_.tp * cfg_.host_pool_total_mib() * MiB +
-                          cfg_.prefix_cache_mib * MiB + host_late;
+    const int64_t still = (int64_t)cfg_.tp * (cfg_.host_pool_mib + cfg_.embedding_host_mib) * MiB +
+                          cfg_.tower_host_mib * MiB + cfg_.prefix_cache_mib * MiB + host_late;
     int64_t need = align_up(ngram_bytes, (int64_t)2 << 20);
     const char* copy = ngram_device ? "a pinned copy the card reads" : "a locked copy";
     /* ram=DIR: the copy is a file other engines map too. One already complete costs this engine
@@ -3027,7 +3069,7 @@ int Engine::plan() {
         int s = RAD_OK;
         {
             TpCardPause pause({ r->device });
-            s = r->pools.configure(rc, props.vram_bytes);
+            s = r->pools.configure(rc, props.vram_bytes, nullptr, nullptr, r->index);
         }
         RAD_INFO("pools:\n%s", r->pools.fit_report().c_str());
         if (s < 0) {
@@ -3069,6 +3111,7 @@ int Engine::plan() {
         in.container = file_ != nullptr;
         in.file_relayout = file_ != nullptr;
         in.host_backend = device_is_host();
+        in.rank = r->index;
         Planner planner(in);
         s = planner.plan(&r->plan);
         if (cfg_.debug_placement || s < 0)
