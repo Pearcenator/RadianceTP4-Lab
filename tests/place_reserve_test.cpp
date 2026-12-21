@@ -298,7 +298,7 @@ TEST(the_tp4_256gib_preset_loads_with_the_trim_keys) {
     fleet::FleetConfig fc;
     REQUIRE_EQ(fleet::parse(ss.str(), path, &fc), RAD_OK);
     REQUIRE_EQ(fc.models.size(), 1u);
-    CHECK_EQ(fc.models[0].cfg.place_shadow_slots, 8ll);
+    CHECK_EQ(fc.models[0].cfg.place_shadow_slots, 4ll);
     CHECK_EQ(fc.models[0].cfg.place_turnover_floor, 8ll);
     CHECK_EQ(fc.models[0].cfg.tp, 4);
 }
@@ -323,7 +323,7 @@ TEST(the_tp4_256gib_preset_carries_the_shipping_keys) {
     CHECK_NEAR(m.cfg.sample_temp, 1.0f, 1e-6);
     CHECK_NEAR(m.cfg.sample_top_p, 0.95f, 1e-6);
     CHECK_EQ(m.cfg.sample_top_k, 20);
-    CHECK_EQ(m.cfg.host_pool_mib, 19456ll);   /* a rank's share of the 77824 at --tp 4 */
+    CHECK_EQ(m.cfg.host_pool_mib, 18432ll);   /* a rank's share of the 73728 at --tp 4 */
     REQUIRE_EQ(m.aliases.size(), 2u);
     CHECK_EQ(m.aliases[0], std::string("deepseek41"));
     CHECK_EQ(m.aliases[1], std::string("deepseek-v4.1-flash-1214"));
