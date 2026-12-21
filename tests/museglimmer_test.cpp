@@ -1756,7 +1756,8 @@ TEST(museglimmer_ct_serves_an_iq8r_trunk) {
                 CHECK_EQ(count_issued(is, "rmsnorm_had_quant_i8g"), 16 - fused);
                 CHECK_EQ(count_issued(is, "gated_had_quant_i8g"), 8);
                 CHECK_EQ(count_issued(is, "had_quant_act_i8g"), 8);
-                CHECK_EQ(count_issued(is, "gemm_nt_q"), 56);
+                CHECK_EQ(count_issued(is, "gemm_nt_q"), pass == 0 ? 24 : 56);
+                CHECK_EQ(count_issued(is, "gemm_nt_q_multi"), pass == 0 ? 8 : 0);
                 CHECK_EQ(count_issued(is, "all_reduce"), world > 1 ? 1 + 16 - fused : 0);
             }
         }
@@ -2043,7 +2044,8 @@ TEST(museglimmer_ct_serves_an_iq8r_trunk_with_bf16_linears) {
                 CHECK_PASSES(b, v);
                 CHECK_LINT(b, v[0].get());
                 const std::vector<std::string> is = issued_ops(b, *v[0]);
-                CHECK_EQ(count_issued(is, "gemm_nt_q"), 46);
+                CHECK_EQ(count_issued(is, "gemm_nt_q"), pass == 0 ? 26 : 46);
+                CHECK_EQ(count_issued(is, "gemm_nt_q_multi"), pass == 0 ? 5 : 0);
                 CHECK_EQ(count_issued(is, "gemm_nt"), 10);
                 CHECK_EQ(count_issued(is, "silu_mul"), fused ? 1 : 8);
                 CHECK_EQ(count_issued(is, "had_quant_act_i8g"), fused ? 7 : 28);

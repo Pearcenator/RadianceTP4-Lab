@@ -127,11 +127,13 @@ struct Ds41Vision {
                       {from}, {to});
         };
 
-        /* The HF checkpoint stores vision.patch_embed.proj.weight at unpadded 3*ps*ps (588) cols,
-         * while stem GEMM needs 8-aligned patch_dim (592); RAD_MAP_PAD zero-pads the tail columns
-         * (and passes an already-padded tensor through unchanged). */
-        if (map_pad(b, nm.f("v.patch.weight"), nm.ckpt("vision.patch_embed.proj.weight"), 1,
-                    patch_dim) < 0)
+        /* The .rad holds the 8-aligned patch embedding as engram.vision_patch_embed_padded (592
+         * cols); the HF checkpoint stores vision.patch_embed.proj.weight at the unpadded 3*ps*ps
+         * (588) cols while the stem GEMM needs the 8-aligned patch_dim. The first present source
+         * wins and RAD_MAP_PAD zero-pads the tail columns (an already-padded tensor passes through
+         * unchanged). */
+        if (map_pad_alt(b, nm.f("v.patch.weight"), "engram.vision_patch_embed_padded",
+                        nm.ckpt("vision.patch_embed.proj.weight"), 1, patch_dim) < 0)
             return RAD_E_INVAL;
         patch = decl_w(b, nm.f("v.patch.weight"), RAD_BF16, {width, patch_dim},
                        RAD_ACCESS_PER_REQUEST, RAD_SHARD_NONE, grp_model());
