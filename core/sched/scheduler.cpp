@@ -561,10 +561,15 @@ int Scheduler::init(Program& prog, const Config& cfg, IKVManager* kv, IPrefixCac
                     "of them");
             return RAD_E_INVAL;
         }
-        if (cfg.draft_suffix || cfg.draft_hybrid) {
+        if (cfg.draft_suffix || (cfg.draft_hybrid && cfg.given.count("--draft-hybrid"))) {
             RAD_ERR("--draft-confidence cannot be combined with --draft-suffix or --draft-hybrid: the "
                     "lookup's proposals carry no head logits to price them by");
             return RAD_E_INVAL;
+        }
+        if (hybrid_) {
+            hybrid_ = false;
+            RAD_INFO("--draft-confidence: turning default --draft-hybrid off (the lookup's proposals "
+                     "carry no head logits to price them by)");
         }
         conf_on_ = true;
         if (const char* e = std::getenv("RADIANCE_DRAFT_HEAD_GATE"); e && *e) conf_.head_gate = *e != '0';
