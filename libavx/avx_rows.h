@@ -65,6 +65,48 @@ struct RowGather {
  * none does. Returns a RAD_* status; on anything but RAD_OK the output is not complete. */
 int row_gather(const RowGather& g, RowDecode decode);
 
+/* Context for decoding a two-plane affine embedding row (codes + per-group scales) into bf16. */
+struct PlanesDecodeCtx {
+    int64_t  n_embd;
+    int64_t  group;
+    uint32_t code_dtype;
+    uint32_t scale_dtype;
+    bool     has_table;
+    int      omp_threads;
+    float    mult;
+    float    lut[256];
+};
+
+typedef void (*PlanesDecode)(const uint8_t* const* csrc, const uint8_t* const* ssrc,
+                             uint16_t* const* dst, int64_t count, const PlanesDecodeCtx* ctx);
+
+/* One call's two-plane gather (embed_lookup_planes: e.g. DeepSeek-V4.1's Engram, iq4_nl u4+f16 or
+ * native E4M3+e8m0). `ids` holds M already-offset table row indices (id - voff; outside
+ * [0, n_vocab) writes a zero row). When RADIANCE_ENGRAM_ODIRECT is enabled and both planes are
+ * backed by the same file, misses are fetched in a single batched O_DIRECT + io_uring round-trip
+ * into shared per-plane CLOCK row caches. */
+struct PlanesGather {
+    const int64_t* ids;
+    int64_t        M;
+    const uint8_t* codes;
+    int64_t        code_row_bytes;
+    const uint8_t* scale;
+    int64_t        scale_row_bytes;
+    int64_t        n_vocab;
+    int64_t        n_embd;
+    uint16_t*      out;
+    int64_t        x_ld;
+    int            rank;
+    int            world_size;
+    void*          instance = nullptr;
+};
+
+/* True when RADIANCE_ENGRAM_ODIRECT is set to a non-zero value. */
+bool engram_odirect_on();
+
+/* Two-plane gather through the shared O_DIRECT row cache when backed by a file, else memory. */
+int row_gather_planes(const PlanesGather& g, PlanesDecode decode, const PlanesDecodeCtx* ctx);
+
 }  /* namespace avx */
 
 /* The table must be an E4M3 plane with one scale, or plain bf16, stored as is (avx_ngram.cpp). */
@@ -74,6 +116,7 @@ extern "C" int avx_layout_ngram(const RadParam*, int, int, const RadEncoding*, c
 /* Refuses, with the reason on stderr, when this process may not create an io_uring ring and so
  * cannot read the table's rows (avx_ngram.cpp). */
 extern "C" int  avx_init_ngram(const RadParam*, int, int, int, void**);
+extern "C" int  avx_init_planes(const RadParam*, int, int, int, void**);
 extern "C" void avx_fini_ngram(void*);
 
 #endif /* RAD_AVX_ROWS_H */

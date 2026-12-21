@@ -3709,7 +3709,7 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
         for (const Layer& L : m.layers)
             if (L.moe.glm_router.projection) {
                 ++routers;
-                held += L.moe.glm_router.c.w_bf16;
+                held += L.moe.glm_router.w_bf16;
             }
         rad_note(b, "routers held as bf16 (every stored value a bf16 value): %d of %d", held, routers);
     }

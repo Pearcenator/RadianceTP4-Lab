@@ -5837,7 +5837,6 @@ void* pin_pieces_file(int64_t bytes, int fd, int64_t foff) {
     (void)::madvise(p, (size_t)len, MADV_DONTFORK);
     lock_against_swap(p, len, "the shared file range");
     const int target_node = pinned_host_numa_node();
-    if (node_out) *node_out = target_node;
     prefer_numa_node(p, len, target_node);
 
     if (!lock_pieces(p, len, bytes, cards, "rad_dev_map_file")) {
