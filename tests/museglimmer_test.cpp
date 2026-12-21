@@ -2044,8 +2044,8 @@ TEST(museglimmer_ct_serves_an_iq8r_trunk_with_bf16_linears) {
                 CHECK_PASSES(b, v);
                 CHECK_LINT(b, v[0].get());
                 const std::vector<std::string> is = issued_ops(b, *v[0]);
-                CHECK_EQ(count_issued(is, "gemm_nt_q"), pass == 0 ? 26 : 46);
-                CHECK_EQ(count_issued(is, "gemm_nt_q_multi"), pass == 0 ? 5 : 0);
+                CHECK_EQ(count_issued(is, "gemm_nt_q"), (fused && pass == 0) ? 26 : 46);
+                CHECK_EQ(count_issued(is, "gemm_nt_q_multi"), (fused && pass == 0) ? 5 : 0);
                 CHECK_EQ(count_issued(is, "gemm_nt"), 10);
                 CHECK_EQ(count_issued(is, "silu_mul"), fused ? 1 : 8);
                 CHECK_EQ(count_issued(is, "had_quant_act_i8g"), fused ? 7 : 28);
