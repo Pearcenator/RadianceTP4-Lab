@@ -311,6 +311,10 @@ struct NemoChonkMoe {
         /* Perform the TP trunk reduction inside the block; off leaves the partial `out` (+ `sout`)
          * to a fused wide-residual write (`ar_wres_write`). */
         bool    own_reduce = true;
+        /* When own_reduce is false and both routed (fc2) and shared are TP partials, combine
+         * sout into out locally so the junction reduces one combined partial (u2 == 0). Required
+         * for 4-rank junctions and wrn_fuse where the collective reduces only `u` (not `u2`). */
+        bool    combine_before_reduce = false;
         /* Cap concurrent lane-1 collective blocks so lane-0 GEMMs keep most CUs during overlap. */
         bool    overlap_lane = false;
         /* Probed routed-expert activation wire: true for rotated int8 / IQR trellis experts
@@ -892,15 +896,20 @@ struct NemoChonkMoe {
         op_add = op_shared_ar = op_trunk_ar = 0;
         needs_reduce_ = false;
         if (sh_fc2 && sh_sh) {
-            if (cfg.own_reduce) {
-                /* Both branch outputs are TP partials: combine locally, then one collective. */
+            if (cfg.own_reduce || cfg.combine_before_reduce) {
+                /* Both branch outputs are TP partials: combine locally before the reduction. */
                 op_add = rw(b, RAD_OP(b, "add",
                                       RAD_PARAMS(RAD_RANGE("M", 1, g.max_tok), RAD_INT("n", s.embd),
                                                  RAD_STR("dtype", "bf16")),
                                       RAD_NOWEIGHTS),
                             { w.out, w.sout }, { w.out });
-                op_trunk_ar = decl_all_reduce(b, g, w.out);
-                if (!op_add || !op_trunk_ar) return RAD_E_INVAL;
+                if (!op_add) return RAD_E_INVAL;
+                if (cfg.own_reduce) {
+                    op_trunk_ar = decl_all_reduce(b, g, w.out);
+                    if (!op_trunk_ar) return RAD_E_INVAL;
+                } else {
+                    needs_reduce_ = true;
+                }
             } else {
                 /* Caller fuses local (out + sout) + exact all-reduce + wide-residual write. */
                 needs_reduce_ = true;

@@ -1415,6 +1415,9 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
         } else {
             NemoChonkMoe::Config lc = lay.moe_cfg;
             lc.own_reduce = !fuse_ar_wres;
+            /* 4-rank junctions and wrn_fuse reduce only `u` (not `u2`); combine routed + shared
+             * partials locally so `u2 == 0` and all 4 ranks reduce the full sum cleanly. */
+            lc.combine_before_reduce = fuse_ar_wres && (wrn_fuse || g.world == 4);
             lc.overlap_lane = lane1_win && fuse_ar_wres && !m.lane1_overlap && g.world == 2;
             NemoChonkMoe::Wire mw = m.moe_wire;
             const auto ewit = m.moe_exp_wires.find(lay.local_eff_w);
@@ -1462,6 +1465,15 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
         };
         for (rad_buf cb : cbufs)
             if (cb) RAD_ARCH_TRY(rad_buf_concurrent(b, cb));
+    }
+    /* Next-layer pinned-expert prefetch chain (v2.12.0): link each MoE block to the next. */
+    {
+        MoeQ* prev = nullptr;
+        for (Layer& lay : m.layers) {
+            if (lay.bl.ffn != 'E') continue;
+            if (prev) prev->xp_next = &lay.moe.moe;
+            prev = &lay.moe.moe;
+        }
     }
     /* The final read port, the model norm and the untied head; fp32 logits from bf16 operands
      * (skeleton.md §3.6: the reference's torch.mm with out_dtype float32). The last sublayer's
@@ -1673,6 +1685,7 @@ static int probe(const RadModelMeta* meta, RadArchProbe* out) {
      * went 74.2 -> 80.4 tok/s with no drafter and 110.4 -> 116.1 with the MTP head (greedy text
      * identical), so they are on with or without one. */
     out->chain_pays = RAD_CHAIN_ALWAYS;
+    out->kv_stream_ok = 1;
     if (PixtralNative::present(meta)) {
         if (rad_meta_geti(meta, "vision_encoder.spatial_merge_size", 0) != 2)
             return RAD_E_UNSUPPORTED;
@@ -1685,7 +1698,7 @@ static int probe(const RadModelMeta* meta, RadArchProbe* out) {
 #ifndef RAD_ARCH_NO_EXPORTS
 RAD_ARCH_PROBE(mistrallarge5)
 static const char* const kMtpDraftHeadQ2[] = { "auto", "on", "off" };
-static const char* const kExpertSplit[] = { "auto", "width", "ep" };
+static const char* const kExpertSplit[] = { "auto", "width", "ep", "experts" };
 static const char* const kShortcutOverlap[] = { "auto", "on", "off" };
 static const char* const kWeightPrefetch[] = { "auto", "on", "off" };
 static const RadOptionSpec kOptions[] = {
@@ -1697,7 +1710,7 @@ static const RadOptionSpec kOptions[] = {
       "draft-vocab-rows (coupled drafting; the output is unchanged)" },
     { "draft-vocab-rows", RAD_OPT_INT, "49152", nullptr, 0,
       "how many of draft-vocab's ids the MTP head drafts over, split evenly over the ranks" },
-    { "expert-split", RAD_OPT_ENUM, "auto", kExpertSplit, 3,
+    { "expert-split", RAD_OPT_ENUM, "auto", kExpertSplit, 4,
       "TP expert placement: width splits each expert's FFN columns across the ranks "
       "(gfx1201, 512-row parity); ep keeps whole experts per rank; auto uses width on a "
       "quantised trunk" },

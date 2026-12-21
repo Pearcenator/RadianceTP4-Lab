@@ -549,9 +549,13 @@ int build(ArInst* in, int rank, int world, long long max_numel, int dtype_code, 
         const long coded = align16(RAD_AR_FN(ar_coded2_bytes)(in->slot_bytes / 16));
         if (coded > in->slot_bytes) in->slot_bytes = coded;
     }
-    /* Four-rank bf16 coded two-shot requires at least one coded chunk per region (2 * 2304 B). */
-    if (world == 4 && dtype_code == 0 && !host && in->slot_bytes < 4608)
-        in->slot_bytes = 4608;
+    /* Four-rank bf16 coded two-shot requires enough slot_bytes for the unweighted chunk count
+     * (2 * 256-aligned(sc * 2064 B)), covering both 1-chunk small messages and 4160..4288 cliffs. */
+    if (world == 4 && dtype_code == 0 && !host) {
+        const long sc = ((((long)cap_numel + 63L) / 64L + 3L) / 4L + 15L) / 16L;
+        const long min_coded = 2L * (((sc * 2064L) + 255L) & ~255L);
+        if (in->slot_bytes < min_coded) in->slot_bytes = min_coded;
+    }
 #endif
     in->slot16 = in->slot_bytes / 16;
     if (world == 8) {

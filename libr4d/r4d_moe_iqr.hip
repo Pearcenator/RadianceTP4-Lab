@@ -978,9 +978,8 @@ int launch_form(const Launch& g, RadStream stream) {
                           g.c[2], g.c[3], g.sorted, g.off, g.y, (const uint32_t*)g.map, g.T,      \
                           g.N / ((g.mode >> 8) & 0xffu), g.n_expert, g.inv_k, g.x_ld, g.xs_ld,    \
                           g.y_ld, g.mode, g.run_tiles, g.inv_ft)
-            if constexpr (low_pack_form(F::B, F::L)) R4D_MOEIQR_PK(kPackTiles);
-            else if (g.pack_tiles == 10u) R4D_MOEIQR_PK(10u);
-            else                          R4D_MOEIQR_PK(kPackTiles);
+            if (g.pack_tiles == 10u) R4D_MOEIQR_PK(10u);
+            else                     R4D_MOEIQR_PK(kPackTiles);
 #undef R4D_MOEIQR_PK
         }
     } else if (g.map && g.dec_map) {

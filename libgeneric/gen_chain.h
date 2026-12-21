@@ -14,6 +14,12 @@ struct GenChainRec {
     unsigned long long  check;
 };
 
+__device__ __forceinline__ void gen_chain_flush_scalar() {
+#if defined(__GFX12__)
+    asm volatile("s_dcache_inv\n\ts_wait_kmcnt 0x0" ::: "memory");
+#endif
+}
+
 __device__ __forceinline__ const GenChainRec* gen_chain_rec() {
     const GenChainRec* r = (const GenChainRec*)((const char*)__builtin_amdgcn_kernarg_segment_ptr() +
                                                 RAD_CHAIN_KARG_OFF);
@@ -60,6 +66,7 @@ __device__ __forceinline__ void gen_chain_acquire(bool scalar = true) {
 
 template <bool Scalar>
 __device__ __forceinline__ void gen_chain_wait_impl() {
+    gen_chain_flush_scalar();
     const GenChainRec* r = gen_chain_rec();
     if (!r) return;
     if (threadIdx.x == 0 && threadIdx.y == 0 && threadIdx.z == 0) {
@@ -87,13 +94,24 @@ __device__ __forceinline__ void gen_chain_wait_impl() {
 __device__ __forceinline__ void gen_chain_wait()     { gen_chain_wait_impl<true>(); }
 __device__ __forceinline__ void gen_chain_wait_vec() { gen_chain_wait_impl<false>(); }
 
+__device__ __forceinline__ unsigned long long* gen_chain_ctr_checked() {
+    const GenChainRec* r = (const GenChainRec*)((const char*)__builtin_amdgcn_kernarg_segment_ptr() +
+                                                RAD_CHAIN_KARG_OFF);
+    const unsigned long long magic = r->magic, target = r->target, check = r->check;
+    unsigned long long* const ctr = r->ctr;
+    if (magic != RAD_CHAIN_MAGIC ||
+        check != (magic ^ target ^ (unsigned long long)(uintptr_t)ctr ^ RAD_CHAIN_CHECK))
+        return nullptr;
+    return ctr;
+}
+
 __device__ __forceinline__ void gen_chain_done() {
-    const GenChainRec* r = gen_chain_rec();
-    if (!r) return;
+    unsigned long long* const ctr = gen_chain_ctr_checked();
+    if (!ctr) return;
     __builtin_amdgcn_fence(__ATOMIC_RELEASE, "agent");
     __syncthreads();
     if (threadIdx.x == 0 && threadIdx.y == 0 && threadIdx.z == 0)
-        __hip_atomic_fetch_add(r->ctr, 1ull, __ATOMIC_RELEASE, __HIP_MEMORY_SCOPE_AGENT);
+        __hip_atomic_fetch_add(ctr, 1ull, __ATOMIC_RELEASE, __HIP_MEMORY_SCOPE_AGENT);
 }
 
 constexpr long long kGenChainMaxRows = 32;

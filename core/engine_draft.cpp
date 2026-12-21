@@ -322,7 +322,7 @@ int Engine::conf_init() {
     conf_x_host_ = static_cast<uint16_t*>(
         rad_dev_alloc(conf_rows_ * conf_dim_ * (int64_t)sizeof(uint16_t), RAD_MEM_HOST_PINNED));
     if (!conf_x_host_) return RAD_E_NOMEM;
-    RAD_TRY(rad_event_create_as(&conf_ev_, RAD_EVENT_LOCAL | RAD_EVENT_HOST_WAIT));
+    RAD_TRY(rad_event_create(&conf_ev_));
     conf_k_.assign((size_t)cfg_.max_seqs, -1);
     conf_z_.assign((size_t)cfg_.max_seqs * DraftConfSeq::kPos, 0.0f);
     conf_got_.assign((size_t)cfg_.max_seqs, 0);
@@ -1393,7 +1393,7 @@ int Engine::issue_block_drafter(int step, StepOut& so) {
          * whole, say) would leave the drafter's window in the slot as the previous tenant's pages.
          * Such a checkpoint is not committed (Scheduler::skip_ckpt_commit), so no hit resumes from
          * it, and is counted; warned once. */
-        if (cfg_.checkpoint_draft_window && !cb) {
+        if (!cb) {
             for (const StepEntry& e : sched_.plan().e)
                 if (e.ckpt_slot >= 0 && e.ckpt_tok >= 0) {
                     sched_.skip_ckpt_commit(e.seq, (int64_t)e.ctx_len + e.ckpt_tok + 1);

@@ -21,6 +21,8 @@ struct GlmRouter {
          * rows whose mask (RadBatch::vl_mask) is 1 and `correction` on the rest
          * (router_scored_topk_vl). Selection only, weights as on the text rows. */
         int vl = 0;
+        /* Hold projection as bf16 when stored f32 weight is bf16-exact (rad_weight_bf16_exact). */
+        int w_bf16 = 0;
     };
     struct Src {
         const char *weight = nullptr, *correction = nullptr;
@@ -122,8 +124,10 @@ struct GlmRouter {
         RAD_ARCH_TRY(map_copy(b, pn, src.weight));
         RAD_ARCH_TRY(map_copy(b, cn, src.correction));
         RadEncoding wenc{};
-        const bool w_bf16 = weight_enc(b, pn, &wenc) && rad_enc_is(&wenc, "plain") &&
-                            wenc.n_planes == 1 && wenc.plane[0].dtype == RAD_BF16;
+        const bool plain_bf16 = weight_enc(b, pn, &wenc) && rad_enc_is(&wenc, "plain") &&
+                                wenc.n_planes == 1 && wenc.plane[0].dtype == RAD_BF16;
+        const bool w_bf16 = plain_bf16 || (c.w_bf16 && rad_weight_bf16_exact(b, pn) == 1);
+        c.w_bf16 = w_bf16 ? 1 : 0;
         this->w_bf16 = w_bf16;
         projection = decl_w(b, pn, w_bf16 ? RAD_BF16 : RAD_F32, { c.experts, g.n_embd },
                             RAD_ACCESS_PER_TOKEN, RAD_SHARD_NONE, grp_layer(layer));
