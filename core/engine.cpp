@@ -63,12 +63,15 @@ struct CardGate {
     std::mutex mu;
     std::condition_variable cv;
     int readers = 0;
+    int readers_waiting = 0;
     int writers_waiting = 0;
     bool writer = false;
 
     void lock_shared() {
         std::unique_lock<std::mutex> lk(mu);
+        ++readers_waiting;
         cv.wait(lk, [&] { return !writer && writers_waiting == 0; });
+        --readers_waiting;
         ++readers;
     }
     void unlock_shared() {
@@ -151,7 +154,8 @@ bool tp_gate_contended(const std::vector<int>& cards) {
         auto git = g_tp_card_gate.find(c);
         if (git != g_tp_card_gate.end() && git->second) {
             std::lock_guard<std::mutex> gl(git->second->mu);
-            if (git->second->writers_waiting > 0) return true;
+            if (git->second->writers_waiting > 0 || (multi && git->second->readers_waiting > 0))
+                return true;
         }
     }
     return false;
@@ -2208,8 +2212,7 @@ int Engine::step_loop() {
          * Non-final prefill chunks (so.n_rows <= 0) skip waiting in collect_step(), and early-ID
          * draft steps (so.early) leave drafter collectives running until rad_event_sync(step_end_)
          * below, so keep tp_lock held across so.early or drain explicitly before releasing. */
-        if (tp_lock && !ahead && !so.early &&
-            (tp_cards.size() > 1 || tp_gate_contended(tp_cards))) {
+        if (tp_lock && !ahead && !so.early && tp_gate_contended(tp_cards)) {
             const int drc = drain_streams();
             if (drc < 0)
                 fatal("step loop: refusing to release TP gate after a failed device drain (%s)",
@@ -2329,8 +2332,7 @@ int Engine::step_loop() {
             if (st < 0) { RAD_ERR("step %d: waiting for its draft passes: %s", b->step,
                                   rad_strerror(st)); return fail_loop(st); }
             so.early = false;
-            if (tp_lock && !ahead &&
-                (tp_cards.size() > 1 || tp_gate_contended(tp_cards))) {
+            if (tp_lock && !ahead && tp_gate_contended(tp_cards)) {
                 const int drc = drain_streams();
                 if (drc < 0)
                     fatal("step loop: refusing to release TP gate after a failed device drain (%s)",
@@ -2339,10 +2341,11 @@ int Engine::step_loop() {
                 gpu_work_pending = false;
             }
         }
-        /* Advance LoRA slot cooling epoch only once this step actually synced on the GPU. */
+        /* Advance LoRA slot cooling epoch only once this step actually synced on the GPU.
+         * Keep gpu_work_pending true until drain_streams() runs, because collect_step() only
+         * syncs rank 0's step_end_ and leaves ranks 1..N and mover streams unsynced. */
         if (embedding_ || so.n_rows > 0) {
             lora_epoch_.fetch_add(1, std::memory_order_acq_rel);
-            if (!ahead) gpu_work_pending = false;
         }
         /* The step has drained, so its counters are readable. A chunk that produced no row did not
          * wait, so its copy is read on a later step; a finished prompt or request always produced
@@ -3619,7 +3622,7 @@ void Engine::arena_tick(uint64_t now_ns) {
          (cfg_.expert_fast_adapt && arena_last_ <= 256 && elapsed > 160000000ull &&
           std::all_of(ranks_.begin(), ranks_.end(), [](const auto& rank) {
               return rank->plan.adapt_trunk_layers > 0;
-          }) && sched_.lone_decode()))) {
+          }) && sched_.all_decoding()))) {
         arena_floor_ = arena_last_;
         arena_floor_ns_ = now_ns;
     }

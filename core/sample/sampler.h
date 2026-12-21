@@ -303,7 +303,7 @@ private:
     // A narrow alternative for a short, coupled traversal. The normal
     // candidate width still governs request admission and logprobs.
     struct ShortCandidates {
-        static constexpr int64_t width = 32, rows = 6;
+        static constexpr int64_t width = 32, rows = 64;
         rad_buf ids = RAD_NULL_HANDLE, vals = RAD_NULL_HANDLE;
         rad_buf pairs = RAD_NULL_HANDLE, gathered = RAD_NULL_HANDLE;
         rad_op gather = RAD_NULL_HANDLE, merge = RAD_NULL_HANDLE;

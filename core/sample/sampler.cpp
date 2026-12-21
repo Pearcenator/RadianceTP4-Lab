@@ -1461,7 +1461,6 @@ int Sampler::run(RadCtx* c, rad_buf logits, rad_buf out_tokens) {
     // choice from the same staged request metadata on every rank. Keep the
     // full planes for unrestricted top-k, extra filters and logprob readback.
     bool compact = short_.ids && n_seq_ <= ShortCandidates::rows && cur_stage_ == params_stage_ &&
-                   any_couple_ && couple_build_.rows == n_seq_ - 1 && couple_build_.seqs.size() == 1 &&
                    !any_greedy && !any_mask && !any_penalty && !any_dry && !any_ngram &&
                    !any_minp && !any_typ && !any_xtc && !late && lp_rows_.empty();
     for (int64_t i = 0; compact && i < n_seq_; ++i) {
@@ -1477,10 +1476,12 @@ int Sampler::run(RadCtx* c, rad_buf logits, rad_buf out_tokens) {
         RAD_TRY(issue(f.merge, { all, o_params, ci, cv }));
         if (any_topp) RAD_TRY(issue(f.topp, { ci, cv, o_params }));
         RAD_TRY(issue(f.pick, { ci, cv, o_params, o_tok }));
-        RAD_TRY(issue(f.verify, { ci, cv, o_params, opd_rows(buf_couple_, n_seq_), o_tok,
-                                  opd_rows(buf_trav_, n_seq_) }));
+        if (any_couple_) {
+            RAD_TRY(issue(f.verify, { ci, cv, o_params, opd_rows(buf_couple_, n_seq_), o_tok,
+                                      opd_rows(buf_trav_, n_seq_) }));
+            couple_issued_step_ = couple_build_.step;
+        }
         short_.issued = true;
-        couple_issued_step_ = couple_build_.step;
         return RAD_OK;
     }
 

@@ -1326,9 +1326,10 @@ inline void host_writes_out(Stream* s) {
     }
 }
 
-inline void publish(Stream* s, uint64_t idx, uint16_t header, uint16_t setup) {
+inline void publish(Stream* s, uint64_t idx, uint16_t header, uint16_t setup,
+                    bool flush_hdp = true) {
     s->wr = idx + 1;
-    host_writes_out(s);                 /* the argument slot, in VRAM before the header */
+    if (flush_hdp) host_writes_out(s);  /* the argument slot, in VRAM before the header */
     __atomic_store_n(reinterpret_cast<uint32_t*>(
                          static_cast<hsa_kernel_dispatch_packet_t*>(s->q->base_address) +
                          (idx & s->mask)),
@@ -1589,7 +1590,7 @@ int barrier(Stream* s, hsa_signal_t dep, hsa_signal_t done, int acq, int rel,
         s->last_sys_acq = (int64_t)idx;
         s->epoch = G().dev[(size_t)s->ord].host_epoch.load(std::memory_order_acquire);
     }
-    publish(s, idx, header(HSA_PACKET_TYPE_BARRIER_AND, acq, rel), 0);
+    publish(s, idx, header(HSA_PACKET_TYPE_BARRIER_AND, acq, rel), 0, /*flush_hdp=*/false);
     s->unlock();
     return RAD_OK;
 }

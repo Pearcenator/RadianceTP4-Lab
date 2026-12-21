@@ -445,6 +445,7 @@ public:
     bool     has_running() const;
     /* Between commits, when the arena considers lending its idle pages. */
     bool     lone_decode() const;
+    bool     all_decoding() const;
     void     take_encodes(std::vector<std::shared_ptr<mm::Item>>* out);
     void     requeue_encodes(std::vector<std::shared_ptr<mm::Item>>* items);
     /* The end of the pass take_encodes began: its finished items and encoded patches are added

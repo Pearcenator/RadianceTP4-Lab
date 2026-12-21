@@ -242,6 +242,21 @@ __device__ __forceinline__ void ds_dual_cvt8(uint4 (&o)[8], const uint4 (&r)[8],
     }
 }
 
+/* Pure E4M3 8-piece load (4 x 16B code loads + 1 x 4B scale load): half the global load traffic
+ * and half the staging VGPRs of ds_dual_ld8 when the whole wave is in the compressed KV range. */
+__device__ __forceinline__ void ds_f8_ld4(uint4 (&r)[4], uint32_t& s, const uint16_t* p, int c, bool packed) {
+#pragma unroll
+    for (int i = 0; i < 4; ++i) r[i] = ds_cache16(p, c * 8 + i * 16, packed);
+    s = ds_gld32(p, (packed ? 256 : kDsLatScales) + c / 2);
+}
+__device__ __forceinline__ void ds_f8_cvt8(uint4 (&o)[8], const uint4 (&r)[4], uint32_t s) {
+#pragma unroll
+    for (int i = 0; i < 8; ++i) {
+        const uint4 w = r[i >> 1];
+        o[i] = ds_f8x8((i & 1) ? w.z : w.x, (i & 1) ? w.w : w.y, ds_e4m3s(s >> (8 * (i >> 1))));
+    }
+}
+
 /* ================================================================== index_score */
 /* q, w and pos start at the run's first row (row_part); row0 is that row's index in cu_seqlens.
  * M is the score's rows (the pass height, which picks the form), Mv how many of them the step
@@ -1385,23 +1400,59 @@ __global__ __launch_bounds__(NT) void ds41_attn_dec_kernel(DsAttnArgs a) {
 #pragma unroll
         for (int h = 0; h < HS; ++h) ho[h] = (g * HS + h < hmax ? g * HS + h : 0) * (D / 2);
         if constexpr (LF8) {
-            /* The same chain on the widened words: both formats' loads on every lane (dual), the
-             * widening after the previous chunk's dots. */
-            const bool f8 = k >= a.win;
-            uint4 ra[8], rb[8], x[8];
-            uint32_t sa, sb;
-            ds_dual_ld8(ra, sa, kk, 0, f8, a.cslot*a.ratio==288);
+            /* Split on wave-uniform key-block bounds: window blocks are pure bf16 (no scale loads
+             * or E4M3 unpacks), compressed blocks are pure E4M3 (4 x 16B loads instead of 8), and
+             * only a straddling block (if win % 32 != 0) falls back to ds_dual_ld8. */
+            const bool packed = a.cslot * a.ratio == 288;
+            if ((kb + 1) * 32 <= a.win) {
+                uint4 ra[8], rb[8];
+#pragma unroll
+                for (int i = 0; i < 8; ++i) ra[i] = ds_ldg16(kk, i);
 #pragma unroll 1
-            for (int c = 0; c < D / 8; c += 16) {
-                ds_dual_ld8(rb, sb, kk, c + 8, f8, a.cslot*a.ratio==288);
-                ds_dual_cvt8(x, ra, sa, f8);
-                if constexpr (QS) ds_dec_dot_s<HS>(acc, x, qw + c * 4, ho);
-                else ds_dec_dot<HS>(acc, x, qg + c * 8);
-                const int cn = c + 16 < D / 8 ? c + 16 : c;
-                ds_dual_ld8(ra, sa, kk, cn, f8, a.cslot*a.ratio==288);
-                ds_dual_cvt8(x, rb, sb, f8);
-                if constexpr (QS) ds_dec_dot_s<HS>(acc, x, qw + (c + 8) * 4, ho);
-                else ds_dec_dot<HS>(acc, x, qg + (c + 8) * 8);
+                for (int c = 0; c < D / 8; c += 16) {
+#pragma unroll
+                    for (int i = 0; i < 8; ++i) rb[i] = ds_ldg16(kk, c + 8 + i);
+                    if constexpr (QS) ds_dec_dot_s<HS>(acc, ra, qw + c * 4, ho);
+                    else ds_dec_dot<HS>(acc, ra, qg + c * 8);
+                    const int cn = c + 16 < D / 8 ? c + 16 : c;
+#pragma unroll
+                    for (int i = 0; i < 8; ++i) ra[i] = ds_ldg16(kk, cn + i);
+                    if constexpr (QS) ds_dec_dot_s<HS>(acc, rb, qw + (c + 8) * 4, ho);
+                    else ds_dec_dot<HS>(acc, rb, qg + (c + 8) * 8);
+                }
+            } else if (kb * 32 >= a.win) {
+                uint4 ra[4], rb[4], x[8];
+                uint32_t sa, sb;
+                ds_f8_ld4(ra, sa, kk, 0, packed);
+#pragma unroll 1
+                for (int c = 0; c < D / 8; c += 16) {
+                    ds_f8_ld4(rb, sb, kk, c + 8, packed);
+                    ds_f8_cvt8(x, ra, sa);
+                    if constexpr (QS) ds_dec_dot_s<HS>(acc, x, qw + c * 4, ho);
+                    else ds_dec_dot<HS>(acc, x, qg + c * 8);
+                    const int cn = c + 16 < D / 8 ? c + 16 : c;
+                    ds_f8_ld4(ra, sa, kk, cn, packed);
+                    ds_f8_cvt8(x, rb, sb);
+                    if constexpr (QS) ds_dec_dot_s<HS>(acc, x, qw + (c + 8) * 4, ho);
+                    else ds_dec_dot<HS>(acc, x, qg + (c + 8) * 8);
+                }
+            } else {
+                const bool f8 = k >= a.win;
+                uint4 ra[8], rb[8], x[8];
+                uint32_t sa, sb;
+                ds_dual_ld8(ra, sa, kk, 0, f8, packed);
+#pragma unroll 1
+                for (int c = 0; c < D / 8; c += 16) {
+                    ds_dual_ld8(rb, sb, kk, c + 8, f8, packed);
+                    ds_dual_cvt8(x, ra, sa, f8);
+                    if constexpr (QS) ds_dec_dot_s<HS>(acc, x, qw + c * 4, ho);
+                    else ds_dec_dot<HS>(acc, x, qg + c * 8);
+                    const int cn = c + 16 < D / 8 ? c + 16 : c;
+                    ds_dual_ld8(ra, sa, kk, cn, f8, packed);
+                    ds_dual_cvt8(x, rb, sb, f8);
+                    if constexpr (QS) ds_dec_dot_s<HS>(acc, x, qw + (c + 8) * 4, ho);
+                    else ds_dec_dot<HS>(acc, x, qg + (c + 8) * 8);
+                }
             }
         } else {
         uint4 ra[8], rb[8];
@@ -2464,11 +2515,11 @@ int attn_dec_emit(RadStream stream, const DsAttnArgs& s) {
     int c = hr <= 32 ? 0 : (hr <= 64 ? 1 : (hr <= 128 ? 2 : (hr <= 256 ? 3 : 4)));
     static const int next[8] = { -1, 0, 1, 2, 5, 6, 1, -1 };
     /* An E4M3 latent takes the 1024-thread tiled PV forms (cases 8-11), each falling back to its
-     * 512-thread twin (cases 4-7) on an LDS refusal. Every score is one lane's dot in d order and
-     * PV sums key by key regardless of tile size, so outputs are bit-identical. */
+     * 512-thread twin (cases 4-7) on an LDS refusal. Keeping HG=8 amortizes every 640-key KV read
+     * across 8 heads instead of re-reading KV 4x. */
     static const int tiled[5] = { 11, 10, 9, 8, 8 };
     static const int next8[12] = { -1, -1, -1, -1, 5, 6, 7, -1, 4, 5, 6, 7 };
-    if (LF8) c = tiled[c];
+    if constexpr (LF8) c = tiled[c];
     while (c >= 0) {
         int rc = RAD_E_UNSUPPORTED;
         if constexpr (LF8) {

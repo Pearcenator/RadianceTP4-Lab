@@ -2168,7 +2168,7 @@ TEST(short_traversal_preserves_full_candidate_admission_and_sizes_the_collective
         for (const auto& buf : b.program().buffers) {
             if (buf.name != "sampler.short_gathered") continue;
             ++found;
-            CHECK_EQ(buf.decl.shape[0], 6);
+            CHECK_EQ(buf.decl.shape[0], 12);
             CHECK_EQ(buf.decl.shape[1], 2 * 32 * world);
         }
         CHECK_EQ(found, 1);

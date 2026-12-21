@@ -3284,7 +3284,7 @@ static int dsp_declare(RadBuilder* b, Model& m, const RadBuildCtx* ctx) {
                         RAD_INT("top_k", R), RAD_INT("rank", d.rank),
                         RAD_INT("n_vocab", c.n_vocab), RAD_INT("anchor_stride", d.block),
                         RAD_INT("max_rounds", d.block), RAD_F64("q_temp", q_temp) },
-                      { d.mk1, d.mk2 }, { d.cand_, d.unary, d.couple_draws, d.tokens },
+                      { d.mk1, d.mk2 }, { d.cand_, d.unary, d.couple_draws },
                       { d.tokens, d.couple_state });
         if (!d.couple_draws || !d.couple_state || !d.couple) return RAD_E_INVAL;
         rad_note(b, "DSpark coupled: the walk samples x~Q (FP64 softmax / %g over top 8 of %lld) "
@@ -3498,8 +3498,9 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
     {
         const char* pp_env = std::getenv("RADIANCE_DS41_PREFILL_PIPE");
         m.prefill_pipe = real ? real->prefill_pipe
-                              : (pp_env && !std::strcmp(pp_env, "1") && m.g.world == 4 &&
-                                 m.aw == 4 && m.g.wire_exact && m.g.max_tok >= 2048);
+                              : (pp_env && !std::strcmp(pp_env, "1") &&
+                                 (m.g.world == 4 || m.g.world == 2) &&
+                                 m.aw == m.g.world && m.g.wire_exact && m.g.max_tok >= 2048);
     }
     DS_TRY(dsp_config(b, m, meta, ctx));
     const auto& c = m.c;
@@ -4334,13 +4335,16 @@ static void dsp_query(RadCtx* x, Model& m, const RadBatch* batch) {
     } else {
         RAD_ISSUE_N(x, d.topk, N, brows(d.logits, N), brows(d.cand_, N), brows(d.unary, N), RAD_NONE);
     }
-    RAD_ISSUE_N(x, d.select, S, brows(d.cand_, N), brows(d.unary, N), RAD_NONE, praw(batch->token_ids, RAD_I32, T),
-                RAD_W(d.mk1), RAD_W(d.mk2), brows(d.tokens, S));
-    if (d.couple)
+    if (d.couple) {
         RAD_ISSUE_N(x, d.couple, S, brows(d.cand_, N), brows(d.unary, N), RAD_NONE,
                     praw(batch->token_ids, RAD_I32, T), RAD_W(d.mk1), RAD_W(d.mk2),
                     praw(batch->seq_ids, RAD_I32, S), brows(d.couple_draws, S),
                     brows(d.tokens, S), RAD_B(d.couple_state));
+    } else {
+        RAD_ISSUE_N(x, d.select, S, brows(d.cand_, N), brows(d.unary, N), RAD_NONE,
+                    praw(batch->token_ids, RAD_I32, T), RAD_W(d.mk1), RAD_W(d.mk2),
+                    brows(d.tokens, S));
+    }
 }
 
 /* The ffn connection's mix, issued by the MoE block behind its routed gate_up (MoeQ::Beside). */

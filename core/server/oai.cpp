@@ -1385,7 +1385,7 @@ static int parse_thinking(const json& b, const OaiLimits& lim, ChatRenderOptions
     if (effort.empty() && effort_int < 0) {
         const std::string& def = lim.default_reasoning_effort;
         const bool off = is_off_effort(def);
-        if (off ? !says.thinking : !says.effort) effort = def;
+        if (off ? !says.thinking : (!says.effort && opt->enable_thinking)) effort = def;
     }
     if (effort_int >= 0) {
         opt->template_kwargs.emplace("reasoning_effort", json(effort_int).dump());

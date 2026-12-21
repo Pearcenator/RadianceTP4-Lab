@@ -189,26 +189,31 @@ __device__ __forceinline__ void dot_run(const Ctx& c, uint32_t rt, uint32_t kph,
     uint32_t nflush = 0;
     typename D::Raw cur = D::fetch(c, rt, kph, lane, kph < c.nkb), nxt;
     uint32_t xc[NR], xn[NR];
+    float xsc[NR], xsn[NR];
 #pragma unroll
-    for (uint32_t m = 0; m < NR; ++m)
-        xc[m] = kph < c.nkb ? *(const uint32_t*)(xrow[m] + kph * kBlock + 4u * lane) : 0u;
+    for (uint32_t m = 0; m < NR; ++m) {
+        xc[m]  = kph < c.nkb ? *(const uint32_t*)(xrow[m] + kph * kBlock + 4u * lane) : 0u;
+        xsc[m] = kph < c.nkb ? xsr[m][kph >> ash] : 0.0f;
+    }
     for (uint32_t kb = kph; kb < c.nkb; kb += KW) {
+        const float fb = cf[kb];
         if (kb + KW < c.nkb) {
             nxt = D::fetch(c, rt, kb + KW, lane, true);
 #pragma unroll
-            for (uint32_t m = 0; m < NR; ++m)
-                xn[m] = *(const uint32_t*)(xrow[m] + (kb + KW) * kBlock + 4u * lane);
+            for (uint32_t m = 0; m < NR; ++m) {
+                xn[m]  = *(const uint32_t*)(xrow[m] + (kb + KW) * kBlock + 4u * lane);
+                xsn[m] = xsr[m][(kb + KW) >> ash];
+            }
         }
         uint32_t xs[NR][4];
         float s[NR];
         int b0[NR];
-        const float fb = cf[kb];
 #pragma unroll
         for (uint32_t m = 0; m < NR; ++m) {
 #pragma unroll
             for (uint32_t e = 0; e < 4; ++e)
                 xs[m][e] = __builtin_amdgcn_perm(0u, xc[m], e * 0x01010101u);
-            s[m] = fb * xsr[m][kb >> ash];
+            s[m] = fb * xsc[m];
             fsum[m] += s[m];
             b0[m] = kRbBias -
                     __builtin_amdgcn_sudot4(true, (int)xc[m], false, 0x7E7E7E7E, 0, false);
@@ -245,7 +250,10 @@ __device__ __forceinline__ void dot_run(const Ctx& c, uint32_t rt, uint32_t kph,
         }
         cur = nxt;
 #pragma unroll
-        for (uint32_t m = 0; m < NR; ++m) xc[m] = xn[m];
+        for (uint32_t m = 0; m < NR; ++m) {
+            xc[m]  = xn[m];
+            xsc[m] = xsn[m];
+        }
     }
 #pragma unroll
     for (uint32_t m = 0; m < NR; ++m) {
@@ -706,7 +714,7 @@ void moe_iqr_kernel(R4D_MOEIQR_PARAMS) {
      * A chained launch still completes exactly once per physical block. */
     uint32_t x = (mode & 32u) ? blockIdx.y : blockIdx.x;
     uint32_t limit = x + 1u;
-    if constexpr (!MAP && F::B == 1u) {
+    if constexpr (!MAP) {
         if (mode & kCompactRuns) {
             const uint32_t r0 = (x / kRunStride) * kRows;
             const uint32_t rN = r0 + kRows < T ? r0 + kRows : T;
@@ -718,7 +726,7 @@ void moe_iqr_kernel(R4D_MOEIQR_PARAMS) {
         moe_iqr_body<F, KW, RTB, MAP, NT, TPW, PK, PAIRS>(
             X, XS, c_0, c_1, c_2, c_3, sorted, off, Y, map, T, fy, n_expert, inv_k,
             x_ld, xs_ld, y_ld, mode, run_tiles, inv_ft, x);
-        if constexpr (MAP || F::B != 1u) break;
+        if constexpr (MAP) break;
         x += kRunStride;
         if (x < limit) lds_barrier();
     }
@@ -1147,7 +1155,7 @@ int moe_iqr_launch(const RadArgs* a, RadStream stream, int ncls) {
             /* A tile of r rows holds at most r runs, so T slots serve every tile: slot x is run
              * x % 16 of tile x / 16, and the last tile's slots end with its rows. */
             g.gx = (uint32_t)T;
-            if (fm.bits == 1 && T <= 64 && ds41_projection(N, K, parts, n_expert, top_k)) {
+            if (T <= 64 && ds41_projection(N, K, parts, n_expert, top_k)) {
                 g.mode |= kShortRuns | kCompactRuns;
                 g.gx = ((g.T + kRows - 1) / kRows) * kRunStride;
             }

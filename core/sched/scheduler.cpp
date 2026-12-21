@@ -3939,6 +3939,19 @@ bool Scheduler::lone_decode() const {
     return running_.size() == 1 && waiting_.empty() && enc_want_.empty() && has_decoding_locked();
 }
 
+bool Scheduler::all_decoding() const {
+    std::lock_guard<std::mutex> lk(mu_);
+    if (running_.empty() || !waiting_.empty() || !enc_want_.empty()) return false;
+    for (int32_t slot : running_) {
+        if (slot < 0 || (size_t)slot >= reqs_.size() || !reqs_[(size_t)slot]) return false;
+        const SchedReq& s = *reqs_[(size_t)slot];
+        if (!s.req || !s.running || s.exporting ||
+            s.req->n_computed < (int64_t)s.req->prompt.size())
+            return false;
+    }
+    return true;
+}
+
 bool Scheduler::encodes_pending() const {
     std::lock_guard<std::mutex> lk(mu_);
     return !enc_want_.empty();

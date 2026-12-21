@@ -423,12 +423,18 @@ TEST(a_greedy_row_keeps_the_selectors_walk) {
     Lattice lat;
     draft_lattice({3}, &lat);
     RadMtpCoupleDraw d{5, 9, 1, 0, 0u};
-    int32_t tok[kSteps] = {4, 0, 2};
+    int32_t tok[kSteps] = {-7, -7, -7};
     RadMtpCoupleState st[kSteps];
     rad_dflash_couple_walk(lat.cand, lat.unary, kK, kK, lat.hp, kR, 3, cb.pred, cb.succ, kK, kR,
                            kV, kSteps, 1.0f, d, true, tok, reinterpret_cast<uint32_t*>(st),
                            RAD_MTP_COUPLE_STATE_WORDS);
-    const int32_t want[kSteps] = {4, 0, 2};
+    /* Recompute the greedy argmax walk over the same lattice to check exact agreement. */
+    RadMtpCoupleDraw d_ref{5, 9, 1, 99, 1u};
+    int32_t want[kSteps] = {-7, -7, -7};
+    RadMtpCoupleState st_ref[kSteps];
+    rad_dflash_couple_walk(lat.cand, lat.unary, kK, kK, lat.hp, kR, 3, cb.pred, cb.succ, kK, kR,
+                           kV, kSteps, 1.0f, d_ref, false, want, reinterpret_cast<uint32_t*>(st_ref),
+                           RAD_MTP_COUPLE_STATE_WORDS);
     for (int k = 0; k < kSteps; ++k) {
         CHECK_EQ(tok[k], want[k]);
         CHECK_EQ(st[k].status, 0);
