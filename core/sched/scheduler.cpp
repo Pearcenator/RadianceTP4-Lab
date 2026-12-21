@@ -4106,8 +4106,36 @@ bool Scheduler::ends_every_request() const {
 
 const RadBatch* Scheduler::step_next_locked() {
     if (!step_open_ || next_open_ || plan_.e.empty()) return nullptr;
-    /* An admission is a decision about the pool and the queue that the full step makes. */
-    if (!waiting_.empty()) return nullptr;
+    /* An admission is a decision about the pool and the queue that the full step makes, unless
+     * every running slot is already occupied with no higher-priority waiter able to preempt and no
+     * running request ending at its token limit on this step (saturated concurrency). */
+    if (!waiting_.empty()) {
+        if ((int64_t)running_.size() < max_in_flight()) return nullptr;
+        if (!enc_want_.empty()) return nullptr;
+        if ((int64_t)plan_.e.size() + held_prefill_ < (int64_t)running_.size()) return nullptr;
+        const int32_t wp = reqs_[(size_t)waiting_.front()]->req->priority;
+        for (int32_t sl : running_) {
+            const SchedReq& rs = *reqs_[(size_t)sl];
+            if (rs.req && rs.req->priority < wp) return nullptr;
+        }
+        for (int32_t sl : waiting_) {
+            const SchedReq& ws = *reqs_[(size_t)sl];
+            if (ws.req && ws.req->state == ReqState::Preempted && preempt_wait_overdue(ws))
+                return nullptr;
+        }
+        for (const StepEntry& e : plan_.e) {
+            if (!e.produces_token || e.slot < 0 || (size_t)e.slot >= reqs_.size()) continue;
+            const SchedReq& s = *reqs_[(size_t)e.slot];
+            if (!s.req) continue;
+            const int32_t nd = e.draft ? std::min(e.n_spec, e.n_draft) : 0;
+            if (s.req->max_tokens > 0 && (int64_t)s.req->output.size() + 1 + nd >= s.req->max_tokens)
+                return nullptr;
+            if (!s.req->ignore_eos) {
+                for (int32_t k = 0; k < nd; ++k)
+                    if (is_eog(e.draft[k])) return nullptr;
+            }
+        }
+    }
     /* Once the hold is spent, the held chunk goes into the next full step rather than waiting
      * behind decode steps issued ahead. */
     if (held_prefill_ > 0 && interleave_left_ == 0) return nullptr;
@@ -5087,16 +5115,18 @@ void Scheduler::serial_end(int rounds_done) {
  * reads it), and the anchor lands somewhere in [that + n_tokens - n_spec, that + n_tokens]
  * depending on acceptance: the gates take the end that binds them, the query rows the furthest. */
 int Scheduler::block_begin(int block, int depth, int window, int32_t mask, BlockRow* out, int max,
-                           bool on_card) {
+                           bool on_card, bool prefix_head) {
     std::lock_guard<std::mutex> lk(mu_);
     block_.clear();
     block_skip_ = false;
     block_len_ = 0;
     block_depth_ = 0;
+    block_prefix_head_ = false;
     block_win_ = 0;
     if (block < 2 || depth <= 0 || depth > block || !out || max <= 0) return 0;
     block_len_   = (int32_t)block;
     block_depth_ = (int32_t)depth;
+    block_prefix_head_ = prefix_head;
     block_win_   = window > 0 ? (int32_t)window : 0;
     block_mask_.assign((size_t)(block - 1), mask);
 
@@ -5360,7 +5390,7 @@ const RadBatch* Scheduler::block_query(int step) {
          * chose (the anchor) and everything past it falls into the mask array. */
         e.draft      = block_mask_.data();
         e.n_draft    = steps;
-        e.hidden_row = row + block - depth;
+        e.hidden_row = block_prefix_head_ ? row : (row + block - depth);
         e.hidden_n   = depth;
         /* On the card the anchor, its position and every mask come from the card (ADV_BLOCK),
          * which reads the mask id here; the host staged them at the furthest position. */
