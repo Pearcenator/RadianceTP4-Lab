@@ -177,9 +177,9 @@ __device__ __forceinline__ void r4d_chain_done() {
 }
 #endif
 
-/* A chained launch only at steps of up to 32 token rows by default (tunable via
- * RADIANCE_DS41_CHAIN_MAX_ROWS in 1..256 for high-concurrency c4..c16 sweeps). */
-constexpr long long kR4dChainMaxRows = 32;
+/* A chained launch at steps of up to 64 token rows by default (tunable via
+ * RADIANCE_DS41_CHAIN_MAX_ROWS in 1..256; set 32 to revert to prior cap). */
+constexpr long long kR4dChainMaxRows = 64;
 inline long long r4d_chain_max_rows() {
     static const long long cap = []() -> long long {
         const char* s = std::getenv("RADIANCE_DS41_CHAIN_MAX_ROWS");

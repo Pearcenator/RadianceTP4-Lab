@@ -1003,9 +1003,9 @@ static inline long long moe_iqr_dec_map_min(long long n_expert, long long top_k)
     if (n_expert >= 512 && top_k >= 8) return 64;
     static const long long env_min = []() -> long long {
         const char* s = std::getenv("RADIANCE_DS41_DEC_MAP_MIN");
-        if (!s || !*s) return 240;
+        if (!s || !*s) return 64;
         long long v = std::atoll(s);
-        return (v >= 16 && v <= 240) ? v : 240;
+        return (v >= 16 && v <= 240) ? v : 64;
     }();
     return env_min;
 }

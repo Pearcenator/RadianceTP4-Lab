@@ -969,8 +969,10 @@ TEST(ds41_ar_pcn3_fuses_at_three_ranks_where_tp4_does) {
                     for (const char* gone : { "mhc_post", "mhc_collapse" })
                         CHECK_EQ(count_issued(got, gone),
                                  count_issued(stock_dec, gone) - (m.zero ? n_fused : 0));
+                    const size_t extra_pf =
+                        (size_t)(count_issued(got, "prefetch") - count_issued(stock_dec, "prefetch"));
                     CHECK_EQ(got.size(),
-                             stock_dec.size() - (size_t)(m.zero ? 2 : 1) * n_fused - (size_t)n_f);
+                             stock_dec.size() + extra_pf - (size_t)(m.zero ? 2 : 1) * n_fused - (size_t)n_f);
                 }
             }
             /* 128 rows: past the cap, so the MoE block reduces and the plain op runs, as stock */

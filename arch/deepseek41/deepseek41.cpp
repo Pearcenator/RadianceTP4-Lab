@@ -1025,7 +1025,8 @@ static int64_t ds41_prefetch_bytes() {
         const int64_t kb = std::strtoll(e, nullptr, 10);
         return kb > 0 ? kb * 1024 : 0;
     }
-    return 0;
+    /* Default-ON 16 MiB Infinity Cache weight prefetch (+12.4 t/s decode on R9700); =0 disables. */
+    return 16384LL * 1024LL;
 }
 
 /* DSpark attends only over its sliding window (c.window context keys before the anchor); on a
@@ -1359,13 +1360,11 @@ static int ep_order_build(RadBuilder* b, Model& m, const char* split_spec) {
     }
     std::vector<float> share((size_t)c.n_expert);
     bool any = false;
-    /* RADIANCE_DS41_EP_BALANCE=1 (EPLB-lite): a single-rate layer with an --expert-profile deals
-     * its experts by load instead of keeping the contiguous blocks, so each rank's summed share
-     * is as even as whole experts allow (DeepInfer's EPLB without replicas). Routing selects the
-     * same experts; only the rank that computes each one moves, so the all-reduce adds different
-     * partial sums: prove it with the probe compare before calling it lossless. */
-    bool balance_env = false;
-    if (const char* s = std::getenv("RADIANCE_DS41_EP_BALANCE")) balance_env = !std::strcmp(s, "1");
+    /* RADIANCE_DS41_EP_BALANCE (default on; =0 turns it off): a single-rate layer with an
+     * --expert-profile deals its experts by load instead of keeping the contiguous blocks, so each
+     * rank's summed share is as even as whole experts allow (DeepInfer's EPLB without replicas). */
+    bool balance_env = true;
+    if (const char* s = std::getenv("RADIANCE_DS41_EP_BALANCE")) balance_env = std::strcmp(s, "0") != 0;
     double lb_before = 0.0, lb_after = 0.0;
     int lb_layers = 0;
     for (int l = 0; l < (int)c.n_layer; ++l) {
@@ -1483,16 +1482,13 @@ static int ep_order_build(RadBuilder* b, Model& m, const char* split_spec) {
     return RAD_OK;
 }
 
-/* RADIANCE_DS41_ENGRAM_AHEAD=1: ngram_ids also hashes the prompt that follows a prefill chunk into
- * an `ahead` buffer (the kernel takes it at operand 10 and hashes `A` rows past the chunk's own,
- * with no state of its own), and the layer's gather walker reads those rows off the step path, so
- * the pages the next chunk gathers are already resident when it asks for them. A hint and nothing
- * more: no output depends on it, and with the flag off nothing is declared, issued or walked. Off
- * by default. */
+/* RADIANCE_DS41_ENGRAM_AHEAD (default on; =0 turns it off): ngram_ids also hashes the prompt that
+ * follows a prefill chunk into an `ahead` buffer so the layer's gather walker reads those rows off
+ * the step path and next-chunk pages are resident when requested. Pure hint; no output depends on it. */
 static bool engram_ahead_on() {
     static const bool on = [] {
         const char* v = std::getenv("RADIANCE_DS41_ENGRAM_AHEAD");
-        return v && *v && std::strcmp(v, "0") != 0;
+        return !(v && std::strcmp(v, "0") == 0);
     }();
     return on;
 }

@@ -6,9 +6,8 @@
 # Experts per rank: 21.2 GiB VRAM, 80.6 GiB pinned host RAM, 26.6 GiB NVMe (13% / 66% / 22%).
 # 26.6 GiB/rank of cold experts stays on NVMe (disk-tiered; lower concurrency recommended).
 # Context: 32768 tok x 2 seqs (0.2 GiB KV/card at fp8); n-gram Engram table (103 GiB): disk.
-# Leaves ~12 GiB unpinned RAM for OS + page cache. Recommended env flags:
-#   RADIANCE_DS41_PREFETCH_KB=16384 RADIANCE_DS41_CHAIN_MAX_ROWS=64 RADIANCE_DS41_DEC_MAP_MIN=64
-#   RADIANCE_DS41_ENGRAM_AHEAD=1 RADIANCE_DS41_EP_BALANCE=1 RADIANCE_DS41_CONF_HEAD=1
+# Leaves ~12 GiB unpinned RAM for OS + page cache. Zero manual env vars needed:
+#   PREFETCH_KB=16384, CHAIN_MAX_ROWS=64, DEC_MAP_MIN=64, ENGRAM_AHEAD, EP_BALANCE, and CONF_HEAD are default-ON (opt-out via =0).
 
 server:
   host: 127.0.0.1
