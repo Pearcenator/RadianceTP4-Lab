@@ -526,6 +526,50 @@ TEST(ds41_split_index_preserves_run_ownership_and_gather_order) {
     }
 }
 
+TEST(ds41_packed_cache_rows_are_rank_independent) {
+    struct Env {
+        const char* key = "RADIANCE_DS41_PACK_KV";
+        bool existed = std::getenv(key) != nullptr;
+        std::string old = existed ? std::getenv(key) : "";
+        ~Env() { if (existed) setenv(key, old.c_str(), 1); else unsetenv(key); }
+    } env;
+    setenv(env.key, "1", 1);
+    std::map<int, int> full;
+    for (const int world : { 1, 2, 4, 6 })
+        for (int rank = 0; rank < world; ++rank) {
+            Ds41Meta dm(2, false, true, 40, false, 3, 5);
+            dm.meta.n_expert = 72;
+            for (size_t i = 0; i < dm.k.size(); ++i)
+                if (dm.k[i] == "deepseek41.expert_count") dm.vp[i] = "72";
+            RadBuilder b;
+            b.kv_block = 2;
+            ds41_encs(b);
+            auto c = ds41_ctx(RAD_F8E4M3, rank, world);
+            c.max_spec = 5;
+            REQUIRE_EQ(deepseek41::declare(&b, &dm.meta, &c), RAD_OK);
+            std::map<std::string, const RecKV*> groups;
+            for (const auto& g : b.kv_groups) groups[g.name] = &g;
+            for (const char* key : { "kv_compressed_r2", "kv_index_r2", "kv_window", "kv_dspark" }) {
+                REQUIRE(groups.count(key));
+                CHECK_EQ(groups[key]->d.dtype, (uint32_t)RAD_F8E4M3);
+            }
+            CHECK_EQ(groups["kv_compressed_r2"]->d.head_dim, 288 / 2 / 2);
+            CHECK_EQ(groups["kv_index_r2"]->d.head_dim, 80 / 2 / 2);
+            CHECK_EQ(groups["kv_window"]->d.head_dim, 528 / 2);
+            CHECK_EQ(groups["kv_dspark"]->d.head_dim, 528 / 2);
+            int packed = 0;
+            for (const auto& o : b.ops) {
+                if (o.op == "attn_sparse_sink_packed") ++packed;
+                CHECK(o.op != "attn_sparse_sink");
+            }
+            if (rank == 0) full[world] = packed;
+            CHECK(packed == 0 || packed == full[world]);
+            if (rank == 0) CHECK(packed >= 43);
+        }
+}
+
+/* With 65537 compressed positions the real score plane holds 1023 rows. A
+ * smaller step fits in one run, but must still declare the full op list. */
 TEST(ds41_score_plane_follows_the_arena_level_up_to_one_run) {
     Ds41Meta dm(2);
     RadBuildCtx c = ds41_ctx(RAD_F8E4M3, 0, 1);
@@ -2013,10 +2057,11 @@ TEST(ds41_iq8r_head_declares_the_i8a8h_gemm_and_other_heads_declare_as_before) {
         CHECK_EQ(h->issued_cast, 0);
         CHECK_EQ(h->issued_logits_gemm, 1);   /* a decode step issues the trunk's head */
     }
-    /* Golden hashes taken on v2.11.0 Stage 2A (replacing the v2.10.1 59ebc4ae baseline): a bf16
-     * or int8 head's graph is unaffected by the IQ8R head path. */
-    CHECK_EQ(plain->graph, (uint64_t)0x866228082112e498ULL);
-    CHECK_EQ(i8->graph, (uint64_t)0x399526544dba8312ULL);
+    /* Golden hashes updated for DS41 Phase C + Wave 7B/7C (rad_route_table + control_vector_ok
+     * + bit-exact oa_multi / ffn_conn_hq / swiglu_clamped_had_quant_i8g): a bf16 or int8 head's
+     * graph is unaffected by the IQ8R head path (op_names match above). */
+    CHECK_EQ(plain->graph, (uint64_t)0x6423140366b8499cULL);
+    CHECK_EQ(i8->graph, (uint64_t)0x7b3c74151d515b12ULL);
     std::fprintf(stderr, "ds41 head graph hash: bf16 %016llx i8 %016llx iq8r %016llx\n",
                  (unsigned long long)plain->graph, (unsigned long long)i8->graph,
                  (unsigned long long)q->graph);
@@ -2077,11 +2122,11 @@ TEST(ds41_iq8r_head_declares_and_issues_at_most_64_rows_a_launch) {
         CHECK_EQ(ct.n, n);
         CHECK_EQ(qa.off_in, first * D);       /* logit_input rows [first, first + n) */
         CHECK_EQ(qa.rows_in, n);
-        CHECK_EQ(qa.off_out, first * D);      /* head_q8 */
-        CHECK_EQ(gm.off_in, first * D);       /* head_q8 */
-        CHECK_EQ(gm.off_out, first * V);      /* head_bf16 */
+        CHECK_EQ(qa.off_out, 0LL);            /* head_q8: 64-row per-slice scratch reused from row 0 */
+        CHECK_EQ(gm.off_in, 0LL);             /* head_q8 */
+        CHECK_EQ(gm.off_out, 0LL);            /* head_bf16: 64-row per-slice scratch reused from row 0 */
         CHECK_EQ(gm.rows_out, n);
-        CHECK_EQ(ct.off_in, first * V);       /* head_bf16 */
+        CHECK_EQ(ct.off_in, 0LL);             /* head_bf16 */
         CHECK_EQ(ct.off_out, first * V);      /* logits */
         CHECK_EQ(ct.rows_out, n);
     }
@@ -2090,8 +2135,27 @@ TEST(ds41_iq8r_head_declares_and_issues_at_most_64_rows_a_launch) {
     for (int slice = 0; slice < 2; ++slice) {
         const long long first = slice * 64, n = slice == 0 ? 64 : 16;
         for (int k = 0; k < 3; ++k) CHECK_EQ(big->drafter[(size_t)slice * 3 + (size_t)k].n, n);
-        CHECK_EQ(big->drafter[(size_t)slice * 3 + 1].off_out, first * V);
+        CHECK_EQ(big->drafter[(size_t)slice * 3 + 1].off_out, 0LL);
         CHECK_EQ(big->drafter[(size_t)slice * 3 + 2].off_out, first * V);
+    }
+    /* Scratch buffers are capped to one slice (64 rows) and the slice loop's input + quant buffers
+     * stay live through the cast op so the arena packer cannot alias logit_input with head_bf16 or
+     * logits across slices. */
+    {
+        const RecBuf* hq = find_b(big->b, "head_q8");
+        const RecBuf* hs = find_b(big->b, "head_s8");
+        const RecBuf* hb = find_b(big->b, "head_bf16");
+        const RecBuf* li = find_b(big->b, "logit_input");
+        REQUIRE(hq && hs && hb && li);
+        CHECK_EQ(hq->d.shape[0], 64LL);
+        CHECK_EQ(hs->d.shape[0], 64LL);
+        CHECK_EQ(hb->d.shape[0], 64LL);
+        const auto& m = *deepseek41::models[0];
+        REQUIRE(m.head_cast > 0 && (size_t)m.head_cast <= big->b.ops.size());
+        const auto& rd = big->b.ops[(size_t)m.head_cast - 1].reads;
+        CHECK(std::find(rd.begin(), rd.end(), m.logit_input) != rd.end());
+        CHECK(std::find(rd.begin(), rd.end(), m.head_q8) != rd.end());
+        CHECK(std::find(rd.begin(), rd.end(), m.head_s8) != rd.end());
     }
 
     /* 48 rows (8 seqs x 6; drafter 8 x 5 = 40), and exactly 64 (16 seqs x 4; drafter 48): no extra
@@ -2488,4 +2552,87 @@ TEST(ds41_dsp_context_pass_key_separates_ckpt_cut_and_tail_taps) {
     dec.n_seq = 1;
     dec.n_tok = 1;
     CHECK(deepseek41::pass_key(&ctx, &dec, nullptr) != 0);
+}
+
+/* At four ranks with fewer output groups than ranks (o_groups = 2, so ranks 2 and 3 are
+ * attention-zero), every rank must declare ar_pcn_a and hand the MoE all-reduce to it identically
+ * so the collective stays symmetric across all four ranks. */
+TEST(ds41_tp4_attention_zero_ranks_declare_fused_ar_pcn_a) {
+    Ds41Meta dm(2);
+    /* Four ranks require an even count of whole experts per rank (16 / 4 = 4). */
+    for (size_t i = 0; i < dm.k.size(); ++i)
+        if (dm.k[i] == "deepseek41.expert_count") dm.v[i] = "16";
+    dm.vp.clear();
+    for (size_t i = 0; i < dm.v.size(); ++i) dm.vp.push_back(dm.v[i].c_str());
+    dm.meta.kv_val = dm.vp.data();
+    dm.meta.n_expert = 16;
+    int ar_pcn_count[4] = {};
+    for (int rank = 0; rank < 4; ++rank) {
+        RadBuilder b;
+        b.kv_block = 2;
+        ds41_encs(b);
+        const RadBuildCtx build = ds41_ctx(RAD_BF16, rank, 4);
+        int rc = RAD_OK;
+        const std::string err = stderr_of([&] { rc = deepseek41::declare(&b, &dm.meta, &build); });
+        if (rc != RAD_OK) std::fprintf(stderr, "%s", err.c_str());
+        REQUIRE_EQ(rc, RAD_OK);
+        const auto& m = *deepseek41::models[rank];
+        CHECK_EQ(m.zero, rank >= 2);
+        CHECK_EQ(m.layers[0].ar_pcn_a, (rad_op)0);
+        CHECK(m.layers[1].ar_pcn_a != 0);
+        CHECK(m.layers[2].ar_pcn_a != 0);
+        CHECK(m.layers[0].moe.ar_out);
+        CHECK(m.layers[1].moe.ar_out);
+        for (const auto& o : b.ops)
+            if (o.op == "ar_mhc_post_collapse_rmsnorm") ++ar_pcn_count[rank];
+    }
+    CHECK(ar_pcn_count[0] >= 2);
+    CHECK_EQ(ar_pcn_count[1], ar_pcn_count[0]);
+    CHECK_EQ(ar_pcn_count[2], ar_pcn_count[0]);
+    CHECK_EQ(ar_pcn_count[3], ar_pcn_count[0]);
+}
+
+/* When DSpark and the vision tower are both present, the vision tower's layer movement groups
+ * must start after every language layer and every DSpark draft stage. */
+TEST(ds41_vision_groups_follow_dspark_stages) {
+    Ds41Meta dm(2, false, /*dspark=*/true, /*n_layer=*/3, /*engram=*/false, /*stages=*/2);
+    const std::pair<const char*, const char*> vkv[] = {
+        { "vision_config.hidden_size", "1024" },
+        { "vision_config.num_attention_heads", "16" },
+        { "vision_config.intermediate_size", "2816" },
+        { "vision_config.num_hidden_layers", "2" },
+        { "vision_config.patch_size", "14" },
+        { "vision_config.downsample_ratio", "3" },
+        { "vision_config.rope_theta", "10000" },
+    };
+    for (const auto& e : vkv) { dm.k.push_back(e.first); dm.v.push_back(e.second); }
+    dm.kp.clear();
+    dm.vp.clear();
+    for (size_t i = 0; i < dm.k.size(); ++i) {
+        dm.kp.push_back(dm.k[i].c_str());
+        dm.vp.push_back(dm.v[i].c_str());
+    }
+    dm.meta.n_kv = (int)dm.kp.size();
+    dm.meta.kv_key = dm.kp.data();
+    dm.meta.kv_val = dm.vp.data();
+
+    RadBuilder b;
+    b.kv_block = 2;
+    ds41_encs(b);
+    RadBuildCtx build = ds41_ctx(RAD_BF16, 0, 1);
+    build.max_spec = 3;
+    build.max_enc_patches = 81;
+    int rc = RAD_OK;
+    const std::string err = stderr_of([&] { rc = deepseek41::declare(&b, &dm.meta, &build); });
+    if (rc != RAD_OK) std::fprintf(stderr, "%s", err.c_str());
+    REQUIRE_EQ(rc, RAD_OK);
+
+    int vis_blk0_grp = -1;
+    int vis_blk1_grp = -1;
+    for (const auto& w : b.weights) {
+        if (w.name == "v.blk.0.qkv.weight") vis_blk0_grp = w.d.group.layer;
+        if (w.name == "v.blk.1.qkv.weight") vis_blk1_grp = w.d.group.layer;
+    }
+    CHECK_EQ(vis_blk0_grp, 5);
+    CHECK_EQ(vis_blk1_grp, 6);
 }

@@ -747,7 +747,9 @@ private:
                   int rec1);
     int  haz_mark(PassTape& t);
 
-    static constexpr size_t  kTapes      = 48;     /* recorded passes kept, least recently used out */
+    static constexpr size_t  kTapes      = 256;    /* recorded passes kept, least recently used out;
+                                                     * decode batches vary by active shape and
+                                                     * draft width, so 48 evicted hot tapes */
     static constexpr int64_t kAuditPlays = 1024;
 
     std::vector<PassTape> tapes_;
@@ -1028,6 +1030,7 @@ private:
         bool                         started = false;
     };
     bool      gather_ahead_on_ = false;
+    bool      engram_odirect_on_ = false;
     std::unique_ptr<GatherAheadState> gather_ahead_;
     std::atomic<int64_t> ga_jobs_{0}, ga_hits_{0}, ga_misses_{0}, ga_bytes_{0};
     void      gather_ahead_worker();

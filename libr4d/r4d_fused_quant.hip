@@ -5416,12 +5416,9 @@ static int ar_rmsnorm_quant_launch(long peer_scratch, long my_scratch, long peer
         if (!nthreads && n >= 512 && n <= 4096 && (wpr % 32 == 0) && res_vec_ok) {
             const int nw_row = n >> 8;
             int rpar_d = (nw_row > 12) ? 1
-                       : (nw_row >= 8) ? ((max_rpb >= 2 && (!chain || nb * nw_row * 2 <= 384)) ? 2 : 1)
+                       : (nw_row >= 8) ? (max_rpb >= 2 ? 2 : 1)
                                        : ((16 / nw_row) < 4 ? (16 / nw_row) : 4);
             if (rpar_d > max_rpb) rpar_d = max_rpb;
-            if (chain && rpar_d > 1 && nb * rpar_d * nw_row > 384) {
-                rpar_d = 384 / (nb * nw_row);
-            }
             if (rpar_d < 1) rpar_d = 1;
             const int wpt_d = (max_rpb + rpar_d - 1) / rpar_d;
             if (wpt_d <= 4) {
@@ -5698,12 +5695,9 @@ extern "C" int r4d_ar_gather_rmsnorm_had_quant_i8g(
     if (!stage && !nthreads && inv_given && n >= 512 && n <= 4096 && (wpr % 32 == 0)) {
         const int nw_row = n >> 8;
         int rpar_d = (nw_row > 12) ? 1
-                   : (nw_row >= 8) ? ((max_rpb >= 2 && (!chain || nb * nw_row * 2 <= 384)) ? 2 : 1)
+                   : (nw_row >= 8) ? (max_rpb >= 2 ? 2 : 1)
                                    : ((16 / nw_row) < 4 ? (16 / nw_row) : 4);
         if (rpar_d > max_rpb) rpar_d = max_rpb;
-        if (chain && rpar_d > 1 && nb * rpar_d * nw_row > 384) {
-            rpar_d = 384 / (nb * nw_row);
-        }
         if (rpar_d < 1) rpar_d = 1;
         const int wpt_d = (max_rpb + rpar_d - 1) / rpar_d;
         if (wpt_d <= 4) {

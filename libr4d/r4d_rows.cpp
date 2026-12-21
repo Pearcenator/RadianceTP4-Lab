@@ -2079,7 +2079,7 @@ static const RadConstraint cGemmNtI8A8M16[] = {
 /* The slices' own N (multiples of 16, as the K-parallel tile's) and src are checked at launch: a
  * constraint on an absent optional key does not hold. */
 static const RadConstraint cGemmNtQMultiI8[] = {
-    C_GE("M", 1), C_LE("M", 16), C_DIV("K", 128), C_DIV("N0", 16),
+    C_GE("M", 1), C_LE("M", 64), C_DIV("K", 128), C_DIV("N0", 16),
     C_IN("group", "128 256"),
     C_IN("dtype", "i8a8 i8a8h"),
 };
@@ -2842,6 +2842,21 @@ static const RadConstraint cU8Row4[]    = { C_IN("dtype", "u8"), C_DIV("n", 4) }
 /* l2_clip: bf16 activations and scale, i32 positions, groups of at least one column. */
 static const RadConstraint cKvStore[]   = { C_GE("block_size", 1), C_IN("kv_dtype", "bf16") };
 /* The E4M3 store, which GLM-5.3's latent attention cache takes (four columns a thread). */
+/* The scaled window is a distinct kv_store row. Retain the BF16 input halves. */
+static const RadConstraint cKvWindowUE32[] = {
+    C_GE("block_size", 1), C_EQ("head_dim", 256), C_EQ("n_head_kv", 1),
+    C_IN("kv_dtype", "e4m3_ue8m0_32")
+};
+static int ds1214_window_store_shape(const RadParam* p,int np,int i,RadOpdDesc* out) {
+    if(!p || !out || i<0 || i>3 || rad_param_geti(p,np,"head_dim",0)!=256 ||
+       rad_param_geti(p,np,"n_head_kv",0)!=1) return RAD_E_UNSUPPORTED;
+    int rc=r4d_shape_kv_store(p,np,i,out);
+    if(rc==RAD_OK && i==3) {
+        out->dtype=RAD_F8E4M3;
+        out->shape[3]=528;
+    }
+    return rc;
+}
 static const RadConstraint cKvStoreFp8[] = { C_GE("block_size", 1), C_IN("kv_dtype", "fp8_e4m3") };
 static const RadConstraint cKvStoreStreamedFp8[] = { C_GE("block_size", 1),
                                                      C_IN("kv_dtype", "fp8_e4m3"),
@@ -3399,6 +3414,12 @@ ROW_DEV_NOTUNE("attn_combine_h256_f32", "attn_combine", "attn",
 
 /* The same rotation with one angle a (token, pair) and every head turned with it, at prefill row
  * counts: the angle does not depend on the head, so a thread owns one pair of one token. */
+
+ROW_DEV_NOTUNE("kv_store_ds41_ue8m0_32", "kv_store", "attn",
+    "store a DeepSeek 512-value rotated window row as 512 E4M3 codes and 16 UE8M0 scales",
+    "one head, head_dim=256, 528 bytes per token and mapped slots only",
+    "BF16 input halves, E4M3 bytes, I32 slot mapping",
+    R4D_PRIO_ONLY, cKvWindowUE32, r4d_rad_kv_store_fp8, nullptr, nullptr, nullptr, ds1214_window_store_shape),
 
 ROW_DEV_NOTUNE("kv_store_fp8", "kv_store", "attn",
     "scatter k and v into a paged E4M3 cache (GLM-5.3's latent attention), one workgroup a token",
@@ -5086,8 +5107,8 @@ ROW_DEV("ar_oneshot_4rank_exact", "all_reduce", "ar",
   "decoding each 128-K unit of its tile into int8 fragments through its own LDS just before the "
   "unit's WMMA steps against the run's activation rows; the (tile, run) grid inside the decode "
   "band, the run map in the op's scratch above it",
-  "N a multiple of 16 a part and of the trellis's run, K a multiple of 128, group 128, at most "
-  "512 experts; a computed trellis (tcq_code=mad) of two to six bits under one f32 scale a row",
+  "N a multiple of 16 per part with whole trellis runs across the weight, K a multiple of 128, group 128, at most "
+  "512 experts; a computed trellis (tcq_code=mad) of one to six bits under one f32 scale a row",
   "i8 activation with an f32 scale per (row, 128 or 256 of K), each expert an IQR weight (codes, "
   "the code's constants) and its scales (f32 a row, f32 a 128-K block), /fwht128 against "
   "had_quant_act_i8g's activation; bf16 out, the product within f32 rounding",
@@ -5280,7 +5301,7 @@ ROW_DEV_NOTUNE("gemm_i8a8_nt_m16", "gemm_nt_q", "gemm",
 
 ROW_DEV_NOTUNE("gemm_i8a8_multi_m16", "gemm_nt_q_multi", "gemm",
     "up to five gemm_i8a8_nt_m16 K-parallel tiles in one launch, a block a 16-row tile of one slice's weight; each slice's output is that linear's K-parallel bytes",
-    "M <= 16; K a multiple of group (128 or 256); each N a multiple of 16; every y 16-byte aligned",
+    "M <= 64; K a multiple of group (128 or 256); each N a multiple of 16; every y 16-byte aligned",
     "gemm_i8a8_nt_m16's: i8 A with an f32 scale per (row, group K), i8 W with a bf16 scale per ROW per group K, bf16 C",
     R4D_PRIO_ONLY, cGemmNtQMultiI8, r4d_rad_gemm_i8a8_multi, nullptr, r4d_rad_layout_i8_multi, r4d_rad_relayout_i8_multi, nullptr, r4d_rad_unrelayout_i8_multi),
 
@@ -5585,7 +5606,7 @@ ROW_DEV_NOTUNE("moe_gemm_i8a8_mod4", "moe_gemm_q_mod4", "moe",
 
 ROW_DEV_NOTUNE("moe_gemm_iqr", "moe_gemm_q", "moe",
     "moe_gemm_q over experts stored as IQR weights, each at its codes' width in VRAM: a block serves one run of up to sixteen sorted rows against a group of the expert's 16-row tiles, a wave decoding each 128-K unit of its tile into int8 fragments through its own LDS just before the unit's WMMA steps against the run's activation rows; the (tile, run) grid inside the decode band, the run map in the op's scratch above it",
-    "N a multiple of 16 a part and of the trellis's run, K a multiple of 128, group 128, at most 512 experts; a computed trellis (tcq_code=mad) of two to six bits under one f32 scale a row",
+    "N a multiple of 16 per part with whole trellis runs across the weight, K a multiple of 128, group 128, at most 512 experts; a computed trellis (tcq_code=mad) of one to six bits under one f32 scale a row",
     "i8 activation with an f32 scale per (row, 128 or 256 of K), each expert an IQR weight (codes, the code's constants) and its scales (f32 a row, f32 a 128-K block), /fwht128 against had_quant_act_i8g's activation; bf16 out, the product within f32 rounding",
     R4D_PRIO_ONLY, cMoeGemmIqr, r4d_rad_moe_gemm_iqr, r4d_rad_moe_gemm_iqr_scratch, r4d_rad_layout_moe_iqr, r4d_rad_relayout_moe_iqr, nullptr, r4d_rad_unrelayout_moe_iqr),
 
@@ -5775,6 +5796,18 @@ ROW_DEV_NOTUNE("swiglu_clamped_quant_fp8_g32", "swiglu_clamped_quant_fp8", "quan
     "positive finite limit; n a multiple of 32; the gated operand is [M][2n], gate then up; group 32; strides in elements; optional live row count",
     "bf16 in, E4M3 out with an f32 scale per (row, 32 columns) and an optional bf16 out; the codes are taken over the BF16-ROUNDED product",
     R4D_PRIO_ONLY, cQuantActFp8G32, r4d_rad_swiglu_clamped_quant_fp8, nullptr, nullptr, nullptr, r4d_shape_gated_quant_fp8, nullptr, r4d_fuse_swiglu_clamped_quant_fp8),
+
+ROW_DEV_NOTUNE("swiglu_clamped_had_quant_i8g", "swiglu_clamped_had_quant_i8g", "quant",
+    "asymmetrically clipped SwiGLU, a 128-wide Hadamard along n, and the per-(row, 128) int8 quantiser in one pass",
+    "positive finite limit; n a multiple of 128; the gated operand is [M][2n], gate then up; group 128; strides in elements; optional live row count",
+    "bf16 in, int8 out with an f32 scale per (row, 128 columns) and an optional unrotated bf16 out; byte-identical to swiglu_clamped + had_quant_act_i8g",
+    R4D_PRIO_ONLY, cHadQuantActFp8, r4d_rad_swiglu_clamped_had_quant_i8g, nullptr, nullptr, nullptr, r4d_shape_gated_had_quant_i8g),
+
+ROW_DEV_NOTUNE("swiglu_clamped_had_quant_iq8r", "swiglu_clamped_had_quant_i8g", "quant",
+    "swiglu_clamped_had_quant_i8g at IQ8R's group: one int8 scale per 256 columns, each 128-wide half rotated on its own",
+    "positive finite limit; n a multiple of 256 and group 256; otherwise as swiglu_clamped_had_quant_i8g",
+    "bf16 in, int8 out with an f32 scale per (row, 256 columns) and an optional unrotated bf16 out; byte-identical to swiglu_clamped + had_quant_act_i8g",
+    R4D_PRIO_ONLY, cHadQuantActIq8r, r4d_rad_swiglu_clamped_had_quant_i8g, nullptr, nullptr, nullptr, r4d_shape_gated_had_quant_i8g),
 
 /* The rotated E4M3 twin, used by rotated codebook down projections. */
 ROW_DEV_NOTUNE("gated_had_quant_fp8", "gated_had_quant_fp8", "quant",
@@ -6855,6 +6888,7 @@ extern "C" int rad_kernel_chain(int i) {
          * gemm_bf16x12_nt_tiled, stays plain) */
         "gemm_bf16x12_nt_m16", "gemm_bf16x12_nt_m64",
         "ar_oneshot_3rank_exact", "ar_oneshot_4rank_exact", "ar_twoshot_4rank_exact",
+        "ar_oneshot_8rank_exact",
         /* the two-rank one-shot at a decode-sized message, and the rotated wire's row for the
          * messages under its size floor, which the exact kernel carries */
         "ar_oneshot_2rank_exact", "ar_oneshot_2rank_wht6",
@@ -6877,6 +6911,7 @@ extern "C" int rad_kernel_chain(int i) {
         "hc_read_e4m3", "hc_write_read_e4m3", "router_gemm_topk_scatter_bf16", "moe_gemm_iqr", "moe_gemm_iqr_mod4",
         "gemm_iqr_nt_m64", "gemm_iqr_gated", "gemm_i8a8_gated", "gated_had_quant_i8g", "gate_had_quant_i8g", "gated_quant_fp8_g32",
         "swiglu_clamped_quant_fp8", "swiglu_clamped_quant_fp8_g32",
+        "swiglu_clamped_had_quant_i8g", "swiglu_clamped_had_quant_iq8r",
                 "gdn_conv_recurrent_update_k128_v128_bf16", "gdn_conv_recurrent_update_had_k128_v128_bf16",
         /* ...and their tree verify forms (TREE instances, the same launch shape) */
         "gdn_conv_recurrent_update_tree_k128_v128_bf16",
@@ -6995,6 +7030,7 @@ extern "C" int rad_kernel_chain(int i) {
         "qsa_work_pool_tail_bf16", "qsa_norm_work_pool_tail_bf16",
         "qsa_norm_work_pool_tail_fp8", "qsa_norm_work_pool_tail_i8",
         "idx_score_bf16", "dfly_sel_i32", "gate_mul_bf16", "had_quant_act_i8g",
+        "dspark_walk_step_f32",
 };
     for (const char* p : kChained)
         if (std::strcmp(k->name, p) == 0) return 2;
@@ -7041,6 +7077,7 @@ extern "C" int rad_kernel_chain(int i) {
         return s && !std::strcmp(s, "1");
     }();
     static const char* const kChainedDs41Own[] = {
+        "kv_store_ds41_ue8m0_32",
         /* the GGML-coded embedding, the elementwise rows of a layer and of the pass's ends */
         "embed_lookup_ggml_qk256", "embed_lookup_ggml_qk32", "token_map_i32", "stream_gate_add_bf16",
         "quant_roundtrip_fp8_bf16", "quant_roundtrip_fp4_bf16", "mhc_mix_bf16",
@@ -7052,7 +7089,8 @@ extern "C" int rad_kernel_chain(int i) {
         "mhc_post_collapse_rmsnorm_had_quant_i8g_bf16",
         /* the sparse attention and the indexer's candidates and short-context select
          * (ar_oneshot_3rank_exact is in kChained) */
-        "ds41_attn_sparse_sink_d512_bf16", "ds41_index_candidates", "ds41_index_short_sel",
+        "ds41_attn_sparse_sink_d512_bf16", "ds41_attn_sparse_sink_d512_packed",
+        "ds41_index_candidates", "ds41_index_short_sel",
     };
     static const char* const kChainedDs41Shared[] = {
         /* the GGML-coded linears, lm_head and routed experts (the launcher keeps routed experts

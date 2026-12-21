@@ -1686,9 +1686,11 @@ int Engine::declare() {
         for (const KernelRow& row : reg_->rows())
             if (row.info && reg_->row_runs_on_device(row) && row.chain && !row.chain_fenced)
                 fenced = false;
-        rad_dev_chain_infer(pays ? (fenced ? 2 : 1) : 0);
+        /* Off means off: told that chains pay, the row resolver would still hand `chain` to every
+         * row that has a chained form, and those run slower than the plain ones for nothing. */
         const bool env_off = aql::chain_env_off();
         const char* blocked = aql::chain_blocked_why();
+        rad_dev_chain_infer(pays && !env_off && !blocked ? (fenced ? 2 : 1) : 0);
         const bool on = rad_dev_chain_enabled() != 0 && !env_off && !blocked;
         const char* why = on      ? (always ? "the model's plugin measured a gain with them"
                                             : "the model's plugin measured a gain with its "
@@ -2422,7 +2424,8 @@ int Engine::plan() {
              * under TP. */
             WeightFootprint wf;
             weight_footprint(r->program, &wf, TablePlacement::Vram, TablePlacement::Disk,
-                             device_is_host(), file_ != nullptr);
+                             device_is_host(), file_ != nullptr, /*file_relayout=*/true,
+                             cfg_.place_shadow_slots);
             /* The expert prefetch's stream, ring and buffers, when it can run: experts in a pinned
              * pool, one rank, not --deterministic, and a spare DMA engine (asked before the free
              * reading below, so its queue is already counted there). */

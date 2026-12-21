@@ -1096,7 +1096,9 @@ RequestThinking request_thinking(const json& b) {
     const bool th_obj = th != b.end() && th->is_object();
     RequestThinking t;
     t.effort = (obj && kw->contains("reasoning_effort")) ||
-               (re != b.end() && re->is_string() && !re->get<std::string>().empty()) ||
+               (re != b.end() &&
+                ((re->is_string() && !re->get<std::string>().empty()) ||
+                 re->is_number_integer())) ||
                (ro_obj && ro->contains("effort") && ro->at("effort").is_string() &&
                 !ro->at("effort").get_ref<const std::string&>().empty());
     t.thinking = t.effort || (top != b.end() && !top->is_null()) ||
@@ -1337,9 +1339,41 @@ static int parse_thinking(const json& b, const OaiLimits& lim, ChatRenderOptions
      * (core/text/chat.h). An explicit chat_template_kwargs entry wins, since emplace does not
      * overwrite. */
     std::string effort;
-    if (!opt_str(b, "reasoning_effort", &effort, err)) return RAD_E_INVAL;
-    if (effort.empty()) effort = grouped_effort;
+    int64_t effort_int = -1;
+    if (auto it = b.find("reasoning_effort"); it != b.end() && !it->is_null()) {
+        if (it->is_number_integer()) {
+            int64_t v = -1;
+            if (it->is_number_unsigned()) {
+                const uint64_t uv = it->get<uint64_t>();
+                if (uv < 1 || uv > 100) {
+                    *err = err_bad("reasoning_effort", "integer must be between 1 and 100");
+                    return RAD_E_INVAL;
+                }
+                v = (int64_t)uv;
+            } else {
+                v = it->get<int64_t>();
+                if (v < 1 || v > 100) {
+                    *err = err_bad("reasoning_effort", "integer must be between 1 and 100");
+                    return RAD_E_INVAL;
+                }
+            }
+            effort_int = v;
+        } else if (it->is_string()) {
+            effort = it->get<std::string>();
+        } else {
+            *err = err_bad("reasoning_effort", "must be a string or an integer in 1..100");
+            return RAD_E_INVAL;
+        }
+    }
+    if (effort.empty() && effort_int < 0) effort = grouped_effort;
     /* --reasoning-effort-map, before "none" and "minimal" are read, so a map can name either. */
+    if (effort_int >= 0) {
+        if (auto m = lim.reasoning_effort_map.find(std::to_string(effort_int));
+            m != lim.reasoning_effort_map.end()) {
+            effort = m->second;
+            effort_int = -1;
+        }
+    }
     if (auto m = lim.reasoning_effort_map.find(effort);
         !effort.empty() && m != lim.reasoning_effort_map.end())
         effort = m->second;
@@ -1348,12 +1382,14 @@ static int parse_thinking(const json& b, const OaiLimits& lim, ChatRenderOptions
      * dropped by an effort. The two words keep that rule on a template that takes them as
      * levels: they still mean "off", and a caller asking for thinking in any spelling must not
      * be answered with the deployment's none. */
-    if (effort.empty()) {
+    if (effort.empty() && effort_int < 0) {
         const std::string& def = lim.default_reasoning_effort;
         const bool off = is_off_effort(def);
-        if (off ? !says.thinking : !says.effort) effort = def;
+        if (off ? !says.thinking : (!says.effort && opt->enable_thinking)) effort = def;
     }
-    if (!effort.empty()) {
+    if (effort_int >= 0) {
+        opt->template_kwargs.emplace("reasoning_effort", json(effort_int).dump());
+    } else if (!effort.empty()) {
         if (is_off_effort(effort))
             apply_off_effort(lim.template_off_efforts, effort, /*replace=*/false, opt);
         else opt->template_kwargs.emplace("reasoning_effort", json(effort).dump());
@@ -1363,6 +1399,10 @@ static int parse_thinking(const json& b, const OaiLimits& lim, ChatRenderOptions
         bool over = false, deep = false;
         const json v = parse_json_bounded(it->second, 0, &over, &deep);
         if (!over && !deep && v.is_string()) *effective_effort = v.get<std::string>();
+        else if (!over && !deep && v.is_number_unsigned())
+            *effective_effort = std::to_string(v.get<uint64_t>());
+        else if (!over && !deep && v.is_number_integer())
+            *effective_effort = std::to_string(v.get<int64_t>());
     }
     return RAD_OK;
 }
@@ -1716,6 +1756,73 @@ static bool spells_media_marker(const json& v, bool allow_content_markers = fals
     return false;
 }
 
+// A screenshot can accompany a quoted log or source snippet anywhere in
+// the history. Separate the opening bracket in text only. In particular,
+// never rewrite a media_marker part inserted by lower_content_parts.
+static void quote_media_literals(json& messages) {
+    auto quote_string = [](json& v) {
+        auto& s = v.get_ref<std::string&>();
+        size_t pos = s.find(RAD_MEDIA_MARKER);
+        if (pos == std::string::npos) return;
+        std::string out;
+        size_t start = 0;
+        do {
+            out.append(s, start, pos - start + 1);
+            out.push_back(' ');
+            start = pos + 1;
+            pos = s.find(RAD_MEDIA_MARKER, start);
+        } while (pos != std::string::npos);
+        out.append(s, start);
+        s.swap(out);
+    };
+    auto quote = [&](json& obj, const char* key) {
+        auto it = obj.find(key);
+        if (it != obj.end() && it->is_string()) quote_string(*it);
+    };
+    // Both the standard and the flat call format can carry arguments as
+    // serialized JSON or as an object. Only quote values, never field names.
+    auto arguments = [&](json& call) {
+        auto it = call.find("arguments");
+        if (it == call.end()) return;
+        if (it->is_string()) return quote_string(*it);
+        std::vector<json*> pending{&*it};
+        while (!pending.empty()) {
+            json& value = *pending.back();
+            pending.pop_back();
+            if (value.is_string()) quote_string(value);
+            else if (value.is_array() || value.is_object())
+                for (auto& child : value) pending.push_back(&child);
+        }
+    };
+    for (auto& msg : messages) {
+        quote(msg, "content");
+        quote(msg, "reasoning_content");
+        quote(msg, "reasoning");
+        auto content = msg.find("content");
+        if (content != msg.end() && content->is_array()) {
+            for (auto& part : *content) {
+                const auto type = str_or(part, "type");
+                if (type == "text" || type == "thinking" || type == "reasoning" ||
+                    type == "reasoning_text") {
+                    quote(part, "text");
+                    quote(part, "thinking");
+                    quote(part, "reasoning");
+                    quote(part, "reasoning_content");
+                    quote(part, "summary");
+                }
+            }
+        }
+        auto calls = msg.find("tool_calls");
+        if (calls != msg.end() && calls->is_array()) {
+            for (auto& call : *calls) {
+                auto fn = call.find("function");
+                arguments(call);
+                if (fn != call.end()) arguments(*fn);
+            }
+        }
+    }
+}
+
 /* Rewrite content parts in place: text stays, media becomes the marker and its bytes go to
  * `media` as (kind, bytes) in the order the markers appear in the rendered prompt. */
 static int lower_content_parts(json& messages, const OaiDeps& d, const OaiLimits& lim,
@@ -1831,9 +1938,9 @@ static int lower_content_parts(json& messages, const OaiDeps& d, const OaiLimits
             *cit = std::move(spliced);
         }
     }
-    /* Beside media, text that spells the marker would be taken for a media part's place in the
-     * rendered prompt (tokenize_with_media); refused, as the embeddings endpoint refuses it. With
-     * no media the marker is plain text. */
+    // Only ordinary text may quote the marker. Keep the structural check
+    // below for unexpected keys, fields and forged marker objects.
+    if (!media->empty()) quote_media_literals(messages);
     if (!media->empty() && spells_media_marker(messages, /*allow_content_markers=*/true)) {
         *err = err_bad("messages", std::string("a message contains \"") + RAD_MEDIA_MARKER +
                                        "\", which this server reserves for the place of a media "

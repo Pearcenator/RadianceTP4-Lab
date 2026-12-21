@@ -621,3 +621,258 @@ bool row_lifecycle_case(const Lib& lib, const std::string& dir, bool verbose) {
         std::printf("    expected fds_after <= fds_before and zero wrong/failed rows\n");
     return pass;
 }
+
+bool planes_gather_file_case(const Lib& lib, const std::string& dir, int64_t calls, uint64_t seed,
+                             bool verbose, bool fp8) {
+    const char* what = fp8 ? "embed_lookup_planes O_DIRECT (fp8_e4m3 + e8m0)"
+                           : "embed_lookup_planes O_DIRECT (iq4_nl u4 + f16)";
+    const RadKernelInfo* r = lib.row("embed_lookup_planes");
+    if (!r || !r->launch || !r->init || !r->fini) {
+        std::printf("  %s: kernel row missing launch/init/fini\n", what);
+        return false;
+    }
+
+    auto tensor = [](void* p, uint32_t dt, std::initializer_list<int64_t> shape) {
+        RadTensor t{};
+        t.data = p;
+        t.dtype = dt;
+        t.rank = (uint32_t)shape.size();
+        int i = 0;
+        for (int64_t s : shape) t.shape[i++] = s;
+        int64_t st = 1;
+        for (int k = (int)t.rank - 1; k >= 0; --k) { t.stride[k] = st; st *= t.shape[k]; }
+        return t;
+    };
+
+    static const float kNl[16] = { -127, -104, -83, -65, -49, -35, -22, -10,
+                                   1, 13, 25, 38, 53, 69, 89, 113 };
+    const int64_t V = 8192, E = 256, G = 32;
+    const uint32_t cdt = fp8 ? RAD_F8E4M3 : RAD_U4;
+    const uint32_t sdt = fp8 ? RAD_E8M0   : RAD_F16;
+    const int64_t c_rb = rad_dtype_bytes(cdt, E);
+    const int64_t s_rb = rad_dtype_bytes(sdt, E / G);
+    const size_t c_bytes = (size_t)(V * c_rb);
+    const size_t s_off   = (c_bytes + 4095u) & ~size_t(4095u);
+    const size_t s_bytes = (size_t)(V * s_rb);
+    const size_t total   = (s_off + s_bytes + 4095u) & ~size_t(4095u);
+
+    std::vector<uint8_t> file_buf(total, 0);
+    uint32_t st = (uint32_t)(seed ^ (fp8 ? 0x51a7f8u : 0x104a1u));
+    for (size_t i = 0; i < c_bytes; ++i) {
+        st = st * 1664525u + 1013904223u;
+        uint8_t b = (uint8_t)(st >> 24);
+        if (fp8 && (b & 0x7Fu) == 0x7Fu) b ^= 1u;
+        file_buf[i] = b;
+    }
+    if (fp8) {
+        for (size_t i = 0; i < s_bytes; ++i)
+            file_buf[s_off + i] = (uint8_t)(100 + ((i * 13 + 7) % 35));
+    } else {
+        uint16_t* sp = reinterpret_cast<uint16_t*>(file_buf.data() + s_off);
+        for (int64_t i = 0; i < V * (E / G); ++i) {
+            const float sv = 0.00048828125f * (float)((i * 7) % 23 + 1) * ((i & 1) ? -1.0f : 1.0f);
+            sp[i] = rad_f32_to_f16(sv);
+        }
+    }
+
+    std::string path = dir + "/rad-planes-XXXXXX";
+    std::vector<char> tpl(path.begin(), path.end());
+    tpl.push_back('\0');
+    const int fd = ::mkostemp(tpl.data(), O_CLOEXEC);
+    if (fd < 0) {
+        std::printf("  %s: mkostemp in %s: %s\n", what, dir.c_str(), std::strerror(errno));
+        return false;
+    }
+    path = tpl.data();
+    size_t written = 0;
+    while (written < total) {
+        const ssize_t w = ::write(fd, file_buf.data() + written, total - written);
+        if (w <= 0) {
+            ::close(fd);
+            ::unlink(path.c_str());
+            std::printf("  %s: write failed\n", what);
+            return false;
+        }
+        written += (size_t)w;
+    }
+    void* map = ::mmap(nullptr, total, PROT_READ, MAP_SHARED, fd, 0);
+    ::close(fd);
+    if (map == MAP_FAILED) {
+        ::unlink(path.c_str());
+        std::printf("  %s: mmap failed\n", what);
+        return false;
+    }
+
+    const char* prev_env = std::getenv("RADIANCE_ENGRAM_ODIRECT");
+    std::string prev_val = prev_env ? prev_env : "";
+    const bool had_env = prev_env != nullptr;
+    ::setenv("RADIANCE_ENGRAM_ODIRECT", "1", 1);
+
+    const int fds_before = count_open_fds();
+    void* inst = nullptr;
+    RadParam init_p[2]{};
+    init_p[0].key = "n_embd"; init_p[0].kind = RAD_P_INT; init_p[0].ival = E;
+    init_p[1].key = "dtype";  init_p[1].kind = RAD_P_STR; init_p[1].sval = "bf16";
+    if (r->init(init_p, 2, 0, 2, &inst) != RAD_OK || !inst) {
+        ::munmap(map, total);
+        ::unlink(path.c_str());
+        if (had_env) ::setenv("RADIANCE_ENGRAM_ODIRECT", prev_val.c_str(), 1);
+        else ::unsetenv("RADIANCE_ENGRAM_ODIRECT");
+        std::printf("  %s: init failed\n", what);
+        return false;
+    }
+
+    /* Reference row decoder matching libref exactly. */
+    auto ref_val = [&](int64_t id, int64_t i) -> uint16_t {
+        if (id < 0 || id >= V) return 0u;
+        const uint8_t* crow = file_buf.data() + (size_t)(id * c_rb);
+        const uint8_t* srow = file_buf.data() + s_off + (size_t)(id * s_rb);
+        float v = 0.0f;
+        if (fp8) {
+            v = rad_fp8e4m3_to_f32(crow[i]);
+        } else {
+            const int u = (crow[i >> 1] >> ((i & 1) * 4)) & 15;
+            v = kNl[u];
+        }
+        const float sv = rad_load_f32(srow, sdt, i / G);
+        return rad_f32_to_bf16((v * sv) * 1.0f);
+    };
+
+    const int64_t n_calls = calls > 40 ? 40 : calls;
+    std::atomic<int64_t> bad{0}, failed{0};
+    std::barrier sync(2);
+
+    auto run_rank = [&](int rank) {
+        uint64_t rng = seed ^ 0x9e3779b97f4a7c15ull;
+        auto next_u64 = [&]() {
+            rng ^= rng >> 12; rng ^= rng << 25; rng ^= rng >> 27;
+            return rng * 2685821657736338717ull;
+        };
+        for (int64_t c = 0; c < n_calls; ++c) {
+            /* Alternate decode-sized (48), repeated-id, and prefill-sized (4352 > kOnDemandMaxRows)
+             * batches, and test both RAD_I32 (live step) and RAD_I64 (gather_ahead worker). */
+            const int64_t M = (c % 10 == 9) ? 4352 : 48;
+            const bool use_i64 = (c % 3 == 2);
+            std::vector<int32_t> ids32((size_t)M);
+            std::vector<int64_t> ids64((size_t)M);
+            for (int64_t m = 0; m < M; ++m) {
+                int64_t id;
+                if (m == 3) id = -1;                         /* pad below */
+                else if (m == 7) id = V + 5;                 /* pad above (with voff > 0) */
+                else if (m == 11 && M > 12) id = ids64[0];   /* duplicate id in same call */
+                else id = (int64_t)(next_u64() % (uint64_t)V);
+                ids32[(size_t)m] = (int32_t)id;
+                ids64[(size_t)m] = id;
+            }
+            std::vector<uint16_t> out((size_t)(M * E), 0xbeef);
+            RadTensor none{};
+            std::vector<RadTensor> ts = {
+                use_i64 ? tensor(ids64.data(), RAD_I64, {M}) : tensor(ids32.data(), RAD_I32, {M}),
+                tensor(map, cdt, {V, E}),
+                tensor((uint8_t*)map + s_off, sdt, {V, E / G}),
+                fp8 ? none : tensor(const_cast<float*>(kNl), RAD_F32, {16}),
+                tensor(out.data(), RAD_BF16, {M, E})
+            };
+            RadParam ps[6]{};
+            ps[0].key = "M";            ps[0].kind = RAD_P_INT; ps[0].ival = M;
+            ps[1].key = "n_embd";       ps[1].kind = RAD_P_INT; ps[1].ival = E;
+            ps[2].key = "n_vocab";      ps[2].kind = RAD_P_INT; ps[2].ival = V;
+            ps[3].key = "group";        ps[3].kind = RAD_P_INT; ps[3].ival = G;
+            ps[4].key = "dtype";        ps[4].kind = RAD_P_STR; ps[4].sval = "bf16";
+            ps[5].key = "vocab_offset"; ps[5].kind = RAD_P_INT; ps[5].ival = 0;
+            RadArgs a{};
+            a.t = ts.data(); a.n_t = (int)ts.size();
+            a.p = ps; a.n_p = 6;
+            a.rank = rank; a.world_size = 2;
+            a.instance = inst;
+            sync.arrive_and_wait();
+            if (r->launch(&a, nullptr) != RAD_OK) { ++failed; continue; }
+            for (int64_t m = 0; m < M; ++m) {
+                for (int64_t i = 0; i < E; ++i) {
+                    if (out[(size_t)(m * E + i)] != ref_val(ids64[(size_t)m], i)) {
+                        ++bad;
+                        break;
+                    }
+                }
+            }
+        }
+    };
+
+    std::thread t0(run_rank, 0), t1(run_rank, 1);
+    t0.join();
+    t1.join();
+
+    r->fini(inst);
+    ::munmap(map, total);
+    ::unlink(path.c_str());
+
+    /* Verify that a second init -> gather -> fini cycle does not leak O_DIRECT or ring fds. */
+    const int fds_after_first = count_open_fds();
+    {
+        std::string path2 = dir + "/rad-planes2-XXXXXX";
+        std::vector<char> tpl2(path2.begin(), path2.end());
+        tpl2.push_back('\0');
+        const int fd2 = ::mkostemp(tpl2.data(), O_CLOEXEC);
+        if (fd2 >= 0) {
+            path2 = tpl2.data();
+            size_t w2 = 0;
+            while (w2 < total) {
+                const ssize_t n = ::write(fd2, file_buf.data() + w2, total - w2);
+                if (n <= 0) break;
+                w2 += (size_t)n;
+            }
+            void* map2 = w2 == total ? ::mmap(nullptr, total, PROT_READ, MAP_SHARED, fd2, 0) : MAP_FAILED;
+            ::close(fd2);
+            if (map2 != MAP_FAILED) {
+                void* inst2 = nullptr;
+                if (r->init(init_p, 2, 0, 2, &inst2) == RAD_OK && inst2) {
+                    std::vector<int32_t> id1(48, 0);
+                    for (int i = 0; i < 48; ++i) id1[(size_t)i] = (i * 19) % (int)V;
+                    std::vector<uint16_t> out2((size_t)(48 * E), 0);
+                    RadTensor none{};
+                    std::vector<RadTensor> ts2 = {
+                        tensor(id1.data(), RAD_I32, {48}),
+                        tensor(map2, cdt, {V, E}),
+                        tensor((uint8_t*)map2 + s_off, sdt, {V, E / G}),
+                        fp8 ? none : tensor(const_cast<float*>(kNl), RAD_F32, {16}),
+                        tensor(out2.data(), RAD_BF16, {48, E})
+                    };
+                    RadParam ps2[6]{};
+                    ps2[0].key = "M";            ps2[0].kind = RAD_P_INT; ps2[0].ival = 48;
+                    ps2[1].key = "n_embd";       ps2[1].kind = RAD_P_INT; ps2[1].ival = E;
+                    ps2[2].key = "n_vocab";      ps2[2].kind = RAD_P_INT; ps2[2].ival = V;
+                    ps2[3].key = "group";        ps2[3].kind = RAD_P_INT; ps2[3].ival = G;
+                    ps2[4].key = "dtype";        ps2[4].kind = RAD_P_STR; ps2[4].sval = "bf16";
+                    ps2[5].key = "vocab_offset"; ps2[5].kind = RAD_P_INT; ps2[5].ival = 0;
+                    RadArgs a2{};
+                    a2.t = ts2.data(); a2.n_t = (int)ts2.size();
+                    a2.p = ps2; a2.n_p = 6;
+                    a2.rank = 0; a2.world_size = 2;
+                    a2.instance = inst2;
+                    if (r->launch(&a2, nullptr) != RAD_OK) ++failed;
+                    r->fini(inst2);
+                } else {
+                    ++failed;
+                }
+                ::munmap(map2, total);
+            } else {
+                ++failed;
+            }
+            ::unlink(path2.c_str());
+        } else {
+            ++failed;
+        }
+    }
+    if (had_env) ::setenv("RADIANCE_ENGRAM_ODIRECT", prev_val.c_str(), 1);
+    else ::unsetenv("RADIANCE_ENGRAM_ODIRECT");
+
+    const int fds_after = count_open_fds();
+    const bool fd_ok = fds_after_first < 0 || fds_after <= fds_after_first;
+    const bool pass = bad == 0 && failed == 0 && fd_ok;
+    std::printf("  %s in %s: %lld 2-rank calls, rows wrong %lld, failed %lld, fds %d -> %d (2nd %d) %s\n",
+                what, dir.c_str(), (long long)n_calls, (long long)bad, (long long)failed,
+                fds_before, fds_after_first, fds_after, pass ? "ok" : "FAIL");
+    if (!pass && verbose)
+        std::printf("    expected zero wrong/failed rows and stable fd count across reload\n");
+    return pass;
+}

@@ -427,22 +427,28 @@ static inline void rad_dflash_couple_walk(const int32_t* cand, const float* unar
     for (int64_t l = 0; l < steps; ++l) {
         RadMtpCoupleState* s = reinterpret_cast<RadMtpCoupleState*>(state + l * st_round);
         const int32_t* id = cand + l * ld_cand;
-        if ((d.mode & 0xFFu) == 1u) {
-            const float* un = unary + l * ld_unary;
-            const bool ok = pid >= 0 && pid < vocab;
-            for (int64_t r = 0; r < R; ++r)
-                a[r] = ok ? rad_dflash_bf2f(pred[(int64_t)pid * R + r]) *
-                                (hp ? rad_dflash_bf2f(hp[l * ld_hp + r]) : 1.0f)
-                          : 0.0f;
-            for (int c = 0; c < K; ++c) {
-                float acc = 0.0f;
-                if (id[c] >= 0 && id[c] < vocab)
-                    for (int j = 0; j < RAD_DFLASH_EDGE_PARTS; ++j)
-                        acc += rad_dflash_edge_part(a, succ + (int64_t)id[c] * R, R, j);
-                sc[c] = un[c] + acc;
-            }
+        const float* un = unary + l * ld_unary;
+        const bool ok = pid >= 0 && pid < vocab;
+        for (int64_t r = 0; r < R; ++r)
+            a[r] = ok ? rad_dflash_bf2f(pred[(int64_t)pid * R + r]) *
+                            (hp ? rad_dflash_bf2f(hp[l * ld_hp + r]) : 1.0f)
+                      : 0.0f;
+        for (int c = 0; c < K; ++c) {
+            float acc = 0.0f;
+            if (id[c] >= 0 && id[c] < vocab)
+                for (int j = 0; j < RAD_DFLASH_EDGE_PARTS; ++j)
+                    acc += rad_dflash_edge_part(a, succ + (int64_t)id[c] * R, R, j);
+            sc[c] = un[c] + acc;
         }
-        pid = rad_dflash_couple_step(sc, id, K, q_temp, d, card_ok, (int)l + 1, vocab, tokens[l],
+        int32_t fallback = id[0];
+        if ((d.mode & 0xFFu) != 1u) {
+            int best = 0;
+            float bv = -INFINITY;
+            for (int c = 0; c < K; ++c)
+                if (sc[c] > bv) { bv = sc[c]; best = c; }
+            fallback = id[best];
+        }
+        pid = rad_dflash_couple_step(sc, id, K, q_temp, d, card_ok, (int)l + 1, vocab, fallback,
                                      s);
         tokens[l] = pid;
     }

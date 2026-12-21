@@ -856,10 +856,15 @@ ROW_GGML("avx_embed_lookup_ggml", "embed_lookup_ggml", "vocab",
 ROWL("avx_embed_lookup", "embed_lookup", "vocab", "embedding gather",
      DT_FLOAT ", or a table of E4M3 / int8 codes with a scale plane, joined", L(embed_lookup),
      host_layout_embed),
-SIMPLE("avx_embed_lookup_planes", "embed_lookup_planes", "vocab",
-       "embedding gather from a table's affine planes in place: u4 codes through a 16-entry table "
-       "sixteen at a time at AVX-512, every other form element by element",
-       "i8 u8 i4 u4 fp8_e4m3 codes, any float scale and table, per operand", L(embed_lookup_planes)),
+{ "avx_embed_lookup_planes", "embed_lookup_planes", "vocab",
+  "embedding gather from a table's affine planes in place: u4+table (iq4_nl) and fp8_e4m3 "
+  "vectorised at AVX2/AVX-512, with optional O_DIRECT + io_uring dual-plane row cache",
+  SHAPE_ANY, "i8 u8 i4 u4 fp8_e4m3 codes, any float scale and table, per operand",
+  RAD_DOMAIN_HOST, 0,
+  nullptr, 0, nullptr, 0, nullptr,
+  /* init, fini, launch, scratch, layout, relayout, opd_shape, unrelayout, replaces */
+  avx_init_planes, avx_fini_ngram, L(embed_lookup_planes), nullptr, nullptr, nullptr, nullptr,
+  nullptr, nullptr },
 /* Its layout hook only validates: the table is read as stored and other encodings are refused
  * (avx_ngram.cpp). An E4M3 table into bf16 goes through the row cache; other dtype pairs take
  * the general gather. The init hook refuses, at declare, a process that cannot create the

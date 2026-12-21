@@ -421,7 +421,7 @@ struct WeightFootprint {
  * them so the budget and the planner count alike. */
 void weight_footprint(const Program& prog, WeightFootprint* out, TablePlacement embedding,
                       TablePlacement ngram, bool host_backend, bool container,
-                      bool file_relayout = true);
+                      bool file_relayout = true, int64_t shadow_slots = 0);
 
 /* The bytes --vision-tower-placement ram moves off one rank's card. With the embedding in RAM,
  * pin_embedding pins the towers' lookup tables first and pin_towers skips them, so they count

@@ -12,6 +12,7 @@
 #pragma once
 #include "../rad_core.h"
 
+#include <atomic>
 #include <condition_variable>
 #include <mutex>
 
@@ -19,7 +20,7 @@ namespace rad {
 
 class RankBarrier {
 public:
-    explicit RankBarrier(int n_ranks) : n_(n_ranks < 1 ? 1 : n_ranks), waiting_(0), gen_(0) {}
+    explicit RankBarrier(int n_ranks) : n_(n_ranks < 1 ? 1 : n_ranks) {}
 
     RankBarrier(const RankBarrier&) = delete;
     RankBarrier& operator=(const RankBarrier&) = delete;
@@ -36,9 +37,10 @@ private:
     std::mutex              m_;
     std::condition_variable cv_;
     int                     n_;
-    int                     waiting_;
-    uint64_t                gen_;
-    bool                    aborted_ = false;
+    std::atomic<int>        waiting_{0};
+    std::atomic<uint64_t>   gen_{0};
+    std::atomic<bool>       aborted_{false};
+    std::atomic<int>        parked_{0};
 };
 
 }  /* namespace rad */

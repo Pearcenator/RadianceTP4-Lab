@@ -204,7 +204,7 @@ static void resolve_sites(const Program& prog, std::vector<uint8_t>* host_ok,
  * before a Planner exists. Keep in step with those two; resolve_sites is shared. */
 void weight_footprint(const Program& prog, WeightFootprint* out, TablePlacement embedding,
                       TablePlacement ngram, bool host_backend, bool container,
-                      bool file_relayout) {
+                      bool file_relayout, int64_t shadow_slots) {
     if (!out) return;
     *out = WeightFootprint{};
 
@@ -305,10 +305,13 @@ void weight_footprint(const Program& prog, WeightFootprint* out, TablePlacement 
         if (mu.layer >= 0 && !mu.mapped) out->layer_unit_max = std::max(out->layer_unit_max, b);
         if (mu.expert >= 0 && mu.layer >= 0) out->routed = true;
     }
-    /* build_classes: one expert slab class a stride. */
+    /* build_classes: one expert slab class a stride. Honour --place-shadow-slots when set so
+     * low-shadow configs (e.g. 4 on TP2/TP4) do not reserve 32 slots of VRAM headroom. */
+    const int64_t sh = shadow_slots > 0
+                           ? std::min<int64_t>(shadow_slots, RAD_PLACE_SHADOW_SLOTS)
+                           : (int64_t)RAD_PLACE_SHADOW_SLOTS;
     for (int64_t s : expert_strides)
-        out->expert_spare += (int64_t)(RAD_PLACE_SHADOW_SLOTS + RAD_PLACE_STAGE_RING) * s +
-                             RAD_ALIGN_UNIT;
+        out->expert_spare += (sh + RAD_PLACE_STAGE_RING) * s + RAD_ALIGN_UNIT;
     for (const auto& le : layer_experts)
         out->expert_layer_max = std::max(out->expert_layer_max, le.second);
     out->ngram_host = out->ngram > 0 && ngram_host;
@@ -940,6 +943,35 @@ int Planner::assign_expert_tiered(Plan* p) {
             mu.movable = p->dynamic && mu.tier != Tier::SSD;
         }
 
+        /* On 3+ width mixed-rate MoE models (e.g. U1/U2/U3/U6), pin any 100%-VRAM-resident expert
+         * class (zero spilled units) as static VRAM weights before shadow sizing so it wastes no
+         * shadow slots and leaves the remaining two spilled classes eligible for ByteArena pooling.
+         * Classic 2-class mixes keep both classes movable so ByteArena can trade across them. */
+        if (p->dynamic) {
+            std::vector<int64_t> total_c(p->classes.size(), 0), spilled_c(p->classes.size(), 0);
+            for (const MoveUnit& mu : p->units) {
+                if (mu.slab_class < 0) continue;
+                const size_t c = (size_t)mu.slab_class;
+                if (p->classes[c].kind != 2) continue;
+                ++total_c[c];
+                if (mu.tier != Tier::VRAM) ++spilled_c[c];
+            }
+            int n_exp_classes = 0, n_spilled_classes = 0;
+            for (size_t c = 0; c < p->classes.size(); ++c) {
+                if (p->classes[c].kind != 2 || total_c[c] == 0) continue;
+                ++n_exp_classes;
+                if (spilled_c[c] > 0) ++n_spilled_classes;
+            }
+            if (n_exp_classes > 2 && n_spilled_classes == 2) {
+                for (MoveUnit& mu : p->units) {
+                    if (mu.slab_class < 0) continue;
+                    const size_t c = (size_t)mu.slab_class;
+                    if (p->classes[c].kind == 2 && spilled_c[c] == 0 && mu.tier == Tier::VRAM)
+                        mu.movable = false;
+                }
+            }
+        }
+
         /* Copyless-resident model (--copyless-residents): a resident's host copy is funded out of
          * the pool room left after every expert has its placed tier. Funding it while the fill
          * was still running took the slot a later expert needed: on a plan with little pool
@@ -1174,23 +1206,30 @@ void Planner::finish(const Program& prog, Plan* p) {
         if (slots > 0) p->slab_overhead += RAD_ALIGN_UNIT;   /* the slab's tail pad */
     }
 
-    /* Two-frontier mixed-width expert pool: engage under dynamic expert_tiered whenever a
-     * routed expert kind splits into exactly two size classes with n_stage == 0, at least one
-     * expert is offloaded, and all experts fit in VRAM+RAM (file_stage_vram == 0). Uniform
-     * single-class models, 3+ width mixes, and SSD-spilling plans keep sc.pooled == false. */
+    /* Two-frontier mixed-width expert pool: engage under dynamic expert_tiered whenever the
+     * movable routed expert classes split into exactly two size classes with n_stage == 0, at
+     * least one expert is offloaded, and all experts fit in VRAM+RAM (file_stage_vram == 0).
+     * 100%-resident classes pinned static above (has_movable == false) stay outside the arena
+     * with zero shadow overhead. */
+    std::vector<bool> has_movable(p->classes.size(), false);
+    for (const MoveUnit& mu : p->units)
+        if (mu.movable && mu.slab_class >= 0 && (size_t)mu.slab_class < has_movable.size())
+            has_movable[(size_t)mu.slab_class] = true;
     for (SlabClass& sc : p->classes) sc.pooled = false;
     if (p->strategy == Strategy::ExpertTiered && p->dynamic && p->file_stage_vram == 0) {
         int n_expert_classes = 0;
         bool stage_ok = true;
         bool any_offloaded = false;
-        for (const SlabClass& sc : p->classes) {
-            if (sc.kind != 2) continue;
+        for (size_t c = 0; c < p->classes.size(); ++c) {
+            const SlabClass& sc = p->classes[c];
+            if (sc.kind != 2 || !has_movable[c]) continue;
             ++n_expert_classes;
             if (sc.n_stage > 0) stage_ok = false;
             if (sc.n_slots < sc.n_units) any_offloaded = true;
         }
         if (n_expert_classes == 2 && stage_ok && any_offloaded) {
-            for (SlabClass& sc : p->classes) sc.pooled = (sc.kind == 2);
+            for (size_t c = 0; c < p->classes.size(); ++c)
+                p->classes[c].pooled = (p->classes[c].kind == 2 && has_movable[c]);
         }
     }
 

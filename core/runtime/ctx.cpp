@@ -46,6 +46,12 @@ int Ctx::init(const CtxDesc& d) {
         const char* v = std::getenv("RADIANCE_DS41_ENGRAM_GATHER_AHEAD");
         return !v || !*v || std::strcmp(v, "0") != 0;
     }();
+    /* Opt-in O_DIRECT + io_uring dual-plane Engram gather (libavx embed_lookup_planes): when on,
+     * skip page-cache madvise(MADV_WILLNEED) on embed_lookup_planes while keeping gather_ahead. */
+    engram_odirect_on_ = [] {
+        const char* v = std::getenv("RADIANCE_ENGRAM_ODIRECT");
+        return v && *v && std::strcmp(v, "0") != 0;
+    }();
 
     /* The rank owns one device. Set it here so allocation lands on the right card, and again from
      * the rank thread in bind_thread() because the backend's current device is thread-local. */

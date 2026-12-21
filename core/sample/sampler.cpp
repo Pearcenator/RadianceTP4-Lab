@@ -7,11 +7,37 @@
 #include "../util/simd.h"
 
 #include <algorithm>
+#include <cerrno>
 #include <chrono>
+#include <climits>
 #include <cmath>
+#include <cstdlib>
 #include <cstring>
 
 namespace rad {
+
+/* Optional phase-aware token suppression inside <think>...</think> (e.g., NOWAIT reflection
+ * tokens). Configured once via RADIANCE_THINK_SUPPRESS_IDS="id1,id2,..."; zero overhead when
+ * unset or outside thinking spans. */
+static const std::vector<int32_t>& think_suppress_ids() {
+    static const std::vector<int32_t> ids = []() {
+        std::vector<int32_t> out;
+        const char* s = std::getenv("RADIANCE_THINK_SUPPRESS_IDS");
+        if (!s || !*s) return out;
+        while (*s) {
+            while (*s == ',' || *s == ' ') ++s;
+            if (!*s) break;
+            char* end = nullptr;
+            errno = 0;
+            const long v = std::strtol(s, &end, 10);
+            if (end != s && errno != ERANGE && v >= 0 && v <= INT32_MAX)
+                out.push_back((int32_t)v);
+            s = (end && end != s) ? end : s + 1;
+        }
+        return out;
+    }();
+    return ids;
+}
 
 /* ================================================================== grammar triggers
  *
@@ -611,7 +637,8 @@ int Sampler::check_request(const SamplingParams& sp, std::string* why) const {
     if (!missing) missing = need(dry_on(sp), op_dry_, "sample_dry");
     if (!missing) missing = need(ngram_ban_on(sp), op_ngram_ban_, "sample_ngram_ban");
     if (!missing) missing = need(!sp.grammar.empty() || sp.thinking_min_tokens > 0 ||
-                                 sp.thinking_budget >= 0 || !sp.suppress_tokens.empty(),
+                                 sp.thinking_budget >= 0 || !sp.suppress_tokens.empty() ||
+                                 (!think_suppress_ids().empty() && sp.reasoning.known()),
                                  op_mask_, "sample_mask");
     if (!missing) missing = need(penalties_on(sp), op_penalties_, "sample_penalties");
     if (missing) {
@@ -858,7 +885,9 @@ int Sampler::build_step(const std::vector<Request*>& reqs, int64_t step) {
 
         /* The reasoning budget is walked over the window like the grammar: position k is
          * judged by the committed reply plus drafts 0..k-1. */
-        const bool bounded = st && (sp.thinking_min_tokens > 0 || sp.thinking_budget >= 0) &&
+        const bool bounded = st &&
+                             (sp.thinking_min_tokens > 0 || sp.thinking_budget >= 0 ||
+                              !think_suppress_ids().empty()) &&
                              sp.reasoning.known();
         ReasoningCount think;
         if (bounded) {
@@ -1148,6 +1177,7 @@ int Sampler::build_step(const std::vector<Request*>& reqs, int64_t step) {
 
             if (bounded && think.inside()) {
                 if (think.body < sp.thinking_min_tokens) {
+                    if (!think_suppress_ids().empty()) suppress(p, row, think_suppress_ids());
                     if (sp.reasoning.n_close <= 1) {
                         suppress_token(p, row, sp.reasoning.close);
                     } else if (think.close_pos + 1 == sp.reasoning.n_close) {
@@ -1157,6 +1187,8 @@ int Sampler::build_step(const std::vector<Request*>& reqs, int64_t step) {
                     }
                 } else if (sp.thinking_budget >= 0 && think.body >= sp.thinking_budget) {
                     force_close(p, row, think.next_close(sp.reasoning));
+                } else if (!think_suppress_ids().empty()) {
+                    suppress(p, row, think_suppress_ids());
                 }
             }
             if (!sp.suppress_tokens.empty()) suppress(p, row, sp.suppress_tokens);
@@ -1429,7 +1461,6 @@ int Sampler::run(RadCtx* c, rad_buf logits, rad_buf out_tokens) {
     // choice from the same staged request metadata on every rank. Keep the
     // full planes for unrestricted top-k, extra filters and logprob readback.
     bool compact = short_.ids && n_seq_ <= ShortCandidates::rows && cur_stage_ == params_stage_ &&
-                   any_couple_ && couple_build_.rows == n_seq_ - 1 && couple_build_.seqs.size() == 1 &&
                    !any_greedy && !any_mask && !any_penalty && !any_dry && !any_ngram &&
                    !any_minp && !any_typ && !any_xtc && !late && lp_rows_.empty();
     for (int64_t i = 0; compact && i < n_seq_; ++i) {
@@ -1445,10 +1476,12 @@ int Sampler::run(RadCtx* c, rad_buf logits, rad_buf out_tokens) {
         RAD_TRY(issue(f.merge, { all, o_params, ci, cv }));
         if (any_topp) RAD_TRY(issue(f.topp, { ci, cv, o_params }));
         RAD_TRY(issue(f.pick, { ci, cv, o_params, o_tok }));
-        RAD_TRY(issue(f.verify, { ci, cv, o_params, opd_rows(buf_couple_, n_seq_), o_tok,
-                                  opd_rows(buf_trav_, n_seq_) }));
+        if (any_couple_) {
+            RAD_TRY(issue(f.verify, { ci, cv, o_params, opd_rows(buf_couple_, n_seq_), o_tok,
+                                      opd_rows(buf_trav_, n_seq_) }));
+            couple_issued_step_ = couple_build_.step;
+        }
         short_.issued = true;
-        couple_issued_step_ = couple_build_.step;
         return RAD_OK;
     }
 

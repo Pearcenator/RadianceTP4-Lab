@@ -56,6 +56,7 @@
 #include <thread>
 
 namespace rad {
+namespace ds41vision { class Cache; }
 
 /* While on, the sweeps' pinned staging is kept for the next sweep, for a process that restores
  * models again and again; off frees what is kept. `sweep_buffers_trim` drops what is currently
@@ -745,6 +746,7 @@ private:
 
     /* One scheduler for every rank: one decision per step, one batch, shared by pointer. */
     Scheduler                     sched_;
+    std::shared_ptr<ds41vision::Cache> vision_cache_;  // owned by this model, used by the step thread
     std::unique_ptr<IKVManager>   kv_iface_;
     std::unique_ptr<IPrefixCache> pc_iface_;
 
@@ -914,6 +916,8 @@ private:
     void stage_think_exit_rows(const StepPlan& plan, const StepOut& so);
     int  issue_think_exit_rows(Rank& r);
     bool think_exit_needs_pid() const;
+    struct TgatePidRow { int32_t slot; uint64_t id; bool use_control_vector; bool is_prefill; };
+    std::vector<TgatePidRow> tgate_pid_rows_;
     int  tgate_pid_probe_issue(const RadBatch* b, const StepOut& so);
     void tgate_pid_probe_take(const StepPlan& plan, const StepOut& so);
     int  collect_scored_rows();
@@ -1094,6 +1098,12 @@ private:
     RadMtpCoupleState* depth_rb_ = nullptr;             /* pinned [rounds, couple_rows_] */
     std::vector<DraftDepthRow> depth_row_;
     std::vector<int32_t>       depth_of_;
+    /* RADIANCE_DS41_DEPTH_NOSYNC=1: lock-free adaptive block cut on coupled block drafters.
+     * Uses each sequence's EMA of the prior completed step's confidence cut (updated in
+     * finish_block_drafter after couple_readback_ has already landed) so issue_ahead never blocks
+     * on rad_event_sync(depth_ev_[0]). */
+    bool                       depth_nosync_ = false;
+    std::unordered_map<uint64_t, double> depth_ema_;
     /* --draft-depth-lawless N on a coupled block drafter: issue_block_drafter cuts each row's
      * verify with draft_depth_block_cut (a row with no law verifies N drafts). 0: off, verify all
      * drafts the block produced. */

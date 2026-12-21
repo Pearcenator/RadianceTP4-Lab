@@ -4293,7 +4293,7 @@ extern "C" int r4d_rad_dsa_index_store(const RadArgs* a, RadStream s) {
     const unsigned gx_u = (unsigned)gx;
     const unsigned blk_thr = (M <= 4) ? (unsigned)(M * 32) : 128u;
     const unsigned blk_w = blk_thr / 32u;
-    const bool chain = r4d_geti_or(a, "chain", 0) != 0 && gx * (long)blk_w <= 384 && gx <= 128;
+    const bool chain = r4d_geti_or(a, "chain", 0) != 0 && r4d_chain_rows_ok(M);
     const unsigned gx_launch = (chain || M <= 4) ? gx_u : r4d_cliff_rows(gx_u, 1u, blk_w);
 
     if (!fused) {
@@ -4695,7 +4695,7 @@ static int token_score_impl(const RadArgs* a, RadStream s, bool packed) {
         const int kiter  = (int)std::min<long>(kP4Iter, std::max(1L, (nt + want - 1) / want));
         const unsigned gx = (unsigned)((nt + kiter - 1) / kiter);
         const unsigned gy_u = (unsigned)gy;
-        const bool chain_p4 = r4d_geti_or(a, "chain", 0) != 0 && (long)gx * gy * 4 <= 384 && (long)gx * gy <= 128;
+        const bool chain_p4 = r4d_geti_or(a, "chain", 0) != 0 && r4d_chain_rows_ok(rows);
         const unsigned gy_launch = chain_p4
             ? gy_u
             : r4d_cliff_rows(gy_u, gx, (uint32_t)(kP4Threads / 32));
@@ -5374,7 +5374,7 @@ static int token_select_impl(const RadArgs* a, RadStream s, bool batched) {
     if ((long)cap > sc_lim) cap = (int)sc_lim;
 
     /* The chained form at decode and verify heights. */
-    const bool chain = r4d_geti_or(a, "chain", 0) != 0 && M * (kSelThreads / 32) <= 384 && M <= 128;
+    const bool chain = r4d_geti_or(a, "chain", 0) != 0 && r4d_chain_rows_ok(M);
 
     /* NemoChonk with scratch: the row over many blocks; without, the single-block kernel */
     if (batched && scores && sel_split(M, (long)bt->shape[1], bs, win) && a->scratch &&

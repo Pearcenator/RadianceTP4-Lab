@@ -1809,6 +1809,7 @@ int Mover::issue(const Swap& s, HeatEngine* heat) {
         }
     }
 
+    bool slab_starved = false;
     auto one = [&](int32_t unit, bool promote) -> bool {
         if (unit < 0) return false;
         UnitState& us = unit_[(size_t)unit];
@@ -1854,6 +1855,7 @@ int Mover::issue(const Swap& s, HeatEngine* heat) {
              * expert_tiered's shadow-slot semantics, and spill into covered lent strips. */
             const int64_t slot = slab_take(cp, true, true);
             if (slot < 0) {
+                slab_starved = true;
                 ++stats_.starved_slab;
                 /* The slots kept free were too few for this step's swaps: all of them, for a
                  * while (balance). */
@@ -1891,7 +1893,7 @@ int Mover::issue(const Swap& s, HeatEngine* heat) {
     };
 
     const bool up = one(eff.promote, true);
-    const bool down = one(eff.demote, false);
+    const bool down = (eff.promote >= 0 && !up && !slab_starved) ? false : one(eff.demote, false);
     /* A half-issued swap is legal: the halves supply each other, so the missing one goes out on
      * a later dispatch. A unit no move will publish must not stay busy, or the heat engine would
      * never consider it again, with no counter showing why. */

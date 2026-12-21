@@ -775,7 +775,7 @@ struct MoeQ {
     std::vector<rad_weight> ct_parts;
     /* Both bf16 and GGUF-block experts read the bf16 activation, whole on their rank. */
     bool act_bf16() const { return c.expert_bf16 || c.expert_ggml; }
-    bool calib_bf16() const { return act_bf16() || c.expert_mx != 0; }
+    bool calib_bf16() const { return act_bf16() || c.expert_mx != 0 || (a8 && w.h.x && w.eff.x); }
 
     int  declare(RadBuilder* b, Names& nm, const Geom& geom, int l,
                  const Wire& wire, const Src& src, bool fold = false, bool add_out = true,
@@ -1272,13 +1272,8 @@ inline int MoeQ::declare(RadBuilder* b, Names& nm, const Geom& geom, int l,
                                 "there\n", l, groups.size());
                 return RAD_E_UNSUPPORTED;
             }
-            if (c.calib) {
-                fprintf(stderr, "radiance: calibrate the bf16 container: layer %d of this one keeps "
-                                "its experts at %zu rates, and the tap names its files by expert "
-                                "while the counts are numbered by the architecture's order\n",
-                        l, groups.size());
-                return RAD_E_INVAL;
-            }
+            /* Multi-rate layers under an architecture-owned order name per-expert calibration files
+             * through Config::expert_ids (gid(e)), so calibration is exact here too. */
             for (const std::vector<int64_t>& g : groups)
                 if (g.back() - g.front() + 1 != (int64_t)g.size()) {
                     std::string who;
@@ -1326,12 +1321,8 @@ inline int MoeQ::declare(RadBuilder* b, Names& nm, const Geom& geom, int l,
                     l, groups.size());
             return RAD_E_UNSUPPORTED;
         }
-        if (c.calib) {
-            fprintf(stderr, "radiance: calibrate the bf16 container: layer %d of this one keeps its "
-                            "experts at %zu rates, and the tap names its files by expert while the "
-                            "counts would be numbered by rate\n", l, groups.size());
-            return RAD_E_INVAL;
-        }
+        /* Multi-rate relabel populates label_ids -> Config::expert_ids, which gid(e) and
+         * CalibExperts::write use so per-expert calibration files still carry checkpoint IDs. */
         const std::vector<Serve> was_gu(srv_gu), was_dn(srv_dn);
         int64_t t = 0;
         for (const std::vector<int64_t>& g : groups)
@@ -1704,8 +1695,8 @@ inline int MoeQ::declare(RadBuilder* b, Names& nm, const Geom& geom, int l,
             const bool down_supported =
                 down_codebook_fp8 ? (w.eff.q && w.eff.s && kMoeFmts[f1].served)
                                   : kMoeFmts[f1].served8 != nullptr;
-            if (!pair || !c.expert_rot || !kMoeFmts[f0].served8 || !down_supported || c.calib ||
-                clamp_codebook) {
+            if (!pair || !c.expert_rot || !kMoeFmts[f0].served8 || !down_supported ||
+                (c.calib && !calib_bf16()) || clamp_codebook) {
                 fprintf(stderr, "radiance: layer %d: int8 activations meet rotated experts (int8, "
                                 "four-bit, or the codebook at E4M3 scales a 64 or 32 of K) through "
                                 "rotated codes at one scale a 128 of K, outside calibration; these "
@@ -2058,7 +2049,7 @@ inline int MoeQ::declare(RadBuilder* b, Names& nm, const Geom& geom, int l,
     /* The down projection's input can be rotated in place: `w.eff` is read only by the down GEMM,
      * which takes the codes alone (no bf16 product is written), so the gated quantiser resolves to
      * the rotated op at no extra launch. */
-    gq_exp.fuse_clamped = c.swiglu_quant != 0;
+    gq_exp.fuse_clamped = c.swiglu_quant != 0 && !(c.calib && calib_bf16());
     /* Gate_up and down are separate GEMMs. A trellis gate uses int8 input while a codebook (W5NL,
      * W6NL) down reads rotated E4M3: select the latter pair only for the gated intermediate. */
     ActQ down_eff = w.eff;
@@ -2294,9 +2285,9 @@ inline int MoeQ::declare(RadBuilder* b, Names& nm, const Geom& geom, int l,
                            RAD_BUF_PERSIST);
         b_gram_dn = decl_b(b, nm.f("blk.%d.gram_dn", l), RAD_F32, {c.n_ff_exp, c.n_ff_exp},
                            RAD_BUF_PERSIST);
-        /* bf16 experts read the model's activation and the tap sums that; quantised ones read
-         * codes, rotated when the plane is; the files record which. */
-        gram_domain = rot ? (uint32_t)RAD_SCALE_GROUP : 0u;
+        /* bf16 experts (and BF16-tapped MXFP4/i8a8h calibration) read the unrotated bf16 activation
+         * (domain 0); FP8-tapped quantised experts read their codes, rotated when the plane is. */
+        gram_domain = calib_bf16() ? 0u : (rot ? (uint32_t)RAD_SCALE_GROUP : 0u);
         if (calib_bf16()) {
             op_gram_gu = rw(b, RAD_OP(b, "gram_accum",
                                RAD_PARAMS(RAD_RANGE("M", 1, c.rows), RAD_INT("n", g.n_embd),
@@ -2440,7 +2431,9 @@ inline int MoeQ::declare(RadBuilder* b, Names& nm, const Geom& geom, int l,
         gq_sh.silu_only = c.shared_situ;
         if ((c.situ || c.shared_situ) && c.situ_gate_cap > 0) gq_sh.situ_beta = c.situ_gate_cap;
         if ((c.situ || c.shared_situ) && c.situ_up_cap > 0) gq_sh.situ_linear_beta = c.situ_up_cap;
-        RAD_ARCH_TRY(gq_sh.declare(b, g, w.sgu, w.sff, c.n_ff_shared, sact, c.rows,
+        Geom gsh = g;
+        if (w.sff.q8_fed && sh_down.probed_i8) gsh.w_bf16 = false;
+        RAD_ARCH_TRY(gq_sh.declare(b, gsh, w.sgu, w.sff, c.n_ff_shared, sact, c.rows,
                                    sh_down.reads_x && !(w.sff.q8_fed && sh_down.probed_i8),
                                    false, sh_limit, c.swiglu_step != 0));
         /* An IQR gate_up between the rotated int8 trunk's fed pairs folds SwiGLU and the rotating
@@ -3061,16 +3054,16 @@ inline void MoeQ::pass(RadCtx* c_, int64_t T, int64_t r0, int64_t rows, bool own
             const bool ce = !op_gram_dne ||
                             (!calib_dne_failed &&
                              calib_dne.write(dir, gram_dn_stem, c.expert_base, gram_domain,
-                                             rad_rank(c_)));
+                                             rad_rank(c_), c.expert_ids));
             /* Written: the host sums are done with (a layer's can be gigabytes). */
             calib_dne.acc = {};
             calib_dne.rows = {};
             if (calib_rows_cap() > 0 && !calib_rows_write(dir, rad_rank(c_)))
                 std::fprintf(stderr, "radiance: layer %d's calibration rows were not all written\n", layer);
             calib_done = true;
-            if (layer == 0)
-                std::fprintf(stderr, "radiance: calibration wrote layer Hessians after %lld "
-                                     "tokens to %s%s\n", calib_rows, dir,
+            if (layer == 0 || layer == 40)
+                std::fprintf(stderr, "radiance: calibration wrote layer %d Hessians after %lld "
+                                     "tokens to %s%s\n", layer, calib_rows, dir,
                              (a && bb && ce) ? "" : ", with errors");
         }
     }
@@ -3229,9 +3222,9 @@ inline bool MoeQ::calib_rows_write(const char* dir, int rank) const {
         ok = rows_dn.write(dir, gram_dn_stem, rank, gram_domain) && ok;
         for (size_t e = 0; e < rows_e_dn.size(); ++e) {
             char what[256];
-            std::snprintf(what, sizeof what, "%s.%lld", gram_dn_stem, (long long)(c.expert_base + (int64_t)e));
+            std::snprintf(what, sizeof what, "%s.%lld", gram_dn_stem, gid((int64_t)e));
             ok = rows_e_dn[e].write(dir, what, rank, gram_domain) && ok;
-            std::snprintf(what, sizeof what, "%s.%lld", gram_gu_stem, (long long)(c.expert_base + (int64_t)e));
+            std::snprintf(what, sizeof what, "%s.%lld", gram_gu_stem, gid((int64_t)e));
             ok = rows_e_gu[e].write(dir, what, rank, gram_domain) && ok;
         }
     }

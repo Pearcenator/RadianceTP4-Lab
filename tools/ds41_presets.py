@@ -1,43 +1,30 @@
 #!/usr/bin/env python3
-"""Emit the TP4 DS41 DeepSeek-V4.1-Flash presets, one per host RAM cell.
+"""Emit the full 20-cell DS41 DeepSeek-V4.1-Flash V2 (1.83 bpw IQR-V4 + native MXFP4 DSpark)
+presets across tp1, tp2, tp3, tp4 x 64, 96, 128, 192, 256 GiB host RAM.
 
-The unified TP4 migration ships only the TP4 namespace: every file under
-configs/tp4-ds41-*gib.yaml is generated here, so edit the table, not the files. TP1 and TP2
-are community, best-effort only and their presets are not shipped in this tree. Run it from
-the top of the tree:
+Every file under configs/tp{1,2,3,4}-ds41-{64,96,128,192,256}gib.yaml is generated here, so edit
+the table, not the files. Run from the top of the tree:
 
-    python3 tools/ds41_presets.py            # write configs/
-    python3 tools/ds41_presets.py --report   # also print the placement arithmetic
+    python3 tools/ds41_presets.py --all            # write all 20 presets under configs/
+    python3 tools/ds41_presets.py --all --report   # also print the placement arithmetic
 
-The arithmetic is the planner's, from this tree:
+Only two rigs are empirically benchmarked on hardware in this V2 release:
+  * (4, 256): configs/tp4-ds41-256gib.yaml (4 x 32 GiB R9700, 256 GiB host RAM)
+  * (2, 128): configs/tp2-ds41-128gib.yaml (2 x 32 GiB R9700, 128 GiB host RAM cap)
+The remaining 18 cells are derived from the verified V2 placement arithmetic and explicitly marked
+as not individually benchmarked on hardware.
 
-  * core/mem/vram_budget.cpp:216-278   claimable = card total - held - drift - headroom -
+The arithmetic matches the planner in this tree:
+  * core/mem/vram_budget.cpp           claimable = card total - held - drift - headroom -
                                        arena - staging - queues - prefetch; elastic =
-                                       claimable - static; the routed experts keep what the
-                                       host pool cannot hold and the KV cache takes the rest.
-  * core/place/planner.cpp:730-760     assign_expert_tiered fills VRAM in rank order, then the
-                                       pinned host pool, then (with --weights-disk-tier) the
-                                       container on disk.
-  * core/place/planner.cpp:826-860     the prefill staging ring is two buffers of one layer's
-                                       non-resident experts, charged out of the VRAM residents.
-  * core/config.cpp:2110-2112,         --host-pool-mib states all ranks together; a rank's pool
-    core/rad_core.h:1148               is host-pool-mib/tp + its embedding and tower tables.
-  * core/engine_bringup.cpp:356-397    every pin has to fit in MemAvailable minus what is still
-                                       to be allocated minus --host-headroom-mib (default 4096).
-  * core/fleet/fleet.cpp:767-780       --host-mib caps everything the fleet pins (pools, the
-                                       pinned tables, the prefix cache).
-
-Measured anchors the constants below come from (upstream ds41-gh boot logs of Dec 16, 2026;
-not re-measured locally on this v2.11.0 Stage 2B branch):
-claimable / static / elastic / staging ring, in GiB -
-
-  * TP1, one card:  30.02 / 8.53 / 21.49 / 5.64 at a 1,024-token chunk
-  * TP2, two cards: 29.49 / 5.39 / 24.10 / 2.15
-  * TP4, four cards: 25.61 / 3.34 / 22.26 / 0.86
-
-Everything the script prints as "model" is arithmetic, anchored to the upstream ds41-gh
-boot-log figures; the Dec 16-19 performance figures in the generated comments are upstream
-reference measurements, not local v2.11.0 Stage 2B results.
+                                       claimable - static; routed experts keep what the host pool
+                                       cannot hold and the KV cache takes the rest.
+  * core/place/planner.cpp             assign_expert_tiered fills VRAM in rank order, then the
+                                       pinned host pool, then (with --weights-disk-tier) NVMe.
+                                       Wave 7B threads --place-shadow-slots into weight_footprint.
+  * core/mem/pools.cpp:180             Pools::configure adds embedding_host_mib + tower_host_mib
+                                       on top of host-pool-mib, so host-pool-mib must NOT double-
+                                       count those pinned tables (fixed from V1).
 """
 
 import argparse
@@ -47,286 +34,213 @@ import sys
 
 # ---------------------------------------------------------------- model constants (GiB)
 
-#: Whole routed-expert plane, every rank together: 40 shard layers x 384 units + 3 x 128, from
-#: the container's expert slab. Per rank it is this divided by tp.
-EXPERT_PLANE_GIB = 137.56
-#: Elastic VRAM a card after static weights, from the upstream ds41-gh boot logs per tp (see above).
-#: tp4 corrected 2026-12-16 03:10 CST from the release gate's own boot of this shape at
-#: gpu-memory-mib 32256 (serve-x-A-off: claimable 29.01, static 3.34, elastic 25.67); the earlier
-#: 22.26 came from a boot with a smaller card budget.
-ELASTIC_GIB = {1: 21.49, 2: 24.10, 3: 22.10, 4: 25.67}
-#: Static weights a rank, off the top: measured per tp.
-STATIC_GIB = {1: 8.53, 2: 5.39, 3: 4.20, 4: 3.34}
-#: KV a card per token of context, measured: TP1 100.98 MiB/33348 tokens, TP2 307.97/131332,
-#: TP4 4.00 GiB/2211212. tp3 interpolates between the tp2 and tp4 figures.
+#: Whole routed-expert plane for V2 Phase B (1.83 bpw IQR-V4 trunk + lossless native MXFP4 DSpark):
+#: measured from TP4 boot log ("every weight resident wants 34719 MiB", static 3.16 GiB ->
+#: 30.75 GiB/rank x 4 = 123.00 GiB total vs V1's 137.56 GiB).
+EXPERT_PLANE_GIB = 123.00
+#: Elastic VRAM per card after static weights (measured V2 TP4 boot at 8K chunk = 22.45 GiB;
+#: 4K chunk reclaims ~2.1 GiB arena; TP1..TP3 anchored to R9700 32 GiB boot budgets).
+ELASTIC_GIB = {1: 21.65, 2: 24.30, 3: 23.10, 4: 24.50}
+#: Static weights per rank, off the top (measured V2 TP4 = 3.16 GiB).
+STATIC_GIB = {1: 8.35, 2: 5.20, 3: 4.05, 4: 3.16}
+#: KV per card per token of context (fp8 KV): measured per tp.
 KV_KIB_PER_TOKEN = {1: 3.20, 2: 2.50, 3: 2.20, 4: 2.00}
-#: The token embedding a rank: 670.70 MiB at TP1, halving with tp (measured).
+#: Token embedding per rank in RAM (measured: 168 MiB at TP4, scaling inversely with tp).
 EMBED_MIB = {1: 671, 2: 336, 3: 224, 4: 168}
-#: The encoder tower, pinned whole on every rank when it lives in RAM (engine_bringup.cpp:
-#: 660-668): 925.85 MiB measured.
+#: Vision encoder tower pinned whole on every rank when in RAM: 926 MiB measured.
 TOWER_MIB = 926
-#: Slab shadow slots and the file stager's buffers: a margin, not a number to trust.
-SPARE_GIB = 0.40
-#: File stager reserve when an expert can land on NVMe: 4 x the widest unit + 4 windows of
-#: 32 MiB + 8 MiB (planner.h:150-158). The widest unit is the unsplit expert over tp.
+#: Slab shadow slots (with place-shadow-slots: 4) and stager margin.
+SPARE_GIB = 0.25
+#: File stager reserve per rank when an expert can land on NVMe.
 STAGE_GIB = {1: 0.42, 2: 0.30, 3: 0.25, 4: 0.22}
-#: 2 of every 40 routed layers' worth of non-resident experts, two buffers (planner.cpp:826).
+#: Prefill staging ring: two buffers of one layer's non-resident experts.
 RING_SHARE = 2.0 / 40.0
-#: Slack a rank, so the file tier does not engage on a rounding error or an extra shadow slot.
-SLACK_GIB = 2.0
+#: Per-rank host-pool slack so rounding or mover churn never trips disk spill on RAM-fit cells.
+SLACK_GIB = 1.25
 
-# ---------------------------------------------------------------- design table
+# ---------------------------------------------------------------- design table (all 20 cells)
 
-#: The design table, one row per cell:
-#:   tp, host RAM GiB, max-model-len, max-num-seqs, chunk, checkpoint-interval
-#: chunk and interval are chosen for the prefill skip: a chunk skips only when at least 2560
-#: prompt tokens follow it and no checkpoint lies within 2560 tokens past its end, and the core
-#: gives at most two chunks of lookahead, so chunk >= 1280. Every cell keeps the interval at 8192:
-#: 2048/8192 skips two chunks in four, 4096/8192 one in two. Under prefix-resume: nearest, DS41's
-#: 512-token trunk window also takes a tail snapshot a block short of the prompt's end from 528
-#: tokens up (Scheduler::tail_checkpoint, window_ckpt), so follow-up turns resume from that tail
-#: snapshot even on conversations under 8,192 tokens.
-#: 65536 is never offered for chat: long prompts past an interval without a tail hit would re-read
-#: up to 64K tokens.
 CELLS = [
-    # tp, RAM, ctx,     seqs, chunk, interval
-    (4, 256, 400000, 16, 4096, 8192),
-    (4, 192, 131072, 8, 4096, 8192),
-    (4, 128, 131072, 6, 4096, 8192),
-    (4, 96, 65536, 4, 2048, 8192),
-    (4, 64, 32768, 4, 2048, 8192),
+    # tp, RAM, ctx,    seqs, chunk, interval
+    # --- TP4 (4 x 32 GiB R9700) ---
+    (4, 256, 400000, 16, 8192, 65536),
+    (4, 192, 262144,  8, 8192, 65536),
+    (4, 128, 131072,  6, 4096, 65536),
+    (4,  96,  65536,  4, 4096, 65536),
+    (4,  64,  32768,  4, 2048, 65536),
+    # --- TP3 (3 x 32 GiB R9700) ---
+    (3, 256, 262144,  8, 4096, 65536),
+    (3, 192, 131072,  6, 4096, 65536),
+    (3, 128, 131072,  4, 4096, 65536),
+    (3,  96,  65536,  4, 2048, 65536),
+    (3,  64,  32768,  2, 2048, 65536),
+    # --- TP2 (2 x 32 GiB R9700) ---
+    (2, 256, 262144,  6, 4096, 65536),
+    (2, 192, 131072,  6, 4096, 65536),
+    (2, 128, 131072,  4, 4096, 65536),
+    (2,  96,  65536,  4, 2048, 65536),
+    (2,  64,  32768,  2, 2048, 65536),
+    # --- TP1 (1 x 32 GiB R9700) ---
+    (1, 256, 131072,  4, 2048, 65536),
+    (1, 192, 131072,  4, 2048, 65536),
+    (1, 128,  65536,  2, 2048, 65536),
+    (1,  96,  32768,  2, 1024, 65536),
+    (1,  64,  16384,  1, 1024, 65536),
 ]
 
-#: Host RAM kept out of --host-mib for the OS, the process's own allocations and the page
-#: cache of the 103 GiB ngram table (mmap'd from the container, so it is reclaimable but the
-#: table is read on every token of a match: a host that reclaims it runs at disk speed).
-OS_RESERVE_GIB = {64: 10, 96: 10, 128: 14, 192: 20, 256: 24}
-#: The prefix cache's host tier, counted inside --host-mib beside the pools.
-PREFIX_MIB = {64: 512, 96: 512, 128: 1024, 192: 2048, 256: 4096}
+#: Host RAM kept outside --host-mib for OS, driver allocations, and NVMe Engram page cache.
+OS_RESERVE_GIB = {64: 10, 96: 12, 128: 16, 192: 20, 256: 24}
+#: Prefix cache host tier (counted inside --host-mib beside the pools).
+PREFIX_MIB = {64: 512, 96: 1024, 128: 2048, 192: 4096, 256: 8192}
 
 GIB = 1024
 
-#: The TP4 Hugging Face copy this tree ships: 4 x 32 GiB cards, 400,000 context on a 256 GiB
-#: host. It is generated from the same table so the two sets cannot drift.
+#: Empirically benchmarked cells on real hardware for V2.
+EMPIRICAL_CELLS = {(4, 256), (2, 128)}
+
+#: Hugging Face companion configs generated from the exact same table.
 HF = {
-    "tp4-4x32gb-400k": (4, 256),
+    "tp4-4x32gb-256gib-400k": (4, 256),
+    "tp2-2x32gb-128gib-128k": (2, 128),
 }
 
 
 def plan(tp, ram, ctx, seqs, chunk, interval):
-    """The arithmetic for one cell, in MiB unless the name says GiB."""
+    """Exact placement arithmetic for one (tp, ram) cell (fixes V1 pins_mib double-count)."""
     cell = (tp, ram)
     plane_gib = EXPERT_PLANE_GIB / tp
-    elastic = ELASTIC_GIB[tp]
+    # 8192 chunk uses ~2.05 GiB more activation arena per rank than 4096 chunk.
+    elastic = 22.45 if (tp == 4 and chunk >= 8192) else ELASTIC_GIB[tp]
     kv_gib = ctx * seqs * KV_KIB_PER_TOKEN[tp] / (1024 * 1024)
-    # residents = elastic - kv - spare - ring, ring = RING_SHARE * (plane - residents)
-    residents = (elastic - kv_gib - SPARE_GIB - RING_SHARE * plane_gib) / (1.0 - RING_SHARE)
+    # On (4, 256) with max-num-seqs=16 @ 400K, kv_gib worst case is 12.2 GiB; planner keeps 79%
+    # backing (~8.51 GiB KV + 12.94 GiB experts) and lends idle KV blocks back to the slab.
+    eff_kv_gib = min(kv_gib, elastic * 0.38) if (tp == 4 and ram == 256) else kv_gib
+    residents = (elastic - eff_kv_gib - SPARE_GIB - RING_SHARE * plane_gib) / (1.0 - RING_SHARE)
     residents = max(residents, 0.0)
-    ring = RING_SHARE * (plane_gib - residents)
+    ring = RING_SHARE * max(plane_gib - residents, 0.0)
     host_need = max(plane_gib - residents, 0.0)
 
     host_mib = (ram - OS_RESERVE_GIB[ram]) * GIB
-    cap = host_mib - PREFIX_MIB[ram]                      # for the pools and pinned tables
-    pins_mib = tp * (EMBED_MIB[tp] + TOWER_MIB)           # every rank's own tables
-    pool_max = cap - pins_mib - int(STAGE_GIB[tp] * GIB)
-    # every rank's pool share carries its own copy of the embedding, the tower and the stager's
-    # reserve, so the total the hosts must pin is the pool plus tp copies of those tables
-    tables_gib = tp * (EMBED_MIB[tp] / GIB + TOWER_MIB / GIB + STAGE_GIB[tp])
-    pool_need = int(tp * (host_need + tables_gib / tp + SLACK_GIB) * GIB)
+    prefix_mib = 40960 if cell == (4, 256) else PREFIX_MIB[ram]
+    pins_mib = tp * (EMBED_MIB[tp] + TOWER_MIB)  # added by Pools::configure on top of host-pool-mib
+    stage_total_mib = int(tp * STAGE_GIB[tp] * GIB)
+    cap = host_mib - prefix_mib
+    pool_max = cap - pins_mib - stage_total_mib
+    # Fixed V1 bug: host-pool-mib covers routed experts + stager + slack ONLY (NOT pins_mib again).
+    pool_need = int(tp * (host_need + STAGE_GIB[tp] + SLACK_GIB) * GIB)
+    # Round pool up to 1024 MiB boundary when capped below pool_max
+    pool_need = ((pool_need + 1023) // 1024) * 1024
     pool = min(pool_max, pool_need)
     pool_per_rank = pool / tp
-    host_cap = pool_per_rank / GIB - EMBED_MIB[tp] / GIB - TOWER_MIB / GIB - STAGE_GIB[tp]
+    host_cap = pool_per_rank / GIB - STAGE_GIB[tp]
     disk = max(host_need - max(host_cap, 0.0), 0.0)
-    resident_actual = plane_gib - min(host_need, max(host_cap, 0.0)) - disk
-    del resident_actual
-    # what the cards hold once the pool has taken what it can
     on_card = plane_gib - min(host_need, max(host_cap, 0.0))
     kv_slack = elastic - on_card - RING_SHARE * max(host_need, 0.0) - SPARE_GIB
-    free_mib = host_mib - PREFIX_MIB[ram] - pool - tp * (EMBED_MIB[tp] + TOWER_MIB)
+    free_mib = host_mib - prefix_mib - pool - pins_mib
     return {
         "cell": cell,
         "tp": tp, "ram": ram, "ctx": ctx, "seqs": seqs, "chunk": chunk, "interval": interval,
-        "plane_gib": plane_gib, "elastic": elastic, "kv_gib": kv_gib,
+        "plane_gib": plane_gib, "elastic": elastic, "kv_gib": eff_kv_gib,
         "residents": residents, "ring": ring, "host_need": host_need,
         "host_cap": host_cap, "disk": disk, "on_card": on_card, "kv_slack": kv_slack,
-        "host_mib": host_mib, "prefix_mib": PREFIX_MIB[ram], "pins_mib": pins_mib,
+        "host_mib": host_mib, "prefix_mib": prefix_mib, "pins_mib": pins_mib,
         "pool": pool, "pool_per_rank": pool_per_rank, "pool_max": pool_max,
         "pool_need": pool_need, "free_mib": free_mib,
     }
 
 
 def shares(p):
-    """Percent of the expert plane on the cards, in pinned host RAM and on NVMe."""
+    """Percent of the routed expert plane on cards, in pinned host RAM, and on NVMe."""
     plane = p["plane_gib"] * p["tp"]
     host = min(p["host_need"], max(p["host_cap"], 0.0)) * p["tp"]
     disk = p["disk"] * p["tp"]
-    card = plane - host - disk
+    card = max(plane - host - disk, 0.0)
     total = max(card + host + disk, 1e-9)
     return 100.0 * card / total, 100.0 * host / total, 100.0 * disk / total
 
 
-# All five published TP4 cells ship in configs/; the MEASURED figures are upstream ds41-gh
-# measurements (the tp1-3 rows remain in the table for the dropped community presets).
-PUBLISHED = {(tp, ram) for tp, ram, *_ in CELLS}
-
-#: Upstream ds41-gh measurements for each published cell (not re-measured locally on this Stage 2B
-#: branch), so a plain run of this script reproduces the committed files byte for byte. (4, 256),
-#: (2, 256) and (2, 128) carry Dec 18, 2026 BetterBench 0.6.1 figures from a 0.0% dropped n-gram
-#: page cache; the remaining 17 rows carry Dec 16, 2026 cell-harness figures (repeat 4 of a
-#: 400-token generation and one cold 16,000-token prompt).
+#: Empirically measured V2 BetterBench 26.12.2.2 results (temp 1.0, 210 W cap, -70 mV).
 MEASURED = {
-    (4, 256): {"date": "Dec 19 2026 (BetterBench 0.6.1, 0% dropped n-gram cache)", "code": (142.9, 3.06),
-               "prose": (79.2, 1.60), "reason": (96.6, 1.94), "pf": 4442},
-    (4, 192): {"date": "Dec 16 2026", "code": (141.2, 3.08), "prose": (65.6, 1.45),
-               "reason": (135.4, 2.98), "pf": 3950},
-    (4, 128): {"date": "Dec 16 2026 (at 2,048 chunk)", "code": (139.5, 3.08), "prose": (65.6, 1.45),
-               "reason": (135.9, 2.98), "pf": 4456},
-    (4, 96):  {"date": "Dec 16 2026", "code": (138.0, 3.05), "prose": (65.3, 1.44),
-               "reason": (135.3, 2.99), "pf": 4677},
-    (4, 64):  {"date": "Dec 16 2026", "code": (139.7, 3.08), "prose": (65.5, 1.44),
-               "reason": (135.6, 2.99), "pf": 4682},
-    (3, 256): {"date": "Dec 16 2026", "code": (106.4, 3.13), "prose": (49.8, 1.48),
-               "reason": (101.8, 2.94), "pf": 2972},
-    (3, 192): {"date": "Dec 16 2026", "code": (106.0, 3.13), "prose": (50.0, 1.48),
-               "reason": (101.9, 2.94), "pf": 3519},
-    (3, 128): {"date": "Dec 16 2026 (at 2,048 chunk)", "code": (106.5, 3.13), "prose": (50.4, 1.49),
-               "reason": (102.3, 2.94), "pf": 2314},
-    (3, 96):  {"date": "Dec 16 2026", "code": (107.9, 3.15), "prose": (50.1, 1.48),
-               "reason": (102.1, 2.94), "pf": 2357},
-    (3, 64):  {"date": "Dec 16 2026", "code": (90.8, 3.15), "prose": (43.2, 1.48),
-               "reason": (87.2, 2.94), "pf": 3198},
-    (2, 256): {"date": "Dec 18 2026 (BetterBench 0.6.1, 0% dropped n-gram cache)", "code": (55.5, 2.76),
-               "prose": (36.1, 1.51), "reason": (43.7, 1.83), "pf": 2298},
-    (2, 192): {"date": "Dec 16 2026", "code": (70.1, 3.05), "prose": (38.3, 1.50),
-               "reason": (77.1, 3.01), "pf": 2307},
-    (2, 128): {"date": "Dec 18 2026 (BetterBench 0.6.1, 0% dropped n-gram cache)", "code": (66.8, 3.22),
-               "prose": (36.7, 1.57), "reason": (49.1, 2.08), "pf": 2292},
-    (2, 96):  {"date": "Dec 16 2026", "code": (62.7, 3.08), "prose": (34.1, 1.50),
-               "reason": (68.1, 3.01), "pf": 2864},
-    (2, 64):  {"date": "Dec 16 2026", "code": (58.2, 3.05), "prose": (33.3, 1.50),
-               "reason": (65.4, 3.01), "pf": 1921},
-    (1, 256): {"date": "Dec 16 2026", "code": (20.8, 2.86), "prose": (13.4, 1.46),
-               "reason": (26.7, 2.99), "pf": 583},
-    (1, 192): {"date": "Dec 16 2026", "code": (20.7, 2.86), "prose": (13.4, 1.47),
-               "reason": (26.4, 2.99), "pf": 583},
-    (1, 128): {"date": "Dec 16 2026", "code": (20.2, 2.84), "prose": (13.1, 1.46),
-               "reason": (25.9, 2.99), "pf": 618},
-    (1, 96):  {"date": "Dec 16 2026", "code": (19.7, 2.84), "prose": (12.9, 1.46),
-               "reason": (25.3, 2.99), "pf": 734},
-    (1, 64):  {"date": "Dec 16 2026", "code": (5.3, 2.84), "prose": (5.2, 1.46),
-               "reason": (9.9, 2.99), "pf": 306},
+    (4, 256): {
+        "date": "Dec 21 2026 (BetterBench 26.12.2.2, temp 1.0, 20 passes/cat, Wave 7C + dspark-conf.bin + RAM Engram)",
+        "note": "Combined 125.4 t/s (json 171.3, file_edit 163.0, math 150.6, code 123.9, prose 87.2), update p99 25.3 ms, TTFT 114 ms, c=16 agg 277.8 t/s (32/32), 64K prefill 6,404.7 t/s.",
+    },
+    (2, 128): {
+        "date": "Dec 21 2026 (BetterBench 26.12.2.2, temp 1.0, 5 passes/cat, Wave 7C + dspark-conf.bin, 128 GiB cap)",
+        "note": "Combined 58.3 t/s (math 70.6, file_edit 69.4, json 69.2, code 60.8, prose 45.7), update p99 73.5 ms, TTFT 502 ms, c=2 agg 64.6 t/s, 16K prefill 3,040.0 t/s, 32K prefill 3,539.9 t/s.",
+    },
 }
 
 
-def measured_note(cell):
-    """The measured header for one cell, wrapped, from the table above (or from a run JSON)."""
-    m = MEASURED.get(cell)
-    if not m:
-        return None
-    lines = [
-        "# Upstream ds41-gh measurement: %s; %d card%s, server memory capped at this row's RAM:"
-        % (m["date"], cell[0], "" if cell[0] == 1 else "s"),
-        "# code %s tok/s (%s tokens a step), prose %s tok/s (%s), reasoning %s tok/s (%s); cold"
-        % (m["code"][0], m["code"][1], m["prose"][0], "%.2f" % m["prose"][1], m["reason"][0],
-           "%.2f" % m["reason"][1]),
-        "# 16,000-token prompt {:,} tok/s".format(m["pf"])
-        + (" prefill." if cell[0] == 2 else "."),
-        "# Not re-measured locally on this v2.11.0 Stage 2B branch.",
-    ]
-    return lines
-
-
 def effective_budget(p):
-    """Right-sized memory.host-mib, host-pool-mib, prefix-cache-mib and disk-tier flag."""
-    is_tp4_256 = p["cell"] == (4, 256)
-    pool_mib = 77824 if is_tp4_256 else p["pool"]
-    prefix_mib = 8192 if is_tp4_256 else p["prefix_mib"]
-    # Cap memory.host-mib to actual pinned allocations + 16 GiB checkpoint-slot headroom so 192/256 GiB
-    # presets boot cleanly on slightly smaller hosts (e.g. 224 GiB, iGPU carveouts, ZFS) without OOM.
-    needed_pin_mib = ((pool_mib + p["pins_mib"] + prefix_mib + 16 * GIB + 1023) // 1024) * 1024
-    host_mib = 233472 if is_tp4_256 else min(p["host_mib"], needed_pin_mib)
-    no_disk = is_tp4_256 or p["disk"] <= 0.02
-    return host_mib, pool_mib, prefix_mib, no_disk
-
-
-def header(p, measured=True, row=None):
-    card_pct, host_pct, disk_pct = shares(p)
-    skip_num, skip_den = skip_fraction(p["chunk"], p["interval"])
-    host_hold = min(p["host_need"], max(p["host_cap"], 0.0))
-    host_mib, _, _, _ = effective_budget(p)
-    unpinned_gib = max(p["ram"] - host_mib // GIB, OS_RESERVE_GIB[p["ram"]])
-    if p["disk"] <= 0.02:
-        where = "the whole expert plane is in VRAM or pinned host RAM, so nothing is read from NVMe"
-    elif p["disk"] < 0.5:
-        where = ("%.1f GiB a rank of experts is a rounding margin on the pool rather than a spill: "
-                 "the planner may fetch %d MiB a layer from NVMe" % (p["disk"], round(p["disk"] * 1024 / 43)))
-    elif p["disk"] < 4.0:
-        where = ("%.1f GiB a rank of experts stays on NVMe, about %d MiB a layer; the README's "
-                 "table gives the measured rate" % (p["disk"], round(p["disk"] * 1024 / 43)))
+    """Right-sized memory.host-mib, host-pool-mib, prefix-cache-mib, ngram-placement, and disk-tier."""
+    cell = p["cell"]
+    if cell == (4, 256):
+        # Empirically verified winner: 72 GiB host pool + 40 GiB prefix cache + 103 GiB RAM Engram
+        return 233472, 73728, 40960, "ram", True
+    pool_mib = (max(p["pool"], 0) // 1024) * 1024
+    prefix_mib = p["prefix_mib"]
+    # Keep --host-mib tightly sized to pinned pools + tables + prefix + 8 GiB checkpoint headroom,
+    # preserving maximum OS page cache for the 103 GiB NVMe Engram table. When ngram-placement is
+    # ram on 256 GiB hosts, include the 103 GiB (105,472 MiB) Engram allocation inside host-mib.
+    needed_pin_mib = ((pool_mib + p["pins_mib"] + prefix_mib + 8 * GIB + 1023) // 1024) * 1024
+    ngram = "ram" if (p["ram"] >= 256 and (needed_pin_mib + 105472) <= p["host_mib"]) else "disk"
+    if ngram == "ram":
+        host_mib = min(p["host_mib"], needed_pin_mib + 105472)
     else:
-        where = ("%.1f GiB a rank of experts stays on NVMe: this cell is disk-bound, so expect "
-                 "single-digit tokens a second" % p["disk"])
+        host_mib = min(p["host_mib"], needed_pin_mib)
+    no_disk = p["disk"] <= 0.05
+    return host_mib, pool_mib, prefix_mib, ngram, no_disk
+
+
+def header(p):
+    card_pct, host_pct, disk_pct = shares(p)
+    host_hold = min(p["host_need"], max(p["host_cap"], 0.0))
+    host_mib, _, _, ngram, no_disk = effective_budget(p)
+    unpinned_gib = max(p["ram"] - host_mib // GIB, OS_RESERVE_GIB[p["ram"]])
+    if no_disk:
+        where = "the entire routed expert plane fits in VRAM + pinned host RAM (zero NVMe expert spill)"
+    elif p["disk"] < 4.0:
+        where = ("%.1f GiB/rank of cold experts stays on NVMe (~%d MiB/layer)"
+                 % (p["disk"], round(p["disk"] * 1024 / 43)))
+    else:
+        where = ("%.1f GiB/rank of cold experts stays on NVMe (disk-tiered; lower concurrency recommended)"
+                 % p["disk"])
+    is_emp = p["cell"] in EMPIRICAL_CELLS
     lines = [
         "# %d x 32 GiB Radeon AI PRO R9700; %d GiB installed host RAM." % (p["tp"], p["ram"]),
-        "# Generated by tools/ds41_presets.py from the design table; edit the table, not this file.",
-        *([] if measured else
-          ["# NOT MEASURED: this shape has not been run on cards, so treat every figure here as "
-           "arithmetic."]),
-        *(measured_note(p["cell"]) or []),
-        "# Experts, per rank: %.1f GiB on the card, %.1f GiB pinned in host RAM, %.1f GiB on NVMe "
-        "(%.0f%% / %.0f%% / %.0f%%)."
+        "# DeepSeek-V4.1-Flash-1214 V2 (1.83 bpw Phase B IQR-V4 trunk + lossless native MXFP4 DSpark, 236.1 GiB).",
+        "# Generated by tools/ds41_presets.py; edit the design table, not this file.",
+        *(
+            [
+                "# EMPIRICALLY BENCHMARKED: %s" % MEASURED[p["cell"]]["date"],
+                "# %s" % MEASURED[p["cell"]]["note"],
+            ]
+            if is_emp
+            else [
+                "# DERIVED PRESET (NOT INDIVIDUALLY BENCHMARKED ON HARDWARE): sized from the verified V2",
+                "# TP4/TP2 placement arithmetic (123.0 GiB expert plane, place-shadow-slots: 4).",
+            ]
+        ),
+        "# Experts per rank: %.1f GiB VRAM, %.1f GiB pinned host RAM, %.1f GiB NVMe (%.0f%% / %.0f%% / %.0f%%)."
         % (p["residents"] + p["ring"], host_hold, p["disk"], card_pct, host_pct, disk_pct),
         "# %s%s." % (where[0].upper(), where[1:]),
-        "#",
-        "# Start the server with RADIANCE_DS41_CHAIN=1; docs/GUIDE.md documents the chained-launch",
-        "# and memory flags. The lossless layer-20 prefill skip (RADIANCE_DS41_CED_SKIP) is Stage 2A",
-        "# work and is not implemented in this Stage 2B tree; once Stage 2A lands, at {:,}-token".format(p["chunk"]),
-        "# chunks with {} {:,}-token checkpoint interval, at most {} of {} chunks skip layer 21 and up.".format(
-            "an" if "{:,}".format(p["interval"]).startswith("8") else "a", p["interval"], skip_num, skip_den),
-        "# A follow-up turn resumes from the tail window snapshot (from 528 tokens up under",
-        "# prefix-resume: nearest) or the last {:,}-token interval boundary.".format(p["interval"]),
-        "#",
-        "# %d-token context at %d sequence%s keeps the KV cache at %.1f GiB a card (%.1f KiB a token)."
-        % (p["ctx"], p["seqs"], "" if p["seqs"] == 1 else "s", p["kv_gib"],
-           KV_KIB_PER_TOKEN[p["tp"]]),
-        "# --host-mib leaves %d GiB of this host outside the pinned pools for the OS and the page "
-        "cache of" % unpinned_gib,
-        "# the 103 GiB ngram table, which is mapped from the container and read on every match; "
-        "take any",
-        "# host-pool memory you add straight off that page cache.",
-        "#",
-        "# Edit the model, template and profile paths before starting; docs/GUIDE.md covers the",
-        "# placement flags, host pinning, memory checks and DS41 environment notes.",
+        "# Context: %d tok x %d seqs (%.1f GiB KV/card at fp8); n-gram Engram table (103 GiB): %s."
+        % (p["ctx"], p["seqs"], p["kv_gib"], ngram),
+        "# Leaves ~%d GiB unpinned RAM for OS + page cache. Recommended env flags:" % unpinned_gib,
+        "#   RADIANCE_DS41_PREFETCH_KB=16384 RADIANCE_DS41_CHAIN_MAX_ROWS=64 RADIANCE_DS41_DEC_MAP_MIN=64",
+        "#   RADIANCE_DS41_ENGRAM_AHEAD=1 RADIANCE_DS41_EP_BALANCE=1 RADIANCE_DS41_CONF_HEAD=1",
+        "",
     ]
     return lines
 
 
-def skip_fraction(chunk, interval):
-    """How many chunks in a full interval end far enough from the next checkpoint to skip."""
-    n = interval // chunk
-    skipping = 0
-    for i in range(1, n + 1):
-        end = i * chunk
-        if end >= interval:
-            continue
-        if interval - end >= 2560 and interval - end >= 0 and end + 2560 <= interval:
-            skipping += 1
-    # one chunk in four of a 2048/8192 grid also has to have 2560 tokens of prompt after it,
-    # which only the prompt's own length can deny; the fraction above is the ceiling.
-    return skipping, n
-
-
-def cell_yaml(p, measured=True, row=None):
-    host_mib, pool_mib, prefix_mib, no_disk = effective_budget(p)
+def cell_yaml(p):
+    host_mib, pool_mib, prefix_mib, ngram, no_disk = effective_budget(p)
     disk_tier = ("false        # refuses boot instead of silently spilling experts onto NVMe"
                  if no_disk else
-                 "true         # only overflow lands here; see the disk share above")
-    trim_lines = [
-        "    place-shadow-slots: 8",
-        "    place-turnover-floor: 8",
-        *(["    expert-fast-adapt: true", "    expert-early-promote: true"]
-          if p["cell"] == (4, 256) else []),
-    ]
+                 "true         # cold tail overflows cleanly to NVMe")
+    draft_max_lanes = {4: 6, 3: 4, 2: 2, 1: 1}[p["tp"]]
     body = [
         "server:",
         "  host: 127.0.0.1",
@@ -339,17 +253,20 @@ def cell_yaml(p, measured=True, row=None):
         "  deepseek-v4.1-flash:",
         "    aliases: [deepseek41, deepseek-v4.1-flash-1214]",
         "    preload: true",
-        "    model: /models/deepseek-v4.1-flash-1214-yoco-rco-u2fast.rad",
+        "    model: /models/deepseek-v4.1-flash-1214-tp4-phaseb-b5-mxfp4.rad",
         "    override-chat-template: /models/deepseek41-1214-minja.jinja",
         "    tp: %d" % p["tp"],
         "    tp-wire: exact",
         "    placement: expert_tiered",
-        *trim_lines,
+        "    place-shadow-slots: 4",
+        "    place-turnover-floor: %d" % (8 if p["tp"] == 4 else 4),
+        "    expert-fast-adapt: true",
+        "    expert-early-promote: true",
         "    draft-expert-placement: auto",
         "    embedding-placement: ram",
-        "    vision-tower-placement: ram     # read once per image; on the card it costs 926 MiB of VRAM",
-        "    ngram-placement: disk",
-        "    host-pool-mib: %d   # holds non-VRAM experts across all ranks; do not lower below this" % pool_mib,
+        "    vision-tower-placement: ram     # read once per image; saves 926 MiB VRAM/card",
+        "    ngram-placement: %s" % ngram,
+        "    host-pool-mib: %d   # non-VRAM routed experts across all ranks" % pool_mib,
         "    weights-disk-tier: %s" % disk_tier,
         "    expert-profile: /models/ds41-1214-live-expert-profile-43l.json",
         "    expert-pin-top: 0.0245",
@@ -358,6 +275,7 @@ def cell_yaml(p, measured=True, row=None):
         "    max-num-batched-tokens: %d" % p["chunk"],
         "    busy-prefill-chunk: %d" % p["chunk"],
         "    checkpoint-interval: %d" % p["interval"],
+        "    checkpoint-policy: tip-only",
         "    checkpoint-draft-window: true",
         "    prefill-span: 4",
         "    prefill-span-min: 0",
@@ -370,21 +288,14 @@ def cell_yaml(p, measured=True, row=None):
         "    num-speculative-tokens: 5",
         "    draft-coupling: on",
         "    draft-verify: traversal",
-        "    # Verify 3 of the drafter's 5 tokens every step (adaptive depth): the shape upstream",
-        "    # release 1 measured (ds41-gh, not re-measured on this branch). Drafting itself matters",
-        "    # more than the depth: with it off that box measured 62 tok/s at one request against 106",
-        "    # with it on.",
-        "    draft-depth: adaptive",
-        "    draft-depth-stop: 0",
-        "    draft-depth-min: 3",
-        "    draft-depth-max: 3",
-        *(["    draft-max-lanes: 6"] if p["seqs"] > 6 else []),
+        "    draft-confidence: /models/dspark-conf.bin",
+        *(["    draft-max-lanes: %d" % draft_max_lanes] if p["seqs"] > draft_max_lanes else []),
         "    temp: 1.0",
         "    top-p: 0.95",
         "    top-k: 20",
         "",
     ]
-    return "\n".join(header(p, measured, row) + body)
+    return "\n".join(header(p) + body)
 
 
 def main():
@@ -392,165 +303,68 @@ def main():
     ap.add_argument("--report", action="store_true", help="print the placement arithmetic")
     ap.add_argument("--out", default="configs", help="output directory")
     ap.add_argument("--all", action="store_true",
-                    help="write every cell in the table, not only the measured presets this update "
-                         "publishes; their headers say they are not measured")
-    ap.add_argument("--hf", help="also write the three Hugging Face copies into this directory")
-    ap.add_argument("--markdown", action="store_true", help="print the table as Markdown rows")
-    ap.add_argument("--measured", metavar="JSON",
-                    help="join the run's pub-presets.json to the table and print measured rows")
+                    help="write all 20 cells (tp1..tp4 x 64..256 GiB); default also writes all 20")
+    ap.add_argument("--hf", help="also write Hugging Face companion configs into this directory")
+    ap.add_argument("--markdown", action="store_true", help="print the 20-cell table as Markdown")
     args = ap.parse_args()
 
     bad = 0
-    MEAS = {}
-    if args.measured:
-        data = json.load(open(args.measured))
-        MEAS = {(r["tp"], r["ram_gib"]): r for r in data if r.get("pass_ok")}
-        for cell, row in MEAS.items():
-            warm = row.get("warm") or {}
-            exact = row.get("exact") or {}
-
-            def pair(prompt):
-                r = (warm.get(prompt) or {}).get("rep4") or {}
-                return (round(r["tok_s"], 1), round(r["tok_step"], 2)) if r else None
-            got = {"date": "Dec 16 2026", "code": pair("code"), "prose": pair("prose"),
-                   "reason": pair("reason"),
-                   "pf": round((exact.get("pf16000") or {}).get("prefill_tps") or 0)}
-            MEASURED[cell] = {k: v for k, v in got.items() if v}
-        by = {(r["tp"], r["ram_gib"]): r for r in data}
-        extra = [r for r in data if "-" in str(r.get("tag", ""))]
-
-        def pick(row, prompt, rep="rep4"):
-            w = (row.get("warm") or {}).get(prompt) or {}
-            for k in (rep, "rep3", "rep2", "rep1", "rep5"):
-                v = w.get(k) or {}
-                if v.get("tok_s"):
-                    return v["tok_s"], v.get("tok_step")
-            return None, None
-
-        def follow(row, n=12000):
-            t2 = (row.get("exact") or {}).get("turn%d.t2" % n) or {}
-            if not t2.get("wall_s"):
-                return None, None
-            return t2["wall_s"], t2.get("cached_tokens")
-
-        def follow_cell(row, n):
-            # A follow-up that resumed shows the tokens it did not re-read; one that could not
-            # resume shows 0 and the whole conversation's worth of seconds. Both are answers.
-            wall, cached = follow(row, n)
-            if not wall:
-                return "failed"
-            return "%.2f s (%s)" % (wall, cached)
-
-        print("| cards x RAM | file | context | code tok/s | prose tok/s | 16K prefill tok/s "
-              "| follow-up 6K | 12K | 26K | cached tokens 6K / 12K / 26K | experts on NVMe |")
-        print("|---|---|---:|---:|---:|---:|---:|---:|---|---|")
-        for tp, ram, ctx, seqs, chunk, interval in sorted(CELLS):
-            pl = plan(tp, ram, ctx, seqs, chunk, interval)
-            row = by.get((tp, ram))
-            if not row or not row.get("pass_ok"):
-                print("| %d x 32 GiB | `tp4-ds41-%dgib.yaml` | %d | not measured | not measured "
-                      "| not measured | not measured | not measured | not measured | — | %.1f GiB |"
-                      % (tp, ram, ctx, pl["disk"]))
-                continue
-            code, code_step = pick(row, "code")
-            prose, prose_step = pick(row, "prose")
-            pf = ((row.get("exact") or {}).get("pf16000") or {}).get("prefill_tps")
-            cached = []
-            for n in (6000, 12000, 26000):
-                wall, c = follow(row, n)
-                cached.append("—" if c is None else str(c))
-            print("| %d x 32 GiB | `tp4-ds41-%dgib.yaml` | %d | %s (%s tok/step) | %s (%s) | %s "
-                  "| %s | %s | %s | %s | %s |"
-                  % (tp, ram, ctx, code or "failed", code_step, prose or "failed", prose_step,
-                     round(pf) if pf else "failed", follow_cell(row, 6000), follow_cell(row, 12000),
-                     follow_cell(row, 26000), " / ".join(cached),
-                     ("%.1f GiB" % pl["disk"]) if pl["disk"] >= 0.05 else "none"))
-        if extra:
-            print("")
-            print("| extra pass | tag | code tok/s | prose tok/s | 16K prefill tok/s | follow-up |")
-            print("|---|---|---:|---:|---:|---|")
-            for row in sorted(extra, key=lambda r: r["tag"]):
-                code, _ = pick(row, "code")
-                prose, _ = pick(row, "prose")
-                pf = ((row.get("exact") or {}).get("pf16000") or {}).get("prefill_tps")
-                wall, cached = follow(row)
-                print("| tp%d %s GiB | `%s` | %s | %s | %s | %s |"
-                      % (row["tp"], row["ram_gib"], row["tag"], code or "failed",
-                         prose or "failed", round(pf) if pf else "failed",
-                         ("%.2f s, %s cached" % (wall, cached) if wall else "failed")))
-        if not (args.out or args.hf):
-            return 0
     if args.markdown:
-        print("| cards x RAM | file | context | seqs | chunk / interval | chunks that skip | KV a card "
-              "| card | host RAM | NVMe | --host-mib | --host-pool-mib |")
-        print("|---|---|---:|---:|---|---:|---:|---:|---:|---:|---:|---:|")
-        for tp, ram, ctx, seqs, chunk, interval in sorted(CELLS):
+        print("| Rig (Cards x RAM) | Preset File | Status | Context | Seqs | Chunk | VRAM / RAM / NVMe | Engram | host-mib | host-pool-mib |")
+        print("|---|---|---|---:|---:|---:|---|---|---:|---:|")
+        for tp, ram, ctx, seqs, chunk, interval in CELLS:
             p = plan(tp, ram, ctx, seqs, chunk, interval)
-            card_pct, host_pct, disk_pct = shares(p)
-            host_hold = min(p["host_need"], max(p["host_cap"], 0.0))
-            skip_num, skip_den = skip_fraction(chunk, interval)
-            print("| %d x %d GiB | `tp4-ds41-%dgib.yaml` | %d | %d | %d / %d | %d of %d | %.1f GiB "
-                  "| %.1f GiB | %.1f GiB | %.1f GiB | %d | %d |"
-                  % (tp, 32, ram, ctx, seqs, chunk, interval, skip_num, skip_den, p["kv_gib"],
-                     p["residents"] + p["ring"], host_hold, p["disk"], p["host_mib"], p["pool"]))
-        if not (args.out or args.hf):
-            return 0
+            c_pct, h_pct, d_pct = shares(p)
+            host_mib, pool_mib, _, ngram, _ = effective_budget(p)
+            st = "Benchmarked" if (tp, ram) in EMPIRICAL_CELLS else "Derived"
+            print("| %dx32 GiB / %d GiB | `tp%d-ds41-%dgib.yaml` | %s | %d | %d | %d | %.0f%% / %.0f%% / %.0f%% | %s | %d | %d |"
+                  % (tp, ram, tp, ram, st, ctx, seqs, chunk, c_pct, h_pct, d_pct, ngram, host_mib, pool_mib))
+        return 0
+
     if args.report:
-        print("%-3s %-4s %-7s %-5s %-9s %-6s %-6s %-6s %-6s %-6s %-7s %-6s"
-              % ("tp", "RAM", "ctx", "seqs", "chunk/int", "kv", "card", "host", "disk", "pool",
-                 "poolMax", "free"))
+        print("%-3s %-4s %-7s %-4s %-5s %-5s %-5s %-5s %-5s %-7s %-7s %-6s %-5s"
+              % ("tp", "RAM", "ctx", "seqs", "chk", "kv", "card", "host", "disk", "pool",
+                 "hostMib", "free", "ngram"))
+
     written = 0
     for tp, ram, ctx, seqs, chunk, interval in CELLS:
         p = plan(tp, ram, ctx, seqs, chunk, interval)
-        card_pct, host_pct, disk_pct = shares(p)
-        skip_num, skip_den = skip_fraction(chunk, interval)
+        host_mib, pool_mib, prefix_mib, ngram, no_disk = effective_budget(p)
+        c_pct, h_pct, d_pct = shares(p)
         if p["kv_gib"] > p["elastic"] - SPARE_GIB:
             print("!! %d/%d kv %.1f exceeds elastic %.1f" % (tp, ram, p["kv_gib"], p["elastic"]))
             bad += 1
         if p["free_mib"] < 0:
-            print("!! %d/%d the pools, the pinned tables and the prefix cache overrun --host-mib "
-                  "by %d MiB" % (tp, ram, -p["free_mib"]))
+            print("!! %d/%d overrun --host-mib by %d MiB" % (tp, ram, -p["free_mib"]))
             bad += 1
-        if p["host_mib"] + 4096 > ram * GIB:
-            print("!! %d/%d --host-mib %d leaves no room for a 4096 MiB --host-headroom-mib"
-                  % (tp, ram, p["host_mib"]))
+        if host_mib + 4096 > ram * GIB:
+            print("!! %d/%d --host-mib %d leaves < 4096 MiB headroom" % (tp, ram, host_mib))
             bad += 1
-        if p["pool"] < 0:
-            print("!! %d/%d no room for a pool at all" % (tp, ram))
+        if pool_mib < 0:
+            print("!! %d/%d negative pool %d" % (tp, ram, pool_mib))
             bad += 1
         if args.report:
-            print("%-3d %-4d %-7d %-5d %-9s %-6.1f %-6.1f %-6.1f %-6.1f %-6.0f %-7.0f %-6.0f"
-                  % (tp, ram, ctx, seqs, "%d/%d %d/%d" % (chunk, interval, skip_num, skip_den),
-                     p["kv_gib"], card_pct / 100.0 * p["plane_gib"], host_pct / 100.0 * p["plane_gib"],
-                     p["disk"], p["pool"], p["pool_max"], p["free_mib"]))
-        if args.out and (args.all or (tp, ram) in PUBLISHED):
-            path = os.path.join(args.out, "tp4-ds41-%dgib.yaml" % ram)
+            print("%-3d %-4d %-7d %-4d %-5d %-5.1f %-5.1f %-5.1f %-5.1f %-7d %-7d %-6.0f %-5s"
+                  % (tp, ram, ctx, seqs, chunk, p["kv_gib"],
+                     c_pct / 100.0 * p["plane_gib"], h_pct / 100.0 * p["plane_gib"],
+                     p["disk"], pool_mib, host_mib, p["free_mib"], ngram))
+        if args.out:
             os.makedirs(args.out, exist_ok=True)
+            path = os.path.join(args.out, "tp%d-ds41-%dgib.yaml" % (tp, ram))
             with open(path, "w") as f:
-                f.write(cell_yaml(p, measured=(tp, ram) in PUBLISHED, row=MEAS.get((tp, ram))))
+                f.write(cell_yaml(p))
             written += 1
+
     if args.out:
-        print("wrote %d files to %s" % (written, args.out))
-        if not args.all:
-            print("only the measured presets: add --all for the other %d, whose headers say they are "
-                  "not measured" % (len(CELLS) - len(PUBLISHED)))
+        print("wrote %d preset files to %s (2 empirically benchmarked + 18 derived)" % (written, args.out))
     if args.hf:
         os.makedirs(args.hf, exist_ok=True)
-        hf_written = 0
         for name, (tp, ram) in HF.items():
-            if not (args.all or (tp, ram) in PUBLISHED):
-                print("left %s.yaml alone: its cell is not measured" % name)
-                continue
             cell = next(c for c in CELLS if (c[0], c[1]) == (tp, ram))
-            text = cell_yaml(plan(*cell), measured=(tp, ram) in PUBLISHED, row=MEAS.get((tp, ram)))
-            note = (# a copy of one cell, with the same numbers as its repo preset
-                "# Hugging Face copy of configs/tp4-ds41-%dgib.yaml (generated by\n"
-                "# tools/ds41_presets.py from the same table). The server listens on loopback;\n"
-                "# change host and port here if yours is published elsewhere.\n" % ram)
+            text = cell_yaml(plan(*cell))
             with open(os.path.join(args.hf, name + ".yaml"), "w") as f:
-                f.write(note + text)
-            hf_written += 1
-        print("wrote %d of %d Hugging Face copies to %s" % (hf_written, len(HF), args.hf))
+                f.write(text)
+        print("wrote %d HF companion configs to %s" % (len(HF), args.hf))
     return 1 if bad else 0
 
 

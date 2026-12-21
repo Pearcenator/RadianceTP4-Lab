@@ -445,6 +445,7 @@ public:
     bool     has_running() const;
     /* Between commits, when the arena considers lending its idle pages. */
     bool     lone_decode() const;
+    bool     all_decoding() const;
     void     take_encodes(std::vector<std::shared_ptr<mm::Item>>* out);
     void     requeue_encodes(std::vector<std::shared_ptr<mm::Item>>* items);
     /* The end of the pass take_encodes began: its finished items and encoded patches are added
@@ -604,7 +605,7 @@ public:
      * masked query slots embed. Returns how many sequences may draft and fills `out` with them,
      * in the order block_query() emits them. */
     int block_begin(int block, int depth, int window, int32_t mask, BlockRow* out, int max,
-                    bool on_card = false);
+                    bool on_card = false, bool prefix_head = false);
     /* How many running sequences the step just run decoded (produced a token for), the load a
      * block drafter's block length is chosen by. Read before block_begin(). */
     int decoded_seqs() const;
@@ -1081,7 +1082,8 @@ private:
     std::vector<BlockSeq> block_;
     StepPlan           block_plan_;
     int32_t            block_len_ = 0;
-    int32_t            block_depth_ = 0;   /* tokens proposed; the head takes the last this many */
+    int32_t            block_depth_ = 0;   /* tokens proposed; the head takes the last or first this many */
+    bool               block_prefix_head_ = false; /* true: take leading `depth` rows (DSpark); false: trailing */
     int32_t            block_win_ = 0;     /* the drafter's sliding window, 0 when unbounded */
     /* `block` - 1 copies of the drafter's mask token, which a query entry's `draft` points at:
      * token_at() walks prompt ++ output ++ draft, so the mask positions come from the accessor

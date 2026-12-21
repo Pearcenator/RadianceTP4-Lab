@@ -352,8 +352,13 @@ int Ctx::resolve_weight_table(rad_op h, int operand, rad_weight first, int64_t n
     ce.slot = slot;
     WeightTable& t = wtabs_[slot];
     /* While recording, the refresh is host work: cut the tape and name the table, so a play
-     * refreshes it on this lane with whatever the mover has changed by then. */
-    if (rec_) {
+     * refreshes it on this lane with whatever the mover has changed by then. A table that can
+     * never move (no stager and no residency table, e.g. --placement all_vram) needs no named
+     * refresh point, but its first issue still uploads the pointer array; keep that host copy out
+     * of the recording, or the first pass carries dispatches a later pass does not and the audit
+     * refuses it. */
+    const bool tape_table = rec_ && (stager_ || residency_);
+    if (tape_table) {
         tape_cut();
         TapeStep st;
         st.kind = kTapeTable;
@@ -362,8 +367,8 @@ int Ctx::resolve_weight_table(rad_op h, int operand, rad_weight first, int64_t n
         st.a = (int32_t)slot;
         st.b = (int32_t)h;
         rec_->steps.push_back(st);
-        tape_pause(true);
     }
+    if (rec_) tape_pause(true);
     int rc = RAD_OK;
     if (!t.checked || t.full || !t.pend.empty()) rc = table_refresh(h, operand, t);
     if (rec_) tape_pause(false);
@@ -1134,16 +1139,19 @@ int Ctx::issue_body(rad_op h, const RadOperand* opd, int n_opd, int64_t n) {
                 }
     }
     RowPrefetch rowpf{};
+    const bool skip_planes_rp = engram_odirect_on_ && ip.row && ip.row->info &&
+                                ip.row->info->op &&
+                                std::strcmp(ip.row->info->op, "embed_lookup_planes") == 0;
     const bool ga_eligible = gather_ahead_on_ && dom == RAD_DOMAIN_HOST && p.row_gather &&
                              !(ip.row && ip.row->fetches_rows);
     if (ga_eligible) {
-        if (row_prefetch_on_) {
+        if (row_prefetch_on_ && !skip_planes_rp) {
             row_prefetch_plan(ip.args, opd, n_opd, t, &rowpf);
             /* Gather-ahead reads the ahead ids itself; do not also start the AHEAD page walk on
              * this op (it would walk pages for rows the helper is about to read into its slot). */
             rowpf.ahead_buf = -1;
         }
-    } else if (dom == RAD_DOMAIN_HOST && p.row_gather && row_prefetch_on_ &&
+    } else if (dom == RAD_DOMAIN_HOST && p.row_gather && row_prefetch_on_ && !skip_planes_rp &&
                !(ip.row && ip.row->fetches_rows)) {
         row_prefetch_plan(ip.args, opd, n_opd, t, &rowpf);
     }

@@ -66,5 +66,10 @@ bool ngram_init_case(const Lib& lib);
 /* Repeated init -> mmap -> gather -> fini -> munmap cycles with two distinct files: verifies zero
  * leaked O_DIRECT file descriptors and no stale-VA aliasing across munmap/mmap. */
 bool row_lifecycle_case(const Lib& lib, const std::string& dir, bool verbose);
+/* embed_lookup_planes with RADIANCE_ENGRAM_ODIRECT=1 over a file-backed dual-plane table (codes +
+ * scales in one mapped file) with two racing ranks across decode and prefill batch sizes, both
+ * iq4_nl (u4+table+f16) and native fp8_e4m3+e8m0 (avx_check_rows.cpp). */
+bool planes_gather_file_case(const Lib& lib, const std::string& dir, int64_t calls, uint64_t seed,
+                             bool verbose, bool fp8);
 
 #endif /* RAD_AVX_CHECK_H */

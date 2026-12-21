@@ -580,17 +580,9 @@ __device__ void dflash_couple_body(
     const RadMtpCoupleDraw d = *reinterpret_cast<const RadMtpCoupleDraw*>(draw + s * ld_draw);
     int32_t* tok = tokens + s * ld_tok;
     uint32_t* st0 = state + s * st_row;
-    if ((d.mode & 0xFFu) != 1u) {
-        /* A greedy request: dflash_select's walk stands, and each round records it (status 0). */
-        if (tid == 0)
-            for (int64_t l = 0; l < steps; ++l)
-                (void)rad_dflash_couple_step(sc, sid, (int)K, q_temp, d, false, (int)l + 1, vocab,
-                                             tok[l],
-                                             reinterpret_cast<RadMtpCoupleState*>(st0 + l * st_round));
-        return;
-    }
-    const float eff_q = rad_mtp_couple_eff_temp(d.mode, q_temp);
-    const bool card_ok = d.card == card[s];
+    const bool is_coupled = (d.mode & 0xFFu) == 1u;
+    const float eff_q = is_coupled ? rad_mtp_couple_eff_temp(d.mode, q_temp) : 1.0f;
+    const bool card_ok = is_coupled && (d.card == card[s]);
     if (tid == 0) spid = anchor[s * astr];
     __syncthreads();
     const int c = tid / RAD_DFLASH_EDGE_PARTS, j = tid % RAD_DFLASH_EDGE_PARTS;
@@ -645,6 +637,23 @@ __device__ void dflash_couple_body(
         if (tid < 8) slot_id[tid] = -2;
         __syncthreads();
         RadMtpCoupleState* so = reinterpret_cast<RadMtpCoupleState*>(st0 + l * st_round);
+        if (!is_coupled) {
+            /* Greedy request: compute the Markov argmax directly here so dflash_select does not
+             * need to run as a separate pass before dflash_couple_propose. */
+            if (tid == 0) {
+                int best = 0;
+                float bv = -INFINITY;
+                for (int k = 0; k < K; ++k)
+                    if (sc[k] > bv) { bv = sc[k]; best = k; }
+                const int32_t picked = sid[best];
+                tok[l] = picked;
+                spid = picked;
+                (void)rad_dflash_couple_step(sc, sid, (int)K, q_temp, d, false, (int)l + 1, vocab,
+                                             picked, so);
+            }
+            __syncthreads();
+            continue;
+        }
         /* rad_dflash_couple_step, spread over the workgroup: one lane walking the selection and
          * build_q's FP64 work serially waits out an LDS or FP64 latency per element. Each operation
          * and its order are the helper's, so the bits are too.

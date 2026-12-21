@@ -184,14 +184,15 @@ int main(int argc, char** argv) {
         if (f.find(dst)) { RAD_ERR("--copy %s=%s: %s already holds '%s'", src.c_str(), dst.c_str(), in.c_str(), dst.c_str()); return 2; }
         if (!recipe.match(dst)) { RAD_ERR("--copy %s=%s: no rule matches '%s'", src.c_str(), dst.c_str(), dst.c_str()); return 2; }
     }
-    /* Each entry under its own name, then under its --copy name: one plan, the copy's job reading
-     * the same entry and written as an addition. */
+    /* Each entry under its own name, except --copy sources which stay untouched in the base
+     * container and are matched only under their destination name (so wildcards never rewrite the
+     * copied source weight). */
     std::vector<std::pair<int64_t, std::string>> plan;
     for (int64_t i = 0; i < f.entry_count(); ++i) {
         const std::string name = f.str(f.entry(i).name);
-        plan.emplace_back(i, name);
         const auto c = copies.find(name);
         if (c != copies.end()) plan.emplace_back(i, c->second);
+        else                   plan.emplace_back(i, name);
     }
     for (const auto& [i, name] : plan) {
         const RadFileEntry& e = f.entry(i);

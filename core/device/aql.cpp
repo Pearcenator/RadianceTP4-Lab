@@ -695,13 +695,8 @@ struct Stream {
     bool            frontier_open = false;
     bool            prev_chained = false;
     /* Consecutive packets published without the HSA barrier bit (chained or overlap): capped at
-     * kChainUnbarredMax so reserve() and tape_idle()'s kReserveMargin proof always holds, and
-     * bounded by cumulative waves/blocks so spinning chained blocks cannot starve an upstream
-     * chained kernel of CU slots. */
+     * kChainUnbarredMax so reserve() and tape_idle()'s kReserveMargin proof always holds. */
     uint32_t        unbarred = 0;
-    uint64_t        unbarred_waves = 0;
-    uint64_t        unbarred_blocks = 0;
-    bool            large_lds_inflight = false;
     /* Whether a packet that adds nothing to the counter (a plain kernel) may still be running: one
      * launched since the last packet whose barrier bit held it behind everything before. A chained
      * kernel's wait covers only chained blocks, so while this is set the next one keeps its bit. */
@@ -738,8 +733,9 @@ uint32_t                  g_queue_gen[kMaxQueues];
  * another computes on the card, so a model's queues outlive it here and the next engine on that
  * card takes them over. A kept queue holds its context save area on the card, about 41 MiB on an
  * R9700 (24 of them 0.99 GiB, measured). The queues of a card are destroyed at process exit, and
- * where the caller answers for nothing computing on the card (a_stream_trim). Keyed by card and
- * priority.
+ * where the caller answers for nothing computing on the card (a_stream_trim). One oldest-first
+ * pool per card; priority is updated on reuse via hsa_amd_queue_set_priority so a high-priority
+ * caller reuses an existing queue instead of opening an extra one and breaking pipe order.
  *
  * Handed out oldest first. The firmware puts a card's queues on its pipes in the order they were
  * created, alternating; an engine's two compute lanes on one pipe run ~50% slower in decode than on
@@ -749,7 +745,7 @@ uint32_t                  g_queue_gen[kMaxQueues];
  * the stock plugins (27B with DFlash2, Gemma 4 31B with MTP, tp 2): the same step times either way,
  * the second lane being nearly idle in decode there. */
 std::mutex                g_spare_mu;
-std::vector<Stream*>      g_spare[kMaxDevices][2];
+std::vector<Stream*>      g_spare[kMaxDevices];
 
 /* The queue an id names, or null once it is destroyed. The slot's id is stored before its queue
  * (release), so a queue read here that belongs to a later generation is seen with that
@@ -1330,9 +1326,10 @@ inline void host_writes_out(Stream* s) {
     }
 }
 
-inline void publish(Stream* s, uint64_t idx, uint16_t header, uint16_t setup) {
+inline void publish(Stream* s, uint64_t idx, uint16_t header, uint16_t setup,
+                    bool flush_hdp = true) {
     s->wr = idx + 1;
-    host_writes_out(s);                 /* the argument slot, in VRAM before the header */
+    if (flush_hdp) host_writes_out(s);  /* the argument slot, in VRAM before the header */
     __atomic_store_n(reinterpret_cast<uint32_t*>(
                          static_cast<hsa_kernel_dispatch_packet_t*>(s->q->base_address) +
                          (idx & s->mask)),
@@ -1383,6 +1380,9 @@ struct Tape {
     std::vector<TapeRec> rec;
     std::vector<unsigned char> karg_host;   /* the argument blocks, kept to compare tapes by */
     char*                karg = nullptr;    /* placed at the end of the capture */
+    /* Every dispatch's argument block fits one queue argument slot: play writes it beside the
+     * packet instead of giving the tape a VRAM copy of its own. */
+    bool                 queue_kargs = false;
     std::string          bad;               /* why this tape cannot be played, if it cannot */
     /* Last packet the latest play wrote on each queue; the argument block is freed only after
      * all of them are consumed. */
@@ -1523,13 +1523,7 @@ inline uint64_t blocks_of(const hsa_kernel_dispatch_packet_t* p) {
     return n(p->grid_size_x, p->workgroup_size_x) * n(p->grid_size_y, p->workgroup_size_y) *
            n(p->grid_size_z, p->workgroup_size_z);
 }
-inline uint64_t waves_of(const hsa_kernel_dispatch_packet_t* p) {
-    const uint64_t t = (uint64_t)std::max<uint16_t>(p->workgroup_size_x, 1u) *
-                       (uint64_t)std::max<uint16_t>(p->workgroup_size_y, 1u) *
-                       (uint64_t)std::max<uint16_t>(p->workgroup_size_z, 1u);
-    return blocks_of(p) * ((t + 31u) / 32u);
-}
-inline bool aql_strict_chain_room(const Stream* s) {
+inline bool aql_strict_peer_barrier(const Stream* s) {
     static const int mode = [] {
         const char* e = std::getenv("RADIANCE_AQL_CHAIN_ROOM");
         if (!e || !*e) return -1;
@@ -1537,17 +1531,6 @@ inline bool aql_strict_chain_room(const Stream* s) {
     }();
     if (mode >= 0) return mode != 0;
     return card_shared(s);
-}
-inline bool chain_room(const Stream* s, const hsa_kernel_dispatch_packet_t* p,
-                       uint64_t pkt_blocks, uint64_t pkt_waves) {
-    if (!aql_strict_chain_room(s)) return true;
-    const uint64_t ncu = (s->ord < (int)G().dev.size() && G().dev[(size_t)s->ord].n_cu >= 16u)
-                             ? (uint64_t)G().dev[(size_t)s->ord].n_cu
-                             : 16u;
-    const uint64_t max_w = ncu * 6u;
-    const uint64_t max_b = (s->large_lds_inflight || p->group_segment_size > 32768u)
-                               ? ncu : ncu * 2u;
-    return s->unbarred_waves + pkt_waves <= max_w && s->unbarred_blocks + pkt_blocks <= max_b;
 }
 static_assert(RAD_CHAIN_KARG_OFF >= kKargMax && RAD_CHAIN_KARG_OFF + RAD_CHAIN_REC_BYTES <= kKargSlot,
               "the chain record sits in an argument slot's tail, past every kernel's arguments");
@@ -1590,9 +1573,6 @@ int barrier(Stream* s, hsa_signal_t dep, hsa_signal_t done, int acq, int rel,
     if (rc < 0) { s->unlock(); return rc; }
     s->prev_chained = false;
     s->unbarred = 0;
-    s->unbarred_waves = 0;
-    s->unbarred_blocks = 0;
-    s->large_lds_inflight = false;
     s->plain_inflight = false;
     s->peer_inflight = false;
     s->chain_frontier = s->chain_issued;
@@ -1610,7 +1590,7 @@ int barrier(Stream* s, hsa_signal_t dep, hsa_signal_t done, int acq, int rel,
         s->last_sys_acq = (int64_t)idx;
         s->epoch = G().dev[(size_t)s->ord].host_epoch.load(std::memory_order_acquire);
     }
-    publish(s, idx, header(HSA_PACKET_TYPE_BARRIER_AND, acq, rel), 0);
+    publish(s, idx, header(HSA_PACKET_TYPE_BARRIER_AND, acq, rel), 0, /*flush_hdp=*/false);
     s->unlock();
     return RAD_OK;
 }
@@ -1682,16 +1662,13 @@ int dispatch(Stream* s, const KernelRec* k, dim3 g, dim3 b, void** args, size_t 
     const int rel = ((fence & kFenceReleaseSystem) || has_ride) ? HSA_FENCE_SCOPE_SYSTEM
                                                                 : HSA_FENCE_SCOPE_AGENT;
     /* Behind another chained kernel a chained one waits in its prologue; a completion signal keeps
-     * the bit, since its completion must cover everything before it. Also keep the bit behind a
-     * peer collective (so downstream spinning blocks cannot starve a collective waiting on peers),
-     * when cumulative unbarred occupancy would exceed guaranteed CU residency, or once `unbarred`
-     * reaches kChainUnbarredMax so reserve() never wraps onto a live kernarg slot. */
-    const uint64_t pkt_blocks = blocks_of(p);
-    const uint64_t pkt_waves  = waves_of(p);
-    const bool strict_chain = aql_strict_chain_room(s);
+     * the bit, since its completion must cover everything before it. Keep the bit behind a peer
+     * collective on shared cards (or when RADIANCE_AQL_CHAIN_ROOM=1) so downstream spinning blocks
+     * cannot starve a collective waiting on peers, or once `unbarred` reaches kChainUnbarredMax so
+     * reserve() never wraps onto a live kernarg slot. */
+    const bool strict_peer = aql_strict_peer_barrier(s);
     const bool keep = !(chain && s->prev_chained && !s->plain_inflight && !p->completion_signal.handle &&
-                        !(s->peer_inflight && strict_chain) && s->unbarred < kChainUnbarredMax &&
-                        chain_room(s, p, pkt_blocks, pkt_waves));
+                        !(s->peer_inflight && strict_peer) && s->unbarred < kChainUnbarredMax);
     /* Without the bit, a kernel that acquires for itself takes none from the packet processor,
      * unless the ring or the host asked for this one. */
     publish(s, idx,
@@ -1700,13 +1677,9 @@ int dispatch(Stream* s, const KernelRec* k, dim3 g, dim3 b, void** args, size_t 
             setup);
     s->chain_frontier = s->chain_issued;
     s->frontier_open = !keep;
-    if (chain) s->chain_issued += pkt_blocks;
+    if (chain) s->chain_issued += blocks_of(p);
     s->prev_chained = chain;
     s->unbarred = keep ? 0u : s->unbarred + 1u;
-    const bool large_lds = p->group_segment_size > 32768u;
-    s->unbarred_waves = keep ? (chain ? pkt_waves : 0u) : s->unbarred_waves + pkt_waves;
-    s->unbarred_blocks = keep ? (chain ? pkt_blocks : 0u) : s->unbarred_blocks + pkt_blocks;
-    s->large_lds_inflight = keep ? (chain && large_lds) : (s->large_lds_inflight || large_lds);
     s->plain_inflight = keep ? !chain : s->plain_inflight || !chain;
     s->peer_inflight = keep ? t_peer : s->peer_inflight || t_peer;
     s->unlock();
@@ -1813,20 +1786,25 @@ struct PlayRun {
          * this one runs. */
         const bool chain = r.chain && tape && s->chain_ctr && s->chain_ok &&
                            r.karg_len <= RAD_CHAIN_KARG_OFF && !(r.fence & kFenceReleaseSystem);
+        const bool qkarg = tape && (tape->queue_kargs || (r.chain && r.karg_len <= RAD_CHAIN_KARG_OFF));
         /* A dispatch that depends on what precedes it; the rest overlap the packets in flight
          * (they touch nothing issued since the last dependent one). A plain overlap counts as
          * dependent while the frontier is open: the analysis let it start beside the last
          * dependent packet because that packet's barrier held both behind everything earlier, and
          * a chained packet that dropped the bit holds only itself, in its prologue. */
         const bool dependent = foreign || !r.overlap || done.handle || (!chain && s->frontier_open);
-        if (r.chain && tape) {
+        if (r.kind == kTapeDispatch && qkarg) {
             char* slot = s->karg + (size_t)(idx & s->mask) * kKargSlot;
+            std::memcpy(slot, tape->karg_host.data() + r.karg_off, r.karg_len);
+            p->kernarg_address = slot;
             if (chain) {
-                std::memcpy(slot, tape->karg_host.data() + r.karg_off, r.karg_len);
-                p->kernarg_address = slot;
                 /* An overlap waits for the blocks before the packet it runs beside, and adds its
                  * own, so the next dependent chained kernel waits for it too. */
                 chain_record(s, slot, true, dependent ? s->chain_issued : s->chain_frontier);
+            } else if (r.chain && r.karg_len <= RAD_CHAIN_KARG_OFF) {
+                /* Clear any stale chain record left in this recycled queue slot when replaying a
+                 * chain-capable kernel unchained. */
+                chain_record(s, slot, false, 0);
             }
         }
         bool asked = false;
@@ -1842,15 +1820,11 @@ struct PlayRun {
          * start early (it touched nothing in flight) adds nothing to the counter, so a chained
          * kernel that reads its output and sits behind a chained one (a cache read beside a
          * collective, say) would wait for the chained blocks only. */
-        const uint64_t pkt_blocks = blocks_of(p);
-        const uint64_t pkt_waves  = waves_of(p);
-        const bool strict_chain = aql_strict_chain_room(s);
+        const bool strict_peer = aql_strict_peer_barrier(s);
         if (chain && s->prev_chained && !s->plain_inflight && !foreign && !done.handle) ordered = false;
-        /* Keep a barrier behind a peer collective and whenever cumulative unbarred work would
-         * exceed guaranteed CU residency on shared cards (or when RADIANCE_AQL_CHAIN_ROOM=1) so
-         * downstream spinning blocks cannot starve an upstream chained kernel or collective. */
-        if (chain && s->peer_inflight && strict_chain) ordered = true;
-        if (chain && !ordered && !chain_room(s, p, pkt_blocks, pkt_waves)) ordered = true;
+        /* Keep a barrier behind a peer collective on shared cards (or when RADIANCE_AQL_CHAIN_ROOM=1)
+         * so downstream spinning blocks cannot starve an upstream collective. */
+        if (chain && s->peer_inflight && strict_peer) ordered = true;
         if (s->unbarred >= kChainUnbarredMax) ordered = true;
         if (stamp) {
             stamp->ordered = ordered;
@@ -1869,13 +1843,9 @@ struct PlayRun {
             s->chain_frontier = s->chain_issued;
             s->frontier_open = !ordered;
         }
-        if (chain) s->chain_issued += pkt_blocks;
+        if (chain) s->chain_issued += blocks_of(p);
         s->prev_chained = chain;
         s->unbarred = ordered ? 0u : s->unbarred + 1u;
-        const bool large_lds = p->group_segment_size > 32768u;
-        s->unbarred_waves = ordered ? (chain ? pkt_waves : 0u) : s->unbarred_waves + pkt_waves;
-        s->unbarred_blocks = ordered ? (chain ? pkt_blocks : 0u) : s->unbarred_blocks + pkt_blocks;
-        s->large_lds_inflight = ordered ? (chain && large_lds) : (s->large_lds_inflight || large_lds);
         s->plain_inflight = ordered ? !chain : s->plain_inflight || !chain;
         s->peer_inflight = ordered ? r.peer != 0 : s->peer_inflight || r.peer != 0;
         s->wr = idx + 1;
@@ -2205,7 +2175,7 @@ int a_stream_create(RadStream* out, int high_priority) {
         Stream* r = nullptr;
         {
             std::lock_guard<std::mutex> lk(g_spare_mu);
-            auto& v = g_spare[ord][high_priority ? 1 : 0];
+            auto& v = g_spare[ord];
             if (!v.empty()) { r = v.front(); v.erase(v.begin()); }
         }
         if (r) {
@@ -2225,13 +2195,16 @@ int a_stream_create(RadStream* out, int high_priority) {
                 r->frontier_open = false;
                 r->prev_chained = false;
                 r->unbarred = 0;
-                r->unbarred_waves = 0;
-                r->unbarred_blocks = 0;
-                r->large_lds_inflight = false;
                 r->plain_inflight = false;
                 r->peer_inflight = false;
                 r->ride.handle = 0;
                 r->link_hold = 0;
+                const bool want_high = high_priority != 0;
+                if (r->high != want_high &&
+                    hsa_amd_queue_set_priority(r->q, want_high ? HSA_AMD_QUEUE_PRIORITY_HIGH
+                                                               : HSA_AMD_QUEUE_PRIORITY_NORMAL) == HSA_STATUS_SUCCESS) {
+                    r->high = want_high;
+                }
                 *reinterpret_cast<volatile uint64_t*>(r->chain_ctr) = 0;
                 _mm_sfence();
                 {
@@ -2400,7 +2373,7 @@ void a_stream_destroy(RadStream rs) {
         tape_reap();
         std::lock_guard<std::mutex> lk(g_spare_mu);
         s->in_spare.store(true, std::memory_order_release);
-        g_spare[s->ord][s->high ? 1 : 0].push_back(s);
+        g_spare[s->ord].push_back(s);
         return;
     }
     stream_close(s);
@@ -2416,7 +2389,7 @@ void a_stream_counts(int ord, int* open, int* idle) {
             for (const Stream* s : G().streams) n += s->ord == ord;
         }
         std::lock_guard<std::mutex> lk(g_spare_mu);
-        k = (int)(g_spare[ord][0].size() + g_spare[ord][1].size());
+        k = (int)g_spare[ord].size();
     }
     if (open) *open = n;
     if (idle) *idle = k;
@@ -2450,16 +2423,14 @@ int a_stream_trim(int ord, int keep) {
                     return 0;
             }
         }
-        left = g_spare[ord][0].size() + g_spare[ord][1].size();
-        for (int hi = 1; hi >= 0; --hi) {
-            auto& v = g_spare[ord][hi];
-            for (size_t i = v.size(); i > 0 && left > (size_t)std::max(keep, 0); --i) {
-                Stream* cand = v[i - 1];
-                if (cand->drain_refs.load(std::memory_order_acquire) > 0) continue;
-                go.push_back(cand);
-                v.erase(v.begin() + (long)(i - 1));
-                --left;
-            }
+        left = g_spare[ord].size();
+        auto& v = g_spare[ord];
+        for (size_t i = v.size(); i > 0 && left > (size_t)std::max(keep, 0); --i) {
+            Stream* cand = v[i - 1];
+            if (cand->drain_refs.load(std::memory_order_acquire) > 0) continue;
+            go.push_back(cand);
+            v.erase(v.begin() + (long)(i - 1));
+            --left;
         }
     }
     for (Stream* s : go) stream_close(s);
@@ -2867,6 +2838,15 @@ RadTape a_tape_end(int keep) {
             tape_free(t);
             return nullptr;
         }
+    }
+    bool all_fit = true;
+    for (const TapeRec& r : t->rec)
+        if (r.kind == kTapeDispatch && r.karg_len > kKargSlot) { all_fit = false; break; }
+    if (!t->karg_host.empty() && all_fit) {
+        t->queue_kargs = true;
+        for (TapeRec& r : t->rec)
+            if (r.kind == kTapeDispatch) r.pkt.kernarg_address = nullptr;
+        return t;
     }
     if (!t->karg_host.empty()) {
         Dev& d = G().dev[(size_t)ord];
