@@ -1145,6 +1145,102 @@ __global__ __launch_bounds__(32 * WV) void mix_split_retire_kernel(
     if (CH::on) r4d_chain_done();
 }
 
+/* Single-launch batched split-K + atomic last-WG retirement for verify/concurrency heights
+ * (9 <= rows <= 24, HC <= 4, R = 4): keeps mix_split_kernel<HC, 4, 8, 4>'s 4x fn weight reuse
+ * and exact chunk summation order while retiring all nr <= 4 rows in parallel across waves
+ * 0..nr-1 of the last chunk WG, eliminating mix_finish_kernel (86 launches/step on Block-8/c2/c4). */
+template <int HC, int R, int WV, int TS, class CH>
+__global__ __launch_bounds__(32 * WV) void mix_split_retire_batch_kernel(
+    const uint16_t* h, long hp, const float* fn, long fp, float* part, unsigned* ctr, MixOut o,
+    int chunks, long rows) {
+    if (CH::on) r4d_chain_wait();
+    constexpr int MIX = HC * (HC + 2), S = MIX + 1, JW = (MIX + WV - 1) / WV;
+    const int tid = threadIdx.x, lane = tid & 31, wave = tid >> 5, chunk = blockIdx.x;
+    const long tile = (long)blockIdx.y, r0 = tile * R;
+    if (r0 < rows) {
+        const int nr = (r0 + R <= rows) ? R : (int)(rows - r0);
+        const int c0 = chunk * kMixCols;
+        const float* wr[JW];
+#pragma unroll
+        for (int q = 0; q < JW; ++q) {
+            const int j = wave + WV * q;
+            wr[q] = fn + (long)(j < MIX ? j : 0) * fp;
+        }
+        const uint16_t* hr[R];
+#pragma unroll
+        for (int r = 0; r < R; ++r) hr[r] = h + (r < nr ? r0 + r : r0) * hp;
+        float acc[JW + 1][R];
+#pragma unroll
+        for (int q = 0; q <= JW; ++q)
+#pragma unroll
+            for (int r = 0; r < R; ++r) acc[q][r] = 0.0f;
+        auto walk = [&](auto full, auto sq) {
+            constexpr bool FULL = decltype(full)::value, SQ = decltype(sq)::value;
+#pragma unroll 1
+            for (int t0 = 0; t0 < kMixCols / 32; t0 += TS) {
+                float v[TS][R], w[TS][JW];
+#pragma unroll
+                for (int u = 0; u < TS; ++u) {
+                    const int col = c0 + (t0 + u) * 32 + lane;
+                    const bool in = FULL || col < o.width;
+                    const int cc = in ? col : 0;
+#pragma unroll
+                    for (int r = 0; r < R; ++r) v[u][r] = in ? ds_bf(hr[r][cc]) : 0.0f;
+#pragma unroll
+                    for (int q = 0; q < JW; ++q) w[u][q] = in ? wr[q][cc] : 0.0f;
+                }
+#pragma unroll
+                for (int u = 0; u < TS; ++u) {
+#pragma unroll
+                    for (int q = 0; q < JW; ++q)
+#pragma unroll
+                        for (int r = 0; r < R; ++r) acc[q][r] += v[u][r] * w[u][q];
+                    if (SQ)
+#pragma unroll
+                        for (int r = 0; r < R; ++r) acc[JW][r] += v[u][r] * v[u][r];
+                }
+            }
+        };
+        const bool full = c0 + kMixCols <= o.width, sq = wave == MIX % WV;
+        if (full) {
+            if (sq) walk(std::true_type{}, std::true_type{});
+            else walk(std::true_type{}, std::false_type{});
+        } else {
+            if (sq) walk(std::false_type{}, std::true_type{});
+            else walk(std::false_type{}, std::false_type{});
+        }
+#pragma unroll
+        for (int q = 0; q <= JW; ++q) {
+            const int j = q < JW ? wave + WV * q : MIX;
+            if (q < JW ? j >= MIX : !sq) continue;
+#pragma unroll
+            for (int r = 0; r < R; ++r) {
+                const float s = r4d_wave_sum(acc[q][r]);
+                if (!lane && r < nr) part[((r0 + r) * S + j) * chunks + chunk] = s;
+            }
+        }
+        __builtin_amdgcn_fence(__ATOMIC_RELEASE, "agent");
+        __shared__ unsigned s_last;
+        lds_barrier();
+        if (tid == 0) {
+            const bool last =
+                __hip_atomic_fetch_add(&ctr[tile * 32], 1u, __ATOMIC_ACQ_REL,
+                                       __HIP_MEMORY_SCOPE_AGENT) + 1u == (unsigned)chunks;
+            if (last)
+                __hip_atomic_store(&ctr[tile * 32], 0u, __ATOMIC_RELAXED,
+                                   __HIP_MEMORY_SCOPE_AGENT);
+            s_last = last ? 1u : 0u;
+        }
+        lds_barrier();
+        if (s_last && wave < nr) {
+            __builtin_amdgcn_fence(__ATOMIC_ACQUIRE, "agent");
+            mix_finish_row<HC>(part, chunks, o, r0 + wave);
+        }
+        lds_barrier();
+    }
+    if (CH::on) r4d_chain_done();
+}
+
 #define DS_MIX_FINISH_PARAMS                                                                       \
     const float* part, int chunks, MixOut o, long rows
 template <int HC>
@@ -1230,12 +1326,21 @@ int mix_emit(RadStream stream, const RadTensor& h, const RadTensor& fn, const Mi
                 const char* s = std::getenv("RADIANCE_DS41_MIX_RETIRE");
                 return !s || !*s || std::strcmp(s, "0") != 0;
             }();
-            if (retire_on && rows <= 8) {
+            if (retire_on && rows <= 24) {
                 if (unsigned* ctr = r4d::keyed_block(r4d::Keyed::MhcMix, stream, o.pre,
                                                      8u * 32u * sizeof(unsigned))) {
-                    return R4D_CH_EMIT(chain, stream, (mix_split_retire_kernel<HC, 8, kMixSteps, CH>),
-                                       dim3((unsigned)chunks, (unsigned)rows), dim3(256), 0,
-                                       (const uint16_t*)h.data, (long)h.stride[0],
+                    if (rows <= 8) {
+                        return R4D_CH_EMIT(chain, stream,
+                                           (mix_split_retire_kernel<HC, 8, kMixSteps, CH>),
+                                           dim3((unsigned)chunks, (unsigned)rows), dim3(256), 0,
+                                           (const uint16_t*)h.data, (long)h.stride[0],
+                                           (const float*)fn.data, (long)fn.stride[0], part, ctr, o,
+                                           (int)chunks, rows);
+                    }
+                    return R4D_CH_EMIT(chain, stream,
+                                       (mix_split_retire_batch_kernel<HC, 4, 8, 4, CH>),
+                                       dim3((unsigned)chunks, (unsigned)((rows + 3) / 4)),
+                                       dim3(256), 0, (const uint16_t*)h.data, (long)h.stride[0],
                                        (const float*)fn.data, (long)fn.stride[0], part, ctr, o,
                                        (int)chunks, rows);
                 }
