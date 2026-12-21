@@ -1729,12 +1729,13 @@ static int buffers(RadBuilder* b, Model& m) {
     mw.ids = db(nm.f("expert_ids"), RAD_I32, { T, c.top_k });
     mw.ew = db(nm.f("expert_weights"), RAD_F32, { T, c.top_k });
     mw.eoff = db(nm.f("expert_offsets"), RAD_I32, { c.n_expert + 1 });
-    if ((m.trim & kTrimRouteTable) && !m.dsp.on) {
-        /* The model's routing table (rad_route_table): each layer's router writes its own row at
-         * the model's expert count, so its report copies nothing. Not with the drafter, whose
-         * stages report as layers past the trunk from a wire of their own. */
-        mw.ecnt = db(nm.f("expert_counts"), RAD_I32, { c.n_layer, c.n_expert },
-                     RAD_BUF_PERSIST);
+    if ((m.trim & kTrimRouteTable) && (!m.dsp.on || m.dsp.n_expert <= c.n_expert)) {
+        /* The model's routing table (rad_route_table): each layer's router (trunk 0..n_layer-1
+         * and DSpark stages base..base+n_stage-1) writes its own row at pitch c.n_expert, so
+         * rad_route_report copies nothing (eliminates 43 copy16 blits + opaque barriers/step). */
+        const int64_t r_layers =
+            std::max<int64_t>(c.n_layer, m.dsp.on ? (int64_t)(m.dsp.base + m.dsp.n_stage) : 0);
+        mw.ecnt = db(nm.f("expert_counts"), RAD_I32, { r_layers, c.n_expert }, RAD_BUF_PERSIST);
         DS_TRY(rad_route_table(b, mw.ecnt));
         mw.ecnt_pitch = c.n_expert;
     } else {
@@ -3013,8 +3014,14 @@ static int dsp_declare(RadBuilder* b, Model& m, const RadBuildCtx* ctx) {
     mw.ids = decl_b(b, nm.f("dspark_expert_ids"), RAD_I32, { Q, d.top_k });
     mw.ew = decl_b(b, nm.f("dspark_expert_weights"), RAD_F32, { Q, d.top_k });
     mw.eoff = decl_b(b, nm.f("dspark_expert_offsets"), RAD_I32, { d.n_expert + 1 });
-    /* Persistent for the same reason as the trunk's (expert_counts above). */
-    mw.ecnt = decl_b(b, nm.f("dspark_expert_counts"), RAD_I32, { d.n_expert }, RAD_BUF_PERSIST);
+    /* Share the model's routing table when enabled so DSpark stages write directly to rows
+     * base..base+n_stage-1 at pitch c.n_expert without copy16 blits. */
+    if (m.mw.ecnt_pitch >= d.n_expert) {
+        mw.ecnt = m.mw.ecnt;
+        mw.ecnt_pitch = m.mw.ecnt_pitch;
+    } else {
+        mw.ecnt = decl_b(b, nm.f("dspark_expert_counts"), RAD_I32, { d.n_expert }, RAD_BUF_PERSIST);
+    }
     mw.sorted = decl_b(b, nm.f("dspark_expert_sorted"), RAD_I32, { Q * d.top_k });
     mw.egu = bf("dspark_expert_gate_up", { Q * d.top_k, 2 * c.n_ff });
     mw.eff.x = bf("dspark_expert_ff", { Q * d.top_k, c.n_ff });

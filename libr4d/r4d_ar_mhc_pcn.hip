@@ -980,8 +980,15 @@ __global__ __launch_bounds__(THR) void ar_mhc_pcn_hq_tail_kernel(
     ar_mhc_pcn_hq_tail_body<WF32, THR, HCM, WS>(R4D_ARMHC_HQ_ARGS_PASS, tail, nbt);
 }
 
-/* No chained tail form: its chain bracket around the tail body spilled (sgpr 404, radisa strict).
- * A chained launch takes r4dchain_ar_mhc_pcn_hq_wide instead, which computes the same rows. */
+/* Chained two-shot tail form for WS <= 4, HCM <= 4 (e.g. 4-rank DeepSeek-V4.1 M >= 5).
+ * Verified spill-free under radisa --strict; wider WS/HCM stay on r4dchain_ar_mhc_pcn_hq_wide. */
+template <bool WF32, uint32_t THR, int HCM, int WS>
+__global__ __launch_bounds__(THR) void r4dchain_ar_mhc_pcn_hq_tail(
+    R4D_ARMHC_HQ_ARGS_DECL, unsigned int* __restrict__ tail, int nbt) {
+    r4d_chain_wait();
+    ar_mhc_pcn_hq_tail_body<WF32, THR, HCM, WS>(R4D_ARMHC_HQ_ARGS_PASS, tail, nbt);
+    r4d_chain_done();
+}
 
 #undef R4D_ARMHC_HQ_ARGS_PASS
 #undef R4D_ARMHC_HQ_ARGS_DECL
@@ -1053,7 +1060,8 @@ static int ar_mhc_pcn_hq_launch(const long* ps, const long* pf, R4D_AMPHQ_REST_D
     const long n16 = ((long)M * n) >> 3;
     const long sh_max = n16 / WS + (n16 % WS ? 1 : 0);
     const int base_thr = r4d_act_threads(M, n);
-    if (!chain_ok && tail_nbt > 0 && tail_ctr && base_thr == 1024 && M >= 5 && M <= 96 &&
+    const bool tail_chain_ok = !chain_ok || (WS <= 4 && hc <= 4);
+    if (tail_chain_ok && tail_nbt > 0 && tail_ctr && base_thr == 1024 && M >= 5 && M <= 96 &&
         tail_nbt < R4D_AR_WIDE_MAX_BLOCKS && 2L * sh_max <= slot_stride16) {
         const int ep = (tail_nbt + M <= R4D_AR_WIDE_MAX_BLOCKS) ? M
                                                                  : (R4D_AR_WIDE_MAX_BLOCKS - tail_nbt);
@@ -1081,7 +1089,14 @@ static int ar_mhc_pcn_hq_launch(const long* ps, const long* pf, R4D_AMPHQ_REST_D
                            (int)slot_stride16, rank, drain, acq, pub, (long long*)gate,            \
                            (unsigned int*)gate_ctr, (unsigned int*)tail_ctr, tail_nbt)
 #define R4D_AMPTHQ_K(WF, T, HM)                                                                    \
-        R4D_AMPTHQ_L((ar_mhc_pcn_hq_tail_kernel<WF, T, HM, WS>), T)
+        do {                                                                                       \
+            if constexpr (WS <= 4 && HM <= 4) {                                                    \
+                if (chain_ok) R4D_AMPTHQ_L((r4dchain_ar_mhc_pcn_hq_tail<WF, T, HM, WS>), T);       \
+                else          R4D_AMPTHQ_L((ar_mhc_pcn_hq_tail_kernel<WF, T, HM, WS>), T);         \
+            } else {                                                                               \
+                R4D_AMPTHQ_L((ar_mhc_pcn_hq_tail_kernel<WF, T, HM, WS>), T);                       \
+            }                                                                                      \
+        } while (0)
 #define R4D_AMPTHQ_W(WF)                                                                           \
         do { if (hc <= 4) R4D_AMPTHQ_K(WF, 1024, 4); else R4D_AMPTHQ_K(WF, 512, 8); } while (0)
         if (w_f32) R4D_AMPTHQ_W(true);
