@@ -360,6 +360,7 @@ struct NemoChonkMoe {
     NormQuantPair     ln_nq{};
     ActQ              ln_act{};
     rad_op            op_ar_ln = 0, op_ar_gather_ln = 0;
+    int64_t           ar_ln_rows = 0;
     NemoChonkRelu2Mlp shared{};
     MoeQ              moe{};
     rad_op            op_add = 0, op_shared_ar = 0, op_trunk_ar = 0;
@@ -560,10 +561,55 @@ struct NemoChonkMoe {
         return RAD_OK;
     }
 
-    /* The scratch, once for every MoE layer (the routed planes are sized by the shape and Config,
-     * which every layer shares); `shortcut`, `in` and `out` are the caller's. */
+    /* Declare the routed intermediates (`egu` and `eff` + its activation pair) for one local
+     * expert width `eff_w`. Models with per-layer expert widths call this once per unique `eff_w`
+     * so `brows()` keeps the exact trailing stride for every layer (and the arena aliases them).
+     * When `tag` is null or empty, uses the legacy buffer names (`mistrallarge5_moe.{egu,eff}`). */
+    static int declare_expert_wire(RadBuilder* b, Names& nm, const Geom& g,
+                                   const NemoChonkFfnShape& s, const Config& c, int64_t eff_w,
+                                   const char* tag, MoeQ::Wire* m) {
+        if (!b || !m || eff_w <= 0) return RAD_E_INVAL;
+        const int64_t slots = pass_rows(g, c) * s.top_k;
+        auto decl_exp_act = [&](ActQ& a, const char* name, int64_t width, int64_t rows) {
+            if (c.expert_a8) {
+                a.q8_fed = a.q8_rot = true;
+                return a.declare_qs(b, nm, mistrallarge5_expert_geom(g, width), name, width, rows,
+                                    true, false, RAD_SCALE_GROUP);
+            }
+            a.group = RAD_MX_GROUP;
+            a.ue8m0 = true;
+            return a.declare_qs(b, nm, mistrallarge5_expert_geom(g, width), name, width, rows);
+        };
+        char egu_name[96], eff_name[96];
+        if (tag && *tag) {
+            std::snprintf(egu_name, sizeof egu_name, "mistrallarge5_moe.egu%s", tag);
+            std::snprintf(eff_name, sizeof eff_name, "mistrallarge5_moe.eff%s", tag);
+        } else {
+            std::snprintf(egu_name, sizeof egu_name, "mistrallarge5_moe.egu");
+            std::snprintf(eff_name, sizeof eff_name, "mistrallarge5_moe.eff");
+        }
+        /* Ungated: the first GEMM is local expert_ff wide, not twice it. Skip the bf16 activation
+         * plane when relu2_clamped_quant_fp8 is available (the MXFP4 experts read only eff.q/s,
+         * so an unused eff.x would otherwise stay pinned across the entire arena lifetime). */
+        m->egu = decl_b(b, nm.f("%s", egu_name), RAD_BF16, { slots, eff_w });
+        m->eff = ActQ{};
+        const bool need_eff_x = c.calib || c.expert_a8 ||
+                                !(s.clamp > 0.0 && (eff_w & 31) == 0 &&
+                                  rad_op_declared(b, "relu2_clamped_quant_fp8"));
+        if (need_eff_x) {
+            m->eff.x = decl_b(b, nm.f("%s", eff_name), RAD_BF16, { slots, eff_w });
+            if (!m->eff.x) return RAD_E_INVAL;
+        }
+        if (!m->egu) return RAD_E_INVAL;
+        return decl_exp_act(m->eff, eff_name, eff_w, slots);
+    }
+
+    /* The scratch, once for every MoE layer (with `with_expert_wire=false`, the caller declares
+     * `egu`/`eff` per unique local expert width via declare_expert_wire); `shortcut`, `in` and
+     * `out` are the caller's. */
     static int declare_wire(RadBuilder* b, Names& nm, const Geom& g, const NemoChonkFfnShape& s,
-                            const Config& c, Wire* w, int64_t route_layers = 0) {
+                            const Config& c, Wire* w, int64_t route_layers = 0,
+                            bool with_expert_wire = true) {
         if (!b || !w) return RAD_E_INVAL;
         RAD_ARCH_TRY(s.check());
         RAD_ARCH_TRY(check_config(s, c));
@@ -627,22 +673,12 @@ struct NemoChonkMoe {
         }
         m.sorted = decl_b(b, nm.f("mistrallarge5_moe.sorted"), RAD_I32, { slots });
         m.inv = decl_b(b, nm.f("mistrallarge5_moe.inv"), RAD_I32, { slots });
-        /* Ungated: the first GEMM is local expert_ff wide, not twice it. Skip the bf16 activation
-         * plane when relu2_clamped_quant_fp8 is available (the MXFP4 experts read only eff.q/s,
-         * so an unused eff.x would otherwise stay pinned across the entire arena lifetime). */
-        m.egu = decl_b(b, nm.f("mistrallarge5_moe.egu"), RAD_BF16, { slots, eff_w });
-        const bool need_eff_x = c.calib || c.expert_a8 ||
-                                !(s.clamp > 0.0 && (eff_w & 31) == 0 &&
-                                  rad_op_declared(b, "relu2_clamped_quant_fp8"));
-        if (need_eff_x) {
-            m.eff.x = decl_b(b, nm.f("mistrallarge5_moe.eff"), RAD_BF16, { slots, eff_w });
-            if (!m.eff.x) return RAD_E_INVAL;
-        }
+
         m.edn = decl_b(b, nm.f("mistrallarge5_moe.edn"), RAD_BF16, { slots, s.latent });
-        if (!m.logits || !m.ids || !m.ew || !m.eoff || !m.ecnt || !m.sorted || !m.inv || !m.egu ||
-            !m.edn)
+        if (!m.logits || !m.ids || !m.ew || !m.eoff || !m.ecnt || !m.sorted || !m.inv || !m.edn)
             return RAD_E_INVAL;
-        return decl_exp_act(m.eff, "mistrallarge5_moe.eff", eff_w, slots);
+        if (!with_expert_wire) return RAD_OK;
+        return declare_expert_wire(b, nm, g, s, c, eff_w, nullptr, &m);
     }
 
     /* `pre`: the checkpoint's "layers.L", L the index of the mixer before the `E` (MoE tensors are
@@ -735,7 +771,9 @@ struct NemoChonkMoe {
         const char* fc2_src = nm.ckpt("%s.routed_expert_up_proj.weight", pre);
         if (!fc2.mapped) RAD_ARCH_TRY(fc2.probe(b, nm, g, lat_out, { fc2_src }));
         const bool ln_bf16 = cfg.ln_probed && !fc2.probed_i8;
-        const bool fuse_ar_ln = !ln_bf16 && g.world == 2 && w.ln.q8_fed && w.ln.q8_rot &&
+        const bool fuse_ar_ln = !ln_bf16 &&
+                                (g.world == 2 || (g.world == 4 && g.wire_exact && s.latent <= 28672)) &&
+                                w.ln.q8_fed && w.ln.q8_rot &&
                                 w.ln.cq() && w.ln.cs() && (s.latent % w.ln.cg() == 0) &&
                                 rad_op_declared(b, "ar_rmsnorm_had_quant_i8g") != 0;
         if (fuse_ar_ln) ms.cfg.no_reduce = 1;
@@ -761,7 +799,7 @@ struct NemoChonkMoe {
             if (!w_lnorm) return RAD_E_INVAL;
             if (fuse_ar_ln) {
                 const int64_t gmax = std::min<int64_t>(pass_rows(g, cfg), 64);
-                if (rad_op_declared(b, "ar_gather_rmsnorm_had_quant_i8g") != 0) {
+                if (g.world == 2 && rad_op_declared(b, "ar_gather_rmsnorm_had_quant_i8g") != 0) {
                     const rad_buf idx_buf = moe.scatter_inv ? w.moe.inv : w.moe.sorted;
                     const RadParam gps[] = {
                         RAD_RANGE("M", 1, gmax),
@@ -787,21 +825,38 @@ struct NemoChonkMoe {
                     }
                 }
                 if (!op_ar_gather_ln || gmax < g.max_tok) {
+                    const int64_t ar_cap = g.world == 4
+                        ? std::min<int64_t>(g.max_tok, 64)
+                        : g.max_tok;
                     const RadParam lps[] = {
-                        RAD_RANGE("M", 1, g.max_tok),
+                        RAD_RANGE("M", 1, ar_cap),
                         RAD_INT("n", s.latent),
                         RAD_F64("eps", s.eps),
                         RAD_INT("group", w.ln.cg()),
                         RAD_INT("world_size", g.world),
                         RAD_STR("dtype", "bf16"),
                         RAD_F64("wadd", 0.0),
+                        RAD_INT("wire", 0),
                         RAD_INT("overlap", 1),
                     };
                     const int nlp = (int)(sizeof lps / sizeof lps[0]) - (cfg.overlap_lane ? 0 : 1);
-                    op_ar_ln = rw(b, rad_decl_op(b, "ar_rmsnorm_had_quant_i8g",
-                                                 lps, nlp, &w_lnorm, 1),
+                    const rad_op ar_ln_id = g.world == 4
+                        ? rad_decl_op_optional(b, "ar_rmsnorm_had_quant_i8g", lps, nlp, &w_lnorm, 1)
+                        : rad_decl_op(b, "ar_rmsnorm_had_quant_i8g", lps, nlp, &w_lnorm, 1);
+                    op_ar_ln = rw(b, ar_ln_id,
                                   { w.lat.x }, { w.ln.cq(), w.ln.cs(), w.ln.x, w.lat.x });
-                    if (!op_ar_ln) return RAD_E_INVAL;
+                    if (op_ar_ln) ar_ln_rows = ar_cap;
+                    if (!op_ar_ln && g.world == 2) return RAD_E_INVAL;
+                    if (g.world == 4 && (!op_ar_ln || ar_ln_rows < g.max_tok)) {
+                        /* 4-rank fallback (non-P2P, or prefill chunks T > 64 where two-shot
+                         * all_reduce + full-grid norm beats 8-block one-shot AR+norm). */
+                        op_lat_ar = decl_all_reduce(b, gl, w.lat.x);
+                        if (!op_lat_ar) return RAD_E_INVAL;
+                        Geom gn = g;
+                        gn.eps = s.eps;
+                        ln_act = w.ln;
+                        RAD_ARCH_TRY(ln_nq.declare(b, gn, w_lnorm, w.lat.x, ln_act, s.latent));
+                    }
                 }
             } else {
                 Geom gn = g;
@@ -905,11 +960,12 @@ struct NemoChonkMoe {
                         brows(w.ln.cs(), T),
                         fc2_write_x_ ? brows(w.ln.x, T) : RAD_NONE,
                         RAD_NONE);
-        } else if (op_ar_ln) {
+        } else if (op_ar_ln && T <= ar_ln_rows) {
             RAD_ISSUE_N(c, op_ar_ln, T, brows(w.lat.x, T), RAD_NONE, RAD_W(w_lnorm),
                         brows(w.ln.cq(), T), brows(w.ln.cs(), T),
                         fc2_write_x_ ? brows(w.ln.x, T) : RAD_NONE);
         } else {
+            if (op_lat_ar) RAD_ISSUE_N(c, op_lat_ar, T * s.latent, brows(w.lat.x, T), RAD_NONE);
             ln_nq.step(c, T, w_lnorm, w.lat.x, ln_act);
         }
     }
@@ -922,6 +978,28 @@ struct NemoChonkMoe {
         fc2.step(c, w.ln, w.out, T);
     }
 
+    /* Single-lane lane-1 overlap (lane1_routed): the routed compute ran on lane 1 behind the
+     * mixer with MoeQ collective-free; after joining, reduce the latent sum and finish fc2,
+     * shared and combine on lane 0. */
+    void step_routed(RadCtx* c, const RadBatch* batch) const {
+        step_routed_compute(c, batch, batch->n_tok);
+    }
+    void step_routed_rows(RadCtx* c, int64_t T) const {
+        step_routed_compute(c, nullptr, T);
+    }
+    void step_finish(RadCtx* c, const RadBatch* batch) const {
+        step_finish_rows(c, batch->n_tok);
+    }
+    void step_finish_rows(RadCtx* c, int64_t T) const {
+        step_routed_ar_norm(c, T);
+        step_routed_finish(c, T);
+        step_shared(c, T);
+        if (op_shared_ar) RAD_ISSUE_N(c, op_shared_ar, T * s.embd, brows(w.sout, T), RAD_NONE);
+        if (op_add)
+            RAD_ISSUE_N(c, op_add, T, brow_slice(w.out, 0, T, s.embd),
+                        brow_slice(w.sout, 0, T, s.embd), brow_slice(w.out, 0, T, s.embd));
+        if (op_trunk_ar) RAD_ISSUE_N(c, op_trunk_ar, T * s.embd, brows(w.out, T), RAD_NONE);
+    }
 private:
     void step_impl(RadCtx* c, const RadBatch* batch, int64_t T) const {
         step_routed_compute(c, batch, T);
