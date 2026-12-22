@@ -1401,7 +1401,10 @@ static int parse_thinking(const json& b, const OaiLimits& lim, ChatRenderOptions
     if (auto it = opt->template_kwargs.find("reasoning_effort"); it != opt->template_kwargs.end()) {
         bool over = false, deep = false;
         const json v = parse_json_bounded(it->second, 0, &over, &deep);
-        if (!over && !deep && v.is_string()) *effective_effort = v.get<std::string>();
+        if (!over && !deep) {
+            if (v.is_string()) *effective_effort = v.get<std::string>();
+            else if (v.is_number_integer()) *effective_effort = std::to_string(v.get<int64_t>());
+        }
     }
     return RAD_OK;
 }
@@ -2680,7 +2683,10 @@ int parse_chat_request(const std::string& body, const OaiDeps& d, const OaiLimit
         if (auto it = opt.template_kwargs.find("reasoning_effort"); it != opt.template_kwargs.end()) {
             bool over = false, deep = false;
             const json v = parse_json_bounded(it->second, 0, &over, &deep);
-            if (!over && !deep && v.is_string()) out->reasoning_effort = v.get<std::string>();
+            if (!over && !deep) {
+                if (v.is_string()) out->reasoning_effort = v.get<std::string>();
+                else if (v.is_number_integer()) out->reasoning_effort = std::to_string(v.get<int64_t>());
+            }
         }
     }
     /* The request's reasoning_format overrides the deployment's (--reasoning-format), applied by
