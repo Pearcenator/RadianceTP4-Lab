@@ -3103,8 +3103,7 @@ extern "C" int r4d_rad_gemm_i8a8_multi(const RadArgs* a, RadStream stream) {
     if (wide) {
         if ((any_pitched_y || blocks <= 160u) && M <= 16 && max_N <= kw8_lim && ngrp >= 8u &&
             (any_pitched_y || (ngrp % 8u) == 0u)) {
-            if (ngrp == 8u) R4D_I8M_CH(8u, 256u, 1u, true);
-            else            R4D_I8M_CH(8u, 256u, 1u, false);
+            R4D_I8M_CH(8u, 256u, 1u, false);
         } else {
             R4D_I8M_KW(256u);
         }
