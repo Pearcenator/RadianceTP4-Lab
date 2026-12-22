@@ -102,14 +102,14 @@
 <line class="grid" x1="28" y1="390" x2="1092" y2="390" />
 <circle cx="33" cy="406" r="4" fill="#ec4899" />
 <text class="mname" x="44" y="410">Mistral Flash 422B</text>
-<text class="mmeta" x="44" y="426">IQ3R (3.52 bpw) · expert_tiered · MTP-3</text>
+<text class="mmeta" x="44" y="426">pearce-165g IQ3R-Pruned · MTP-3 + Suffix</text>
 <rect class="track" x="306" y="401" width="312" height="16" rx="4" />
-<rect x="306" y="401" width="95.4" height="16" rx="4" fill="#e5484d" />
-<text class="val" x="628" y="413">134.0</text>
-<text class="valm" x="306" y="429">TTFT 124 ms</text>
+<rect x="306" y="401" width="102.3" height="16" rx="4" fill="#e5484d" />
+<text class="val" x="628" y="413">143.8</text>
+<text class="valm" x="306" y="429">TTFT 104 ms</text>
 <rect class="track" x="716" y="401" width="290" height="16" rx="4" />
-<rect x="716" y="401" width="63.1" height="16" rx="4" fill="#f59e0b" />
-<text class="val" x="1016" y="413">2,929</text>
+<rect x="716" y="401" width="99.4" height="16" rx="4" fill="#f59e0b" />
+<text class="val" x="1016" y="413">4,610</text>
 <text class="valm" x="716" y="429">@16K prompt</text>
 <line class="grid" x1="28" y1="436" x2="1092" y2="436" />
 <circle cx="33" cy="452" r="4" fill="#14b8a6" />
@@ -136,6 +136,6 @@
 <text class="val" x="1016" y="505">6,010</text>
 <text class="valm" x="716" y="521">@16K prompt</text>
 <line class="grid" x1="28" y1="532" x2="1092" y2="532" />
-<text class="sub" x="28" y="556">Updated Dec 21, 2026 · 5:56 p.m. CST · Source: docs/benchmarks/history.json</text>
+<text class="sub" x="28" y="556">Updated Dec 22, 2026 · 1:46 p.m. CST · Source: docs/benchmarks/history.json</text>
 <text class="valm" x="1092" y="556" text-anchor="end">Interactive history &amp; filters: pearcenator.github.io/RadianceTP4-Lab</text>
 </svg>

@@ -20,7 +20,7 @@ Measured on this single unified **v2.12.0 + TP4-Lab** build (`BetterBench v26.12
 | **Muse Glimmer 1.5 30B** | 30B multimodal (`IQ8R`, `all_vram`, DFlash2-7, i8 KV) | [Danielkgr/Muse-Glimmer-1.5-30B-IQ8R-Radiance](https://huggingface.co/Danielkgr/Muse-Glimmer-1.5-30B-IQ8R-Radiance) | **225.1 tok/s** | **5,454 tok/s** | 202.0 / 240.6 | 83 ms | DFlash2 depth 7 (**+2.1%** prefill vs v2.11.0; investigating v2.12.0 decode dip) | [`configs/tp4-muse-glimmer-1.5.yaml`](configs/tp4-muse-glimmer-1.5.yaml) |
 | **Hy4 Flash Auto Router** | 220B MoE (`IQR-V4`, 141 GiB, CAST v3 `hy4:auto`) | Local `hy4-flash-iqr-v4-np.rad` + CAST v3 GGUF | **201.0 tok/s** | **5,256 tok/s** | 205.0 / 185.3 | 51 ms | Requires `glm` kernel plugin in `server.kernels` (**+3.7%** decode vs v2.11.0) | [`configs/tp4-hy4-flash-ar.yaml`](configs/tp4-hy4-flash-ar.yaml) |
 | **ERNIE 5.5 Flash Preview** | MoE (`IQ8R` + `IQR-V4`, 121 GiB, DSpark-7) | Local `ernie55-u21.rad` (or [gostar77 IQ8R + DSpark](https://huggingface.co/gostar77/ernie-5.5-flash-iq8r-dspark-radiance)) | **144.3 tok/s** | **2,213 tok/s** | 161.5 / 112.6 | 78 ms | Stock v2.12.0 DSpark + template path fix (**+4.4%** 16K prefill vs v2.11.0) | [`configs/tp4-ernie55-flash.yaml`](configs/tp4-ernie55-flash.yaml) |
-| **Mistral Flash 422B** | 422B-A24B latent MoE (`IQ3R`, 3.52 bpw, 178 GiB, MTP-3) | [Pearcenator/NemoChonk-Flash-422B-IQ3R-RAD](https://huggingface.co/Pearcenator/NemoChonk-Flash-422B-IQ3R-RAD) | **134.0 tok/s** | **2,929 tok/s** | 132.3 / 130.2 | 124 ms | `WRN_FUSE=1` beats `#1592` (`WRN_FUSE=0`, 121.7 t/s) by **+10.1%**; **+3.6%** 16K prefill | [`configs/tp4-nemochonk-flash-256gib.yaml`](configs/tp4-nemochonk-flash-256gib.yaml) |
+| **Mistral Flash 422B (`pearce-165g`)** | 422B-A24B latent MoE (`IQ3R-Pruned`, 165.60 GiB, MTP-3 + Suffix) | [Pearcenator/NemoChonk-Flash-422B-IQ3R-Pruned-165G-RAD](https://huggingface.co/Pearcenator/NemoChonk-Flash-422B-IQ3R-Pruned-165G-RAD) *(private pending review)* | **143.8 tok/s** | **4,610 tok/s** | 142.1 / 132.8 | 104 ms | `--passes 20`, `draft-suffix: "on"`, KLD `0.011739` / `96.245%` Top-1, TP2 192G `49.4 t/s` | [`configs/tp4-nemochonk-flash-256gib.yaml`](configs/tp4-nemochonk-flash-256gib.yaml) / [`TP2 192G`](configs/tp2-nemochonk-flash-192gib.yaml) |
 | **Hemmingway 1.5** *(v2.11.0)* | 27B fine-tune (`IQ4R-S`, 14 GiB, TP2 `all_vram`) | [gostar77/hemmingway-1.5-iq4r-s-tool-tail-mtp-gptq](https://huggingface.co/gostar77/hemmingway-1.5-iq4r-s-tool-tail-mtp-gptq) | **133.1 tok/s** | **3,870 tok/s** | 127.4 / 110.6 | 87 ms | TP2 `all_vram` with adaptive MTP-5 (retained from v2.11.0 baseline) | [`configs/tp4-hemmingway-1.5.yaml`](configs/tp4-hemmingway-1.5.yaml) |
 | **DeepSeek V4.1 Flash 1214 V2** | MoE + MLA + RAM Engram + MXFP4 DSpark (`1.83 bpw` IQR-V4, 236.1 GiB) | [Pearcenator/DeepSeek-V4.1-Flash-1214-IQR-V4-1.83bpw-RAD](https://huggingface.co/Pearcenator/DeepSeek-V4.1-Flash-1214-IQR-V4-1.83bpw-RAD) | **126.1 tok/s** | **6,010 tok/s** | 132.6 / 106.5 | 96 ms | **6,437 t/s** 64K prefill; `draft-hybrid: "off"` + `ar_mhc_pcn` `M<=96` fix; **pull latest `main`** for `reasoning_effort` (`max`/`xhigh`/int `1..100`) fixes | [`configs/tp4-ds41-256gib.yaml`](configs/tp4-ds41-256gib.yaml) / [21-preset matrix](configs/tp2-ds41-128gib.yaml) |
 
@@ -28,6 +28,8 @@ Measured on this single unified **v2.12.0 + TP4-Lab** build (`BetterBench v26.12
 ## Upstream PRs Carried Here (Not Yet in Base Radiance)
 
 Base upstream release: **[Radiance `v2.12.0`](https://codeberg.org/StillDeadcode/radiance/src/tag/v2.12.0)** (`45bdf760`, ABI `52`). Carrying **20** upstream PRs (20 open).
+
+> **New upstream Radiance tag detected:** [`v2.12.1`](https://codeberg.org/StillDeadcode/radiance/src/tag/v2.12.1) (this branch is currently based on `v2.12.0`).
 
 | Upstream PR | Author | Area | What It Adds | Live Upstream Status |
 | --- | --- | --- | --- | --- |
@@ -57,7 +59,7 @@ Base upstream release: **[Radiance `v2.12.0`](https://codeberg.org/StillDeadcode
 - **NemoChonk TP4 Super-Optimizations:** Fused wres_write_read_rmsnorm_had_quant_i8g (toggleable via RADIANCE_ML5_WRN_FUSE=0|1) and Wave 1C group=128 ar_rmsnorm_had_quant_i8g_4rank
 - **Lab Plugins, Configs & Benchmark Dashboard:** 20-cell DeepSeek & 8-model TP4 verified configs, tools/ds41_presets.py, plugin/glm (Hy4), out-of-tree OpenCast v2 ABI 52 build support, YAML/radisa CI checks, live Codeberg PR tracker, and interactive BetterBench dashboard
 
-_Auto-checked against Codeberg on Dec 21, 2026 at 4:51 PM CST via [`scripts/sync_upstream_prs.py`](scripts/sync_upstream_prs.py) (manifest: [`docs/carried_prs.json`](docs/carried_prs.json))._
+_Auto-checked against Codeberg on Dec 22, 2026 at 3:12 PM CST via [`scripts/sync_upstream_prs.py`](scripts/sync_upstream_prs.py) (manifest: [`docs/carried_prs.json`](docs/carried_prs.json))._
 <!-- UPSTREAM-PRS:END -->
 
 ## Recent Fix Release (`reasoning_effort` & `block-fp8` Refusal)

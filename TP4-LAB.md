@@ -23,14 +23,16 @@ All 8 active production models (plus Hemmingway 1.5 retained from v2.11.0) were 
 | **Muse Glimmer 1.5 30B** | 30B multimodal (`IQ8R`, `all_vram`, DFlash2-7, i8 KV) | **225.1 tok/s** | 202.0 / 240.6 | 19.9 ms | 83 ms | 5,454 tok/s | 5,167 tok/s | [`configs/tp4-muse-glimmer-1.5.yaml`](configs/tp4-muse-glimmer-1.5.yaml) |
 | **Hy4 Flash Auto Router** | 220B MoE (`IQR-V4`, 141 GiB, CAST v3 `hy4:auto`) | **201.0 tok/s** | 205.0 / 185.3 | 16.8 ms | 51 ms | 5,256 tok/s | 4,955 tok/s | [`configs/tp4-hy4-flash-ar.yaml`](configs/tp4-hy4-flash-ar.yaml) |
 | **ERNIE 5.5 Flash Preview** | MoE (`IQ8R` + `IQR-V4`, 121 GiB, DSpark-7) | **144.3 tok/s** | 161.5 / 112.6 | 32.4 ms | 78 ms | 2,213 tok/s | 1,939 tok/s | [`configs/tp4-ernie55-flash.yaml`](configs/tp4-ernie55-flash.yaml) |
-| **Mistral Flash 422B** | 422B-A24B latent MoE (`IQ3R`, 3.52 bpw, 178 GiB, MTP-3) | **134.0 tok/s** | 132.3 / 130.2 | 22.6 ms | 124 ms | 2,929 tok/s | 2,898 tok/s | [`configs/tp4-nemochonk-flash-256gib.yaml`](configs/tp4-nemochonk-flash-256gib.yaml) |
+| **Mistral Flash 422B (`pearce-165g`)** | 422B-A24B latent MoE (`IQ3R-Pruned`, 165.60 GiB, MTP-3 + Suffix) | **143.8 tok/s** | 142.1 / 132.8 | 26.7 ms | 104 ms | 4,610 tok/s | 4,523 tok/s | [`configs/tp4-nemochonk-flash-256gib.yaml`](configs/tp4-nemochonk-flash-256gib.yaml) / [`TP2 192G`](configs/tp2-nemochonk-flash-192gib.yaml) |
 | **Hemmingway 1.5** *(v2.11.0)* | 27B fine-tune (`IQ4R-S`, 14 GiB, TP2 `all_vram`) | **133.1 tok/s** | 127.4 / 110.6 | 26.3 ms | 87 ms | 3,870 tok/s | 3,078 tok/s | [`configs/tp4-hemmingway-1.5.yaml`](configs/tp4-hemmingway-1.5.yaml) |
 | **DeepSeek V4.1 Flash 1214 V2** | MoE + MLA + RAM Engram + MXFP4 DSpark (`1.83 bpw` IQR-V4, 236.1 GiB) | **126.1 tok/s** | 132.6 / 106.5 | 26.7 ms | 96 ms | 6,010 tok/s | 6,437 tok/s | [`configs/tp4-ds41-256gib.yaml`](configs/tp4-ds41-256gib.yaml) |
 
-### Mistral Flash 422B `#1592` A/B (v2.12.0)
+### Mistral Flash 422B `pearce-165g` Wave 4 (v2.12.0, `bf947001`)
 
-- **`RADIANCE_ML5_WRN_FUSE=1` (default kept):** 134.0 tok/s decode, 22.6 ms p99, 124 ms TTFT, 2,929 tok/s 16K prefill.
-- **`RADIANCE_ML5_WRN_FUSE=0` (PR `#1592` two-shot):** 121.7 tok/s decode, 24.9 ms p99, 130 ms TTFT, 2,873 tok/s 16K prefill.
+- **Quality (`kld-pruned-tier0`, 85,836 tok / 61 docs):** `KLD mean 0.011739 / p99 0.12386 / Top-1 96.245% / PPL 3.4187` (beats Gostar `160.46 GiB` `0.014639 / 0.15541 / 95.698% / 3.4192`; stock `IQ3R-S` `176.27 GiB` is `0.010360 / 0.10974 / 96.421% / 3.4222`). Refusal probe: `12/12` clean, `0` refused.
+- **TP4 `256 GiB` (`--passes 20`, `draft-suffix: "on"`):** `143.8 tok/s` weighted (`p99 26.7 ms`, `TTFT p50 104 ms`), prefill `2K 3,514 / 8K 4,342 / 16K 4,610 / 32K 4,598 / 64K 4,523 tok/s`, concurrency (`48/48` ok) `c=1 131.6 agg / c=2 185.5 / c=4 238.1 / c=8 294.5`.
+- **TP2 `192 GiB` (`--passes 5`, zero disk paging, `draft-suffix: "on"`):** `49.4 tok/s` weighted (`p99 93.0 ms`, `TTFT p50 711 ms`), prefill `2K 623 / 8K 1,190 / 16K 1,498 / 32K 1,517 / 64K 1,504 tok/s`.
+- **Prior `#1592` A/B (stock `IQ3R-S`, v2.12.0):** `RADIANCE_ML5_WRN_FUSE=1` hit `134.0 tok/s` (`2,929 tok/s` 16K PF) vs `WRN_FUSE=0` `121.7 tok/s` (`2,873 tok/s` 16K PF).
 
 ## v2.12.0 Rebase Issues & Fixes
 

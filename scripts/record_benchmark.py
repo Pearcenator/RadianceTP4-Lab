@@ -73,7 +73,7 @@ MODEL_CATALOG: dict[str, dict[str, Any]] = {
     "mistral-flash-422b": {
         "name": "Mistral Flash 422B",
         "short": "Mistral Flash 422B",
-        "quant": "IQ3R (3.52 bpw) · expert_tiered · MTP-3",
+        "quant": "pearce-165g IQ3R-Pruned · MTP-3 + Suffix",
         "tp": 4,
         "config": "configs/tp4-nemochonk-flash-256gib.yaml",
         "color": "#ec4899",
