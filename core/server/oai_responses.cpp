@@ -355,8 +355,14 @@ int responses_to_chat(const std::string& body, const OaiLimits& lim, std::string
     }
     if (b.contains("max_output_tokens")) o["max_tokens"] = b.at("max_output_tokens");
     auto re = b.find("reasoning");
-    if (re != b.end() && re->is_object() && re->contains("effort") && re->at("effort").is_string())
-        o["reasoning_effort"] = re->at("effort");
+    if (re != b.end() && re->is_object()) {
+        if (re->contains("effort") && !re->at("effort").is_null())
+            o["reasoning_effort"] = re->at("effort");
+        json pass = json::object();
+        for (const char* rk : { "enabled", "max_tokens", "min_tokens", "exclude" })
+            if (re->contains(rk)) pass[rk] = re->at(rk);
+        if (!pass.empty()) o["reasoning"] = std::move(pass);
+    }
     /* Structured output: text.format is response_format under another name. */
     auto tx = b.find("text");
     if (tx != b.end() && tx->is_object() && tx->contains("format") && tx->at("format").is_object()) {

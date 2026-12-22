@@ -355,6 +355,7 @@ void Server::check_template_defaults(std::string* kwargs_why, std::string* effor
 std::vector<std::string> Server::probe_reasoning_efforts() {
     lim_.reasoning_efforts.clear();
     lim_.template_off_efforts.clear();
+    lim_.template_accepts_int_effort = false;
     if (!deps_.chat) return {};
     /* Before the levels, and whatever they turn out to be: a template that takes any word can
      * still be one that reads "none" as a level and never reads enable_thinking. The renders
@@ -376,10 +377,28 @@ std::vector<std::string> Server::probe_reasoning_efforts() {
         if (text) *text = r.prompts.empty() ? std::string() : r.prompts[0].text;
         return true;
     };
-    /* A render that fails without an effort says nothing about efforts; one that takes a
-     * nonsense word takes every word. */
-    std::string plain;
-    if (!render("", &plain) || render("radiance-probe-not-a-level", nullptr)) return {};
+    auto render_int = [&](int n, std::string* text) {
+        const std::string body =
+            R"({"messages":[{"role":"user","content":"Hello"}],"max_tokens":1,)"
+            R"("chat_template_kwargs":{"reasoning_effort":)" + std::to_string(n) + "}}";
+        OaiRequest r;
+        ApiError e;
+        if (parse_chat_request(body, odeps_, l, &r, &e) < 0) return false;
+        if (text) *text = r.prompts.empty() ? std::string() : r.prompts[0].text;
+        return true;
+    };
+    /* A render that fails without an effort says nothing about efforts; one that echoes any
+     * nonsense word takes every word. Probe int acceptance with distinct renders (25 vs 100) so
+     * fallback templates neither false-negative nor false-positive. */
+    std::string plain, nonsense;
+    if (!render("", &plain)) return {};
+    const bool takes_nonsense = render("radiance-probe-not-a-level", &nonsense);
+    if (!takes_nonsense || nonsense == plain) {
+        std::string t25, t100;
+        lim_.template_accepts_int_effort =
+            render_int(25, &t25) && render_int(100, &t100) && t25 != t100;
+    }
+    if (takes_nonsense) return {};
     std::vector<std::string> set, same;
     for (const char* w : { "low", "medium", "high", "xhigh", "max" }) {
         std::string text;

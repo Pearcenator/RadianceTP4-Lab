@@ -185,21 +185,10 @@ HttpResponse Server::handle_tokenize(const HttpRequest& req) {
         ChatRenderOptions opt;
         opt.add_generation_prompt = get_bool_or(b, "add_generation_prompt", true);
         opt.split_media = false;
-        apply_template_defaults(b, lim_, &opt);
-        auto kw = b.find("chat_template_kwargs");
-        if (kw != b.end() && kw->is_object()) {
-            for (auto it = kw->begin(); it != kw->end(); ++it) {
-                const std::string& k = it.key();
-                if (k == "messages" || k == "tools" || k == "bos_token" || k == "eos_token" ||
-                    k == "strftime_now" || k == "raise_exception")
-                    return error_response(
-                        err_bad("chat_template_kwargs." + k,
-                                "reserved template variable cannot be overridden"),
-                        req.peer);
-                opt.template_kwargs[k] = json_dump(it.value());
-            }
-        }
-        map_reasoning_effort(lim_, &opt);
+        std::string effective_effort;
+        ApiError perr;
+        if (parse_thinking(b, lim_, &opt, &effective_effort, &perr) < 0)
+            return error_response(perr, req.peer);
 
         json tools = json::array();
         auto t = b.find("tools");

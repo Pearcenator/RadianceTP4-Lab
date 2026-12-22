@@ -42,7 +42,8 @@ All 8 active production models (plus Hemmingway 1.5 retained from v2.11.0) were 
 6. **ERNIE 5.5 Flash chat template path:** Updated `configs/tp4-ernie55-flash.yaml` to `/models/ernie55-u21/ernie55-chat-template.jinja`.
 7. **Carried upstream PRs:** Tracked live in `docs/carried_prs.json` and auto-synced into `README.md` via `scripts/sync_upstream_prs.py` (daily `radiance-pr-checker.timer` at 7:00 a.m. CST on `aibuild`).
 8. **Post-v2.12.0 host-test & regression fix pass (`146eb1fc`):** Fixed all 6 reproduced host unit failures (`abi_layout_test`, `plugin_test`, `format_test`, `relayout_iqr_test`, `arch_test`, `ref_test`) plus restored `draft_hybrid` default off, AQL peer-barrier gating, twoshot TP4 ring order, Glimmer `d15`, `i8a8` wide `KW=8` (`SINGLE=false`), and `ar_mhc_post_wide_launch` `M<=96` (`211/211` host `-L unit -LE gpu` passing, 2 skipped).
-9. **Playbook:** Working draft of the reusable end-to-end workflow lives at [`docs/PEARCE_MODEL_OPTIMIZATION_RUNBOOK.md`](docs/PEARCE_MODEL_OPTIMIZATION_RUNBOOK.md).
+9. **`reasoning_effort` server fix pass & `block-fp8` refusal (post-`146eb1fc`):** Fixed 7 `reasoning_effort` bugs across `oai.cpp`, `oai_responses.cpp`, `admin.cpp`, `server.cpp`, and `engine_diagnose.cpp` (integer `1..100` handling, `"xhigh" -> "100"` under `RADIANCE_DS41_EFFORT_TIERS=1`, probing `template_accepts_int_effort` so non-DeepSeek models stay untouched, mapping deployment defaults before `is_off_effort`, ignoring `null`/`""` kwargs, syncing `enable_thinking` in place, and `/tokenize` + `/v1/responses` + diagnose parity), and added a clear `"block fp8"` refusal for retired `fp8_e4m3*e8m0[32x32]` weights (`arch/common/rad_linear.h`).
+10. **Playbook:** Working draft of the reusable end-to-end workflow lives at [`docs/PEARCE_MODEL_OPTIMIZATION_RUNBOOK.md`](docs/PEARCE_MODEL_OPTIMIZATION_RUNBOOK.md).
 
 ## Standing Automatic Checklist (Every Rebase / Benchmark Run)
 

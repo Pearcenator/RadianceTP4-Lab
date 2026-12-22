@@ -246,6 +246,12 @@ struct OaiLimits {
      * reads enable_thinking, which renders as it always has. */
     std::vector<std::string> template_off_efforts;
 
+    /* True when Server::probe_reasoning_efforts confirmed the chat template accepts integer
+     * reasoning_effort values in 1..100 (e.g. DeepSeek-V4.1's minja template). Gates
+     * RADIANCE_DS41_EFFORT_TIERS=1 so exporting it in a multi-model fleet cannot send integers
+     * to string-only templates. */
+    bool        template_accepts_int_effort = false;
+
     /* --reasoning-effort-map: a request's effort word replaced by the deployment's before the
      * template sees it, e.g. OpenAI's "high" to a template's "xhigh". */
     std::map<std::string, std::string> reasoning_effort_map;
@@ -299,6 +305,15 @@ RequestThinking request_thinking(const json& b);
  * the deployment's enable_thinking out; one that names an effort keeps its reasoning_effort out.
  * The chat endpoint and /tokenize both render through this, so both count the same prompt. */
 void apply_template_defaults(const json& b, const OaiLimits& lim, ChatRenderOptions* opt);
+
+/* Pure integer strings in "1".."100" serialize as JSON integers so templates such as
+ * DeepSeek-V4.1's minja template accept mapped or default numeric effort values. */
+std::string effort_json_value(const std::string& s);
+
+/* Parse thinking and reasoning_effort fields from a request JSON body into `opt`, returning the
+ * effective effort key in `effective_effort`. Shared by /v1/chat/completions and /tokenize. */
+int parse_thinking(const json& b, const OaiLimits& lim, ChatRenderOptions* opt,
+                   std::string* effective_effort, ApiError* err);
 
 /* --reasoning-effort-map, applied to the effort chat_template_kwargs put in `opt`: a mapped word
  * replaces it, and one mapped to "none" or "minimal" turns thinking off instead, unless the

@@ -1094,11 +1094,13 @@ RequestThinking request_thinking(const json& b) {
     const bool ro_obj = ro != b.end() && ro->is_object();
     auto th = b.find("thinking");
     const bool th_obj = th != b.end() && th->is_object();
+    auto effort_present = [](const json& v) {
+        return (v.is_string() && !v.get_ref<const std::string&>().empty()) || v.is_number_integer();
+    };
     RequestThinking t;
-    t.effort = (obj && kw->contains("reasoning_effort")) ||
-               (re != b.end() && re->is_string() && !re->get<std::string>().empty()) ||
-               (ro_obj && ro->contains("effort") && ro->at("effort").is_string() &&
-                !ro->at("effort").get_ref<const std::string&>().empty());
+    t.effort = (obj && kw->contains("reasoning_effort") && effort_present(kw->at("reasoning_effort"))) ||
+               (re != b.end() && effort_present(*re)) ||
+               (ro_obj && ro->contains("effort") && effort_present(ro->at("effort")));
     t.thinking = t.effort || (top != b.end() && !top->is_null()) ||
                  (obj && kw->contains("enable_thinking")) ||
                  (ro_obj && (ro->contains("enabled") || ro->contains("max_tokens"))) || th_obj;
@@ -1120,7 +1122,7 @@ void apply_template_defaults(const json& b, const OaiLimits& lim, ChatRenderOpti
 
 /* Pure integer strings in "1".."100" serialize as JSON integers so templates such as DeepSeek-V4.1's
  * minja template accept mapped or default numeric effort values (e.g. reasoning-effort-map low=25). */
-static std::string effort_json_value(const std::string& s) {
+std::string effort_json_value(const std::string& s) {
     if (!s.empty() && s.size() <= 3) {
         int v = 0;
         bool digits = true;
@@ -1133,22 +1135,41 @@ static std::string effort_json_value(const std::string& s) {
     return json(s).dump();
 }
 
+static bool opt_effort(const json& obj, const char* key, std::string* out, ApiError* err) {
+    auto it = obj.find(key);
+    if (it == obj.end() || it->is_null()) return true;
+    if (it->is_string()) { *out = it->get<std::string>(); return true; }
+    if (it->is_number_integer()) {
+        const int64_t v = it->get<int64_t>();
+        if (v < 1 || v > 100) {
+            *err = err_bad(key, "integer reasoning effort must be in 1..100");
+            return false;
+        }
+        *out = std::to_string(v);
+        return true;
+    }
+    *err = err_bad(key, "expected a string or integer in 1..100");
+    return false;
+}
+
 static bool ds41_effort_tiers_on() {
     const char* s = std::getenv("RADIANCE_DS41_EFFORT_TIERS");
     return s && *s && std::strcmp(s, "0") != 0;
 }
 
-static void apply_optin_effort_tiers(std::string* effort) {
-    if (!effort || effort->empty() || !ds41_effort_tiers_on()) return;
+static void apply_optin_effort_tiers(const OaiLimits& lim, std::string* effort) {
+    if (!effort || effort->empty() || lim.probe || !lim.template_accepts_int_effort ||
+        !ds41_effort_tiers_on())
+        return;
     if (*effort == "low")         *effort = "25";
     else if (*effort == "medium") *effort = "50";
     else if (*effort == "high")   *effort = "75";
+    else if (*effort == "xhigh")  *effort = "100";
     else if (*effort == "max")    *effort = "100";
 }
 
 void map_reasoning_effort(const OaiLimits& lim, ChatRenderOptions* opt) {
-    const bool tiers = ds41_effort_tiers_on();
-    if (lim.reasoning_effort_map.empty() && !tiers) return;
+    const bool tiers = !lim.probe && lim.template_accepts_int_effort && ds41_effort_tiers_on();
     auto it = opt->template_kwargs.find("reasoning_effort");
     if (it == opt->template_kwargs.end()) return;
     /* The kwarg is client text re-parsed as JSON: bound it like a body, a string of brackets
@@ -1171,9 +1192,12 @@ void map_reasoning_effort(const OaiLimits& lim, ChatRenderOptions* opt) {
     }
     if (tiers) {
         std::string mapped = cur;
-        apply_optin_effort_tiers(&mapped);
-        if (mapped != cur) it->second = effort_json_value(mapped);
+        apply_optin_effort_tiers(lim, &mapped);
+        if (mapped != cur) { it->second = effort_json_value(mapped); return; }
     }
+    /* Normalize digit strings like "100" consistently with top-level reasoning_effort. */
+    const std::string norm = effort_json_value(cur);
+    if (norm != it->second) it->second = norm;
 }
 
 std::vector<std::string> probe_off_efforts(const IChatTemplate& chat) {
@@ -1247,14 +1271,22 @@ ApiError template_refusal(const ChatRenderOptions& opt, const OaiLimits& lim, in
         /* An off word the template was probed to take is in the render as a level and is not
          * the reason either, though the probed set never lists it. */
         const std::vector<std::string>& off = lim.template_off_efforts;
-        if (!over && !deep && v.is_string() &&
-            std::find(set.begin(), set.end(), v.get<std::string>()) == set.end() &&
-            std::find(off.begin(), off.end(), v.get<std::string>()) == off.end()) {
+        std::string got;
+        bool bad_effort = false;
+        if (!over && !deep && v.is_string()) {
+            got = v.get<std::string>();
+            bad_effort = std::find(set.begin(), set.end(), got) == set.end() &&
+                         std::find(off.begin(), off.end(), got) == off.end();
+        } else if (!over && !deep && v.is_number_integer() && !lim.template_accepts_int_effort) {
+            got = std::to_string(v.get<int64_t>());
+            bad_effort = true;
+        }
+        if (bad_effort) {
             std::string list;
             for (size_t i = 0; i < set.size(); ++i)
                 list += (i ? (i + 1 == set.size() ? " and " : ", ") : "") + ("'" + set[i] + "'");
             ApiError e = err_bad("reasoning_effort",
-                                 "'" + v.get<std::string>() + "' is not a level this model's chat "
+                                 "'" + got + "' is not a level this model's chat "
                                  "template takes. It takes " + list + "; " +
                                  off_efforts_note(lim.template_off_efforts));
             e.code = "unsupported_value";
@@ -1270,8 +1302,8 @@ ApiError template_refusal(const ChatRenderOptions& opt, const OaiLimits& lim, in
                                                    "request" : why);
 }
 
-static int parse_thinking(const json& b, const OaiLimits& lim, ChatRenderOptions* opt,
-                          std::string* effective_effort, ApiError* err) {
+int parse_thinking(const json& b, const OaiLimits& lim, ChatRenderOptions* opt,
+                   std::string* effective_effort, ApiError* err) {
     auto kw = b.find("chat_template_kwargs");
     const bool has_kw = kw != b.end() && !kw->is_null();
     if (has_kw && !kw->is_object()) {
@@ -1290,6 +1322,11 @@ static int parse_thinking(const json& b, const OaiLimits& lim, ChatRenderOptions
                                "reserved template variable cannot be overridden");
                 return RAD_E_INVAL;
             }
+            /* Ignore null or empty reasoning_effort so it cannot mask top-level or default effort. */
+            if (k == "reasoning_effort" &&
+                (it.value().is_null() ||
+                 (it.value().is_string() && it.value().get_ref<const std::string&>().empty())))
+                continue;
             /* dump(), not get<string>(): the template context takes JSON, so strings stay
              * quoted. See ChatRenderOptions. */
             opt->template_kwargs[k] = it.value().dump();
@@ -1329,7 +1366,7 @@ static int parse_thinking(const json& b, const OaiLimits& lim, ChatRenderOptions
                                    "it with `reasoning_format: \"none\"`; it is not withheld");
             return RAD_E_UNSUPPORTED;
         }
-        if (!opt_str(*ro, "effort", &grouped_effort, err)) return RAD_E_INVAL;
+        if (!opt_effort(*ro, "effort", &grouped_effort, err)) return RAD_E_INVAL;
     }
     if (auto th = b.find("thinking"); th != b.end() && !th->is_null()) {
         if (!th->is_object()) {
@@ -1374,29 +1411,34 @@ static int parse_thinking(const json& b, const OaiLimits& lim, ChatRenderOptions
      * (core/text/chat.h). An explicit chat_template_kwargs entry wins, since emplace does not
      * overwrite. */
     std::string effort;
-    if (!opt_str(b, "reasoning_effort", &effort, err)) return RAD_E_INVAL;
+    if (!opt_effort(b, "reasoning_effort", &effort, err)) return RAD_E_INVAL;
     if (effort.empty()) effort = grouped_effort;
-    /* --reasoning-effort-map, before "none" and "minimal" are read, so a map can name either. */
-    if (auto m = lim.reasoning_effort_map.find(effort);
-        !effort.empty() && m != lim.reasoning_effort_map.end())
-        effort = m->second;
-    else
-        apply_optin_effort_tiers(&effort);
-    /* The deployment's default, where the request is silent. "none" and "minimal" act as an
-     * enable_thinking default, dropped by any word about thinking; a level is an effort default,
-     * dropped by an effort. The two words keep that rule on a template that takes them as
-     * levels: they still mean "off", and a caller asking for thinking in any spelling must not
-     * be answered with the deployment's none. */
-    if (effort.empty()) {
-        const std::string& def = lim.default_reasoning_effort;
+    auto map_effort = [&](std::string* e) {
+        if (e->empty()) return;
+        if (auto m = lim.reasoning_effort_map.find(*e); m != lim.reasoning_effort_map.end())
+            *e = m->second;
+        else
+            apply_optin_effort_tiers(lim, e);
+    };
+    if (!effort.empty()) {
+        map_effort(&effort);
+    } else if (!lim.default_reasoning_effort.empty()) {
+        /* Map the deployment default BEFORE checking is_off_effort so medium=none still honors
+         * an explicit enable_thinking: true and minimal=low still forwards "low". */
+        std::string def = lim.default_reasoning_effort;
+        map_effort(&def);
         const bool off = is_off_effort(def);
-        if (off ? !says.thinking : !says.effort) effort = def;
+        if (off ? !says.thinking : !says.effort) effort = std::move(def);
     }
     if (!effort.empty()) {
         if (is_off_effort(effort))
             apply_off_effort(lim.template_off_efforts, effort, /*replace=*/false, opt);
         else opt->template_kwargs.emplace("reasoning_effort", effort_json_value(effort));
     }
+    /* Keep chat_template_kwargs.enable_thinking synchronized with opt->enable_thinking so
+     * vendor/llama's direct_apply cannot let a stale kwarg override top-level fields. */
+    if (opt->template_kwargs.count("enable_thinking"))
+        opt->template_kwargs["enable_thinking"] = opt->enable_thinking ? "true" : "false";
     effective_effort->clear();
     if (auto it = opt->template_kwargs.find("reasoning_effort"); it != opt->template_kwargs.end()) {
         bool over = false, deep = false;

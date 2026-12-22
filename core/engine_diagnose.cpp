@@ -174,10 +174,14 @@ int Engine::run_diagnose() {
         const json msgs = diag::salt_messages(messages, tag);
         if (use_chat) {
             server::ChatRenderOptions o;
-            const std::string& def = cfg_.reasoning_effort;
+            std::string def = cfg_.reasoning_effort;
+            if (auto m = cfg_.reasoning_effort_map.find(def);
+                !def.empty() && m != cfg_.reasoning_effort_map.end())
+                def = m->second;
             if (server::is_off_effort(def))
                 server::apply_off_effort(off_efforts, def, /*replace=*/false, &o);
-            else if (!def.empty()) o.template_kwargs.emplace("reasoning_effort", json(def).dump());
+            else if (!def.empty())
+                o.template_kwargs.emplace("reasoning_effort", server::effort_json_value(def));
             server::ChatRender r;
             std::string why;
             const int st = chat.apply(msgs, json::array(), o, &r, &why);

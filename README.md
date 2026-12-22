@@ -22,7 +22,7 @@ Measured on this single unified **v2.12.0 + TP4-Lab** build (`BetterBench v26.12
 | **ERNIE 5.5 Flash Preview** | MoE (`IQ8R` + `IQR-V4`, 121 GiB, DSpark-7) | Local `ernie55-u21.rad` (or [gostar77 IQ8R + DSpark](https://huggingface.co/gostar77/ernie-5.5-flash-iq8r-dspark-radiance)) | **144.3 tok/s** | **2,213 tok/s** | 161.5 / 112.6 | 78 ms | Stock v2.12.0 DSpark + template path fix (**+4.4%** 16K prefill vs v2.11.0) | [`configs/tp4-ernie55-flash.yaml`](configs/tp4-ernie55-flash.yaml) |
 | **Mistral Flash 422B** | 422B-A24B latent MoE (`IQ3R`, 3.52 bpw, 178 GiB, MTP-3) | [Pearcenator/NemoChonk-Flash-422B-IQ3R-RAD](https://huggingface.co/Pearcenator/NemoChonk-Flash-422B-IQ3R-RAD) | **134.0 tok/s** | **2,929 tok/s** | 132.3 / 130.2 | 124 ms | `WRN_FUSE=1` beats `#1592` (`WRN_FUSE=0`, 121.7 t/s) by **+10.1%**; **+3.6%** 16K prefill | [`configs/tp4-nemochonk-flash-256gib.yaml`](configs/tp4-nemochonk-flash-256gib.yaml) |
 | **Hemmingway 1.5** *(v2.11.0)* | 27B fine-tune (`IQ4R-S`, 14 GiB, TP2 `all_vram`) | [gostar77/hemmingway-1.5-iq4r-s-tool-tail-mtp-gptq](https://huggingface.co/gostar77/hemmingway-1.5-iq4r-s-tool-tail-mtp-gptq) | **133.1 tok/s** | **3,870 tok/s** | 127.4 / 110.6 | 87 ms | TP2 `all_vram` with adaptive MTP-5 (retained from v2.11.0 baseline) | [`configs/tp4-hemmingway-1.5.yaml`](configs/tp4-hemmingway-1.5.yaml) |
-| **DeepSeek V4.1 Flash 1214 V2** | MoE + MLA + RAM Engram + MXFP4 DSpark (`1.83 bpw` IQR-V4, 236.1 GiB) | [Pearcenator/DeepSeek-V4.1-Flash-1214-IQR-V4-1.83bpw-RAD](https://huggingface.co/Pearcenator/DeepSeek-V4.1-Flash-1214-IQR-V4-1.83bpw-RAD) | **126.1 tok/s** | **6,010 tok/s** | 132.6 / 106.5 | 96 ms | **6,437 t/s** 64K prefill; `draft-hybrid: "off"` + `ar_mhc_pcn` `M<=96` fix; opt-in `RADIANCE_DS41_EFFORT_TIERS=1` | [`configs/tp4-ds41-256gib.yaml`](configs/tp4-ds41-256gib.yaml) / [21-preset matrix](configs/tp2-ds41-128gib.yaml) |
+| **DeepSeek V4.1 Flash 1214 V2** | MoE + MLA + RAM Engram + MXFP4 DSpark (`1.83 bpw` IQR-V4, 236.1 GiB) | [Pearcenator/DeepSeek-V4.1-Flash-1214-IQR-V4-1.83bpw-RAD](https://huggingface.co/Pearcenator/DeepSeek-V4.1-Flash-1214-IQR-V4-1.83bpw-RAD) | **126.1 tok/s** | **6,010 tok/s** | 132.6 / 106.5 | 96 ms | **6,437 t/s** 64K prefill; `draft-hybrid: "off"` + `ar_mhc_pcn` `M<=96` fix; **pull latest `main`** for `reasoning_effort` (`max`/`xhigh`/int `1..100`) fixes | [`configs/tp4-ds41-256gib.yaml`](configs/tp4-ds41-256gib.yaml) / [21-preset matrix](configs/tp2-ds41-128gib.yaml) |
 
 <!-- UPSTREAM-PRS:START -->
 ## Upstream PRs Carried Here (Not Yet in Base Radiance)
@@ -59,6 +59,12 @@ Base upstream release: **[Radiance `v2.12.0`](https://codeberg.org/StillDeadcode
 
 _Auto-checked against Codeberg on Dec 21, 2026 at 4:51 PM CST via [`scripts/sync_upstream_prs.py`](scripts/sync_upstream_prs.py) (manifest: [`docs/carried_prs.json`](docs/carried_prs.json))._
 <!-- UPSTREAM-PRS:END -->
+
+## Recent Fix Release (`reasoning_effort` & `block-fp8` Refusal)
+
+Pull the latest `main` commit if you run DeepSeek V4.1 Flash (or any multi-model server using `RADIANCE_DS41_EFFORT_TIERS=1`):
+- Fixed 7 `reasoning_effort` server bugs where `max`, `xhigh`, YAML defaults, or `/v1/responses` and `/tokenize` requests could silently drop to `high` (`75`), mishandle integer `1..100` efforts, let `null`/`""` kwargs mask defaults, or apply DeepSeek numeric tiers to non-DeepSeek models.
+- Added a clean `"block fp8"` startup refusal for retired `fp8_e4m3*e8m0[32x32]` containers instead of falling through to a confusing BF16 widening error.
 
 ## Quick Build & Serve (4x R9700, `gfx1201`)
 
