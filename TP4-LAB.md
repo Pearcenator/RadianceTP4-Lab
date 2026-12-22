@@ -20,12 +20,20 @@ All 8 active production models (plus Hemmingway 1.5 retained from v2.11.0) were 
 | **Qwen 4 35B OpenCast** *(default live)* | 35B-A3B MoE (`IQ6R`, MTP-11, OpenCast v5.8b) | **438.4 tok/s** | 446.9 / 389.7 | 12.1 ms | 30 ms | 10,466 tok/s | 10,563 tok/s | [`configs/tp4-qwen4-35b-opencast.yaml`](configs/tp4-qwen4-35b-opencast.yaml) |
 | **Mistral Nano 95B** | 95B-A7B latent MoE (`IQ8R`, `all_vram`, MTP-4) | **321.9 tok/s** | 324.7 / 288.0 | 8.8 ms | 36 ms | 13,457 tok/s | 13,213 tok/s | [`configs/tp4-nemochonk-nano-allvram.yaml`](configs/tp4-nemochonk-nano-allvram.yaml) |
 | **Qwen 3.8 Flash Next** | MoE (`IQR-V4`, 114 GiB, `all_vram`, i8 KV) | **321.4 tok/s** | 339.6 / 268.2 | 15.1 ms | 50 ms | 8,461 tok/s | 8,361 tok/s | [`configs/tp4-qwen38-flash-next.yaml`](configs/tp4-qwen38-flash-next.yaml) |
-| **Muse Glimmer 1.5 30B** | 30B multimodal (`IQ8R`, `all_vram`, DFlash2-7, i8 KV) | **225.1 tok/s** | 202.0 / 240.6 | 19.9 ms | 83 ms | 5,454 tok/s | 5,167 tok/s | [`configs/tp4-muse-glimmer-1.5.yaml`](configs/tp4-muse-glimmer-1.5.yaml) |
+| **Muse Glimmer 1.5 30B** | 30B multimodal (`IQ8R`, `all_vram`, DFlash2-15 + coupling, i8 KV) | **263.1 tok/s** | 235.3 / 248.3 | 21.8 ms | 83 ms | 5,384 tok/s | 5,196 tok/s | [`configs/tp4-muse-glimmer-1.5.yaml`](configs/tp4-muse-glimmer-1.5.yaml) |
 | **Hy4 Flash Auto Router** | 220B MoE (`IQR-V4`, 141 GiB, CAST v3 `hy4:auto`) | **201.0 tok/s** | 205.0 / 185.3 | 16.8 ms | 51 ms | 5,256 tok/s | 4,955 tok/s | [`configs/tp4-hy4-flash-ar.yaml`](configs/tp4-hy4-flash-ar.yaml) |
 | **ERNIE 5.5 Flash Preview** | MoE (`IQ8R` + `IQR-V4`, 121 GiB, DSpark-7) | **144.3 tok/s** | 161.5 / 112.6 | 32.4 ms | 78 ms | 2,213 tok/s | 1,939 tok/s | [`configs/tp4-ernie55-flash.yaml`](configs/tp4-ernie55-flash.yaml) |
 | **Mistral Flash 422B (`pearce-165g`)** | 422B-A24B latent MoE (`IQ3R-Pruned`, 165.60 GiB, MTP-3 + Suffix) | **143.8 tok/s** | 142.1 / 132.8 | 26.7 ms | 104 ms | 4,610 tok/s | 4,523 tok/s | [`configs/tp4-nemochonk-flash-256gib.yaml`](configs/tp4-nemochonk-flash-256gib.yaml) / [`TP2 192G`](configs/tp2-nemochonk-flash-192gib.yaml) |
 | **Hemmingway 1.5** *(v2.11.0)* | 27B fine-tune (`IQ4R-S`, 14 GiB, TP2 `all_vram`) | **133.1 tok/s** | 127.4 / 110.6 | 26.3 ms | 87 ms | 3,870 tok/s | 3,078 tok/s | [`configs/tp4-hemmingway-1.5.yaml`](configs/tp4-hemmingway-1.5.yaml) |
 | **DeepSeek V4.1 Flash 1214 V2** | MoE + MLA + RAM Engram + MXFP4 DSpark (`1.83 bpw` IQR-V4, 236.1 GiB) | **126.1 tok/s** | 132.6 / 106.5 | 26.7 ms | 96 ms | 6,010 tok/s | 6,437 tok/s | [`configs/tp4-ds41-256gib.yaml`](configs/tp4-ds41-256gib.yaml) |
+
+### Wave 5 Results (`v2.12.1`, `210 W / -70 mV`, `tp-wire: exact`)
+
+- **Muse Glimmer 1.5 30B `IQ8R` Wave G0 (`--passes 5`, `d15`):** `couple_d15` (`draft-coupling: "on"`, `draft-verify: traversal`, `draft-suffix: "off"`) hit **`263.1 tok/s`** (`p99 21.8 ms`, `TTFT p50 83 ms`, `file_edit 339.1`, `summarization 384.6`); `base_d15` `251.3` (`16K/32K/64K` PF `5,384 / 5,436 / 5,196 tok/s`); `both_d15` `248.9`; `suffix_d15` `220.9` (`draft-suffix` hurts DFlash2 `d15`).
+- **DeepSeek V4.1 V2 Engram A/B (TP4 `256 GiB`, `--passes 3`, cold cache on disk arms):**
+  - `ram` (103 GiB pinned, `212 s` boot): `118.8 tok/s` (`p99 26.5 ms`, `TTFT 100 ms`), PF `2K 3,635 / 8K 4,500 / 16K 6,066 / 32K 6,136 / 64K 6,465 tok/s`.
+  - `disk` (OS page cache, `prefix-cache-mib: 0`, **`32 s` boot**): **`120.6 tok/s`** (`p99 28.4 ms`, `TTFT 115 ms`), PF `2K 2,730 / 8K 3,579 / 16K 4,754 / 32K 5,546 / 64K 6,161 tok/s` (**95% of pinned RAM at 64K**, 6.6× faster boot).
+  - `disk` + `RADIANCE_ENGRAM_ODIRECT=1` (`32 s` boot): `114.7 tok/s` (`p99 27.6 ms`, `TTFT 120 ms`), PF `2K 1,793 / 8K 2,029 / 16K 2,304 / 32K 2,248 / 64K 2,478 tok/s` (**-62% cold prefill** — only use when RAM-starved).
 
 ### Mistral Flash 422B `pearce-165g` Wave 4 (v2.12.0, `bf947001`)
 

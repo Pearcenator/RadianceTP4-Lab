@@ -68,12 +68,12 @@
 <text class="mname" x="44" y="272">Muse Glimmer 1.5 30B</text>
 <text class="mmeta" x="44" y="288">IQ8R · TP4 all_vram · DFlash2-7</text>
 <rect class="track" x="306" y="263" width="312" height="16" rx="4" />
-<rect x="306" y="263" width="160.2" height="16" rx="4" fill="#e5484d" />
-<text class="val" x="628" y="275">225.1</text>
-<text class="valm" x="306" y="291">TTFT 82 ms</text>
+<rect x="306" y="263" width="187.2" height="16" rx="4" fill="#e5484d" />
+<text class="val" x="628" y="275">263.1</text>
+<text class="valm" x="306" y="291">TTFT 83 ms</text>
 <rect class="track" x="716" y="263" width="290" height="16" rx="4" />
-<rect x="716" y="263" width="117.5" height="16" rx="4" fill="#f59e0b" />
-<text class="val" x="1016" y="275">5,454</text>
+<rect x="716" y="263" width="116.0" height="16" rx="4" fill="#f59e0b" />
+<text class="val" x="1016" y="275">5,384</text>
 <text class="valm" x="716" y="291">@16K prompt</text>
 <line class="grid" x1="28" y1="298" x2="1092" y2="298" />
 <circle cx="33" cy="314" r="4" fill="#3fb950" />
@@ -136,6 +136,6 @@
 <text class="val" x="1016" y="505">6,010</text>
 <text class="valm" x="716" y="521">@16K prompt</text>
 <line class="grid" x1="28" y1="532" x2="1092" y2="532" />
-<text class="sub" x="28" y="556">Updated Dec 22, 2026 · 1:46 p.m. CST · Source: docs/benchmarks/history.json</text>
+<text class="sub" x="28" y="556">Updated Dec 22, 2026 · 5:20 p.m. CST · Source: docs/benchmarks/history.json</text>
 <text class="valm" x="1092" y="556" text-anchor="end">Interactive history &amp; filters: pearcenator.github.io/RadianceTP4-Lab</text>
 </svg>

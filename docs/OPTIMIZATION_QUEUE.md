@@ -11,9 +11,7 @@ Spine playbook: [`docs/PEARCE_MODEL_OPTIMIZATION_RUNBOOK.md`](PEARCE_MODEL_OPTIM
 2. **`PrefillStager` ON/OFF & ring-size A/B (TP4 + TP2):**
    - Triggered by Dec 22 Gostar `p16k-131k-s1` screenshot (`PrefillStager=ON, 1.21 GiB ring`: `16K 3,286 wall / 4,745 step`, `32K 4,353 / 4,509`, `64K 3,916 / 4,389`).
    - Compare ON vs OFF on TP4 (our `pearce-165g` Wave 4 TP4 ran with stager OFF and hit `4,611 / 4,599 / 4,539 tok/s` wall) and **especially TP2 `192 GiB`** (where the stager carved out **`4.36 GiB` per card**, leaving only `65%` of elastic VRAM for experts and hitting `1,499 / 1,518 / 1,504 tok/s`).
-3. **DeepSeek V4.1 V2 Engram A/B (`ram` / `odirect` / `pagecache`):**
-   - Model: `/srv/radiance-flash/models/deepseek-v4.1-flash-1214-tp4-phaseb/deepseek-v4.1-flash-1214-tp4-phaseb-b5-mxfp4.rad` (`236.1 GiB`).
-   - Compare `ngram-placement: ram` (103 GiB pinned), `disk` + `RADIANCE_ENGRAM_ODIRECT=1`, and `disk` (OS page cache, `prefix-cache-mib: 0`) on **TP4 (`256 GiB`)** and **TP2 (`128 GiB`)** (cold decode + 2K–64K prefill + `c=8/16`).
+3. ~~**DeepSeek V4.1 V2 Engram A/B (`ram` / `odirect` / `pagecache`, TP4 `256 GiB`):**~~ **DONE Dec 22 on `v2.12.1` (`--passes 3`):** `ram` (`212 s` boot) `118.8 tok/s` / `6,066 / 6,136 / 6,465` PF; `disk` page cache (`32 s` boot, `prefix-cache-mib: 0`) **`120.6 tok/s`** / `4,754 / 5,546 / 6,161` PF (95% of RAM at 64K, 6.6× faster boot); `odirect` (`32 s` boot) `114.7 tok/s` / `2,304 / 2,248 / 2,478` PF (`-62%` cold prefill — only use when RAM-starved). Still open: repeat under `--memory=128g` TP2 cap.
 4. **Restart `radiance-qwen4-prod` onto `v2.12.1` + config sweep:**
    - Verify ABI-52 `opencast.so` loads cleanly against `/srv/radiance-flash/tp4-main-v2121/build`.
    - Sweep `8K` chunk, `48 GiB` host-RAM prefix cache, `checkpoint-policy: tip-only`, `place-shadow-slots`, `--place-turnover-floor`, `RADIANCE_DS41_DEPTH_NOSYNC=1`.
@@ -51,7 +49,7 @@ Spine playbook: [`docs/PEARCE_MODEL_OPTIMIZATION_RUNBOOK.md`](PEARCE_MODEL_OPTIM
   - `draft_tree` **blocks** both `draft-coupling` and `draft-suffix`.
 
 ### Waves G0–G4
-- **Wave G0 — Zero-code re-baseline & config sweep:** Check `CONFIG_HSA_AMD_P2P=y`; re-bench `d15` on `v2.12.1` (`--passes 5` + 2K–64K PF + 50K decode); sweep `draft-suffix`, `draft-coupling`, `d15`/`d7`/`d3`/adaptive at `c=1..8` (`temp=1.0`); compare `kv-cache-dtype: bf16` vs `i8`; sweep `reasoning_strength` (`low`/`medium`/`high`/`xhigh`). Gate: lock winning config with `>= +3%` thermal-matched gain and zero spin/quality regressions.
+- ~~**Wave G0 — Zero-code re-baseline & config sweep (chain arms):**~~ **DONE Dec 22 on `v2.12.1` (`--passes 5`, `CONFIG_HSA_AMD_P2P=y` verified):** `couple_d15` (`draft-coupling: "on"`, `draft-verify: traversal`, `draft-suffix: "off"`) won at **`263.1 tok/s`** (`+4.7%` vs `base_d15` `251.3`, `p99 21.8 ms`, `TTFT p50 83 ms`); `both_d15` `248.9`; `suffix_d15` `220.9` (`draft-suffix` hurts DFlash2 `d15`). `base_d15` PF: `5,384 / 5,436 / 5,196 tok/s` at 16K/32K/64K. Remaining G0 items: concurrency sweep (`d15`/`d7`/`d3`/adaptive), `kv-cache-dtype: bf16` vs `i8`, `reasoning_strength` sweep.
 - **Wave G1 — Small surgical C++/HIP wins:**
   1. Remove unnecessary `(ngrp % 8u) == 0u` guard in `libr4d/r4d_gemm_i8a8.hip:3104` (`op_qgkv_multi` has `ngrp=26` across all 52 layers).
   2. Set `o.repl_layers = true` (drops 10 PCIe collectives/decode step) and A/B `o.prefetch` `12 -> 16 MiB` in `arch/museglimmer/museglimmer.cpp:1026-1041`.
