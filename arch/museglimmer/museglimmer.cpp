@@ -1027,7 +1027,8 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
             o.log_prefix   = "radiance: museglimmer";
             o.base_layer   = (int)g.n_layer;
             o.n_taps       = m.taps.n;
-            o.prefetch     = (int64_t)12 << 20;
+            o.prefetch     = (int64_t)16 << 20;
+            o.repl_layers  = true;
             o.src_buf      = m.taps.src;
             o.tok_embd     = m.w_tok;
             o.head_w       = m.w_lm_head;

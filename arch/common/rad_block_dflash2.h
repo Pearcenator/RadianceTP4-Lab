@@ -725,8 +725,8 @@ inline int Dflash2::declare(RadBuilder* b, Names& nm, const Geom& geom, const Co
         op_cnorm = dflash_decl_rmsnorm(b, g, crows, g.n_embd, g.wadd, g.dtype, w_hnorm, w.c, w.c);
         op_qc    = dflash_decl_quant(b, qop, crows, g.n_embd, qgr, g.dtype, w.c, w.cq, w.cs);
     }
-    const bool multi_ok = cfg.act_i8 && cfg.act_g8 == RAD_SCALE_GROUP &&
-                          (g.n_embd % RAD_SCALE_GROUP) == 0 && (kvd % 16) == 0 &&
+    const bool multi_ok = cfg.act_i8 && (cfg.act_g8 == 128 || cfg.act_g8 == 256) &&
+                          (g.n_embd % qgr) == 0 && (kvd % 16) == 0 &&
                           rad_op_declared(b, "gemm_nt_q_multi");
     auto is_plain_i8h = [&](const char* wn) -> bool {
         RadEncoding enc{};
@@ -737,7 +737,7 @@ inline int Dflash2::declare(RadBuilder* b, Names& nm, const Geom& geom, const Co
         op_ck[i]     = w_k[i].gemm(b, crows, kvd, g.n_embd, {w.cq, w.cs}, {w.ck});
         op_cv[i]     = w_v[i].gemm(b, crows, kvd, g.n_embd, {w.cq, w.cs}, {w.cv});
         if (multi_ok && w_k[i].w8h && w_v[i].w8h &&
-            w_k[i].g8 == RAD_SCALE_GROUP && w_v[i].g8 == RAD_SCALE_GROUP &&
+            w_k[i].g8 == qgr && w_v[i].g8 == qgr &&
             !rad_lora_source_targeted(b, nm.ckpt("%s.layers.%d.self_attn.k_proj.weight", ck, i)) &&
             !rad_lora_source_targeted(b, nm.ckpt("%s.layers.%d.self_attn.v_proj.weight", ck, i)) &&
             is_plain_i8h(nm.f("dflash.blk.%d.attn_k.weight", i)) &&
@@ -746,7 +746,7 @@ inline int Dflash2::declare(RadBuilder* b, Names& nm, const Geom& geom, const Co
             const rad_op hm = RAD_OP_OPT(
                 b, "gemm_nt_q_multi",
                 RAD_PARAMS(RAD_RANGE("M", 1, chi), RAD_INT("K", g.n_embd),
-                           RAD_INT("group", RAD_SCALE_GROUP), RAD_STR("dtype", "i8a8h"),
+                           RAD_INT("group", qgr), RAD_STR("dtype", "i8a8h"),
                            RAD_INT("N0", kvd), RAD_INT("N1", kvd),
                            RAD_INT("src0", 0), RAD_INT("src1", 0)),
                 RAD_WEIGHTS(w_k[i].w, w_k[i].s, w_v[i].w, w_v[i].s));
@@ -792,8 +792,8 @@ inline int Dflash2::declare(RadBuilder* b, Names& nm, const Geom& geom, const Co
         op_kp[i] = w_k[i].gemm(b, qrows, kvd, g.n_embd, {w.h2q, w.h2s}, {w.k});
         op_vp[i] = w_v[i].gemm(b, qrows, kvd, g.n_embd, {w.h2q, w.h2s}, {w.v});
         if (multi_ok && (qd % 16) == 0 && w_q[i].w8h && w_k[i].w8h && w_v[i].w8h &&
-            w_q[i].g8 == RAD_SCALE_GROUP && w_k[i].g8 == RAD_SCALE_GROUP &&
-            w_v[i].g8 == RAD_SCALE_GROUP &&
+            w_q[i].g8 == qgr && w_k[i].g8 == qgr &&
+            w_v[i].g8 == qgr &&
             !rad_lora_source_targeted(b, nm.ckpt("%s.layers.%d.self_attn.q_proj.weight", ck, i)) &&
             !rad_lora_source_targeted(b, nm.ckpt("%s.layers.%d.self_attn.k_proj.weight", ck, i)) &&
             !rad_lora_source_targeted(b, nm.ckpt("%s.layers.%d.self_attn.v_proj.weight", ck, i)) &&
@@ -804,7 +804,7 @@ inline int Dflash2::declare(RadBuilder* b, Names& nm, const Geom& geom, const Co
             const rad_op hm = RAD_OP_OPT(
                 b, "gemm_nt_q_multi",
                 RAD_PARAMS(RAD_RANGE("M", 1, qhi), RAD_INT("K", g.n_embd),
-                           RAD_INT("group", RAD_SCALE_GROUP), RAD_STR("dtype", "i8a8h"),
+                           RAD_INT("group", qgr), RAD_STR("dtype", "i8a8h"),
                            RAD_INT("N0", qd), RAD_INT("N1", kvd), RAD_INT("N2", kvd),
                            RAD_INT("src0", 0), RAD_INT("src1", 0), RAD_INT("src2", 0)),
                 RAD_WEIGHTS(w_q[i].w, w_q[i].s, w_k[i].w, w_k[i].s, w_v[i].w, w_v[i].s));
