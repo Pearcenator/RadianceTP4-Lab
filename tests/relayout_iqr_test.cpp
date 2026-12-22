@@ -302,8 +302,8 @@ TEST(iqr_moe_low_rate_packed_map_scope) {
     using r4d_iqr::low_pack_form;
     using r4d_iqr::low_pack_shape;
     CHECK(low_pack_form(1, 15));
-    CHECK(low_pack_form(2, 15));
-    CHECK(low_pack_form(2, 16));
+    CHECK(!low_pack_form(2, 15));   /* 2-bit uses full 8/10-tile packed map from v2.11.0 */
+    CHECK(!low_pack_form(2, 16));
     CHECK(!low_pack_form(1, 16));
     CHECK(!low_pack_form(3, 16));
     CHECK(low_pack_shape(4608, 5120, 2, 24, 6, 6 * 4096));

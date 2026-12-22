@@ -15316,10 +15316,10 @@ struct ArchCases {
             qwen35moe_fp8::step, 3, {}, 0x325d0299495a0dd8ull);
         add("qwen4exp_fp8", [this](RadBuilder* b) {
                 auto c = q4_ctx(0, 1); return qwen4exp_fp8::declare(b, &q4, &c); },
-            qwen4exp_fp8::step, 3, {}, 0xcfe5f702e43d4da3ull);
+            qwen4exp_fp8::step, 3, {}, 0x312836bf5292ff89ull);
         add("qwen4exp_fp8, two ranks", [this](RadBuilder* b) {
                 auto c = q4_ctx(0, 2); return qwen4exp_fp8::declare(b, &q4, &c); },
-            nullptr, 3, {}, 0xc1f25108eef0f2a8ull);
+            nullptr, 3, {}, 0xee82bc493c71da14ull);
         /* The cache dtype stated rather than left to the plugin's default. The streamed store and
          * the prologue that folds it are declared only where the vocabulary has them, and both are
          * written at the KV group's dtype -- bf16 being the copy-only one, and it is what
@@ -15331,7 +15331,7 @@ struct ArchCases {
                 auto c = q4_ctx(0, 1);
                 c.kv_dtype = RAD_BF16;
                 return qwen4exp_fp8::declare(b, &q4, &c); },
-            qwen4exp_fp8::step, 3, {}, 0xcfe5f702e43d4da3ull);
+            qwen4exp_fp8::step, 3, {}, 0x312836bf5292ff89ull);
         add("lfm2_bf16", [this, sc](RadBuilder* b) {
                 auto c = sc(1, 0); return lfm2_bf16::declare(b, &lfm, &c); },
             lfm2_bf16::step, 0, {}, 0x5bce917918dbd478ull);
@@ -17098,15 +17098,15 @@ TEST(a_4096_budget_without_a_span_is_the_pinned_graph_and_steps) {
          * front of q|gate, the indexer's keys behind the attention's launches and, at the verify,
          * the shared down projection in front of the routed one. Prefill and mixed steps, past
          * the bound, issue everything a layer in declared order. */
-        { "qwen4exp_fp8", 1, 0, 0x1dc2617972b972feull, 0xc515480735e8a524ull },
-        { "qwen4exp_fp8", 2, 0, 0x223cb587b99c132eull, 0x25470164d045bfcfull },
-        { "qwen4exp_fp8", 2, 1, 0x735a6486c34d7a49ull, 0xec89a1346ef851ddull },
-        { "qwen4exp_fp8", 4, 0, 0x43004452ad3c96f8ull, 0x379c83c44a62e6fdull },
-        { "qwen4exp_fp8", 4, 3, 0x8bdbfe05967c20deull, 0x8df7000d41d64dc5ull },
+        { "qwen4exp_fp8", 1, 0, 0xed3ad1bcc11f5e4cull, 0xa5f9824888613000ull },
+        { "qwen4exp_fp8", 2, 0, 0x546095826d572a82ull, 0xb60f1b2c0ef0761bull },
+        { "qwen4exp_fp8", 2, 1, 0x23227ea831770e95ull, 0x7a853b7f88306de5ull },
+        { "qwen4exp_fp8", 4, 0, 0xca963df7b715f22cull, 0x99ca0e566efe3f21ull },
+        { "qwen4exp_fp8", 4, 3, 0x3c6a6bf20177e4d2ull, 0x60b0a18296078a61ull },
         { "qwen35_fp8", 1, 0, 0x0f08ba5027cba71aull, 0xa7ec3cf6252cd441ull },
         { "qwen35_fp8", 2, 1, 0xe7780f241685a18bull, 0xdd5d65ef158c4136ull },
-        { "qwen35moe_fp8", 1, 0, 0xb1e6173bd121dc2aull, 0x2b5989b2a6dbc7dfull },
-        { "qwen35moe_fp8", 2, 0, 0x46d061a0de9a8933ull, 0x4a597c66b5868eeeull },
+        { "qwen35moe_fp8", 1, 0, 0xddd9a5baecf155a8ull, 0x854e1523ee352f4full },
+        { "qwen35moe_fp8", 2, 0, 0xb9475dc1ddf17093ull, 0x4b48e90499e3fa1aull },
     };
     for (const Case& cs : cases) {
         RadBuilder b;

@@ -571,14 +571,16 @@ TEST(the_table_copy_spans_tile_the_table_and_keep_the_alignment) {
     CHECK(table_copy_spans(0, 4, huge).empty());
     CHECK(table_copy_spans(100, 0, huge).empty());
     const int64_t gib = (int64_t)1 << 30;
-    CHECK(!table_copy_keep_cache(48 * gib, 215 * gib, nullptr));   /* not asked: drop */
-    CHECK(table_copy_keep_cache(48 * gib, 215 * gib, "1"));        /* asked, fits twice */
-    CHECK(!table_copy_keep_cache(120 * gib, 215 * gib, "1"));      /* asked, would not */
-    CHECK(!table_copy_keep_cache(gib, 0, "1"));                    /* memory unknown: drop */
+    CHECK(table_copy_keep_cache(48 * gib, 215 * gib, nullptr));    /* auto: fits twice -> keep */
+    CHECK(table_copy_keep_cache(48 * gib, 215 * gib, "1"));        /* asked -> keep */
+    CHECK(table_copy_keep_cache(120 * gib, 215 * gib, "1"));       /* asked -> keep */
+    CHECK(!table_copy_keep_cache(120 * gib, 215 * gib, nullptr));  /* auto: does not fit twice -> drop */
+    CHECK(!table_copy_keep_cache(gib, 0, nullptr));                /* auto: memory unknown -> drop */
+    CHECK(table_copy_keep_cache(gib, 0, "1"));                     /* asked -> keep */
     CHECK(!table_copy_keep_cache(gib, 215 * gib, "0"));
-    CHECK(!table_copy_keep_cache(gib, 215 * gib, ""));
-    CHECK(!table_copy_keep_cache(gib, 215 * gib, "x"));            /* not 0 or 1: drop */
-    CHECK(!table_copy_keep_cache(gib, 215 * gib, "10"));
+    CHECK(table_copy_keep_cache(gib, 215 * gib, ""));              /* empty -> auto */
+    CHECK(table_copy_keep_cache(gib, 215 * gib, "x"));             /* not 0 or 1 -> auto */
+    CHECK(table_copy_keep_cache(gib, 215 * gib, "10"));
 }
 
 /* The copy a card reads: several readers over several spans into plain memory, and the result is
@@ -623,7 +625,7 @@ TEST(a_table_filled_by_several_readers_matches_the_source_checksum) {
         CHECK(std::memcmp(m, src, (size_t)n) == 0);
         CHECK_EQ(sum((const uint8_t*)m, n), want_sum);
         CHECK(st.threads >= 2);
-        CHECK_EQ(st.kept, keep != nullptr && keep[0] == '1');
+        CHECK_EQ(st.kept, !(keep != nullptr && keep[0] == '0'));
         CHECK(st.resident == -1 || (st.resident >= 0 && st.resident <= n));
         CHECK(st.seconds >= 0);
         /* A wrong file offset is refused, as before. */
