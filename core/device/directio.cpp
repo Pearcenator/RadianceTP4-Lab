@@ -42,7 +42,7 @@ static int64_t pread_block(int fd, void* dst, int64_t bytes, int64_t off) {
     for (;;) {
         const ssize_t r = ::pread(fd, dst, (size_t)bytes, (off_t)off);
         if (r < 0 && errno == EINTR) continue;
-        return r < 0 ? RAD_E_IO : r;
+        return r < 0 ? (int64_t)RAD_E_IO : r;
     }
 }
 

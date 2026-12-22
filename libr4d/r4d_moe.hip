@@ -3046,30 +3046,10 @@ __device__ __forceinline__ void moe_gemm_bf16_body(R4D_MOE16_PARAMS) {
     const uint32_t tid = threadIdx.x, lane = tid % kWave, wave = tid / kWave;
     const uint32_t wgm = wave / WGN, wgn = wave % WGN;
     /* The block's rows and run, as in moe_gemm_q_kernel. */
-    const uint32_t jrun = (ES && !AL) ? (blockIdx.x % FM) : 0u;
+    const uint32_t jrun = ES ? (blockIdx.x % FM) : 0u;
     uint32_t r0, rN, e_al = 0;
     bool tail = false;
-    if constexpr (ES && AL) {
-        const uint32_t tiles = (T + FM - 1) / FM;
-        if (blockIdx.x >= n_expert * tiles) {
-            const uint32_t live_t = (uint32_t)off[n_expert];
-            if (live_t >= T) return;
-            const uint32_t n0_t = blockIdx.y * FN;
-            for (uint32_t r = live_t; r < T; ++r)
-                for (uint32_t c = tid; c < FN && n0_t + c < N; c += NTHR)
-                    Y[(size_t)r * y_ld + n0_t + c] = 0;
-            return;
-        }
-        e_al = blockIdx.x / tiles;
-        const uint32_t sub  = blockIdx.x % tiles;
-        const uint32_t lo   = (uint32_t)off[e_al];
-        const uint32_t hi   = (uint32_t)off[e_al + 1];
-        const uint32_t live_e = (uint32_t)off[n_expert];
-        r0 = lo + sub * FM;
-        const uint32_t lim = hi < live_e ? (hi < T ? hi : T) : (live_e < T ? live_e : T);
-        if (r0 >= lim) return;
-        rN = (r0 + FM < lim) ? (r0 + FM) : lim;
-    } else if constexpr (AL) {
+    if constexpr (AL) {
         if (blockIdx.x >= map[0]) return;
         const uint32_t* ent = map + 1 + 2 * blockIdx.x;
         e_al = ent[0];
@@ -3146,10 +3126,7 @@ __device__ __forceinline__ void moe_gemm_bf16_body(R4D_MOE16_PARAMS) {
     }
 
     uint32_t rs = r0, run = 0;
-    if constexpr (ES && AL) {
-        rs = r0;
-        run = 0;
-    } else if constexpr (ES) {
+    if constexpr (ES) {
         const uint32_t s0 = (uint32_t)off[e];
         rs = s0 > r0 ? s0 : r0;
         run = jrun;
@@ -3327,14 +3304,11 @@ __device__ __forceinline__ void gather_wide_body(
     uint32_t sh_ld, uint32_t sg_ld, int sig) {
     const uint32_t lane = threadIdx.x % kWave;
     const uint32_t wave = (uint32_t)__builtin_amdgcn_readfirstlane((int)(threadIdx.x / kWave));
-    /* Column tiles along blockIdx.x, token tiles along blockIdx.y: schedules all column tiles of
-     * a token together so each 4 KiB expert row ye[si[j], :] is read contiguously once instead of
-     * strided across 8 separate passes over ye, and inv/ew/sg stay L2-hot across column blocks. */
-    const uint32_t t = blockIdx.y * NW + wave;
-    const uint32_t c = (blockIdx.x * kWave + lane) * kGatherWideCols;
+    const uint32_t t = blockIdx.x * NW + wave;
+    const uint32_t c = (blockIdx.y * kWave + lane) * kGatherWideCols;
     if (t >= M) return;
 
-    const uint32_t k = (SLOTS == kGatherWideSlots) ? top_k : (top_k < SLOTS ? top_k : SLOTS);
+    const uint32_t k = (SLOTS == kGatherWideSlots) ? top_k : SLOTS;
     const uint32_t jl = lane < k ? lane : 0u;
     const int32_t  il = inv[(size_t)t * k + jl];
     int32_t wl;
@@ -3375,7 +3349,7 @@ __device__ __forceinline__ void gather_wide_body(
 #pragma unroll
         for (uint32_t j = 0; j < kBatch; ++j) {
             const uint32_t jj = jbase + j;
-            lv[j] = (jj < k) && si[jj] >= 0;
+            lv[j] = ((SLOTS == kGatherWideSlots) ? (jj < k) : true) && si[jj] >= 0;
             if (lv[j])
                 yv[j] = __builtin_nontemporal_load(
                     (r4d_gw_gu4)(const void*)(ye + (size_t)si[jj] * ye_ld + c));
@@ -3493,18 +3467,16 @@ extern "C" int r4d_rad_router_topk(const RadArgs* a, RadStream s) {
     constexpr uint32_t NW = 4;
     const dim3 grid((unsigned)((M + NW - 1) / NW)), blk(NW * kWave);
     /* The narrowest instantiation covering n_expert; the wider costs eight registers per lane. */
-    int rc_rtk = RAD_OK;
     if (n_expert <= (long long)(8 * kWave))
-        rc_rtk = R4D_EMIT(s, (router_topk_kernel<NW, 8>), grid, blk, 0,
-                          (const uint16_t*)lg->data, (int32_t*)ids->data, (uint16_t*)w->data,
-                          (uint32_t)M, (uint32_t)n_expert, (uint32_t)top_k, (uint32_t)lg_ld,
-                          (int)norm);
+        hipLaunchKernelGGL((router_topk_kernel<NW, 8>), grid, blk, 0, (hipStream_t)s,
+                           (const uint16_t*)lg->data, (int32_t*)ids->data, (uint16_t*)w->data,
+                           (uint32_t)M, (uint32_t)n_expert, (uint32_t)top_k, (uint32_t)lg_ld,
+                           (int)norm);
     else
-        rc_rtk = R4D_EMIT(s, (router_topk_kernel<NW, 16>), grid, blk, 0,
-                          (const uint16_t*)lg->data, (int32_t*)ids->data, (uint16_t*)w->data,
-                          (uint32_t)M, (uint32_t)n_expert, (uint32_t)top_k, (uint32_t)lg_ld,
-                          (int)norm);
-    if (rc_rtk != RAD_OK) return rc_rtk;
+        hipLaunchKernelGGL((router_topk_kernel<NW, 16>), grid, blk, 0, (hipStream_t)s,
+                           (const uint16_t*)lg->data, (int32_t*)ids->data, (uint16_t*)w->data,
+                           (uint32_t)M, (uint32_t)n_expert, (uint32_t)top_k, (uint32_t)lg_ld,
+                           (int)norm);
     R4D_MOE_CHK();
     return RAD_OK;
 }
@@ -4553,7 +4525,7 @@ extern "C" int r4d_rad_moe_gemm_i8a8_gated(const RadArgs* a, RadStream stream) {
     } else {
         emit_rc = R4D_EMIT(stream, moe_blockmap_kernel<R4dUnchained>, dim3(1), dim3(256), 0,
                            (const int32_t*)off->data, (uint32_t)n_expert, (uint32_t)T, 64u,
-                           (uint32_t)pf_cap, map, 0u);
+                           (uint32_t)pf_cap, map, r4d_geti_or(a, "skip_tail", 0) != 0 ? 1u : 0u);
         if (emit_rc != RAD_OK) return emit_rc;
         emit_rc = R4D_EMIT(stream, moe_i8_pf_gated_kernel,
                            dim3((unsigned)pf_cap, (unsigned)(ff / 128)), dim3(8 * kWave), 0,
@@ -4652,24 +4624,10 @@ extern "C" int r4d_rad_moe_gemm_bf16(const RadArgs* a, RadStream stream) {
                  (const int32_t*)sorted->data, (const int32_t*)off->data,                        \
                  (uint16_t*)Y->data, (uint32_t)T, (uint32_t)N, (uint32_t)K,                      \
                  (uint32_t)n_expert, (uint32_t)top_k, (uint32_t)(a_sorted ? 1 : 0),              \
-                 (uint32_t)a_ld, (uint32_t)w_ld, (uint32_t)y_ld, (const uint32_t*)nullptr)
+                 (uint32_t)a_ld, (uint32_t)w_ld, (uint32_t)y_ld, nullptr)
         if (chain) emit_rc = R4D_MOE16D(r4dchain);
         else       emit_rc = R4D_MOE16D(R4dUnchained);
 #undef R4D_MOE16D
-    } else if (form == 0 && n_expert <= 8 && T <= 256) {
-        const unsigned tiles = (unsigned)((T + 15) / 16);
-        const unsigned gx_p  = (unsigned)n_expert * tiles + 1u;
-#define R4D_MOE16P(CH_)                                                                          \
-        R4D_EMIT(stream, (moe_gemm_bf16_kernel<1, 4, 1, 4, true, true, false, CH_>),             \
-                 dim3(gx_p, ny), dim3(4 * kWave), 0,                                             \
-                 (const uint16_t*)A->data, tab, w_s0,                                            \
-                 (const int32_t*)sorted->data, (const int32_t*)off->data,                        \
-                 (uint16_t*)Y->data, (uint32_t)T, (uint32_t)N, (uint32_t)K,                      \
-                 (uint32_t)n_expert, (uint32_t)top_k, (uint32_t)(a_sorted ? 1 : 0),              \
-                 (uint32_t)a_ld, (uint32_t)w_ld, (uint32_t)y_ld, (const uint32_t*)nullptr)
-        if (chain) emit_rc = R4D_MOE16P(r4dchain);
-        else       emit_rc = R4D_MOE16P(R4dUnchained);
-#undef R4D_MOE16P
     } else {
         const long long cap = r4d_blockmap_cap(T, n_expert, kPrefillRows);
         uint32_t* map = (form != 3 && n_expert <= (long long)kMaxExpert && a->scratch &&
@@ -4683,7 +4641,8 @@ extern "C" int r4d_rad_moe_gemm_bf16(const RadArgs* a, RadStream stream) {
 #define R4D_MOEBM(CH_)                                                                           \
             R4D_EMIT(stream, moe_blockmap_kernel<CH_>, dim3(1), dim3(256), 0,                    \
                      (const int32_t*)off->data, (uint32_t)n_expert, (uint32_t)T,                 \
-                     (uint32_t)kPrefillRows, (uint32_t)cap, map, 0u)
+                     (uint32_t)kPrefillRows, (uint32_t)cap, map,                                 \
+                     r4d_geti_or(a, "skip_tail", 0) != 0 ? 1u : 0u)
             if (chain) emit_rc = R4D_MOEBM(r4dchain);
             else       emit_rc = R4D_MOEBM(R4dUnchained);
 #undef R4D_MOEBM
@@ -4811,7 +4770,7 @@ static int moe_gather_body(const RadArgs* a, RadStream s, bool given) {
         const bool wchain = r4d_geti_or(a, "chain", 0) != 0 && given && M <= 64 && !sh;
 #define R4D_MGW(F32_, SL_, SH_, CH_)                                                               \
         R4D_EMIT(s, (gather_wide_kernel<NW, F32_, SL_, SH_, CH_>),                                 \
-                 dim3(gw, gx), dim3(NW * kWave), 0,                                                \
+                 dim3(gx, gw), dim3(NW * kWave), 0,                                                \
                  (const uint16_t*)ye->data, (const void*)ew->data, inv,                            \
                  (uint16_t*)Y->data, (uint32_t)M, (uint32_t)n, (uint32_t)top_k,                    \
                  (uint32_t)ye_ld, (uint32_t)ew_ld, (uint32_t)y_ld,                                 \
@@ -4820,13 +4779,13 @@ static int moe_gather_body(const RadArgs* a, RadStream s, bool given) {
                  (uint32_t)sh_ld, (uint32_t)sg_ld, sig)
 #define R4D_MGW_DISPATCH(F32_)                                                                     \
         (sh ? (top_k == 10 ? R4D_MGW(F32_, 10u, true, R4dUnchained)                                \
-               : top_k <= 8 ? R4D_MGW(F32_, 8u, true, R4dUnchained)                                \
+               : top_k == 8 ? R4D_MGW(F32_, 8u, true, R4dUnchained)                                \
                             : R4D_MGW(F32_, kGatherWideSlots, true, R4dUnchained))                 \
             : wchain ? (top_k == 10 ? R4D_MGW(F32_, 10u, false, r4dchain)                          \
-                        : top_k <= 8 ? R4D_MGW(F32_, 8u, false, r4dchain)                          \
+                        : top_k == 8 ? R4D_MGW(F32_, 8u, false, r4dchain)                          \
                                      : R4D_MGW(F32_, kGatherWideSlots, false, r4dchain))           \
                      : (top_k == 10 ? R4D_MGW(F32_, 10u, false, R4dUnchained)                      \
-                        : top_k <= 8 ? R4D_MGW(F32_, 8u, false, R4dUnchained)                      \
+                        : top_k == 8 ? R4D_MGW(F32_, 8u, false, R4dUnchained)                      \
                                      : R4D_MGW(F32_, kGatherWideSlots, false, R4dUnchained)))
         const int rc_gw = ew->dtype == RAD_F32 ? R4D_MGW_DISPATCH(true) : R4D_MGW_DISPATCH(false);
 #undef R4D_MGW_DISPATCH
@@ -4953,12 +4912,11 @@ extern "C" int r4d_rad_scale_rows(const RadArgs* a, RadStream s) {
     /* One scalar per row, as [M] or [M, 1]; the row stride is dim 0's in both. */
     const long long s_ld = r4d_stride(sc, 0) > 0 ? r4d_stride(sc, 0) : 1;
 
-    const int rc_sr = R4D_EMIT(s, (scale_rows_kernel<256>), dim3((unsigned)M), dim3(256), 0,
-                               (const uint16_t*)x->data, (const uint16_t*)sc->data,
-                               ad ? (const uint16_t*)ad->data : nullptr, (uint16_t*)y->data,
-                               (uint32_t)M, (uint32_t)n, (uint32_t)x_ld, (uint32_t)(s_ld ? s_ld : 1),
-                               (uint32_t)a_ld, (uint32_t)y_ld, ac);
-    if (rc_sr != RAD_OK) return rc_sr;
+    hipLaunchKernelGGL((scale_rows_kernel<256>), dim3((unsigned)M), dim3(256), 0, (hipStream_t)s,
+                       (const uint16_t*)x->data, (const uint16_t*)sc->data,
+                       ad ? (const uint16_t*)ad->data : nullptr, (uint16_t*)y->data,
+                       (uint32_t)M, (uint32_t)n, (uint32_t)x_ld, (uint32_t)(s_ld ? s_ld : 1),
+                       (uint32_t)a_ld, (uint32_t)y_ld, ac);
     R4D_MOE_CHK();
     return RAD_OK;
 }
@@ -5068,6 +5026,7 @@ __global__ __launch_bounds__(NW * kWave) void router_gemm_topk_scatter_kernel(
     RgGeom g, Protect prot) {
     /* The GEMM's partial tiles, then (last block only, after two barriers) the sort's LDS; the
      * shim sizes it for the larger. */
+    if (CH::on) r4d_chain_wait();
     extern __shared__ __align__(16) unsigned char rg_smem[];
     float* const red = (float*)rg_smem;
     const uint32_t tid = threadIdx.x, wave = tid / kWave, lane = tid % kWave;
@@ -5079,60 +5038,12 @@ __global__ __launch_bounds__(NW * kWave) void router_gemm_topk_scatter_kernel(
     const uint32_t  nt0 = gb ? 0u : blockIdx.x * g.tpb;
     const uint16_t* Wb  = gb ? Wg : W;
     const int       m0  = (int)(blockIdx.y * 16u);
+
     const uint32_t items = nti * (uint32_t)SK;
-
-    /* Preload the first kRgKU=8 immutable router weight fragments (32 VGPRs) for wave's first item
-     * BEFORE r4d_chain_wait(), overlapping the cold 1 MiB router weight read with hc_read_gw_fused
-     * (~6 us window). Bit-identical accumulation order. */
-    rg_v8bf pre_w[kRgKU];
-    const int pre_Ks = (int)g.K / SK;
-    const int pre_ksteps = pre_Ks / 16;
-    const bool has_pre = CH::on && (wave < items) && (pre_ksteps >= kRgKU);
-    if (has_pre) {
-        const uint32_t j0 = wave / (uint32_t)SK, ks0 = wave % (uint32_t)SK;
-        const int n0 = (int)((nt0 + j0) * 16u);
-        if (n0 < N) {
-            const unsigned woff = rg_rowGo(g.K, n0, N - 1, (int)lane) + (unsigned)((int)ks0 * pre_Ks);
-            rg_gu2 pw = (rg_gu2)(const unsigned long long*)(Wb + woff);
-#pragma unroll
-            for (int u = 0; u < kRgKU; u++) pre_w[u] = rg_fragU(pw, u);
-        }
-    }
-    if (CH::on) r4d_chain_wait();
-
     for (uint32_t it = wave; it < items; it += NW) {
         const uint32_t j = it / (uint32_t)SK, ks = it % (uint32_t)SK;
-        rg_v8f acc;
-        if (has_pre && it == wave) {
-            const int n0 = (int)((nt0 + j) * 16u);
-            acc = (rg_v8f)(0.f);
-            if (n0 < N) {
-                const int kbase = (int)ks * pre_Ks;
-                const unsigned woff = rg_rowGo(g.K, n0, N - 1, (int)lane) + (unsigned)kbase;
-                const unsigned aoff = rg_rowGo(g.K, m0, (int)g.M - 1, (int)lane) + (unsigned)kbase;
-                rg_gu2 pw = (rg_gu2)(const unsigned long long*)(Wb + woff) + kRgKU * 4;
-                rg_gu2 pa = (rg_gu2)(const unsigned long long*)(A + aoff);
-#pragma unroll
-                for (int u = 0; u < kRgKU; u++) acc = rg_mma(rg_fragU(pa, u), pre_w[u], acc);
-                pa += kRgKU * 4;
-                int s = kRgKU;
-                for (; s + kRgKU <= pre_ksteps; s += kRgKU) {
-#pragma unroll
-                    for (int u = 0; u < kRgKU; u++)
-                        acc = rg_mma(rg_fragU(pa, u), rg_fragU(pw, u), acc);
-                    pw += kRgKU * 4;
-                    pa += kRgKU * 4;
-                }
-                for (; s < pre_ksteps; s++) {
-                    acc = rg_mma(rg_fragU(pa, 0), rg_fragU(pw, 0), acc);
-                    pw += 4;
-                    pa += 4;
-                }
-            }
-        } else {
-            acc = rg_item(A, Wb, (int)g.M, (int)g.K, N, (int)((nt0 + j) * 16u), m0,
-                          (int)ks, SK, (int)lane);
-        }
+        const rg_v8f acc = rg_item(A, Wb, (int)g.M, (int)g.K, N, (int)((nt0 + j) * 16u), m0,
+                                   (int)ks, SK, (int)lane);
         float* const slot = red + (size_t)it * 256;           /* it == j * SK + ks */
 #pragma unroll
         for (int e = 0; e < 8; e++) slot[e * (int)kWave + (int)lane] = acc[e];

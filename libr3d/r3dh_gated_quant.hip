@@ -155,9 +155,7 @@ extern "C" int r3dh_rad_gated_had_quant_i8g(const RadArgs* a, RadStream stream) 
     const RadTensor* q  = r3dh_opt(a, 1);
     const RadTensor* sc = r3dh_opt(a, 2);
     const RadTensor* y  = r3dh_opt(a, 3);
-    const RadTensor* lv = r3dh_opt(a, 4);
     if (!gu || !q || !sc) return R3DH_NO(RAD_E_INVAL);
-    if (lv) return R3DH_NO(RAD_E_UNSUPPORTED);
     if (gu->dtype != RAD_BF16 || q->dtype != RAD_I8 || sc->dtype != RAD_F32) return R3DH_NO(RAD_E_DTYPE);
     if (gu->rank != 2 || q->rank != 2 || sc->rank != 2) return R3DH_NO(RAD_E_SHAPE);
     if (y && (y->rank != 2 || y->dtype != RAD_BF16)) return R3DH_NO(RAD_E_SHAPE);

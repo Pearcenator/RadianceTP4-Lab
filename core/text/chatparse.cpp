@@ -1745,8 +1745,22 @@ struct ReplyStream::Impl {
                c == '_' || c == '.' || c == '-';
     }
 
+    /* Markdown code fences in the answer: a call opener or section opener that arrives while a
+     * ``` fence is open is quoted text, not a call (a model asked to show a call writes its native
+     * call syntax inside a fence; Muse Glimmer 1.5 does this with <atem:function_calls>). The
+     * fence state is the parity of ``` runs in the content emitted so far. */
+    bool in_fence = false;
+    int fence_ticks = 0;
+    void track_fence(const char* p, size_t n) {
+        for (size_t i = 0; i < n; ++i) {
+            if (p[i] == '`') { if (++fence_ticks == 3) { in_fence = !in_fence; fence_ticks = 0; } }
+            else fence_ticks = 0;
+        }
+    }
+
     void text_out(const char* p, size_t n) {
         if (n == 0) return;
+        track_fence(p, n);
         if (post_call && (!F.f.call_open.empty() || !P.opt.parallel_tool_calls)) lenient();
         touch(1);
         content.add(p, n, msg.content);
@@ -2816,6 +2830,15 @@ struct ReplyStream::Impl {
                 else close_with_no_block();
                 return p;
             }
+            /* Muse Glimmer only: real calls open their own `to=NAME` turn, so an ATEM block inside
+             * a ``` fence in plain/user content is always a quotation. Other formats keep their
+             * grammar's reading. */
+            if (in_fence && F.f.name == "plugin:museglimmer" &&
+                ((size_t)hit < n_open || (size_t)hit == F.section_open_hit)) {
+                const std::string& marker = F.text_markers[(size_t)hit];
+                text_out(marker.data(), marker.size());
+                return p;
+            }
             if ((size_t)hit < n_open) {
                 if (!F.section_open_core.empty() && !section_active) {
                     /* The call-looking tag is ordinary content outside the required wrapper. */
@@ -2829,7 +2852,7 @@ struct ReplyStream::Impl {
                 open_section();
             } else if ((size_t)hit == F.section_close_hit) {
                 if (!section_active) {
-                    lenient();
+                    if (!(in_fence && F.f.name == "plugin:museglimmer")) lenient();
                     const std::string& marker = F.text_markers[(size_t)hit];
                     text_out(marker.data(), marker.size());
                 } else {

@@ -53,6 +53,11 @@
  * each row's state written to its own column), prefill sequences run `ple_conv` with has_init
  * (ctx_lens) and gdp_chunk, which commits only the final state. Both start from zeros at context 0.
  *
+ * Checkpoints inside a step (rad_ckpt_cuts, --checkpoint-inside): a prefill alone in its step runs
+ * the convolution and gdp_chunk a piece at a time between the cuts and snapshots both caches after
+ * each piece (rad_ckpt_snap_at), so a longer prefill chunk still leaves a resume point at every
+ * checkpoint interval.
+ *
  * Speculative decoding. Under max_spec > 0 gdp_update runs in the `anchor` state form (ref_gdp.cpp
  * anchor_head): the core gives a LINEAR group two copies and a six-column state_idx row, so the
  * per-candidate form (one state a column, column t for candidate t) would alias candidates 0..2 onto
@@ -161,8 +166,6 @@ struct GdpQ {
     rad_weight w_ab = 0, w_conv = 0, w_a_log = 0, w_dt_bias = 0, w_gain = 0;
     rad_op     op_ab = 0, op_conv = 0, op_update = 0, op_chunk = 0;
     rad_op     op_gate = 0, op_norm = 0, op_gain = 0, op_gate_fused = 0, op_ar = 0;
-    rad_op     op_pf_out = 0, op_pf_out_v = 0;
-    int64_t    pf_out_v_rows = 2, pf_out_seqs = 4;
     /* Set before declare when the caller reduces `w.out` itself (a fused residual write). */
     bool       own_reduce = true;
     /* Set at declare when the 4-tap causal conv + SiLU fuses into gdp_update's anchor v64 kernel. */
@@ -189,7 +192,7 @@ struct GdpQ {
 
     int  declare(RadBuilder* b, Names& nm, const Geom& geom, const Config& c, int l,
                  rad_kvgroup state, rad_kvgroup conv, const Wire& wire, const Src& s);
-    void step(RadCtx* c, const RadBatch* batch, bool allow_pf = true) const;
+    void step(RadCtx* c, const RadBatch* batch) const;
 };
 
 inline int GdpQ::declare(RadBuilder* b, Names& nm, const Geom& geom, const Config& c, int l,
@@ -265,8 +268,7 @@ inline int GdpQ::declare(RadBuilder* b, Names& nm, const Geom& geom, const Confi
 
     const char* on = nm.f("blk.%d.gdp_out", l);
     if (!out.mapped) RAD_ARCH_TRY(out.probe(b, nm, g, on, { s.wo }));
-    const bool out_needs_x = out.reads_x &&
-                             !(w.o.q8_fed && out.probed_i8 && out.probed_g8 == w.o.cg());
+    const bool out_needs_x = out.reads_x && !(w.o.q8_fed && out.probed_i8);
     op_gate = op_norm = op_gain = op_gate_fused = 0;
     if (!out_needs_x && w.o.q8_fed && w.o.q8_rot && w.o.cq() && w.o.cs() && w.o.cg() == 128 &&
         cfg.head_v == 64 && (zd & 127) == 0 && rad_op_declared(b, "gdp_gate_norm_had_quant_i8g")) {
@@ -361,7 +363,7 @@ inline int GdpQ::declare(RadBuilder* b, Names& nm, const Geom& geom, const Confi
     return RAD_OK;
 }
 
-inline void GdpQ::step(RadCtx* c, const RadBatch* batch, bool allow_pf) const {
+inline void GdpQ::step(RadCtx* c, const RadBatch* batch) const {
     const RadKVGroupBatch *st = kv_batch(batch, kv_state), *cv = kv_batch(batch, kv_conv);
     if (!st || !cv || !st->state_index || !cv->state_index) {
         rad_step_fail(c, "mistrallarge5 GDP requires recurrent and convolution state indices");
@@ -379,35 +381,19 @@ inline void GdpQ::step(RadCtx* c, const RadBatch* batch, bool allow_pf) const {
      * arrays are offset; token operands are not, since cu offsets are absolute. */
     int64_t D = 0, DT = 0;
     batch_split(batch, &D, &DT);
-    const int64_t P = S - D, ck = batch->ckpt_cut;
-    const bool ck_split = P == 1 && D == 0 && ck > 0 && ck < T && batch->ckpt_cu;
+    /* Checkpoints inside the step (rad_ckpt_cuts), which the core plans only for a step of one
+     * prefill sequence. Anything else carrying a cut is a broken invariant, not a step to run
+     * with the snapshots missing. */
+    const int32_t* cuts = nullptr;
+    const int n_cut = batch->ckpt_cut > 0 ? rad_ckpt_cuts(c, &cuts) : 0;
+    if (batch->ckpt_cut > 0 && (n_cut < 1 || !cuts || !batch->ckpt_cu || S != 1 || D != 0)) {
+        rad_step_fail(c, "mistrallarge5 GDP: a checkpoint inside the step needs one prefill "
+                         "sequence alone and its cut rows (rad_ckpt_cuts)");
+        return;
+    }
     if (!fuse_ab || D < S)
         RAD_ISSUE_N(c, op_ab, T, brows(w.h.x, T), RAD_W(w_ab), brows(w.ab, T));
-    if (ck_split) {
-        /* One prefill sequence cut in two at ck: the first pass writes the checkpointed state,
-         * the second resumes from it with positions offset. */
-        for (int64_t p = 0; p < 2; ++p) {
-            const int64_t rows = p == 0 ? ck : T;
-            const RadOperand cu = praw(batch->ckpt_cu + p, RAD_I32, 2);
-            const RadOperand init = praw(p == 0 ? batch->ctx_lens : batch->positions + ck,
-                                         RAD_I32, 1);
-            const RadOperand cidx = praw(cv->state_index, RAD_I32, 1);
-            const RadOperand idx = praw2(st->state_index, RAD_I32, 1, pitch);
-            RAD_ISSUE_N(c, op_conv, rows, bcol(w.in, 0, conv_dim, rows), RAD_W(w_conv),
-                        kv_cache(kv_conv, layer), cu, RAD_NONE, cidx, init, RAD_NONE,
-                        brows(w.qkv, rows));
-            const RadOperand q = bcol(w.qkv, 0, qd, rows), k = bcol(w.qkv, qd, kd, rows),
-                             v = bcol(w.qkv, qd + kd, vd, rows), a = bcol(w.ab, 0, H, rows),
-                             bb = bcol(w.ab, H, H * cfg.householder, rows);
-            RAD_ISSUE_N(c, op_chunk, rows, q, k, v, a, bb, RAD_W(w_a_log), RAD_W(w_dt_bias),
-                        kv_cache(kv_state, layer), idx, cu, init, brows(w.core, rows));
-            if (p == 0) {
-                rad_ckpt_snap(c, kv_state, layer);
-                rad_ckpt_snap(c, kv_conv, layer);
-            }
-        }
-    }
-    for (int verify = 1; !ck_split && verify >= 0; --verify) {
+    for (int verify = 1; verify >= 0; --verify) {
         const int64_t seq0 = verify ? 0 : D, seqs = verify ? D : S - D, rows = verify ? DT : T;
         if (!seqs) continue;
         const RadOperand cu = praw(batch->cu_seqlens + seq0, RAD_I32, seqs + 1);
@@ -415,9 +401,6 @@ inline void GdpQ::step(RadCtx* c, const RadBatch* batch, bool allow_pf) const {
         const RadOperand accepted = verify ? praw(batch->num_accepted, RAD_I32, seqs) : RAD_NONE;
         const RadOperand cidx = praw(cv->state_index + seq0, RAD_I32, seqs);
         const RadOperand idx = praw2(st->state_index + seq0 * pitch, RAD_I32, seqs, pitch);
-        if (verify && allow_pf && P == 0 && seqs <= pf_out_seqs)
-            prefetch_beside(c, op_pf_out_v && T >= pf_out_v_rows ? op_pf_out_v : op_pf_out,
-                            out.w, T);
         if (verify && fuse_gate) {
             const RadOperand q = bcol(w.in, 0, qd, rows), k = bcol(w.in, qd, kd, rows),
                              v = bcol(w.in, qd + kd, vd, rows), z = bcol(w.in, conv_dim, zd, rows);
@@ -440,6 +423,34 @@ inline void GdpQ::step(RadCtx* c, const RadBatch* batch, bool allow_pf) const {
             RAD_ISSUE_N(c, op_update, rows, q, k, v, a, bb, RAD_W(w_a_log), RAD_W(w_dt_bias),
                         kv_cache(kv_state, layer), idx, cu, accepted, init, brows(w.core, rows),
                         RAD_W(w_conv), kv_cache(kv_conv, layer), cidx);
+        } else if (!verify && n_cut > 0) {
+            /* The convolution and the recurrence a piece at a time between the cuts, each the
+             * chunk of its rows: the window and the state are handed on through the caches as
+             * between two chunks, a piece's context is the position of its first row, and both
+             * caches go to the checkpoint stage after every piece but the last. The rest of the
+             * block runs over the whole step. gdp_chunk numbers its 64-step blocks from a piece's
+             * first row and keeps the state in f32 either way, so a cut on a multiple of 64 tokens
+             * (3 steps a token) leaves every block where one launch over the step puts it, and
+             * the step's bytes do not change. */
+            const RadOperand a = bcol(w.ab, 0, H, rows), bb = bcol(w.ab, H, H * cfg.householder, rows);
+            const RadOperand q = bcol(w.qkv, 0, qd, rows), k = bcol(w.qkv, qd, kd, rows),
+                             v = bcol(w.qkv, qd + kd, vd, rows);
+            for (int p = 0; p <= n_cut; ++p) {
+                const int64_t r0 = p == 0 ? 0 : cuts[p - 1], r1 = p == n_cut ? T : cuts[p];
+                const RadOperand pcu = praw(batch->ckpt_cu + p, RAD_I32, 2);
+                const RadOperand pinit =
+                    praw(p == 0 ? batch->ctx_lens : batch->positions + r0, RAD_I32, 1);
+                RAD_ISSUE_N(c, op_conv, r1 - r0, bcol(w.in, 0, conv_dim, rows), RAD_W(w_conv),
+                            kv_cache(kv_conv, layer), pcu, RAD_NONE, cidx, pinit, RAD_NONE,
+                            brows(w.qkv, rows));
+                RAD_ISSUE_N(c, op_chunk, r1 - r0, q, k, v, a, bb, RAD_W(w_a_log),
+                            RAD_W(w_dt_bias), kv_cache(kv_state, layer), idx, pcu, pinit,
+                            brows(w.core, rows));
+                if (p < n_cut) {
+                    rad_ckpt_snap_at(c, kv_state, layer, p);
+                    rad_ckpt_snap_at(c, kv_conv, layer, p);
+                }
+            }
         } else {
             const RadOperand a = bcol(w.ab, 0, H, rows), bb = bcol(w.ab, H, H * cfg.householder, rows);
             RAD_ISSUE_N(c, op_conv, rows, bcol(w.in, 0, conv_dim, rows), RAD_W(w_conv),

@@ -397,7 +397,7 @@ int Ctx::bind_ops() {
             if (p.n_opd_required < 0) p.n_opd_required = 0;
         }
         /* Matched by name once here, not on the issue path; see OpPlan::billed. */
-        p.billed     = (oi.op == "all_reduce");
+        p.billed     = (oi.op == "all_reduce" || oi.op == "all_reduce2");
         p.row_gather = row_gather_op(oi.op);
         p.collective = p.billed;
         p.lora_site  = oi.lora_site;
@@ -663,9 +663,10 @@ int Ctx::bind_routing() {
             r.step[i]    = -1;          /* never written (distinct from step 0) */
         }
     }
-    /* Local scope is enough: the preceding copy's own packets carry the system-scope release that
-     * makes the bank visible to the host. */
-    for (RadEvent& e : route_done_) RAD_TRY(rad_event_create_local(&e));
+    /* System-scope release (not RAD_EVENT_LOCAL; see device.h) so the host only reads route_pool_
+     * once the preceding copy's PCIe writes are globally visible; no host-wait interrupt needed
+     * because callers poll via rad_event_query(). */
+    for (RadEvent& e : route_done_) RAD_TRY(rad_event_create_as(&e, 0));
     return RAD_OK;
 }
 

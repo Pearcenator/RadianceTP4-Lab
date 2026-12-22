@@ -97,7 +97,7 @@ MODEL_CATALOG: dict[str, dict[str, Any]] = {
     "muse-glimmer-1.5": {
         "name": "Muse Glimmer 1.5 30B",
         "short": "Muse Glimmer 1.5",
-        "quant": "IQ8R · TP4 all_vram · DFlash2-15",
+        "quant": "IQ8R · TP4 all_vram · DFlash2-7",
         "tp": 4,
         "config": "configs/tp4-muse-glimmer-1.5.yaml",
         "color": "#94a3b8",

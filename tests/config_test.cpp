@@ -89,6 +89,10 @@ TEST(a_retired_flag_is_refused) {
     CHECK_EQ(parse({ "--kv-idle-to-host", "30" }, &c), RAD_E_INVAL);
     CHECK_EQ(parse({ "--kv-idle-to-disk", "1800" }, &c), RAD_E_INVAL);
     CHECK_EQ(parse({ "--kv-host-cache-mib", "4096" }, &c), RAD_E_INVAL);
+    CHECK_EQ(parse({ "--mixed-step-target-ms", "150" }, &c), RAD_E_INVAL);
+    CHECK_EQ(parse({ "--long-prefill-token-threshold", "1024" }, &c), RAD_E_INVAL);
+    CHECK_EQ(parse({ "--prefill-room-gate", "off" }, &c), RAD_E_INVAL);
+    CHECK_EQ(parse({ "--sched-policy", "throughput" }, &c), RAD_E_INVAL);
 }
 
 /* An empty key is no key: --api-key "" -- or --api-key "$UNSET_VAR" in a unit file whose variable
@@ -295,6 +299,10 @@ TEST(the_lora_flags_reach_their_fields_and_refuse_what_serves_no_adapter) {
     CHECK(e.lora.enabled());
     CHECK_EQ(e.lora.slots(), 2);
     CHECK_EQ(e.lora.rank(true), 64);
+    Config f;
+    CHECK_OK(parse({ "--lora", "a=/ad/a", "--edit-lora", "a:0.8" }, &f));
+    CHECK_EQ(f.lora.edit, std::string("a"));
+    CHECK_EQ(f.lora.edit_scale, 0.8);
 
     auto refused = [](std::initializer_list<const char*> v, const char* why) {
         int st = RAD_OK;
@@ -314,6 +322,8 @@ TEST(the_lora_flags_reach_their_fields_and_refuse_what_serves_no_adapter) {
     refused({ "--lora", "a=/x", "--lora-target-modules", "self_attn.q_proj" }, "leaf names");
     refused({ "--lora", "a=/x", "--lora-target-modules", ".*proj" }, "leaf names");
     refused({ "--lora", "a=/x", "--lora-target-modules", " , " }, "names no module");
+    refused({ "--edit-lora", "a" }, "none is served");
+    refused({ "--lora", "a=/x", "--edit-lora", "b" }, "'b' is not one of");
     refused({ "--lora", "a=/x", "--kld-lora", "a" }, "in KL mode");
     refused({ "--lora", "a=/x", "--kld-lora", "b", "--kld-ref", "/r" }, "'b' is not one of");
     refused({ "--lora", "a=/x", "--kld-ref", "/r", "--kld-lora-sources", "d" }, "give --kld-lora");
@@ -358,6 +368,23 @@ TEST(the_prefix_cache_disk_flags_are_gone_and_the_host_size_was_renamed) {
     CHECK_EQ(parse({ "--prefix-cache-ttl", "-1" }, &n), RAD_E_INVAL);
     Config h;
     CHECK_EQ(parse({ "--prefix-cache-ttl", "1h" }, &h), RAD_E_INVAL);
+}
+
+TEST(prefix_cache_ttl_stop_needs_a_save_file_and_a_ttl) {
+    Config no_save;
+    CHECK_EQ(parse({ "--prefix-cache-ttl-stop", "true" }, &no_save), RAD_E_INVAL);
+    Config no_ttl;
+    CHECK_EQ(parse({ "--prefix-cache-ttl-stop", "true", "--prefix-cache-save", "/c.pcs",
+                     "--prefix-cache-ttl", "0" }, &no_ttl), RAD_E_INVAL);
+    Config ok;
+    CHECK_EQ(parse({ "--prefix-cache-ttl-stop", "true", "--prefix-cache-save", "/c.pcs",
+                     "--prefix-cache-ttl", "60" }, &ok), RAD_OK);
+    CHECK(ok.prefix_cache_ttl_stop);
+    CHECK_EQ(ok.prefix_cache_ttl, 60ll);
+    Config off;
+    CHECK_EQ(parse({ "--prefix-cache-ttl-stop", "false", "--prefix-cache-save", "/c.pcs" }, &off),
+             RAD_OK);
+    CHECK(!off.prefix_cache_ttl_stop);
 }
 
 TEST(the_sizes_and_counts_reach_the_fields_they_name) {
@@ -484,21 +511,6 @@ TEST(the_verbosity_flags_move_the_log_level) {
 
 /* ================================================================== refused */
 
-TEST(expert_fast_adapt_is_opt_in) {
-    Config c;
-    CHECK(!c.expert_fast_adapt);
-    CHECK_EQ(parse({ "--expert-fast-adapt" }, &c), RAD_OK);
-    CHECK(c.expert_fast_adapt);
-}
-
-TEST(early_promotion_is_a_separate_opt_in) {
-    Config c;
-    CHECK_EQ(parse({ "--expert-fast-adapt" }, &c), RAD_OK);
-    CHECK(!c.expert_early_promote);
-    CHECK_EQ(parse({ "--expert-early-promote" }, &c), RAD_OK);
-    CHECK(c.expert_early_promote);
-}
-
 TEST(tp_below_one_is_refused) {
     Config c;
     CHECK_EQ(parse({ "--tp", "0" }, &c), RAD_E_INVAL);
@@ -523,10 +535,10 @@ TEST(a_prefill_span_below_one_interval_is_refused) {
 TEST(the_span_pass_and_the_span_minimum_need_a_span) {
     LogGuard lg;
     Config d;
-    CHECK(!d.prefill_span_step);
+    CHECK(d.prefill_span_step);
     CHECK_EQ(d.prefill_span_min, -1);
     CHECK_EQ(parse({ "--prefill-span", "2" }, &d), RAD_OK);
-    CHECK(!d.prefill_span_step);
+    CHECK(d.prefill_span_step);
     CHECK_EQ(d.prefill_span_min, -1);
 
     Config c;
@@ -537,8 +549,9 @@ TEST(the_span_pass_and_the_span_minimum_need_a_span) {
     CHECK_EQ(parse({ "--prefill-span", "2", "--prefill-span-pass", "whole" }, &c), RAD_E_INVAL);
     CHECK_EQ(parse_fresh({ "--prefill-span-pass", "step" }), RAD_E_INVAL);
     CHECK_EQ(parse_fresh({ "--prefill-span", "1", "--prefill-span-pass", "step" }), RAD_E_INVAL);
-    /* piece without a span is the default said aloud. */
+    /* piece without a span is accepted as an explicit value. */
     CHECK_EQ(parse_fresh({ "--prefill-span-pass", "piece" }), RAD_OK);
+    CHECK_EQ(parse_fresh({ "--prefill-span", "2" }), RAD_OK);
 
     /* --prefill-tail-snapshot: on by default, off and on parse, nothing else does. */
     CHECK(!d.prefill_tail_64);
@@ -587,7 +600,7 @@ TEST(prefill_interleave_takes_a_step_count_up_to_64) {
     Config d;
     REQUIRE_EQ(parse({}, &d), RAD_OK);
     CHECK_EQ(d.prefill_interleave, 0);
-    CHECK(!d.prefill_interleave_set);   /* not given: bring-up serves auto:1 */
+    CHECK(!d.prefill_interleave_set);   /* not given: bring-up serves auto:0.25 */
     Config c;
     CHECK_EQ(parse({ "--prefill-interleave", "4" }, &c), RAD_OK);
     CHECK_EQ(c.prefill_interleave, 4);
@@ -610,35 +623,13 @@ TEST(prefill_interleave_takes_a_step_count_up_to_64) {
     CHECK_EQ(parse({ "--prefill-interleave", "auto:x" }, &c), RAD_E_INVAL);
 }
 
-TEST(mixed_step_target_is_an_opt_in_soft_millisecond_target) {
-    Config d;
-    REQUIRE_EQ(parse({}, &d), RAD_OK);
-    CHECK_EQ(d.mixed_step_target_ms, 0);
-    Config c;
-    CHECK_EQ(parse({ "--mixed-step-target-ms", "150" }, &c), RAD_OK);
-    CHECK_EQ(c.mixed_step_target_ms, 150);
-    CHECK_EQ(parse({ "--mixed-step-target-ms", "60001" }, &c), RAD_E_INVAL);
-    CHECK_EQ(parse({ "--mixed-step-target-ms", "-1" }, &c), RAD_E_INVAL);
-}
-
-/* --long-prefill-token-threshold is a token count; 0 (off) is the default. */
-TEST(long_prefill_token_threshold_takes_a_token_count) {
-    Config d;
-    REQUIRE_EQ(parse({}, &d), RAD_OK);
-    CHECK_EQ(d.long_prefill_token_threshold, 0);
-    Config c;
-    CHECK_EQ(parse({ "--long-prefill-token-threshold", "1024" }, &c), RAD_OK);
-    CHECK_EQ(c.long_prefill_token_threshold, 1024);
-    CHECK_EQ(parse({ "--long-prefill-token-threshold", "-1" }, &c), RAD_E_INVAL);
-}
-
-/* The draft-window extensions and the DSpark walk are off by default; the probe interval, its
- * back-off and the hybrid's match are bounded counts. */
+/* The draft-window extensions and the DSpark walk are off by default; the hybrid is on by
+ * default; the probe interval, its back-off and the hybrid's match are bounded counts. */
 TEST(draft_depth0_hybrid_and_dspark_walk_take_their_ranges) {
     Config d;
     REQUIRE_EQ(parse({}, &d), RAD_OK);
     CHECK(!d.draft_depth0);
-    CHECK(!d.draft_hybrid);
+    CHECK(d.draft_hybrid);
     CHECK(!d.dspark_walk);
     CHECK_EQ(d.draft_probe, 16);
     CHECK_EQ(d.draft_probe_backoff, 0);
@@ -701,11 +692,7 @@ const std::map<std::string, std::vector<std::string>>& legal_values() {
         { "--tp-attn-split", { "rows" } }, { "--weight-prefetch", { "off" } },
         { "--p2p", { "off" } }, { "--max-num-batched-tokens", { "512" } },
         { "--busy-prefill-chunk", { "256" } }, { "--prefill-interleave", { "2" } },
-        { "--mixed-step-target-ms", { "150" } },
-        { "--long-prefill-token-threshold", { "1024" } },
-        { "--prefill-room-gate", { "off" } },
         { "--preempt-wait-ms", { "5000" } },
-        { "--sched-policy", { "throughput" } },
         { "--sched-max-wait-ms", { "120000" } },
         { "--max-num-seqs", { "4" } },
         { "--max-model-len", { "4096" } }, { "--rope-scaling", { "yarn:4" } },
@@ -719,12 +706,14 @@ const std::map<std::string, std::vector<std::string>>& legal_values() {
         { "--vision-tower-placement", { "ram" } }, { "--ngram-placement", { "disk" } },
         { "--debug-draft-oracle", { "/o.txt", "--spec-ngram", "4" } },
         { "--prefix-cache-mib", { "256" } }, { "--prefix-cache-ttl", { "60" } },
+        { "--prefix-cache-ttl-stop", { "true", "--prefix-cache-save", "/c.pcs" } },
         { "--prefix-cache-save", { "/c.pcs" } },
         { "--handoff-pool-mib", { "512" } }, { "--handoff-p2p-mib", { "512" } },
         { "--handoff-min-tokens", { "2048" } },
         { "--handoff-mixed-quant", {} },
         { "--prefill-model", { "pre" } },
         { "--placement", { "all_vram" } }, { "--checkpoint-interval", { "256" } },
+        { "--checkpoint-inside", { "on" } },
         { "--prefill-span", { "2" } },
         { "--prefill-span-pass", { "step", "--prefill-span", "2" } },
         { "--prefill-tail-snapshot", { "off" } },
@@ -736,8 +725,7 @@ const std::map<std::string, std::vector<std::string>>& legal_values() {
         { "--prefix-resume", { "nearest" } },
         { "--num-speculative-tokens", { "2" } }, { "--spec-ngram", { "4" } },
         { "--spec-ngram-min", { "1" } }, { "--spec-ngram-max", { "6" } },
-        { "--draft-window", { "fixed" } }, { "--draft-confidence", { "head.bin" } },
-        { "--draft-short-from", { "4" } },
+        { "--draft-window", { "fixed" } }, { "--draft-short-from", { "4" } },
         { "--draft-max-lanes", { "2" } }, { "--draft-min-accept", { "2.1" } },
         { "--draft-depth0", { "on" } }, { "--draft-probe", { "32" } },
         { "--draft-probe-backoff", { "3" } }, { "--draft-hybrid", { "on" } },
@@ -800,7 +788,6 @@ const std::map<std::string, std::vector<std::string>>& legal_values() {
         { "--expert-profile", { "/p.json" } }, { "--expert-pin-top", { "0.2" } },
         { "--expert-split", { "104,88,104,88" } }, { "--weight-sidecar", { "/s.rad" } },
         { "--draft-expert-placement", { "host" } },
-        { "--place-shadow-slots", { "8" } }, { "--place-turnover-floor", { "8" } },
         { "--kld-record", { "/r", "--kld-corpus", "/c.jsonl" } }, { "--kld-ref", { "/r" } },
         { "--kld-corpus", { "/c.jsonl", "--kld-record", "/r" } },
         { "--kld-out", { "/o.json", "--kld-ref", "/r" } },
@@ -815,6 +802,7 @@ const std::map<std::string, std::vector<std::string>>& legal_values() {
         { "--max-loras", { "2", "--lora-target-modules", "q_proj" } },
         { "--max-lora-rank", { "32", "--lora", "a=/adapters/a" } },
         { "--lora-merge", { "auto", "--lora-dir", "/" } },
+        { "--edit-lora", { "a:0.8", "--lora", "a=/adapters/a" } },
         { "--lora-target-modules", { "q_proj,v_proj", "--max-loras", "1" } },
         { "--kld-lora", { "a", "--lora", "a=/adapters/a", "--kld-ref", "/r" } },
         { "--kld-lora-sources", { "doc/", "--kld-lora", "a", "--lora", "a=/adapters/a",
@@ -826,6 +814,9 @@ const std::map<std::string, std::vector<std::string>>& legal_values() {
         { "--diagnose-prefill", { "1024,4096", "--diagnose", "/d" } },
         { "--diagnose-corpus", { "/c.jsonl", "--diagnose", "/d" } },
         { "--diagnose-baseline", { "/b.json", "--diagnose", "/d" } },
+        { "--place-shadow-slots", { "4" } },
+        { "--place-turnover-floor", { "8" } },
+        { "--draft-confidence", { "/c.bin" } },
     };
     return v;
 }
@@ -1418,6 +1409,7 @@ TEST(draft_depth_adaptive_parses_and_needs_a_coupled_chain) {
              RAD_OK);
     CHECK(a.draft_depth_adaptive);
     CHECK(a.draft_coupling);
+    CHECK(a.draft_verify_traversal);
     CHECK_EQ(a.draft_depth_max, 6);
     CHECK_EQ(a.draft_depth_min, 2);
     CHECK_EQ(a.draft_depth_lag, 0);
@@ -1427,6 +1419,11 @@ TEST(draft_depth_adaptive_parses_and_needs_a_coupled_chain) {
     CHECK_EQ(parse({ "--draft-depth", "fixed" }, &a), RAD_OK);
     CHECK(!a.draft_depth_adaptive);
     CHECK_EQ(parse_fresh({ "--draft-depth", "adaptive", "--draft-verify", "traversal" }), RAD_OK);
+    {
+        Config tok;
+        CHECK_EQ(parse({ "--draft-depth", "adaptive", "--draft-verify", "token" }, &tok), RAD_OK);
+        CHECK(tok.draft_depth_adaptive && tok.draft_coupling && !tok.draft_verify_traversal);
+    }
     for (const char* bad : { "on", "auto", "" }) CHECK_EQ(parse_fresh({ "--draft-depth", bad }), RAD_E_INVAL);
     CHECK_EQ(parse_fresh({ "--draft-depth" }), RAD_E_INVAL);
     for (const char* bad : { "-0.1", "1.5", "x" }) CHECK_EQ(parse_fresh({ "--draft-depth-stop", bad }), RAD_E_INVAL);
@@ -1445,28 +1442,6 @@ TEST(draft_depth_adaptive_parses_and_needs_a_coupled_chain) {
 
 /* --draft-depth-load is off unless asked for: the load-aware rule of the adaptive chain. It needs
  * that chain and its `top` statistic, and takes its tables as comma lists. */
-/* --draft-confidence FILE is off unless given a folded confidence head, and is the only rule that
- * chooses the window: it excludes --draft-window adaptive and --draft-depth adaptive. */
-TEST(draft_confidence_is_off_by_default_and_excludes_the_other_window_rules) {
-    Config c;
-    CHECK_EQ(parse({}, &c), RAD_OK);
-    CHECK(c.draft_conf_file.empty());
-    Config a;
-    CHECK_EQ(parse({ "--draft-confidence", "head.bin", "--num-speculative-tokens", "5" }, &a), RAD_OK);
-    CHECK_EQ(a.draft_conf_file, std::string("head.bin"));
-    /* The shown default is not a file name. */
-    CHECK_EQ(parse({ "--draft-confidence", "off" }, &a), RAD_OK);
-    CHECK(a.draft_conf_file.empty());
-    CHECK_EQ(parse_fresh({ "--draft-confidence" }), RAD_E_INVAL);
-    CHECK_EQ(parse_fresh({ "--draft-confidence", "head.bin", "--draft-window", "adaptive" }), RAD_E_INVAL);
-    CHECK_EQ(parse_fresh({ "--draft-confidence", "head.bin", "--draft-window", "fixed" }), RAD_OK);
-    CHECK_EQ(parse_fresh({ "--draft-confidence", "head.bin", "--draft-depth", "adaptive" }), RAD_E_INVAL);
-    CHECK_EQ(parse_fresh({ "--draft-confidence", "head.bin", "--draft-depth", "fixed" }), RAD_OK);
-    /* Without the flag the same two settings are still allowed. */
-    CHECK_EQ(parse_fresh({ "--draft-depth", "adaptive" }), RAD_OK);
-    CHECK_EQ(parse_fresh({ "--draft-window", "adaptive" }), RAD_OK);
-}
-
 TEST(draft_depth_load_parses_and_needs_the_adaptive_chain) {
     Config c;
     CHECK_EQ(parse({}, &c), RAD_OK);
@@ -1546,9 +1521,10 @@ TEST(the_draft_verify_is_token_block_or_traversal) {
     CHECK(!c.draft_verify_traversal);
     CHECK(c.draft_coupling);
     Config t;
-    CHECK_EQ(parse({ "--draft-coupling", "on", "--draft-verify", "traversal" }, &t), RAD_OK);
+    CHECK_EQ(parse({ "--draft-verify", "traversal" }, &t), RAD_OK);
     CHECK(t.draft_verify_traversal);
     CHECK(!t.draft_verify_block);
+    CHECK(t.draft_coupling);
     CHECK_EQ(parse({ "--draft-verify", "rowwise" }, &t), RAD_OK);
     CHECK(!t.draft_verify_traversal);
     CHECK_EQ(parse({ "--draft-verify", "token" }, &t), RAD_OK);
@@ -1559,8 +1535,7 @@ TEST(the_draft_verify_is_token_block_or_traversal) {
     CHECK_EQ(parse({ "--draft-verify" }, &b), RAD_E_INVAL);
     Config off;
     CHECK_EQ(parse({ "--draft-verify", "block", "--draft-coupling", "off" }, &off), RAD_E_INVAL);
-    Config nocouple;
-    CHECK_EQ(parse({ "--draft-verify", "traversal" }, &nocouple), RAD_E_INVAL);
+    CHECK_EQ(parse({ "--draft-verify", "traversal", "--draft-coupling", "off" }, &off), RAD_E_INVAL);
 }
 
 /* --draft-coupling is off unless asked for, and only off and on parse: a misspelt value must not
@@ -1629,8 +1604,70 @@ TEST(prefix_resume_is_exact_unless_nearest_is_asked_for) {
     CHECK_EQ(parse({ "--prefix-resume", "deepest" }, &c), RAD_E_INVAL);
 }
 
+/* --checkpoint-inside is auto by default (the engine resolves it against the plugin and
+ * --prefix-resume); on and off are taken, any other word refused, and the report shows which. */
+TEST(checkpoint_inside_is_auto_on_or_off) {
+    auto row = [](const Config& c) {
+        for (const diag::ConfigRow& r : diag::config_rows(c))
+            if (r.flag == "--checkpoint-inside") return r;
+        return diag::ConfigRow{};
+    };
+    Config d;
+    CHECK_EQ(parse({}, &d), RAD_OK);
+    CHECK_EQ(d.checkpoint_inside, -1);
+    CHECK_EQ(d.ckpt_inside_cuts, 0ll);
+    CHECK_EQ(row(d).value, std::string("auto"));
+    CHECK_EQ(row(d).source, std::string("default"));
+    for (const auto& [arg, want] : std::vector<std::pair<const char*, int>>{
+             { "on", 1 }, { "off", 0 }, { "auto", -1 } }) {
+        Config c;
+        CHECK_EQ(parse({ "--checkpoint-inside", arg }, &c), RAD_OK);
+        CHECK_EQ(c.checkpoint_inside, want);
+        CHECK_EQ(row(c).value, std::string(arg));
+        CHECK_EQ(row(c).source, std::string("command line"));
+    }
+    for (const char* bad : { "nearest", "true", "1", "", "On" }) {
+        Config c;
+        CHECK_EQ(parse({ "--checkpoint-inside", bad }, &c), RAD_E_INVAL);
+    }
+}
+
+/* The checkpoints a chunk takes inside it: the engine's cap, but no more than the intervals the
+ * budget crosses and at least one; none with a span, no prefix cache, no slots or no interval.
+ * The checkpoint stage and the scheduler size by this one count. */
+TEST(checkpoints_inside_a_chunk_are_the_intervals_it_crosses_under_the_cap) {
+    Config c;
+    c.ckpt_inside_cuts = 8;
+    c.checkpoint_interval = 2048;
+    for (const auto& [tok, want] : std::vector<std::pair<int64_t, int64_t>>{
+             { 8192, 4 }, { 4096, 2 }, { 2048, 1 }, { 1024, 1 }, { 6144, 3 }, { 65536, 8 } }) {
+        c.max_tok = tok;
+        CHECK_EQ(c.ckpt_inside_count(), want);
+    }
+    c.max_tok = 8192;
+    Config off = c;
+    off.ckpt_inside_cuts = 0;
+    CHECK_EQ(off.ckpt_inside_count(), 0ll);
+    off = c; off.prefill_span = 2;
+    CHECK_EQ(off.ckpt_inside_count(), 0ll);
+    off = c; off.prefix_cache = false;
+    CHECK_EQ(off.ckpt_inside_count(), 0ll);
+    off = c; off.checkpoint_slots = 0;
+    CHECK_EQ(off.ckpt_inside_count(), 0ll);
+    off = c; off.checkpoint_interval = 0;
+    CHECK_EQ(off.ckpt_inside_count(), 0ll);
+}
+
 /* --checkpoint-slots is auto by default, resolved by the engine once a snapshot's size is known;
  * a count is taken as given, 0 included, and the report shows which. */
+TEST(queued_checkpoint_protection_is_opt_in) {
+    Config c;
+    CHECK_EQ(parse({}, &c), RAD_OK);
+    CHECK(!c.checkpoint_protect_queued);
+    CHECK_EQ(parse({ "--checkpoint-protect-queued" }, &c), RAD_OK);
+    CHECK(c.checkpoint_protect_queued);
+}
+
 TEST(the_checkpoint_slots_are_auto_or_a_count) {
     Config d;
     CHECK_EQ(parse({}, &d), RAD_OK);
@@ -2178,7 +2215,7 @@ TEST(usage_names_every_flag_it_documents) {
      * for, so a flag added without a help line is caught. */
     const std::string text = stderr_of([] { config_usage("radiance"); });
     for (const char* f : { "--model", "--host-pool-mib", "--kv-cache-dtype",
-                           "--num-speculative-tokens", "--draft-window", "--draft-confidence", "--draft-coupling", "--draft-verify",
+                           "--num-speculative-tokens", "--draft-window", "--draft-coupling", "--draft-verify",
                            "--checkpoint-policy",
                            "--prefix-cache-mib", "--prefix-cache-ttl", "--tp-wire",
                            "--embedding-placement", "--ngram-placement",
@@ -2255,6 +2292,24 @@ TEST(autodiagnose_flag_and_mutual_exclusion) {
     CHECK_EQ(parse_fresh({ "--autodiagnose", "--diagnose", "/tmp/d" }), RAD_E_INVAL);
     CHECK_EQ(parse_fresh({ "--autodiagnose", "--debug-graph" }), RAD_E_INVAL);
     CHECK_EQ(parse_fresh({ "--autodiagnose", "--kld-record", "/tmp/r" }), RAD_E_INVAL);
+}
+
+/* The engine chooses the prefill chunk only where the operator named none of the flags that bound
+ * it (Engine::auto_chunk), so a named flag must be recorded as given and an unnamed one not. */
+TEST(the_prefill_chunk_flags_are_recorded_as_given_only_when_named) {
+    Config d;
+    CHECK_EQ(parse({}, &d), RAD_OK);
+    CHECK_EQ(d.given.count("--max-num-batched-tokens"), 0u);
+    CHECK_EQ(d.given.count("--checkpoint-interval"), 0u);
+    CHECK_EQ(d.given.count("--prefill-span"), 0u);
+    CHECK_EQ(d.max_tok, 2048ll);
+    CHECK_EQ(d.checkpoint_interval, 2048ll);
+    Config c;
+    CHECK_EQ(parse({ "--max-num-batched-tokens", "2048", "--checkpoint-interval", "4096",
+                     "--prefill-span", "2" }, &c), RAD_OK);
+    CHECK_EQ(c.given.count("--max-num-batched-tokens"), 1u);
+    CHECK_EQ(c.given.count("--checkpoint-interval"), 1u);
+    CHECK_EQ(c.given.count("--prefill-span"), 1u);
 }
 
 RAD_TEST_MAIN()

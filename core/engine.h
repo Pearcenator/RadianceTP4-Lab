@@ -68,7 +68,8 @@ class Kld;
 class StallWatch;
 namespace gen { class Driver; class AudioDriver; class VideoDriver; class ShapeDriver; class FilterDriver;
                 class RestorationDriver; struct IPassDriver; }
-namespace server { class Sink; class Front; class Server; }
+namespace server { class Sink; class Front; class Server; class ChatTemplateBridge;
+                   struct ServerOptions; }
 struct TierPump;
 struct TierJob;
 struct StepSlot;
@@ -138,8 +139,8 @@ public:
     /* What this engine keeps pinned in host memory: its pools, its tables and its prefix cache's
      * host tier, as configured, and a prefill end's handoff pool as opened. */
     int64_t host_pinned_bytes() const {
-        return (((int64_t)cfg_.tp * (cfg_.host_pool_mib + cfg_.embedding_host_mib + cfg_.tower_host_mib) +
-                 cfg_.prefix_cache_mib) << 20) + handoff_host_bytes_;
+        return (((int64_t)cfg_.tp * (cfg_.host_pool_mib + cfg_.embedding_host_mib) +
+                 cfg_.tower_host_mib + cfg_.prefix_cache_mib) << 20) + handoff_host_bytes_;
     }
     void bringup_pause()  { if (bringup_lk_ && bringup_lk_->owns_lock()) bringup_lk_->unlock(); }
     void bringup_resume() { if (bringup_lk_ && !bringup_lk_->owns_lock()) bringup_lk_->lock(); }
@@ -206,6 +207,11 @@ public:
     int64_t flex_bytes() const;
     /* Jobs running with no open request (a video, an async shape): the model is at work. */
     int64_t background_jobs() const { return background_jobs_.load(std::memory_order_acquire); }
+    /* True while --prefix-cache-ttl-stop kept the last cached KV conversation from expiring. The
+     * fleet then unloads the idle model gracefully so its save file keeps that conversation. */
+    bool prefix_ttl_stop_pending() const {
+        return prefix_ttl_stop_pending_.load(std::memory_order_acquire);
+    }
     int64_t flex_release(int64_t bytes, bool preempt, int64_t wait_ms, bool kv = true);
     /* Expert flex (§6.7): the bytes on each card the expert slab holds past the claim, lent by the
      * fleet; they go first in flex_release, and with `kv` false they are all that goes. */
@@ -240,6 +246,12 @@ public:
      * or the first kept card. With `all_arches` true, enumerates all readable cards (discrete and
      * integrated) across architectures so a fleet process can place engines on heterogeneous GPUs. */
     static int usable_cards(std::vector<int>* out, int prefer = -1, bool all_arches = false);
+    /* What a fleet counts a chat prompt's tokens with while the model is not loaded
+     * (Front::set_counter): a server holding only the model's tokenizer and chat template, read
+     * from its file as start() reads them, under the options its loaded server parses with. No
+     * card, plugin or weight is touched. Negative when the file does not read or carries no chat
+     * template. */
+    static int prompt_server(const Config& cfg, std::shared_ptr<server::Server>* out);
 
     /* --proceed-with-incompatible-configuration's banner (diag::unsupported_banner) on W lines;
      * main prints it before anything else, so it heads the log. */
@@ -526,6 +538,7 @@ public:
      * slot holds, or one that is draining. */
     int lora_acquire(const std::string& name, int32_t* slot, uint64_t* uid,
                      std::shared_ptr<void>* hold);
+    /* Loaded runtime-LoRA names in slot order (empty for generators, which serve `gen_loras()`). */
     std::vector<std::string> lora_names() const;
     /* A generator's adapters: a request names one or more adapter files at their strengths, and
      * gets the slot holding exactly that combination, composed into a free (or the least recently
@@ -656,6 +669,8 @@ private:
                                 const std::vector<WeightFootprint>& wfs, int64_t kv_floor,
                                 int64_t ngram_bytes, bool ngram_device, bool ngram_host,
                                 int64_t host_late);
+    /* Names a table copy's container pages to the file when the copy kept them. */
+    void keep_container_pages(const uint8_t* src, int64_t n, const TableCopyStats& st);
     /* --ngram-placement ram: one copy of the container's [src, src + n) at file offset `foff`,
      * shared by every rank. Locked for the host gather, or pinned for a device kernel to read
      * over the link (`card`); with ram=DIR the pinned copy is a file other engines map too. */
@@ -940,6 +955,7 @@ private:
     bool state_slots_of(uint64_t seq, std::vector<int32_t>* out) const;
 
     int  load_vocab();
+    int  read_vocab();
     int  build_vocab_view();
     int  demote_call_delimiters();
     int  declare_sampler(int rank, RadBuilder* b, int64_t logits_width, bool sizing = false);
@@ -947,6 +963,12 @@ private:
      * arena's sizing declares differ only in max_tok. */
     RadBuildCtx build_ctx(int rank, int64_t max_tok) const;
     void probe_arena_levels();
+    /* The prefill chunk, chosen from the machine where the operator named none: see auto_chunk in
+     * engine_bringup.cpp. Runs before the real declare, which sizes the arena by cfg_.max_tok. */
+    void auto_chunk();
+    /* True when auto_chunk raised max_tok above the default: probe_arena_levels then keeps the default's
+     * levels, so a step the default stages is staged still (arena_ladder). */
+    bool chunk_raised_ = false;
     int  step_loop();
     /* Issue the copy of the step's sampled ids to the host, then wait for and interpret them.
      * Split so the copy is issued before draft passes overwrite the ids. With `fence` the copy
@@ -1235,8 +1257,17 @@ private:
      * group. */
     bool ckpt_snap_ok_ = false;
     bool ckpt_inside_ = false;
+    /* The checkpoints a prefill alone in its step carries inside its chunk (--checkpoint-inside,
+     * ChunkGeometry::inside), 0 where none does or the stage was not carved; each is one of the
+     * stage's snapshots (KVManager::ckpt_stage(k)). */
+    int64_t ckpt_cuts_ = 0;
+    std::vector<int32_t> ckpt_cut_rows_;   /* ckpt_stage_arm: the armed step's cuts */
     std::vector<std::vector<int64_t>> ck_stage_off_, ck_stage_lb_;
     int  ckpt_stage_open();
+    /* --checkpoint-inside: Config::ckpt_inside_cuts from the flag, the plugin's count
+     * (rad_arch_ckpt_cuts) and --prefix-resume, before auto_chunk (which then keeps the
+     * interval). Logs one line either way, once at load. */
+    void resolve_ckpt_inside();
     /* Before a step: a step with a checkpoint inside it arms every rank's Ctx
      * (Ctx::set_ckpt_snap); every other step disarms them. */
     int  ckpt_stage_arm(const RadBatch* b);
@@ -1320,9 +1351,13 @@ private:
     /* The tiers' per-iteration work: collect a landed copy, start the next, make room in a full
      * arena. Never waits on the device; the scheduler's lock covers only the bookkeeping. */
     void tier_tick();
-    /* --prefix-cache-ttl, once a second, with or without the tiers (PrefixCache::expire). */
+    /* --prefix-cache-ttl, once a second, with or without the tiers (PrefixCache::expire).
+     * --prefix-cache-ttl-stop keeps the last cached conversation from expiring and arms the fleet's
+     * idle unload, which then saves that conversation rather than dropping it. Other expired
+     * conversations still go. */
     void expire_tick(uint64_t now_ns);
     uint64_t expire_last_ns_ = 0;
+    std::atomic<bool> prefix_ttl_stop_pending_{false};
     /* Issue and land every waiting host copy now. Called under the scheduler's lock by an
      * eviction that would otherwise erase what the copies cover. True when any landed. */
     bool flush_copies();
@@ -1385,6 +1420,10 @@ private:
     int64_t           ck_slot_ = 0, ck_cap_ = 0, ck_pinned_ = 0;
     int  repin_host_spare(std::string* why);
     int  run_server();
+    /* run_server's chat template (false: no chat endpoint) and the chat options the
+     * configuration and the container decide, which prompt_server shares. */
+    bool init_chat(server::ChatTemplateBridge* chat);
+    int  chat_options(server::ServerOptions& o);
     /* KL mode (core/kld.h), replacing run_server: submits the corpus documents as scoring
      * requests and hands every step's scored rows, copied to the host, to `kld_`. One pinned
      * block per rank, holding a step's tokens of that rank's logits columns. */

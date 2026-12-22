@@ -110,7 +110,7 @@ __device__ __forceinline__ void r4d_ar_twoshot_wide_exact_body(
   auto push1 = [&](int j) {
     const int p0 = w0 + j * pw, p1 = p0 + pw < w1 ? p0 + pw : w1;
     for (int i = 0; i < NPEERS; ++i) {
-      const int p = (FORM == R4D_AR8_FORM_LOCKSTEP && WS != 4) ? i : (i + rank) % NPEERS;
+      const int p = FORM == R4D_AR8_FORM_LOCKSTEP ? i : (i + rank) % NPEERS;
       const int owner = peers.rank[p];
       const int4* s1 = in4 + (size_t)R4D_TS_OFF(owner);
       int4* dst = pa[p];
@@ -140,10 +140,7 @@ __device__ __forceinline__ void r4d_ar_twoshot_wide_exact_body(
       for (int l = 0; l < LANES; ++l) r4d_ar_from_f(acc[l], po[l]);
       my_out[k] = o;
 #pragma unroll
-      for (int i = 0; i < NPEERS; ++i) {
-        const int p = (WS == 4) ? (i + rank) % NPEERS : i;
-        pa[p][sh_max + k] = o;  // region B
-      }
+      for (int p = 0; p < NPEERS; ++p) pa[p][sh_max + k] = o;  // region B
     }
   };
   // every peer-owned shard from my region B copies
@@ -590,6 +587,39 @@ void r4d_ar_twoshot_4rank_exact_w(long peer_scratch0, long peer_scratch1, long p
   ar_twoshot_launch<4>(ps, pf, my_scratch, my_flags, seq_ctrs, slot_stride16, inp, out, n_elem,
                        dtype, rank, stream, nblocks, nthreads, drain, acq, pub, gate, gate_ctr,
                        shard_weights, 1L, 0L, 0L, chain != 0);
+}
+
+extern "C" void r4d_ar_wres_write_4rank_coded(
+    long peer_scratch0, long peer_scratch1, long peer_scratch2,
+    long peer_flags0, long peer_flags1, long peer_flags2,
+    long my_scratch, long my_flags, long seq_ctrs, long slot_stride16,
+    long u, long u2, long wl, long rl, long s_buf,
+    long M, long n, long ns, long sld, long wbf16, long wst, long rbf16, long rst,
+    double mf, long rank, long stream, long nblocks, long nthreads,
+    long drain, long acq, long pub, long gate, long gate_ctr, long chain) {
+  const long ps[3] = {peer_scratch0, peer_scratch1, peer_scratch2};
+  const long pf[3] = {peer_flags0, peer_flags1, peer_flags2};
+  const long n_elem = M * n;
+  const long pieces = (n_elem >= 4000000L) ? 2L : 1L;
+  r4d_coded4::Wres4Args wres{};
+  wres.u2_4   = (const int4*)u2;
+  wres.s_buf  = (unsigned short*)s_buf;
+  wres.wl     = (const void*)wl;
+  wres.rl     = (const void*)rl;
+  wres.sld    = sld;
+  wres.wst    = wst;
+  wres.rst    = rst;
+  wres.n      = (int)n;
+  wres.n8     = (int)(n >> 3);
+  wres.inv_n8 = (uint32_t)(((uint64_t)1 << 32) / (uint64_t)(n >> 3));
+  wres.ns     = (int)ns;
+  wres.wbf16  = (int)wbf16;
+  wres.rbf16  = (int)rbf16;
+  wres.mf     = (float)mf;
+  r4d_coded4::launch_4rank_coded_u4(ps, pf, my_scratch, my_flags, seq_ctrs, slot_stride16 * 16,
+                                    u, u, n_elem, 0L, rank, stream, nblocks, nthreads, drain,
+                                    acq, pub, gate, gate_ctr, nullptr, pieces, chain != 0,
+                                    true, wres);
 }
 
 /* The coded form's conditions: bf16, a message that shards evenly into whole waves' 32 chunks

@@ -13,6 +13,7 @@
 #include "device/aql.h"
 #include "device/device.h"
 #include "device/directio.h"
+#include "device/pin_job.h"
 #include "sched/advance.h"
 
 #include <atomic>
@@ -2379,13 +2380,15 @@ struct Paged {
     /* Index of the first byte that differs from `want`, -1 when none does, -2 when the copy back
      * fails. */
     int64_t first_bad() {
-        std::vector<uint8_t> got((size_t)n);
+        /* Compared in the pinned buffer itself: a copy of it would be another n bytes of first
+         * touches, which is most of what these cases cost on a host whose page faults are slow. */
         void* h = rad_dev_alloc(n, RAD_MEM_HOST_PINNED);
         if (!h) return -2;
-        const bool ok = rad_memcpy_async(h, d, n, s) >= 0 && rad_stream_sync(s) >= 0;
-        if (ok) std::memcpy(got.data(), h, (size_t)n);
-        rad_dev_free(h, RAD_MEM_HOST_PINNED);
-        if (!ok) return -2;
+        if (rad_memcpy_async(h, d, n, s) < 0 || rad_stream_sync(s) < 0) {
+            rad_dev_free(h, RAD_MEM_HOST_PINNED);
+            return -2;
+        }
+        const uint8_t* got = static_cast<const uint8_t*>(h);
         int64_t first = -1, count = 0;
         for (int64_t i = 0; i < n; ++i)
             if (got[(size_t)i] != want[(size_t)i]) {
@@ -2403,6 +2406,7 @@ struct Paged {
             }
             std::fprintf(stderr, "\n");
         }
+        rad_dev_free(h, RAD_MEM_HOST_PINNED);
         return first;
     }
 };
@@ -2668,6 +2672,89 @@ TEST(an_allocation_its_owner_refills_parks_with_no_copy_and_comes_back_to_be_fil
     CHECK(spans[0].p > (char*)a.d);
     CHECK_OK(a.upload());
     CHECK_EQ(a.first_bad(), -1);
+}
+
+/* With a refill budget (park: {weights: ram}), an allocation its owner refills takes host copies
+ * instead of leaving with an unmap: the page-in copies it back and hands nothing to the owner; the
+ * kept copy makes the next park a swap, and a write since is patched in. Past the budget, chunks
+ * leave with an unmap as without one, and come back to be filled. */
+TEST(a_refilled_allocation_with_a_refill_budget_parks_to_host_memory) {
+    if (!need_vmem_host()) return;
+    Paged a(9126, kParkBytes, 67u);
+    CHECK_OK(a.upload());
+    rad::dev_page_seal(a.d);
+    rad::dev_page_refilled(a.d);
+    rad::PageOut req;
+    req.refill_budget = (int64_t)1 << 30;
+    rad::PageResult res = page_out_ok(a, req);
+    CHECK(res.host >= kParkBytes);
+    CHECK_EQ(res.file, 0);
+    CHECK_EQ(res.disk, 0);
+    CHECK_EQ(rad::dev_page_fillable(a.owner), 0);
+    std::vector<rad::PageSpan> spans;
+    CHECK_OK(rad::dev_page_in(a.owner, &spans));
+    CHECK(spans.empty());
+    CHECK_EQ(a.first_bad(), -1);
+    /* Kept: the next park copies nothing. */
+    res = page_out_ok(a, req);
+    CHECK_EQ(res.reused, res.freed[0]);
+    CHECK_EQ(res.host, 0);
+    CHECK_OK(rad::dev_page_in(a.owner, &spans));
+    CHECK(spans.empty());
+    CHECK_EQ(a.first_bad(), -1);
+    /* A write since: only its block moves into the kept copy. */
+    a.want[(size_t)(70 << 20)] ^= 0x33;
+    CHECK_OK(a.upload());
+    rad::dev_page_invalidate((char*)a.d + (70 << 20), 1);
+    res = page_out_ok(a, req);
+    CHECK_EQ(res.host, (int64_t)64 << 10);
+    CHECK_EQ(res.file, 0);
+    CHECK_OK(rad::dev_page_in(a.owner, &spans));
+    CHECK(spans.empty());
+    CHECK_EQ(a.first_bad(), -1);
+    /* Without a budget the kept copy still serves an exact chunk (the swap), as before. */
+    res = page_out_ok(a);
+    CHECK_EQ(res.reused, res.freed[0]);
+    CHECK_OK(rad::dev_page_in(a.owner, &spans));
+    CHECK_EQ(a.first_bad(), -1);
+}
+
+TEST(a_refill_budget_short_of_the_allocation_copies_what_fits_and_unmaps_the_rest) {
+    if (!need_vmem_host()) return;
+    Paged a(9127, kParkBytes, 71u);
+    CHECK_OK(a.upload());
+    rad::dev_page_seal(a.d);
+    rad::dev_page_refilled(a.d);
+    rad::PageOut req;
+    req.refill_budget = 2 * kParkChunk;
+    rad::PageResult res = page_out_ok(a, req);
+    /* From the top down: the short last chunk (its span rounded up to the mapping granularity)
+     * and one whole one fit, the next does not. */
+    CHECK(res.host > kParkChunk && res.host < 2 * kParkChunk);
+    CHECK(res.file > 0);
+    CHECK_EQ(res.host + res.file, res.freed[0]);
+    std::vector<rad::PageSpan> spans;
+    CHECK_OK(rad::dev_page_in(a.owner, &spans));
+    CHECK(!spans.empty());
+    int64_t handed = 0;
+    for (const auto& s : spans) handed += s.bytes;
+    CHECK_EQ(handed, res.file);
+    CHECK_OK(a.upload());   /* the owner fills what it was handed (here: all of it, as the test can) */
+    CHECK_EQ(a.first_bad(), -1);
+    /* The host budget bounds the refill budget too. */
+    Paged b(9128, kParkBytes, 73u);
+    CHECK_OK(b.upload());
+    rad::dev_page_seal(b.d);
+    rad::dev_page_refilled(b.d);
+    rad::PageOut tight;
+    tight.refill_budget = (int64_t)1 << 30;
+    tight.host_budget = kParkChunk;
+    res = page_out_ok(b, tight);
+    CHECK(res.host > 0 && res.host < kParkChunk);   /* the short chunk alone */
+    spans.clear();
+    CHECK_OK(rad::dev_page_in(b.owner, &spans));
+    CHECK_OK(b.upload());
+    CHECK_EQ(b.first_bad(), -1);
 }
 
 /* Runtime LoRA state is a mutable arena allocation, separate from the container-backed base
@@ -3122,6 +3209,75 @@ TEST(a_stalled_engine_trips_stuck_ms_while_another_advances) {
     rad_stream_destroy(sb);
     rad::dev_engine_ready.store(saved_ready, std::memory_order_release);
     rad::dev_stuck_exit_ms.store(saved_exit, std::memory_order_release);
+}
+
+/* A pinned range's lock runs on a thread while the caller writes the range (rad_dev_alloc_begin):
+ * the lock sees pages the caller has already filled, the join waits for it, and a failure comes
+ * back with its reason. The lock here only reads, as the driver's does. */
+TEST(a_lock_that_runs_beside_the_fill_leaves_the_data_and_joins) {
+    constexpr int64_t kPieces = 16, kPiece = 1 << 20;
+    std::vector<uint8_t> range((size_t)(kPieces * kPiece), 0);
+    std::atomic<int64_t> locked{0};
+    std::atomic<int64_t> saw_filled{0};
+    rad::PinJob job;
+    std::string why;
+    CHECK(job.start([&](std::string*) {
+        for (int64_t i = 0; i < kPieces; ++i) {
+            if (range[(size_t)(i * kPiece)] == 0xA5) saw_filled.fetch_add(1);
+            std::this_thread::sleep_for(std::chrono::milliseconds(2));
+            locked.fetch_add(1);
+        }
+        return true;
+    }, &why));
+    for (int64_t i = kPieces - 1; i >= 0; --i)   /* the fill runs the other way, alongside */
+        std::memset(range.data() + i * kPiece, 0xA5, (size_t)kPiece);
+    CHECK(job.join(&why));
+    CHECK_EQ(locked.load(), kPieces);
+    for (int64_t i = 0; i < kPieces * kPiece; i += 4097) CHECK_EQ((int)range[(size_t)i], 0xA5);
+    CHECK(job.join(&why));   /* again: the same answer */
+}
+
+TEST(a_failed_lock_says_why_at_the_join_and_a_job_never_started_is_ok) {
+    rad::PinJob job;
+    std::string why;
+    CHECK(job.join(&why));   /* nothing started */
+    CHECK(job.start([](std::string* w) { *w = "piece 3 of 9 refused"; return false; }, &why));
+    CHECK(!job.join(&why));
+    CHECK_EQ(why, std::string("piece 3 of 9 refused"));
+    {   /* destroyed with a lock still running: waits for it */
+        std::atomic<bool> done{false};
+        {
+            rad::PinJob j2;
+            CHECK(j2.start([&](std::string*) {
+                std::this_thread::sleep_for(std::chrono::milliseconds(30));
+                done = true;
+                return true;
+            }, &why));
+        }
+        CHECK(done.load());
+    }
+}
+
+/* On the host backend (and where a backend lacks it) rad_dev_alloc_begin is rad_dev_alloc and
+ * rad_dev_alloc_finish does nothing, with the ledger as for any allocation. */
+TEST(alloc_begin_and_finish_are_a_plain_alloc_where_the_backend_cannot_overlap) {
+    if (!need_host_backend()) return;
+    int64_t b0 = 0, c0 = 0, b1 = 0, c1 = 0;
+    rad::rad_dev_alloc_totals(RAD_MEM_HOST_MAPPED, &b0, &c0);
+    const int64_t n = (int64_t)4 << 20;
+    uint8_t* p = static_cast<uint8_t*>(rad_dev_alloc_begin(n, RAD_MEM_HOST_MAPPED));
+    REQUIRE(p != nullptr);
+    std::memset(p, 0x5A, (size_t)n);
+    rad::rad_dev_alloc_totals(RAD_MEM_HOST_MAPPED, &b1, &c1);
+    CHECK_EQ(b1 - b0, n);
+    CHECK_EQ(c1 - c0, (int64_t)1);
+    CHECK_OK(rad_dev_alloc_finish(p));
+    CHECK_OK(rad_dev_alloc_finish(p));   /* nothing pending: still fine */
+    CHECK_EQ((int)p[n - 1], 0x5A);
+    rad_dev_free(p, RAD_MEM_HOST_MAPPED);
+    rad::rad_dev_alloc_totals(RAD_MEM_HOST_MAPPED, &b1, &c1);
+    CHECK_EQ(b1, b0);
+    CHECK_OK(rad_dev_alloc_finish(nullptr));
 }
 
 RAD_TEST_MAIN_HOST_KARGS()

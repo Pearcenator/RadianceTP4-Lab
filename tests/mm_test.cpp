@@ -1806,6 +1806,53 @@ TEST(a_picture_over_the_pixel_limit_is_refused_from_its_header) {
     CHECK(!why.empty());
 }
 
+/* A DQT-first JPEG (no JFIF/EXIF APP header) carrying 0x47 sync bytes every 188 bytes must not
+ * be misprobed as MPEG-TS during filename-less AVIO image decoding. */
+TEST(a_dqt_first_jpeg_with_mpegts_sync_bytes_decodes_as_jpeg) {
+    if (!decoder_available()) SKIP("no media decoder in this build");
+    const std::vector<uint8_t> px = pixels(2, 48, 64, 3);
+    std::vector<uint8_t> jpg;
+    std::string why;
+    REQUIRE_EQ(encode_image(px.data(), 64, 48, 3, "jpeg", 90, &jpg, &why), RAD_OK);
+    REQUIRE(jpg.size() > 4 && jpg[0] == 0xff && jpg[1] == 0xd8);
+
+    /* Strip leading APPn markers so DQT (FF DB) comes right after SOI, then append a COM (FF FE)
+     * segment filled with 20x 188-byte 0x47 MPEG-TS sync patterns. */
+    size_t pos = 2;
+    while (pos + 4 <= jpg.size() && jpg[pos] == 0xff && (jpg[pos + 1] & 0xf0) == 0xe0) {
+        const size_t seg_len = ((size_t)jpg[pos + 2] << 8) | jpg[pos + 3];
+        if (seg_len < 2 || pos + 2 + seg_len > jpg.size()) break;
+        pos += 2 + seg_len;
+    }
+    std::vector<uint8_t> crafted;
+    crafted.push_back(0xff);
+    crafted.push_back(0xd8);
+    /* Copy the first segment (DQT) if present before injecting COM, so FF D8 FF DB leads. */
+    if (pos + 4 <= jpg.size() && jpg[pos] == 0xff && jpg[pos + 1] == 0xdb) {
+        const size_t dqt_len = ((size_t)jpg[pos + 2] << 8) | jpg[pos + 3];
+        if (dqt_len >= 2 && pos + 2 + dqt_len <= jpg.size()) {
+            crafted.insert(crafted.end(), jpg.begin() + (ptrdiff_t)pos,
+                           jpg.begin() + (ptrdiff_t)(pos + 2 + dqt_len));
+            pos += 2 + dqt_len;
+        }
+    }
+    const size_t payload_len = 20 * 188;
+    const size_t com_len = payload_len + 2;
+    crafted.push_back(0xff);
+    crafted.push_back(0xfe);
+    crafted.push_back((uint8_t)(com_len >> 8));
+    crafted.push_back((uint8_t)(com_len & 0xff));
+    for (size_t i = 0; i < payload_len; ++i)
+        crafted.push_back((i % 188 == 0) ? 0x47 : 0x11);
+    crafted.insert(crafted.end(), jpg.begin() + (ptrdiff_t)pos, jpg.end());
+
+    Frame f;
+    why.clear();
+    CHECK_EQ(decode_image(crafted.data(), crafted.size(), 64 * 48, &f, &why), RAD_OK);
+    CHECK_EQ(f.w, 64);
+    CHECK_EQ(f.h, 48);
+}
+
 TEST(a_video_over_the_pixel_limit_is_refused_before_a_frame_is_decoded) {
     if (!decoder_available()) SKIP("no media decoder in this build");
     const std::vector<uint8_t> b = media_file("red-h264.mp4");

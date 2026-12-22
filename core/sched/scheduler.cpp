@@ -310,7 +310,7 @@ int Scheduler::init(Program& prog, const Config& cfg, IKVManager* kv, IPrefixCac
         const int64_t mixed_floor = cfg.max_seqs > 1 ? Q + draft_rows : 0;
         if ((cfg.busy_prefill_chunk > 0 && cfg.busy_prefill_chunk < Q) ||
             (mixed_floor > 0 && mixed_budget < mixed_floor)) {
-            RAD_ERR("--mixed-step-target-ms needs room for one legal prefill quantum and "
+            RAD_ERR("mixed-step target needs room for one legal prefill quantum and "
                     "the active decode rows: quantum=%lld, max_seqs=%lld, draft_rows=%lld, "
                     "mixed_step_budget=%lld, max_num_batched_tokens=%lld, busy_prefill_chunk=%lld",
                     (long long)Q, (long long)cfg.max_seqs, (long long)draft_rows,
@@ -321,13 +321,13 @@ int Scheduler::init(Program& prog, const Config& cfg, IKVManager* kv, IPrefixCac
         const int64_t max_prefill_quanta = mixed_budget > draft_rows
             ? (mixed_budget - draft_rows) / Q : 0;
         if (cfg.max_seqs > 1 && cfg.max_seqs - 1 > max_prefill_quanta)
-            RAD_WARN("--mixed-step-target-ms: this batch budget can carry at most %lld legal "
+            RAD_WARN("mixed-step target: this batch budget can carry at most %lld legal "
                      "prefill quantum(s) beside a speculative decode row; with more simultaneous "
                      "prefills, priority and arrival order continue across later steps",
                      (long long)max_prefill_quanta);
         mixed_target_.seed(std::max<int64_t>(Q, geo_.shared_tok / 4), Q, geo_.shared_tok);
         m_.mixed_step_target_prefill_cap = mixed_target_.cap();
-        RAD_INFO("scheduler: --mixed-step-target-ms %lld: completed mixed steps teach an adaptive "
+        RAD_INFO("scheduler: mixed-step target %lld: completed mixed steps teach an adaptive "
                  "aggregate prefill-row cap; while another sequence decodes the cap starts at "
                  "%lld rows and aims for a full mixed-step duration near %lld ms (a soft target)",
                  (long long)cfg.mixed_step_target_ms, (long long)mixed_target_.cap(),
@@ -531,8 +531,9 @@ int Scheduler::init(Program& prog, const Config& cfg, IKVManager* kv, IPrefixCac
                      "probing the drafting depth every %d cycles there (back-off: %d doubling(s))",
                      dp.probe_every, dp.backoff);
         if (hybrid_ && !draft_head_) {
-            RAD_WARN("--draft-hybrid on: this deployment has no draft head that drafts chains%s; off",
-                     tree_ ? " (a tree head is verified only ahead)" : "");
+            if (cfg_.given.count("--draft-hybrid"))
+                RAD_WARN("--draft-hybrid on: this deployment has no draft head that drafts chains%s; off",
+                         tree_ ? " (a tree head is verified only ahead)" : "");
             hybrid_ = false;
         }
         if (hybrid_)
@@ -560,10 +561,15 @@ int Scheduler::init(Program& prog, const Config& cfg, IKVManager* kv, IPrefixCac
                     "of them");
             return RAD_E_INVAL;
         }
-        if (cfg.draft_suffix || cfg.draft_hybrid) {
+        if (cfg.draft_suffix || (cfg.draft_hybrid && cfg.given.count("--draft-hybrid"))) {
             RAD_ERR("--draft-confidence cannot be combined with --draft-suffix or --draft-hybrid: the "
                     "lookup's proposals carry no head logits to price them by");
             return RAD_E_INVAL;
+        }
+        if (hybrid_) {
+            hybrid_ = false;
+            RAD_INFO("--draft-confidence: turning default --draft-hybrid off (the lookup's proposals "
+                     "carry no head logits to price them by)");
         }
         conf_on_ = true;
         if (const char* e = std::getenv("RADIANCE_DRAFT_HEAD_GATE"); e && *e) conf_.head_gate = *e != '0';
@@ -875,8 +881,9 @@ int Scheduler::add_locked(std::unique_ptr<Request> r) {
     by_id_[s.req->id] = slot;
     /* Enough headroom that a step preempting every running request does not grow the queue under
      * the lock. */
-    if (waiting_.capacity() < waiting_.size() + (size_t)cfg_.max_seqs + 1)
-        waiting_.reserve(waiting_.size() + (size_t)cfg_.max_seqs + 1);
+    const size_t need = waiting_.size() + (size_t)cfg_.max_seqs + 1;
+    if (waiting_.capacity() < need)
+        waiting_.reserve(std::max(need, waiting_.capacity() + waiting_.capacity() / 2));
     queue_insert(waiting_, slot);
     return RAD_OK;
 }
@@ -1031,6 +1038,10 @@ static server::Finish finish_of(ReqState st, const std::string& reason) {
 int64_t Scheduler::reset_prefix_cache() {
     std::lock_guard<std::mutex> lk(mu_);
     if (!pc_ || !cfg_.prefix_cache) return RAD_E_UNSUPPORTED;
+    /* When no step is in flight (neither the current forward nor an issued-ahead next step),
+     * every snapshot handed out or reserved by the previous step has already completed; expire
+     * that epoch before resetting so its checkpoint slots are freed immediately. */
+    if (!step_open_ && !next_open_) pc_->begin_step();
     const int64_t dropped = pc_->reset();
     RAD_INFO("prefix cache: reset, %lld entries dropped", (long long)dropped);
     return dropped;
@@ -1061,6 +1072,7 @@ int64_t Scheduler::evict_prefix_until(const std::function<bool()>& enough) {
     }
     /* What is left has no host copy to fall back on, or one still on its way. */
     if (!enough()) {
+        if (!step_open_ && !next_open_) pc_->begin_step();
         const int64_t dropped = pc_->reset();
         RAD_INFO("prefix cache: reset for room, %lld entries dropped", (long long)dropped);
         total += dropped;
@@ -1239,6 +1251,7 @@ void Scheduler::close_request(SchedReq& s, ReqState st, const char* reason, bool
     s.req->cvec_hold2.reset();
     /* Prompt lookup's index is this text's alone. */
     s.ngram_ix.reset();
+    s.guard_ix.reset();
     s.suffix_ix.reset();
     if (lookup_gate_on_ && s.look.started && s.look.proposed > 0)
         RAD_DEBUG("prompt lookup: request %llu made %lld proposals, held back %lld (%lld drafts, "
@@ -1324,20 +1337,81 @@ void Scheduler::close_request(SchedReq& s, ReqState st, const char* reason, bool
 
 /* Reserve a checkpoint slot for the state at `pos`, written after the entry's row `tok`. A
  * refusal leaves the entry without one. */
-void Scheduler::reserve_ckpt(StepEntry& e, const Request& r, int64_t pos, int32_t tok) {
+int32_t Scheduler::reserve_ckpt_slot(const Request& r, int64_t pos) {
     int32_t cs = -1;
     /* R-SWA: a sequence with a runtime window is never checkpointed. The window is runtime data
      * (the prompt's own length), so a slot would describe a window the sequence does not have, and
      * the ring is not the [lo, pos) block list a restore seeds. The prefix cache can never reuse
      * it either, so the copy would be dead weight. */
-    if (kv_->has_runtime_window(r.id)) return;
-    if (pc_->reserve_checkpoint(r, pos, &cs) < 0 || cs < 0) return;
-    e.ckpt_tok = tok;
-    e.ckpt_slot = cs;
+    if (kv_->has_runtime_window(r.id)) return -1;
+    PrefixCache::QueueProbe queued;
+    if (cfg_.checkpoint_protect_queued && cfg_.prefix_cache && !waiting_.empty()) {
+        queued = [this](std::unordered_set<int32_t>& wanted) {
+            /* During admission the queue still contains requests already moved to Running.
+             * Only probe fresh text waiters, with the same refill cap as admit_one. */
+            for (int32_t slot : waiting_) {
+                const auto& req = reqs_[(size_t)slot]->req;
+                if (!req || req->state != ReqState::Waiting || req->n_computed || req->media)
+                    continue;
+                HitCap cap;
+                const auto hit = pc_->probe_cached(*req, refill_cap(*req, &cap) ? &cap : nullptr);
+                if (hit.checkpoint_slot >= 0 && hit.n_linear_tokens > 0)
+                    wanted.insert(hit.checkpoint_slot);
+            }
+        };
+    }
+    if (pc_->reserve_checkpoint(r, pos, &cs, queued) < 0 || cs < 0) return -1;
     ++m_.checkpoints_written;
     if (r.history_end > 0 && pos == r.history_end / geo_.quantum * geo_.quantum)
         RAD_DEBUG("request %llu: a snapshot at %lld, where its chat history ends (%lld)",
                   (unsigned long long)r.id, (long long)pos, (long long)r.history_end);
+    return cs;
+}
+
+void Scheduler::reserve_ckpt(StepEntry& e, const Request& r, int64_t pos, int32_t tok) {
+    const int32_t cs = reserve_ckpt_slot(r, pos);
+    if (cs < 0) return;
+    e.ckpt_tok = tok;
+    e.ckpt_slot = cs;
+}
+
+void Scheduler::reserve_ckpts(StepEntry& e, const Request& r, int64_t pos,
+                              const InsideCkpts& more) {
+    e.n_ckpt_more = 0;
+    for (int i = 0; i < more.n && i < kMaxStepCkpts; ++i) {
+        const int32_t cs = reserve_ckpt_slot(r, more.pos[i]);
+        if (cs < 0) continue;
+        e.ckpt_more_tok[e.n_ckpt_more] = (int32_t)(more.pos[i] - r.n_computed - 1);
+        e.ckpt_more_slot[e.n_ckpt_more] = cs;
+        ++e.n_ckpt_more;
+    }
+    if (pos > 0) reserve_ckpt(e, r, pos, (int32_t)(pos - r.n_computed - 1));
+}
+
+void Scheduler::drop_inside_ckpts_unless_lone() {
+    const bool lone = plan_.e.size() == 1 && plan_.e[0].is_prefill && plan_.draft_pass == 0;
+    if (lone) return;
+    bool dropped = false;
+    for (StepEntry& e : plan_.e) {
+        const Request* r = e.req;
+        for (int32_t i = 0; i < e.n_ckpt_more; ++i)
+            if (r && pc_) pc_->abort_checkpoint(*r, (int64_t)e.ctx_len + e.ckpt_more_tok[i] + 1);
+        dropped = dropped || e.n_ckpt_more > 0;
+        e.n_ckpt_more = 0;
+        /* The deepest one too, where it lies inside the chunk: a window snapshot inside a chunk
+         * needs no cut and stays. */
+        if (e.ckpt_slot >= 0 && e.ckpt_tok >= 0 && e.ckpt_tok + 1 < e.n_tokens &&
+            !geo_.window_ckpt) {
+            if (r && pc_) pc_->abort_checkpoint(*r, (int64_t)e.ctx_len + e.ckpt_tok + 1);
+            e.ckpt_slot = -1;
+            e.ckpt_tok = -1;
+            dropped = true;
+        }
+    }
+    if (dropped && inside_dropped_++ == 0)
+        RAD_WARN("step %d: checkpoints inside a prefill chunk were planned in a step that is not "
+                 "one prefill alone, so the plugin would not take them; dropped, not saved "
+                 "(warned once; %zu entries in the step)", step_, plan_.e.size());
 }
 
 int Scheduler::fail_prefilling(const char* why) {
@@ -1399,6 +1473,21 @@ int Scheduler::fail_media_item(const mm::Item* item, int status, const char* why
         ++n;
     }
     return n;
+}
+
+int Scheduler::fail_request(uint64_t id, int status, const char* why) {
+    std::lock_guard<std::mutex> lk(mu_);
+    auto it = by_id_.find(id);
+    if (it == by_id_.end()) return RAD_E_NOTFOUND;
+    SchedReq& s = *reqs_[(size_t)it->second];
+    if (s.req->state == ReqState::Finished || s.req->state == ReqState::Cancelled ||
+        s.req->state == ReqState::Failed)
+        return RAD_OK;
+    const bool in_flight = in_step(s) || block_holds(id) || s.export_busy();
+    close_request(s, ReqState::Failed, "draft batch build failed", in_flight, true,
+                  status, why ? why : rad_strerror(status));
+    wake();
+    return RAD_OK;
 }
 
 int Scheduler::cancel(uint64_t id) {
@@ -1821,7 +1910,13 @@ int64_t Scheduler::chunk_end(const Request& r, int64_t n_target) const {
  * so a chunk clamped to it is already aligned; in the other order a chunk past the checkpoint
  * would be rounded down and miss the boundary. */
 int64_t Scheduler::plan_chunk(int64_t n_computed, int64_t n_target, int64_t budget,
-                              int64_t* checkpoint_pos, int64_t keep_at, const Request* r) const {
+                              int64_t* checkpoint_pos, int64_t keep_at, const Request* r,
+                              InsideCkpts* more) const {
+    if (more) more->n = 0;
+    /* A prefill alone in its step whose checkpoints may lie inside its chunk: its own rule. */
+    if (inside_cuts_ > 0 && inside_now_ && geo_.inside > 0 && geo_.checkpoints() &&
+        !geo_.window_ckpt)
+        return plan_inside(n_computed, n_target, budget, checkpoint_pos, keep_at, r, more);
     if (checkpoint_pos) *checkpoint_pos = -1;
     int64_t remaining = n_target - n_computed;
     if (remaining <= 0 || budget <= 0) return 0;
@@ -1839,7 +1934,8 @@ int64_t Scheduler::plan_chunk(int64_t n_computed, int64_t n_target, int64_t budg
         const bool periodic = !geo_.window_ckpt || geo_.window_periodic;
         const int64_t next = periodic ? ((n_computed / I) + 1) * I : INT64_MAX;
         int64_t far = next;
-        if (geo_.span > 1 && span_now_ && n_computed >= I && n_computed % I == 0)
+        if (geo_.span > 1 && span_now_ && n_computed % I == 0 &&
+            (n_computed >= I || cfg_.prefill_span_first))
             far = n_computed + geo_.span * I;
         if (n_computed + want > far)
             want = far - n_computed;
@@ -1994,7 +2090,7 @@ int64_t Scheduler::plan_chunk(int64_t n_computed, int64_t n_target, int64_t budg
          * final remainder would fall below stage_rows_, shift just enough rows from the first
          * chunk to the final chunk so both ends arm the staging ring without adding a step or
          * moving any checkpoint. Zero-op when no stager is active or the tail already qualifies. */
-        if (stage_rows_ > 0 && !geo_.exact && cfg_.prefix_cache &&
+        if (stage_rows_ > 0 && !cfg_.prefix_exact && cfg_.prefix_cache &&
             cfg_.prefill_tail_snapshot && cfg_.prefill_span == 1 && geo_.span == 1 &&
             !geo_.window_ckpt && !chat && keep_at <= 0 && checkpoint_pos && *checkpoint_pos < 0 &&
             n_computed == 0 && want == budget && budget == cfg_.max_tok &&
@@ -2056,6 +2152,17 @@ int64_t Scheduler::plan_chunk(int64_t n_computed, int64_t n_target, int64_t budg
     return want;
 }
 
+/* The run read both ways that a chunk of `r` ending at `end` would cut, or null. */
+static const mm::RopeLayout::Run* bidi_run_at(const Program* prog, const Request& r, int64_t end,
+                                              int64_t n_target) {
+    if (!prog || !prog->encoder.bidirectional || !r.media || end >= n_target) return nullptr;
+    const mm::PromptMedia& pm = *r.media;
+    const mm::RopeLayout::Run* run = pm.rope.run_at(end);
+    if (!run || run->tok == end || pm.items[(size_t)run->item].item->kind == mm::Kind::Audio)
+        return nullptr;
+    return run;
+}
+
 /* A chunk that ended inside a run read both ways would give the run's rows of this chunk keys the
  * next chunk writes. So it ends before the run, on a quantum (and before every run that lands in,
  * as a video's frames do); a chunk that starts at or inside the run (nothing fits before it) runs
@@ -2065,16 +2172,9 @@ int64_t Scheduler::plan_chunk(int64_t n_computed, int64_t n_target, int64_t budg
 int64_t Scheduler::bidi_fit(const Request& r, int64_t n_computed, int64_t n_target, int64_t want,
                             int64_t budget) const {
     if (!prog_ || !prog_->encoder.bidirectional || !r.media || want <= 0) return want;
-    const mm::PromptMedia& pm = *r.media;
     const int64_t Q = std::max<int64_t>(geo_.quantum, 1);
     /* The run read both ways that a chunk ending at `end` would cut, or null. */
-    auto cut = [&](int64_t end) -> const mm::RopeLayout::Run* {
-        if (end >= n_target) return nullptr;
-        const mm::RopeLayout::Run* run = pm.rope.run_at(end);
-        if (!run || run->tok == end || pm.items[(size_t)run->item].item->kind == mm::Kind::Audio)
-            return nullptr;
-        return run;
-    };
+    auto cut = [&](int64_t end) { return bidi_run_at(prog_, r, end, n_target); };
     int64_t end = n_computed + want;
     for (const mm::RopeLayout::Run* run = cut(end); run; run = cut(end)) {
         const int64_t before = (int64_t)run->tok / Q * Q;
@@ -2086,6 +2186,99 @@ int64_t Scheduler::bidi_fit(const Request& r, int64_t n_computed, int64_t n_targ
         end = std::min<int64_t>(n_target, ((int64_t)run->tok + run->n + Q - 1) / Q * Q);
     if (end - n_computed <= budget) return end - n_computed;
     return end - n_computed > cfg_.max_tok ? want : 0;
+}
+
+bool Scheduler::bidi_cuts_run(const Request& r, int64_t end, int64_t n_target) const {
+    return bidi_run_at(prog_, r, end, n_target) != nullptr;
+}
+
+/* plan_chunk for a prefill alone in its step that takes its checkpoints inside its chunk
+ * (--checkpoint-inside: set_inside_cuts, inside_now_). The chunk is the budget's, not cut at the
+ * checkpoint interval; the checkpoints the interval and the tail rules place in it are taken
+ * inside it (StepEntry::ckpt_more and its deepest at *checkpoint_pos, which may be its end), each
+ * a snapshot the plugin takes between two pieces of its recurrence (rad_ckpt_snap_at). Where
+ * they are:
+ *
+ * - every interval boundary the chunk crosses or ends on, as a chunk split there would write;
+ *   under a chat prompt only up to where its history ends (as nearest's rule below);
+ * - under exact, nothing else from the interval rules: the grid is the interval
+ *   (ChunkGeometry::inside) and the prompt's tail snapshot, the grid point below its end, is one
+ *   of the boundaries;
+ * - under nearest, the prompt's tail snapshot at its last quantum boundary, or a chat prompt's at
+ *   its history's end, by the in-step rule (tail_checkpoint's in_step): it costs a copy, no step;
+ * - the request's own checkpoint (Request::checkpoint_at), on its quantum.
+ *
+ * A chunk with more checkpoints inside it than the stage holds (inside_cuts_) ends at the next
+ * one, which is then its end's. A point inside a run read both ways is not taken (a chunk could
+ * not end there either, bidi_fit), and the chunk itself ends as bidi_fit has it. */
+int64_t Scheduler::plan_inside(int64_t n_computed, int64_t n_target, int64_t budget,
+                               int64_t* checkpoint_pos, int64_t keep_at, const Request* r,
+                               InsideCkpts* more) const {
+    if (checkpoint_pos) *checkpoint_pos = -1;
+    if (more) more->n = 0;
+    const int64_t remaining = n_target - n_computed;
+    if (remaining <= 0 || budget <= 0) return 0;
+    const int64_t I = geo_.checkpoint_interval, Q = geo_.quantum;
+    int64_t want = std::min(remaining, budget);
+    /* A non-final chunk ends on a quantum from the sequence origin (plan_chunk). */
+    if (want < remaining) {
+        const int64_t aligned = (n_computed + want) / Q * Q;
+        if (aligned <= n_computed) return 0;
+        want = aligned - n_computed;
+    }
+    if (r) {
+        want = bidi_fit(*r, n_computed, n_target, want, budget);
+        if (want <= 0) return 0;
+    }
+    int64_t end = n_computed + want;
+
+    /* The candidates, ascending: interval boundaries (at most one more than the stage holds is
+     * ever wanted) merged with the tail's, the history's and the request's own point. */
+    const bool chat = r && r->history_end > 0 && r->output.empty() && cfg_.prefix_cache &&
+                      cfg_.prefill_tail_snapshot;
+    const int64_t upto = chat ? std::min<int64_t>(end, r->history_end) : end;
+    int64_t pts[kMaxStepCkpts + 4];
+    int n = 0;
+    for (int64_t p = (n_computed / I + 1) * I; p <= upto && n <= inside_cuts_; p += I)
+        pts[n++] = p;
+    int64_t extra[3] = { -1, -1, -1 };
+    if (!geo_.exact && chat)
+        extra[0] = tail_checkpoint(r->history_end, true);
+    else if (!geo_.exact && cfg_.prefill_tail_snapshot)
+        extra[0] = tail_checkpoint(n_target, true);
+    extra[1] = keep_at / Q * Q;
+    for (const int64_t x : extra) {
+        if (x <= n_computed || x > end || x > n_target) continue;
+        int at = n;
+        while (at > 0 && pts[at - 1] > x) --at;
+        if (at > 0 && pts[at - 1] == x) continue;
+        for (int j = n; j > at; --j) pts[j] = pts[j - 1];
+        pts[at] = x;
+        ++n;
+    }
+    /* Drop a point inside a run read both ways; keep the first inside_cuts_ + 1. */
+    int kept = 0;
+    for (int i = 0; i < n; ++i) {
+        if (r && pts[i] < end && bidi_cuts_run(*r, pts[i], n_target)) continue;
+        pts[kept++] = pts[i];
+    }
+    n = kept;
+    int inside = 0;
+    for (int i = 0; i < n; ++i) inside += pts[i] < end;
+    if (inside > inside_cuts_) {
+        /* The chunk ends at the first point past what the stage holds, a quantum boundary inside
+         * no run read both ways (above), so the rules above still hold for it. */
+        n = (int)inside_cuts_ + 1;
+        end = pts[n - 1];
+        want = end - n_computed;
+    }
+    if (n == 0) return want;
+    if (checkpoint_pos) *checkpoint_pos = pts[n - 1];
+    if (more) {
+        more->n = n - 1;
+        for (int i = 0; i + 1 < n; ++i) more->pos[i] = pts[i];
+    }
+    return want;
 }
 
 /* The tail checkpoint of a `target`-token prompt, or -1. Under --prefix-resume exact, where its
@@ -2339,7 +2532,8 @@ int Scheduler::admit_one(SchedReq& s, int64_t budget, int64_t reserve,
      * can lend back, not cache-held entries, so an overdue request reclaims first; a fresh one
      * reclaims inside ensure() below. */
     if (r.state == ReqState::Preempted) {
-        if (preempt_wait_overdue(s)) {
+        const bool idle = running_.empty() && took_.empty();
+        if (preempt_wait_overdue(s) || idle || preempted_could_prefill(s)) {
             int rounds = 0;
             while (!preempted_can_prefill(s) && rounds < kEvictRounds &&
                    cfg_.prefix_cache && pc_ && pc_->evict(kEvictBlocks) > 0)
@@ -2348,12 +2542,11 @@ int Scheduler::admit_one(SchedReq& s, int64_t budget, int64_t reserve,
              * Put leaked slots back, then admit. A recompute the empty pool cannot hold is
              * failed below (spec §17) rather than left in kAdmitWait, which parks the engine.
              * A request this pass has just admitted is not in running_ yet, and it runs. */
-            if (!preempted_can_prefill(s) && running_.empty() && took_.empty())
+            if (!preempted_can_prefill(s) && idle)
                 (void)kv_->release_idle_states();
         }
         if (!preempted_can_prefill(s)) {
-            if (!(running_.empty() && took_.empty() && preempt_wait_overdue(s) &&
-                  kv_->can_ever_fit(s.seq_len())))
+            if (!(idle && preempt_wait_overdue(s) && kv_->can_ever_fit(s.seq_len())))
                 return kAdmitWait;
         }
     }
@@ -2656,6 +2849,7 @@ int Scheduler::admit_one(SchedReq& s, int64_t budget, int64_t reserve,
 
     int64_t target = s.seq_len();
     int64_t ckpt = -1;
+    InsideCkpts more;
     int64_t want;
     if (r.embed) {
         /* The whole input or nothing this step (Request::embed): the next step starts with a
@@ -2672,11 +2866,11 @@ int Scheduler::admit_one(SchedReq& s, int64_t budget, int64_t reserve,
         const int64_t cap = busy_cap(r.n_computed, target, budget, reserve, !plan_.e.empty(),
                                      false, mixed_target_shares, 0);
         const int64_t end = chunk_end(r, target);
-        want = plan_chunk(r.n_computed, end, cap, &ckpt, r.checkpoint_at, &r);
+        want = plan_chunk(r.n_computed, end, cap, &ckpt, r.checkpoint_at, &r, &more);
         /* A run read both ways (bidi_fit) the share cannot hold takes the step instead. */
         if (want <= 0 && cap < budget && prog_->encoder.bidirectional &&
             (!mixed_target_active_ || r.media))
-            want = plan_chunk(r.n_computed, end, budget, &ckpt, r.checkpoint_at, &r);
+            want = plan_chunk(r.n_computed, end, budget, &ckpt, r.checkpoint_at, &r, &more);
         else if (cap < budget && want > 0)
             admit_full_ = plan_chunk(r.n_computed, end, budget, nullptr, r.checkpoint_at, &r);
     }
@@ -2745,6 +2939,7 @@ int Scheduler::admit_one(SchedReq& s, int64_t budget, int64_t reserve,
     server::sink_prompt_progress(r.sink, r.n_computed, (int32_t)r.prompt.size(), r.n_cached);
     s.sched_tokens = (int32_t)want;
     s.pending_ckpt = ckpt;
+    s.pending_more = more;
     ++m_.admitted;
     return RAD_OK;
 }
@@ -2787,6 +2982,28 @@ int64_t Scheduler::blocks_still_needed(const Request& r, int32_t g, int64_t bloc
  * past that. Counting only the next token admits this recompute against the loan those remaining
  * chunks still need; the next ensure then fails and preempt_back() resets that prefill to zero,
  * which is the loop. */
+bool Scheduler::preempted_could_prefill(const SchedReq& s) const {
+    const Request& r = *s.req;
+    const int64_t target = s.seq_len();
+    for (size_t g = 0; g < kvgeom_.g.size(); ++g) {
+        const KVGeom::G& gg = kvgeom_.g[g];
+        if (gg.kind != RAD_KV_FULL || !gg.paged || kv_->total_blocks((int32_t)g) <= 0) continue;
+        int64_t need = (target + 1 + gg.block_size - 1) / gg.block_size -
+                       (int64_t)kv_->block_table(r.id, (int32_t)g).size();
+        if (need < 0) need = 0;
+        auto beside = [&](int32_t slot) {
+            const SchedReq& rs = *reqs_[(size_t)slot];
+            if (!rs.req || &rs == &s) return;
+            need += blocks_still_needed(*rs.req, (int32_t)g, gg.block_size);
+        };
+        for (int32_t slot : running_) beside(slot);
+        for (size_t i : took_) beside(waiting_[i]);
+        const int64_t room = kv_->available_blocks((int32_t)g) + kv_->cache_only_blocks((int32_t)g);
+        if (need > room) return false;
+    }
+    return true;
+}
+
 bool Scheduler::preempted_can_prefill(const SchedReq& s) const {
     const Request& r = *s.req;
     const int64_t target = s.seq_len();
@@ -2944,6 +3161,9 @@ const RadBatch* Scheduler::step(int* status) {
 
     plan_.reset();
     plan_.spec_is_tree = tree_;
+    /* `took_` names waiting_ positions only while the admission walk runs; a later step's
+     * overdue-preemption gate must not see the previous step's pre-compaction indices. */
+    took_.clear();
     step_prefill_tok_ = 0;
     step_decode_tok_ = 0;
     mixed_target_prefill_planned_ = 0;
@@ -3110,6 +3330,19 @@ const RadBatch* Scheduler::step(int* status) {
         span_now_ = lone;
         if (!lone) budget = geo_.shared_tok;
     }
+    /* Checkpoints inside a chunk (set_inside_cuts) are for a prefill alone in its step, the one
+     * shape the batch hands the plugin cuts for (BatchBuilder::build): one running request and no
+     * admission possible, or nothing running and one request to admit. Nothing else changes: the
+     * step is planned as without them, and a step with more in it splits its chunks at the
+     * interval as before. */
+    inside_now_ = true;
+    struct InsideReset { bool& f; ~InsideReset() { f = true; } } inside_reset{inside_now_};
+    if (inside_cuts_ > 0) {
+        const bool admit_possible = !waiting_.empty() && !free_cards_.empty() &&
+                                    (int64_t)running_.size() < admit_cap;
+        inside_now_ = (running_.size() == 1 && !admit_possible) ||
+                      (running_.empty() && waiting_.size() == 1);
+    }
 
     // With only cold prompts running, finish a short tail before sharing
     // another tile with long prompts. Re-evaluate on every step so arrivals
@@ -3227,6 +3460,7 @@ const RadBatch* Scheduler::step(int* status) {
         }
 
         int64_t ckpt = -1;
+        InsideCkpts more;
         int64_t want;
         if (prefill && hold_prefill) { ++held_prefill_; ++i; continue; }
         if (prefill) {
@@ -3236,11 +3470,11 @@ const RadBatch* Scheduler::step(int* status) {
             const int64_t cap = busy_cap(r.n_computed, target, budget, reserve, !plan_.e.empty(),
                                          /*rows_only=*/shares == 0, mixed_target_shares, behind_dec);
             const int64_t end = chunk_end(r, target);
-            want = plan_chunk(r.n_computed, end, cap, &ckpt, r.checkpoint_at, &r);
+            want = plan_chunk(r.n_computed, end, cap, &ckpt, r.checkpoint_at, &r, &more);
             /* A run read both ways (bidi_fit) the share cannot hold takes the step instead. */
             if (want <= 0 && cap < budget && prog_->encoder.bidirectional &&
                 (!mixed_target_active_ || r.media))
-                want = plan_chunk(r.n_computed, end, budget, &ckpt, r.checkpoint_at, &r);
+                want = plan_chunk(r.n_computed, end, budget, &ckpt, r.checkpoint_at, &r, &more);
             else if (cap < budget && want > 0 && capped_at < 0) {
                 const int64_t full = plan_chunk(r.n_computed, end, budget, nullptr,
                                                 r.checkpoint_at, &r);
@@ -3457,7 +3691,7 @@ const RadBatch* Scheduler::step(int* status) {
         s.ckpt_src = -1;
         /* The checkpoint is the state after the chunk's token at `ckpt`: its last, where the split
          * put the interval boundary there, or inside it for a window snapshot (plan_chunk). */
-        if (ckpt > 0) reserve_ckpt(e, r, ckpt, (int32_t)(ckpt - r.n_computed - 1));
+        reserve_ckpts(e, r, ckpt, more);
         s.entry = (int32_t)plan_.e.size();
         s.sched_tokens = (int32_t)want;
         plan_.e.push_back(e);
@@ -3481,7 +3715,6 @@ const RadBatch* Scheduler::step(int* status) {
         /* `at` walks the queue and `took_` is what it admitted: a request whose media is not
          * encoded yet stays where it is and the one behind it is asked, so the queue is compacted
          * after the walk rather than cut at its front. */
-        took_.clear();
         size_t at = 0;
         bool reclaimed_idle_states = false;
         while (at < waiting_.size() &&
@@ -3628,8 +3861,7 @@ const RadBatch* Scheduler::step(int* status) {
              * restoring again on a later chunk would rewind the recurrence to the hit. */
             e.ckpt_restore = s.ckpt_src;
             s.ckpt_src = -1;
-            if (s.pending_ckpt > 0)
-                reserve_ckpt(e, r, s.pending_ckpt, (int32_t)(s.pending_ckpt - r.n_computed - 1));
+            reserve_ckpts(e, r, s.pending_ckpt, s.pending_more);
             s.entry = (int32_t)plan_.e.size();
             plan_.e.push_back(e);
             plan_.n_tok += s.sched_tokens;
@@ -3648,6 +3880,9 @@ const RadBatch* Scheduler::step(int* status) {
                 waiting_[w++] = waiting_[i];
             }
             waiting_.resize(w);
+            /* Overdue preemptions check fit before the next admission walk.
+             * These indices belong to the queue before compaction. */
+            took_.clear();
         }
     }
 
@@ -3671,13 +3906,15 @@ const RadBatch* Scheduler::step(int* status) {
             limit = std::min(limit, std::max(had, left));
         }
         int64_t ckpt = -1;
-        const int64_t grown = e.ckpt_slot < 0 && limit > had
-            ? plan_chunk(r.n_computed, chunk_end(r, s.seq_len()), limit, &ckpt, r.checkpoint_at, &r)
+        InsideCkpts more;
+        const int64_t grown = e.ckpt_slot < 0 && e.n_ckpt_more == 0 && limit > had
+            ? plan_chunk(r.n_computed, chunk_end(r, s.seq_len()), limit, &ckpt, r.checkpoint_at,
+                         &r, &more)
             : had;
         if (grown > had && kv_->ensure_from(r.id, r.n_computed + grown, r.n_computed) >= 0) {
             e.n_tokens = (int32_t)grown;
             e.produces_token = (r.n_computed + grown >= s.seq_len());
-            if (ckpt > 0) reserve_ckpt(e, r, ckpt, (int32_t)(ckpt - r.n_computed - 1));
+            reserve_ckpts(e, r, ckpt, more);
             s.sched_tokens = (int32_t)grown;
             plan_.n_tok += grown - had;
             if (mixed_target_active_) mixed_target_prefill_planned_ += grown - had;
@@ -3742,6 +3979,12 @@ const RadBatch* Scheduler::step(int* status) {
             k += e.n_tokens;
         }
     }
+    /* Checkpoints inside a chunk are cut only in a step of one prefill (BatchBuilder::build); the
+     * decision above makes every step that plans them one, so this only guards that rule. A step
+     * that is not loses them (their reservations given back) rather than saving a stage the step
+     * never wrote. */
+    if (inside_cuts_ > 0) drop_inside_ckpts_unless_lone();
+
     /* Every snapshot this step restores from must still be in the store. The prefix cache keeps a
      * handed-out snapshot's slot until the next step begins (PrefixCache::begin_step), so this
      * should always hold; it is checked because restoring from a released slot reads another
@@ -3774,11 +4017,12 @@ const RadBatch* Scheduler::step(int* status) {
         for (StepEntry& e : plan_.e) {
             SchedReq& s = *reqs_[(size_t)e.slot];
             s.entry = -1;
-            if (e.ckpt_slot >= 0 && e.ckpt_tok >= 0 && s.req) {
-                const int64_t cpos = (int64_t)e.ctx_len + e.ckpt_tok + 1;
-                (void)take_ckpt_skip(e.seq, cpos);
-                if (pc_) pc_->abort_checkpoint(*s.req, cpos);
-            }
+            if (s.req)
+                for_each_ckpt(e, [&](int32_t tok, int32_t) {
+                    const int64_t cpos = (int64_t)e.ctx_len + tok + 1;
+                    (void)take_ckpt_skip(e.seq, cpos);
+                    if (pc_) pc_->abort_checkpoint(*s.req, cpos);
+                });
             if (!lost_restore && fault.status < 0 && fault.seq != 0 &&
                 e.seq == fault.seq && s.req) {
                 close_request(s, ReqState::Failed, "batch_build_failed",
@@ -4106,34 +4350,40 @@ bool Scheduler::ends_every_request() const {
 
 const RadBatch* Scheduler::step_next_locked() {
     if (!step_open_ || next_open_ || plan_.e.empty()) return nullptr;
-    /* An admission is a decision about the pool and the queue that the full step makes, unless
-     * every running slot is already occupied with no higher-priority waiter able to preempt and no
-     * running request ending at its token limit on this step (saturated concurrency). */
+    /* `conv_state_index` derives a cursor the commit advances by the accepted count; an ahead
+     * plan built before the commit cannot know it. No current plugin consumes this derivation,
+     * so the conservative hold costs nothing today and keeps it correct when one does. */
+    if (builder_.derives_conv_state_index()) return nullptr;
+    /* An admission is a decision about the pool and the queue that the full step makes. Ahead
+     * is safe only when no waiter can enter this step: the batch is full, every running sequence
+     * is decoding, no request can finish on this step's own limits, and no waiter outranks a
+     * runner (a priority inversion would preempt or reorder the next plan). Otherwise build the
+     * next plan after the commit, where admission has run. */
     if (!waiting_.empty()) {
-        if ((int64_t)running_.size() < max_in_flight()) return nullptr;
-        if (!enc_want_.empty()) return nullptr;
-        if ((int64_t)plan_.e.size() + held_prefill_ < (int64_t)running_.size()) return nullptr;
-        const int32_t wp = reqs_[(size_t)waiting_.front()]->req->priority;
-        for (int32_t sl : running_) {
-            const SchedReq& rs = *reqs_[(size_t)sl];
-            if (rs.req && rs.req->priority < wp) return nullptr;
-        }
-        for (int32_t sl : waiting_) {
-            const SchedReq& ws = *reqs_[(size_t)sl];
-            if (ws.req && ws.req->state == ReqState::Preempted && preempt_wait_overdue(ws))
-                return nullptr;
-        }
+        const int64_t cap = max_in_flight();
+        if (plan_.phase != RAD_PHASE_DECODE || plan_.e.empty() ||
+            plan_.e.size() != running_.size() || (int64_t)plan_.e.size() < cap)
+            return nullptr;
+        int32_t min_prio = INT32_MAX;
         for (const StepEntry& e : plan_.e) {
-            if (!e.produces_token || e.slot < 0 || (size_t)e.slot >= reqs_.size()) continue;
+            if (e.slot < 0 || (size_t)e.slot >= reqs_.size()) return nullptr;
             const SchedReq& s = *reqs_[(size_t)e.slot];
-            if (!s.req) continue;
-            const int32_t nd = e.draft ? std::min(e.n_spec, e.n_draft) : 0;
-            if (s.req->max_tokens > 0 && (int64_t)s.req->output.size() + 1 + nd >= s.req->max_tokens)
-                return nullptr;
-            if (!s.req->ignore_eos) {
-                for (int32_t k = 0; k < nd; ++k)
-                    if (is_eog(e.draft[k])) return nullptr;
-            }
+            if (!s.req || !s.running || s.req->state != ReqState::Running ||
+                e.is_prefill || !e.req->stop.empty()) return nullptr;
+            const Request& r = *s.req;
+            if (r.priority < min_prio) min_prio = r.priority;
+            if (r.max_tokens > 0 &&
+                (int64_t)r.output.size() + 1 + e.n_spec >= r.max_tokens) return nullptr;
+            /* A decode row starts at seq_len() == n_computed + 1 and can emit a + 1 tokens,
+             * reaching n_computed + 2 + n_spec. */
+            if (ctx_limit_ > 0 &&
+                r.n_computed + 2 + e.n_spec >= ctx_limit_) return nullptr;
+        }
+        for (int32_t slot : waiting_) {
+            if (slot < 0 || (size_t)slot >= reqs_.size()) return nullptr;
+            const SchedReq& s = *reqs_[(size_t)slot];
+            if (!s.req || s.req->state != ReqState::Waiting ||
+                s.req->priority > min_prio) return nullptr;
         }
     }
     /* Once the hold is spent, the held chunk goes into the next full step rather than waiting
@@ -4142,8 +4392,11 @@ const RadBatch* Scheduler::step_next_locked() {
     /* Before the loop below, which reserves the next step's KV. */
     if (ends_every_request()) return nullptr;
     /* The hybrid (scheduler.h): a sequence whose lookup matches long on the text committed so far
-     * verifies the lookup's proposal next, which only step() can plan, after the commit. Off, this
-     * is never entered and no step is held back from issuing ahead. */
+     * verifies the lookup's proposal next, which only step() can plan, after the commit. A match
+     * can also appear at the commit of the step in flight: its last tokens are a prefix of the
+     * current draft plus the target's bonus token, so a new H-token match needs a repeated (H-1)
+     * suffix after some accepted prefix. Hold back only in those cases. Off, this is never
+     * entered and no step is held back from issuing ahead. */
     if (hybrid_on() && draft_.head_runs()) {
         for (const StepEntry& e : plan_.e) {
             if (e.slot < 0 || (size_t)e.slot >= reqs_.size()) continue;
@@ -4156,6 +4409,14 @@ const RadBatch* Scheduler::step_next_locked() {
                 ++hybrid_unahead_;
                 return nullptr;
             }
+            if (!e.produces_token) continue;
+            const int h = hybrid_match_ - 1;
+            if (h < 1 || h > NgramIndex::kMaxN || tree_ ||
+                e.n_spec > e.n_draft || !e.req) return nullptr;
+            const TokenSeq hist = history_of(*e.req);
+            auto& ix = s.guard_ix;
+            if (ix.owner() != e.req->id) ix.reset(e.req->id);
+            if (ix.may_repeat(hist, h, e.draft, e.n_spec)) return nullptr;
         }
     }
 
@@ -4316,11 +4577,11 @@ int Scheduler::commit(StepResult& res) {
             s.entry = -1;
             /* A mark for this step's checkpoint is retired with the entry, not counted: nothing
              * was committed to suppress. Retire any uncommitted reservation so its slot is freed. */
-            if (e.ckpt_slot >= 0 && e.ckpt_tok >= 0) {
-                const int64_t cpos = (int64_t)e.ctx_len + e.ckpt_tok + 1;
+            for_each_ckpt(e, [&](int32_t tok, int32_t) {
+                const int64_t cpos = (int64_t)e.ctx_len + tok + 1;
                 (void)take_ckpt_skip(e.seq, cpos);
                 if (pc_) pc_->abort_checkpoint(r, cpos);
-            }
+            });
             /* Unless the drafter's snapshot still names it, the next step carries it, or an
              * async P2P export is still reading its KV blocks: the sweep below, or that step's
              * commit / finish_export, releases it once nothing does. */
@@ -4347,16 +4608,18 @@ int Scheduler::commit(StepResult& res) {
          * (which happens at planning), so a lookup in between cannot adopt a slot still holding
          * the previous tenant's state. A later restore is enqueued on the same stream behind this
          * save, so issuing the copy is enough. */
-        if (e.ckpt_slot >= 0 && e.ckpt_tok >= 0 && pc_) {
-            const int64_t cpos = (int64_t)e.ctx_len + e.ckpt_tok + 1;
-            /* Counted here, when a commit is actually suppressed; retire any uncommitted slot. */
-            if (take_ckpt_skip(r.id, cpos)) {
-                ++m_.draft_window_stale_ckpts;
-                pc_->abort_checkpoint(r, cpos);
-            } else {
-                pc_->commit_checkpoint(r, cpos);
-            }
-        }
+        if (pc_)
+            for_each_ckpt(e, [&](int32_t tok, int32_t) {
+                const int64_t cpos = (int64_t)e.ctx_len + tok + 1;
+                /* Counted here, when a commit is actually suppressed; retire any uncommitted
+                 * slot. */
+                if (take_ckpt_skip(r.id, cpos)) {
+                    ++m_.draft_window_stale_ckpts;
+                    pc_->abort_checkpoint(r, cpos);
+                } else {
+                    pc_->commit_checkpoint(r, cpos);
+                }
+            });
 
         if (e.is_prefill) {
             r.n_computed += e.n_tokens;
@@ -5008,12 +5271,13 @@ int Scheduler::serial_begin(int* rounds, SerialRow* out, int max) {
     return n_draft_rows;
 }
 
-const RadBatch* Scheduler::serial_batch(int round, int step) {
+const RadBatch* Scheduler::serial_batch(int round, int step, BatchBuilder::BuildFault* fault) {
     /* RADIANCE_DEBUG_STAGE, below. Read before the lock so the timer covers the wait for it. */
     static const bool stg = std::getenv("RADIANCE_DEBUG_STAGE") != nullptr;
     const auto t_stage0 = stg ? std::chrono::steady_clock::now()
                               : std::chrono::steady_clock::time_point{};
     std::lock_guard<std::mutex> lk(mu_);
+    if (fault) *fault = BatchBuilder::BuildFault{};
     if (round < 0 || serial_.empty()) return nullptr;
     /* Round 1 has no pass of its own: the history pass carries it (RadBatch::draft_out_ids). */
     if (round == 1) return nullptr;
@@ -5063,12 +5327,12 @@ const RadBatch* Scheduler::serial_batch(int round, int step) {
     /* RADIANCE_DEBUG_STAGE: splits a draft pass's host staging into the plan loop above and
      * `builder_.build`, reporting the average of each. Both are small next to issuing the pass
      * (engine_draft.cpp has that split). Off by default; two clock reads when on. */
-    if (!stg) return builder_.build(serial_plan_, *kv_, step);
+    if (!stg) return builder_.build(serial_plan_, *kv_, step, fault);
 
     static double acc_plan = 0.0, acc_build = 0.0;
     static long   n_calls = 0;
     const auto t1 = std::chrono::steady_clock::now();
-    const RadBatch* b = builder_.build(serial_plan_, *kv_, step);
+    const RadBatch* b = builder_.build(serial_plan_, *kv_, step, fault);
     const auto t2 = std::chrono::steady_clock::now();
     acc_plan  += std::chrono::duration<double, std::micro>(t1 - t_stage0).count();
     acc_build += std::chrono::duration<double, std::micro>(t2 - t1).count();
@@ -5323,8 +5587,9 @@ void Scheduler::retire_ckpt_slot(int32_t slot) {
     if (pc_) pc_->retire_ckpt_slot(slot);
 }
 
-const RadBatch* Scheduler::block_context(int step) {
+const RadBatch* Scheduler::block_context(int step, BatchBuilder::BuildFault* fault) {
     std::lock_guard<std::mutex> lk(mu_);
+    if (fault) *fault = BatchBuilder::BuildFault{};
     if (block_.empty() || block_skip_) return nullptr;
 
     /* On long multi-chunk prefills without --checkpoint-draft-window, any mid-prompt chunk whose
@@ -5370,11 +5635,12 @@ const RadBatch* Scheduler::block_context(int step) {
         block_plan_.n_tok += e.n_tokens;
     }
     if (block_plan_.e.empty()) return nullptr;
-    return builder_.build(block_plan_, *kv_, step);
+    return builder_.build(block_plan_, *kv_, step, fault);
 }
 
-const RadBatch* Scheduler::block_query(int step) {
+const RadBatch* Scheduler::block_query(int step, BatchBuilder::BuildFault* fault) {
     std::lock_guard<std::mutex> lk(mu_);
+    if (fault) *fault = BatchBuilder::BuildFault{};
     if (block_.empty() || block_len_ < 2 || block_depth_ <= 0) return nullptr;
     const int32_t block = block_len_, steps = block - 1, depth = block_depth_;
 
@@ -5405,7 +5671,18 @@ const RadBatch* Scheduler::block_query(int step) {
     }
     if (block_plan_.e.empty()) return nullptr;
     if (conf_on_) conf_head_now_ = true;
-    return builder_.build(block_plan_, *kv_, step);
+    return builder_.build(block_plan_, *kv_, step, fault);
+}
+
+void Scheduler::block_cancel() {
+    std::lock_guard<std::mutex> lk(mu_);
+    block_.clear();
+    block_skip_ = false;
+}
+
+void Scheduler::serial_cancel() {
+    std::lock_guard<std::mutex> lk(mu_);
+    serial_.clear();
 }
 
 /* The filled range moves over what the context pass wrote. The query pass's K and V are

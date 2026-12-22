@@ -805,15 +805,6 @@ int main(int argc, char** argv) {
         if (st.failed || st.declined || st.skipped || (ck.own && st.missing)) rc = 1;
         if (!hand_cases(ck)) rc = 1;
         if (!zero_row_cases(ck, cases)) rc = 1;
-        const bool planes_gather = ck.own &&
-            (ck.only_op.empty() || ck.only_op == "embed_lookup_planes");
-        if (planes_gather) {
-            const std::string at = self_dir(argv[0]);
-            const int64_t pcalls = lvl == top ? 40 : 12;
-            const uint64_t pseed = 0x517cc1b727220a95ull + (uint64_t)lvl;
-            if (!planes_gather_file_case(lib, at, pcalls, pseed, ck.verbose, false)) rc = 1;
-            if (!planes_gather_file_case(lib, at, pcalls, pseed, ck.verbose, true)) rc = 1;
-        }
         if (gather) {
             /* The E4M3 table of quantised containers and the plain bf16 one of an unconverted
              * checkpoint: one path, two row sizes. The reads, the cache and the reader thread are

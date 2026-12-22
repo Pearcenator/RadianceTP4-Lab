@@ -42,6 +42,8 @@
 #include <functional>
 #include <memory>
 #include <string>
+#include <unordered_map>
+#include <utility>
 #include <vector>
 
 namespace rad {
@@ -356,6 +358,12 @@ struct MoverConfig {
      * seeded from the slab at load if resident, so a demotion is a copyless drop -- no D2H. The
      * planner charges both the slab and the host copy. Off by default (classic overflow pool). */
     bool copyless_residents = false;
+
+    /* Shared pinned host slots for replicated read-only encoder towers (populated by rank 0,
+     * reused by ranks 1..tp-1 without allocating duplicate host memory). Keyed by the unit's
+     * first weight name; values are {host_ptr, device_ptr}. Null disables sharing. */
+    std::unordered_map<std::string, std::pair<const void*, const void*>>* shared_towers = nullptr;
+    int  rank = 0;
 
     /* The container, for the file tier. Empty means no file tier; a unit planned there is then
      * an error. */
@@ -687,7 +695,11 @@ public:
             if (ar->widest > 0) n += ar->turn_now / ar->widest;
         return n;
     }
-    /* Each class's pinned pool as the card addresses it: [lo, hi) and the unit stride. At most `max`.
+    /* Each class's pinned pool as the card addresses it: [lo, hi) and the unit stride. At most `max`,
+     * the classes with VRAM slab slots first: those are the movable units (the routed experts) the
+     * callers (the expert prefetch, the CPU tail) look for, and a model with many static pooled
+     * classes (an embedding, an encoder tower, a draft head) would otherwise fill `max` before the
+     * expert class is reached.
      * For a two-frontier HostArena, each side reports only its live frontier stretch:
      *   - side 0: [dev, dev + used[0])
      *   - side 1: [dev + own_bytes - used[1], dev + own_bytes)
@@ -696,23 +708,26 @@ public:
      * emits an empty range [x, x) with its stride so xprefetch sizes its ring for the widest side. */
     int pool_ranges(uint64_t* lo, uint64_t* hi, uint64_t* stride, int max) const {
         int n = 0;
-        for (const ClassPools& cp : pools_)
-            if (cp.host_arena && cp.host_arena->dev && cp.host_arena->own_bytes > 0 && cp.stride > 0 && n < max) {
-                const uint64_t base = (uint64_t)(uintptr_t)cp.host_arena->dev;
-                if (cp.arena_side == 0) {
-                    lo[n] = base;
-                    hi[n] = base + (uint64_t)cp.host_arena->used[0];
-                } else {
-                    hi[n] = base + (uint64_t)cp.host_arena->own_bytes;
-                    lo[n] = hi[n] - (uint64_t)cp.host_arena->used[1];
+        for (int pass = 0; pass < 2; ++pass)
+            for (const ClassPools& cp : pools_) {
+                if ((cp.slab_base != nullptr) != (pass == 0) || n >= max) continue;
+                if (cp.host_arena && cp.host_arena->dev && cp.host_arena->own_bytes > 0 && cp.stride > 0) {
+                    const uint64_t base = (uint64_t)(uintptr_t)cp.host_arena->dev;
+                    if (cp.arena_side == 0) {
+                        lo[n] = base;
+                        hi[n] = base + (uint64_t)cp.host_arena->used[0];
+                    } else {
+                        hi[n] = base + (uint64_t)cp.host_arena->own_bytes;
+                        lo[n] = hi[n] - (uint64_t)cp.host_arena->used[1];
+                    }
+                    stride[n] = (uint64_t)cp.stride;
+                    ++n;
+                } else if (cp.pool_dev && cp.stride > 0 && cp.pool.size() > 0) {
+                    lo[n] = (uint64_t)(uintptr_t)cp.pool_dev;
+                    hi[n] = lo[n] + (uint64_t)cp.pool.size() * (uint64_t)cp.stride;
+                    stride[n] = (uint64_t)cp.stride;
+                    ++n;
                 }
-                stride[n] = (uint64_t)cp.stride;
-                ++n;
-            } else if (cp.pool_dev && cp.stride > 0 && cp.pool.size() > 0 && n < max) {
-                lo[n] = (uint64_t)(uintptr_t)cp.pool_dev;
-                hi[n] = lo[n] + (uint64_t)cp.pool.size() * (uint64_t)cp.stride;
-                stride[n] = (uint64_t)cp.stride;
-                ++n;
             }
         return n;
     }
@@ -893,6 +908,10 @@ private:
          * slab slot and left there. Eviction is bookkeeping (kind Evict): re-tier to SSD, free
          * the slot, publish null — the container is ground truth. */
         bool    hot = false;
+        /* Set on rank > 0 for replicated encoder-tower units pointing into rank 0's pinned
+         * host pool (zero-copy read across all GPUs in UVA, never moved or freed here). */
+        const void* shared_host = nullptr;
+        const void* shared_dev  = nullptr;
     };
 
     /* Two-frontier opposing-ends arena: two expert size classes pack inward from

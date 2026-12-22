@@ -656,35 +656,6 @@ TEST(an_uneven_world_at_the_host_pool_floor_keeps_the_common_prefill_ring) {
     CHECK_EQ(cu.vram_kv_mib, ce.vram_kv_mib);
 }
 
-/* The per-rank prediction counts the expert slab's spare slots, as Engine::plan's host-pool
- * overflow does (expert_vram_floor with no host room). Here the pool has room for both ranks'
- * rings only while the spare is left out (6144 MiB for two 2458 MiB rings); counted, 2048 MiB
- * remain, the per-rank path would refuse a rank, and the cache pays for the common ring. A
- * four-rank DeepSeek-V4.1-Flash hit this: rank 0 got its ring and ranks 1-3 none. */
-TEST(the_prefill_ring_prediction_counts_the_expert_slabs_spare_slots) {
-    VramFacts f = big_moe_facts();
-    f.lends = true;
-    f.kv_one = 64LL << 20;
-    f.expert_floor = 16LL << 30;
-    f.expert_layer_max = 2LL << 30;
-    VramFacts g = f;
-    g.arena -= 2LL << 20;
-    Config c = derive_config();
-    c.placement = "expert_tiered";
-    c.host_pool_mib = 27 * 1024;               /* 3 GiB a rank past the overflow, spare left out */
-    VramBudget free_spare = resolve_budget(c, { f, g });
-    CHECK(free_spare.stage_per_rank);
-    f.expert_spare = g.expert_spare = 2LL << 30;
-    Config cs = derive_config();
-    cs.placement = "expert_tiered";
-    cs.host_pool_mib = 27 * 1024;
-    VramBudget spare = resolve_budget(cs, { f, g });
-    CHECK(!spare.stage_per_rank);
-    CHECK(spare.stage > 0);
-    CHECK_EQ(spare.experts, spare.expert_floor);
-    CHECK(spare.report.find("out of the cache") != std::string::npos);
-}
-
 /* The same lending cache beside a rank that holds every expert on the card: that rank has no
  * overflow, so the pool has room for the other ranks' rings and they are sized per rank, out of
  * the experts, with the cache left whole. */
@@ -3317,6 +3288,67 @@ TEST(a_full_store_evicts_the_least_recently_used_snapshot_tip_or_not) {
     CHECK_EQ(f.pc.stats().ckpt_evictions, 2ll);
 }
 
+/* Issue #1506: clearing the cache while a checkpoint is pinned in handed_ or reserved_ must
+ * never allow that checkpoint to be resurrected once the prefix is republished. While pinned it
+ * remains held for the in-flight step, is invisible to lookup, and is retired as soon as the pin
+ * clears (begin_step or commit/abort). */
+TEST(reset_must_not_resurrect_a_handed_or_reserved_checkpoint) {
+    /* Handed checkpoint: drained vs mid-step reset. */
+    for (bool drained : { false, true }) {
+        Fixture f(/*with_linear=*/true, /*ckpt_slots=*/1);
+        PCBinding<PrefixCache> bind(&f.pc);
+        const auto a = tok_run(5151, 16 * 9);
+        publish(f, 1, a, 128);
+        const int32_t s = ckpt_at(f, 1, chain_of(a), 64);
+
+        f.pc.begin_step();
+        std::vector<std::vector<int32_t>> hit;
+        REQUIRE_EQ(f.pc.lookup(a, {}, &hit).checkpoint_slot, s);
+        if (drained) f.pc.begin_step();
+
+        const int64_t dropped = bind.reset();
+        CHECK_EQ(dropped, 8ll);
+        if (drained) {
+            CHECK(!f.kv.checkpoint_held(s));
+        } else {
+            /* Still pinned for the current step, but already doomed and invisible to lookup. */
+            CHECK(f.kv.checkpoint_held(s));
+        }
+
+        /* Even if republished before begin_step, a doomed checkpoint must never resurrect. */
+        f.pc.begin_step();
+        CHECK(!f.kv.checkpoint_held(s));
+        hit.clear();
+        CHECK_EQ(f.pc.lookup(a, {}, &hit).checkpoint_slot, -1);
+
+        publish(f, 2, a, 128);
+        hit.clear();
+        CHECK_EQ(f.pc.lookup(a, {}, &hit).checkpoint_slot, -1);
+    }
+
+    /* Reserved checkpoint: clear() while save is in flight retires it on commit_checkpoint(). */
+    {
+        Fixture f(/*with_linear=*/true, /*ckpt_slots=*/2);
+        const auto a = tok_run(5252, 16 * 9);
+        publish(f, 1, a, 128);
+        const auto ch = chain_of(a);
+        f.pc.begin_step();
+        int32_t s = -1;
+        CHECK_OK(f.pc.reserve_checkpoint(1, 64, ch[3], &s));
+        REQUIRE(s >= 0);
+
+        f.pc.clear();
+        CHECK(f.kv.checkpoint_held(s));
+
+        f.pc.commit_checkpoint(ch[3]);
+        CHECK(!f.kv.checkpoint_held(s));
+
+        publish(f, 2, a, 128);
+        std::vector<std::vector<int32_t>> hit;
+        CHECK_EQ(f.pc.lookup(a, {}, &hit).checkpoint_slot, -1);
+    }
+}
+
 TEST(a_snapshot_handed_out_this_step_is_not_evicted) {
     Fixture f(/*with_linear=*/true, /*ckpt_slots=*/1);
     const auto a = tok_run(5151, 16 * 9);
@@ -3443,6 +3475,75 @@ TEST(a_reservation_this_step_is_not_evicted) {
     f.pc.begin_step();
     CHECK_OK(f.pc.reserve_checkpoint(2, 64, other, &s2));
     CHECK_EQ(s2, s1);
+}
+
+TEST(queued_checkpoint_preference_is_lazy_soft_and_scoped_to_one_reservation) {
+    for (int mode : { 0, 1, 2 }) {
+        Fixture f(/*with_linear=*/true, /*ckpt_slots=*/2);
+        const auto a = tok_run(701, 144);
+        const auto b = tok_run(702, 144);
+        publish(f, 1, a, 128);
+        publish(f, 2, b, 128);
+        const auto ha = chain_of(a), hb = chain_of(b);
+        const int32_t first = ckpt_at(f, 1, ha, 64);
+        int calls = 0;
+        PrefixCache::QueueProbe probe = [&](std::unordered_set<int32_t>& slots) {
+            ++calls;
+            if (mode) slots.insert(f.pc.probe_hit(a, {}).checkpoint_slot);
+            if (mode == 2) slots.insert(f.pc.probe_hit(b, {}).checkpoint_slot);
+        };
+        int32_t second = -1;
+        CHECK_OK(f.pc.reserve_checkpoint(2, 64, hb[3], &second, probe));
+        CHECK_EQ(calls, 0);
+        f.pc.commit_checkpoint(hb[3]);
+        f.pc.begin_step();
+        int32_t next = -1;
+        CHECK_OK(f.pc.reserve_checkpoint(3, 128, ha[7], &next, probe));
+        CHECK_EQ(calls, 1);
+        /* No preference or both wanted falls back to LRU. A probe never pins. */
+        CHECK_EQ(next, mode == 1 ? second : first);
+        f.pc.commit_checkpoint(ha[7]);
+        f.pc.begin_step();
+        CHECK_OK(f.pc.reserve_checkpoint(4, 128, hb[7], &next));
+        CHECK_EQ(next, mode == 1 ? first : second);
+        CHECK_EQ(calls, 1);
+    }
+}
+
+TEST(queued_checkpoint_preference_never_displaces_a_pinned_snapshot) {
+    Fixture f(/*with_linear=*/true, /*ckpt_slots=*/2);
+    const auto a = chain_of(tok_run(704, 144));
+    const auto b = chain_of(tok_run(705, 144));
+    const int32_t pinned = ckpt_at(f, 1, a, 64);
+    const int32_t wanted = ckpt_at(f, 2, b, 64);
+    f.pc.begin_step();
+    REQUIRE(f.ck.mem_arena()->pin(pinned));
+    int32_t next = -1;
+    CHECK_OK(f.pc.reserve_checkpoint(3, 128, a[7], &next,
+        [&](std::unordered_set<int32_t>& slots) { slots.insert(wanted); }));
+    CHECK_EQ(next, wanted);
+    CHECK(f.kv.checkpoint_pinned(pinned));
+    f.ck.mem_arena()->unpin(pinned);
+}
+
+TEST(queued_checkpoint_fallback_cannot_take_a_handed_or_reserved_slot) {
+    Fixture f(/*with_linear=*/true, /*ckpt_slots=*/2);
+    const auto a = tok_run(703, 144);
+    publish(f, 1, a, 128);
+    const auto hs = chain_of(a);
+    const auto s = ckpt_at(f, 1, hs, 64);
+    f.pc.begin_step();
+    std::vector<std::vector<int32_t>> blocks;
+    REQUIRE_EQ(f.pc.lookup(a, {}, &blocks).checkpoint_slot, s);
+    int32_t pending = -1, other = -1;
+    CHECK_OK(f.pc.reserve_checkpoint(2, 128, hs[7], &pending));
+    CHECK_EQ(f.pc.reserve_checkpoint(3, 96, hs[5], &other,
+        [&](std::unordered_set<int32_t>& slots) { slots.insert(s); slots.insert(pending); }),
+        RAD_E_FULL);
+    CHECK_EQ(f.pc.stats().ckpt_evictions, 0ll);
+    f.pc.abort_checkpoint(hs[7]);
+    CHECK_OK(f.pc.reserve_checkpoint(3, 96, hs[5], &other));
+    CHECK_EQ(other, pending);
 }
 
 TEST(a_dead_sessions_tip_is_evictable_so_the_slot_pool_cannot_wedge) {
@@ -5935,6 +6036,7 @@ struct TransferCase {
     /* The key cache at 8-token blocks: an entry is one attention block and two key blocks, and
      * the slot, the staging entry and the jobs all go by the entry's blocks. */
     bool mixed = false;
+    bool empty_follower = false;
 };
 static void run_transfer(const TransferCase& tc) {
     const int world = tc.world;
@@ -5957,8 +6059,22 @@ static void run_transfer(const TransferCase& tc) {
         /* The zero group is the one not replicated: attention, or the key cache beside a
          * replicated attention group, which leaves that rank's own window empty. */
         if (zero_last && r == world - 1) groups[tc.replicated ? 2 : 1].zero = true;
+        if (tc.empty_follower && r == world - 1) groups[1].zero = groups[2].zero = true;
         if (tc.replicated) groups[1].replicated = true;
         if (tc.mixed) groups[2].block_size = 8;
+        if (tc.empty_follower && r == world - 1) {
+            // Mirror configure_kv: an empty follower inherits the leader's
+            // block count before it carves its logical tables.
+            auto& follower = *fx.back();
+            const auto* lead = fx.front()->kv.plan(1);
+            REQUIRE(lead != nullptr);
+            REQUIRE_EQ(configure_pools(follower.pools, follower.cfg), RAD_OK);
+            REQUIRE_EQ(follower.kv.plan_groups(groups, follower.cfg), RAD_OK);
+            follower.kv.cap_paged_tokens(lead->n_blocks * lead->block_size);
+            REQUIRE_EQ(follower.kv.carve(follower.pools.kv()), RAD_OK);
+            REQUIRE_EQ(follower.pc.configure(follower.cfg, &follower.kv, follower.cfg.checkpoint_interval), RAD_OK);
+            continue;
+        }
         REQUIRE_EQ(fx.back()->build_groups(groups), RAD_OK);
     }
     Fixture& f = *fx[0];
@@ -6008,6 +6124,28 @@ static void run_transfer(const TransferCase& tc) {
                                        /*max_copy=*/64, /*max_chain=*/64, /*leader=*/r == 0,
                                        /*device=*/0, /*slot_off=*/win_off[(size_t)r],
                                        /*shared=*/nullptr), RAD_OK);
+    }
+
+    RadStream shared = nullptr;
+    if (tc.empty_follower) {
+        REQUIRE_EQ(rad_stream_create(&shared, 0), RAD_OK);
+        REQUIRE(!x.front()->borrow_transfer_stream(compute.front(), compute.front(), nullptr));
+        REQUIRE(!x.front()->borrow_transfer_stream(shared, compute.front(), shared));
+        REQUIRE(x.front()->borrow_transfer_stream(shared, compute.front(), nullptr));
+        REQUIRE(!x.front()->borrow_transfer_stream(shared, compute.front(), nullptr));
+        REQUIRE(!x.back()->borrow_transfer_stream(shared, compute.back(), nullptr));
+        REQUIRE(x.back()->enabled());
+        CHECK_EQ(L.own_bytes.back(), 0);
+        CHECK_EQ(x.back()->copy_state(), 1);
+        std::vector<TierJob> partial(3);
+        partial[0].blocks.resize(cg.size(), 1);
+        partial[2].blocks.resize(cg.size(), 2);
+        std::vector<char> ok;
+        CHECK_OK(x.back()->issue_restore(partial, compute.back(), &ok));
+        CHECK((ok == std::vector<char>{1, 0, 0}));
+        TierExec leader;
+        CHECK_EQ(leader.configure(&reg, &fx.back()->kv, &t, cg, 3, 64, 64, true, 0, 0, nullptr),
+                 RAD_E_UNSUPPORTED);
     }
 
     /* Skew the groups' block ids: they allocate in step, so an index row read for the wrong group
@@ -6095,9 +6233,25 @@ static void run_transfer(const TransferCase& tc) {
     for (const BlockHash& k : keys) CHECK(t.droppable(k));
 
     for (auto& xp : x) xp->close();
+    if (shared) {
+        CHECK_OK(rad_stream_sync(shared));
+        rad_stream_destroy(shared);
+    }
     for (RadStream s : compute) rad_stream_destroy(s);
     f.pc.set_tiers(nullptr);
     unsetenv("RADIANCE_DEBUG_TIER_VERIFY");
+}
+
+TEST(host_prefix_reuse_survives_a_follower_with_only_zero_groups) {
+    for (int world : {2, 3, 4, 6, 8}) {
+        TransferCase tc;
+        tc.world = world;
+        tc.empty_follower = true;
+        tc.mixed = true;
+        run_transfer(tc);
+        tc.fragment = true;
+        run_transfer(tc);
+    }
 }
 
 TEST(a_conversation_restored_from_host_is_byte_identical_in_new_blocks) {
@@ -7485,6 +7639,7 @@ TEST(a_staged_checkpoint_stores_what_a_direct_one_does) {
         REQUIRE_EQ(f.build_groups(hybrid_conv_groups()), RAD_OK);
         REQUIRE(f.kv.ckpt_stage() != nullptr);
         CHECK_EQ(f.kv.ckpt_stage_bytes(), f.kv.checkpoint_live_bytes());
+        CHECK_EQ(f.kv.ckpt_stage_slots(), 1ll);
         CHECK_OK(f.kv.add_sequence(1));
         CHECK_OK(f.kv.ensure(1, 16));
         const std::vector<int32_t> a = slots_of(f.kv, 1);
@@ -7506,6 +7661,64 @@ TEST(a_staged_checkpoint_stores_what_a_direct_one_does) {
         CHECK_EQ(std::memcmp(f.kv.checkpoint_ptr(direct), f.kv.checkpoint_ptr(staged), nb), 0);
         rad_stream_destroy(st);
     }
+}
+
+/* Several checkpoints inside one chunk (--checkpoint-inside, Config::ckpt_inside_count): the stage
+ * holds one snapshot each, a snapshot's bytes apart rounded to the alignment, and snapshot k goes
+ * to its host slot as a direct save of the same state would, byte for byte, without touching the
+ * others. */
+TEST(a_stage_for_checkpoints_inside_a_chunk_holds_one_snapshot_each) {
+    if (!host_backend_or_skip("the checkpoint stage")) return;
+    Fixture f;
+    f.cfg.checkpoint_slots = 8;
+    f.cfg.ckpt_inside_cuts = 8;
+    f.cfg.max_tok = 4 * f.cfg.checkpoint_interval;   /* four intervals a chunk: four snapshots */
+    REQUIRE_EQ(f.build_groups(hybrid_conv_groups()), RAD_OK);
+    REQUIRE(f.kv.ckpt_stage() != nullptr);
+    CHECK_EQ(f.kv.ckpt_stage_slots(), 4ll);
+    const int64_t one = f.kv.checkpoint_live_bytes();
+    CHECK(f.kv.ckpt_stage_slot_bytes() >= one);
+    CHECK_EQ(f.kv.ckpt_stage_bytes(), 3 * f.kv.ckpt_stage_slot_bytes() + one);
+    CHECK(f.kv.ckpt_stage(3) != nullptr);
+    CHECK(f.kv.ckpt_stage(4) == nullptr);
+    CHECK(f.kv.ckpt_stage(-1) == nullptr);
+    CHECK_OK(f.kv.add_sequence(1));
+    CHECK_OK(f.kv.ensure(1, 16));
+    const std::vector<int32_t> a = slots_of(f.kv, 1);
+    const size_t nb = (size_t)f.kv.checkpoint_bytes();
+    RadStream st = nullptr;
+    REQUIRE_EQ(rad_stream_create(&st, 0), RAD_OK);
+    /* Two states, as two cuts of one step leave them: each into its own snapshot. */
+    int32_t direct[2] = { -1, -1 }, staged[2] = { -1, -1 };
+    for (int k = 0; k < 2; ++k) {
+        fill_states(f.kv, k);
+        REQUIRE_EQ(f.kv.alloc_checkpoint(&direct[k]), RAD_OK);
+        REQUIRE_EQ(f.kv.alloc_checkpoint(&staged[k]), RAD_OK);
+        std::memset(f.kv.checkpoint_ptr(direct[k]), 0xA5, nb);
+        std::memset(f.kv.checkpoint_ptr(staged[k]), 0x5A, nb);
+        CHECK_OK(f.kv.checkpoint_save(a.data(), (int)a.size(), direct[k], st));
+        CHECK_OK(f.kv.checkpoint_stage_rest(a.data(), (int)a.size(), st,
+                                            [](size_t, int64_t) { return false; }, k));
+        CHECK_OK(rad_stream_sync(st));
+    }
+    /* Out of order, after both: snapshot 1 did not overwrite snapshot 0. */
+    CHECK_OK(f.kv.checkpoint_stage_out(staged[1], st, 1));
+    CHECK_OK(f.kv.checkpoint_stage_out(staged[0], st, 0));
+    CHECK_OK(rad_stream_sync(st));
+    for (int k = 0; k < 2; ++k)
+        CHECK_EQ(std::memcmp(f.kv.checkpoint_ptr(direct[k]), f.kv.checkpoint_ptr(staged[k]), nb), 0);
+    CHECK(std::memcmp(f.kv.checkpoint_ptr(staged[0]), f.kv.checkpoint_ptr(staged[1]), nb) != 0);
+    /* Past the stage: refused, not written. */
+    CHECK(f.kv.checkpoint_stage_out(staged[0], st, 4) < 0);
+    rad_stream_destroy(st);
+
+    /* Off, the stage stays the single snapshot of a spanned tail, or none. */
+    Fixture g;
+    g.cfg.checkpoint_slots = 8;
+    g.cfg.max_tok = 4 * g.cfg.checkpoint_interval;
+    REQUIRE_EQ(g.build_groups(hybrid_conv_groups()), RAD_OK);
+    CHECK(g.kv.ckpt_stage() == nullptr);
+    CHECK_EQ(g.kv.ckpt_stage_slots(), 0ll);
 }
 
 /* A model with a sliding window and no linear state snapshots the window behind a checkpoint:

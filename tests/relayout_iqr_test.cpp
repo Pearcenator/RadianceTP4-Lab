@@ -28,13 +28,6 @@ extern "C" int r4d_rad_relayout_iqr(const RadParam*, int, int, const RadEncoding
                                     const RadTensor*, int, void*, int64_t);
 extern "C" int r4d_rad_unrelayout_iqr(const RadParam*, int, int, const RadEncoding*, const int*,
                                       const void*, int64_t, const RadTensor*, int);
-/* the grouped MoE row's hooks: the only ones that answer the 1-bit form (rad_gpu_iqr.h) */
-extern "C" int r4d_rad_layout_moe_iqr(const RadParam*, int, int, const RadEncoding*, const int*,
-                                      const RadTensor*, int, RadLayout*);
-extern "C" int r4d_rad_relayout_moe_iqr(const RadParam*, int, int, const RadEncoding*, const int*,
-                                        const RadTensor*, int, void*, int64_t);
-extern "C" int r4d_rad_unrelayout_moe_iqr(const RadParam*, int, int, const RadEncoding*, const int*,
-                                          const void*, int64_t, const RadTensor*, int);
 
 namespace {
 
@@ -226,20 +219,18 @@ std::vector<RadParam> params(int64_t N, int64_t K, bool rot) {
     return { pint("N", N), pint("K", K), pint("group", 128), pstr("dtype", rot ? "i8a8h" : "i8a8") };
 }
 
-/* Relayout, reference and inverse of one form at one size. The 1-bit form is built for the MoE
- * row alone, so its weight goes through that row's hooks (a dense row refuses it, below). */
+/* Relayout, reference and inverse of one form at one size. */
 void check_form(const Case& c, int64_t N, int64_t K) {
     W w = make(c, N, K);
     Sel s = select(w, c);
     const std::vector<RadParam> lp = params(N, K, c.rot);
-    const bool moe = c.B == 1 && c.kind == kTrellisMad;
     RadLayout L;
     std::memset(&L, 0, sizeof L);
-    REQUIRE_EQ((moe ? r4d_rad_layout_moe_iqr : r4d_rad_layout_iqr)(lp.data(), (int)lp.size(), 2,
-                   &w.enc, s.sel.data(), s.t.data(), (int)s.t.size(), &L), RAD_OK);
+    REQUIRE_EQ(r4d_rad_layout_iqr(lp.data(), (int)lp.size(), 2, &w.enc, s.sel.data(), s.t.data(),
+                                  (int)s.t.size(), &L), RAD_OK);
     std::vector<uint8_t> got((size_t)L.bytes, 0xA5);
-    REQUIRE_EQ((moe ? r4d_rad_relayout_moe_iqr : r4d_rad_relayout_iqr)(lp.data(), (int)lp.size(), 2,
-                   &w.enc, s.sel.data(), s.t.data(), (int)s.t.size(), got.data(), L.bytes), RAD_OK);
+    REQUIRE_EQ(r4d_rad_relayout_iqr(lp.data(), (int)lp.size(), 2, &w.enc, s.sel.data(), s.t.data(),
+                                    (int)s.t.size(), got.data(), L.bytes), RAD_OK);
     const std::vector<uint8_t> want = reference(w, c, N, K, L.bytes);
     size_t first = got.size();
     for (size_t i = 0; i < got.size(); ++i)
@@ -253,9 +244,8 @@ void check_form(const Case& c, int64_t N, int64_t K) {
     W back = w;
     for (auto& p : back.data) std::fill(p.begin(), p.end(), (uint8_t)0x5A);
     Sel sb = select(back, c);
-    REQUIRE_EQ((moe ? r4d_rad_unrelayout_moe_iqr : r4d_rad_unrelayout_iqr)(lp.data(), (int)lp.size(),
-                   2, &back.enc, sb.sel.data(), got.data(), L.bytes, sb.t.data(),
-                   (int)sb.t.size()), RAD_OK);
+    REQUIRE_EQ(r4d_rad_unrelayout_iqr(lp.data(), (int)lp.size(), 2, &back.enc, sb.sel.data(),
+                                      got.data(), L.bytes, sb.t.data(), (int)sb.t.size()), RAD_OK);
     for (size_t i = 0; i < s.sel.size(); ++i) {
         const bool same = back.data[(size_t)s.sel[i]] == w.data[(size_t)s.sel[i]];
         if (!same)
@@ -282,54 +272,6 @@ const Case kForms[] = {
 
 TEST(iqr_relayout_every_form_matches_the_header_and_inverts) {
     for (const Case& c : kForms) check_form(c, 512, 384);
-    check_form({ kTrellisMad, 1, 1, 15, true, 1024 }, 1024, 384);
-}
-
-/* The 1-bit form is built for the grouped MoE row alone: its tables' weight and scale operands are
- * answered, at every class's operand (class 1 at 6 / 7 under N_odd and K_odd); every dense hook,
- * and the dense rows' scale operand, refuse it, as they did before the form existed. */
-TEST(iqr_one_bit_form_is_answered_by_the_moe_hooks_alone) {
-    const Case c{ kTrellisMad, 1, 1, 15, true, 512 };
-    const int64_t N = 512, K = 384;
-    W w = make(c, N, K);
-    Sel s = select(w, c);
-    const std::vector<RadParam> lp = params(N, K, true);
-    RadLayout L;
-    std::memset(&L, 0, sizeof L);
-    CHECK_EQ(r4d_rad_layout_iqr(lp.data(), (int)lp.size(), 2, &w.enc, s.sel.data(), s.t.data(),
-                                (int)s.t.size(), &L), RAD_E_DTYPE);
-    CHECK_EQ(r4d_rad_layout_moe_iqr(lp.data(), (int)lp.size(), 2, &w.enc, s.sel.data(), s.t.data(),
-                                    (int)s.t.size(), &L), RAD_OK);
-    std::vector<uint8_t> bytes((size_t)L.bytes, 0);
-    CHECK_EQ(r4d_rad_relayout_iqr(lp.data(), (int)lp.size(), 2, &w.enc, s.sel.data(), s.t.data(),
-                                  (int)s.t.size(), bytes.data(), L.bytes), RAD_E_DTYPE);
-    CHECK_EQ(r4d_rad_unrelayout_iqr(lp.data(), (int)lp.size(), 2, &w.enc, s.sel.data(), bytes.data(),
-                                    L.bytes, s.t.data(), (int)s.t.size()), RAD_E_DTYPE);
-    /* the scale operand: the scale planes are their own selection */
-    std::vector<int> ss = { w.find("scale"), w.find("scale.col") };
-    std::vector<RadTensor> st = { w.t(ss[0]), w.t(ss[1]) };
-    CHECK_EQ(r4d_rad_layout_iqr(lp.data(), (int)lp.size(), 3, &w.enc, ss.data(), st.data(), 2, &L),
-             RAD_E_DTYPE);
-    CHECK_EQ(r4d_rad_layout_moe_iqr(lp.data(), (int)lp.size(), 3, &w.enc, ss.data(), st.data(), 2, &L),
-             RAD_OK);
-    /* class 1 of the op: operands 6 / 7 at the class's N and K */
-    std::vector<RadParam> lq = lp;
-    lq[0] = pint("N", 16);
-    lq[1] = pint("K", 128);
-    lq.push_back(pint("N_odd", N));
-    lq.push_back(pint("K_odd", K));
-    CHECK_EQ(r4d_rad_layout_moe_iqr(lq.data(), (int)lq.size(), 6, &w.enc, s.sel.data(), s.t.data(),
-                                    (int)s.t.size(), &L), RAD_OK);
-    CHECK_EQ(r4d_rad_layout_moe_iqr(lq.data(), (int)lq.size(), 7, &w.enc, ss.data(), st.data(), 2, &L),
-             RAD_OK);
-    /* a form the dense rows are built for is still answered by both */
-    const Case d{ kTrellisMad, 2, 1, 16, true };
-    W wd = make(d, N, K);
-    Sel sd = select(wd, d);
-    CHECK_EQ(r4d_rad_layout_iqr(lp.data(), (int)lp.size(), 2, &wd.enc, sd.sel.data(), sd.t.data(),
-                                (int)sd.t.size(), &L), RAD_OK);
-    CHECK_EQ(r4d_rad_layout_moe_iqr(lp.data(), (int)lp.size(), 2, &wd.enc, sd.sel.data(), sd.t.data(),
-                                    (int)sd.t.size(), &L), RAD_OK);
 }
 
 TEST(iqr_moe_fused_gate_preserves_the_continuous_trellis) {
@@ -359,11 +301,9 @@ TEST(iqr_moe_low_rate_packed_map_scope) {
     using r4d_iqr::ds41_projection;
     using r4d_iqr::low_pack_form;
     using r4d_iqr::low_pack_shape;
-    /* Only 1-bit L=15 uses the gated 8-tile low-rate path; 2-bit L=15/16 keeps v2.11.0's full
-     * 8/10-tile packed map across all prefill sizes. */
     CHECK(low_pack_form(1, 15));
-    CHECK(!low_pack_form(2, 15));
-    CHECK(!low_pack_form(2, 16));
+    CHECK(low_pack_form(2, 15));
+    CHECK(low_pack_form(2, 16));
     CHECK(!low_pack_form(1, 16));
     CHECK(!low_pack_form(3, 16));
     CHECK(low_pack_shape(4608, 5120, 2, 24, 6, 6 * 4096));
@@ -469,7 +409,6 @@ TEST(moew4_permute_matches_at_every_cpu_level) {
 TEST(iqr_relayout_threaded_weight_matches_the_header) {
     check_form({ kTrellisMad, 4, 1, 16, true }, 4096, 16384);
     check_form({ kTrellisMad, 3, 1, 16, true }, 4096, 16384);
-    check_form({ kTrellisMad, 1, 1, 15, true, 512 }, 4096, 16384);
 }
 
 /* A code no entry answers, or one standing for -128, refuses the weight. */

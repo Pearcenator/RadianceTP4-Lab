@@ -19,7 +19,7 @@
 # depending on core/build/'s builder. With the archive linked, a new ABI call missing from the fake
 # would pull in rad_builder.cpp.o and collide on every rad_decl_* symbol; without it the error is a
 # single undefined reference.
-set(RAD_TESTS_NO_CORE qwen3vl_arch_test minimaxh3_limits_test ltx2_vocoder_names_test wan_arch_test wan_vae_test wan_denoiser_test wan_conditioning_test arch_test bailing_hybrid_arch_test breeze_arch_test voxcpm2_arch_test fishomni_arch_test flint_arch_test glm5next_test deepseek41_test ds41_enc_class_test ernie55_test ernie55_ffn_test ernie55_attn_test ernie55_dspark_test museglimmer_test nemotron35_test spark25_arch_test laguna_arch_test relicy2k_test nemotronh_test qwen25_vit_test zimage_arch_test seedvr2_test flashvsr_arch_test moe_calib_rows_test mistrallarge5_moe_test mistrallarge5_sdsa_test mistrallarge5_test mistrallarge5_vision_test)
+set(RAD_TESTS_NO_CORE qwen3vl_arch_test minimaxh3_limits_test ltx2_vocoder_names_test wan_arch_test wan_vae_test wan_denoiser_test wan_conditioning_test arch_test bailing_hybrid_arch_test breeze_arch_test voxcpm2_arch_test fishomni_arch_test flint_arch_test glm5next_test deepseek41_test ernie55_test ernie55_ffn_test ernie55_attn_test ernie55_dspark_test museglimmer_test nemotron35_test spark25_arch_test laguna_arch_test relicy2k_test nemotronh_test qwen25_vit_test zimage_arch_test mossimage_arch_test seedvr2_test flashvsr_arch_test kandinskyimagesr_arch_test moe_calib_rows_test mistrallarge5_moe_test mistrallarge5_sdsa_test mistrallarge5_test mistrallarge5_vision_test)
 
 # Pure header-only / standalone host tests grouped into rad_suite_standalone (zero rad_core link).
 set(RAD_SUITE_STANDALONE_TESTS
@@ -48,9 +48,9 @@ set(RAD_SUITE_TEXT_TESTS
     precompiled_test readout_test spark25_chat_test text_split_test text_test tokenizer_regex_test
     trigger_test wire_test)
 set(RAD_SUITE_FORMAT_TESTS
-    checkpoint_test encoding_test format_test gen_config_test gen_lora_test hf_model_test
-    lora_ops_test lora_test quant_algo_test quant_ggml_test quant_m2xfp_test quant_test
-    radfile_keep_test recipe_test torch_zip_test)
+    checkpoint_test encoding_test format_test gen_config_test gen_lora_test ggml_dequant_test
+    hf_model_test lora_ops_test lora_test quant_algo_test quant_ggml_test quant_m2xfp_test
+    quant_test radfile_keep_test recipe_test torch_zip_test)
 set(RAD_SUITE_MISC_TESTS
     clef_test history_test hsdecide_test inkling2_vision_test kandinsky6sr_test laya_test mica_test
     mm_test mtp_couple_plan_test projection_test seedvr2_parity_test spechub_accept_test
@@ -73,10 +73,6 @@ set(RAD_SUITE_GBNF_TESTS
     sample_test gbnf_test)
 set(RAD_SUITE_R4D_HOST_TESTS
     relayout_parity_test relayout_iqr_test)
-
-# The expert slab's standing reserve flags (--place-shadow-slots, --place-turnover-floor); its own
-# file so tests/place_test.cpp, which other open branches edit, stays untouched.
-list(APPEND RAD_SUITE_CORE_TESTS place_reserve_test)
 
 set(RAD_GROUPED_TESTS
     ${RAD_SUITE_CORE_TESTS} ${RAD_SUITE_TEXT_TESTS} ${RAD_SUITE_FORMAT_TESTS}
@@ -253,8 +249,6 @@ set(RAD_TEST_CPU_BUDGET_arch_test 15)  # every plugin's graph declared; ~10.8 s 
 set(RAD_TEST_CPU_BUDGET_device_test 50)  # the host fallback stubs rad::aql::chains, so this binary links at all and its 83 cases run: the disk-tier park and refill cases are 7 s and 3 s of that, and 40-46 s of CPU is what main and this branch both measure here
 set(RAD_TEST_CPU_BUDGET_glm5next_test 20)  # GLM-5.3-Flash's graphs and op schemas: ~4.8 s built by GCC 16, ~10.1 s by GCC 14 (the image's Ubuntu)
 set(RAD_TEST_CPU_BUDGET_declare_matrix_test 40)  # full 3-backend (libr4d/libr3d/libhalo) declare matrix across 60 cases (~20.3 s CPU under GCC 14)
-set(RAD_TEST_CPU_BUDGET_ds41_u1_trellis_test 120)  # host trellis decode of both 4608x5120 and 5120x2304 experts through libavx and libref (4 threads, ~5e8 bit reads a shape)
-set(RAD_TEST_CPU_BUDGET_ds41_enc_class_test 30)
 
 # Binaries whose OpenMP team is busy for most of their run, so a parallel ctest counts them as a
 # team's worth of slots rather than one.
@@ -353,9 +347,7 @@ rad_add_test_suite(rad_suite_core
   EXTRA_SRCS ${CMAKE_CURRENT_SOURCE_DIR}/abi_c_test.c
   EXTRA_INCS ${CMAKE_SOURCE_DIR}/plugin/spechub)
 set_source_files_properties(${CMAKE_CURRENT_SOURCE_DIR}/abi_c_test.c PROPERTIES
-  COMPILE_OPTIONS "-std=c11;-pedantic-errors;-Wall;-Wextra;-ffp-contract=off")
-set_source_files_properties(${CMAKE_CURRENT_SOURCE_DIR}/abi_layout_test.cpp PROPERTIES
-  COMPILE_OPTIONS "-ffp-contract=off")
+  COMPILE_OPTIONS "-std=c11;-pedantic-errors;-Wall;-Wextra")
 rad_add_test_suite(rad_suite_text   TESTS ${RAD_SUITE_TEXT_TESTS})
 rad_add_test_suite(rad_suite_format TESTS ${RAD_SUITE_FORMAT_TESTS} EXTRA_INCS ${CMAKE_SOURCE_DIR}/libquant)
 rad_add_test_suite(rad_suite_misc   TESTS ${RAD_SUITE_MISC_TESTS})
@@ -411,7 +403,7 @@ if(NOT RAD_HIP_FOUND)
   list(FILTER RAD_TESTS EXCLUDE REGEX "/(dspark|attn_rel|vsa|gdp|sdsa)_device_test\\.cpp$")
 endif()
 # A card test takes a plugin's path and is registered below, on the card only.
-list(FILTER RAD_TESTS EXCLUDE REGEX "/(sconv|cdna_lora|cdna_w4a8|cdna_moe_iqr|l2clip|posemb|r3d_iqr|r3dh_iqr_head|r2d_tile|v20_attn_dense|v20_iqr_prefill|v20_gemm_bias_bf16|v20_group256|v20_moe|v20_fp8|v20_mxfp4|r4d_ds41_pf_small)_device_test\\.cpp$")
+list(FILTER RAD_TESTS EXCLUDE REGEX "/(sconv|cdna_lora|cdna_w4a8|cdna_moe_iqr|cdna_ink_fused|l2clip|posemb|r3d_iqr|r3dh_iqr_head|r2d_tile|r2d_moe|v20_attn_dense|v20_iqr_prefill|v20_gemm_bias_bf16|v20_group256|v20_moe|v20_fp8|v20_mxfp4|r4d_ds41_pf_small)_device_test\\.cpp$")
 # CMake initializes HIP_ARCHITECTURES from CMAKE_HIP_ARCHITECTURES even on host-only targets when
 # HIP is enabled; query spechub's own compile definition so non-gfx11/gfx12 builds stay host-only.
 set(_spechub_with_device OFF)
@@ -620,6 +612,17 @@ foreach(t ${RAD_TESTS})
         TIMEOUT ${RAD_TEST_TIMEOUT}
         ENVIRONMENT "${RAD_TEST_CARD_ENV}")
     endif()
+    # The same test over libr3d's rows of these ops, on gfx110x.
+    if(RAD_HIP_FOUND AND TARGET libr3d AND TARGET libref AND TARGET libgeneric)
+      add_dependencies(${n} libr3d libref libgeneric)
+      add_test(NAME ${n}_r3d COMMAND ${n} ${RAD_PLUGIN_OUT}/kernels/libr3d.so
+                                     ${RAD_PLUGIN_OUT}/kernels/libref.so)
+      set_tests_properties(${n}_r3d PROPERTIES
+        LABELS gpu
+        SKIP_RETURN_CODE 77
+        TIMEOUT ${RAD_TEST_TIMEOUT}
+        ENVIRONMENT "${RAD_TEST_CARD_ENV}")
+    endif()
   elseif(n STREQUAL "sdsa_device_test")
     # NemoChonk's sparse attention rows (mqa_attn_sparse, kv_store_fp8ds, dsa_quant and the indexer
     # at 4 heads, top 2048) against libref on the card (tests/sdsa_device_test.cpp); `--perf`
@@ -629,6 +632,17 @@ foreach(t ${RAD_TESTS})
       add_test(NAME ${n} COMMAND ${n} ${RAD_PLUGIN_OUT}/kernels/libr4d.so
                                  ${RAD_PLUGIN_OUT}/kernels/libref.so)
       set_tests_properties(${n} PROPERTIES
+        LABELS gpu
+        SKIP_RETURN_CODE 77
+        TIMEOUT ${RAD_TEST_TIMEOUT}
+        ENVIRONMENT "${RAD_TEST_CARD_ENV}")
+    endif()
+    # The same test over libr3d's rows of these ops, on gfx110x.
+    if(RAD_HIP_FOUND AND TARGET libr3d AND TARGET libref)
+      add_dependencies(${n} libr3d libref)
+      add_test(NAME ${n}_r3d COMMAND ${n} ${RAD_PLUGIN_OUT}/kernels/libr3d.so
+                                     ${RAD_PLUGIN_OUT}/kernels/libref.so)
+      set_tests_properties(${n}_r3d PROPERTIES
         LABELS gpu
         SKIP_RETURN_CODE 77
         TIMEOUT ${RAD_TEST_TIMEOUT}
@@ -762,6 +776,19 @@ if(TARGET libr2d)
   add_test(NAME r2d_tile_device_test_card COMMAND r2d_tile_device_test ${RAD_PLUGIN_OUT}/kernels/libr2d.so)
   set_tests_properties(r2d_tile_device_test_card PROPERTIES LABELS gpu RESOURCE_LOCK card
     SKIP_RETURN_CODE 77 TIMEOUT ${RAD_TEST_TIMEOUT} ENVIRONMENT "${RAD_TEST_CARD_ENV}")
+
+  add_executable(r2d_moe_device_test r2d_moe_device_test.cpp)
+  set_target_properties(r2d_moe_device_test PROPERTIES RUNTIME_OUTPUT_DIRECTORY ${CMAKE_BINARY_DIR}/tests)
+  target_link_libraries(r2d_moe_device_test PRIVATE radiance::abi ${RAD_HIP_RUNTIME} ${CMAKE_DL_LIBS})
+  if(TARGET rad_test_lq_ggml)
+    target_link_libraries(r2d_moe_device_test PRIVATE rad_test_lq_ggml)
+    target_compile_definitions(r2d_moe_device_test PRIVATE R2D_TEST_HAVE_GGML=1)
+  endif()
+  target_compile_options(r2d_moe_device_test PRIVATE -ffp-contract=off)
+  add_dependencies(r2d_moe_device_test libr2d libref)
+  add_test(NAME r2d_moe_device_test_card COMMAND r2d_moe_device_test ${RAD_PLUGIN_OUT}/kernels/libr2d.so ${RAD_PLUGIN_OUT}/kernels/libref.so)
+  set_tests_properties(r2d_moe_device_test_card PROPERTIES LABELS gpu RESOURCE_LOCK card
+    SKIP_RETURN_CODE 77 TIMEOUT ${RAD_TEST_TIMEOUT} ENVIRONMENT "${RAD_TEST_CARD_ENV}")
 endif()
 
 # swiglu_clamped / swiglu_step past 65535 rows (a 16K-token DeepSeek-V4.1 step's routed product is
@@ -883,6 +910,12 @@ if(RAD_HIP_FOUND)
         ENVIRONMENT "${RAD_TEST_CARD_ENV}")
     endif()
   endforeach()
+  # The card's TCQ is checked byte for byte against the host's, and the host's trellis search (up to
+  # 2^16 states a step, 23 cases) is most of the time: 324 s on a Threadripper 3960X. It scales
+  # with the host CPU rather than the card, so it gets its own limit.
+  if(TEST quant_tcq_gpu_test_card AND NOT (RAD_ASAN OR RAD_TSAN OR CMAKE_BUILD_TYPE STREQUAL "Debug"))
+    set_tests_properties(quant_tcq_gpu_test_card PROPERTIES TIMEOUT 900)
+  endif()
   add_test(NAME place_test_card COMMAND rad_suite_core --suite place_test -perf_)
   set_tests_properties(place_test_card PROPERTIES
     LABELS gpu
@@ -1132,6 +1165,17 @@ if(RAD_HIP_FOUND AND TARGET libcdna)
     SKIP_RETURN_CODE 77
     TIMEOUT ${RAD_TEST_TIMEOUT}
     ENVIRONMENT "${RAD_TEST_CARD_ENV}")
+  add_executable(cdna_ink_fused_device_test ${CMAKE_CURRENT_SOURCE_DIR}/cdna_ink_fused_device_test.cpp)
+  set_target_properties(cdna_ink_fused_device_test PROPERTIES RUNTIME_OUTPUT_DIRECTORY ${CMAKE_BINARY_DIR}/tests)
+  target_link_libraries(cdna_ink_fused_device_test PRIVATE radiance::abi ${RAD_HIP_RUNTIME} ${CMAKE_DL_LIBS})
+  add_dependencies(cdna_ink_fused_device_test libcdna)
+  add_test(NAME cdna_ink_fused_device_test_card
+           COMMAND cdna_ink_fused_device_test ${RAD_PLUGIN_OUT}/kernels/libcdna.so)
+  set_tests_properties(cdna_ink_fused_device_test_card PROPERTIES
+    LABELS gpu
+    SKIP_RETURN_CODE 77
+    TIMEOUT ${RAD_TEST_TIMEOUT}
+    ENVIRONMENT "${RAD_TEST_CARD_ENV}")
 endif()
 
 # ================================================================== the chained waits' scalar-cache flush
@@ -1142,10 +1186,17 @@ endif()
 # its acquire. No card needed; it recompiles the kernels (minutes), hence `slow`.
 find_package(Python3 QUIET COMPONENTS Interpreter)
 if(RAD_HIP_FOUND AND Python3_FOUND AND CMAKE_EXPORT_COMPILE_COMMANDS)
+  # It compiles J units at once: the host's cores, at most 24. The same figure is its PROCESSORS,
+  # so a parallel ctest counts those compiles (and runs it alone when -j is smaller).
+  cmake_host_system_information(RESULT rad_audit_j QUERY NUMBER_OF_LOGICAL_CORES)
+  if(NOT rad_audit_j OR rad_audit_j GREATER 24)
+    set(rad_audit_j 24)
+  endif()
   add_test(NAME chain_scalar_audit
            COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/chain_scalar_audit.py
                    ${CMAKE_BINARY_DIR} ${CMAKE_BINARY_DIR}/chain_scalar_audit --check)
-  set_tests_properties(chain_scalar_audit PROPERTIES LABELS "slow" TIMEOUT 1800)
+  set_tests_properties(chain_scalar_audit PROPERTIES LABELS "slow" TIMEOUT 1800
+                       PROCESSORS ${rad_audit_j} ENVIRONMENT "J=${rad_audit_j}")
 endif()
 
 # ================================================================== libhalo's interface parity
@@ -1327,8 +1378,6 @@ if(RAD_PYTHON3)
   set_tests_properties(vhead_test PROPERTIES LABELS "unit;fast" SKIP_RETURN_CODE 77 TIMEOUT ${RAD_TEST_TIMEOUT})
   add_test(NAME rad_export_test COMMAND ${RAD_PYTHON3} ${CMAKE_CURRENT_SOURCE_DIR}/rad_export_test.py)
   set_tests_properties(rad_export_test PROPERTIES LABELS "unit;fast" TIMEOUT ${RAD_TEST_TIMEOUT})
-  add_test(NAME radisa_pr_report_test COMMAND ${RAD_PYTHON3} ${CMAKE_CURRENT_SOURCE_DIR}/radisa_pr_report_test.py)
-  set_tests_properties(radisa_pr_report_test PROPERTIES LABELS "unit;fast" TIMEOUT ${RAD_TEST_TIMEOUT})
 endif()
 
 # ================================================================== the shipped plugins, out of tree

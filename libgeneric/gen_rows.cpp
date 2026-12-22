@@ -170,6 +170,7 @@ static const RadConstraint cAttnLocalRel[] = {
     C_IN("dtype", "bf16"), C_LE("left", 63), C_EQ("right", 0),
 };
 static const RadConstraint cAttnNa3d[] = { C_EQ("head_dim", 64), C_IN("dtype", "bf16 f32") };
+static const RadConstraint cAttnNa3d128[] = { C_EQ("head_dim", 128), C_IN("dtype", "bf16 f32") };
 static const RadConstraint cAttnUmt5[] = { C_IN("dtype", "bf16") };
 static const RadConstraint cBlockSelect[] = { C_LE("head_dim", 256) };
 static const RadConstraint cPoolRows[] = { C_IN("dtype", "bf16 f32") };
@@ -387,6 +388,13 @@ static const RadConstraint cRouterSigmoidGroup[] = { C_GE("M", 1),        C_LE("
                                                      C_GE("top_k", 1),    C_LE("top_k", 32),
                                                      C_GE("n_group", 1),  C_LE("n_group", 32),
                                                      C_IN("dtype", "f32") };
+static const RadConstraint cRouterSigmoidGroupScatter[] = {
+    C_GE("M", 1),        C_LE("M", 1024),
+    C_GE("n_expert", 1), C_LE("n_expert", 512),
+    C_GE("top_k", 1),    C_LE("top_k", 32),
+    C_GE("n_group", 1),  C_LE("n_group", 32),
+    C_IN("dtype", "f32")
+};
 static const RadConstraint cRouterSigmoidScatter[] = { C_GE("M", 1),        C_LE("M", 1024),
                                                        C_GE("n_expert", 1), C_LE("n_expert", 512),
                                                        C_GE("top_k", 1),    C_LE("top_k", 32),
@@ -963,6 +971,11 @@ ROW_DEV_NOTUNE("attn_na3d_h64", "attn_na3d", "attn",
     "head_dim 64, any window, row pitches honoured",
     "bf16 or f32 q / k / v / out, fp32 accumulate",
     GEN_PRIO_ONLY, cAttnNa3d, gen_rad_attn_na3d),
+ROW_DEV_NOTUNE("attn_na3d_h128", "attn_na3d", "attn",
+    "3-D neighborhood attention at head_dim 128: two threads per (query, head), tiled online softmax over the window",
+    "head_dim 128, any window, row pitches honoured",
+    "bf16 or f32 q / k / v / out, fp32 accumulate",
+    GEN_PRIO_ONLY, cAttnNa3d128, gen_rad_attn_na3d),
 ROW_DEV_NOTUNE("attn_block_select_f32", "attn_block_select", "attn",
     "FlashVSR's block selection: a workgroup a (query block, head) for the probabilities, then a radix select and the mask a workgroup a head",
     "head_dim <= 256, row pitches honoured",
@@ -2139,6 +2152,12 @@ ROW_DEV_NOTUNE("router_sigmoid_group_topk_f32", "router_sigmoid_group_topk", "mo
     "f32 logits, bias and weights; i32 ids",
     GEN_PRIO_ONLY, cRouterSigmoidGroup, gen_rad_router_sigmoid_group_topk, nullptr, nullptr, nullptr, gen_shape_router_sigmoid_group_topk),
 
+ROW_DEV_NOTUNE("router_sigmoid_group_topk_scatter_f32", "router_sigmoid_group_topk_scatter", "moe",
+    "group-limited sigmoid correction-bias routing, the stable counting sort and the ungated shared gate in one launch",
+    "experts <=512, groups <=32, top_k<=32, M*top_k<=1024",
+    "f32 logits, bias and weights; i32 ids, sorted slots, offsets and counts; bf16 gate",
+    GEN_PRIO_ONLY, cRouterSigmoidGroupScatter, gen_rad_router_sigmoid_group_topk_scatter, nullptr, nullptr, nullptr, gen_shape_router_sigmoid_group_topk_scatter, nullptr, gen_fuse_router_sigmoid_group_topk_scatter),
+
 ROW_DEV_NOTUNE("router_sigmoid_topk_f32", "router_sigmoid_topk", "moe",
     "sigmoid correction-bias routing",
     "single group, experts <=512, top_k<=32",
@@ -2550,6 +2569,7 @@ extern "C" int rad_kernel_chain(int i) {
         "rope_table_f32",
         "router_ernie_topk_f32",
         "router_ernie_topk_scatter_f32",
+        "router_sigmoid_group_topk_scatter_f32",
         "router_sigmoid_topk_f32",
         "router_sigmoid_topk_scatter_f32",
         "sigmoid_bf16",

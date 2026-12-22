@@ -36,7 +36,7 @@ models:
     kv-cache-dtype: bf16
     prefix-cache-mib: 0
     prefix-cache-ttl: 0
-    override-chat-template: /models/ernie-5.5-flash-iq8r-dspark-radiance/ernie55-chat-template.jinja
+    override-chat-template: /models/ernie55-u21/ernie55-chat-template.jinja
     num-speculative-tokens: 7
     deterministic: false
     temp: 1.0

@@ -624,8 +624,27 @@ struct FakePC : IPrefixCache {
         return ((pos / interval) + 1) * interval;
     }
     std::vector<int64_t> committed;
+    int64_t begin_step_calls = 0;
+    int64_t reset_calls = 0;
+    int64_t begin_steps_at_reset = -1;
+    void begin_step() override { ++begin_step_calls; }
+    int64_t reset() override {
+        ++reset_calls;
+        begin_steps_at_reset = begin_step_calls;
+        return 0;
+    }
     void commit_checkpoint(const Request&, int64_t pos) override { committed.push_back(pos); }
-    int reserve_checkpoint(const Request&, int64_t, int32_t* slot_out) override {
+    std::unordered_set<int32_t> wanted;
+    /* Positions reserve_checkpoint refuses, as a store with every slot taken this step does, and
+     * the ones given back without a save. */
+    std::vector<int64_t> refuse;
+    std::vector<int64_t> aborted;
+    void abort_checkpoint(const Request&, int64_t pos) override { aborted.push_back(pos); }
+    int reserve_checkpoint(const Request&, int64_t pos, int32_t* slot_out,
+                           const PrefixCache::QueueProbe& queued = {}) override {
+        wanted.clear();
+        if (queued) queued(wanted);
+        if (std::find(refuse.begin(), refuse.end(), pos) != refuse.end()) return RAD_E_FULL;
         ++reserved;
         *slot_out = next_slot++;
         return RAD_OK;

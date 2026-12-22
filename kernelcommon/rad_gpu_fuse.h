@@ -255,15 +255,7 @@ extern "C" int RAD_FUSE_FN(fuse_gated_quant_fp8)(const RadParam* p, int n_p, uin
 
     if (!out) return RAD_E_INVAL;
     const int64_t M = pi(p, n_p, "M"), n = pi(p, n_p, "n");
-#if RAD_FUSE_IS_R4D
-    const int64_t grp = pi(p, n_p, "group", RAD_FUSE_SYM(I8_GROUP));
-    const bool g_ok = M > 0 && n > 0 &&
-                      (grp == RAD_FUSE_SYM(I8_GROUP) || (grp == 32 && (n % 32) == 0));
-#else
-    const bool g_ok = fp8_geometry_ok(p, n_p, M, n);
-#endif
-    if (!g_ok) return RAD_E_UNSUPPORTED;
-    if (RAD_FUSE_HAS(present, 4)) return RAD_E_UNSUPPORTED;
+    if (!fp8_geometry_ok(p, n_p, M, n)) return RAD_E_UNSUPPORTED;
     /* The shim (r4d_fused_quant.hip) defaults this row's `mode` to 0 (silu). */
     if (!act_is(p, n_p, "silu", "silu")) return RAD_E_UNSUPPORTED;
 
@@ -361,6 +353,49 @@ extern "C" int RAD_FUSE_FN(fuse_router_sigmoid_topk_scatter)(const RadParam* p, 
     case 0: {
         Step s(out, "router_sigmoid_topk");
         s.mirror(p, n_p, "M").mirror(p, n_p, "n_expert").mirror(p, n_p, "top_k")
+         .mirror(p, n_p, "norm").mirror(p, n_p, "route_scale").mirror(p, n_p, "dtype");
+        return s.wire({ 0, 1, 2, 3 });              /* logits, bias, ids, weights */
+    }
+    case 1: {
+        const bool inv = RAD_FUSE_HAS(present, 8) != 0;
+        Step s(out, inv ? "moe_scatter_inv" : "moe_scatter");
+        s.mirror(p, n_p, "M").pint("n_expert", nl).mirror(p, n_p, "top_k")
+         .mirror_opt(p, n_p, "expert_base").mirror_opt(p, n_p, "protect");
+        if (inv) return s.wire({ 2, 4, 5, 6, 8 });  /* expert_ids, sorted_tok, offset, count, inverse */
+        return s.wire({ 2, 4, 5, 6 });              /* expert_ids, sorted_tok, offset, count */
+    }
+    case 2: {
+        if (!RAD_FUSE_HAS(present, 7)) return RAD_E_NOTFOUND;
+        Step s(out, "fill");
+        s.mirror(p, n_p, "M").pint("n", 1).pstr("dtype", "bf16").pf64("value", 1.0);
+        return s.wire({ 7 });                       /* y */
+    }
+    default:
+        return RAD_E_NOTFOUND;
+    }
+}
+
+/* ==========================================================================================
+ * router_sigmoid_group_topk_scatter -- group-limited sigmoid routing, the sort over its ids
+ * and an ungated shared arm's gate fill in one launch.
+ * (kernel: libgeneric/gen_router.hip, router_sigmoid_group_scatter_kernel)
+ *
+ * Operands: [0] logits  [1] bias  [2] ids  [3] weights  [4] sorted_tok  [5] expert_offset
+ *           [6] expert_count  [7] gate?  [8] inverse?
+ */
+extern "C" int RAD_FUSE_FN(fuse_router_sigmoid_group_topk_scatter)(const RadParam* p, int n_p,
+                                                                   uint64_t present, int step,
+                                                                   RadFuseStep* out) {
+
+    if (!out) return RAD_E_INVAL;
+    const int64_t ne = pi(p, n_p, "n_expert"), nl = pi(p, n_p, "n_local", ne);
+    if (ne <= 0 || nl <= 0 || nl > ne) return RAD_E_UNSUPPORTED;
+
+    switch (step) {
+    case 0: {
+        Step s(out, "router_sigmoid_group_topk");
+        s.mirror(p, n_p, "M").mirror(p, n_p, "n_expert").mirror(p, n_p, "top_k")
+         .mirror(p, n_p, "n_group").mirror(p, n_p, "topk_group")
          .mirror(p, n_p, "norm").mirror(p, n_p, "route_scale").mirror(p, n_p, "dtype");
         return s.wire({ 0, 1, 2, 3 });              /* logits, bias, ids, weights */
     }
@@ -585,7 +620,7 @@ extern "C" int RAD_FUSE_FN(fuse_gemm_nt_q_gated)(const RadParam* p, int n_p, uin
 #endif
         s.mirror(p, n_p, "M").pint("n", (long long)(N / 2)).mirror(p, n_p, "group")
          .pstr("dtype", "bf16").mirror(p, n_p, "act");
-        return s.wire({ RAD_FUSE_TMP(0), 4, 5, 6, RAD_FUSE_NONE });   /* gate_up, q, scale, out_bf16, live */
+        return s.wire({ RAD_FUSE_TMP(0), 4, 5, 6 });   /* gate_up, q, scale, out_bf16 */
     }
     default:
         return RAD_E_NOTFOUND;
@@ -656,7 +691,7 @@ extern "C" int RAD_FUSE_FN(fuse_gemm_nt_q_gated_mx)(const RadParam* p, int n_p, 
         Step s(out, "gated_quant_fp8");
         s.mirror(p, n_p, "M").pint("n", (long long)(N / 2)).pint("group", 128)
          .pstr("dtype", "bf16").mirror(p, n_p, "act");
-        return s.wire({ RAD_FUSE_TMP(0), 5, 6, 7, RAD_FUSE_NONE });   /* gate_up, q, scale, out_bf16, live */
+        return s.wire({ RAD_FUSE_TMP(0), 5, 6, 7 });   /* gate_up, q, scale, out_bf16 */
     }
     default:
         return RAD_E_NOTFOUND;
@@ -711,7 +746,7 @@ extern "C" int RAD_FUSE_FN(fuse_gdn_conv_recurrent_update)(const RadParam* p, in
  * (rows: qk_norm_rope_gate_kv_store_fp8 and _bf16; kernel: libr4d/r4d_qk_norm_rope_gate.hip,
  * r4d_qk_norm_rope_gate_kernel under KV)
  *
- * Operands: [0] q_gate?  [1] k  [2] cos_sin  [3] positions  [4] q_w?  [5] k_w  [6] q_out?
+ * Operands: [0] q_gate?  [1] k  [2] cos_sin  [3] positions  [4] q_w?  [5] k_w?  [6] q_out?
  *           [7] k_out  [8] gate_out?  [9] v  [10] slot_mapping  [11] kv_cache
  *
  * No temporaries: the store reads the prologue's own `k_out`, which the fold writes as well. */
@@ -725,8 +760,8 @@ extern "C" int RAD_FUSE_FN(fuse_qk_norm_rope_gate_kv_store)(const RadParam* p, i
         s.mirror(p, n_p, "M").mirror(p, n_p, "head_dim").mirror(p, n_p, "n_head")
          .mirror(p, n_p, "n_head_kv").mirror(p, n_p, "rot").mirror(p, n_p, "q_dtype")
          .mirror_opt(p, n_p, "eps").mirror_opt(p, n_p, "wadd").mirror_opt(p, n_p, "cs_f32")
-         .mirror_opt(p, n_p, "pos_i64");
-        return s.wire({ opt(0), 1, 2, 3, opt(4), 5, opt(6), 7, opt(8) });
+         .mirror_opt(p, n_p, "pos_i64").mirror_opt(p, n_p, "no_norm");
+        return s.wire({ opt(0), 1, 2, 3, opt(4), opt(5), opt(6), 7, opt(8) });
     }
     case 1: {
         Step s(out, "kv_store");
@@ -746,7 +781,7 @@ extern "C" int RAD_FUSE_FN(fuse_qk_norm_rope_gate_kv_store)(const RadParam* p, i
  * (rows: qk_norm_rope_gate_kv_store_streamed_{fp8,bf16}; kernel: r4d_qk_norm_rope_gate.hip under
  * QK_KV_STREAMED)
  *
- * Operands: [0] q_gate?  [1] k  [2] cos_sin  [3] positions  [4] q_w?  [5] k_w  [6] q_out?
+ * Operands: [0] q_gate?  [1] k  [2] cos_sin  [3] positions  [4] q_w?  [5] k_w?  [6] q_out?
  *           [7] k_out  [8] gate_out?  [9] v  [10] slot_mapping  [11] kv_cache
  *           [12] res  [13] host  [14] slot_block?
  *
@@ -762,8 +797,8 @@ extern "C" int RAD_FUSE_FN(fuse_qk_norm_rope_gate_kv_store_streamed)(const RadPa
         s.mirror(p, n_p, "M").mirror(p, n_p, "head_dim").mirror(p, n_p, "n_head")
          .mirror(p, n_p, "n_head_kv").mirror(p, n_p, "rot").mirror(p, n_p, "q_dtype")
          .mirror_opt(p, n_p, "eps").mirror_opt(p, n_p, "wadd").mirror_opt(p, n_p, "cs_f32")
-         .mirror_opt(p, n_p, "pos_i64");
-        return s.wire({ opt(0), 1, 2, 3, opt(4), 5, opt(6), 7, opt(8) });
+         .mirror_opt(p, n_p, "pos_i64").mirror_opt(p, n_p, "no_norm");
+        return s.wire({ opt(0), 1, 2, 3, opt(4), opt(5), opt(6), 7, opt(8) });
     }
     case 1: {
         Step s(out, "kv_store_streamed");
@@ -1228,8 +1263,8 @@ extern "C" int RAD_FUSE_FN(fuse_ar_mhc_post_collapse_rmsnorm)(const RadParam* p,
     if (!out) return RAD_E_INVAL;
     const int64_t M = pi(p, n_p, "M"), n = pi(p, n_p, "n"), hc = pi(p, n_p, "hc");
     const int64_t world = pi(p, n_p, "world_size");
-    if (M <= 0 || M > 96 || n <= 0 || n > 16384 || (n % 16) || hc < 2 || hc > 8 ||
-        (world != 3 && world != 4))
+    if (M <= 0 || M > 32 || n <= 0 || n > 16384 || (n % 16) || hc < 2 || hc > 8 ||
+        (world != 3 && world != 4 && world != 6))
         return RAD_E_UNSUPPORTED;
     switch (step) {
     case 0: {

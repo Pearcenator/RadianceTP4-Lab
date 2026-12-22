@@ -46,6 +46,7 @@
 
 #include <algorithm>
 #include <cstdint>
+#include <functional>
 #include <list>
 #include <map>
 #include <memory>
@@ -237,6 +238,10 @@ struct SessionRelease {
 /* ------------------------------------------------------------------ the cache */
 class PrefixCache {
 public:
+    /* Called synchronously only on store overflow. Slot identities are valid for this
+     * reservation only. The callback may probe but must not mutate the cache. */
+    using QueueProbe = std::function<void(std::unordered_set<int32_t>&)>;
+
     /* `kv` must already be configured. The cache holds a KV reference on every block it indexes,
      * so an indexed block is never on the free list and cannot be handed to another sequence.
      *
@@ -476,8 +481,13 @@ public:
      *
      * A hit or publish stamps every block of the chain with one clock, so a prefix is never older
      * than what follows it: conversations expire from the tip inwards and a shared system prompt
-     * outlives its readers. Returns how many entries went. */
-    int64_t expire(uint64_t now_ns, uint64_t ttl_ns);
+     * outlives its readers. Returns how many entries went. With `keep_last` (the
+     * --prefix-cache-ttl-stop form) the last cached conversation is kept rather than dropped and
+     * `*stopped` is set when it was already past the cutoff; every other expired conversation
+     * still goes. The engine then leaves that last conversation for the fleet's graceful unload
+     * to save. */
+    int64_t expire(uint64_t now_ns, uint64_t ttl_ns, bool keep_last = false,
+                   bool* stopped = nullptr);
 
     /* ---------------- release on request ----------------
      *
@@ -577,7 +587,7 @@ public:
      * retention over a save target (a second request reserving a snapshot a first session holds
      * below its tip). RAD_E_FULL when nothing can be given up. */
     int  reserve_checkpoint(uint64_t session, int64_t pos, const BlockHash& prefix,
-                            int32_t* slot_out);
+                            int32_t* slot_out, const QueueProbe& queued = {});
     /* The state for `prefix` is now in its slot; lookup() offers it only after this (Ckpt::valid). */
     void commit_checkpoint(const BlockHash& prefix);
     /* Retire an uncommitted reservation whose step save was skipped (request cancelled, missing
@@ -649,6 +659,9 @@ private:
          * planned and the copy after the step that computes it; in between the slot still holds
          * the previous tenant's state and must not be handed out. */
         bool      valid = false;
+        /* Marked for retirement by clear() / drop_vram() while pinned in handed_ or reserved_:
+         * invisible to lookups and retired as soon as the pin clears (commit/abort or begin_step). */
+        bool      doomed = false;
     };
 
     std::vector<BlockHash> chain_all(const std::vector<int32_t>& tokens,
@@ -680,6 +693,8 @@ private:
      * session index is left to the caller. */
     void retire_ckpt(std::unordered_map<BlockHash, Ckpt, BlockHashHash>::iterator it,
                      bool free_slot = true);
+    /* Retire any doomed checkpoints whose step pins (handed_ / reserved_) have cleared. */
+    void retire_doomed();
     /* Move every snapshot on the chain `hs` at or below `upto` tokens under `session`. A
      * conversation's snapshots belong to its latest turn: sessions are request ids, so otherwise
      * each earlier turn's deepest snapshot would stay a protected tip, and a running turn would be

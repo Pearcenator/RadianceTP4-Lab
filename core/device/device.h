@@ -217,6 +217,20 @@ extern "C" void    rad_dev_free_uncached(void* p);
  * rad_dev_last_error() on a backend without it or a failure. */
 extern "C" void*   rad_dev_map_file(int fd, int64_t foff, int64_t bytes);
 
+/* rad_dev_alloc of a pinned kind (RAD_MEM_HOST_PINNED, RAD_MEM_HOST_MAPPED) whose lock goes on
+ * after the call returns, so the caller can fill the range meanwhile (a table read from a drive
+ * costs about what the lock does). The range is the caller's to write at once; nothing else may
+ * use it, and no card may read it, until rad_dev_alloc_finish(p) has returned RAD_OK. A failed
+ * lock makes it return RAD_E_NOMEM with the reason in rad_dev_last_error() and p released, as
+ * if rad_dev_free had been called. rad_dev_free(p, kind) before the finish is allowed and waits
+ * for the lock. A range too small to be worth it, or a backend that cannot, is locked whole by
+ * rad_dev_alloc_begin itself and rad_dev_alloc_finish returns RAD_OK. Unlike rad_dev_alloc, a range
+ * locked on a thread is faulted in with a back-off from huge pages where the kernel stalls
+ * compacting memory for them (aql.cpp, prefault), so on a fragmented host part of it may get
+ * 4 KiB pages. */
+extern "C" void*   rad_dev_alloc_begin(int64_t bytes, int kind);
+extern "C" int     rad_dev_alloc_finish(void* p);
+
 /* A gate on a stream: the stream stops at the point rad_stream_gate enqueues and goes on once the
  * host calls rad_gate_open. Everything enqueued behind the gate meanwhile is then ready at once, so
  * the device runs it back to back however long the host took to submit it. For timing a batch of
@@ -476,6 +490,10 @@ struct DeviceBackend {
     /* ---- rad_event_dma_complete; null wherever event_dma is. Last, so a backend that fills this
      * table by position leaves it null. */
     int     (*event_dma_complete)(RadEvent e, RadStream s);
+    /* ---- rad_dev_alloc_begin and rad_dev_alloc_finish. Null on a backend that locks a range
+     * whole: rad_dev_alloc_begin is then rad_dev_alloc and rad_dev_alloc_finish does nothing. */
+    void*   (*alloc_begin)(int64_t bytes, int kind);
+    int     (*alloc_finish)(void* p);
 };
 
 
@@ -533,10 +551,21 @@ extern std::atomic<int64_t> dev_stuck_exit_ms;
  * disarms: the phase the flag exempts is only the engine's first. */
 extern std::atomic<bool> dev_engine_ready;
 
-/* The NUMA node GPU-accessible pinned host memory prefers, -1 for the node nearest each card.
- * Set from `memory.pinned-numa-node` before serving (the fleet validates the number); the AQL
- * backend reads it wherever it pins. A reload moves only what it pins after. */
+/* The NUMA node GPU-accessible pinned host memory prefers or binds to, -1 for the node nearest
+ * each card. Set from `memory.pinned-numa-node` and `memory.pinned-numa-policy` before serving;
+ * the AQL backend reads them wherever it pins. A reload moves only what it pins after. */
 extern std::atomic<int> dev_pinned_numa_node;
+extern std::atomic<bool> dev_pinned_numa_bind;
+
+/* Residency summary of pinned host ranges recorded by the device backend (0/empty on host). */
+struct PinnedNumaStats {
+    int     target_node   = -1;
+    int     spilled_node  = -1;
+    int64_t total_bytes   = 0;
+    int64_t spilled_bytes = 0;
+    int     mbind_errno   = 0;
+};
+PinnedNumaStats dev_pinned_numa_stats();
 
 /* Longest run of dispatches a played tape leaves unordered. Of any kTapeOverlapRun + 1
  * consecutive packets on a queue one carries the barrier bit, so a launched packet still proves
@@ -728,6 +757,12 @@ struct PageOut {
     std::string dir;
     /* The elastic ranges (the KV cache) are dropped, not copied. */
     bool        discard_elastic = false;
+    /* Host memory, within host_budget, that sealed chunks of an allocation its owner refills
+     * (dev_page_refilled) may take as host copies instead of leaving with an unmap: the restore
+     * then copies them back over the link and hands nothing to the owner, and the copy is kept
+     * for the next park, which leaves by a swap. A chunk past it, or whose host memory cannot be
+     * had, leaves with an unmap as before. 0, the default, copies none of them. */
+    int64_t     refill_budget = 0;
 };
 struct PageResult {
     std::map<int, int64_t> freed;   /* bytes unmapped on each card */

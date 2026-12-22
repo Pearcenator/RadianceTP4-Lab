@@ -264,15 +264,7 @@ struct ErnieMoe {
     rad_op op_router = 0, op_router_cast = 0, op_topk = 0, op_topk_scatter = 0, op_add = 0;
     int64_t topk_scatter_rows = 0;
     /* Row ceiling for the fused router + shared.gate_up + fc1 multi-GEMM (see declare). */
-    static int64_t multi_max_m() {
-        static const int64_t v = []() -> int64_t {
-            const char* s = std::getenv("RADIANCE_ERNIE_MULTI_MAX_M");
-            if (!s || !*s) return 32;
-            const int64_t n = std::strtoll(s, nullptr, 10);
-            return n >= 1 && n <= 64 ? n : 32;
-        }();
-        return v;
-    }
+    static constexpr int64_t multi_max_m() { return 32; }
     rad_op op_ffn_multi = 0;
     bool   router_iq8r = false;
     ErnieGlu      shared{};
@@ -537,6 +529,13 @@ struct ErnieMoe {
             if (!op_router || !op_topk) return RAD_E_INVAL;
         }
 
+        /* ---- fc1 into the latent: declared before the shared expert so `w.lat.x`'s live range
+         * spans `shared.act` / `shared.down` when `op_ffn_multi` writes `w.sgu` and `w.lat.x`
+         * together ahead of `shared.step_after_gu()`. */
+        RAD_ARCH_TRY(fc1.declare(b, nm, g, nm.f("blk.%d.ffn_latent_in", l), S::kLatent, S::kEmbd,
+                                 RAD_SHARD_NONE, grp,
+                                 { nm.ckpt("%s.fc1_latent_proj.weight", pre) }, w.in, w.lat.x));
+
         /* ---- The shared expert, ungated, on the unprojected 4096-wide input. Sharded, this rank
          * takes columns [shard_off, shard_off + shard_n) of its intermediate: rows of gate_up in
          * both of its halves, and the same columns of `down`'s K, so `sout` is this rank's
@@ -553,21 +552,14 @@ struct ErnieMoe {
                                     shard_n ? RAD_SHARD_COL : RAD_SHARD_NONE, shard_off,
                                     S::kSharedFF));
 
-        /* ---- fc1 into the latent, and its codes for the routed gate_up (rotated i8/128 or MXFP8). */
-        RAD_ARCH_TRY(fc1.declare(b, nm, g, nm.f("blk.%d.ffn_latent_in", l), S::kLatent, S::kEmbd,
-                                 RAD_SHARD_NONE, grp,
-                                 { nm.ckpt("%s.fc1_latent_proj.weight", pre) }, w.in, w.lat.x));
+        /* ---- Latent codes for the routed gate_up (rotated i8/128 or MXFP8). */
         RAD_ARCH_TRY(lat_q.declare(b, g, w.lat, S::kLatent));
 
         /* Fuse IQ8R ernie_router + shared.gate_up + fc1 (3-way) or shared.gate_up + fc1
          * (2-way when router is BF16) into one multi-GEMM at M <= multi_max_m(). */
         {
-            const bool multi_ok = []() {
-                const char* e = std::getenv("RADIANCE_ERNIE_MULTI_GEMM");
-                return !(e && e[0] == '0');
-            }();
             const LinearQ& sgu = shared.gate_up;
-            if (multi_ok && w.in.q8_fed && w.in.q8_rot &&
+            if (w.in.q8_fed && w.in.q8_rot &&
                 w.in.g8 == S::kTrunkGroup &&
                 sgu.i8_rot && !sgu.iqr && !sgu.op_q && !sgu.viewed &&
                 fc1.i8_rot && !fc1.iqr && !fc1.op_q && !fc1.viewed &&
@@ -766,8 +758,8 @@ struct ErnieMoe {
             if (!topk_fused)
                 RAD_ISSUE_N(c, op_topk, T, brows(w.logits, T), RAD_W(w_bias), RAD_W(w_scale),
                             brows(w.moe.ids, T), brows(w.moe.ew, T));
-            shared.step(c, T);
             fc1.step(c, w.in, w.lat.x, T);
+            shared.step(c, T);
             lat_q.step(c, T);
         }
         if (topk_fused) {

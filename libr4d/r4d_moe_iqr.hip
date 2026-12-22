@@ -1075,11 +1075,7 @@ int moe_iqr_launch(const RadArgs* a, RadStream stream, int ncls) {
             Wsc[q]->stride[0] != 0 || Wc[q]->shape[0] < cnt || Wsc[q]->shape[0] < cnt ||
             (cnt > 0 && (!Wc[q]->data || !Wsc[q]->data)))
             return R4D_NO(RAD_E_SHAPE);
-        /* A part of a class is whole 16-row tiles; K whole 128s and whole activation scale groups.
-         * The stored tiles stay in row order across parts, so a trellis run may cross a part
-         * boundary as long as the full class is whole runs (a gate_up with tcq_rows 512 on 4608
-         * rows at parts 2 has its fourth run over the gate/up seam). */
-        if (Kc[q] % a_group || Nc[q] % (16 * parts) || Nc[q] % run)
+        if (Kc[q] % a_group || !moe_parts_fit(Nc[q], Kc[q], parts, run, n_expert, top_k))
             return R4D_NO(RAD_E_SHAPE);
         g.c[q].w = (const void* const*)Wc[q]->data;
         g.c[q].s = (const void* const*)Wsc[q]->data;

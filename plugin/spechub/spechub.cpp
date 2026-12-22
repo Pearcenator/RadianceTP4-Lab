@@ -55,9 +55,8 @@ const RadOperandSpec kTravOperands[] = {
     { "topo",     RAD_OPD_IN,    0 },
 };
 
-/* DFlash2's coupled walk: dflash_select's operands, then the coupling's. `tokens` is OUT because
- * greedy (mode != 1) rows compute the Markov argmax walk directly here, eliminating a separate
- * dflash_select pass; `state` holds one row per (round, sequence). */
+/* DFlash2's coupled walk: dflash_select's operands, then the coupling's. `tokens` is INOUT because a
+ * greedy request's row keeps the selector's walk; `state` holds one row per (round, sequence). */
 const RadOperandSpec kDflashOperands[] = {
     { "cand",    RAD_OPD_IN,     0 },
     { "unary",   RAD_OPD_IN,     0 },
@@ -67,7 +66,7 @@ const RadOperandSpec kDflashOperands[] = {
     { "succ",    RAD_OPD_WEIGHT, 0 },
     { "seq_ids", RAD_OPD_IN,     0 },
     { "draw",    RAD_OPD_IN,     0 },
-    { "tokens",  RAD_OPD_OUT,    0 },
+    { "tokens",  RAD_OPD_INOUT,  0 },
     { "state",   RAD_OPD_INOUT,  0 },
 };
 
@@ -86,8 +85,8 @@ const RadOpSchema kSchemas[] = {
       "DFlash2's candidate walk, sampled: at each step Q = FP64 softmax of (unary + low-rank edge "
       "from the previous token) / q_temp over the best eight in-vocabulary candidates, x~Q at the "
       "draw's (seed, base, KEY_DRAFT + step + 1), x the next step's predecessor; tokens and "
-      "state[step][row] written. mode0 rows compute the Markov argmax walk directly (status 0); "
-      "a Q that cannot be built or seq_ids != draw.card takes the walk's argmax (status -1)." },
+      "state[step][row] written. mode0 rows keep tokens (status 0); a Q that cannot be built or "
+      "seq_ids != draw.card takes the walk's argmax (status -1)." },
     { "mtp_trav_verify", kVerifyParams, 3, kTravOperands, 6,
       "Traversal Verification (arXiv 2505.12398) of a bound draft after sample_pick: per "
       "request (a row whose topo parent is -1), the bottom-up sequence-level walk over its rows' "

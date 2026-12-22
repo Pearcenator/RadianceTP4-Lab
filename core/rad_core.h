@@ -667,8 +667,8 @@ enum class ReqState { Waiting, Running, Preempted, Finished, Failed, Cancelled }
 
 /* A chat reply's reasoning block by token id, so the engine can count and close it without
  * detokenising; the reply parser reads the same block as text (core/text/chatparse.h). It exists
- * only when both markers are single tokens (`<think>`/`</think>` are on every served model).
- * `close < 0` means no countable block: the reasoning is still split out as text, but is not
+ * when the parser's markers fit the token sequences below.
+ * Without a known close the reasoning is still split out as text, but is not
  * counted and cannot carry a budget.
  *
  * The block starts the reply: open from the first token when the generation prompt opened it
@@ -689,6 +689,7 @@ struct ReasoningSpan {
     int32_t close_seq[kMaxSeq] = {};
     uint8_t n_open  = 0;
     uint8_t n_close = 0;
+    int32_t open_alt_first = -1;  /* leading space merged into the first opener token */
     int32_t open_alt_last  = -1;
     int32_t close_alt_last = -1;
     bool known() const { return close >= 0 || n_close > 0; }
@@ -721,6 +722,7 @@ struct ReasoningCount {
                 if (open_pos == 0 && s.frame >= 0 && tok == s.frame) return;
                 const bool last = (open_pos + 1 == s.n_open);
                 const bool match = (tok == s.open_seq[open_pos]) ||
+                                   (open_pos == 0 && s.open_alt_first >= 0 && tok == s.open_alt_first) ||
                                    (last && s.open_alt_last >= 0 && tok == s.open_alt_last);
                 if (match) {
                     ++open_pos;
@@ -1095,36 +1097,36 @@ struct Config {
      * the chunk at N tokens on such a step. See Scheduler::step, docs/GUIDE.md. */
     int64_t busy_prefill_chunk = -1;
     double  prefill_interleave_share = 0.25;   /* --prefill-interleave auto[:SHARE] */
-    /* Whether --prefill-interleave was given. Not given, engine bring-up serves auto:1 (decode-only
-     * steps for as long as a chunk step took) except under --deterministic, in KL mode and for a
-     * generator; the Config default 0 is what a Scheduler built directly (tests) gets. */
+    /* Whether --prefill-interleave was given. Not given, engine bring-up serves auto:0.25
+     * (decode-only steps for a quarter of a chunk step's time) except under --deterministic,
+     * in KL mode and for a generator; the Config default 0 is what a Scheduler built directly
+     * (tests) gets. */
     bool    prefill_interleave_set = false;
-    /* --long-prefill-token-threshold: cap a long prefill's chunk at N tokens while other
-     * requests exist. The effective cap is max(N, token budget / eligible requests), so a lone
-     * prefill still gets the whole budget. 0 (default) is off; this is the vLLM-style throttle
-     * that stops one long prompt from taking every token in a mixed step. */
+    /* Optional cap on a long prefill's chunk at N tokens while other requests exist. The
+     * effective cap is max(N, token budget / eligible requests), so a lone prefill still gets
+     * the whole budget. 0 is off; internal tuning only. */
     int64_t long_prefill_token_threshold = 0;
-    int64_t prefill_interleave = 0;    /* --prefill-interleave: decode-only steps between chunks;
+    int64_t prefill_interleave = 0;    /* decode-only steps between chunks;
                                         * -1 auto (Scheduler::interleave_steps) */
-    /* --mixed-step-target-ms: soft duration target for a mixed prefill/decode step. The scheduler
-     * learns an aggregate prefill-row cap from completed mixed steps; 0 keeps the fixed policy. */
+    /* Optional soft duration target for a mixed prefill/decode step. The scheduler learns an
+     * aggregate prefill-row cap from completed mixed steps; 0 keeps the fixed policy. Internal
+     * tuning only. */
     int64_t mixed_step_target_ms = 0;
-    /* --prefill-room-gate: a fresh prefill starts only when its whole prompt plus one decode
-     * position fits beside every runner. Off (the default) admits the first chunk alone, which
-     * can fill the pool and be preempted back to zero at the first decode step. */
+    /* Optional admission gate: a fresh prefill starts only when its whole prompt plus one
+     * decode position fits beside every runner. Off admits the first chunk alone, which can
+     * fill the pool and be preempted back to zero at the first decode step. Internal tuning. */
     bool prefill_room_gate = false;
     /* --preempt-wait-ms: how long a preempted prefill may wait for the whole-recompute gate
      * before the scheduler evicts cache blocks and preempts a lower-priority running request to
      * make room for it. 0 = fall back on the next step; default 5000 ms. */
     int64_t preempt_wait_ms = 5000;
-    /* --sched-policy: the order admission takes waiting requests in, within one request
-     * priority. Latency (the default) is arrival order. Throughput takes the request with the
-     * least prefill to do first (its prompt less what the prefix cache holds, a host-tier restore
-     * counted at a fraction of a prefill), so sessions whose context is cached go back to decoding
-     * before cold ones evict it. --sched-max-wait-ms bounds the wait: a request waiting that long
-     * goes ahead of every request of its priority. The wait restarts when it is preempted. */
+    /* Admission order within one request priority. Serving defaults to Throughput, which takes
+     * the request with the least prefill to do first (its prompt less what the prefix cache
+     * holds, a host-tier restore counted at a fraction of a prefill), so cached sessions keep
+     * decoding before cold ones evict them. Latency is arrival order (kept for Scheduler unit
+     * tests). --sched-max-wait-ms bounds every request's wait; the wait restarts on preemption. */
     enum class SchedPolicy : uint8_t { Latency, Throughput };
-    SchedPolicy sched_policy = SchedPolicy::Latency;
+    SchedPolicy sched_policy = SchedPolicy::Throughput;
     int64_t     sched_max_wait_ms = 120000;
     int64_t max_seqs = 256;
     int64_t max_ctx = 0;               /* 0 = the model's training context */
@@ -1241,6 +1243,11 @@ struct Config {
     int64_t        tower_host_mib  = 0;
     /* The pinned host pool one rank allocates: --host-pool-mib and the tables placed beside it. */
     int64_t host_pool_total_mib() const { return host_pool_mib + embedding_host_mib + tower_host_mib; }
+    /* The encoder tower is replicated across TP ranks and read-only, so rank 0 pins one shared
+     * copy in host memory and ranks 1..tp-1 reuse its device-mapped pointer. */
+    int64_t host_pool_total_mib_for_rank(int rank) const {
+        return host_pool_mib + embedding_host_mib + (rank == 0 ? tower_host_mib : 0);
+    }
     bool    deterministic = false;
     /* --control-vector off|on. Without the flag (`disabled`) no vector is loaded: the program
      * declares no projection op, an off request costs the stock model's launches, and a request
@@ -1281,7 +1288,7 @@ struct Config {
      * planes are then a step tall (on Qwen3.8-Flash-Next at a 4096 budget 165 MiB more arena a
      * rank), and the output differs from piece passes at tie level, as a spanned step's at one or
      * two ranks already does. Off (piece): a routed pass a piece. */
-    bool    prefill_span_step = false;
+    bool    prefill_span_step = true;
     /* --prefill-span-min auto|N: the shortest prompt, in tokens, a lone prefill spans for
      * (Scheduler::set_span_min). -1 is auto, which Engine::serve resolves: eight intervals where
      * routed experts are staged from host memory (a spanned step runs at the full plan, which lends
@@ -1301,18 +1308,19 @@ struct Config {
     bool    prefill_tail_snapshot = true;
     /* --prefill-tail-64: checkpoint linear state just before a short editable suffix. */
     bool    prefill_tail_64 = false;
-    /* --prefill-span-first on|off: whether a span may start at a prompt's first token (off, the
-     * default: from its second interval on, Scheduler::plan_chunk). On, the first interval is no
+    /* --prefill-span-first on|off: whether a span may start at a prompt's first token (on, the
+     * default: from its first token; off starts at its second interval, Scheduler::plan_chunk). On, the first interval is no
      * step of its own: its rows read the indexer's selection where the dense pass served them,
      * the same keys below QSA's exactness bound summed in another order, and on routed models the
      * first interval's experts are read once with the span's rows. */
-    bool    prefill_span_first = false;
+    bool    prefill_span_first = true;
     /* Cap on linear-state (or sliding-window) snapshots held at once, for the whole server. The
      * slots are pinned host memory, all allocated at startup and never on the card (spec §7.3).
      * A slot is a sizeable fraction of a gigabyte on a linear-attention model, so raising the cap
      * trades host RAM for retained checkpoints. -1 is `auto`, resolved by the engine when the
      * store is opened (checkpoint_slots_auto in core/mem/prefix.h). */
     int64_t checkpoint_slots = -1;
+    bool    checkpoint_protect_queued = false;
     /* --checkpoint-dtype f32|bf16|f16: the precision a snapshot stores an f32 recurrent state in.
      * f32 (the default) stores it as it is; bf16 and f16 halve a slot's bytes for that state, so
      * the same pinned memory holds about twice the snapshots, at one rounding of the state per
@@ -1324,6 +1332,33 @@ struct Config {
      * The engine sets it at startup where the plugin can cut a step at a tail snapshot and
      * --prefix-resume is nearest; a KVManager planned without it (a test, a tool) carves none. */
     bool    ckpt_stage = false;
+    /* --checkpoint-inside auto|on|off: whether checkpoint-interval snapshots of a prefill alone in
+     * its step may lie inside its chunk, taken there by the plugin (rad_arch_ckpt_cuts), so the
+     * chunk is not split at every interval and --max-num-batched-tokens and the prefix-resume
+     * points are chosen apart. -1 auto: on under --prefix-resume nearest where the plugin serves it,
+     * off under exact (a resume inside a cold run's chunk recomputes its tokens in another
+     * partition, which no kernel promises to round alike). 1 on: under exact too, where the
+     * operator has shown the model's prefill partition-invariant (the exact grid becomes the
+     * interval). 0 off: every interval splits the chunk, as before. */
+    int     checkpoint_inside = -1;
+    /* Engine-internal, not a flag: the most checkpoints a prefill alone in its step carries inside
+     * it, 0 where none does (Engine::resolve_ckpt_inside, from --checkpoint-inside, the plugin and
+     * --max-num-batched-tokens over the interval). The scheduler plans by it and the checkpoint
+     * stage (KVManager::ckpt_stage) holds that many snapshots. */
+    int64_t ckpt_inside_cuts = 0;
+    /* How many checkpoints a prefill alone in its step takes inside its chunk under this
+     * configuration: ckpt_inside_cuts, but no more than the intervals --max-num-batched-tokens
+     * crosses (a chunk with more ends at the next one, Scheduler::plan_chunk), and at least one (a
+     * chunk of one interval still takes the prompt's tail snapshot inside its last chunk); 0 where
+     * none does. The checkpoint stage (KVManager::plan_groups) and the scheduler
+     * (ChunkGeometry::inside) size by the same count. */
+    int64_t ckpt_inside_count() const {
+        if (ckpt_inside_cuts <= 0 || checkpoint_interval <= 0 || prefill_span > 1 || !prefix_cache ||
+            checkpoint_slots == 0)
+            return 0;
+        const int64_t by_budget = max_tok / checkpoint_interval;
+        return by_budget < 1 ? 1 : by_budget < ckpt_inside_cuts ? by_budget : ckpt_inside_cuts;
+    }
     /* --prefix-resume exact|nearest.
      * - exact (the default): a prefix hit resumes only on the grid an idle server's cold prefill
      *   chunks the same prompt on (ChunkGeometry::grid), and a prompt's tail snapshot is taken
@@ -1358,6 +1393,11 @@ struct Config {
     /* Seconds an unused conversation is kept in any tier (VRAM, host memory, its snapshots). 0
      * keeps everything until the memory is needed. */
     int64_t prefix_cache_ttl = 3600;
+    /* Older expired conversations are discarded as usual; when the last cached conversation would
+     * be discarded by the prefix-cache TTL, the idle model is unloaded gracefully instead (draining
+     * it and saving with --prefix-cache-save), so the next request loads the cache back. Off by
+     * default. Needs --prefix-cache-save and a --prefix-cache-ttl above 0. */
+    bool    prefix_cache_ttl_stop = false;
     /* A file the host tier and the snapshot store are written to at a graceful stop and read back
      * from (then unlinked) at the next start, so a restart keeps the cache. Empty is off. Nothing
      * touches it while the server runs (PrefixCache::save). */
@@ -1437,10 +1477,10 @@ struct Config {
     bool    draft_depth0 = false;
     int     draft_probe = 16;
     int     draft_probe_backoff = 0;
-    /* --draft-hybrid: beside a chain draft head, a sequence whose prompt lookup matches at least
-     * --draft-hybrid-match tokens back verifies the lookup's proposal instead of the head's (the
-     * scheduler's hybrid_). Off by default. */
-    bool    draft_hybrid = false;
+    /* Beside a chain draft head, a sequence whose prompt lookup matches at least
+     * draft_hybrid_match tokens back verifies the lookup's proposal instead of the head's (the
+     * scheduler's hybrid_). On by default; a deployment without a chain head turns it off. */
+    bool    draft_hybrid = true;
     int     draft_hybrid_match = 8;
     /* --dspark-walk: DeepSeek-V4.1's DSpark drafter walks its Markov tables over the whole
      * vocabulary (RadBuildCtx::dspark_walk). Off by default: the walk re-ranks the head's top

@@ -102,6 +102,9 @@ struct SrcTensor {
      * z-lab's int4 (Import::ParoI4) is the same without the fifth-bit planes (aux[0], aux[2] null). */
     int                  pbits = 0;            /* 5 for int5-bitplane, 4 for z-lab's plain AWQ-packed int4; 0 otherwise */
     const SrcTensor*     aux[3] = { nullptr, nullptr, nullptr };
+    /* ComfyUI ConvRot (comfy_quant int8_tensorwise with convrot=true): power-of-4 group size of
+     * the orthogonal regular Hadamard rotation applied along K (e.g. 64, 256). 0 when unrotated. */
+    int32_t              convrot_group = 0;
     std::vector<LoraPatch> loras;    /* deferred PEFT/ComfyUI LoRA patches applied on read */
 
     int64_t numel() const {
@@ -181,6 +184,11 @@ public:
      * than from beside the checkpoint, for a single-file checkpoint that ships none of them (the
      * text encoder's repository describes such a release). */
     void set_meta_dir(const std::string& dir) { meta_dir_ = dir; }
+    /* Before open(): skip shards listed in a safetensors index that are absent from disk (used by
+     * rad-convert --reuse so untouched weights can be copied from an existing container without
+     * staging every shard). */
+    void set_allow_missing_shards(bool allow) { allow_missing_shards_ = allow; }
+    const std::vector<std::string>& missing_shards() const { return missing_shards_; }
 
     /* Merge PEFT/ComfyUI adapters lazily into the tensors they name: `path` is a .safetensors file
      * or a directory of them, of `<module>.lora_A.weight` [r, K] and `<module>.lora_B.weight`
@@ -230,6 +238,8 @@ public:
     /* Rows [r0, r0 + n) along dim 0 of a plainly stored tensor, as a view owned here (a
      * RAD_MAP_ROWS piece). Null, with the reason logged, when the rows are not there. */
     const SrcTensor* rows(const SrcTensor& st, int64_t r0, int64_t n, const char* declared);
+    /* A view of `st` tagged with ComfyUI's ConvRot group size along K, owned here. */
+    const SrcTensor* with_convrot(const SrcTensor& st, int32_t group);
 
     /* FP8's block, from quantization_config.weight_block_size; 128x128 when it says nothing. */
     int64_t fp8_block_rows() const { return fp8_br_; }
@@ -315,6 +325,7 @@ private:
     int finish_kandinsky_sr();
     int finish_kandinsky6_sr();
     int finish_ideogram46();
+    int finish_minimaxh3();
     int open_flashvsr();
     int open_sgm();
     int open_hy3d(const std::string& weights);
@@ -366,6 +377,8 @@ private:
 
     enum Kind { None, Gguf, SafeT } kind_ = None;
     std::string path_, dir_, tok_dir_, meta_dir_;
+    bool        allow_missing_shards_ = false;
+    std::vector<std::string> missing_shards_;
     GgufFile    gguf_;
     std::vector<std::unique_ptr<GgufFile>> gguf_parts_;   /* a split's parts after the first */
     MetaOwn     meta_;

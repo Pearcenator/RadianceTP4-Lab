@@ -326,22 +326,25 @@ static void report_pool_refusal(int rank, int device, const Pools& pools, const 
         bool lifted = false;
         const int64_t cap = amdgpu_pin_cap(&lifted);
         /* With room under both limits the refusal is not about size; do not advise shrinking. */
-        const int64_t pool = cfg.host_pool_total_mib() * 1024 * 1024;
+        const int64_t pool = cfg.host_pool_total_mib_for_rank(rank) * 1024 * 1024;
         std::string tables, advice = "Lower --host-pool-mib";
         if (cfg.embedding_host_mib) {
             tables += fmt(" and the token embedding's %lld MiB", (long long)cfg.embedding_host_mib);
             advice += ", keep the embedding on the card with --embedding-placement vram";
         }
         if (cfg.tower_host_mib) {
-            tables += fmt(" and the encoder towers' %lld MiB", (long long)cfg.tower_host_mib);
+            tables += fmt(" and the encoder towers' %lld MiB (shared)", (long long)cfg.tower_host_mib);
             advice += ", keep the encoder towers on the card with --vision-tower-placement vram";
         }
-        const int64_t want = (int64_t)cfg.tp * pool + pinned + mapped;
+        const int64_t want = (int64_t)cfg.tp * (cfg.host_pool_mib + cfg.embedding_host_mib) * 1024 * 1024 +
+                             cfg.tower_host_mib * 1024 * 1024 + pinned + mapped;
         const bool fits = avail >= 0 && want <= avail && (lifted || (cap > 0 && want <= cap));
         RAD_ERR("host: --host-pool-mib %lld%s is %d rank(s)' pools together, %s pinned; this "
                 "process had taken %s of pinned host memory before rank %d's pool. The amdgpu "
                 "driver caps what every process together pins at %s, and %s of RAM is available. %s",
-                (long long)(cfg.host_pool_mib * cfg.tp), tables.c_str(), cfg.tp, humanb((int64_t)cfg.tp * pool).c_str(),
+                (long long)(cfg.host_pool_mib * cfg.tp), tables.c_str(), cfg.tp,
+                humanb((int64_t)cfg.tp * (cfg.host_pool_mib + cfg.embedding_host_mib) * 1024 * 1024 +
+                       cfg.tower_host_mib * 1024 * 1024).c_str(),
                 humanb(pinned + mapped).c_str(), rank,
                 lifted    ? "no limit (amdgpu.no_system_mem_limit)"
                 : cap > 0 ? fmt("%s (RAM less 1/64 and 1.5 GiB)", humanb(cap).c_str()).c_str()
@@ -430,6 +433,13 @@ int64_t lockable_bytes(int64_t still, int64_t margin, std::string* limit) {
     return std::max<int64_t>(most, 0);
 }
 
+/* A copy that left the container's pages in the page cache (table_copy_keep_cache) names them to
+ * the file, so the drop that ends the weight load (RadFile::drop_blob_cache) does not take them
+ * back: the table is read in no other way, and the next start copies it from memory. */
+void Engine::keep_container_pages(const uint8_t* src, int64_t n, const TableCopyStats& st) {
+    if (st.kept && file_) file_->keep_cached(src, n);
+}
+
 /* The copy is table_copy_make's (core/format/table_copy.h), or for a card, table_copy_fill into
  * pinned memory every card maps (rad_dev_alloc RAD_MEM_HOST_MAPPED, locked in pieces). With
  * --ngram-placement ram=DIR the pinned memory is a file in DIR mapped shared (core/format/
@@ -465,7 +475,9 @@ int Engine::copy_table(const uint8_t* src, int64_t n, int64_t foff, bool card, v
             return RAD_E_NOMEM;
         }
         if (s.filler) {
-            rc = table_copy_fill(*file_, src, n, foff, static_cast<uint8_t*>(base), why);
+            TableCopyStats fst;
+            rc = table_copy_fill(*file_, src, n, foff, static_cast<uint8_t*>(base), why, &fst);
+            if (rc == RAD_OK) keep_container_pages(src, n, fst);
             if (rc == RAD_OK) rc = table_share_mark_ready(&s, n, id, why);
         } else {
             rc = table_copy_check(src, n, static_cast<const uint8_t*>(base), why);
@@ -484,29 +496,53 @@ int Engine::copy_table(const uint8_t* src, int64_t n, int64_t foff, bool card, v
                  "%s in %.1f s", humanb(n).c_str(), s.path.c_str(),
                  s.filler ? "filled" : "reused (probes match)", since());
     } else if (card) {
-        base = rad_dev_alloc(n, RAD_MEM_HOST_MAPPED);
+        /* The lock of the pinned range (about 0.4 s a GiB) goes on while the table is read into
+         * it, unless RADIANCE_TABLE_PIN_OVERLAP=0: reading and locking then take the sum of their
+         * times rather than the longer. The cards read nothing of it before the lock is joined. */
+        bool overlap = true;
+        if (const char* e = std::getenv("RADIANCE_TABLE_PIN_OVERLAP"); e && *e) {
+            if (std::strcmp(e, "0") == 0) overlap = false;
+            else if (std::strcmp(e, "1") != 0)
+                RAD_WARN("placement: RADIANCE_TABLE_PIN_OVERLAP=%s is not 0 or 1; ignored (the lock "
+                         "overlaps the read)", e);
+        }
+        base = overlap ? rad_dev_alloc_begin(n, RAD_MEM_HOST_MAPPED)
+                       : rad_dev_alloc(n, RAD_MEM_HOST_MAPPED);
         if (!base) {
             *why = fmt("pinning %s: %s", humanb(n).c_str(), rad_dev_last_error());
             return RAD_E_NOMEM;
         }
-        const double pinned_s = since();
+        const double reserved_s = since();
         TableCopyStats st;
         const int rc = table_copy_fill(*file_, src, n, foff, static_cast<uint8_t*>(base), why, &st);
+        const double filled_s = since();
         if (rc != RAD_OK) {
             rad_dev_free(base, RAD_MEM_HOST_MAPPED);
             return rc;
         }
+        if (overlap && rad_dev_alloc_finish(base) != RAD_OK) {
+            *why = fmt("pinning %s: %s", humanb(n).c_str(), rad_dev_last_error());
+            return RAD_E_NOMEM;
+        }
+        const double locked_s = since() - filled_s;   /* the lock's time beyond the read */
         card_copies_.push_back(base);
+        keep_container_pages(src, n, st);
         RAD_INFO("placement: n-gram table copied into pinned memory the cards read, %s in %.1f s "
-                 "(pinning %.1f s; read %.1f s by %d readers; %s of the container was in the page "
-                 "cache, kept there: %s)",
-                 humanb(n).c_str(), since(), pinned_s, st.seconds, st.threads,
+                 "(%s; read %.1f s by %d readers; %s of the container was in the page cache, kept "
+                 "there: %s)",
+                 humanb(n).c_str(), since(),
+                 overlap ? fmt("range set up %.1f s, pinned alongside the read, %.1f s of it after "
+                               "the read", reserved_s, locked_s).c_str()
+                         : fmt("pinning %.1f s", reserved_s).c_str(),
+                 st.seconds, st.threads,
                  st.resident < 0 ? "an unknown amount" : humanb(st.resident).c_str(),
                  st.kept ? "yes" : "no");
     } else {
         TableCopy tc;
-        const int rc = table_copy_make(*file_, src, n, foff, &tc, why);
+        TableCopyStats st;
+        const int rc = table_copy_make(*file_, src, n, foff, &tc, why, &st);
         if (rc != RAD_OK) return rc;
+        keep_container_pages(src, n, st);
         table_copies_.push_back(tc);
         base = tc.base;
         RAD_INFO("placement: n-gram table copied into locked memory, %s in %.1f s",
@@ -661,12 +697,12 @@ int Engine::resolve_table_placement(const std::vector<VramFacts>& facts,
             return RAD_E_INVAL;
         }
         std::string why;
-        const int64_t pin = (int64_t)cfg_.tp * align_up(tower_max, (int64_t)MiB);
+        const int64_t pin = align_up(tower_max, (int64_t)MiB);
         if (!lockable_room(pin, pools_still + (int64_t)cfg_.tp * cfg_.embedding_host_mib * MiB,
                            host_margin_bytes(), false, &why)) {
-            RAD_ERR("--vision-tower-placement ram: the encoder towers (%s a rank, pinned on every "
-                    "rank) cannot be held in host memory: %s. Use vram.", humanb(tower_max).c_str(),
-                    why.c_str());
+            RAD_ERR("--vision-tower-placement ram: the encoder towers (%s, shared across %d "
+                    "rank(s)) cannot be held in host memory: %s. Use vram.",
+                    humanb(tower_max).c_str(), cfg_.tp, why.c_str());
             return RAD_E_NOMEM;
         }
     }
@@ -677,8 +713,8 @@ int Engine::resolve_table_placement(const std::vector<VramFacts>& facts,
     std::string ng_why;
     /* The fastest tier with room: the card (every rank holds the whole table), then a RAM copy,
      * then the container. */
-    const int64_t still = (int64_t)cfg_.tp * cfg_.host_pool_total_mib() * MiB +
-                          cfg_.prefix_cache_mib * MiB + host_late;
+    const int64_t still = (int64_t)cfg_.tp * (cfg_.host_pool_mib + cfg_.embedding_host_mib) * MiB +
+                          cfg_.tower_host_mib * MiB + cfg_.prefix_cache_mib * MiB + host_late;
     int64_t need = align_up(ngram_bytes, (int64_t)2 << 20);
     const char* copy = ngram_device ? "a pinned copy the card reads" : "a locked copy";
     /* ram=DIR: the copy is a file other engines map too. One already complete costs this engine
@@ -1420,6 +1456,231 @@ ShardDecision eval_shard_decision(const char* flag, int32_t ok, int sh_world, in
     return { on ? 1 : 0, why };
 }
 
+/* The prefill chunk from the machine, where the operator named neither --max-num-batched-tokens nor
+ * --checkpoint-interval nor --prefill-span. Where routed experts are read from host memory a
+ * prefill chunk stages the non-resident ones of every layer once, whatever its length, so a longer
+ * chunk is the same link time over more tokens (autochunk_choose, core/sched/geometry.h).
+ *
+ * It must run before the real declare, which sizes the activation arena by cfg_.max_tok, and
+ * placement (what is read from host memory) is decided after it. So the program is declared twice
+ * more, rank 0 only, selecting kernels and initialising none (rad_tools_declare, instances off), at
+ * the default chunk and at the cap: the first gives the weights and the card's split, run through
+ * vram_budget_trial for what stays resident; the two together give the arena's bytes a token. The
+ * split here leaves out the hardware queues, the expert prefetch ring and the step staging, so the
+ * resident experts are counted a little high and the chunk a little low, never the other way.
+ *
+ * Where the rule does not apply (one card, the default placement, a host pool, nothing declared by
+ * LoRA or a control vector) nothing changes and one line says why the default stands; where it
+ * applies, one line says what was chosen and why, and where it keeps the default for a reason the
+ * operator can lift, it says so.
+ *
+ * A raised chunk keeps the default's arena levels (chunk_raised_, arena_ladder): the stager's ring
+ * is at the arena's top, which a level lends, so a step is staged only if it is above every level;
+ * a 4096-row level under an 8192 chunk would leave steps of 1025..4096 rows reading the pool in place. */
+/* Checkpoints inside a prefill chunk (--checkpoint-inside, Config::ckpt_inside_cuts). Where they
+ * apply, a prefill alone in its step keeps the checkpoint interval's snapshots inside its chunk
+ * instead of ending a chunk at each, so the chunk (--max-num-batched-tokens, or the automatic
+ * rule's) and the resume points are chosen apart. auto takes them under --prefix-resume nearest;
+ * under exact only `on` does, an operator's statement that this model's prefill is
+ * partition-invariant (a hit at a point inside a cold run's chunk recomputes the rest of that
+ * chunk in another partition). Every reason they do not apply is said once, here. */
+void Engine::resolve_ckpt_inside() {
+    cfg_.ckpt_inside_cuts = 0;
+    const int plugin_cuts = rad_tools_ckpt_cuts(plugins_);
+    const int cuts = std::min(plugin_cuts, kMaxStepCkpts);
+    const bool asked = cfg_.checkpoint_inside == 1;
+    std::string why;
+    if (cfg_.checkpoint_inside == 0)
+        why = "--checkpoint-inside off";
+    else if (!cfg_.prefix_cache)
+        why = "the prefix cache is off, so nothing resumes from a checkpoint";
+    else if (cfg_.checkpoint_slots == 0)
+        why = "--checkpoint-slots 0 keeps no snapshot";
+    else if (cfg_.checkpoint_interval <= 0)
+        why = "no checkpoint interval (--checkpoint-interval 0)";
+    else if (cuts <= 0)
+        why = ckpt_snap_ok_ ? "the model's plugin takes one snapshot inside a step (a spanned "
+                              "prompt's tail snapshot), not several: it exports no rad_arch_ckpt_cuts"
+                            : "the model's plugin takes no snapshot inside a step: it exports no "
+                              "rad_arch_ckpt_cuts";
+    else if (cfg_.prefill_span > 1)
+        why = "--prefill-span carries several intervals a step already, and writes no checkpoint "
+              "inside a span";
+    else if (cfg_.prefix_exact && !asked)
+        why = "--prefix-resume exact resumes only where a cold run's chunk starts, and a resume "
+              "point inside a chunk recomputes the rest of it in another partition, which no kernel "
+              "promises to round alike; name --checkpoint-inside on where this model's prefill is "
+              "shown partition-invariant, or --prefix-resume nearest";
+    if (!why.empty()) {
+        RAD_INFO("checkpoint inside: off -- %s; every checkpoint interval splits a prefill chunk%s",
+                 why.c_str(), asked ? " (--checkpoint-inside on was asked for)" : "");
+        if (asked) decide("--checkpoint-inside", "off", why);
+        return;
+    }
+    cfg_.ckpt_inside_cuts = cuts;
+    const std::string how =
+        fmt("a prefill alone in its step takes up to %d checkpoints inside its chunk (the model's "
+            "plugin takes %d%s), so the interval no longer splits it%s", cuts, plugin_cuts,
+            plugin_cuts > cuts ? fmt(", the core %d", kMaxStepCkpts).c_str() : "",
+            cfg_.prefix_exact ? "; under --prefix-resume exact by --checkpoint-inside on, which "
+                                "states this model's prefill partition-invariant: a hit inside a "
+                                "cold run's chunk is bit-identical only if it is"
+                              : "");
+    RAD_INFO("checkpoint inside: on -- %s", how.c_str());
+    decide("--checkpoint-inside", "on", how);
+}
+
+void Engine::auto_chunk() {
+    AutoChunkGate gate;
+    gate.named_max        = cfg_.given.count("--max-num-batched-tokens") > 0;
+    gate.max_not_default  = !gate.named_max && cfg_.max_tok != kAutoChunkBase;
+    gate.tp               = cfg_.tp != 1 || ranks_.size() != 1;
+    gate.deterministic    = cfg_.deterministic;
+    gate.debug_graph      = cfg_.debug_graph;
+    gate.calib_or_kld     = cfg_.calib() || cfg_.kld();
+    gate.disk_tier        = cfg_.weights_disk_tier;
+    gate.no_host_pool     = cfg_.host_pool_mib <= 0;
+    gate.lora             = cfg_.lora.enabled();
+    gate.cvec             = cvec_.loaded();
+    gate.host_backend     = device_is_host();
+    gate.span             = cfg_.prefill_span > 1;
+    gate.kv_resident      = cfg_.kv_resident > 0;
+    gate.placement        = cfg_.placement != "auto" && cfg_.placement != "expert_tiered";
+    gate.generator        = arch_probe_.gen_rows > 0 || arch_probe_.step_rows > 0;
+    const std::string skip = autochunk_skip_reason(gate);
+    if (!skip.empty()) {
+        RAD_INFO("prefill chunk: %lld tokens%s -- the automatic choice does not apply: %s",
+                 (long long)cfg_.max_tok, gate.named_max ? " as named" : " kept", skip.c_str());
+        return;
+    }
+    Rank& r0 = *ranks_[0];
+    if (const int ds = rad_dev_set(r0.device); ds < 0) {
+        RAD_INFO("prefill chunk: %lld tokens kept -- the automatic choice does not apply: the card could not be "
+                 "selected for the sizing declares (%s); name --max-num-batched-tokens to choose",
+                 (long long)cfg_.max_tok, rad_strerror(ds));
+        return;
+    }
+    auto size_declare = [&](int64_t tok, Program* out) {
+        const int64_t keep = cfg_.max_tok;
+        cfg_.max_tok = tok;   /* the sampler's planes are sized from it (declare_sampler) */
+        const RadBuildCtx bc = build_ctx(r0.index, tok);
+        const int st = rad_tools_declare(plugins_, meta_, bc, out,
+                                         [this](RadBuilder* bb, int64_t lw) {
+                                             return declare_sampler(0, bb, lw, true);
+                                         },
+                                         nullptr, sources(), false, nullptr, &expert_profile_);
+        cfg_.max_tok = keep;
+        return st;
+    };
+    Program p0, p1;
+    int st = size_declare(kAutoChunkBase, &p0);
+    if (st >= 0) st = size_declare(kAutoChunkCap, &p1);
+    if (st < 0) {
+        RAD_INFO("prefill chunk: %lld tokens kept -- the sizing declare failed (%s); name "
+                 "--max-num-batched-tokens to choose", (long long)kAutoChunkBase, rad_strerror(st));
+        return;
+    }
+    WeightFootprint wf;
+    weight_footprint(p0, &wf, TablePlacement::Vram, TablePlacement::Disk, device_is_host(), file_ != nullptr);
+    if (!wf.routed || wf.experts <= 0) {   /* a dense model reads nothing from host memory */
+        RAD_INFO("prefill chunk: %lld tokens kept -- the model has no routed experts to read from host memory",
+                 (long long)kAutoChunkBase);
+        return;
+    }
+
+    VramFacts f{};
+    RadDeviceProps props{};
+    rad_dev_props(r0.device, &props);
+    f.capacity = props.vram_bytes;
+    f.free     = props.vram_free;
+    f.unified  = props.unified != 0;
+    f.host_pinned = f.unified ? cfg_.host_pool_mib * ((int64_t)1 << 20) : 0;
+    arena_plan_bytes(p0, nullptr, &f.arena);
+    int64_t arena1 = 0;
+    arena_plan_bytes(p1, nullptr, &arena1);
+    f.statics = wf.statics;
+    f.experts = wf.experts;
+    f.lends   = VMem::supported();
+    f.expert_floor = expert_vram_floor(wf, cfg_.host_pool_mib * ((int64_t)1 << 20));
+    {
+        const int64_t ctx = cfg_.max_ctx ? cfg_.max_ctx : meta_.n_ctx_train;
+        const int64_t MiB = (int64_t)1 << 20;
+        KVManager probe;
+        probe.set_drafter_window_snapshot(drafter_window_snap(p0));
+        if (declare_ring_windows(probe, p0) == RAD_OK && probe.plan_groups(p0.kv_groups, cfg_) == RAD_OK) {
+            f.kv_ceiling = probe.ceiling(ctx);
+            f.kv_fixed   = probe.fixed_bytes();
+            const int64_t cap_mib = f.kv_ceiling > 0 ? (f.kv_ceiling + MiB - 1) / MiB : f.capacity / MiB;
+            const int64_t need = probe.pool_mib_for_tokens(std::max<int64_t>(ctx, 1), cap_mib);
+            if (need >= 0) f.kv_one = need * MiB;
+            f.kv_one = std::max(f.kv_one, (f.kv_fixed + MiB - 1) / MiB * MiB);
+        }
+    }
+    VramBudget vb;
+    if (vram_budget_trial(cfg_, { f }, &vb) < 0) {
+        RAD_INFO("prefill chunk: %lld tokens kept -- the card's split could not be estimated before "
+                 "the model is declared; name --max-num-batched-tokens to choose",
+                 (long long)kAutoChunkBase);
+        return;
+    }
+    AutoChunkIn in;
+    in.expert_bytes   = wf.experts;
+    in.resident_bytes = vb.experts;
+    in.arena_base     = f.arena;
+    in.arena_cap      = arena1;
+    in.vram_capacity  = f.capacity;
+    const AutoChunkOut out = autochunk_choose(in);
+    if (out.staged_bytes <= 0) {   /* every expert is on the card: the default stands */
+        RAD_INFO("prefill chunk: %lld tokens kept -- every routed expert is on the card, none is read from "
+                 "host memory", (long long)kAutoChunkBase);
+        return;
+    }
+    const std::string staged = humanb(out.staged_bytes);
+    if (out.tok <= kAutoChunkBase) {
+        RAD_INFO("prefill chunk: %lld tokens kept -- %s of routed experts are read from host memory "
+                 "a chunk, and %s",
+                 (long long)kAutoChunkBase, staged.c_str(),
+                 out.arena_limited ? "a longer chunk's activation arena would pass 1/8 of the card"
+                                   : "the link does not outlast the compute at that size");
+        return;
+    }
+    /* With checkpoints inside a chunk (resolve_ckpt_inside) the interval splits no prefill alone
+     * in its step, so it stays where it is, named or not, and resume points stay that close. */
+    const bool inside = cfg_.ckpt_inside_cuts > 0;
+    if (!inside && cfg_.given.count("--checkpoint-interval") && cfg_.checkpoint_interval < out.tok) {
+        RAD_INFO("prefill chunk: %lld tokens kept -- %s of routed experts are read from host memory "
+                 "a chunk, and a chunk of %lld would help, but --checkpoint-interval %lld splits "
+                 "every chunk first; raise both to take it", (long long)kAutoChunkBase, staged.c_str(),
+                 (long long)out.tok, (long long)cfg_.checkpoint_interval);
+        return;
+    }
+    cfg_.max_tok = out.tok;
+    chunk_raised_ = true;
+    std::string ck;
+    if (inside && cfg_.checkpoint_interval < out.tok) {
+        ck = fmt(", checkpoints every %lld kept inside it (--checkpoint-inside)",
+                 (long long)cfg_.checkpoint_interval);
+    } else if (!cfg_.given.count("--checkpoint-interval") && cfg_.checkpoint_interval < out.tok) {
+        cfg_.checkpoint_interval = out.tok;
+        ck = fmt(" and --checkpoint-interval %lld (a chunk is split at the interval first)", (long long)out.tok);
+    }
+    const std::string why =
+        fmt("%s of routed experts are read from host memory a chunk, about %.1f s at an assumed "
+            "%.0f GB/s, which %lld tokens take to compute at an assumed %.0f tokens/s; a chunk of "
+            "%lld is the next size up%s, activation arena %s of a %s card. Name "
+            "--max-num-batched-tokens%s to choose your own",
+            staged.c_str(), (double)out.staged_bytes / kAutoChunkLinkBps, kAutoChunkLinkBps / 1e9,
+            (long long)out.wanted_tok, kAutoChunkComputeTokS, (long long)out.tok,
+            out.arena_limited ? " but the arena share holds it back" : (out.tok >= kAutoChunkCap ? " (the cap)" : ""),
+            humanb(out.arena_at_tok).c_str(), humanb(f.capacity).c_str(),
+            ck.empty() || inside ? "" : " and --checkpoint-interval");
+    RAD_INFO("prefill chunk: --max-num-batched-tokens %lld%s: %s", (long long)out.tok, ck.c_str(), why.c_str());
+    decide("--max-num-batched-tokens", std::to_string(cfg_.max_tok), why);
+    if (!ck.empty() && !inside)
+        decide("--checkpoint-interval", std::to_string(cfg_.checkpoint_interval),
+               "follows the chosen prefill chunk: a chunk is split at the interval first");
+}
+
 int Engine::declare() {
     /* An architecture that declares no streamed ops cannot stream, so with --kv-resident set on one
      * the flag is turned off here, with the decision named, before anything is planned for it. */
@@ -1769,6 +2030,7 @@ int Engine::declare() {
          * a tail snapshot can be taken inside the last chunk: the plugin cuts its step for it and
          * a hit resumes at the nearest snapshot (the exact grid snapshots where a chunk starts). */
         cfg_.ckpt_stage = ckpt_snap_ok_ && !cfg_.prefix_exact;
+        resolve_ckpt_inside();
         if (draft_tree_) {
             const char* why = "the model's plugin measured a gain with them";
             RAD_INFO("draft trees: asked -- %s", why);
@@ -1882,11 +2144,10 @@ int Engine::declare() {
                        : "the model carries no vision tower");
     }
 
-    /* --prefill-interleave not given: auto:1, decode-only steps for as long as a chunk step took,
-     * so decoders keep about half their rate while prompts prefill (measured on Flash-Next: 8
-     * decoders beside a 64K prefill, 12 -> 41 tokens/s each). Not where the schedule must not
-     * follow timing (--deterministic) or nothing decodes beside a prefill (a generator's passes,
-     * KL mode's scoring); an explicit N or auto[:SHARE] is kept as given. */
+    /* --prefill-interleave not given: auto:0.25, decode-only steps for a quarter of a chunk
+     * step's time while prompts prefill beside decoding sequences. Not where the schedule must
+     * not follow timing (--deterministic) or nothing decodes beside a prefill (a generator's
+     * passes, KL mode's scoring); an explicit N or auto[:SHARE] is kept as given. */
     if (!cfg_.prefill_interleave_set) {
         RadArchProbe pb{};
         (void)rad_tools_probe(plugins_, meta_, &pb, cfg_.image_gen_max_pixels, cfg_.image_gen_max_refs);
@@ -1897,9 +2158,9 @@ int Engine::declare() {
                    "timing-independent schedule (--prefill-interleave N or auto overrides it)");
         } else {
             cfg_.prefill_interleave = -1;
-            cfg_.prefill_interleave_share = 1.0;
-            decide("--prefill-interleave", "auto:1", "decode-only steps for as long as a chunk "
-                   "step took while prompts prefill beside decoding sequences");
+            cfg_.prefill_interleave_share = 0.25;
+            decide("--prefill-interleave", "auto:0.25", "decode-only steps for a quarter of a "
+                   "chunk step's time while prompts prefill beside decoding sequences");
         }
     }
 
@@ -2003,6 +2264,7 @@ int Engine::declare() {
      * may derive its expert-parallel split from it (rad_expert_profile), which every rank must
      * see alike. */
     RAD_TRY(expert_profile_load());
+    auto_chunk();
 
     /* Declare once per rank (rank and world_size in RadBuildCtx; the plugin declares dimensions
      * already divided, spec §9), every rank concurrently on its own thread. Concurrency is
@@ -2290,14 +2552,12 @@ void Engine::probe_arena_levels() {
     lo = std::max<int64_t>(lo, 256);
     arena_span_rows_ = 0;
     const int64_t span_rows = cfg_.prefill_span > 1 ? prefill_shared_tok(cfg_) : 0;
-    const int64_t ladder_cap = span_rows > 0 ? std::min(span_rows, cfg_.max_tok) : cfg_.max_tok;
-    std::vector<int64_t> want;
-    for (int64_t R = lo; R < ladder_cap; R *= 4) want.push_back(R);
-    if (span_rows >= lo && span_rows < cfg_.max_tok &&
-        std::find(want.begin(), want.end(), span_rows) == want.end()) {
-        want.push_back(span_rows);
-        std::sort(want.begin(), want.end());
-    }
+    const std::vector<int64_t> want = arena_ladder(lo, cfg_.max_tok, span_rows, chunk_raised_);
+    if (chunk_raised_)
+        RAD_INFO("activation arena: no level above %lld tokens for the raised chunk of %lld, as at the "
+                 "default chunk of %lld, so every step above that size stages the pooled experts",
+                 (long long)(want.empty() ? 0 : want.back()), (long long)cfg_.max_tok,
+                 (long long)kAutoChunkBase);
 
     /* One sizing declare per (level, rank), all in parallel: they select and initialise nothing,
      * so they share no state. */
@@ -2443,10 +2703,11 @@ int Engine::plan() {
             f.queue_scratch = rad_dev_resident_scratch_bytes(&props);
             f.capacity = props.vram_bytes;
             f.free     = props.vram_free;
-            /* Unified memory: the pinned host pool is the same RAM as the card, so the
-             * budget charges it against the one ledger. */
+            /* Unified memory: pinned host pools share the same RAM ledger as device allocations. */
             f.unified     = props.unified != 0;
-            f.host_pinned = f.unified ? cfg_.host_pool_mib * ((int64_t)1 << 20) : 0;
+            const bool need_kv_host = !cfg_.prefix_cache_save.empty() || cfg_.handoff_pool_mib > 0;
+            const int64_t kv_host_mib = need_kv_host ? cfg_.prefix_cache_mib : 0;
+            f.host_pinned = f.unified ? (cfg_.host_pool_mib + kv_host_mib) * ((int64_t)1 << 20) : 0;
             /* On integrated graphics an eighth of host memory stays the host's, on top of the free
              * figure's own bound (core/device/hip.cpp), so the OS is not driven to reclaim and
              * kill. */
@@ -3044,7 +3305,7 @@ int Engine::plan() {
         int s = RAD_OK;
         {
             TpCardPause pause({ r->device });
-            s = r->pools.configure(rc, props.vram_bytes);
+            s = r->pools.configure(rc, props.vram_bytes, nullptr, nullptr, r->index);
         }
         RAD_INFO("pools:\n%s", r->pools.fit_report().c_str());
         if (s < 0) {
@@ -3086,6 +3347,7 @@ int Engine::plan() {
         in.container = file_ != nullptr;
         in.file_relayout = file_ != nullptr;
         in.host_backend = device_is_host();
+        in.rank = r->index;
         Planner planner(in);
         s = planner.plan(&r->plan);
         if (cfg_.debug_placement || s < 0)
@@ -3149,6 +3411,14 @@ int Engine::size_checkpoint_store(int64_t slot, const char* what, const std::str
 
     int64_t still = cfg_.prefix_cache_mib * ((int64_t)1 << 20) + late_step_host_bytes_;
     for (const auto& r : ranks_) still += arena_host_bytes(r->program);
+    {
+        /* KV-stream mirrors and a prefill end's handoff pool are pinned after this store; count
+         * them now so choosing auto checkpoint slots cannot reserve away their headroom. */
+        KVStreamHostUse stream_host;
+        for (const auto& r : ranks_) kvstream_host_add(&stream_host, r->kv);
+        still += stream_host.sum.host_bytes;
+        if (cfg_.handoff_pool_mib > 0) still += (int64_t)cfg_.handoff_pool_mib << 20;
+    }
     /* The fewest snapshots the store means to hold, in bytes: the count below which prefix reuse
      * is not worth the pinning. It is what the reserve below must not decide away, and it scales
      * with the model's own state -- any hybrid's linear layers, any KV encoding's mirror -- since
@@ -3508,6 +3778,12 @@ int Engine::start() {
     RAD_TRY(plan());
     bringup.unlock();
     RAD_TRY(load_weights());
+    // The width of an all-gather must agree even on heterogeneous devices.
+    for (const auto& r : ranks_) {
+        if (r->sampler.has_compact_traversal()) continue;
+        for (auto& peer : ranks_) peer->sampler.disable_compact_traversal();
+        break;
+    }
     RAD_TRY(configure_kv());
 
     bool stage_logged = false;
@@ -3537,6 +3813,12 @@ int Engine::start() {
          * static plan, which may still stage file-tier weights on demand. */
         RAD_TRY(r->mover.bind_compute_stream(r->ctx.stream(), r->ctx.device()));
         r->mover.bind_lane1(r->ctx.lane1_slot());
+        // configure_kv cannot predict whether the DMA address checks in
+        // bind_compute_stream will succeed. When the mover retained its
+        // maintenance stream, KV can use it without opening another queue.
+        if (!r->mover.shares_compute_stream())
+            r->tierx.borrow_transfer_stream(r->mover.transfer_stream(), r->ctx.stream(),
+                                            *r->ctx.lane1_slot());
 
         /* Seed every resident movable unit's host copy from its slab, so its first demotion is a
          * copyless drop rather than a D2H (all movable experts have a pool slot). After load and
@@ -4013,6 +4295,12 @@ int Engine::dump() {
  * tokenizer.json beside a checkpoint. A missing one is refused here rather than at the first
  * request (spec §4.2, §12). */
 int Engine::load_vocab() {
+    RAD_TRY(read_vocab());
+    return build_vocab_view();
+}
+
+/* load_vocab without the sampler's view and the grammar index (prompt_server). */
+int Engine::read_vocab() {
     VocabBuild vb;
     if (file_) {
         VocabSection vs = file_->vocab();
@@ -4096,7 +4384,7 @@ int Engine::load_vocab() {
 
     RAD_INFO("vocab: %d tokens, bos=%d eos=%d%s", vocab_->n_tokens(), vocab_->bos(), vocab_->eos(),
              vocab_->chat_template().empty() ? ", no chat template" : "");
-    return build_vocab_view();
+    return RAD_OK;
 }
 
 /* The sampler's view of the vocabulary and the grammar engine's index over it. The index sorts

@@ -80,6 +80,12 @@ int Engine::step_state_init() {
                     drafter_.name ? drafter_.name : "(none)", drafter_.kind, drafter_.depth);
             return RAD_E_UNSUPPORTED;
         }
+        if (drafter_.depth > RAD_MTP_COUPLE_MAX_ROUNDS) {
+            RAD_ERR("--draft-coupling: drafter '%s' declares depth %d, above the coupled plane's "
+                    "%d rounds", drafter_.name ? drafter_.name : "(none)", drafter_.depth,
+                    (int)RAD_MTP_COUPLE_MAX_ROUNDS);
+            return RAD_E_INVAL;
+        }
         const Program& prog = ranks_[0]->program;
         /* By name in each rank's own program: handles index the program that declared them
          * (advance_all), and the draws are staged on every rank. */
@@ -233,8 +239,10 @@ int Engine::step_state_init() {
             (int64_t)RAD_MTP_COUPLE_MAX_ROUNDS * couple_rows_ * (int64_t)sizeof(RadMtpCoupleState),
             RAD_MEM_HOST_PINNED));
         if (!depth_rb_) return RAD_E_NOMEM;
+        /* Host reads depth_rb_ / couple_readback_ on the strength of depth_ev_, so it must release
+         * at system scope (not RAD_EVENT_LOCAL; see device.h). */
         for (RadEvent& e : depth_ev_)
-            RAD_TRY(rad_event_create_as(&e, RAD_EVENT_LOCAL | RAD_EVENT_HOST_WAIT));
+            RAD_TRY(rad_event_create(&e));
         depth_row_.assign((size_t)n_slot, DraftDepthRow{});
         depth_of_.assign((size_t)n_slot, 0);
         RAD_INFO("draft depth adaptive: 1..%d draft(s) a step, the chain goes on while the product of "
@@ -259,8 +267,12 @@ int Engine::step_state_init() {
 
     if (!cfg_.draft_conf_file.empty()) RAD_TRY(conf_init());
 
-    RAD_TRY(rad_event_create_as(&step_end_, RAD_EVENT_LOCAL | RAD_EVENT_HOST_WAIT));
-    RAD_TRY(rad_event_create_as(&tok_end_, RAD_EVENT_LOCAL | RAD_EVENT_HOST_WAIT));
+    /* The host reads device-written pinned buffers (slots_host_, so.rb, couple_readback_,
+     * stream_ctl_p_, pooled_host_, score_host) on the strength of step_end_ and tok_end_.
+     * Release at system scope (not RAD_EVENT_LOCAL; see device.h) so completion waits for
+     * in-flight PCIe writes to host memory even under concurrent link traffic. */
+    RAD_TRY(rad_event_create(&step_end_));
+    RAD_TRY(rad_event_create(&tok_end_));
     return RAD_OK;
 }
 
@@ -310,7 +322,7 @@ int Engine::conf_init() {
     conf_x_host_ = static_cast<uint16_t*>(
         rad_dev_alloc(conf_rows_ * conf_dim_ * (int64_t)sizeof(uint16_t), RAD_MEM_HOST_PINNED));
     if (!conf_x_host_) return RAD_E_NOMEM;
-    RAD_TRY(rad_event_create_as(&conf_ev_, RAD_EVENT_LOCAL | RAD_EVENT_HOST_WAIT));
+    RAD_TRY(rad_event_create(&conf_ev_));
     conf_k_.assign((size_t)cfg_.max_seqs, -1);
     conf_z_.assign((size_t)cfg_.max_seqs * DraftConfSeq::kPos, 0.0f);
     conf_got_.assign((size_t)cfg_.max_seqs, 0);
@@ -889,8 +901,23 @@ int Engine::issue_serial_drafter(int step, StepOut& so) {
             if (!any) break;
         }
         const auto tA = std::chrono::steady_clock::now();
-        const RadBatch* db = sched_.serial_batch(rd, step);
+        BatchBuilder::BuildFault df;
+        const RadBatch* db = sched_.serial_batch(rd, step, &df);
         if (!db) {
+            if (df.status < 0) {
+                if (df.seq != 0) {
+                    RAD_WARN("drafter '%s': serial pass %d for sequence %llu: %s; failing that "
+                             "sequence", drafter_.name, rd, (unsigned long long)df.seq,
+                             df.why ? df.why : rad_strerror(df.status));
+                    (void)sched_.fail_request(df.seq, df.status, df.why);
+                    sched_.serial_cancel();
+                    serial_rounds_ = serial_rows_ = serial_done_ = 0;
+                    return RAD_OK;
+                }
+                RAD_ERR("drafter '%s': serial pass %d: %s", drafter_.name, rd,
+                        df.why ? df.why : rad_strerror(df.status));
+                return df.status;
+            }
             if (history_only) {
                 RAD_ERR("'%s' calibration: missing history batch for step %d", drafter_.name, step);
                 return RAD_E_STATE;
@@ -1030,10 +1057,15 @@ int Engine::finish_serial_drafter(const StepOut& so) {
             if (so.first_row[i] < 0) continue;
             const StepSlot& S = slots_host_[e.card];   /* in range: the builder refuses others */
             if (S.acc != so.accepted[i] || S.tok[0] != so.token[i]) {
+                const int32_t d0 = (e.n_spec > 0 && e.draft) ? e.draft[0] : -1;
+                const int32_t y0 = (so.first_row[i] >= 0 && (size_t)so.first_row[i] < so.rows.size())
+                                       ? so.rows[(size_t)so.first_row[i]]
+                                       : -1;
                 RAD_ERR("drafter '%s': the card accepted %d draft(s) ending in token %d for "
                         "sequence %llu and the host %d ending in %d; the draft passes ran from "
-                        "the card's", drafter_.name, S.acc, S.tok[0],
-                        (unsigned long long)e.seq, so.accepted[i], so.token[i]);
+                        "the card's (card=%d dev=%d n_spec=%d host_d0=%d y0=%d slot_ctx=%d)",
+                        drafter_.name, S.acc, S.tok[0], (unsigned long long)e.seq, so.accepted[i],
+                        so.token[i], e.card, e.dev ? 1 : 0, e.n_spec, d0, y0, S.ctx);
                 return RAD_E_STATE;
             }
         }
@@ -1334,7 +1366,21 @@ int Engine::issue_block_drafter(int step, StepOut& so) {
      * the committed end, and the reach guard holds proposals back until the window has slid past it
      * (Scheduler::block_begin). A tree verify's context rows store only the accepted path, at its
      * committed positions (ADV_CTXTREE). */
-    const RadBatch* const cb = sched_.block_context(step);
+    BatchBuilder::BuildFault cf;
+    const RadBatch* const cb = sched_.block_context(step, &cf);
+    if (!cb && cf.status < 0) {
+        if (cf.seq != 0) {
+            RAD_WARN("drafter '%s': block context pass %d for sequence %llu: %s; failing that "
+                     "sequence", drafter_.name, step, (unsigned long long)cf.seq,
+                     cf.why ? cf.why : rad_strerror(cf.status));
+            (void)sched_.fail_request(cf.seq, cf.status, cf.why);
+            sched_.block_cancel();
+            return RAD_OK;
+        }
+        RAD_ERR("drafter '%s': block context pass %d: %s", drafter_.name, step,
+                cf.why ? cf.why : rad_strerror(cf.status));
+        return cf.status;
+    }
     if (cb) {
         if (tree_) RAD_TRY(advance_all(ADV_CTXTREE, 0, false));
         RAD_TRY(block_pass(cb, "context", step));
@@ -1347,30 +1393,47 @@ int Engine::issue_block_drafter(int step, StepOut& so) {
          * whole, say) would leave the drafter's window in the slot as the previous tenant's pages.
          * Such a checkpoint is not committed (Scheduler::skip_ckpt_commit), so no hit resumes from
          * it, and is counted; warned once. */
-        if (cfg_.checkpoint_draft_window && !cb) {
+        if (!cb) {
             for (const StepEntry& e : sched_.plan().e)
-                if (e.ckpt_slot >= 0 && e.ckpt_tok >= 0) {
-                    sched_.skip_ckpt_commit(e.seq, (int64_t)e.ctx_len + e.ckpt_tok + 1);
+                for_each_ckpt(e, [&](int32_t tok, int32_t ck_slot) {
+                    sched_.skip_ckpt_commit(e.seq, (int64_t)e.ctx_len + tok + 1);
                     if (!ckpt_stale_warned_) {
                         ckpt_stale_warned_ = true;
                         RAD_WARN("step %d saves a checkpoint (slot %d) with no drafter context pass "
                                  "behind it (%s), so the drafter's window in that slot would be "
                                  "stale: not committed (radiance:draft_window_stale_ckpt_total; "
-                                 "--checkpoint-draft-window; warned once)", step, (int)e.ckpt_slot,
+                                 "--checkpoint-draft-window; warned once)", step, (int)ck_slot,
                                  sched_.block_context_skipped()
                                      ? "this step was --draft-max-lanes gated off whole"
                                      : "no live row had one");
                     }
-                }
+                });
         }
-        ckpt_save_skip_ = cfg_.checkpoint_draft_window && !cb;
+        ckpt_save_skip_ = !cb;
         const int ss = save_checkpoints();
         ckpt_save_skip_ = false;
         RAD_TRY(ss);
     }
     if (n <= 0) return RAD_OK;
-    const RadBatch* qb = sched_.block_query(step);
-    if (!qb) return RAD_OK;
+    BatchBuilder::BuildFault qf;
+    const RadBatch* qb = sched_.block_query(step, &qf);
+    if (!qb) {
+        if (qf.status < 0) {
+            if (qf.seq != 0) {
+                RAD_WARN("drafter '%s': block query pass %d for sequence %llu: %s; failing that "
+                         "sequence", drafter_.name, step, (unsigned long long)qf.seq,
+                         qf.why ? qf.why : rad_strerror(qf.status));
+                (void)sched_.fail_request(qf.seq, qf.status, qf.why);
+                sched_.block_cancel();
+                block_rows_ = 0;
+                return RAD_OK;
+            }
+            RAD_ERR("drafter '%s': block query pass %d: %s", drafter_.name, step,
+                    qf.why ? qf.why : rad_strerror(qf.status));
+            return qf.status;
+        }
+        return RAD_OK;
+    }
     /* --draft-coupling: stage draws only once a query batch will actually run. */
     if (mtp_couple_) RAD_TRY(stage_couple_draws(block_row_.data(), n));
     RAD_TRY(advance_all(ADV_BLOCK, 0, false));
@@ -1510,10 +1573,15 @@ int Engine::finish_block_drafter(const StepOut& so) {
             if (so.first_row[i] < 0) continue;
             const StepSlot& S = slots_host_[e.card];   /* in range: the builder refuses others */
             if (S.acc != so.accepted[i] || S.tok[0] != so.token[i]) {
+                const int32_t d0 = (e.n_spec > 0 && e.draft) ? e.draft[0] : -1;
+                const int32_t y0 = (so.first_row[i] >= 0 && (size_t)so.first_row[i] < so.rows.size())
+                                       ? so.rows[(size_t)so.first_row[i]]
+                                       : -1;
                 RAD_ERR("drafter '%s': the card accepted %d draft(s) ending in token %d for "
                         "sequence %llu and the host %d ending in %d; the query pass ran from the "
-                        "card's", drafter_.name, S.acc, S.tok[0], (unsigned long long)e.seq,
-                        so.accepted[i], so.token[i]);
+                        "card's (card=%d dev=%d n_spec=%d host_d0=%d y0=%d slot_ctx=%d)",
+                        drafter_.name, S.acc, S.tok[0], (unsigned long long)e.seq, so.accepted[i],
+                        so.token[i], e.card, e.dev ? 1 : 0, e.n_spec, d0, y0, S.ctx);
                 sched_.block_end();
                 return RAD_E_STATE;
             }

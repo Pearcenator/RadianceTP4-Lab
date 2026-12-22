@@ -24,11 +24,6 @@ struct TableCopy {
     size_t bytes = 0;       /* the mapping's length: the table rounded up to 2 MiB */
 };
 
-/* Copy [src, src + n) of `file`'s mapping (file offset `foff`) into a new locked region. RAD_OK with
- * `out` filled, or an error with `why` and nothing held. */
-int  table_copy_make(const RadFile& file, const uint8_t* src, int64_t n, int64_t foff,
-                     TableCopy* out, std::string* why);
-
 /* What table_copy_fill did, for the line the engine logs. */
 struct TableCopyStats {
     int     threads  = 0;       /* readers */
@@ -37,6 +32,11 @@ struct TableCopyStats {
     bool    kept     = false;   /* the source's pages were left in the page cache */
     double  seconds  = 0;       /* the reads and the check */
 };
+
+/* Copy [src, src + n) of `file`'s mapping (file offset `foff`) into a new locked region. RAD_OK with
+ * `out` filled, or an error with `why` and nothing held. */
+int  table_copy_make(const RadFile& file, const uint8_t* src, int64_t n, int64_t foff,
+                     TableCopy* out, std::string* why, TableCopyStats* stats = nullptr);
 
 /* Whether the copy leaves the source's pages in the page cache. `env` is RADIANCE_TABLE_KEEP_CACHE:
  * "1" keeps them, "0" drops them, null or anything else is automatic. Automatic keeps them when the

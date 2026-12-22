@@ -870,63 +870,6 @@ void shape_cases(std::vector<Hand>& hs) {
         .pi("M", 3).pi("n", 256).pf("limit", 16.0).pi("round", 0).pi("group", 128)
         .ps("dtype", "bf16").refuses(RAD_E_SHAPE);
 
-    /* ---- swiglu_clamped_had_quant_i8g capacity validation and live cap ----------------------- */
-    add(hs, "live=1 caps rows, out_bf16 sentinel", "swiglu_clamped_had_quant_i8g", 1e-2)
-        .df(RAD_BF16, { 3, 512 }, 48, 3.0f)
-        .fc(RAD_I8, { 3, 256 }, 7.0f, true)
-        .fc(RAD_F32, { 3, 2 }, -7.0f, true)
-        .fc(RAD_BF16, { 3, 256 }, 9.0f, true)
-        .idx({ 1 }).pi("M", 3).pi("n", 256).pf("limit", 7.0).pi("group", 128).ps("dtype", "bf16");
-    add(hs, "refused: short q without live", "swiglu_clamped_had_quant_i8g", 0.0)
-        .df(RAD_BF16, { 3, 512 }, 49, 3.0f)
-        .fc(RAD_I8, { 1, 256 }, 7.0f, true)
-        .fc(RAD_F32, { 3, 2 }, -7.0f, true)
-        .fc(RAD_BF16, { 3, 256 }, 9.0f, true)
-        .pi("M", 3).pi("n", 256).pf("limit", 7.0).pi("group", 128).ps("dtype", "bf16")
-        .refuses(RAD_E_SHAPE);
-    add(hs, "refused: short q with live=1", "swiglu_clamped_had_quant_i8g", 0.0)
-        .df(RAD_BF16, { 3, 512 }, 50, 3.0f)
-        .fc(RAD_I8, { 1, 256 }, 7.0f, true)
-        .fc(RAD_F32, { 3, 2 }, -7.0f, true)
-        .fc(RAD_BF16, { 3, 256 }, 9.0f, true)
-        .idx({ 1 }).pi("M", 3).pi("n", 256).pf("limit", 7.0).pi("group", 128).ps("dtype", "bf16")
-        .refuses(RAD_E_SHAPE);
-    add(hs, "refused: short scale with live=1", "swiglu_clamped_had_quant_i8g", 0.0)
-        .df(RAD_BF16, { 3, 512 }, 51, 3.0f)
-        .fc(RAD_I8, { 3, 256 }, 7.0f, true)
-        .fc(RAD_F32, { 1, 2 }, -7.0f, true)
-        .fc(RAD_BF16, { 3, 256 }, 9.0f, true)
-        .idx({ 1 }).pi("M", 3).pi("n", 256).pf("limit", 7.0).pi("group", 128).ps("dtype", "bf16")
-        .refuses(RAD_E_SHAPE);
-    add(hs, "refused: short out_bf16 with live=1", "swiglu_clamped_had_quant_i8g", 0.0)
-        .df(RAD_BF16, { 3, 512 }, 52, 3.0f)
-        .fc(RAD_I8, { 3, 256 }, 7.0f, true)
-        .fc(RAD_F32, { 3, 2 }, -7.0f, true)
-        .fc(RAD_BF16, { 1, 256 }, 9.0f, true)
-        .idx({ 1 }).pi("M", 3).pi("n", 256).pf("limit", 7.0).pi("group", 128).ps("dtype", "bf16")
-        .refuses(RAD_E_SHAPE);
-    add(hs, "refused: short q with live=0", "swiglu_clamped_had_quant_i8g", 0.0)
-        .df(RAD_BF16, { 3, 512 }, 53, 3.0f)
-        .fc(RAD_I8, { 1, 256 }, 7.0f, true)
-        .fc(RAD_F32, { 3, 2 }, -7.0f, true)
-        .fc(RAD_BF16, { 3, 256 }, 9.0f, true)
-        .idx({ 0 }).pi("M", 3).pi("n", 256).pf("limit", 7.0).pi("group", 128).ps("dtype", "bf16")
-        .refuses(RAD_E_SHAPE);
-    add(hs, "refused: live dtype f32, no writes", "swiglu_clamped_had_quant_i8g", 0.0)
-        .df(RAD_BF16, { 3, 512 }, 54, 3.0f)
-        .fc(RAD_I8, { 3, 256 }, 7.0f, true)
-        .fc(RAD_F32, { 3, 2 }, -7.0f, true).none()
-        .fc(RAD_F32, { 1 }, 1.0f)
-        .pi("M", 3).pi("n", 256).pf("limit", 7.0).pi("group", 128).ps("dtype", "bf16")
-        .refuses(RAD_E_DTYPE);
-    add(hs, "refused: empty live shape, no writes", "swiglu_clamped_had_quant_i8g", 0.0)
-        .df(RAD_BF16, { 3, 512 }, 55, 3.0f)
-        .fc(RAD_I8, { 3, 256 }, 7.0f, true)
-        .fc(RAD_F32, { 3, 2 }, -7.0f, true).none()
-        .bytes(RAD_I32, { 0 }, { 1 }, 1, std::vector<uint8_t>(4, 0), false)
-        .pi("M", 3).pi("n", 256).pf("limit", 7.0).pi("group", 128).ps("dtype", "bf16")
-        .refuses(RAD_E_SHAPE);
-
     /* ---- scale_rows without its optional residual (the table always passes `add`) ---------- */
     add(hs, "no add, act sigmoid", "scale_rows", 1e-6).df(RAD_F32, { 4, 70 }, 72)
         .df(RAD_F32, { 4 }, 73, 2.0f).none().z(RAD_F32, { 4, 70 }).pi("M", 4).pi("n", 70)

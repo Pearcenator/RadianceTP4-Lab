@@ -157,57 +157,6 @@ int Engine::run_encodes() {
         sched_.fail_media_item(&it, RAD_E_INVAL, why);
     };
 
-    auto cache_key_of = [&](const mm::Item& it) -> MmCacheKey {
-        uint64_t th = 0xcbf29ce484222325ull;
-        for (uint8_t t : it.types) { th ^= t; th *= 0x100000001b3ull; }
-        MmCacheKey k;
-        k.key_hi = it.key_hi;
-        k.key_lo = it.key_lo;
-        k.types_hash = th;
-        k.n_rows = it.n_rows();
-        k.n_expand = (int64_t)it.expand.size();
-        k.n_aux = enc.n_aux;
-        k.audio = audio;
-        return k;
-    };
-    auto cache_lookup = [&](mm::Item& it) -> bool {
-        if (enc.align_dim > 0 || enc.bound_dim > 0 || enc.span_rows != 0 || !it.types.empty())
-            return false;
-        if (it.key_hi == 0 && it.key_lo == 0) return false;
-        const auto hit = mm_cache_idx_.find(cache_key_of(it));
-        if (hit == mm_cache_idx_.end()) return false;
-        mm_cache_.splice(mm_cache_.begin(), mm_cache_, hit->second);
-        it.embd = hit->second->embd;
-        it.aux_embd = hit->second->aux_embd;
-        it.seg_done = it.n_seg;
-        it.encoded = true;
-        it.pixels.clear();
-        it.pixels.shrink_to_fit();
-        return true;
-    };
-    auto cache_store = [&](const mm::Item& it) {
-        if (enc.align_dim > 0 || enc.bound_dim > 0 || enc.span_rows != 0 || !it.types.empty())
-            return;
-        if ((it.key_hi == 0 && it.key_lo == 0) || it.embd.empty()) return;
-        int64_t bytes = (int64_t)(it.embd.size() * sizeof(uint16_t));
-        for (const auto& plane : it.aux_embd) bytes += (int64_t)(plane.size() * sizeof(uint16_t));
-        if (bytes <= 0 || bytes > kMmCacheBudget) return;
-        const MmCacheKey k = cache_key_of(it);
-        if (auto prev = mm_cache_idx_.find(k); prev != mm_cache_idx_.end()) {
-            mm_cache_bytes_ -= prev->second->bytes;
-            mm_cache_.erase(prev->second);
-            mm_cache_idx_.erase(prev);
-        }
-        while (mm_cache_bytes_ + bytes > kMmCacheBudget && !mm_cache_.empty()) {
-            mm_cache_bytes_ -= mm_cache_.back().bytes;
-            mm_cache_idx_.erase(mm_cache_.back().key);
-            mm_cache_.pop_back();
-        }
-        mm_cache_.push_front(MmCacheEntry{ k, it.embd, it.aux_embd, bytes });
-        mm_cache_idx_[k] = mm_cache_.begin();
-        mm_cache_bytes_ += bytes;
-    };
-
     std::vector<BatchBuilder::EncoderPart> parts;
     int64_t np = 0, nr = 0, n_segs = 0;
     int32_t seg_grid = 0;
@@ -216,10 +165,6 @@ int Engine::run_encodes() {
         mm::Item& it = *ip;
         if (it.cancelled.load(std::memory_order_acquire) ||
             it.encoded || it.kind != pass_kind) continue;
-        if (it.seg_done == 0 && it.embd.empty() && cache_lookup(it)) {
-            ++n_items;
-            continue;
-        }
         if (it.seg_done == 0 && it.embd.empty()) {
             if (it.n_rows() < 0 || enc.n_embd <= 0 || enc.n_aux < 0 ||
                 enc.n_aux > RAD_ENCODER_MAX_AUX ||
@@ -398,6 +343,14 @@ int Engine::run_encodes() {
         const int64_t plane_bytes = total_rows * n_embd * (int64_t)sizeof(uint16_t);
         void* span_ptr = (!typed.empty() && enc.span_rows)
             ? r0.ctx.buf_ptr(enc.span_rows) : nullptr;
+        if (!typed.empty()) {
+            bool need_span = false;
+            for (const TypedPart& t : typed)
+                for (size_t ty : t.it->types)
+                    if (ty != 1 && ty <= 3) { need_span = true; break; }
+            if ((enc.span_rows && !span_ptr) || (need_span && !span_ptr))
+                return finish_copies(RAD_E_STATE);
+        }
         const bool have_span = span_ptr != nullptr;
         const int64_t span_bytes = have_span
             ? 4 * n_embd * (int64_t)sizeof(uint16_t) : 0;
@@ -515,7 +468,6 @@ int Engine::run_encodes() {
                 it.encoded = true;
                 it.pixels.clear();
                 it.pixels.shrink_to_fit();
-                cache_store(it);
                 ++n_items;
                 if (dump_dir && *dump_dir) dump(it, ".bf16", it.embd.data(), it.embd.size());
             }

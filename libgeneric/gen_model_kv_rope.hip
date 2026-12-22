@@ -189,21 +189,6 @@ __device__ __forceinline__ void kv_store_body(GEN_KVS_PARAMS) {
     const size_t slot_base = ((size_t)blk * kv_heads * block_size + (size_t)off) * 2 * head_dim;
     const size_t head_step = (size_t)block_size * 2 * head_dim;
 
-    if ((((uintptr_t)k | (uintptr_t)v | (uintptr_t)kv) & 15u) == 0u &&
-        ((head_dim | k_ld | v_ld) & 7u) == 0u) {
-        const uint32_t hd8 = head_dim >> 3;
-        const uint32_t total8 = kv_heads * hd8;
-        const uint4* __restrict__ k4 = reinterpret_cast<const uint4*>(k + (size_t)t * k_ld);
-        const uint4* __restrict__ v4 = reinterpret_cast<const uint4*>(v + (size_t)t * v_ld);
-        for (uint32_t j = threadIdx.x; j < total8; j += kThreads) {
-            const uint32_t h = j / hd8, d8 = j % hd8;
-            uint4* __restrict__ c4 = reinterpret_cast<uint4*>(kv + slot_base + (size_t)h * head_step);
-            c4[d8]       = k4[j];
-            c4[hd8 + d8] = v4[j];
-        }
-        return;
-    }
-
     for (uint32_t j = threadIdx.x; j < kv_heads * head_dim; j += kThreads) {
         const uint32_t h = j / head_dim, d = j % head_dim;
         uint16_t* __restrict__ c = kv + slot_base + (size_t)h * head_step;

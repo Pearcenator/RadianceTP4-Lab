@@ -294,6 +294,7 @@ def cell_yaml(p):
         "    num-speculative-tokens: 5",
         "    draft-coupling: on",
         "    draft-verify: traversal",
+        '    draft-hybrid: "off"',
         "    draft-confidence: /models/dspark-conf.bin",
         *(["    draft-max-lanes: %d" % draft_max_lanes] if p["seqs"] > draft_max_lanes else []),
         "    temp: 1.0",

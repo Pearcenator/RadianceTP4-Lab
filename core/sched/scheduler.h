@@ -21,6 +21,7 @@
 #include "suffix.h"
 #include "diag/diagnose.h"
 
+#include <algorithm>
 #include <atomic>
 #include <chrono>
 #include <condition_variable>
@@ -122,6 +123,7 @@ struct SchedReq {
      * and extended by each later one. It depends on the tokens alone, so preemption keeps it; it
      * is keyed by request id, so a recycled slot starts over, and a closed request frees it. */
     NgramIndex ngram_ix;
+    NgramIndex guard_ix;
     /* Prompt lookup's record on this text for the verify gate (lookup.h): it describes the text,
      * so preemption keeps it; a new request starts it over. */
     LookupSeq  look;
@@ -143,6 +145,8 @@ struct SchedReq {
      * client's tokens into a re-admitted slot. */
     bool     reap_pending = false;
     int64_t  pending_ckpt = -1;  /* absolute position this step's chunk checkpoints at */
+    /* And the ones before it inside the chunk (--checkpoint-inside), ascending. */
+    InsideCkpts pending_more{};
 
     /* The checkpoint the linear state is seeded from on admission, handed to the sequence's first
      * entry as StepEntry::ckpt_restore. Never held across a step: nothing pins a checkpoint slot,
@@ -172,7 +176,7 @@ struct SchedReq {
     bool     media_no_skip = false;
     bool     media_skip_checked = false;
 
-    /* --sched-policy throughput: the waiting queue's sort keys (Scheduler::score_waiting). `cost`
+    /* throughput admission: the waiting queue's sort keys (Scheduler::score_waiting). `cost`
      * is the prefill left after the cache, a restored token counted at a fraction of a computed
      * one; until the request is scored it is the whole sequence. `aged`: it has waited past
      * --sched-max-wait-ms since it arrived or was last preempted, and goes first in its priority.
@@ -274,6 +278,9 @@ public:
     /* Frees blocks immediately rather than at completion (spec §14); otherwise the pool shrinks
      * under exactly the load that cancels. */
     int      cancel(uint64_t id);
+    /* A draft batch could not be staged for one request (e.g. its state/KV ran out): fail just
+     * that sequence with status/why, as a prefill build fault does, rather than the engine. */
+    int      fail_request(uint64_t id, int status, const char* why);
     Request* find(uint64_t id);
     /* Fail every request prefilling in the step just committed, with `why` for the client: a streamed
      * group's resolve latched overflow, so their selection tables no longer address the pool
@@ -563,7 +570,7 @@ public:
         int32_t  card = -1;
     };
     int serial_begin(int* rounds, SerialRow* out, int max);
-    const RadBatch* serial_batch(int round, int step);
+    const RadBatch* serial_batch(int round, int step, BatchBuilder::BuildFault* fault = nullptr);
     /* Round 0 is the history pass (null when no row needs one); round 1 is always null, because
      * round 0 carries it. Call serial_end() once the step has committed. */
     void serial_end(int rounds_done);
@@ -606,6 +613,9 @@ public:
      * in the order block_query() emits them. */
     int block_begin(int block, int depth, int window, int32_t mask, BlockRow* out, int max,
                     bool on_card = false, bool prefix_head = false);
+    /* Drop the snapshot after a failed draft batch build without advancing its watermarks. */
+    void block_cancel();
+    void serial_cancel();
     /* How many running sequences the step just run decoded (produced a token for), the load a
      * block drafter's block length is chosen by. Read before block_begin(). */
     int decoded_seqs() const;
@@ -622,7 +632,7 @@ public:
     }
     /* Null when there is nothing to build (`block_` empty) and on a step --draft-max-lanes skipped
      * whole (block_skip_, the zero-draft path below). */
-    const RadBatch* block_context(int step);
+    const RadBatch* block_context(int step, BatchBuilder::BuildFault* fault = nullptr);
     /* The engine saved the checkpoint of `seq` at `pos` without a valid drafter window (no
      * context pass behind its step, or the drafter group's window rows were not held): do not
      * commit it, and count it. The slot is released when the next step begins. */
@@ -634,7 +644,7 @@ public:
     /* Consumes the mark for (seq, pos), if any. Every entry of a step's checkpoint consumes its
      * mark in commit (running or not), so none outlives the step that made it. */
     bool take_ckpt_skip(uint64_t seq, int64_t pos);
-    const RadBatch* block_query(int step);
+    const RadBatch* block_query(int step, BatchBuilder::BuildFault* fault = nullptr);
     /* After commit: move each row's filled drafter range over what its context pass wrote, or, on
      * a step the gate skipped, invalidate it at the committed end (see block_skip_). Also clears
      * the block snapshot and the skip marker. */
@@ -694,7 +704,7 @@ public:
      * where its chat history ends (Request::history_end). */
     int64_t plan_chunk(int64_t n_computed, int64_t n_target, int64_t budget,
                        int64_t* checkpoint_pos, int64_t keep_at = 0,
-                       const Request* r = nullptr) const;
+                       const Request* r = nullptr, InsideCkpts* more = nullptr) const;
     /* Visible for tests: `want` tokens of `r` from `n_computed` cut so the chunk ends inside no run
      * the language model reads both ways (RadEncoderDecl::bidirectional): before the run on a
      * quantum, or at its end when the chunk starts in it and `budget` holds that, else 0. A run
@@ -715,7 +725,20 @@ public:
     /* Whether a checkpoint may lie inside a chunk (RadBatch::ckpt_cut): the plugin snapshots
      * inside the step (RadArchProbe::ckpt_snap_ok) and the engine holds a stage for it. Set once
      * by the engine after init; false keeps every checkpoint at a chunk's end. */
-    void    set_ckpt_inside(bool on) { ckpt_inside_ = on; builder_.set_ckpt_cut(on); }
+    void    set_ckpt_inside(bool on) {
+        ckpt_inside_ = on;
+        builder_.set_ckpt_cut(ckpt_inside_ || inside_cuts_ > 0);
+    }
+    /* How many checkpoints a prefill alone in its step may carry inside its chunk
+     * (--checkpoint-inside, ChunkGeometry::inside), each one the stage holds a snapshot for. Set
+     * once by the engine after init; 0 (the default) splits a chunk at every interval as before.
+     * Under exact the geometry's grid is then the interval, which a chunk split at every interval
+     * also starts on, so 0 here keeps every resume exact. */
+    void    set_inside_cuts(int64_t k) {
+        inside_cuts_ = std::clamp<int64_t>(k, 0, kMaxStepCkpts);
+        builder_.set_ckpt_cut(ckpt_inside_ || inside_cuts_ > 0);
+    }
+    int64_t inside_cuts() const { return inside_cuts_; }
     void    set_cvec_cast(CvecCastState* st) { builder_.set_cvec_cast(st); }
     /* Whether the step just planned leaves a prompt with at least the stager's smallest pass still
      * to prefill, so the next step most likely carries a chunk the stager arms for. */
@@ -754,6 +777,15 @@ private:
     int64_t       span_min_ = 0;
     /* set_ckpt_inside */
     bool          ckpt_inside_ = false;
+    /* set_inside_cuts */
+    int64_t       inside_cuts_ = 0;
+    /* Whether this step's prefill is alone in its step and may take its checkpoints inside its
+     * chunk (set_inside_cuts): set by step() for the step it plans and read by plan_chunk. True
+     * outside a step, so plan_chunk called directly answers for a lone prefill. */
+    bool          inside_now_ = true;
+    /* Steps whose checkpoints inside a chunk were dropped because the step was not one prefill
+     * alone after all (step()); warned once. */
+    int64_t       inside_dropped_ = 0;
     /* Set by admit_one when it held the admitted chunk back: what it would have taken. */
     int64_t       admit_full_ = 0;
     bool          admit_next_step_ = false;   /* admit_one's refusal is a wait for the next step */
@@ -1141,7 +1173,7 @@ private:
     double  ema_chunk_s_ = 0.0, ema_decode_s_ = 0.0;
     bool    has_decoding_locked() const;
     void    step_cost_locked(bool chunk, double seconds);
-    /* --mixed-step-target-ms: learned mixed-step cap and whether this planning pass has a decoder
+    /* optional mixed-step target: learned mixed-step cap and whether this planning pass has a decoder
      * whose output latency the cap protects. */
     MixedStepTarget mixed_target_;
     bool            mixed_target_active_ = false;
@@ -1166,7 +1198,7 @@ private:
 
     /* ordering */
     bool ahead_of(int32_t a, int32_t b) const;
-    /* waiting_'s order: ahead_of under --sched-policy latency; under throughput priority, then
+    /* waiting_'s order: ahead_of under latency admission; under throughput priority, then
      * the aged by how long they waited, then the cheapest to start (SchedReq::cost). */
     bool waits_ahead_of(int32_t a, int32_t b) const;
     bool throughput() const { return cfg_.sched_policy == Config::SchedPolicy::Throughput; }
@@ -1186,6 +1218,22 @@ private:
     void close_request(SchedReq& s, ReqState st, const char* reason, bool defer_free = false,
                        bool publish = true, int status = RAD_OK, const char* why = nullptr);
     void reserve_ckpt(StepEntry& e, const Request& r, int64_t pos, int32_t tok);
+    /* reserve_ckpt for a chunk's checkpoints inside it (`more`, StepEntry::ckpt_more) and then
+     * its deepest at `pos` (-1 for none). A refused one is not taken: the plugin is handed one cut
+     * fewer. */
+    void reserve_ckpts(StepEntry& e, const Request& r, int64_t pos, const InsideCkpts& more);
+    /* Gives back the checkpoints inside a chunk a step that is not one prefill alone planned
+     * (step()); warns once. */
+    void drop_inside_ckpts_unless_lone();
+    /* A checkpoint slot for the state at `pos`, or -1 where none is taken (R-SWA, a refusal). */
+    int32_t reserve_ckpt_slot(const Request& r, int64_t pos);
+    /* plan_chunk for a prefill alone in its step whose checkpoints may lie inside its chunk
+     * (set_inside_cuts): see the definition. */
+    int64_t plan_inside(int64_t n_computed, int64_t n_target, int64_t budget,
+                        int64_t* checkpoint_pos, int64_t keep_at, const Request* r,
+                        InsideCkpts* more) const;
+    /* Whether a chunk ending at `end` would end inside a run `r` reads both ways (bidi_fit). */
+    bool bidi_cuts_run(const Request& r, int64_t end, int64_t n_target) const;
     /* What reap() does once nothing points at the slot: give the blocks back, forget the id,
      * destroy the Request and return the slot. Called by reap() directly, or by the sweep in
      * commit() for a request whose reap arrived while something still pointed at it. */
@@ -1227,6 +1275,9 @@ private:
      * preempted request: after --preempt-wait-ms the scheduler reclaims cache blocks and preempts
      * a decoding runner until one of them can prefill. A runner still prefilling is not a victim. */
     bool preempted_can_prefill(const SchedReq& s) const;
+    /* True when reclaiming cache-only blocks (without preempting any runner or assuming a prefix
+     * hit on `s`) gives enough room for `s`'s whole recompute beside every runner. */
+    bool preempted_could_prefill(const SchedReq& s) const;
     int64_t blocks_still_needed(const Request& r, int32_t g, int64_t block_size) const;
     bool refill_cap(const Request& r, HitCap* cap) const;
     /* A fresh prefill: the whole prompt plus one decode position fits in every FULL paged group,

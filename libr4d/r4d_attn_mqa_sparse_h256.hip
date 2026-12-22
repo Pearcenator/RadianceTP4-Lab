@@ -1575,17 +1575,15 @@ extern "C" int r4d_rad_mqa_attn_sparse_h256(const RadArgs* a, RadStream s) {
     const uint32_t gx = r4d_cliff_rows((uint32_t)M, (uint32_t)((long)m.splits * hg), kWaves);
     const dim3 grid(gx, (unsigned)m.splits, (unsigned)hg);
     const bool chain_req = r4d_geti_or(a, "chain", 0) != 0 && M <= 32;
-    const bool chain_main = chain_req;
     const bool h8 = heads <= 8;
     const int rc = fp8
-        ? (h8 ? emit_mqa_main<true,  true>(s, chain_main, grid, m)
-              : emit_mqa_main<true,  false>(s, chain_main, grid, m))
-        : (h8 ? emit_mqa_main<false, true>(s, chain_main, grid, m)
-              : emit_mqa_main<false, false>(s, chain_main, grid, m));
+        ? (h8 ? emit_mqa_main<true,  true>(s, chain_req, grid, m)
+              : emit_mqa_main<true,  false>(s, chain_req, grid, m))
+        : (h8 ? emit_mqa_main<false, true>(s, chain_req, grid, m)
+              : emit_mqa_main<false, false>(s, chain_req, grid, m));
     if (rc != RAD_OK || !m.part) return rc;
     const uint32_t mgx = r4d_cliff_rows((uint32_t)M, (uint32_t)heads, 1u);
-    const bool chain_merge = chain_req;
     const dim3 mgrid(mgx, (unsigned)heads);
-    return chain_merge ? R4D_EMIT(s, mqa_sparse_h256_merge<r4dchain>,     mgrid, dim3(kMergeThreads), 0, m)
-                       : R4D_EMIT(s, mqa_sparse_h256_merge<R4dUnchained>, mgrid, dim3(kMergeThreads), 0, m);
+    return chain_req ? R4D_EMIT(s, mqa_sparse_h256_merge<r4dchain>,     mgrid, dim3(kMergeThreads), 0, m)
+                     : R4D_EMIT(s, mqa_sparse_h256_merge<R4dUnchained>, mgrid, dim3(kMergeThreads), 0, m);
 }

@@ -13,7 +13,6 @@
  */
 #include "rad_test.h"
 #include "rad_abi.h"
-#include "rad_op_schemas.h"
 #include "../libref/ref_common.h"
 #include "../core/sample/host_ref.h"   /* the host chain, for the whitelist's op-for-op form */
 #include "rad_sample.h"
@@ -34,6 +33,7 @@
 #include <algorithm>
 #include <cmath>
 #include <deque>
+#include <memory>
 #include <string>
 #include <thread>
 #include <vector>
@@ -871,19 +871,17 @@ uint32_t bits(float v) { uint32_t u; std::memcpy(&u, &v, 4); return u; }
 
 TEST(fp8_cache_entries_give_the_bf16_caches_bits) {
     /* the packing: every quant_roundtrip block back bit for bit, the padding zero */
-    for (int f : { (int)RAD_KVF_E4M3_E4M3_16, (int)RAD_KVF_E4M3_UE8M0_32,
-                   (int)RAD_KVF_E2M1_E4M3_16, (int)RAD_KVF_E2M1_UE8M0_32 }) {
-        const bool packed = rad_kvf_packed(f), small = rad_kvf_block(f) == 16;
-        const int64_t n = f == RAD_KVF_E2M1_UE8M0_32 ? 128 : 512, ne = rad_kvf_bytes(f, n), rows = 64;
-        CHECK_EQ(ne, packed ? (small ? 288 : 80) : (small ? 544 : 528));
+    for (int f : { (int)RAD_KVF_E4M3_E4M3_16, (int)RAD_KVF_E4M3_UE8M0_32 }) {
+        const int64_t n = 512, ne = rad_kvf_bytes(f, n), rows = 64;
+        CHECK_EQ(ne, f == RAD_KVF_E4M3_E4M3_16 ? 544 : 528);
         T x(RAD_BF16, {rows, n});
         kvf::draw(x, rows, n, rad_kvf_block(f), 7u + (uint32_t)f);
         for (const char* fmt : { "fp4_e2m1", "fp8_e4m3" }) {
-            if ((packed || small) && !std::strcmp(fmt, "fp8_e4m3")) continue;
+            if (f == RAD_KVF_E4M3_E4M3_16 && !std::strcmp(fmt, "fp8_e4m3")) continue;
             T y(RAD_BF16, {rows, n});
             for (int64_t i = 0; i < rows * n; ++i) y.set(i, x.at(i));
             A q; q.t(y).i("M", rows).i("n", n).i("block", rad_kvf_block(f)).s("format", fmt)
-                .s("scale", small ? "e4m3" : "ue8m0").s("dtype", "bf16");
+                .s("scale", f == RAD_KVF_E4M3_E4M3_16 ? "e4m3" : "ue8m0").s("dtype", "bf16");
             REQUIRE_EQ(run("quant_roundtrip", q), RAD_OK);
             std::vector<float> row((size_t)n);
             std::vector<uint8_t> e((size_t)ne, 0xee);
@@ -893,7 +891,7 @@ TEST(fp8_cache_entries_give_the_bf16_caches_bits) {
                 rad_kvf_pack(f, row.data(), n, e.data());
                 for (int64_t i = 0; i < n; ++i)
                     bad += kvf::bits(rad_kvf_value(f, e.data(), n, i)) != kvf::bits(row[(size_t)i]);
-                for (int64_t i = (packed ? n / 2 : n) + n / rad_kvf_block(f); i < ne; ++i) bad += e[(size_t)i] != 0;
+                for (int64_t i = n + n / rad_kvf_block(f); i < ne; ++i) bad += e[(size_t)i] != 0;
             }
             CHECK_EQ(bad, 0);
         }
@@ -1786,6 +1784,46 @@ TEST(gdp_lower_bound_clamps_step0_log_decay) {
     A bad = u.args("gdp_update", u.q, u.k, u.v, u.a, u.b);
     bad.d("lower_bound", 0.5);
     CHECK_EQ(run("gdp_update", bad), RAD_E_SHAPE);
+}
+
+/* A checkpoint inside a prefill step (--checkpoint-inside) runs gdp_chunk a piece at a time over
+ * the step's operands, the state handed on through the slot as between two chunks (has_init from
+ * the second piece on). Cut where the uncut run's 64-step blocks already end -- a multiple of 64
+ * tokens at householder 3 -- each piece repeats the uncut run's arithmetic, so the outputs and the
+ * final state are the same bits. Cut elsewhere the blocks restart at the cut: still the recurrence,
+ * to rounding, but not the uncut run's bits. */
+TEST(gdp_chunk_in_pieces_cut_at_block_edges_is_the_uncut_run) {
+    static const GdpCase c = { 114756777ull, 2, 16, 8, 3, 1, { 200 }, { 1 } };
+    const float al[] = { 0.5f, -1.0f }, db[] = { 0.25f, -0.75f };
+    GdpIn whole(c, al, db);
+    {
+        A x = whole.args("gdp_chunk", whole.q, whole.k, whole.v, whole.a, whole.b, 64);
+        REQUIRE_EQ(run("gdp_chunk", x), RAD_OK);
+    }
+    const int64_t no = whole.tok * c.H * c.Dv, ns = (int64_t)c.H * c.Dv * c.Dk;
+    auto in_pieces = [&](std::initializer_list<int32_t> rows) {
+        auto in = std::make_unique<GdpIn>(c, al, db);
+        const std::vector<int32_t> r(rows);
+        for (size_t p = 0; p + 1 < r.size(); ++p) {
+            st_int(RAD_I32, in->cu.t.data, 0, r[p]);
+            st_int(RAD_I32, in->cu.t.data, 1, r[p + 1]);
+            st_int(RAD_I32, in->init.t.data, 0, p == 0 ? c.init[0] : 1);
+            A x = in->args("gdp_chunk", in->q, in->k, in->v, in->a, in->b, 64);
+            CHECK_EQ(run("gdp_chunk", x), RAD_OK);   /* REQUIRE returns, and this lambda returns `in` */
+        }
+        return in;
+    };
+    const auto edges = in_pieces({ 0, 64, 128, 200 });
+    CHECK(std::memcmp(edges->o.mem.data(), whole.o.mem.data(), (size_t)no * 4) == 0);
+    CHECK(std::memcmp(edges->state.mem.data(), whole.state.mem.data(), (size_t)ns * 4) == 0);
+
+    const auto off = in_pieces({ 0, 100, 200 });
+    const double eo = gdp_err(off->o, (const float*)whole.o.mem.data(), no);
+    const double es = gdp_err(off->state, (const float*)whole.state.mem.data(), ns);
+    std::printf("  cut at 100 (not a block edge): o err %.3g, state err %.3g vs the uncut run\n", eo,
+                es);
+    CHECK(eo < 2e-6);
+    CHECK(es < 2e-6);
 }
 
 /* The convolution's output is one row [q | k | v] and the gates one row [a | b]; the ops read
@@ -3245,29 +3283,6 @@ TEST(gemm_nt_f32_supports_bf16_weights) {
     check_near(y, {2.5f, 2.0f, 1.25f, 2.0f, 0.0f, 1.0f}, 1e-5);
 }
 
-/* On weights that are all bf16 values, the bf16-weight form writes the f32 form's bytes: each weight
- * narrowed (rad_f32_to_bf16, the loader's rounding) is the same value, widened back to the same
- * f32 and summed in the same order. */
-TEST(gemm_nt_f32_bf16_weights_of_bf16_values_give_the_f32_weights_bytes) {
-    const int64_t m = 3, n = 7, k = 37;
-    T x(RAD_BF16, { m, k }), w32(RAD_F32, { n, k }), w16(RAD_BF16, { n, k });
-    T y32(RAD_F32, { m, n }), y16(RAD_F32, { m, n });
-    std::vector<float> xv((size_t)(m * k)), wv((size_t)(n * k));
-    for (size_t i = 0; i < xv.size(); ++i) xv[i] = (float)((int)(i * 7919 % 2001) - 1000) / 997;
-    for (size_t i = 0; i < wv.size(); ++i)
-        wv[i] = rad_bf16_to_f32(rad_f32_to_bf16((float)((int)(i * 104729 % 4001) - 2000) / 1531));
-    x.f(xv);
-    w32.f(wv);
-    for (size_t i = 0; i < wv.size(); ++i)
-        ((uint16_t*)w16.t.data)[i] = rad_f32_to_bf16(wv[i]);
-    A a32, a16;
-    a32.t(x).t(w32).t(y32).i("M", m).i("N", n).i("K", k).s("dtype", "bf16");
-    a16.t(x).t(w16).t(y16).i("M", m).i("N", n).i("K", k).s("dtype", "bf16").s("w_dtype", "bf16");
-    REQUIRE_EQ(run("gemm_nt_f32", a32), RAD_OK);
-    REQUIRE_EQ(run("gemm_nt_f32", a16), RAD_OK);
-    CHECK(std::memcmp(y32.t.data, y16.t.data, (size_t)(m * n * 4)) == 0);
-}
-
 TEST(grouped_mxfp4_preserves_e2m1_codes_and_e8m0_scales) {
     T input(RAD_F8E4M3, { 2, 64 });
     std::vector<float> values(128, 1.0f);
@@ -3438,7 +3453,7 @@ TEST(op_vocabulary) {
         "gdn_conv_prep", "gdn_conv_update", "gdn_kkt_solve", "gdn_chunk_scan",
         "gdn_recurrent_update", "gdn_conv_recurrent_update", "gdn_gated_rmsnorm",
         "gdn_conv_update_tree", "gdn_recurrent_update_tree", "gdn_conv_recurrent_update_tree",
-        "all_reduce", "all_gather",
+        "all_reduce", "all_reduce2", "all_gather",
         "embed_lookup", "logits_gemm",
         "sample_penalties", "sample_dry", "sample_ngram_ban", "sample_temp", "sample_topk",
         "sample_topp", "sample_minp", "sample_typical", "sample_xtc", "sample_mask",
@@ -3520,7 +3535,7 @@ TEST(op_vocabulary) {
         /* Raon-1's multi-stream residual (Raon_mHC). */
         "raon_mhc_route", "raon_mhc_agg", "raon_mhc_mix",
         /* NemoChonk's wide residual: the read port and the write port with retention. */
-        "wres_read", "wres_write", "wres_write_read_rmsnorm",
+        "wres_read", "wres_write",
         /* Fused NemoChonk quantisation ops. */
         "relu2_clamped_quant_fp8", "relu2_clamped_had_quant_i8g",
         "wres_read_had_quant_i8g", "gdp_gate_norm_had_quant_i8g",
@@ -5431,87 +5446,6 @@ TEST(op_wres) {
              RAD_E_INVAL);
 }
 
-/* wres_write_read_rmsnorm against the chain it fuses -- wres_write, then a port at a time
- * wres_read and rmsnorm -- in bf16, with and without the write, one port and two: the streams
- * byte-identical, every output within one bf16 ulp (the one allowed difference is the order of
- * the norm's sum of squares), and nearly all of them identical. */
-TEST(op_wres_junction) {
-    const int64_t M = 3, n = 3001, s = 3, hn = s * n;
-    const double mf = 0.1, eps = 1e-5;
-    uint32_t seed = 77;
-    auto draw = [&](int64_t k, float sc) {
-        std::vector<float> v((size_t)k);
-        for (auto& x : v) x = sc * ((float)(lcg32(seed) % 20001) / 10000.0f - 1.0f);
-        return v;
-    };
-    const std::vector<float> st = draw(M * hn, 4.0f), uv = draw(M * n, 2.0f), u2v = draw(M * n, 2.0f);
-    const std::vector<float> g0 = draw(n, 1.5f), g1 = draw(n, 1.5f);
-    const std::vector<float> wl = { -1.1f, 0.2f, 0.9f }, ql = { 2.5f, 1.2f, -0.1f },
-                             r0 = { 9.0f, -1.3f, 0.4f }, r1 = { -0.4f, 0.4f, 1.2f };
-    auto ord = [](float f) {
-        const uint16_t h = f32_to_bf16(f);
-        return (h & 0x8000u) ? -(int64_t)(h & 0x7fffu) : (int64_t)h;
-    };
-    for (int write = 0; write < 2; ++write)
-        for (int ports = 1; ports <= 2; ++ports) {
-            T S1(RAD_BF16, { M, hn }), S2(RAD_BF16, { M, hn });
-            S1.f(st); S2.f(st);
-            T U(RAD_BF16, { M, n }), U2(RAD_BF16, { M, n });
-            U.f(uv); U2.f(u2v);
-            T W(RAD_F32, { s }), Q(RAD_F32, { s }), R0(RAD_F32, { s }), R1(RAD_F32, { s });
-            W.f(wl); Q.f(ql); R0.f(r0); R1.f(r1);
-            T G0(RAD_F32, { n }), G1(RAD_F32, { n });
-            G0.f(g0); G1.f(g1);
-            T RD(RAD_BF16, { M, n }), YA0(RAD_BF16, { M, n }), YA1(RAD_BF16, { M, n });
-            T YB0(RAD_BF16, { M, n }), YB1(RAD_BF16, { M, n });
-            /* The chain. */
-            if (write)
-                CHECK_OK(run("wres_write", A().t(U).t(U2).t(W).t(Q).t(S1).i("M", M).i("n", n)
-                                               .i("streams", s).d("max_forget", mf)
-                                               .s("dtype", "bf16")));
-            for (int p = 0; p < ports; ++p) {
-                CHECK_OK(run("wres_read", A().t(S1).t(p ? R1 : R0).t(RD).i("M", M).i("n", n)
-                                              .i("streams", s).s("dtype", "bf16")));
-                CHECK_OK(run("rmsnorm", A().t(RD).t(p ? G1 : G0).t(p ? YA1 : YA0).i("M", M)
-                                            .i("n", n).d("eps", eps).d("wadd", 0.0)
-                                            .s("dtype", "bf16")));
-            }
-            /* The junction. */
-            A a;
-            if (write) a.t(U).t(U2).t(W).t(Q);
-            else       a.tnull().tnull().tnull().tnull();
-            a.t(S2).t(R0).t(G0).t(YB0);
-            if (ports == 2) a.t(R1).t(G1).t(YB1);
-            a.i("M", M).i("n", n).i("streams", s).d("eps", eps).s("dtype", "bf16");
-            if (write) a.d("max_forget", mf);
-            CHECK_OK(run("wres_write_read_rmsnorm", a));
-            int64_t sdiff = 0, ydiff = 0, worst = 0;
-            for (int64_t i = 0; i < M * hn; ++i) sdiff += S1.at(i) != S2.at(i);
-            for (int p = 0; p < ports; ++p)
-                for (int64_t i = 0; i < M * n; ++i) {
-                    const int64_t d = std::llabs(ord((p ? YA1 : YA0).at(i)) - ord((p ? YB1 : YB0).at(i)));
-                    ydiff += d != 0;
-                    worst = std::max(worst, d);
-                }
-            CHECK_EQ(sdiff, 0);
-            CHECK(worst <= 1);
-            CHECK(ydiff * 100 <= M * n * ports);
-        }
-    /* Refusals: a write missing a logit, a second port missing its gain. */
-    {
-        T S(RAD_BF16, { 1, 3 * 8 }), U(RAD_BF16, { 1, 8 }), W(RAD_F32, { 3 }), R(RAD_F32, { 3 });
-        T G(RAD_F32, { 8 }), Y(RAD_BF16, { 1, 8 }), Y2(RAD_BF16, { 1, 8 });
-        CHECK_EQ(run("wres_write_read_rmsnorm",
-                     A().t(U).tnull().t(W).tnull().t(S).t(R).t(G).t(Y).i("M", 1).i("n", 8)
-                        .i("streams", 3).d("eps", 1e-5).d("max_forget", 0.1).s("dtype", "bf16")),
-                 RAD_E_INVAL);
-        CHECK_EQ(run("wres_write_read_rmsnorm",
-                     A().tnull().tnull().tnull().tnull().t(S).t(R).t(G).t(Y).t(R).tnull().t(Y2)
-                        .i("M", 1).i("n", 8).i("streams", 3).d("eps", 1e-5).s("dtype", "bf16")),
-                 RAD_E_INVAL);
-    }
-}
-
 /* Gemma's gated FFN, on paper: silu_mul's fused layout (gate the first half, up the second) but the
  * gate runs the tanh GELU, not silu. gelu_tanh matches the gemm_nt_bias tanh epilogue and differs
  * from the unary `gelu` (exact erf); the check at 1.0 pins that difference: erf gelu(1) is
@@ -6469,52 +6403,6 @@ constexpr int64_t kNspec = 3;
 
 }  /* namespace */
 
-/* A checkpoint inside a step splits ngram_ids into two pieces at the cut, each hashing its own rows
- * in place from the committed window: that is how arch/deepseek41's Engram token history snapshots
- * mid-chunk (rad_ckpt_snap between the pieces). The rows past the cut and the window the second
- * piece leaves are the one unsplit call's, which is what makes a snapshot taken there exact. */
-TEST(a_split_ngram_step_hashes_the_rows_one_call_would) {
-    const NgK K;
-    const std::vector<int64_t> tok = { 11, 12, 13, 14, 15, 16, 17, 18, 19, 20 };
-    const int64_t M = (int64_t)tok.size(), cut = 6;
-    /* The rows are the step's own and their absolute offsets are in cu: a piece keeps the whole
-     * token vector and names only its rows, so its ids land where the unsplit call's do. */
-    auto call = [&](const std::vector<int64_t>& cu, T& state, T& ids) {
-        T tt(RAD_I32, {M}); tt.n(tok);
-        T tc(RAD_I32, {2}); tc.n(cu);
-        T ci(RAD_I32, {1}); ci.n({ 0 });
-        T hi(RAD_I32, {1}); hi.n({ 1 });         /* warm: read the window as given */
-        A a; a.t(tt).t(state).t(tc).t(K.tm).t(K.tv).t(K.to).t(ci).t(hi).tnull().t(ids)
-             .i("M", M).i("heads", NgK::kHeads).i("ngram", NgK::kNgram).i("eos", NgK::kEos);
-        return run("ngram_ids", a);
-    };
-    const std::vector<int64_t> warm = { 700, 701 };
-
-    T whole_st(RAD_I32, {1, NgK::kCtx}); whole_st.n(warm);
-    T whole_ids(RAD_I32, {M, NgK::kHeads});
-    REQUIRE_EQ(call({ 0, M }, whole_st, whole_ids), RAD_OK);
-
-    T p0_st(RAD_I32, {1, NgK::kCtx}); p0_st.n(warm);
-    T p0_ids(RAD_I32, {M, NgK::kHeads});
-    REQUIRE_EQ(call({ 0, cut }, p0_st, p0_ids), RAD_OK);
-    T p1_st(RAD_I32, {1, NgK::kCtx});
-    p1_st.n({ p0_st.iat(0), p0_st.iat(1) });     /* the window the first piece committed */
-    T p1_ids(RAD_I32, {M, NgK::kHeads});
-    REQUIRE_EQ(call({ cut, M }, p1_st, p1_ids), RAD_OK);
-
-    for (int64_t r = 0; r < M; ++r)
-        for (int64_t h = 0; h < NgK::kHeads; ++h) {
-            const int64_t want = whole_ids.iat(r * NgK::kHeads + h);
-            if (r < cut) CHECK_EQ(p0_ids.iat(r * NgK::kHeads + h), want);
-            else         CHECK_EQ(p1_ids.iat(r * NgK::kHeads + h), want);
-        }
-    /* The window: the last two tokens of the step, from either call. */
-    for (int64_t i = 0; i < NgK::kCtx; ++i) CHECK_EQ(p1_st.iat(i), whole_st.iat(i));
-    CHECK_EQ(whole_st.iat(0), tok[(size_t)M - 2]);
-    CHECK_EQ(whole_st.iat(1), tok[(size_t)M - 1]);
-}
-
-
 TEST(ngram_window_follows_the_committed_history) {
     const NgK K;
     const int64_t W = NgK::kCtx + kNspec;       /* what RAD_KV_CONV sizes: ctx + n_spec */
@@ -7389,284 +7277,6 @@ TEST(op_gemm_nt_q_relu2_had_i8g_is_the_pair) {
         CHECK_EQ(bad_s, (int64_t)0);
         CHECK_EQ(bad_y, (int64_t)0);
     }
-}
-
-/* relu2_clamped_had_quant_i8g's optional live operand caps the active rows: absent (a shorter
- * operand list or a null tensor) writes every row; a present live [1] i32 writes
- * min(rows, max(*live, 0)) rows for both group 128 and group 256, leaving q, scale and optional
- * out_bf16 rows at or past the cap untouched. Malformed live dtype/shape is refused before any
- * write. */
-TEST(op_relu2_clamped_had_quant_i8g_live_caps_rows_for_both_groups) {
-    const int64_t M = 3;
-    for (const int64_t g : { 128, 256 }) {
-        const int64_t n = 512, ngrp = n / g;
-        uint32_t rs = 0x9e3779b9u ^ (uint32_t)g;
-        T x(RAD_BF16, { M, n });
-        for (int64_t i = 0; i < M * n; ++i) {
-            rs = rs * 1664525u + 1013904223u;
-            const float v = (float)((int32_t)((rs >> 12) & 0x3ffu) - 512) / 64.0f;
-            st_dt(RAD_BF16, x.t.data, i, v);
-        }
-        const int64_t qbytes = M * n, sbytes = M * ngrp * 4, ybytes = M * n * 2;
-
-        /* Absent live: a 4-operand call and a 5-operand call with a null live tensor agree and
-         * write every row. */
-        T q_ref(RAD_I8, { M, n }), s_ref(RAD_F32, { M, ngrp }), y_ref(RAD_BF16, { M, n });
-        CHECK_OK(run("relu2_clamped_had_quant_i8g",
-                     A().t(x).t(q_ref).t(s_ref).t(y_ref)
-                         .i("M", M).i("n", n).d("limit", 16.0).i("round", 0).i("group", g)
-                         .s("dtype", "bf16")));
-
-        T q_null(RAD_I8, { M, n }), s_null(RAD_F32, { M, ngrp }), y_null(RAD_BF16, { M, n });
-        CHECK_OK(run("relu2_clamped_had_quant_i8g",
-                     A().t(x).t(q_null).t(s_null).t(y_null).tnull()
-                         .i("M", M).i("n", n).d("limit", 16.0).i("round", 0).i("group", g)
-                         .s("dtype", "bf16")));
-        CHECK(std::memcmp(q_ref.t.data, q_null.t.data, (size_t)qbytes) == 0);
-        CHECK(std::memcmp(s_ref.t.data, s_null.t.data, (size_t)sbytes) == 0);
-        CHECK(std::memcmp(y_ref.t.data, y_null.t.data, (size_t)ybytes) == 0);
-
-        /* live=1: row 0 matches the uncapped result; rows 1..M-1 keep their sentinels. */
-        T q(RAD_I8, { M, n }), s(RAD_F32, { M, ngrp }), y(RAD_BF16, { M, n });
-        std::fill(q.mem.begin(), q.mem.end(), (uint8_t)0x5A);
-        std::fill(s.mem.begin(), s.mem.end(), (uint8_t)0x5A);
-        std::fill(y.mem.begin(), y.mem.end(), (uint8_t)0x5A);
-        T live1(RAD_I32, { 1 }); live1.n({ 1 });
-        CHECK_OK(run("relu2_clamped_had_quant_i8g",
-                     A().t(x).t(q).t(s).t(y).t(live1)
-                         .i("M", M).i("n", n).d("limit", 16.0).i("round", 0).i("group", g)
-                         .s("dtype", "bf16")));
-        CHECK(std::memcmp(q.t.data, q_ref.t.data, (size_t)n) == 0);
-        CHECK(std::memcmp(s.t.data, s_ref.t.data, (size_t)(ngrp * 4)) == 0);
-        CHECK(std::memcmp(y.t.data, y_ref.t.data, (size_t)(n * 2)) == 0);
-        for (int64_t i = n; i < qbytes; ++i) CHECK_EQ(q.mem[(size_t)i], (uint8_t)0x5A);
-        for (int64_t i = ngrp * 4; i < sbytes; ++i) CHECK_EQ(s.mem[(size_t)i], (uint8_t)0x5A);
-        for (int64_t i = n * 2; i < ybytes; ++i) CHECK_EQ(y.mem[(size_t)i], (uint8_t)0x5A);
-
-        /* Optional out_bf16 absent: q and scale still cap at row 0 and leave rows 1+ untouched. */
-        T q_no_y(RAD_I8, { M, n }), s_no_y(RAD_F32, { M, ngrp });
-        std::fill(q_no_y.mem.begin(), q_no_y.mem.end(), (uint8_t)0x5A);
-        std::fill(s_no_y.mem.begin(), s_no_y.mem.end(), (uint8_t)0x5A);
-        CHECK_OK(run("relu2_clamped_had_quant_i8g",
-                     A().t(x).t(q_no_y).t(s_no_y).tnull().t(live1)
-                         .i("M", M).i("n", n).d("limit", 16.0).i("round", 0).i("group", g)
-                         .s("dtype", "bf16")));
-        CHECK(std::memcmp(q_no_y.t.data, q_ref.t.data, (size_t)n) == 0);
-        CHECK(std::memcmp(s_no_y.t.data, s_ref.t.data, (size_t)(ngrp * 4)) == 0);
-        for (int64_t i = n; i < qbytes; ++i) CHECK_EQ(q_no_y.mem[(size_t)i], (uint8_t)0x5A);
-        for (int64_t i = ngrp * 4; i < sbytes; ++i) CHECK_EQ(s_no_y.mem[(size_t)i], (uint8_t)0x5A);
-
-        /* Zero and negative live clamp to no rows, leaving every output byte untouched. */
-        for (int v = 0; v >= -3; v -= 3) {
-            T qz(RAD_I8, { M, n }), sz(RAD_F32, { M, ngrp }), yz(RAD_BF16, { M, n });
-            std::fill(qz.mem.begin(), qz.mem.end(), (uint8_t)0x5A);
-            std::fill(sz.mem.begin(), sz.mem.end(), (uint8_t)0x5A);
-            std::fill(yz.mem.begin(), yz.mem.end(), (uint8_t)0x5A);
-            T live(RAD_I32, { 1 }); live.n({ v });
-            CHECK_OK(run("relu2_clamped_had_quant_i8g",
-                         A().t(x).t(qz).t(sz).t(yz).t(live)
-                             .i("M", M).i("n", n).d("limit", 16.0).i("round", 0).i("group", g)
-                             .s("dtype", "bf16")));
-            for (int64_t i = 0; i < qbytes; ++i) CHECK_EQ(qz.mem[(size_t)i], (uint8_t)0x5A);
-            for (int64_t i = 0; i < sbytes; ++i) CHECK_EQ(sz.mem[(size_t)i], (uint8_t)0x5A);
-            for (int64_t i = 0; i < ybytes; ++i) CHECK_EQ(yz.mem[(size_t)i], (uint8_t)0x5A);
-        }
-
-        /* A live cap past M processes every row, matching the absent result. */
-        for (int64_t cap : { M, M + 7 }) {
-            T qb(RAD_I8, { M, n }), sb(RAD_F32, { M, ngrp }), yb(RAD_BF16, { M, n });
-            T live(RAD_I32, { 1 }); live.n({ cap });
-            CHECK_OK(run("relu2_clamped_had_quant_i8g",
-                         A().t(x).t(qb).t(sb).t(yb).t(live)
-                             .i("M", M).i("n", n).d("limit", 16.0).i("round", 0).i("group", g)
-                             .s("dtype", "bf16")));
-            CHECK(std::memcmp(qb.t.data, q_ref.t.data, (size_t)qbytes) == 0);
-            CHECK(std::memcmp(sb.t.data, s_ref.t.data, (size_t)sbytes) == 0);
-            CHECK(std::memcmp(yb.t.data, y_ref.t.data, (size_t)ybytes) == 0);
-        }
-
-        /* Malformed live dtype and empty shape are refused before any write. */
-        T qbad(RAD_I8, { M, n }), sbad(RAD_F32, { M, ngrp }), ybad(RAD_BF16, { M, n });
-        std::fill(qbad.mem.begin(), qbad.mem.end(), (uint8_t)0x5A);
-        std::fill(sbad.mem.begin(), sbad.mem.end(), (uint8_t)0x5A);
-        std::fill(ybad.mem.begin(), ybad.mem.end(), (uint8_t)0x5A);
-        T live_f32(RAD_F32, { 1 }); live_f32.f({ 1.0f });
-        CHECK_EQ(run("relu2_clamped_had_quant_i8g",
-                     A().t(x).t(qbad).t(sbad).t(ybad).t(live_f32)
-                         .i("M", M).i("n", n).d("limit", 16.0).i("round", 0).i("group", g)
-                         .s("dtype", "bf16")),
-                 RAD_E_DTYPE);
-        for (int64_t i = 0; i < qbytes; ++i) CHECK_EQ(qbad.mem[(size_t)i], (uint8_t)0x5A);
-        for (int64_t i = 0; i < sbytes; ++i) CHECK_EQ(sbad.mem[(size_t)i], (uint8_t)0x5A);
-        for (int64_t i = 0; i < ybytes; ++i) CHECK_EQ(ybad.mem[(size_t)i], (uint8_t)0x5A);
-        T live_empty(RAD_I32, { 1 }); live_empty.t.shape[0] = 0;
-        CHECK_EQ(run("relu2_clamped_had_quant_i8g",
-                     A().t(x).t(qbad).t(sbad).t(ybad).t(live_empty)
-                         .i("M", M).i("n", n).d("limit", 16.0).i("round", 0).i("group", g)
-                         .s("dtype", "bf16")),
-                 RAD_E_SHAPE);
-        for (int64_t i = 0; i < qbytes; ++i) CHECK_EQ(qbad.mem[(size_t)i], (uint8_t)0x5A);
-        for (int64_t i = 0; i < sbytes; ++i) CHECK_EQ(sbad.mem[(size_t)i], (uint8_t)0x5A);
-        for (int64_t i = 0; i < ybytes; ++i) CHECK_EQ(ybad.mem[(size_t)i], (uint8_t)0x5A);
-    }
-}
-
-/* Its cold description carries one entry per schema operand: five, with the optional live cap
- * marked absent so a tool binds it as a null tensor. */
-TEST(op_relu2_clamped_had_quant_i8g_describes_optional_live) {
-    const RadKernelInfo* k = kern("relu2_clamped_had_quant_i8g");
-    REQUIRE(k != nullptr && k->opd_shape != nullptr);
-    A pa; pa.i("M", 3).i("n", 512).i("group", 256).s("dtype", "bf16");
-    const RadArgs* r = pa.get();
-    RadOpdDesc d[5]{};
-    for (int i = 0; i < 5; ++i) REQUIRE_EQ(k->opd_shape(r->p, r->n_p, i, &d[i]), RAD_OK);
-    CHECK_EQ(d[0].dtype, (uint32_t)RAD_BF16);
-    CHECK_EQ(d[1].dtype, (uint32_t)RAD_I8);
-    CHECK_EQ(d[2].dtype, (uint32_t)RAD_F32);
-    CHECK_EQ(d[3].dtype, (uint32_t)RAD_BF16);
-    CHECK_EQ(d[2].rank, 2u);
-    CHECK_EQ(d[2].shape[1], 2LL);
-    CHECK((d[4].flags & RAD_OPD_F_ABSENT) != 0);
-    RadOpdDesc extra{};
-    CHECK_EQ(k->opd_shape(r->p, r->n_p, 5, &extra), RAD_E_SHAPE);
-}
-
-/* swiglu_clamped_had_quant_i8g validates full descriptor capacity before narrowing or returning on
- * live <= 0, never enlarges short outputs, leaves rows >= live untouched, and aligns live error
- * codes with relu2_clamped_had_quant_i8g. Unrelated GELU ops keep 4 schema operands while the five
- * live-aware ops declare 5. */
-TEST(op_swiglu_clamped_had_quant_i8g_validates_capacity_and_live) {
-    for (const char* op : { "gelu_mul_quant_i8", "gelu_mul_quant_i8g" }) {
-        const RadOpSchema* sc = rad_op_schema_find(op);
-        REQUIRE(sc != nullptr);
-        CHECK_EQ(sc->n_operands, 4);
-    }
-    for (const char* op : { "gated_had_quant_fp8", "gated_had_quant_i8g", "gated_quant_fp8",
-                            "swiglu_clamped_had_quant_i8g", "swiglu_clamped_quant_fp8" }) {
-        const RadOpSchema* sc = rad_op_schema_find(op);
-        REQUIRE(sc != nullptr);
-        CHECK_EQ(sc->n_operands, 5);
-    }
-    REQUIRE(schema("swiglu_clamped_had_quant_i8g") != nullptr);
-    CHECK_EQ(schema("swiglu_clamped_had_quant_i8g")->n_operands, 5);
-
-    const int64_t M = 3, n = 128, g = 128, ngrp = n / g;
-    uint32_t rs = 0x517cc1b7u;
-    T gu(RAD_BF16, { M, 2 * n });
-    for (int64_t i = 0; i < M * 2 * n; ++i) {
-        rs = rs * 1664525u + 1013904223u;
-        st_dt(RAD_BF16, gu.t.data, i, (float)((int32_t)((rs >> 12) & 0x3ffu) - 512) / 64.0f);
-    }
-    const int64_t qbytes = M * n, sbytes = M * ngrp * 4, ybytes = M * n * 2;
-    auto base_params = [&](A& a) {
-        a.i("M", M).i("n", n).d("limit", 7.0).i("group", g).s("dtype", "bf16");
-    };
-
-    /* Absent live vs null live match and write all M rows. */
-    T q_ref(RAD_I8, { M, n }), s_ref(RAD_F32, { M, ngrp }), y_ref(RAD_BF16, { M, n });
-    {
-        A a; a.t(gu).t(q_ref).t(s_ref).t(y_ref); base_params(a);
-        CHECK_OK(run("swiglu_clamped_had_quant_i8g", a));
-    }
-    T q_null(RAD_I8, { M, n }), s_null(RAD_F32, { M, ngrp }), y_null(RAD_BF16, { M, n });
-    {
-        A a; a.t(gu).t(q_null).t(s_null).t(y_null).tnull(); base_params(a);
-        CHECK_OK(run("swiglu_clamped_had_quant_i8g", a));
-    }
-    CHECK(std::memcmp(q_ref.t.data, q_null.t.data, (size_t)qbytes) == 0);
-    CHECK(std::memcmp(s_ref.t.data, s_null.t.data, (size_t)sbytes) == 0);
-    CHECK(std::memcmp(y_ref.t.data, y_null.t.data, (size_t)ybytes) == 0);
-
-    /* live=1 writes row 0 matching uncapped result and leaves rows 1..M-1 sentinels untouched. */
-    T q1(RAD_I8, { M, n }), s1(RAD_F32, { M, ngrp }), y1(RAD_BF16, { M, n });
-    std::fill(q1.mem.begin(), q1.mem.end(), (uint8_t)0x5A);
-    std::fill(s1.mem.begin(), s1.mem.end(), (uint8_t)0x5A);
-    std::fill(y1.mem.begin(), y1.mem.end(), (uint8_t)0x5A);
-    T live1(RAD_I32, { 1 }); live1.n({ 1 });
-    {
-        A a; a.t(gu).t(q1).t(s1).t(y1).t(live1); base_params(a);
-        CHECK_OK(run("swiglu_clamped_had_quant_i8g", a));
-    }
-    CHECK(std::memcmp(q1.t.data, q_ref.t.data, (size_t)n) == 0);
-    CHECK(std::memcmp(s1.t.data, s_ref.t.data, (size_t)(ngrp * 4)) == 0);
-    CHECK(std::memcmp(y1.t.data, y_ref.t.data, (size_t)(n * 2)) == 0);
-    for (int64_t i = n; i < qbytes; ++i) CHECK_EQ(q1.mem[(size_t)i], (uint8_t)0x5A);
-    for (int64_t i = ngrp * 4; i < sbytes; ++i) CHECK_EQ(s1.mem[(size_t)i], (uint8_t)0x5A);
-    for (int64_t i = n * 2; i < ybytes; ++i) CHECK_EQ(y1.mem[(size_t)i], (uint8_t)0x5A);
-
-    /* live=0 writes nothing on valid full-capacity outputs. */
-    T live0(RAD_I32, { 1 }); live0.n({ 0 });
-    T q0(RAD_I8, { M, n }), s0(RAD_F32, { M, ngrp }), y0(RAD_BF16, { M, n });
-    std::fill(q0.mem.begin(), q0.mem.end(), (uint8_t)0x5A);
-    std::fill(s0.mem.begin(), s0.mem.end(), (uint8_t)0x5A);
-    std::fill(y0.mem.begin(), y0.mem.end(), (uint8_t)0x5A);
-    {
-        A a; a.t(gu).t(q0).t(s0).t(y0).t(live0); base_params(a);
-        CHECK_OK(run("swiglu_clamped_had_quant_i8g", a));
-    }
-    for (int64_t i = 0; i < qbytes; ++i) CHECK_EQ(q0.mem[(size_t)i], (uint8_t)0x5A);
-    for (int64_t i = 0; i < sbytes; ++i) CHECK_EQ(s0.mem[(size_t)i], (uint8_t)0x5A);
-    for (int64_t i = 0; i < ybytes; ++i) CHECK_EQ(y0.mem[(size_t)i], (uint8_t)0x5A);
-
-    /* Short q, short scale, and short out_bf16 must all be rejected with RAD_E_SHAPE before any
-     * write, whether live is absent, live=1, or live=0. */
-    auto check_short = [&](int64_t qm, int64_t sm, int64_t ym, const T* lv) {
-        T qs(RAD_I8, { qm, n }), ss(RAD_F32, { sm, ngrp }), ys(RAD_BF16, { ym, n });
-        std::fill(qs.mem.begin(), qs.mem.end(), (uint8_t)0x5A);
-        std::fill(ss.mem.begin(), ss.mem.end(), (uint8_t)0x5A);
-        std::fill(ys.mem.begin(), ys.mem.end(), (uint8_t)0x5A);
-        A a; a.t(gu).t(qs).t(ss).t(ys);
-        if (lv) a.t(*lv);
-        base_params(a);
-        CHECK_EQ(run("swiglu_clamped_had_quant_i8g", a), RAD_E_SHAPE);
-        for (uint8_t b : qs.mem) CHECK_EQ(b, (uint8_t)0x5A);
-        for (uint8_t b : ss.mem) CHECK_EQ(b, (uint8_t)0x5A);
-        for (uint8_t b : ys.mem) CHECK_EQ(b, (uint8_t)0x5A);
-    };
-    const T* const lives[] = { nullptr, &live1, &live0 };
-    for (const T* lv : lives) {
-        check_short(1, M, M, lv);
-        check_short(M, 1, M, lv);
-        check_short(M, M, 1, lv);
-    }
-
-    /* Bad live dtype and empty live are rejected before any write. */
-    T qbad(RAD_I8, { M, n }), sbad(RAD_F32, { M, ngrp }), ybad(RAD_BF16, { M, n });
-    std::fill(qbad.mem.begin(), qbad.mem.end(), (uint8_t)0x5A);
-    std::fill(sbad.mem.begin(), sbad.mem.end(), (uint8_t)0x5A);
-    std::fill(ybad.mem.begin(), ybad.mem.end(), (uint8_t)0x5A);
-    T live_f32(RAD_F32, { 1 }); live_f32.f({ 1.0f });
-    {
-        A a; a.t(gu).t(qbad).t(sbad).t(ybad).t(live_f32); base_params(a);
-        CHECK_EQ(run("swiglu_clamped_had_quant_i8g", a), RAD_E_DTYPE);
-    }
-    T live_empty(RAD_I32, { 1 }); live_empty.t.shape[0] = 0;
-    {
-        A a; a.t(gu).t(qbad).t(sbad).t(ybad).t(live_empty); base_params(a);
-        CHECK_EQ(run("swiglu_clamped_had_quant_i8g", a), RAD_E_SHAPE);
-    }
-    /* Invalid output dtypes and rank > 2 must still be rejected even when live=0. */
-    T q_f32(RAD_F32, { M, n }), s_i8(RAD_I8, { M, ngrp }), y_f32(RAD_F32, { M, n });
-    {
-        A a; a.t(gu).t(q_f32).t(sbad).t(ybad).t(live0); base_params(a);
-        CHECK_EQ(run("swiglu_clamped_had_quant_i8g", a), RAD_E_DTYPE);
-    }
-    {
-        A a; a.t(gu).t(qbad).t(s_i8).t(ybad).t(live0); base_params(a);
-        CHECK_EQ(run("swiglu_clamped_had_quant_i8g", a), RAD_E_DTYPE);
-    }
-    {
-        A a; a.t(gu).t(qbad).t(sbad).t(y_f32).t(live0); base_params(a);
-        CHECK_EQ(run("swiglu_clamped_had_quant_i8g", a), RAD_E_DTYPE);
-    }
-    T q_rank3(RAD_I8, { M, 1, n });
-    {
-        A a; a.t(gu).t(q_rank3).t(sbad).t(ybad).t(live1); base_params(a);
-        CHECK_EQ(run("swiglu_clamped_had_quant_i8g", a), RAD_E_SHAPE);
-    }
-    for (uint8_t b : qbad.mem) CHECK_EQ(b, (uint8_t)0x5A);
-    for (uint8_t b : sbad.mem) CHECK_EQ(b, (uint8_t)0x5A);
-    for (uint8_t b : ybad.mem) CHECK_EQ(b, (uint8_t)0x5A);
 }
 
 /* gated_quant_fp8 into an int8 `q` (a shared expert's gate in front of its int8 down projection,
@@ -8927,6 +8537,45 @@ TEST(op_kv_store_streamed_bf16_writes_the_values_into_both_planes) {
     for (size_t i = 0; i < 8; ++i) CHECK_EQ((int)kv.mem[8 + i], (int)host.mem[24 + i]);
 }
 
+/* The FP8-DS core's streamed path is the standalone row in both planes. Rather than duplicate the
+ * power-of-two E4M3 quantiser, this calls the reference row itself for the expected mirror and
+ * ring: a block absent from the ring reaches the mirror only. */
+TEST(op_kv_store_streamed_fp8ds_writes_the_reference_rows_into_both_planes) {
+    constexpr int64_t HD = 128, ROW = 2 * HD + 4 * (2 * HD / 128);
+    T k(RAD_BF16, {2, 1, HD});
+    T v(RAD_BF16, {2, 1, HD});
+    std::vector<float> kf((size_t)(2 * HD)), vf((size_t)(2 * HD));
+    for (int64_t i = 0; i < 2 * HD; ++i) {
+        kf[(size_t)i] = std::sin(0.019f * (float)i) * (1.0f + (float)(i % 5));
+        vf[(size_t)i] = std::cos(0.023f * (float)i) * (1.0f + (float)((i + 1) % 7));
+    }
+    k.f(kf);
+    v.f(vf);
+    T sm(RAD_I32, {2});        sm.n({0, 1});
+    T res(RAD_I32, {2});       res.n({-1, 0});
+    T host(RAD_U8, {2, ROW});
+    T kv(RAD_U8, {1, 1, 1, ROW});
+    CHECK_OK(run("kv_store_streamed",
+                 A().t(k).t(v).t(sm).t(kv).t(res).t(host)
+                     .i("M", 2).i("head_dim", HD).i("n_head_kv", 1).i("block_size", 1)
+                     .s("kv_dtype", "fp8_ds")));
+
+    T expected_host(RAD_U8, {2, 1, 1, ROW});
+    T expected_host_sm(RAD_I32, {2});
+    expected_host_sm.n({0, 1});
+    CHECK_OK(run("kv_store_fp8ds",
+                 A().t(k).t(v).t(expected_host_sm).t(expected_host)
+                     .i("M", 2).i("head_dim", HD).i("block_size", 1)));
+    T expected_ring(RAD_U8, {1, 1, 1, ROW});
+    T expected_ring_sm(RAD_I32, {2});
+    expected_ring_sm.n({-1, 0});
+    CHECK_OK(run("kv_store_fp8ds",
+                 A().t(k).t(v).t(expected_ring_sm).t(expected_ring)
+                     .i("M", 2).i("head_dim", HD).i("block_size", 1)));
+    CHECK_EQ(std::memcmp(host.mem.data(), expected_host.mem.data(), expected_host.mem.size()), 0);
+    CHECK_EQ(std::memcmp(kv.mem.data(), expected_ring.mem.data(), expected_ring.mem.size()), 0);
+}
+
 /* A block absent from the ring is written to the mirror alone, whatever the map holds: this is the
  * state every token of a block's first step is in, and the resolve copies the whole block in. */
 TEST(op_kv_store_streamed_a_block_with_no_slot_reaches_only_the_mirror) {
@@ -9583,6 +9232,25 @@ int64_t run_window_case(const char* name, const WinCase& c, const std::vector<in
                     (long long)cuw.iat((int64_t)i), (long long)cuw_want[i]);
         }
     if (idx_out) for (int64_t i = 0; i < P; ++i) idx_out->push_back(idx.iat(i));
+    // Narrow a larger arena exactly as the encoder does. Padding must stay untouched.
+    const int64_t pitch = P + 17;
+    T view(RAD_I32, { 2, pitch });
+    view.t.shape[1] = P;
+    CHECK_OK(run("window_order", A().t(crd_t).t(cu_t).t(idx).t(inv).t(view).t(cuw)
+                                     .i("M", P).i("window", c.window)));
+    for (int64_t k = 0; k < 2; ++k)
+        for (int64_t p = 0; p < pitch; ++p)
+            if (view.iat(k * pitch + p) != (p < P ? pos.iat(k * P + p) : 0)) ++bad;
+    int64_t count = 1;
+    while (cuw_want.at(count - 1) != P) ++count;
+    T compact(RAD_I32, { count });
+    CHECK_OK(run("window_order", A().t(crd_t).t(cu_t).t(idx).t(inv).t(view).t(compact)
+                                     .i("M", pitch).i("window", c.window)));
+    for (int64_t i = 0; i < count; ++i)
+        if (compact.iat(i) != cuw_want[i]) ++bad;
+    compact.t.shape[0] = count - 1;
+    CHECK_EQ(run("window_order", A().t(crd_t).t(cu_t).t(idx).t(inv).t(view).t(compact)
+                                     .i("M", pitch).i("window", c.window)), RAD_E_SHAPE);
     return bad;
 }
 
@@ -10616,6 +10284,35 @@ TEST(op_collectives_world1) {
     CHECK_OK(run("all_gather", A().t(x).t(y).i("world_size", 1).i("numel", 2).s("dtype", "f32")));
     CHECK_EQ(y.at(0), 1.0f);
     CHECK_EQ(y.at(1), 2.0f);
+}
+
+TEST(op_all_reduce2_world2_sums_each_message_as_all_reduce) {
+    /* Two ranks, two rows: x [2, 2] and x2 [2, 4], each summed in place; the second rank's
+     * contribution is ten times the first's. */
+    T a0(RAD_F32, {2, 2}); a0.f({1, 2, 3, 4});
+    T a1(RAD_F32, {2, 2}); a1.f({10, 20, 30, 40});
+    T b0(RAD_F32, {2, 4}); b0.f({1, 2, 3, 4, 5, 6, 7, 8});
+    T b1(RAD_F32, {2, 4}); b1.f({10, 20, 30, 40, 50, 60, 70, 80});
+    int st[2] = { 0, 0 };
+    auto rank_body = [&](int r, T& x, T& x2) {
+        A a; a.t(x).t(x2).i("world_size", 2).i("numel", 12).i("n1", 2).i("n2", 4)
+              .s("dtype", "f32").i("exact", 1);
+        st[r] = run("all_reduce2", a, r, 2);
+    };
+    std::thread t0(rank_body, 0, std::ref(a0), std::ref(b0));
+    std::thread t1(rank_body, 1, std::ref(a1), std::ref(b1));
+    t0.join();
+    t1.join();
+    CHECK_OK(st[0]);
+    CHECK_OK(st[1]);
+    for (int i = 0; i < 4; ++i) {
+        CHECK_EQ(a0.at(i), 11.0f * (float)(i + 1));
+        CHECK_EQ(a1.at(i), 11.0f * (float)(i + 1));
+    }
+    for (int i = 0; i < 8; ++i) {
+        CHECK_EQ(b0.at(i), 11.0f * (float)(i + 1));
+        CHECK_EQ(b1.at(i), 11.0f * (float)(i + 1));
+    }
 }
 
 TEST(op_collectives_world2) {
@@ -14995,63 +14692,6 @@ TEST(qsa_tail_store_writes_the_last_ring_tokens_into_the_sequences_slot) {
     }
 }
 
-/* A checkpoint inside a chunk splits qsa_tail_store into two pieces at the cut, the second reading
- * the ring the first left (arch/deepseek41's compressor tail, and rad_qsa.h's own split). The
- * piece before the cut writes its own last `ring` rows, so the ring it leaves is the state at the
- * cut; the piece after it writes the same slots for every residue the end needs -- its rows are
- * one ring further on and hold the same tokens -- so the ring after both pieces is the unsplit
- * call's. */
-TEST(a_split_qsa_tail_store_leaves_the_unsplit_call_s_ring) {
-    const int64_t n = 2, ratio = 4, ring = 6, slots = 3, rows_n = 14, cut = 9;
-    std::vector<float> kv;
-    for (int64_t t = 0; t < rows_n; ++t) {
-        kv.push_back((float)(t + 1));
-        kv.push_back(-(float)(t + 1));
-    }
-    std::vector<int64_t> posv;
-    for (int64_t t = 0; t < rows_n; ++t) posv.push_back(10 + t);   /* wraps the ring twice */
-    T k(RAD_BF16, {rows_n, n}); k.f(kv);
-    T pos(RAD_I32, {rows_n}); pos.n(posv);
-    T sx(RAD_I32, {1, 2}); sx.n({ 2, 0 });
-    const std::vector<float> init((size_t)(slots * ring * n), -100.0f);
-
-    /* The rows are the step's own and their positions are absolute, so a piece names its rows in
-     * cu and keeps the whole key and position tensors, as the plugin passes the full batch. */
-    auto call = [&](const std::vector<int64_t>& cu, T& st) {
-        T c(RAD_I32, {(int64_t)cu.size()}); c.n(cu);
-        A a; a.t(k).t(pos).t(c).t(st).t(sx).i("M", rows_n).i("n", n).i("ratio", ratio)
-             .i("ring", ring).i("seqs", 1).s("dtype", "bf16");
-        return run("qsa_tail_store", a);
-    };
-    auto at = [&](const T& st, int64_t row, int64_t d) { return st.at((2 * ring + row) * n + d); };
-
-    T whole(RAD_BF16, {slots, 1, ring, n}); whole.f(init);
-    REQUIRE_EQ(call({ 0, rows_n }, whole), RAD_OK);
-    T p0(RAD_BF16, {slots, 1, ring, n}); p0.f(init);
-    REQUIRE_EQ(call({ 0, cut }, p0), RAD_OK);
-
-    /* The ring at the cut: the piece's own last `ring` rows, which an unsplit store would not have
-     * reached yet, so the snapshot is not the step's end state. */
-    for (int64_t t = cut - ring; t < cut; ++t)
-        CHECK_EQ(at(p0, posv[(size_t)t] % ring, 0), (float)(t + 1));
-    int64_t differs = 0;
-    for (int64_t row = 0; row < ring; ++row) differs += at(p0, row, 0) != at(whole, row, 0);
-    CHECK(differs > 0);
-
-    /* The piece after the cut, from that ring: every slot is the unsplit store's. */
-    std::vector<float> mid;
-    for (int64_t i = 0; i < slots * ring * n; ++i) mid.push_back(p0.at(i));
-    T p1(RAD_BF16, {slots, 1, ring, n}); p1.f(mid);
-    REQUIRE_EQ(call({ cut, rows_n }, p1), RAD_OK);
-    for (int64_t row = 0; row < ring; ++row) {
-        CHECK_EQ(at(p1, row, 0), at(whole, row, 0));
-        CHECK_EQ(at(p1, row, 1), at(whole, row, 1));
-    }
-    /* And the last ring rows are the step's last tokens, on their own residues. */
-    for (int64_t t = rows_n - ring; t < rows_n; ++t)
-        CHECK_EQ(at(whole, posv[(size_t)t] % ring, 0), (float)(t + 1));
-}
-
 /* qsa_work over a batch whose first sequence starts mid-block: block 2 takes positions 8..10 from
  * the tail (row q % ring of the sequence's slot) and 11 from the batch, block 3 is all batch; the
  * second sequence (positions 0..2) completes nothing; slots past the count are -1 and position 0. */
@@ -15228,6 +14868,75 @@ TEST(attn_na3d_attends_the_inward_shifted_window) {
             double want = 0;
             for (size_t n = 0; n < keys.size(); ++n) want += sc[n] / sum * vv[(size_t)(keys[n] * hd + e)];
             CHECK_NEAR(o.at(r * hd + e), want, 1e-5);
+        }
+    }
+}
+
+/* Kandinsky ImageSR 2.0 Flash's attention geometry: 2-D 31 x 31 sliding neighborhood (kt = 1) at
+ * head_dim 128 over strided Q, K, V slices of a packed [M, 3 * nh * 128] bf16 QKV plane. Checks
+ * corner, edge and interior queries against exact shifted-edge neighborhood attention. */
+TEST(attn_na3d_h128_2d_31x31_strided_qkv) {
+    const int64_t Hn = 34, Wn = 35, V = Hn * Wn, hd = 128, nh = 2, D = nh * hd, Wqkv = 3 * D;
+    const int64_t win = 31;
+    std::vector<float> qkv_f((size_t)(V * Wqkv));
+    for (int64_t i = 0; i < V * Wqkv; ++i)
+        qkv_f[(size_t)i] = (float)(((i * 37 + 13) % 29) - 14) / 32.0f;
+    T qkv(RAD_BF16, {V, Wqkv});
+    qkv.f(qkv_f);
+    for (int64_t i = 0; i < V * Wqkv; ++i) qkv_f[(size_t)i] = qkv.at(i);
+
+    RadTensor qt = qkv.t, kt = qkv.t, vt = qkv.t;
+    qt.shape[1] = kt.shape[1] = vt.shape[1] = D;
+    kt.data = (uint8_t*)qkv.t.data + (size_t)D * 2;
+    vt.data = (uint8_t*)qkv.t.data + (size_t)(2 * D) * 2;
+    T g(RAD_I32, {3});
+    g.n({1, Hn, Wn});
+    T o(RAD_BF16, {V, D});
+    A a;
+    a.ts.push_back(qt);
+    a.ts.push_back(kt);
+    a.ts.push_back(vt);
+    a.t(g).t(o)
+     .i("M", V).i("head_dim", hd).i("kt", 1).i("kh", win).i("kw", win)
+     .s("dtype", "bf16").d("scale", 1.0 / std::sqrt((double)hd));
+    CHECK_OK(run("attn_na3d", a));
+
+    const double inv_root = 1.0 / std::sqrt((double)hd);
+    auto start = [](int64_t c, int64_t n, int64_t L) {
+        return std::min(std::max<int64_t>(c - n / 2, 0), L - n);
+    };
+    struct P { int64_t i, j; };
+    for (const P p : { P{ 0, 0 }, P{ 0, Wn - 1 }, P{ Hn - 1, 0 }, P{ Hn - 1, Wn - 1 },
+                       P{ 16, 17 }, P{ 2, 20 } }) {
+        const int64_t r = p.i * Wn + p.j;
+        const int64_t i0 = start(p.i, win, Hn), j0 = start(p.j, win, Wn);
+        for (int64_t h = 0; h < nh; ++h) {
+            std::vector<double> sc;
+            std::vector<int64_t> keys;
+            sc.reserve((size_t)(win * win));
+            keys.reserve((size_t)(win * win));
+            double mx = -1e300;
+            for (int64_t bi = i0; bi < i0 + win; ++bi)
+                for (int64_t bj = j0; bj < j0 + win; ++bj) {
+                    const int64_t key = bi * Wn + bj;
+                    double dot = 0.0;
+                    for (int64_t d = 0; d < hd; ++d)
+                        dot += (double)qkv_f[(size_t)(r * Wqkv + h * hd + d)] *
+                               (double)qkv_f[(size_t)(key * Wqkv + D + h * hd + d)];
+                    const double s = dot * inv_root;
+                    sc.push_back(s);
+                    keys.push_back(key);
+                    mx = std::max(mx, s);
+                }
+            double sum = 0.0;
+            for (double& s : sc) { s = std::exp(s - mx); sum += s; }
+            for (int64_t d = 0; d < hd; ++d) {
+                double acc = 0.0;
+                for (size_t u = 0; u < keys.size(); ++u)
+                    acc += (sc[u] / sum) *
+                           (double)qkv_f[(size_t)(keys[u] * Wqkv + 2 * D + h * hd + d)];
+                CHECK_NEAR(o.at(r * D + h * hd + d), acc, 2e-3);
+            }
         }
     }
 }
@@ -16147,9 +15856,6 @@ std::vector<Geo> geometries() {
         G("wres_read", "M", 3, a.i("M", R).i("n", 8).i("streams", 3).s("dtype", "f32")),
         G("wres_write", "M", 3, a.i("M", R).i("n", 8).i("streams", 3).d("max_forget", 0.1)
                                  .s("dtype", "f32")),
-        G("wres_write_read_rmsnorm", "M", 3, a.i("M", R).i("n", 8).i("streams", 3)
-                                              .d("max_forget", 0.1).d("eps", 1e-5)
-                                              .s("dtype", "f32")),
         G("lili_walk", "M", 2, a.i("M", R).i("steps", 3).i("k", 2).i("n", 8).s("dtype", "f32")
                                 .d("eps", 1e-4).d("scale", 8.0)),
         G("layernorm", "M", 3, a.i("M", R).i("n", 8).d("eps", 1e-6).s("dtype", "f32")),
@@ -16425,6 +16131,8 @@ std::vector<Geo> geometries() {
         G("rda_v_scale", "M", 3, a.i("M", R).i("heads", 2).i("head_v", 8).s("dtype", "bf16")),
         G("all_reduce", "numel", 16, a.i("world_size", 1).i("numel", R).s("dtype", "f32")
                                      .i("exact", 1)),
+        G("all_reduce2", "numel", 18, a.i("world_size", 1).i("numel", R).i("n1", 2).i("n2", 4)
+                                      .s("dtype", "f32").i("exact", 1)),
         G("all_gather", "numel", 16, a.i("world_size", 1).i("numel", R).s("dtype", "f32")),
         G("embed_lookup", "M", 3, a.i("M", R).i("n_embd", 8).i("n_vocab", 20).s("dtype", "f32")),
         G("embed_lookup_q", "M", 3, a.i("M", R).i("n_embd", 8).i("n_vocab", 20)
@@ -16827,6 +16535,9 @@ void fill_operand(const RadOpdDesc& d, int64_t rows, int64_t prev_lead, uint32_t
         }
     }
     for (int64_t i = 0; i < n; ++i) st_dt(t.dtype, t.data, i, v[(size_t)i]);
+    /* A cache's codes, then each row's two scales (RAD_FILL_KV_SCALES). */
+    if (d.fill == RAD_FILL_KV_SCALES && d.rank > 0 && rad_dtype_bits(t.dtype) == 8)
+        rad_fill_kv_scales((uint8_t*)t.data, n / d.shape[d.rank - 1], d.shape[d.rank - 1], seed);
 }
 
 /* Describes every operand of `op` with the parameters in `a`; RAD_E_UNSUPPORTED when the

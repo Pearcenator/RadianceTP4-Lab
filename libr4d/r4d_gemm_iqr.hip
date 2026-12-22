@@ -1239,46 +1239,39 @@ __global__ __launch_bounds__(KW* kWave)
     const float* xs = XS + tok * xs_ld;
     // These immutable weights never alias the predecessor's X or XS.
     Tile::Raw cur = weight(c, rt, wave, lane), next;
-    uint32_t w[16];
-    const bool more0 = wave + KW < c.nkb;
-    if (more0) next = weight(c, rt, wave + KW, lane);
-    Tile::rows(cur, c, 1.0f, w);
-
-    if (CH::on) r4d_chain_wait();
 
     f8v out = acc_zero();
     float corr = 0.0f;
-    auto accum_tile = [&](const uint32_t (&wt)[16], const Act& act, uint32_t kb) {
+    Act a, b;
+
+#pragma unroll 1
+    for (uint32_t kb = wave; kb < c.nkb; kb += KW) {
+        bool more = kb + KW < c.nkb;
+        if (more) next = weight(c, rt, kb + KW, lane);
+        uint32_t w[16];
+
+        Tile::rows(cur, c, 1.0f, w);
+        {
+            if (kb == wave) {
+                if (CH::on) r4d_chain_wait_vec();
+                a = input_unit(x, xs, wave);
+            }
+            if (more) b = input_unit(x, xs, kb + KW);
+        }
         Stage8 fr[2];
-        frag(wt, tr, lane, fr);
+        frag(w, tr, lane, fr);
         f8v raw = rb_first<32>();
 #pragma unroll
         for (uint32_t j = 0; j < 8; ++j)
-            raw = mma_i8(frag_of(fr[j / 4u], j % 4u), act.x[j], raw);
-        const float sb = fold_f32<U6>(c, rt * 16u, kb) * act.scale;
+            raw = mma_i8(frag_of(fr[j / 4u], j % 4u), a.x[j], raw);
+        const float sb = fold_f32<U6>(c, rt * 16u, kb) * a.scale;
         corr += sb;
 #pragma unroll
         for (uint32_t j = 0; j < 8; ++j)
             out[j] = __builtin_fmaf(raw[j], sb, out[j]);
-    };
-
-    Act a = input_unit(x, xs, wave), b;
-    if (more0) b = input_unit(x, xs, wave + KW);
-    accum_tile(w, a, wave);
-    if (more0) {
-        cur = next;
-        a = b;
-    }
-
-#pragma unroll 1
-    for (uint32_t kb = wave + KW; kb < c.nkb; kb += KW) {
-        const bool more = kb + KW < c.nkb;
-        if (more) next = weight(c, rt, kb + KW, lane);
-        Tile::rows(cur, c, 1.0f, w);
-        if (more) b = input_unit(x, xs, kb + KW);
-        accum_tile(w, a, kb);
         if (more) {
             cur = next;
+
             a = b;
         }
     }

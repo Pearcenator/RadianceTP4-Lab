@@ -667,6 +667,8 @@ std::vector<Case> build_cases() {
         for (int kw : { 3, 4 })
             add("attn_na3d", { HI("M", 64), HI("head_dim", 64), HI("kt", 3), HI("kh", 3),
                                HI("kw", kw), HS("dtype", dt) });
+        add("attn_na3d", { HI("M", 64), HI("head_dim", 128), HI("kt", 1), HI("kh", 5),
+                           HI("kw", 5), HS("dtype", dt) });
     }
     /* Unlimited-OCR's SAM tower: windowed (padded, partial, exact, window 7) and global forms. */
     struct SamCase { int M, hd, nh, gh, gw, win, nseq; double sc; };
@@ -1069,6 +1071,8 @@ std::vector<Case> build_cases() {
     /* Collectives at world_size 1, the only width libavx serves. */
     add("all_reduce", { HI("world_size", 1), HI("numel", 645), HS("dtype", "f32"), HI("exact", 1),
                         HI("min_bytes", 0), HI("hops", 1) });
+    /* No all_reduce2 case: in place at world 1 it writes nothing, so a comparison would be
+     * vacuous; ref_test's two-rank case checks its sums. */
     add("all_gather", { HI("world_size", 1), HI("numel", 645), HS("dtype", "f32"), HI("row", 0) });
 
     /* Sampling. n_vocab 517 exceeds every vector width and is not a multiple of any; n_cand 12 is

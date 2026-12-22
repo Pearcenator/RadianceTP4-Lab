@@ -1096,9 +1096,7 @@ RequestThinking request_thinking(const json& b) {
     const bool th_obj = th != b.end() && th->is_object();
     RequestThinking t;
     t.effort = (obj && kw->contains("reasoning_effort")) ||
-               (re != b.end() &&
-                ((re->is_string() && !re->get<std::string>().empty()) ||
-                 re->is_number_integer())) ||
+               (re != b.end() && re->is_string() && !re->get<std::string>().empty()) ||
                (ro_obj && ro->contains("effort") && ro->at("effort").is_string() &&
                 !ro->at("effort").get_ref<const std::string&>().empty());
     t.thinking = t.effort || (top != b.end() && !top->is_null()) ||
@@ -1376,41 +1374,9 @@ static int parse_thinking(const json& b, const OaiLimits& lim, ChatRenderOptions
      * (core/text/chat.h). An explicit chat_template_kwargs entry wins, since emplace does not
      * overwrite. */
     std::string effort;
-    int64_t effort_int = -1;
-    if (auto it = b.find("reasoning_effort"); it != b.end() && !it->is_null()) {
-        if (it->is_number_integer()) {
-            int64_t v = -1;
-            if (it->is_number_unsigned()) {
-                const uint64_t uv = it->get<uint64_t>();
-                if (uv < 1 || uv > 100) {
-                    *err = err_bad("reasoning_effort", "integer must be between 1 and 100");
-                    return RAD_E_INVAL;
-                }
-                v = (int64_t)uv;
-            } else {
-                v = it->get<int64_t>();
-                if (v < 1 || v > 100) {
-                    *err = err_bad("reasoning_effort", "integer must be between 1 and 100");
-                    return RAD_E_INVAL;
-                }
-            }
-            effort_int = v;
-        } else if (it->is_string()) {
-            effort = it->get<std::string>();
-        } else {
-            *err = err_bad("reasoning_effort", "must be a string or an integer in 1..100");
-            return RAD_E_INVAL;
-        }
-    }
-    if (effort.empty() && effort_int < 0) effort = grouped_effort;
+    if (!opt_str(b, "reasoning_effort", &effort, err)) return RAD_E_INVAL;
+    if (effort.empty()) effort = grouped_effort;
     /* --reasoning-effort-map, before "none" and "minimal" are read, so a map can name either. */
-    if (effort_int >= 0) {
-        if (auto m = lim.reasoning_effort_map.find(std::to_string(effort_int));
-            m != lim.reasoning_effort_map.end()) {
-            effort = m->second;
-            effort_int = -1;
-        }
-    }
     if (auto m = lim.reasoning_effort_map.find(effort);
         !effort.empty() && m != lim.reasoning_effort_map.end())
         effort = m->second;
@@ -1421,14 +1387,12 @@ static int parse_thinking(const json& b, const OaiLimits& lim, ChatRenderOptions
      * dropped by an effort. The two words keep that rule on a template that takes them as
      * levels: they still mean "off", and a caller asking for thinking in any spelling must not
      * be answered with the deployment's none. */
-    if (effort.empty() && effort_int < 0) {
+    if (effort.empty()) {
         const std::string& def = lim.default_reasoning_effort;
         const bool off = is_off_effort(def);
-        if (off ? !says.thinking : (!says.effort && opt->enable_thinking)) effort = def;
+        if (off ? !says.thinking : !says.effort) effort = def;
     }
-    if (effort_int >= 0) {
-        opt->template_kwargs.emplace("reasoning_effort", json(effort_int).dump());
-    } else if (!effort.empty()) {
+    if (!effort.empty()) {
         if (is_off_effort(effort))
             apply_off_effort(lim.template_off_efforts, effort, /*replace=*/false, opt);
         else opt->template_kwargs.emplace("reasoning_effort", effort_json_value(effort));
@@ -1438,10 +1402,6 @@ static int parse_thinking(const json& b, const OaiLimits& lim, ChatRenderOptions
         bool over = false, deep = false;
         const json v = parse_json_bounded(it->second, 0, &over, &deep);
         if (!over && !deep && v.is_string()) *effective_effort = v.get<std::string>();
-        else if (!over && !deep && v.is_number_unsigned())
-            *effective_effort = std::to_string(v.get<uint64_t>());
-        else if (!over && !deep && v.is_number_integer())
-            *effective_effort = std::to_string(v.get<int64_t>());
     }
     return RAD_OK;
 }
@@ -2206,6 +2166,12 @@ static int parse_thinking_budget(const json& b, const OaiDeps& d, const OaiLimit
                 span.open   = o[0];
                 span.n_open = (uint8_t)o.size();
                 for (size_t i = 0; i < o.size(); ++i) span.open_seq[i] = o[i];
+                /* The parser trims leading whitespace. Muse can emit " to" instead of "to"
+                 * after the assistant header. Accept it only if the rest still matches. */
+                const auto spaced = d.tok->encode(" " + render.think_open, false, true);
+                if (spaced.size() == o.size() && spaced.front() != o.front() &&
+                    std::equal(o.begin() + 1, o.end(), spaced.begin() + 1))
+                    span.open_alt_first = spaced.front();
                 const std::vector<int32_t> o_nl = d.tok->encode(render.think_open + "\n", false, true);
                 if (o_nl.size() == o.size() &&
                     std::equal(o.begin(), o.end() - 1, o_nl.begin()) &&

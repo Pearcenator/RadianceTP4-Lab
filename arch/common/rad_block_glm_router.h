@@ -21,12 +21,7 @@ struct GlmRouter {
          * rows whose mask (RadBatch::vl_mask) is 1 and `correction` on the rest
          * (router_scored_topk_vl). Selection only, weights as on the text rows. */
         int vl = 0;
-        /* The projection held as bf16 where the stored f32 weight is all bf16 values
-         * (rad_weight_bf16_exact), and read by gemm_nt_f32's bf16-weight form: the loader's
-         * narrowing leaves each value as it was, and that form makes the same sums in the same
-         * order from each weight widened back to the same f32, so the logits keep their bits and
-         * the router reads half the bytes. A weight with any other value keeps the f32 form. After
-         * declare, the router's own copy says which it took. */
+        /* Hold projection as bf16 when stored f32 weight is bf16-exact (rad_weight_bf16_exact). */
         int w_bf16 = 0;
     };
     struct Src {

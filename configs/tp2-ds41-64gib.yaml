@@ -55,6 +55,7 @@ models:
     num-speculative-tokens: 5
     draft-coupling: on
     draft-verify: traversal
+    draft-hybrid: "off"
     draft-confidence: /models/dspark-conf.bin
     temp: 1.0
     top-p: 0.95

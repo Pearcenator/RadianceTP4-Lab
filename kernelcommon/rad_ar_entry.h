@@ -489,10 +489,11 @@ constexpr long kWakeBytes = 0;
 constexpr long kLocpackScaleDiv = 32;
 #endif
 
-/* The most a windowed instance's slot holds - ar_gates says which instances are windowed. 32 MiB
- * fits 2048-token, 4096-token and 8192-token TP4 prefill pieces in a single launch so early
- * link-gate release (RAD_LINK_ENDED) stays active across 2-lane pipelined prefill. */
-constexpr long long kSlotCapBytes = 32LL << 20;
+/* The most a windowed instance's slot holds - ar_gates says which instances are windowed. Big
+ * enough for a full decode step of a wide model in any dtype, small enough that the pool is
+ * kilobytes rather than the largest message it may be asked to carry: at a 4096-token chunk the
+ * difference on a 5120-wide residual is 40 MiB a slot. */
+constexpr long long kSlotCapBytes = 4LL << 20;
 
 /* Build the world. `max_numel` is the largest message any launch on this instance carries.
  *
@@ -532,8 +533,9 @@ int build(ArInst* in, int rank, int world, long long max_numel, int dtype_code, 
      * see. The declared bound is untouched - it is the acceptance bound, checked at every entry - and
      * a whole-message instance gets a slot that holds it, as before. my_stage and locpack scale with
      * the slot, so they shrink with it. */
-    const long long cap_numel = whole || max_numel * in->esize <= kSlotCapBytes
-                                    ? max_numel : kSlotCapBytes / in->esize;
+    const long long slot_cap = (!host && world == 4) ? (16LL << 20) : kSlotCapBytes;
+    const long long cap_numel = whole || max_numel * in->esize <= slot_cap
+                                    ? max_numel : slot_cap / in->esize;
     in->slot_bytes = align16((long)cap_numel * in->esize);
     /* The window is what the slot was sized for, fixed here: the slot itself may grow below (the
      * two-rank coded form, the weighted two-shot's shard pair), and a window read back from the
@@ -546,6 +548,13 @@ int build(ArInst* in, int rank, int world, long long max_numel, int dtype_code, 
     if (world == 2 && dtype_code == 0 && !host) {
         const long coded = align16(RAD_AR_FN(ar_coded2_bytes)(in->slot_bytes / 16));
         if (coded > in->slot_bytes) in->slot_bytes = coded;
+    }
+    /* Four-rank bf16 coded two-shot requires enough slot_bytes for the unweighted chunk count
+     * (2 * 256-aligned(sc * 2064 B)), covering both 1-chunk small messages and 4160..4288 cliffs. */
+    if (world == 4 && dtype_code == 0 && !host) {
+        const long sc = ((((long)cap_numel + 63L) / 64L + 3L) / 4L + 15L) / 16L;
+        const long min_coded = 2L * (((sc * 2064L) + 255L) & ~255L);
+        if (in->slot_bytes < min_coded) in->slot_bytes = min_coded;
     }
 #endif
     in->slot16 = in->slot_bytes / 16;
@@ -1063,7 +1072,7 @@ static int ar_mhc_wide_init(const RadParam* p, int n_p, int rank, int world, int
 
     const long long ws_param = pgeti_hi(p, n_p, "world_size", world);
     if (ws_param != world) return RAD_E_SHAPE;
-    if (world != 3 && world != 4) return RAD_E_SHAPE;
+    if (world != 3 && world != 4 && world != 6) return RAD_E_SHAPE;
     const long long wire = pgeti_hi(p, n_p, "wire", 0);
     if (wire != 0 && wire != 6) return RAD_E_UNSUPPORTED;
     if (wire == 6) {
@@ -1423,18 +1432,66 @@ extern "C" int RAD_AR_FN(rad_ar_gather_4rank)(const RadArgs* a, RadStream s) {
     if (rc != RAD_OK) return rc;
     /* One handshake, placement after it local: the release is the one-shot's. */
     const long gate = link_gate(a), early = in->host ? 0L : gate;
+    const long wcap = in->window;
+    if (wcap <= 0) return RAD_E_SHAPE;
+    const long e = in->esize;
+    auto launch_win = [&](long inp, long out, long n, long wrow, long wdp, long wsp, bool last) -> int {
+        const long ew = last ? early : 0L;
 #if RAD_AR_EXTENDED
-    traffic_all(in, c.numel, kTrGather);
+        traffic_all(in, n, kTrGather);
 #endif
-    RAD_AR_TRY("ar_gather_4rank",
-        RAD_AR_FN(ar_gather_4rank)(in->peer_scratch[0], in->peer_scratch[1], in->peer_scratch[2],
-                            in->peer_flags[0], in->peer_flags[1], in->peer_flags[2],
-                            in->my_scratch, in->my_flags, in->my_seq, in->slot16,
-                            c.inp, c.out, c.numel, in->dtype, in->rank, (long)row,
-                            (long)(uintptr_t)s, c.nblocks, c.nthreads, c.drain, c.acq, c.pub,
-                            early, early ? in->gate_ctr : 0L, (long)dpitch, (long)spitch,
-                            ar_chain(a, c.numel)));
-    return early ? RAD_LINK_ENDED : RAD_OK;
+        RAD_AR_TRY("ar_gather_4rank",
+            RAD_AR_FN(ar_gather_4rank)(in->peer_scratch[0], in->peer_scratch[1], in->peer_scratch[2],
+                                in->peer_flags[0], in->peer_flags[1], in->peer_flags[2],
+                                in->my_scratch, in->my_flags, in->my_seq, in->slot16,
+                                inp, out, n, in->dtype, in->rank, wrow,
+                                (long)(uintptr_t)s, c.nblocks, c.nthreads, c.drain, c.acq, c.pub,
+                                ew, ew ? in->gate_ctr : 0L, wdp, wsp,
+                                ar_chain(a, n)));
+        return ew ? RAD_LINK_ENDED : RAD_OK;
+    };
+    if (c.numel <= wcap) {
+        return launch_win(c.inp, c.out, c.numel, (long)row, (long)dpitch, (long)spitch, true);
+    }
+    if (row <= 0) {
+        const long align_e = 16 / e;
+        const long step = wcap - (wcap % align_e);
+        if (step <= 0) return RAD_E_SHAPE;
+        for (long off = 0; off < c.numel; off += step) {
+            const long n = (c.numel - off < step) ? (c.numel - off) : step;
+            const bool last = (off + n >= c.numel);
+            const int ret = launch_win(c.inp + off * e, c.out + off * e, n, 0L, c.numel, 0L, last);
+            if (ret != RAD_OK) return ret;
+        }
+        return RAD_OK;
+    }
+    const long sp = spitch > 0 ? (long)spitch : (long)row;
+    const long dp = dpitch > 0 ? (long)dpitch : 4L * (long)row;
+    const long M = c.numel / (long)row;
+    if (row <= wcap) {
+        const long rstep = wcap / (long)row;
+        for (long r0 = 0; r0 < M; r0 += rstep) {
+            const long rm = (M - r0 < rstep) ? (M - r0) : rstep;
+            const bool last = (r0 + rm >= M);
+            const int ret = launch_win(c.inp + r0 * sp * e, c.out + r0 * dp * e, rm * (long)row,
+                                       (long)row, (long)dpitch, (long)spitch, last);
+            if (ret != RAD_OK) return ret;
+        }
+        return RAD_OK;
+    }
+    const long align_e = 16 / e;
+    const long cstep = wcap - (wcap % align_e);
+    if (cstep <= 0) return RAD_E_SHAPE;
+    for (long m = 0; m < M; ++m) {
+        for (long c0 = 0; c0 < (long)row; c0 += cstep) {
+            const long cw = ((long)row - c0 < cstep) ? ((long)row - c0) : cstep;
+            const bool last = (m + 1 == M) && (c0 + cw >= (long)row);
+            const int ret = launch_win(c.inp + (m * sp + c0) * e, c.out + (m * dp + c0) * e,
+                                       cw, 0L, (long)row, 0L, last);
+            if (ret != RAD_OK) return ret;
+        }
+    }
+    return RAD_OK;
 }
 
 extern "C" int RAD_AR_FN(rad_ar_gather_8rank)(const RadArgs* a, RadStream s) {
@@ -1732,21 +1789,63 @@ extern "C" int RAD_AR_FN(rad_ar_oneshot_4rank_exact)(const RadArgs* a, RadStream
 #if RAD_AR_EXTENDED
         traffic_all(in, n, kTrOneShot);
 #endif
-        RAD_AR_TRY("ar_oneshot_4rank_exact",
+        RAD_AR_TRY_BEGIN
             RAD_AR_FN(ar_oneshot_4rank_exact)(in->peer_scratch[0], in->peer_scratch[1], in->peer_scratch[2],
                                        in->peer_flags[0], in->peer_flags[1], in->peer_flags[2],
                                        in->my_scratch, in->my_flags, in->my_seq, in->slot16,
                                        inp, out, n, in->dtype, in->rank,
                                        (long)(uintptr_t)s, c.nblocks, c.nthreads, c.drain, c.acq,
-                                       c.pub, early, early ? in->gate_ctr : 0L
 #if RAD_AR_EXTENDED
-                                       , ar_chain(a, n)
+                                       c.pub, early, early ? in->gate_ctr : 0L, ar_chain(a, n));
+#else
+                                       c.pub, early, early ? in->gate_ctr : 0L);
 #endif
-                                       ));
+        RAD_AR_TRY_END("ar_oneshot_4rank_exact")
         if (early) return RAD_LINK_ENDED;
     }
     return RAD_OK;
 }
+
+#if RAD_AR_EXTENDED
+/* all_reduce2 (rad_op_schemas.h) at four ranks: x [rows, n1] and x2 [rows, n2], each reduced in
+ * place by one exact one-shot over both (r4d_ar_oneshot2_4rank_exact): one launch and one
+ * handshake where two all_reduce launches would take two. Every word is summed as the plain
+ * one-shot sums it, so the stored bits are all_reduce's on each message. The row is declared at
+ * decode and verify heights; a message past the instance's window is refused, not split. */
+extern "C" int RAD_AR_FN(rad_ar_oneshot2_4rank_exact)(const RadArgs* a, RadStream s) {
+    const ArInst* in = (const ArInst*)(a ? a->instance : nullptr);
+    if (!in) return RAD_E_STATE;
+    if (in->world != 4) return RAD_E_SHAPE;
+    const RadTensor* x  = RAD_AR_FN(opt)(a, 0);
+    const RadTensor* x2 = RAD_AR_FN(opt)(a, 1);
+    if (!x || !x2) return RAD_E_INVAL;
+    if (!RAD_AR_FN(contig)(x) || !RAD_AR_FN(contig)(x2)) return RAD_E_STRIDE;
+    const long n1 = (long)RAD_AR_FN(geti_or)(a, "n1", 0), n2 = (long)RAD_AR_FN(geti_or)(a, "n2", 0);
+    const long na = (long)RAD_AR_FN(numel)(x), nb2 = (long)RAD_AR_FN(numel)(x2), n = na + nb2;
+    if (n1 <= 0 || n2 <= 0 || na <= 0 || na % n1 || nb2 != na / n1 * n2) return RAD_E_SHAPE;
+    if (n > in->max_numel || n > ar_window_elems(in)) return RAD_E_SHAPE;
+    if ((na * in->esize) % 16 || (nb2 * in->esize) % 16) return RAD_E_ALIGN;
+    if (!RAD_AR_FN(aligned)(x->data, 16) || !RAD_AR_FN(aligned)(x2->data, 16)) return RAD_E_ALIGN;
+
+    RAD_AR_CFG_T cfgv;
+    RAD_AR_FN(cfg_ar)(a, &cfgv);
+    int nb = cfgv.nblocks > 0 ? cfgv.nblocks : nb_for(n * in->esize / 16, in->nb_cap);
+    if (nb > in->max_blocks) nb = in->max_blocks;
+    const long gate = link_gate(a), early = in->host ? 0L : gate;
+    traffic_all(in, n, kTrOneShot);
+    const long xa = RAD_AR_FN(addr)(x), xb = RAD_AR_FN(addr)(x2);
+    RAD_AR_TRY_BEGIN
+        RAD_AR_FN(ar_oneshot2_4rank_exact)(in->peer_scratch[0], in->peer_scratch[1], in->peer_scratch[2],
+                                           in->peer_flags[0], in->peer_flags[1], in->peer_flags[2],
+                                           in->my_scratch, in->my_flags, in->my_seq, in->slot16,
+                                           xa, xa, xb, xb, na, n, in->dtype, in->rank,
+                                           (long)(uintptr_t)s, nb, cfgv.nthreads, cfgv.drain,
+                                           cfgv.acq, cfgv.pub, early, early ? in->gate_ctr : 0L,
+                                           ar_chain(a, n));
+    RAD_AR_TRY_END("ar_oneshot2_4rank_exact")
+    return early ? RAD_LINK_ENDED : RAD_OK;
+}
+#endif
 
 extern "C" int RAD_AR_FN(rad_ar_oneshot_8rank_exact)(const RadArgs* a, RadStream s) {
     ArCall c;
@@ -2347,7 +2446,8 @@ extern "C" int RAD_AR_FN(rad_ar_rmsnorm_had_quant_i8g_4rank)(const RadArgs* a, R
     const long long M = x->shape[0], K = x->shape[1];
     if (M < 1 || K < 1 || M * K > in->max_numel) return RAD_E_SHAPE;
     const long long grp = RAD_AR_FN(geti_or)(a, "group", RAD_AR_SYM(I8_GROUP_WIDE));
-    if (grp != RAD_AR_SYM(I8_GROUP_WIDE) || K % grp) return RAD_E_SHAPE;
+    if ((grp != RAD_AR_SYM(I8_GROUP) && grp != RAD_AR_SYM(I8_GROUP_WIDE)) || K % grp)
+        return RAD_E_SHAPE;
     const long long nkb = K / grp;
     if (RAD_AR_FN(numel)(w) != K) return RAD_E_SHAPE;
     if (w->dtype != RAD_F32 && w->dtype != RAD_BF16) return RAD_E_DTYPE;
@@ -2897,8 +2997,7 @@ static int mhc_tail_nbt(const RadArgs* a, const RAD_AR_CFG_T& cfgv, const ArInst
     int nbt = cfgv.nblocks > 0 ? cfgv.nblocks
                                : nb_for_shard(words16 / in->world,
                                               in->nb_cap > 24 ? 24 : in->nb_cap);
-    const int ep_min = rows < in->max_blocks / 2 ? (int)rows : in->max_blocks / 2;
-    const int max_nbt = in->max_blocks - (ep_min > 0 ? ep_min : 1);
+    const int max_nbt = in->max_blocks - (int)rows;
     if (nbt > max_nbt) nbt = max_nbt;
     return nbt < 1 ? 0 : nbt;
 }
@@ -2909,7 +3008,7 @@ static int mhc_tail_nbt(const RadArgs* a, const RAD_AR_CFG_T& cfgv, const ArInst
 extern "C" int RAD_AR_FN(rad_ar_mhc_post_collapse_rmsnorm)(const RadArgs* a, RadStream s) {
     const ArInst* in = (const ArInst*)(a ? a->instance : nullptr);
     if (!in) return RAD_E_STATE;
-    if (in->world != 3 && in->world != 4) return RAD_E_SHAPE;
+    if (in->world != 3 && in->world != 4 && in->world != 6) return RAD_E_SHAPE;
     if (in->dtype != 0) return RAD_E_DTYPE;
     if (!a || a->n_t < 9 || !a->t) return RAD_E_INVAL;
 
@@ -2929,8 +3028,8 @@ extern "C" int RAD_AR_FN(rad_ar_mhc_post_collapse_rmsnorm)(const RadArgs* a, Rad
     if (xi.dtype != RAD_BF16 || h.dtype != RAD_BF16 || po.dtype != RAD_F32 || cb.dtype != RAD_F32 ||
         o.dtype != RAD_BF16 || pre.dtype != RAD_F32 || xc.dtype != RAD_BF16 || y.dtype != RAD_BF16)
         return RAD_E_DTYPE;
-    if (xi.rank != 2 || xi.shape[0] < 1 || xi.shape[0] > 96) return RAD_E_SHAPE;
-    if (wire == 6 && xi.shape[0] > 32) return RAD_E_SHAPE;
+    if (xi.rank != 2 || xi.shape[0] < 1 || xi.shape[0] > ((in->world == 6 || wire == 6) ? 32 : 96))
+        return RAD_E_SHAPE;
     const long rows = xi.shape[0];
     if (rows * n > in->max_numel) return RAD_E_SHAPE;
 
@@ -2998,7 +3097,9 @@ extern "C" int RAD_AR_FN(rad_ar_mhc_post_collapse_rmsnorm)(const RadArgs* a, Rad
         (float)RAD_AR_FN(getf)(a, "wadd", 0.0), (float)RAD_AR_FN(getf)(a, "mult", 1.0),            \
         (int)in->rank, (long)(uintptr_t)s, nblocks, cfgv.drain, cfgv.acq, cfgv.pub, early,         \
         early ? in->gate_ctr : 0L, tail_ctr, tail_nbt, chain
-    const int e = in->world == 3
+    const int e = in->world == 6
+        ? RAD_AR_FN(ar_mhc_pcn_6rank)(in->peer_scratch, in->peer_flags, RAD_AMP_REST)
+        : in->world == 3
         ? RAD_AR_FN(ar_mhc_pcn_3rank)(in->peer_scratch[0], in->peer_scratch[1], in->peer_flags[0],
                                       in->peer_flags[1], RAD_AMP_REST)
         : RAD_AR_FN(ar_mhc_pcn_4rank)(in->peer_scratch[0], in->peer_scratch[1], in->peer_scratch[2],
@@ -3124,8 +3225,7 @@ static int ar_mhc_post_wide_launch(const RadArgs* a, RadStream s, int expect_wor
     if (xi.dtype != RAD_BF16 || h.dtype != RAD_BF16 || po.dtype != RAD_F32 ||
         cb.dtype != RAD_F32 || o.dtype != RAD_BF16)
         return RAD_E_DTYPE;
-    if (xi.rank != 2 || xi.shape[0] < 1 || xi.shape[0] > 96) return RAD_E_SHAPE;
-    if (wire == 6 && xi.shape[0] > 32) return RAD_E_SHAPE;
+    if (xi.rank != 2 || xi.shape[0] < 1 || xi.shape[0] > 32) return RAD_E_SHAPE;
     const long rows = xi.shape[0];
     if (rows * n > in->max_numel) return RAD_E_SHAPE;
 
@@ -3407,11 +3507,6 @@ extern "C" int RAD_AR_FN(rad_ar_gather_hc_write_4rank)(const RadArgs* a, RadStre
     RAD_AR_FN(cfg_ar)(a, &cfgv);
     const long words16 = (long)(g.M * g.n * 2 / 16);
     int nblocks = cfgv.nblocks > 0 ? cfgv.nblocks : nb_for(words16, in->nb_cap);
-    if (!in->host && cfgv.nblocks <= 0 && cfgv.nthreads >= 64 &&
-        words16 <= (long)in->nb_cap * cfgv.nthreads) {
-        const int nb_reg = (int)((words16 + cfgv.nthreads - 1) / cfgv.nthreads);
-        if (nblocks < nb_reg) nblocks = nb_reg;
-    }
     if (nblocks > in->max_blocks) nblocks = in->max_blocks;
     const long gate = link_gate(a), early = in->host ? 0L : gate;
 
@@ -3573,11 +3668,6 @@ extern "C" int RAD_AR_FN(rad_ar_hc_write_4rank)(const RadArgs* a, RadStream s) {
     RAD_AR_FN(cfg_ar)(a, &cfgv);
     const long words16 = (long)(w.M * w.n * 2 / 16);
     int nblocks = cfgv.nblocks > 0 ? cfgv.nblocks : nb_for(words16, in->nb_cap);
-    if (!in->host && cfgv.nblocks <= 0 && cfgv.nthreads >= 64 &&
-        words16 <= (long)in->nb_cap * cfgv.nthreads) {
-        const int nb_reg = (int)((words16 + cfgv.nthreads - 1) / cfgv.nthreads);
-        if (nblocks < nb_reg) nblocks = nb_reg;
-    }
     if (nblocks > in->max_blocks) nblocks = in->max_blocks;
     /* The two-rank fused write's release, at width: the reduce and the write behind the
      * handshake are local VRAM traffic, so the kernel ends the hold once the pushes land. */
@@ -3629,14 +3719,17 @@ extern "C" int RAD_AR_FN(ar_init_windows)(RadInitFn init) {
            init == RAD_AR_FN(rad_ar_hc_wide_win_init) || init == RAD_AR_FN(rad_ar_hc_wide_win_host_init);
 }
 
+extern "C" int RAD_AR_FN(rad_ar_wres_write_4rank)(const RadArgs*, RadStream);
 extern "C" int RAD_AR_FN(ar_row_decl_ok)(RadInitFn init, RadLaunchFn launch) {
     if (!RAD_AR_FN(ar_init_windows)(init)) return 1;
     return launch == RAD_AR_FN(rad_ar_oneshot_2rank_exact) ||
            launch == RAD_AR_FN(rad_ar_oneshot_2rank_wht6) ||
            launch == RAD_AR_FN(rad_ar_gather_2rank) ||
+           launch == RAD_AR_FN(rad_ar_gather_4rank) ||
            launch == RAD_AR_FN(rad_ar_oneshot_3rank_exact) ||
            launch == RAD_AR_FN(rad_ar_oneshot_4rank_exact) ||
            launch == RAD_AR_FN(rad_ar_twoshot_4rank_exact) ||
+           launch == RAD_AR_FN(rad_ar_wres_write_4rank) ||
            launch == RAD_AR_FN(rad_ar_rmsnorm_quant_fp8) ||
            launch == RAD_AR_FN(rad_ar_rmsnorm_had_quant_i8g) ||
            launch == RAD_AR_FN(rad_ar_rmsnorm_had_quant_i8g_4rank) ||

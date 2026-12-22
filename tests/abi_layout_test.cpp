@@ -249,8 +249,7 @@ TEST(the_checkpoint_cut_fields_are_appended_past_the_old_ends) {
     CHECK_EQ(offsetof(RadBatch, mm_aux), (size_t)512);
     CHECK_EQ(offsetof(RadBatch, filt_b), (size_t)544);           /* ABI 49 */
     CHECK_EQ(offsetof(RadBatch, mm_cu), (size_t)552);            /* ABI 51 */
-    CHECK_EQ(offsetof(RadBatch, ckpt_next), (size_t)560);        /* ABI 52 */
-    CHECK_EQ(sizeof(RadBatch), (size_t)568);
+    CHECK_EQ(sizeof(RadBatch), (size_t)560);
     CHECK_EQ(offsetof(RadEncoderDecl, n_aux), (size_t)64);
     CHECK_EQ(offsetof(RadEncoderDecl, aux_out), (size_t)72);
 }
@@ -306,7 +305,8 @@ TEST(the_flux2_fields_are_appended_past_the_generator_declarations_end) {
     CHECK_EQ(offsetof(RadGeneratorDecl, vit_short_min), (size_t)512);
     CHECK_EQ(offsetof(RadGeneratorDecl, vit_short_max), (size_t)520);
     CHECK_EQ(offsetof(RadGeneratorDecl, ref_crop_top_left), (size_t)528);
-    CHECK_EQ(sizeof(RadGeneratorDecl), (size_t)536);
+    CHECK_EQ(offsetof(RadGeneratorDecl, text_rows), (size_t)536);
+    CHECK_EQ(sizeof(RadGeneratorDecl), (size_t)544);
 }
 
 /* Covered-mode flag on RadKVStream, appended past its ABI 50 72-byte end. */
