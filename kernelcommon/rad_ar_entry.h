@@ -3225,7 +3225,7 @@ static int ar_mhc_post_wide_launch(const RadArgs* a, RadStream s, int expect_wor
     if (xi.dtype != RAD_BF16 || h.dtype != RAD_BF16 || po.dtype != RAD_F32 ||
         cb.dtype != RAD_F32 || o.dtype != RAD_BF16)
         return RAD_E_DTYPE;
-    if (xi.rank != 2 || xi.shape[0] < 1 || xi.shape[0] > 32) return RAD_E_SHAPE;
+    if (xi.rank != 2 || xi.shape[0] < 1 || xi.shape[0] > 96) return RAD_E_SHAPE;
     const long rows = xi.shape[0];
     if (rows * n > in->max_numel) return RAD_E_SHAPE;
 

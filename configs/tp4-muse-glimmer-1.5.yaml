@@ -20,7 +20,8 @@ models:
     p2p: auto
     placement: all_vram
     kv-cache-dtype: i8
-    num-speculative-tokens: 7
+    num-speculative-tokens: 15
+    draft-hybrid: "off"
     max-model-len: 262144
     max-num-seqs: 8
     max-num-batched-tokens: 8192

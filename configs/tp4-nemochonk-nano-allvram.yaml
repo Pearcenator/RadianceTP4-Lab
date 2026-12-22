@@ -29,6 +29,7 @@ models:
     prefix-cache-ttl: 0
     prefix-resume: nearest
     num-speculative-tokens: 4
+    draft-hybrid: "off"
     draft-coupling: "on"
     draft-verify: traversal
     draft-depth: adaptive

@@ -38,6 +38,7 @@ models:
     prefix-cache-ttl: 0
     override-chat-template: /models/ernie55-u21/ernie55-chat-template.jinja
     num-speculative-tokens: 7
+    draft-hybrid: "off"
     deterministic: false
     temp: 1.0
     top-p: 0.95
