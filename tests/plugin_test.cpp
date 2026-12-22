@@ -1257,9 +1257,10 @@ TEST(glm_i8_latent_selection_obeys_the_real_plugin_hierarchy) {
         ff.set_i("group", 128);
         ff.set_f("limit", 10.0);
         ff.set_s("dtype", "bf16");
-        /* libr4d's R4D_PRIO_ONLY swiglu_clamped_had_quant_i8g beats plugin/glm's priority 100. */
+        /* First-loaded plugin wins when both declare swiglu_clamped_had_quant_i8g. */
         CHECK_EQ(band_names(r.build_bands("swiglu_clamped_had_quant_i8g", "M", 1, 2048, ff)),
-                 std::string("2048:swiglu_clamped_had_quant_i8g "));
+                 std::string(glm_first ? "2048:glm_swiglu_clamped_had_quant_i8g "
+                                       : "2048:swiglu_clamped_had_quant_i8g "));
     }
 }
 
