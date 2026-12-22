@@ -4,6 +4,8 @@
 
 #include <algorithm>
 #include <cmath>
+#include <cstdlib>
+#include <cstring>
 
 namespace rad {
 
@@ -352,7 +354,9 @@ static int resolve(Config& cfg, const std::vector<VramFacts>& per_rank, VramBudg
      * there, as in an even world. A world where a rank frees pool room (an attention-zero rank with
      * every expert resident) still sizes its rings per rank. */
     bool stage_from_experts = false;
-    const bool off_card = layer_max > 0 && b.expert_ceiling > b.experts;
+    const char* stager_env = std::getenv("RADIANCE_PREFILL_STAGER");
+    const bool stager_off = stager_env && std::strcmp(stager_env, "0") == 0;
+    const bool off_card = !stager_off && layer_max > 0 && b.expert_ceiling > b.experts;
     const int64_t one =
         off_card ? stage_buffer(b.expert_ceiling - b.experts, b.expert_ceiling, layer_max) : 0;
     /* Engine::plan's own arithmetic for the per-rank rings, at the common split: true when some
