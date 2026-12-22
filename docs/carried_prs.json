@@ -1,8 +1,8 @@
 {
   "upstream_repo": "StillDeadcode/radiance",
   "upstream_url": "https://codeberg.org/StillDeadcode/radiance",
-  "base_tag": "v2.12.0",
-  "base_commit": "45bdf760",
+  "base_tag": "v2.12.1",
+  "base_commit": "60883f88",
   "abi_version": 52,
   "carried_prs": [
     {
