@@ -2,7 +2,7 @@
 
 > **Unofficial personal lab fork** of [StillDeadcode/radiance](https://codeberg.org/StillDeadcode/radiance) targeting a **4x AMD Radeon AI PRO R9700 (128 GiB VRAM, `gfx1201`)** tensor-parallel (TP4) setup.
 >
-> This is **not** an official upstream Radiance repository. Everything here is developed with the intent to upstream proven fixes and optimizations back into main Radiance, and this branch is rebased onto each new upstream Radiance release (currently **v2.12.0**, commit `45bdf760`, **ABI 52**).
+> This is **not** an official upstream Radiance repository. Everything here is developed with the intent to upstream proven fixes and optimizations back into main Radiance, and this branch is based on each new upstream Radiance release (currently **v2.12.1**, commit `60883f88`, **ABI 52**).
 
 ## Hardware Baseline
 
@@ -45,7 +45,8 @@ All 8 active production models (plus Hemmingway 1.5 retained from v2.11.0) were 
 7. **Carried upstream PRs:** Tracked live in `docs/carried_prs.json` and auto-synced into `README.md` via `scripts/sync_upstream_prs.py` (daily `radiance-pr-checker.timer` at 7:00 a.m. CST on `aibuild`).
 8. **Post-v2.12.0 host-test & regression fix pass (`146eb1fc`):** Fixed all 6 reproduced host unit failures (`abi_layout_test`, `plugin_test`, `format_test`, `relayout_iqr_test`, `arch_test`, `ref_test`) plus restored `draft_hybrid` default off, AQL peer-barrier gating, twoshot TP4 ring order, Glimmer `d15`, `i8a8` wide `KW=8` (`SINGLE=false`), and `ar_mhc_post_wide_launch` `M<=96` (`211/211` host `-L unit -LE gpu` passing, 2 skipped).
 9. **`reasoning_effort` server fix pass & `block-fp8` refusal (post-`146eb1fc`):** Fixed 7 `reasoning_effort` bugs across `oai.cpp`, `oai_responses.cpp`, `admin.cpp`, `server.cpp`, and `engine_diagnose.cpp` (integer `1..100` handling, `"xhigh" -> "100"` under `RADIANCE_DS41_EFFORT_TIERS=1`, probing `template_accepts_int_effort` so non-DeepSeek models stay untouched, mapping deployment defaults before `is_off_effort`, ignoring `null`/`""` kwargs, syncing `enable_thinking` in place, and `/tokenize` + `/v1/responses` + diagnose parity), and added a clear `"block fp8"` refusal for retired `fp8_e4m3*e8m0[32x32]` weights (`arch/common/rad_linear.h`).
-10. **Playbook:** Working draft of the reusable end-to-end workflow lives at [`docs/PEARCE_MODEL_OPTIMIZATION_RUNBOOK.md`](docs/PEARCE_MODEL_OPTIMIZATION_RUNBOOK.md).
+10. **Playbook & queue:** Reusable workflow lives at [`docs/PEARCE_MODEL_OPTIMIZATION_RUNBOOK.md`](docs/PEARCE_MODEL_OPTIMIZATION_RUNBOOK.md); active Wave 5 and Muse Glimmer 1.5 `IQ8R`/KTQ queue lives at [`docs/OPTIMIZATION_QUEUE.md`](docs/OPTIMIZATION_QUEUE.md).
+11. **`v2.12.1` merge (`b5ffb266`, Gitea PR #37):** Merged upstream `60883f88` (ABI 52 unchanged; 0 of 20 carried PRs superseded). Resolved 5 textual conflicts, kept `loc_forget()` on `aql.cpp`'s `pin_job_join` fast path, wrapped `engine_bringup.cpp`'s `else if (card)` pinning span in `TpCardPause` for gfx1201 CWSR safety, and kept `r4d_gemm_bf16_nt_m64.hip` 1D grid fix. Verified `211/211` host unit tests passing (0 failed) on `/srv/radiance-flash/tp4-main-v2121/build`.
 
 ## Standing Automatic Checklist (Every Rebase / Benchmark Run)
 

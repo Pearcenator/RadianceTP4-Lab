@@ -2,7 +2,7 @@
 
 > **Personal lab fork** of [StillDeadcode/radiance](https://codeberg.org/StillDeadcode/radiance) — **not** an official Radiance repository.
 >
-> Everything here is tuned and verified on a **4x AMD Radeon AI PRO R9700 (128 GiB VRAM, `gfx1201`, ROCm 7.2, 210 W / -70 mV, 256 GiB host RAM)** setup. The goal of this repo is to test TP4 optimizations, publish reproducible configs for anyone running a similar 4x R9700 box, rebase onto each new upstream Radiance release, and upstream clean fixes back into main Radiance. Currently based on **Radiance v2.12.0** (`45bdf760`, **ABI 52**).
+> Everything here is tuned and verified on a **4x AMD Radeon AI PRO R9700 (128 GiB VRAM, `gfx1201`, ROCm 7.2, 210 W / -70 mV, 256 GiB host RAM)** setup. The goal of this repo is to test TP4 optimizations, publish reproducible configs for anyone running a similar 4x R9700 box, rebase onto each new upstream Radiance release, and upstream clean fixes back into main Radiance. Currently based on **Radiance v2.12.1** (`60883f88`, **ABI 52**).
 
 ## Active Production Models & Verified Configs
 
@@ -17,7 +17,7 @@ Measured on this single unified **v2.12.0 + TP4-Lab** build (`BetterBench v26.12
 | **Qwen 4 35B OpenCast** *(default live)* | 35B-A3B MoE (`IQ6R` + MTP-11 + OpenCast v5.8b) | Local IQ6R + `.ocast` v2 (or [StillDeadcode IQ8R-RTN](https://huggingface.co/StillDeadcode/qwen4-35b-a3b-iq8r-rtn)) | **438.4 tok/s** | **10,466 tok/s** | 446.9 / 389.7 | 30 ms | `OPENCAST_BUNDLE=...` + `RADIANCE_HC_QUANT_E4M3=1`, ABI 52 Release `opencast.so` | [`configs/tp4-qwen4-35b-opencast.yaml`](configs/tp4-qwen4-35b-opencast.yaml) |
 | **Mistral Nano 95B** | 95B-A7B latent MoE (`IQ8R`, `all_vram`, MTP-4) | [StillDeadcode/mistral-5-nano-iq8r-rtn](https://huggingface.co/StillDeadcode/mistral-5-nano-iq8r-rtn) or [Pearcenator TP4 RAD](https://huggingface.co/Pearcenator/NemoChonk-Nano-95B-IQ8R-Head-TP4-RAD) | **321.9 tok/s** | **13,457 tok/s** | 324.7 / 288.0 | 36 ms | Requires [PR #1596](https://codeberg.org/StillDeadcode/radiance/pulls/1596) (`dsp8_s2` `--draft-vocab` fix); **8.8 ms** p99 | [`configs/tp4-nemochonk-nano-allvram.yaml`](configs/tp4-nemochonk-nano-allvram.yaml) |
 | **Qwen 3.8 Flash Next** | MoE (`IQR-V4`, 114 GiB, `all_vram`, i8 KV) | [StillDeadcode/qwen3.8-next-flash-iqr-v4](https://huggingface.co/StillDeadcode/qwen3.8-next-flash-iqr-v4) | **321.4 tok/s** | **8,461 tok/s** | 339.6 / 268.2 | 50 ms | `RADIANCE_HC_QUANT_E4M3=1` (**+2.5%** decode vs v2.11.0, code +16.3%) | [`configs/tp4-qwen38-flash-next.yaml`](configs/tp4-qwen38-flash-next.yaml) |
-| **Muse Glimmer 1.5 30B** | 30B multimodal (`IQ8R`, `all_vram`, DFlash2-7, i8 KV) | [Danielkgr/Muse-Glimmer-1.5-30B-IQ8R-Radiance](https://huggingface.co/Danielkgr/Muse-Glimmer-1.5-30B-IQ8R-Radiance) | **225.1 tok/s** | **5,454 tok/s** | 202.0 / 240.6 | 83 ms | DFlash2 depth 7 (**+2.1%** prefill vs v2.11.0; investigating v2.12.0 decode dip) | [`configs/tp4-muse-glimmer-1.5.yaml`](configs/tp4-muse-glimmer-1.5.yaml) |
+| **Muse Glimmer 1.5 30B** | 30B multimodal (`IQ8R`, `all_vram`, DFlash2-7, i8 KV) | [Danielkgr/Muse-Glimmer-1.5-30B-IQ8R-Radiance](https://huggingface.co/Danielkgr/Muse-Glimmer-1.5-30B-IQ8R-Radiance) | **225.1 tok/s** | **5,454 tok/s** | 202.0 / 240.6 | 83 ms | Measured at depth 7 (not a regression; `update_p50` fell `20.0`->`19.0 ms`). Re-bench at `d15` + KTQ `h709` queued | [`configs/tp4-muse-glimmer-1.5.yaml`](configs/tp4-muse-glimmer-1.5.yaml) |
 | **Hy4 Flash Auto Router** | 220B MoE (`IQR-V4`, 141 GiB, CAST v3 `hy4:auto`) | Local `hy4-flash-iqr-v4-np.rad` + CAST v3 GGUF | **201.0 tok/s** | **5,256 tok/s** | 205.0 / 185.3 | 51 ms | Requires `glm` kernel plugin in `server.kernels` (**+3.7%** decode vs v2.11.0) | [`configs/tp4-hy4-flash-ar.yaml`](configs/tp4-hy4-flash-ar.yaml) |
 | **ERNIE 5.5 Flash Preview** | MoE (`IQ8R` + `IQR-V4`, 121 GiB, DSpark-7) | Local `ernie55-u21.rad` (or [gostar77 IQ8R + DSpark](https://huggingface.co/gostar77/ernie-5.5-flash-iq8r-dspark-radiance)) | **144.3 tok/s** | **2,213 tok/s** | 161.5 / 112.6 | 78 ms | Stock v2.12.0 DSpark + template path fix (**+4.4%** 16K prefill vs v2.11.0) | [`configs/tp4-ernie55-flash.yaml`](configs/tp4-ernie55-flash.yaml) |
 | **Mistral Flash 422B (`pearce-165g`)** | 422B-A24B latent MoE (`IQ3R-Pruned`, 165.60 GiB, MTP-3 + Suffix) | [Pearcenator/NemoChonk-Flash-422B-IQ3R-Pruned-165G-RAD](https://huggingface.co/Pearcenator/NemoChonk-Flash-422B-IQ3R-Pruned-165G-RAD) *(private pending review)* | **143.8 tok/s** | **4,610 tok/s** | 142.1 / 132.8 | 104 ms | `--passes 20`, `draft-suffix: "on"`, KLD `0.011739` / `96.245%` Top-1, TP2 192G `49.4 t/s` | [`configs/tp4-nemochonk-flash-256gib.yaml`](configs/tp4-nemochonk-flash-256gib.yaml) / [`TP2 192G`](configs/tp2-nemochonk-flash-192gib.yaml) |
@@ -27,9 +27,7 @@ Measured on this single unified **v2.12.0 + TP4-Lab** build (`BetterBench v26.12
 <!-- UPSTREAM-PRS:START -->
 ## Upstream PRs Carried Here (Not Yet in Base Radiance)
 
-Base upstream release: **[Radiance `v2.12.0`](https://codeberg.org/StillDeadcode/radiance/src/tag/v2.12.0)** (`45bdf760`, ABI `52`). Carrying **20** upstream PRs (20 open).
-
-> **New upstream Radiance tag detected:** [`v2.12.1`](https://codeberg.org/StillDeadcode/radiance/src/tag/v2.12.1) (this branch is currently based on `v2.12.0`).
+Base upstream release: **[Radiance `v2.12.1`](https://codeberg.org/StillDeadcode/radiance/src/tag/v2.12.1)** (`60883f88`, ABI `52`). Carrying **20** upstream PRs (20 open).
 
 | Upstream PR | Author | Area | What It Adds | Live Upstream Status |
 | --- | --- | --- | --- | --- |
@@ -59,7 +57,7 @@ Base upstream release: **[Radiance `v2.12.0`](https://codeberg.org/StillDeadcode
 - **NemoChonk TP4 Super-Optimizations:** Fused wres_write_read_rmsnorm_had_quant_i8g (toggleable via RADIANCE_ML5_WRN_FUSE=0|1) and Wave 1C group=128 ar_rmsnorm_had_quant_i8g_4rank
 - **Lab Plugins, Configs & Benchmark Dashboard:** 20-cell DeepSeek & 8-model TP4 verified configs, tools/ds41_presets.py, plugin/glm (Hy4), out-of-tree OpenCast v2 ABI 52 build support, YAML/radisa CI checks, live Codeberg PR tracker, and interactive BetterBench dashboard
 
-_Auto-checked against Codeberg on Dec 22, 2026 at 3:12 PM CST via [`scripts/sync_upstream_prs.py`](scripts/sync_upstream_prs.py) (manifest: [`docs/carried_prs.json`](docs/carried_prs.json))._
+_Auto-checked against Codeberg on Dec 22, 2026 at 4:28 PM CST via [`scripts/sync_upstream_prs.py`](scripts/sync_upstream_prs.py) (manifest: [`docs/carried_prs.json`](docs/carried_prs.json))._
 <!-- UPSTREAM-PRS:END -->
 
 ## Recent Fix Release (`reasoning_effort` & `block-fp8` Refusal)
@@ -95,7 +93,7 @@ Earlier single-model experiment repos are archived and redirect here:
 - `Pearcenator/RadianceQwen4` -> [`configs/tp4-qwen4-35b-opencast.yaml`](configs/tp4-qwen4-35b-opencast.yaml)
 - `Pearcenator/RadianceHy4Flash` -> [`configs/tp4-hy4-flash-ar.yaml`](configs/tp4-hy4-flash-ar.yaml)
 
-Full hardware notes, v2.12.0 rebase issue report, OpenCast v2 plugin build steps, and automatic release/README sync policy live in **[`TP4-LAB.md`](TP4-LAB.md)** and **[`docs/NEMOCHONK.md`](docs/NEMOCHONK.md)**. Upstream Radiance documentation follows below.
+Full hardware notes, v2.12.1 merge notes, OpenCast v2 plugin build steps, optimization queue, and automatic release/README sync policy live in **[`TP4-LAB.md`](TP4-LAB.md)**, **[`docs/OPTIMIZATION_QUEUE.md`](docs/OPTIMIZATION_QUEUE.md)**, and **[`docs/NEMOCHONK.md`](docs/NEMOCHONK.md)**. Upstream Radiance documentation follows below.
 
 ---
 
