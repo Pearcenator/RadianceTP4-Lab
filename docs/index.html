@@ -380,27 +380,24 @@
       justify-content: space-between;
       align-items: baseline;
       gap: 8px;
-      margin-bottom: 6px;
+      margin-bottom: 2px;
     }
     .snap-name {
       font-weight: 600;
       font-size: 0.88rem;
       display: flex;
-      align-items: baseline;
+      align-items: center;
       gap: 7px;
       min-width: 0;
-      flex: 1;
-    }
-    .snap-title {
-      flex-shrink: 0;
     }
     .snap-id {
+      display: block;
+      padding-left: 15px;
+      margin-bottom: 6px;
       font-weight: 400;
-      font-size: 0.75rem;
+      font-size: 0.74rem;
       color: var(--muted);
-      white-space: nowrap;
-      overflow: hidden;
-      text-overflow: ellipsis;
+      overflow-wrap: anywhere;
     }
     .snap-ver {
       font-family: var(--mono);
@@ -1073,9 +1070,10 @@
         row.tabIndex = 0;
         row.innerHTML = `
           <div class="snap-top">
-            <span class="snap-name"><span class="dot" style="display:inline-block;width:8px;height:8px;flex-shrink:0;border-radius:50%;background:${esc(meta.color)};align-self:center"></span><span class="snap-title">${esc(meta.name)}</span>${meta.hf_name ? `<span class="snap-id" title="${esc(meta.hf_name)}">${esc(meta.hf_name)}</span>` : ""}</span>
+            <span class="snap-name"><span class="dot" style="display:inline-block;width:8px;height:8px;flex-shrink:0;border-radius:50%;background:${esc(meta.color)}"></span>${esc(meta.name)}</span>
             <span class="snap-ver">${esc(r.radiance_version)} · ${esc(fmtShortDateCST(r.timestamp_utc))}</span>
           </div>
+          ${meta.hf_name ? `<div class="snap-id">${esc(meta.hf_name)}</div>` : ""}
           <div class="bar-pair">
             <span class="bar-lbl">Decode</span>
             <div class="bar-track"><div class="bar-fill" style="width:${dec ? (dec / maxDec * 100).toFixed(1) : 0}%;background:var(--accent)"></div></div>
