@@ -141,9 +141,14 @@ struct Ml5Mtp {
         op_prev = op_embed = op_embed_ar = op_en = op_hn = 0;
         op_en_q = op_en_ar = op_en_ar_q = op_hn_q = 0;
         concat = ActQ{};
+        const bool dump_eh = [] {
+            const char* d = std::getenv("RADIANCE_ML5_MTP_DUMP");
+            return d && *d;
+        }();
         hidden = decl_b(b, nm.f("hidden"), RAD_BF16, { T, E }, RAD_BUF_PERSIST);
         embedding = decl_b(b, nm.f("embedding"), RAD_BF16, { T, E });
-        concat.x = decl_b(b, nm.f("concat"), RAD_BF16, { T, 2 * E });
+        concat.x = decl_b(b, nm.f("concat"), RAD_BF16, { T, 2 * E },
+                          dump_eh ? RAD_BUF_PERSIST : RAD_BUF_TRANSIENT);
         x0 = decl_b(b, nm.f("x0"), RAD_BF16, { T, E });
         r1 = decl_b(b, nm.f("r1"), RAD_BF16, { T, E });
         tmp = decl_b(b, nm.f("rows"), RAD_BF16, { T, E });
@@ -160,7 +165,7 @@ struct Ml5Mtp {
          * quantise straight into its half of concat.q8/s8 (E divides cleanly by 128 and 256, so
          * the two halves share no rotation block or scale group), eliminating eh_proj's separate
          * had_quant_act_i8g launch. */
-        const bool fuse_in_q8 = eh_i8_rot && (E % g.i8_group) == 0 &&
+        const bool fuse_in_q8 = eh_i8_rot && (E % g.i8_group) == 0 && !dump_eh &&
                                 rad_op_declared(b, "rmsnorm_had_quant_i8g") != 0;
         if (fuse_in_q8) concat.q8_fed = concat.q8_rot = true;
         RAD_ARCH_TRY(concat.declare_qs(b, nm, g, "concat", 2 * E, 0, i8, !i8,

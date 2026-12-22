@@ -62,6 +62,7 @@
  * an HF config whose architectures name MistralLarge5ForCausalLM. Booleans flatten to 1/0 and JSON
  * nulls are absent (core/format/checkpoint.cpp). */
 #include <arch/rad_linear.h>
+#include <arch/rad_block_hc.h>
 
 #include "rad_block_wide_resid.h"
 #include "rad_block_gdp.h"
@@ -73,12 +74,14 @@
 #include <arch/rad_block_dflash2.h>
 
 #include <cmath>
+#include <cstdio>
 #include <cstdlib>
 #include <cstring>
 #include <algorithm>
 #include <fstream>
 #include <map>
 #include <memory>
+#include <mutex>
 #include <set>
 #include <string>
 #include <unordered_map>
@@ -443,6 +446,9 @@ struct Layer {
     bool                 has_probed_moe = false;
     int64_t              local_eff_w = 0;
     rad_op         op_pf_router = 0, op_pf_router_v = 0;
+    HcProject      proj{};
+    rad_op         op_flush_ar = 0;
+    bool           flush_write = false;
 };
 
 struct Model {
@@ -475,6 +481,7 @@ struct Model {
     bool    fin_active = false;
     int64_t trunk_g8 = RAD_SCALE_GROUP;
     rad_buf embd = 0, S = 0, rd = 0, y = 0, final_hidden = 0, logit_input = 0, logits = 0;
+    rad_buf b_proj_on = 0, b_row_gates = 0;
     ActQ    act{}, route{};
     rad_weight token = 0, head = 0;
     rad_op  embed = 0, embed_ar = 0, gather = 0, head_op = 0;
@@ -1359,11 +1366,16 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
     trunk_moe_cfg.own_reduce = !fuse_ar_wres;
     const bool lane1_win = (g.world > 1 && s.n_moe > 0) || m.lane1_overlap;
     trunk_moe_cfg.overlap_lane = lane1_win && fuse_ar_wres && !m.lane1_overlap && g.world == 2;
+    m.b_proj_on   = HcProject::declare_mask(b, nm.f("projection_on"), g, ctx->cvec);
+    m.b_row_gates = HcProject::declare_row_gates(b, nm.f("cvec_row_gates"), g, ctx->cvec);
     if (lane1_win) RAD_ARCH_TRY(rad_lane1_window_begin(b));
     WideWrite* pending = nullptr;
     bool lane1_gather_inv = false;
     bool lane1_gather_sorted = false;
-    for (Layer& lay : m.layers) {
+    for (size_t li = 0; li < m.layers.size(); ++li) {
+        Layer& lay = m.layers[li];
+        const int l_idx = (int)li;
+        const bool steer_here = m.b_proj_on && HcProject::layer_active(ctx->cvec, l_idx);
         const Block& bl = lay.bl;
         const int i = bl.mix;
         RAD_ARCH_TRY(lay.mix_read.declare_weights(
@@ -1395,54 +1407,68 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
             write_src(nm, i, "attention_connection"), m.y, 0, m.S, fuse_ar_wres,
             fuse_ar_wres ? m.y : 0));
         pending = &lay.mix_write;
-        if (!bl.ffn) continue;
+        if (bl.ffn) {
+            const int j = bl.ffn_at;
+            RAD_ARCH_TRY(lay.ffn_read.declare_weights(
+                b, nm, g, s.wr, j, nm.f("blk.%d.ffn_read", j),
+                read_src(nm, j, "ffn_connection", "ffn_norm"), m.S, m.rd, m.act));
+            RAD_ARCH_TRY(lay.ffn_junc.declare(b, g, s.wr, pending, &lay.ffn_read, nullptr,
+                                              bl.ffn == 'E' && lane1_win && fuse_ar_wres &&
+                                                  !m.lane1_overlap && g.world == 2));
+            pending = nullptr;
 
-        const int j = bl.ffn_at;
-        RAD_ARCH_TRY(lay.ffn_read.declare_weights(
-            b, nm, g, s.wr, j, nm.f("blk.%d.ffn_read", j),
-            read_src(nm, j, "ffn_connection", "ffn_norm"), m.S, m.rd, m.act));
-        RAD_ARCH_TRY(lay.ffn_junc.declare(b, g, s.wr, pending, &lay.ffn_read, nullptr,
-                                          bl.ffn == 'E' && lane1_win && fuse_ar_wres &&
-                                              !m.lane1_overlap && g.world == 2));
-        pending = nullptr;
-
-        rad_buf u2 = 0;
-        bool ffn_reduce = false;
-        if (bl.ffn == '-') {
-            lay.dense.own_reduce = !fuse_ar_wres;
-            RAD_ARCH_TRY(lay.dense.declare(b, nm, g, j, m.moe_shape, m.dense_wire,
-                                           nm.ckpt("layers.%d", j)));
-            ffn_reduce = lay.dense.needs_reduce();
-        } else {
-            NemoChonkMoe::Config lc = lay.moe_cfg;
-            lc.own_reduce = !fuse_ar_wres;
-            /* 4-rank junctions and wrn_fuse reduce only `u` (not `u2`); combine routed + shared
-             * partials locally so `u2 == 0` and all 4 ranks reduce the full sum cleanly. */
-            lc.combine_before_reduce = fuse_ar_wres && (wrn_fuse || g.world == 4);
-            lc.overlap_lane = lane1_win && fuse_ar_wres && !m.lane1_overlap && g.world == 2;
-            NemoChonkMoe::Wire mw = m.moe_wire;
-            const auto ewit = m.moe_exp_wires.find(lay.local_eff_w);
-            if (ewit == m.moe_exp_wires.end()) return RAD_E_INVAL;
-            mw.moe.egu = ewit->second.egu;
-            mw.moe.eff = ewit->second.eff;
-            RAD_ARCH_TRY(lay.moe.declare(
-                b, nm, g, j, lay.moe_shape, lc, mw, nm.ckpt("layers.%d", j),
-                lay.has_probed_moe ? &lay.probed_moe : nullptr));
-            u2 = lay.moe.combined_out() ? 0 : m.moe_wire.sout;
-            ffn_reduce = lay.moe.needs_reduce();
-            if (!m.lane1_overlap && lane1_win && lay.ffn_junc.op_arw && lay.moe.can_overlap()) {
-                m.dual_lane = true;
-                if (lay.moe.op_ar_gather_ln) {
-                    if (lay.moe.moe.scatter_inv) lane1_gather_inv = true;
-                    else                         lane1_gather_sorted = true;
+            rad_buf u2 = 0;
+            bool ffn_reduce = false;
+            if (bl.ffn == '-') {
+                lay.dense.own_reduce = !fuse_ar_wres;
+                RAD_ARCH_TRY(lay.dense.declare(b, nm, g, j, m.moe_shape, m.dense_wire,
+                                               nm.ckpt("layers.%d", j)));
+                ffn_reduce = lay.dense.needs_reduce();
+            } else {
+                NemoChonkMoe::Config lc = lay.moe_cfg;
+                lc.own_reduce = !fuse_ar_wres;
+                /* 4-rank junctions and wrn_fuse reduce only `u` (not `u2`); combine routed + shared
+                 * partials locally so `u2 == 0` and all 4 ranks reduce the full sum cleanly. */
+                lc.combine_before_reduce = fuse_ar_wres && (wrn_fuse || g.world == 4 || steer_here);
+                lc.overlap_lane = lane1_win && fuse_ar_wres && !m.lane1_overlap && g.world == 2;
+                NemoChonkMoe::Wire mw = m.moe_wire;
+                const auto ewit = m.moe_exp_wires.find(lay.local_eff_w);
+                if (ewit == m.moe_exp_wires.end()) return RAD_E_INVAL;
+                mw.moe.egu = ewit->second.egu;
+                mw.moe.eff = ewit->second.eff;
+                RAD_ARCH_TRY(lay.moe.declare(
+                    b, nm, g, j, lay.moe_shape, lc, mw, nm.ckpt("layers.%d", j),
+                    lay.has_probed_moe ? &lay.probed_moe : nullptr));
+                u2 = lay.moe.combined_out() ? 0 : m.moe_wire.sout;
+                ffn_reduce = lay.moe.needs_reduce();
+                if (!m.lane1_overlap && lane1_win && lay.ffn_junc.op_arw && lay.moe.can_overlap()) {
+                    m.dual_lane = true;
+                    if (lay.moe.op_ar_gather_ln) {
+                        if (lay.moe.moe.scatter_inv) lane1_gather_inv = true;
+                        else                         lane1_gather_sorted = true;
+                    }
                 }
             }
+            RAD_ARCH_TRY(lay.ffn_write.declare_weights(
+                b, nm, g, s.wr, j, nm.f("blk.%d.ffn_write", j),
+                write_src(nm, j, "ffn_connection"), m.y, u2, m.S, ffn_reduce,
+                ffn_reduce ? m.y : 0));
+            pending = &lay.ffn_write;
         }
-        RAD_ARCH_TRY(lay.ffn_write.declare_weights(
-            b, nm, g, s.wr, j, nm.f("blk.%d.ffn_write", j),
-            write_src(nm, j, "ffn_connection"), m.y, u2, m.S, ffn_reduce,
-            ffn_reduce ? m.y : 0));
-        pending = &lay.ffn_write;
+        if (steer_here && pending) {
+            const bool wr_self_reduces = pending->reduce && (!pending->u2 || !pending->red) &&
+                                         pending->red_done == 0 &&
+                                         WideWrite::can_fuse_ar(b, g, pending->cfg);
+            if (g.world > 1 && pending->red && !wr_self_reduces) {
+                lay.op_flush_ar = decl_all_reduce(b, g, pending->red);
+                if (!lay.op_flush_ar) return RAD_E_INVAL;
+            }
+            RAD_ARCH_TRY(pending->declare_ops(b, g));
+            lay.flush_write = true;
+            pending = nullptr;
+            RAD_ARCH_TRY(lay.proj.declare(b, nm.f("blk.%d.proj", l_idx), g, l_idx, ctx->cvec,
+                                          m.b_proj_on, m.S, s.wr.streams, 0, m.b_row_gates));
+        }
     }
     if (lane1_win) RAD_ARCH_TRY(rad_lane1_window_end(b));
     if (m.weight_pf) {
@@ -1463,6 +1489,7 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
             lane1_gather_sorted ? m.moe_wire.moe.sorted : (rad_buf)0,
             m.moe_wire.lat.x,
             m.moe_wire.ln.x, m.moe_wire.ln.cq(), m.moe_wire.ln.cs(),
+            m.b_row_gates,
         };
         for (rad_buf cb : cbufs)
             if (cb) RAD_ARCH_TRY(rad_buf_concurrent(b, cb));
@@ -1516,6 +1543,26 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
     return RAD_OK;
 }
 
+static const char* ml5_mtp_dump_dir() {
+    const char* d = std::getenv("RADIANCE_ML5_MTP_DUMP");
+    return (d && *d) ? d : nullptr;
+}
+
+static void ml5_dump_append(const char* name, const void* hdr, size_t hlen,
+                            const std::vector<std::pair<const void*, size_t>>& parts) {
+    static std::mutex mu;
+    const char* dir = ml5_mtp_dump_dir();
+    if (!dir) return;
+    std::lock_guard<std::mutex> lk(mu);
+    std::string path = std::string(dir) + "/" + name;
+    FILE* fp = std::fopen(path.c_str(), "ab");
+    if (!fp) return;
+    std::fwrite(hdr, 1, hlen, fp);
+    for (const auto& pt : parts)
+        if (pt.first && pt.second) std::fwrite(pt.first, 1, pt.second, fp);
+    std::fclose(fp);
+}
+
 /* One draft pass (RadBatch::draft_pass): a history pass (< 0) over every row of the trunk step,
  * its MoE and head at the proposal rows, or round r > 1 at one row a sequence. */
 static void draft_pass(RadCtx* c, Model& m, const RadBatch* batch) {
@@ -1551,8 +1598,46 @@ static void draft_pass(RadCtx* c, Model& m, const RadBatch* batch) {
         m.mtp_sdsa.step(c, batch);
         m.mtp.step_join(c, batch);
     }
-    m.mtp_moe.step_rows(c, Ml5Mtp::head_rows(batch, m.mtp.w.calib));
+    const int64_t L = Ml5Mtp::head_rows(batch, m.mtp.w.calib);
+    m.mtp_moe.step_rows(c, L);
     m.mtp.step_head(c, batch);
+    if (ml5_mtp_dump_dir() && rad_rank(c) == 0 && !m.mtp.w.calib && L > 0) {
+        const int64_t T = batch->n_tok, E = m.g.n_embd;
+        std::vector<int32_t> h_tok((size_t)T), h_rows((size_t)L);
+        std::vector<uint16_t> h_concat((size_t)(T * 2 * E)), h_eh((size_t)(L * 2 * E)),
+            h_mtp((size_t)(L * E));
+        bool ok = true;
+        if (batch->token_ids && T > 0)
+            ok = ok && rad_memcpy_async(h_tok.data(), batch->token_ids, T * 4, rad_stream(c)) == 0;
+        if (batch->draft_pass < 0 && batch->draft_out_ids)
+            ok = ok && rad_memcpy_async(h_rows.data(), batch->draft_out_ids, L * 4, rad_stream(c)) == 0;
+        else
+            for (int64_t j = 0; j < L; ++j) h_rows[(size_t)j] = (int32_t)j;
+        void* p_cat = rad_buf_ptr(c, m.mtp.concat.x);
+        void* p_hid = rad_buf_ptr(c, m.mtp.hidden);
+        if (p_cat && p_hid) {
+            ok = ok && rad_memcpy_async(h_concat.data(), p_cat, T * 2 * E * 2, rad_stream(c)) == 0;
+            ok = ok && rad_memcpy_async(h_mtp.data(), p_hid, L * E * 2, rad_stream(c)) == 0;
+            if (ok && rad_stream_sync(rad_stream(c)) == 0) {
+                for (int64_t j = 0; j < L; ++j) {
+                    const int64_t r = std::clamp<int64_t>(h_rows[(size_t)j], 0, T - 1);
+                    std::memcpy(h_eh.data() + (size_t)(j * 2 * E),
+                                h_concat.data() + (size_t)(r * 2 * E),
+                                (size_t)(2 * E) * 2);
+                }
+                struct { uint32_t magic; int32_t step, draft_pass; uint32_t E, T, L; } hdr = {
+                    0x3150544Du, (int32_t)batch->step, (int32_t)batch->draft_pass,
+                    (uint32_t)E, (uint32_t)T, (uint32_t)L
+                };
+                ml5_dump_append("mtp_pairs.bin", &hdr, sizeof hdr, {
+                    { h_tok.data(), h_tok.size() * 4 },
+                    { h_rows.data(), h_rows.size() * 4 },
+                    { h_eh.data(), h_eh.size() * 2 },
+                    { h_mtp.data(), h_mtp.size() * 2 },
+                });
+            }
+        }
+    }
 }
 
 static void step(RadCtx* c, const RadBatch* batch) {
@@ -1603,40 +1688,48 @@ static void step(RadCtx* c, const RadBatch* batch) {
         }
         if (l.bl.mixer == 'M') l.gdp.step(c, batch);
         else                   l.sdsa.step(c, batch);
-        if (!l.bl.ffn) continue;
-        if (!ov && batch->phase == RAD_PHASE_DECODE && l.bl.ffn == 'E' &&
-            l.moe.moe.glm_router.projection)
-            prefetch_beside(c, l.op_pf_router_v && T >= kVerifyRows ? l.op_pf_router_v
-                                                                    : l.op_pf_router,
-                            l.moe.moe.glm_router.projection, T);
-        if (!ov && l.bl.ffn == 'E' && m.dual_lane && l.ffn_junc.op_arw && l.moe.can_overlap()) {
-            /* Overlap #1: mixer wide-residual all-reduce/read (lane 1) beside routed MoE
-             * compute over m.route (lane 0). Acyclic cross-join orders m.act into shared and
-             * routed outputs into the latent collective, then Overlap #2 runs the latent
-             * collective (lane 1) beside the shared expert (lane 0) before fc2. */
-            rad_lane_join(c, 0, 1);
-            rad_lane(c, 1);
-            l.ffn_junc.step(c, T);
-            rad_lane(c, 0);
-            l.moe.step_routed_compute(c, batch, T);
-            rad_lane_join(c, 1, 0);
-            rad_lane_join(c, 0, 1);
-            rad_lane(c, 1);
-            l.moe.step_routed_ar_norm(c, T);
-            rad_lane(c, 0);
-            l.moe.step_shared(c, T);
-            rad_lane_join(c, 1, 0);
-            l.moe.step_routed_finish(c, T);
-            continue;
+        if (l.bl.ffn) {
+            if (!ov && batch->phase == RAD_PHASE_DECODE && l.bl.ffn == 'E' &&
+                l.moe.moe.glm_router.projection)
+                prefetch_beside(c, l.op_pf_router_v && T >= kVerifyRows ? l.op_pf_router_v
+                                                                        : l.op_pf_router,
+                                l.moe.moe.glm_router.projection, T);
+            if (!ov && l.bl.ffn == 'E' && m.dual_lane && l.ffn_junc.op_arw && l.moe.can_overlap()) {
+                /* Overlap #1: mixer wide-residual all-reduce/read (lane 1) beside routed MoE
+                 * compute over m.route (lane 0). Acyclic cross-join orders m.act into shared and
+                 * routed outputs into the latent collective, then Overlap #2 runs the latent
+                 * collective (lane 1) beside the shared expert (lane 0) before fc2. */
+                rad_lane_join(c, 0, 1);
+                rad_lane(c, 1);
+                l.ffn_junc.step(c, T);
+                rad_lane(c, 0);
+                l.moe.step_routed_compute(c, batch, T);
+                rad_lane_join(c, 1, 0);
+                rad_lane_join(c, 0, 1);
+                rad_lane(c, 1);
+                l.moe.step_routed_ar_norm(c, T);
+                rad_lane(c, 0);
+                l.moe.step_shared(c, T);
+                rad_lane_join(c, 1, 0);
+                l.moe.step_routed_finish(c, T);
+            } else {
+                l.ffn_junc.step(c, T);
+                if (l.bl.ffn == '-') l.dense.step(c, batch);
+                else if (ov) {
+                    rad_lane_join(c, 1, 0);
+                    l.moe.step_finish(c, batch);
+                } else {
+                    l.moe.step(c, batch);
+                }
+            }
         }
-        l.ffn_junc.step(c, T);
-        if (l.bl.ffn == '-') l.dense.step(c, batch);
-        else if (ov) {
-            rad_lane_join(c, 1, 0);
-            l.moe.step_finish(c, batch);
-        } else {
-            l.moe.step(c, batch);
+        if (l.flush_write) {
+            if (l.op_flush_ar)
+                RAD_ISSUE_N(c, l.op_flush_ar, T * E, brows(m.y, T), RAD_NONE);
+            if (l.bl.ffn) l.ffn_write.step(c, T);
+            else          l.mix_write.step(c, T);
         }
+        l.proj.step(c, batch, 0, T);
     }
     if (m.fin_active) m.fin.step(c, T);
     else m.readout.step(c, T);
@@ -1653,6 +1746,29 @@ static void step(RadCtx* c, const RadBatch* batch) {
         RAD_ISSUE_N(c, m.head_op, batch->n_out, brows(m.logit_input, batch->n_out), RAD_W(m.head),
                     brows(m.logits, batch->n_out));
     }
+    if (ml5_mtp_dump_dir() && rad_rank(c) == 0 && batch->n_out > 0 && T > 0) {
+        std::vector<int32_t> h_tok((size_t)T), h_out((size_t)batch->n_out);
+        std::vector<uint16_t> h_fin((size_t)(T * E));
+        bool ok = true;
+        if (batch->token_ids)
+            ok = ok && rad_memcpy_async(h_tok.data(), batch->token_ids, T * 4, rad_stream(c)) == 0;
+        if (batch->out_ids)
+            ok = ok && rad_memcpy_async(h_out.data(), batch->out_ids, batch->n_out * 4, rad_stream(c)) == 0;
+        void* p_fin = rad_buf_ptr(c, m.final_hidden);
+        if (p_fin) {
+            ok = ok && rad_memcpy_async(h_fin.data(), p_fin, T * E * 2, rad_stream(c)) == 0;
+            if (ok && rad_stream_sync(rad_stream(c)) == 0) {
+                struct { uint32_t magic; int32_t step; uint32_t E, T, n_out; } hdr = {
+                    0x314B5254u, (int32_t)batch->step, (uint32_t)E, (uint32_t)T, (uint32_t)batch->n_out
+                };
+                ml5_dump_append("trunk_hidden.bin", &hdr, sizeof hdr, {
+                    { h_tok.data(), h_tok.size() * 4 },
+                    { h_out.data(), h_out.size() * 4 },
+                    { h_fin.data(), h_fin.size() * 2 },
+                });
+            }
+        }
+    }
 }
 
 static int probe(const RadModelMeta* meta, RadArchProbe* out) {
@@ -1664,6 +1780,7 @@ static int probe(const RadModelMeta* meta, RadArchProbe* out) {
     out->shape_probe_ok = 1;
     out->kv_fp8_ok = 1;
     out->ar_slots_bounded = 1;
+    out->control_vector_ok = 1;
     if (dflash2_named(meta)) {
         Shape s{};
         int taps[Model::MAX_TAPS] = {};
