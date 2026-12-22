@@ -1,3 +1,96 @@
+# RadianceTP4-Lab (Unofficial 4x R9700 TP4 Lab)
+
+> **Personal lab fork** of [StillDeadcode/radiance](https://codeberg.org/StillDeadcode/radiance) — **not** an official Radiance repository.
+>
+> Everything here is tuned and verified on a **4x AMD Radeon AI PRO R9700 (128 GiB VRAM, `gfx1201`, ROCm 7.2, 210 W / -70 mV, 256 GiB host RAM)** setup. The goal of this repo is to test TP4 optimizations, publish reproducible configs for anyone running a similar 4x R9700 box, rebase onto each new upstream Radiance release, and upstream clean fixes back into main Radiance. Currently based on **Radiance v2.12.0** (`45bdf760`, **ABI 52**).
+
+## Active Production Models & Verified Configs
+
+[![RadianceTP4-Lab Production Model Decode and Prefill Benchmarks](docs/benchmarks/summary.svg)](https://pearcenator.github.io/RadianceTP4-Lab/)
+
+**[Open Interactive Benchmark Dashboard (filter by model, decode/prefill curves, and history over time)](https://pearcenator.github.io/RadianceTP4-Lab/)** · Raw ledger: [`docs/benchmarks/history.json`](docs/benchmarks/history.json)
+
+Measured on this single unified **v2.12.0 + TP4-Lab** build (`BetterBench v26.12.2.2`, `--decode --passes 5 --warmup 2 --seed 42` plus `--prefill` 2K–64K sweep, 210 W / -70 mV per card, stock `1258 MHz` MCLK; Hemmingway 1.5 retained from `v2.11.0`):
+
+| Model | Role / Quant | Container / Weights | Weighted Decode | Prefill 16K | Code / Reasoning | TTFT p50 | Notes / Required Env | TP4 Config |
+| --- | --- | --- | ---: | ---: | ---: | ---: | --- | --- |
+| **Qwen 4 35B OpenCast** *(default live)* | 35B-A3B MoE (`IQ6R` + MTP-11 + OpenCast v5.8b) | Local IQ6R + `.ocast` v2 (or [StillDeadcode IQ8R-RTN](https://huggingface.co/StillDeadcode/qwen4-35b-a3b-iq8r-rtn)) | **438.4 tok/s** | **10,466 tok/s** | 446.9 / 389.7 | 30 ms | `OPENCAST_BUNDLE=...` + `RADIANCE_HC_QUANT_E4M3=1`, ABI 52 Release `opencast.so` | [`configs/tp4-qwen4-35b-opencast.yaml`](configs/tp4-qwen4-35b-opencast.yaml) |
+| **Mistral Nano 95B** | 95B-A7B latent MoE (`IQ8R`, `all_vram`, MTP-4) | [StillDeadcode/mistral-5-nano-iq8r-rtn](https://huggingface.co/StillDeadcode/mistral-5-nano-iq8r-rtn) or [Pearcenator TP4 RAD](https://huggingface.co/Pearcenator/NemoChonk-Nano-95B-IQ8R-Head-TP4-RAD) | **321.9 tok/s** | **13,457 tok/s** | 324.7 / 288.0 | 36 ms | Requires [PR #1596](https://codeberg.org/StillDeadcode/radiance/pulls/1596) (`dsp8_s2` `--draft-vocab` fix); **8.8 ms** p99 | [`configs/tp4-nemochonk-nano-allvram.yaml`](configs/tp4-nemochonk-nano-allvram.yaml) |
+| **Qwen 3.8 Flash Next** | MoE (`IQR-V4`, 114 GiB, `all_vram`, i8 KV) | [StillDeadcode/qwen3.8-next-flash-iqr-v4](https://huggingface.co/StillDeadcode/qwen3.8-next-flash-iqr-v4) | **321.4 tok/s** | **8,461 tok/s** | 339.6 / 268.2 | 50 ms | `RADIANCE_HC_QUANT_E4M3=1` (**+2.5%** decode vs v2.11.0, code +16.3%) | [`configs/tp4-qwen38-flash-next.yaml`](configs/tp4-qwen38-flash-next.yaml) |
+| **Muse Glimmer 1.5 30B** | 30B multimodal (`IQ8R`, `all_vram`, DFlash2-7, i8 KV) | [Danielkgr/Muse-Glimmer-1.5-30B-IQ8R-Radiance](https://huggingface.co/Danielkgr/Muse-Glimmer-1.5-30B-IQ8R-Radiance) | **225.1 tok/s** | **5,454 tok/s** | 202.0 / 240.6 | 83 ms | DFlash2 depth 7 (**+2.1%** prefill vs v2.11.0; investigating v2.12.0 decode dip) | [`configs/tp4-muse-glimmer-1.5.yaml`](configs/tp4-muse-glimmer-1.5.yaml) |
+| **Hy4 Flash Auto Router** | 220B MoE (`IQR-V4`, 141 GiB, CAST v3 `hy4:auto`) | Local `hy4-flash-iqr-v4-np.rad` + CAST v3 GGUF | **201.0 tok/s** | **5,256 tok/s** | 205.0 / 185.3 | 51 ms | Requires `glm` kernel plugin in `server.kernels` (**+3.7%** decode vs v2.11.0) | [`configs/tp4-hy4-flash-ar.yaml`](configs/tp4-hy4-flash-ar.yaml) |
+| **ERNIE 5.5 Flash Preview** | MoE (`IQ8R` + `IQR-V4`, 121 GiB, DSpark-7) | Local `ernie55-u21.rad` (or [gostar77 IQ8R + DSpark](https://huggingface.co/gostar77/ernie-5.5-flash-iq8r-dspark-radiance)) | **144.3 tok/s** | **2,213 tok/s** | 161.5 / 112.6 | 78 ms | Stock v2.12.0 DSpark + template path fix (**+4.4%** 16K prefill vs v2.11.0) | [`configs/tp4-ernie55-flash.yaml`](configs/tp4-ernie55-flash.yaml) |
+| **Mistral Flash 422B** | 422B-A24B latent MoE (`IQ3R`, 3.52 bpw, 178 GiB, MTP-3) | [Pearcenator/NemoChonk-Flash-422B-IQ3R-RAD](https://huggingface.co/Pearcenator/NemoChonk-Flash-422B-IQ3R-RAD) | **134.0 tok/s** | **2,929 tok/s** | 132.3 / 130.2 | 124 ms | `WRN_FUSE=1` beats `#1592` (`WRN_FUSE=0`, 121.7 t/s) by **+10.1%**; **+3.6%** 16K prefill | [`configs/tp4-nemochonk-flash-256gib.yaml`](configs/tp4-nemochonk-flash-256gib.yaml) |
+| **Hemmingway 1.5** *(v2.11.0)* | 27B fine-tune (`IQ4R-S`, 14 GiB, TP2 `all_vram`) | [gostar77/hemmingway-1.5-iq4r-s-tool-tail-mtp-gptq](https://huggingface.co/gostar77/hemmingway-1.5-iq4r-s-tool-tail-mtp-gptq) | **133.1 tok/s** | **3,870 tok/s** | 127.4 / 110.6 | 87 ms | TP2 `all_vram` with adaptive MTP-5 (retained from v2.11.0 baseline) | [`configs/tp4-hemmingway-1.5.yaml`](configs/tp4-hemmingway-1.5.yaml) |
+| **DeepSeek V4.1 Flash 1214 V2** | MoE + MLA + RAM Engram + MXFP4 DSpark (`1.83 bpw` IQR-V4, 236.1 GiB) | [Pearcenator/DeepSeek-V4.1-Flash-1214-IQR-V4-1.83bpw-RAD](https://huggingface.co/Pearcenator/DeepSeek-V4.1-Flash-1214-IQR-V4-1.83bpw-RAD) | **126.1 tok/s** | **6,010 tok/s** | 132.6 / 106.5 | 96 ms | **6,437 t/s** 64K prefill; `draft-hybrid: "off"` + `ar_mhc_pcn` `M<=96` fix; opt-in `RADIANCE_DS41_EFFORT_TIERS=1` | [`configs/tp4-ds41-256gib.yaml`](configs/tp4-ds41-256gib.yaml) / [21-preset matrix](configs/tp2-ds41-128gib.yaml) |
+
+<!-- UPSTREAM-PRS:START -->
+## Upstream PRs Carried Here (Not Yet in Base Radiance)
+
+Base upstream release: **[Radiance `v2.12.0`](https://codeberg.org/StillDeadcode/radiance/src/tag/v2.12.0)** (`45bdf760`, ABI `52`). Carrying **20** upstream PRs (20 open).
+
+| Upstream PR | Author | Area | What It Adds | Live Upstream Status |
+| --- | --- | --- | --- | --- |
+| [#1596](https://codeberg.org/StillDeadcode/radiance/pulls/1596) | Pearcenator (vick2djax) | libgeneric / Coupled MTP | Honor shortlist ids in row_topk f32 dsp8_s2 fast path | Open upstream |
+| [#1589](https://codeberg.org/StillDeadcode/radiance/pulls/1589) | Pearcenator (vick2djax) | NemoChonk / MoE MTP | Pass unscoped glm_router stem in MoeQ to prevent doubled mtp.mtp. router prefix on v2.11+ containers | Open upstream |
+| [#1581](https://codeberg.org/StillDeadcode/radiance/pulls/1581) | Pearcenator (vick2djax) | DSpark / DeepSeek | Truncate DSpark post-backbone head, top-k, and walk to draft-depth-max | Open upstream |
+| [#1582](https://codeberg.org/StillDeadcode/radiance/pulls/1582) | Pearcenator (vick2djax) | DeepSeek V4.1 ViT | Fuse ViT residual add, SiLU act_mul, and merger GELU (-65 launches/image) | Open upstream |
+| [#1430](https://codeberg.org/StillDeadcode/radiance/pulls/1430) | Pearcenator (vick2djax) | DeepSeek V4.1 / Scheduler | History-end chat snapshots, helper-thread Engram gather-ahead, and checkpoint-guarded CED prefill skip | Open upstream |
+| [#1537](https://codeberg.org/StillDeadcode/radiance/pulls/1537) | gostar | TP4 Collectives | all_reduce2: pack two messages through one exact TP4 collective | Open upstream |
+| [#1564](https://codeberg.org/StillDeadcode/radiance/pulls/1564) | gostar | NemoChonk / rad-convert | Support per-layer pruned expert widths and --reuse missing shards | Open upstream |
+| [#1575](https://codeberg.org/StillDeadcode/radiance/pulls/1575) | gostar | NemoChonk / TP4 AR | Enable bounded AR slots and raise TP4 P2P window cap to 16 MiB | Open upstream |
+| [#1576](https://codeberg.org/StillDeadcode/radiance/pulls/1576) | gostar | Placement / Vision | Share one pinned host copy of replicated encoder towers across TP ranks | Open upstream |
+| [#1591](https://codeberg.org/StillDeadcode/radiance/pulls/1591) | gostar | TP4 Collectives / libr4d | Window ar_gather_4rank over bounded AR slots | Open upstream |
+| [#1595](https://codeberg.org/StillDeadcode/radiance/pulls/1595) | gostar | NemoChonk / libr4d | Support group=256 (IQ8R) in wres_read_had_quant_i8g{,_dual} | Open upstream |
+| [#1592](https://codeberg.org/StillDeadcode/radiance/pulls/1592) | gostar | NemoChonk / libr4d | Fuse 4-rank exact coded two-shot all_reduce with wres_write (+ 4 TP4 lab correctness fixes) | Open upstream |
+| [#1515](https://codeberg.org/StillDeadcode/radiance/pulls/1515) | Nunze | NemoChonk / libr4d | Fused logit-bias sigmoid router and wres_read REG_CACHE for n <= 6144 (Mistral Flash 422B) | Open upstream |
+| [#1561](https://codeberg.org/StillDeadcode/radiance/pulls/1561) | ErikBAndersen | Engine / Offloaded Prefill | Choose prefill chunk size from host-tiered expert traffic with mid-chunk resume checkpoints | Open upstream |
+| [#1493](https://codeberg.org/StillDeadcode/radiance/pulls/1493) | ErikBAndersen | Engram / Host Pinning | Pin the n-gram table's host copy alongside its disk read | Open upstream |
+| [#1495](https://codeberg.org/StillDeadcode/radiance/pulls/1495) | meeow | Muse Glimmer / libr4d | Extend gemm_i8a8_multi_m16 to group=256 (IQ8R) and fuse Q+gate+K+V | Open upstream |
+| [#1590](https://codeberg.org/StillDeadcode/radiance/pulls/1590) | demilenos | Prefix Cache | Prefer keeping checkpoints needed by queued text requests | Open upstream |
+| [#1587](https://codeberg.org/StillDeadcode/radiance/pulls/1587) | demilenos | Scheduler | Discard stale waiting queue indices before overdue preemption checks | Open upstream |
+| [#1588](https://codeberg.org/StillDeadcode/radiance/pulls/1588) | eniga | Chat / Tool Calling | Honour tool_choice and parallel_tool_calls on Muse Glimmer and forced calls generally | Open upstream |
+| [#1577](https://codeberg.org/StillDeadcode/radiance/pulls/1577) | mabe9000 | HIP / Kernel Safety | Make HIP kernel argument struct padding explicit | Open upstream |
+
+**Lab-only stacks not yet PR'd upstream:**
+- **DeepSeek V4.1 V2 TP4 Stack (Waves 4-7C):** u1_pack10, fused ar_mhc_pcn_hq_tail, swiglu_clamped_had_quant_i8g, pitched-Y gemm_i8a8, 16 MiB weight prefetch, CHAIN_MAX_ROWS=64, lock-free EMA depth cut, 3+ width 0-spill pinning, RADIANCE_ENGRAM_ODIRECT=1, and opt-in RADIANCE_DS41_EFFORT_TIERS=1
+- **NemoChonk TP4 Super-Optimizations:** Fused wres_write_read_rmsnorm_had_quant_i8g (toggleable via RADIANCE_ML5_WRN_FUSE=0|1) and Wave 1C group=128 ar_rmsnorm_had_quant_i8g_4rank
+- **Lab Plugins, Configs & Benchmark Dashboard:** 20-cell DeepSeek & 8-model TP4 verified configs, tools/ds41_presets.py, plugin/glm (Hy4), out-of-tree OpenCast v2 ABI 52 build support, YAML/radisa CI checks, live Codeberg PR tracker, and interactive BetterBench dashboard
+
+_Auto-checked against Codeberg on Dec 21, 2026 at 4:51 PM CST via [`scripts/sync_upstream_prs.py`](scripts/sync_upstream_prs.py) (manifest: [`docs/carried_prs.json`](docs/carried_prs.json))._
+<!-- UPSTREAM-PRS:END -->
+
+## Quick Build & Serve (4x R9700, `gfx1201`)
+
+```sh
+cmake -S . -B build -G Ninja \
+  -DCMAKE_BUILD_TYPE=Release \
+  -DRAD_WITH_FFMPEG=ON \
+  -DRAD_GPU_TARGETS=gfx1201
+cmake --build build -j
+
+# Example: serve Qwen 4 35B OpenCast (edit model/vector paths in configs/tp4-qwen4-35b-opencast.yaml)
+RADIANCE_HOME=$PWD/build/radiance_home \
+OPENCAST_BUNDLE=/path/to/control-vector.ocast \
+RADIANCE_HC_QUANT_E4M3=1 \
+  ./build/bin/radiance --config configs/tp4-qwen4-35b-opencast.yaml
+```
+
+> **ABI note:** `RAD_ABI_VERSION` is `52`. Build `radiance`, in-tree plugins (`build/radiance_home/kernels/*.so`), and any out-of-tree plugin (such as v2 `opencast.so`) against the same checkout.
+
+## Consolidated Single-Model Repos
+
+Earlier single-model experiment repos are archived and redirect here:
+- `Pearcenator/RadianceDeepSeek41` -> [`configs/tp4-ds41-256gib.yaml`](configs/tp4-ds41-256gib.yaml)
+- `Pearcenator/RadianceNemoChonk` -> [`configs/tp4-nemochonk-flash-256gib.yaml`](configs/tp4-nemochonk-flash-256gib.yaml) / [`configs/tp4-nemochonk-nano-allvram.yaml`](configs/tp4-nemochonk-nano-allvram.yaml)
+- `Pearcenator/RadianceErnie55` -> [`configs/tp4-ernie55-flash.yaml`](configs/tp4-ernie55-flash.yaml)
+- `Pearcenator/RadianceQwen4` -> [`configs/tp4-qwen4-35b-opencast.yaml`](configs/tp4-qwen4-35b-opencast.yaml)
+- `Pearcenator/RadianceHy4Flash` -> [`configs/tp4-hy4-flash-ar.yaml`](configs/tp4-hy4-flash-ar.yaml)
+
+Full hardware notes, v2.12.0 rebase issue report, OpenCast v2 plugin build steps, and automatic release/README sync policy live in **[`TP4-LAB.md`](TP4-LAB.md)** and **[`docs/NEMOCHONK.md`](docs/NEMOCHONK.md)**. Upstream Radiance documentation follows below.
+
+---
+
 # radiance
 
 An inference server for AMD GPUs written in C++20 and HIP. It serves language and vision-language models, embeddings, rerankers, speech recognition, text-to-speech, music, image, video and 3D generation behind one process and one port.
