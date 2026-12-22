@@ -1590,8 +1590,8 @@ inline bool linear_is_paro_m2xfp4(const RadEncoding& e) {
 }
 
 /* The weight formats rad-convert reads and the engine does not serve: block fp8 (E4M3
- * codes under a scale per 128 x 128), OCP MXFP4, M2XFP4 and the ParoQuant-rotated forms of the
- * last two. The format's name, or nullptr for one that is served. */
+ * codes under a scale per 128 x 128, or 32 x 32 E8M0), OCP MXFP4, M2XFP4 and the
+ * ParoQuant-rotated forms of the last two. The format's name, or nullptr for one that is served. */
 inline const char* linear_retired(const RadEncoding& e) {
     if (linear_is_paro_m2xfp4(e)) return "ParoQuant M2XFP4";
     if (linear_is_paro_mxfp4(e))  return "ParoQuant MXFP4";
@@ -1600,8 +1600,11 @@ inline const char* linear_retired(const RadEncoding& e) {
     if (linear_is_mxfp4(e))       return "MXFP4";
     const RadEncPlane* sc = rad_enc_plane(&e, "scale");
     if (rad_enc_is(&e, "affine") && e.n_planes == 2 && !e.transform[0] &&
-        e.plane[0].dtype == RAD_F8E4M3 && sc && (sc->dtype == RAD_BF16 || sc->dtype == RAD_F32) &&
-        sc->block[0] == RAD_SCALE_GROUP && sc->block[1] == RAD_SCALE_GROUP)
+        e.plane[0].dtype == RAD_F8E4M3 && sc &&
+        (((sc->dtype == RAD_BF16 || sc->dtype == RAD_F32) &&
+          sc->block[0] == RAD_SCALE_GROUP && sc->block[1] == RAD_SCALE_GROUP) ||
+         (sc->dtype == RAD_E8M0 && sc->block[0] == RAD_MX_GROUP &&
+          sc->block[1] == RAD_MX_GROUP)))
         return "block fp8";
     return nullptr;
 }
