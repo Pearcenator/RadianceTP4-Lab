@@ -1078,7 +1078,7 @@ TEST(mistrallarge5_mtp_fusions_and_multiseq_pruning) {
                 CHECK(m.mtp.en_ar_rows > 0 && m.mtp.en_ar_rows <= 64);
                 CHECK(m.mtp_moe.op_ar_ln != 0);
                 CHECK(m.mtp_moe.ar_ln_rows > 0 && m.mtp_moe.ar_ln_rows <= 64);
-                CHECK(!m.mtp.fuse_sdsa_ar);
+                CHECK(m.mtp.fuse_sdsa_ar && m.mtp.op_ar_ffn != 0);
                 CHECK_EQ(m.mtp.op_ar_head, (rad_op)0);
             } else {
                 CHECK_EQ(m.mtp.op_en_ar_q, (rad_op)0);
