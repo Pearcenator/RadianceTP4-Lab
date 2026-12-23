@@ -535,6 +535,8 @@ static int resolve(Config& cfg, const std::vector<VramFacts>& per_rank, VramBudg
               "its own experts\n"
               "                                  once its pools are final (the `prefill ring:` "
               "lines)\n"
+            : (stager_off && layer_max > 0 && b.expert_ceiling > b.experts)
+            ? "    prefill staging         off   disabled by RADIANCE_PREFILL_STAGER=0\n"
             : "",
         humanb(cfg.vram_weights_mib * kMiB).c_str(), "static + experts",
         humanb(cfg.vram_kv_mib * kMiB).c_str(), "the cache's share",
