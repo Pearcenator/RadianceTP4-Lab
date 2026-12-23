@@ -156,7 +156,7 @@ struct Layer {
 
     rad_op op_norm = 0, op_qn = 0, op_kn = 0, op_rq = 0, op_rk = 0;
     rad_op op_qgkv_multi = 0;
-    rad_op op_qkv_store = 0, op_kv = 0, op_attn = 0, op_gate_mul = 0, op_sig = 0, op_mul = 0, op_ar = 0;
+    rad_op op_qkv_store = 0, op_kv = 0, op_attn = 0, op_attn_tree = 0, op_gate_mul = 0, op_sig = 0, op_mul = 0, op_ar = 0;
     rad_op op_post = 0, op_add = 0;
     rad_op op_fnorm = 0, op_act = 0, op_far = 0, op_fpost = 0, op_fadd = 0;
 
@@ -186,6 +186,8 @@ struct Model {
      * at group 128. Every other trunk linear is the same family at the same group or plain bf16. */
     bool   rotated_i8 = false, iq8r = false, iqr_v4 = false;
     bool   fuse_junc = false;
+    bool   tree = false;
+    int64_t tree_hi = 0;
     int64_t rot_group = RAD_SCALE_GROUP;
     ActQ a_h{}, a_attn{}, a_ffn{};
 
@@ -580,6 +582,15 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
                          in_from);
     };
     int n_plain = 0;   /* bf16 linears beside a rotated trunk, for the note */
+    const bool tree_want = rad_ctx_draft_head(ctx) && m.taps.n > 0 &&
+                           muse_draft_is_dflash2(meta) && ctx->draft_tree != 0 &&
+                           !ctx->draft_coupling;
+    const int64_t tree_hi = std::min<int64_t>(
+        g.max_tok, std::min<int64_t>(64, std::max<int64_t>(17, (int64_t)ctx->max_spec + 1)));
+    m.tree_hi = tree_hi;
+    bool tree_all = tree_want;
+    const bool have_attn_tree = tree_want && rad_op_declared(b, "attn_paged_qrow_tree");
+    int64_t n_tree_layers = 0;
     /* The pre-norms' geometry for NormQuant, which reads `wadd` from it: this family's input
      * and pre-feed-forward norms are centered, x_hat * (1 + w), at rms_norm_eps. */
     Geom gn = g;
@@ -770,6 +781,27 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
                                         RAD_STR("q_dtype", g.dtype), RAD_STR("kv_dtype", g.kv_dtype)),
                              RAD_NOWEIGHTS),
                          {m.b_q}, {m.b_attn});
+
+        if (have_attn_tree && tree_hi > 0) {
+            const rad_op ot = RAD_OP_OPT(b, "attn_paged_qrow_tree",
+                                         RAD_PARAMS(RAD_RANGE("q_len", 1, tree_hi),
+                                                    RAD_INT("head_dim", g.head_dim),
+                                                    RAD_INT("gqa", g.gqa()),
+                                                    RAD_INT("causal", 1),
+                                                    RAD_INT("window", glob ? 0 : m.window),
+                                                    RAD_INT("n_head", g.n_head),
+                                                    RAD_INT("block_size", RAD_KV_BLOCK),
+                                                    RAD_INT("max_seqs", g.max_seqs),
+                                                    RAD_INT("max_ctx", g.max_ctx),
+                                                    RAD_STR("q_dtype", g.dtype),
+                                                    RAD_STR("kv_dtype", g.kv_dtype)),
+                                         RAD_NOWEIGHTS);
+            if (ot && rad_op_resolved(b, ot)) {
+                lay.op_attn_tree = rw(b, ot, {m.b_q}, {m.b_attn});
+                ++n_tree_layers;
+            }
+        }
+        if (tree_want && !lay.op_attn_tree) tree_all = false;
 
         if (!lay.op_qkv_store)
             lay.op_kv = rw(b, RAD_OP(b, "kv_store",
@@ -1023,6 +1055,13 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
     /* ---- the drafter is declared last so its buffers cannot overlap trunk temporaries. */
     if (m.taps.n > 0) {
         if (muse_draft_is_dflash2(meta)) {
+            if (ctx->draft_tree && ctx->draft_coupling)
+                rad_note(b, "DFlash2: --draft-coupling samples a chain; the drafter proposes no tree");
+            else if (tree_want && !tree_all)
+                rad_note(b, "DFlash2 tree: no library serves attn_paged_qrow_tree for every layer "
+                            "(%lld/%lld); the drafter proposes a chain",
+                         (long long)n_tree_layers, (long long)g.n_layer);
+            m.tree = tree_all;
             Dflash2MetaOpts o{};
             o.log_prefix   = "radiance: museglimmer";
             o.base_layer   = (int)g.n_layer;
@@ -1037,10 +1076,12 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
             o.head_w       = m.w_lm_head;
             o.kv_repl_ok   = true;
             o.check_embd   = true;
-            o.short_block  = true;
+            o.short_block          = true;
+            o.short_half_on_tree16 = true;
             o.allow_escale = true;
             o.allow_logits = true;
             o.allow_couple = true;
+            o.tree         = &m.tree;
             RAD_ARCH_TRY(declare_dflash2_from_meta(b, nm, meta, ctx, g, o,
                                                    &m.df2, &m.df2w, &m.kv_draft));
             m.have_df2 = true;
@@ -1189,13 +1230,34 @@ static void step(RadCtx* c, const RadBatch* batch) {
                       kv_cache(kg, (int)li));
         }
         /* The longest query length, not the token count, selects the attention band. */
-        RAD_ISSUE_N(c, l.op_attn, batch->max_q_len,
-                    brows(m.b_q, T), kv_cache(kg, (int)li),
-                    praw2(table, RAD_I32, batch->n_seq, kvb ? kvb->block_table_pitch : 0),
-                    praw(used, RAD_I32, batch->n_seq),
-                    RAD_NONE, RAD_NONE,
-                    praw(batch->cu_seqlens, RAD_I32, batch->n_seq + 1),
-                    brows(m.b_attn, T));
+        const bool tree_step = m.tree && l.op_attn_tree && batch->spec_parent &&
+                               batch->draft_pass == 0 && batch->n_seq_decode > 0;
+        if (tree_step) {
+            const int64_t Td = batch->n_tok_decode, Sd = batch->n_seq_decode;
+            if (Sd < batch->n_seq)
+                RAD_ISSUE_N(c, l.op_attn, batch->max_q_len,
+                            brows(m.b_q, T), kv_cache(kg, (int)li),
+                            praw2(table, RAD_I32, batch->n_seq, kvb ? kvb->block_table_pitch : 0),
+                            praw(used, RAD_I32, batch->n_seq),
+                            RAD_NONE, RAD_NONE,
+                            praw(batch->cu_seqlens, RAD_I32, batch->n_seq + 1),
+                            brows(m.b_attn, T));
+            RAD_ISSUE_N(c, l.op_attn_tree, batch->max_q_len_decode,
+                        brows(m.b_q, Td), kv_cache(kg, (int)li),
+                        praw2(table, RAD_I32, Sd, kvb ? kvb->block_table_pitch : 0),
+                        praw(used, RAD_I32, Sd),
+                        RAD_NONE, RAD_NONE,
+                        praw(batch->cu_seqlens, RAD_I32, Sd + 1),
+                        brows(m.b_attn, Td), praw(batch->spec_parent, RAD_I32, Td));
+        } else {
+            RAD_ISSUE_N(c, l.op_attn, batch->max_q_len,
+                        brows(m.b_q, T), kv_cache(kg, (int)li),
+                        praw2(table, RAD_I32, batch->n_seq, kvb ? kvb->block_table_pitch : 0),
+                        praw(used, RAD_I32, batch->n_seq),
+                        RAD_NONE, RAD_NONE,
+                        praw(batch->cu_seqlens, RAD_I32, batch->n_seq + 1),
+                        brows(m.b_attn, T));
+        }
         if (l.op_gate_mul) {
             RAD_ISSUE(c, l.op_gate_mul, brows(m.b_gate, T), brows(m.b_attn, T), brows(m.b_attn, T));
         } else {
@@ -1269,6 +1331,8 @@ static int probe(const RadModelMeta* meta, RadArchProbe* out) {
         const long long bs = rad_meta_geti(meta, "draft.dflash_config.block_size", 16);
         out->draft_depth = bs > 1 ? (int)(bs - 1) : 15;
         out->draft_depth_fixed = 1;
+        const char* te = std::getenv("RADIANCE_MUSE_DRAFT_TREE");
+        out->tree_pays = (te && te[0] == '1' && !te[1]) ? 1 : 0;
         return RAD_OK;
     }
     const long long bs = rad_meta_geti(meta, "draft.block_size", 0);
