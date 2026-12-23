@@ -697,6 +697,7 @@ int64_t r4d_rad_moe_gemm_w4a8_scratch(const RadArgs*);
  * LDS staging and scale grid differ. See r4d_layout.cpp's moe w4 section for the stored plane. */
 int     r4d_rad_moe_gemm_w4a8      (const RadArgs*, RadStream);
 int     r4d_rad_moe_mxfp4          (const RadArgs*, RadStream);
+int     r4d_rad_moe_mxfp4_swiglu_fp8(const RadArgs*, RadStream);
 /* `moe_gemm_q_mod4`: the same two kernels over four classes of experts, by the expert's number
  * mod 4. The scratch hooks are the two-class ones. */
 int     r4d_rad_moe_gemm_w4a8_mod4 (const RadArgs*, RadStream);

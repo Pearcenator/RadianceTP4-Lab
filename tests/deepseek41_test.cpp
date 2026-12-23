@@ -1742,6 +1742,195 @@ TEST(ds41_multirate_iqr_v4_tp4_and_mxfp4_dspark_declare_and_step_cleanly) {
     }
 }
 
+/* The fused MXFP4 gate_up + clamped SwiGLU + per-32 FP8 quant op (moe_gemm_q_swiglu_fp8) is
+ * declared and issued in the DSpark query pass's small-M band; it stays optional, so an engine
+ * without the op, a refused op, or a step past the launcher's band falls back to the unfused
+ * moe_gemm_q + swiglu_clamped_quant_fp8 pair without failing the step. */
+TEST(ds41_dspark_mxfp4_swiglu_fp8_fused_and_fallbacks) {
+    auto enc_trellis = [](uint32_t cdt, int64_t rows) {
+        RadEncoding e{};
+        rad_enc_clear(&e);
+        rad_enc_copy_str(e.scheme, "trellis");
+        rad_enc_add_plane(&e, "codes", cdt, 1, 1);
+        rad_enc_add_plane(&e, "scale", RAD_F32, 1, 0);
+        const int t = rad_enc_add_table(&e, "trellis", RAD_I8, 1 << (cdt == RAD_U2 ? 15 : 16), 1);
+        e.plane[t].block[0] = rows;
+        rad_enc_add_table(&e, "trellis.mad", RAD_U32, 2, 1);
+        rad_enc_add_plane(&e, "scale.col", RAD_F32, 0, 128);
+        rad_enc_copy_str(e.transform, "fwht128");
+        return e;
+    };
+    RadEncoding i8h = rad_enc_affine(RAD_I8, RAD_BF16, 1, 128);
+    rad_enc_copy_str(i8h.transform, "fwht128");
+    const RadEncoding mx = rad_enc_affine(RAD_FP4E2M1, RAD_E8M0, 1, 32);
+
+    Ds41Meta dm(2, false, true, 3);
+    auto set_kv = [&](const char* key, const char* val) {
+        for (size_t i = 0; i < dm.k.size(); ++i)
+            if (dm.k[i] == key) { dm.v[i] = val; dm.vp[i] = dm.v[i].c_str(); return; }
+        dm.k.push_back(key);
+        dm.v.push_back(val);
+        dm.kp.clear(); dm.vp.clear();
+        for (size_t i = 0; i < dm.k.size(); ++i) {
+            dm.kp.push_back(dm.k[i].c_str());
+            dm.vp.push_back(dm.v[i].c_str());
+        }
+        dm.meta.n_kv = (int)dm.kp.size();
+        dm.meta.kv_key = dm.kp.data();
+        dm.meta.kv_val = dm.vp.data();
+    };
+    set_kv("deepseek41.attention.output_group_count", "4");
+    set_kv("deepseek41.attention.q_lora_rank", "128");
+    set_kv("deepseek41.attention.output_lora_rank", "128");
+    set_kv("deepseek41.expert_count", "16");
+    set_kv("deepseek41.expert_feed_forward_length", "256");
+    set_kv("deepseek41.dspark.expert_count", "8");
+    set_kv("deepseek41.dspark.expert_used_count", "2");
+    set_kv("deepseek41.ple.layers", "1");
+    set_kv("deepseek41.ple.ngram_size", "3");
+    set_kv("deepseek41.ple.heads_per_ngram", "2");
+    set_kv("deepseek41.embedding_length_per_layer_input", "128");
+    set_kv("deepseek41.engram.pad_token_id", "2");
+    set_kv("engram_num_embeddings", "4096");
+    set_kv("vision_config.hidden_size", "256");
+    set_kv("vision_config.num_attention_heads", "4");
+    set_kv("vision_config.intermediate_size", "512");
+    set_kv("vision_config.num_hidden_layers", "1");
+    set_kv("vision_config.patch_size", "14");
+    set_kv("vision_config.downsample_ratio", "3");
+    set_kv("vision_config.rope_theta", "10000");
+    dm.meta.n_expert = 16;
+
+    auto setup_builder = [&](RadBuilder& b) {
+        b.kv_block = 2;
+        b.encs.clear();
+        b.encs.push_back({ "blk.3.ffn_gate_up_exps", mx });
+        b.encs.push_back({ "blk.3.ffn_down_exps", mx });
+        for (int e = 0; e < 16; ++e) {
+            const uint32_t gu_dt = (e % 2 == 0) ? RAD_U2 : RAD_U3;
+            const uint32_t dn_dt = (e % 4 == 1) ? RAD_U4 : gu_dt;
+            b.encs.push_back({ "blk.1.ffn_gate_up_exps." + std::to_string(e) + ".weight",
+                               enc_trellis(gu_dt, 256) });
+            b.encs.push_back({ "blk.1.ffn_down_exps." + std::to_string(e) + ".weight",
+                               enc_trellis(dn_dt, 256) });
+        }
+        b.encs.push_back({ "ffn_gate_up_exps", enc_trellis(RAD_U2, 256) });
+        b.encs.push_back({ "ffn_down_exps", enc_trellis(RAD_U2, 256) });
+        b.encs.push_back({ "ffn_gate_up_shexp", i8h });
+        b.encs.push_back({ "ffn_down_shexp", i8h });
+        b.encs.push_back({ "engram_kv.weight", i8h });
+        b.encs.push_back({ "attn_q_a.weight", i8h });
+        b.encs.push_back({ "attn_q_b.weight", i8h });
+        b.encs.push_back({ "attn_kv.weight", i8h });
+        b.encs.push_back({ "attn_compressor_kv.weight", i8h });
+        b.encs.push_back({ "indexer.attn_q_b.weight", i8h });
+        b.encs.push_back({ "attn_output_a.", i8h });
+        b.encs.push_back({ "attn_output_b.weight", i8h });
+        b.encs.push_back({ "dspark.fc.weight", i8h });
+        std::vector<float> prof(16);
+        for (int e = 0; e < 16; ++e) prof[(size_t)e] = (float)(e + 1);
+        b.expert_profile[1] = prof;
+    };
+    auto declare = [&](RadBuilder& b, int world, int max_seqs, int max_tok) {
+        RadBuildCtx c = ds41_ctx(RAD_F8E4M3, 0, world);
+        c.max_spec = 3;
+        c.max_enc_patches = 36;
+        c.draft_coupling = 1;
+        c.max_seqs = max_seqs;
+        c.max_tok = max_tok;
+        return deepseek41::declare(&b, &dm.meta, &c);
+    };
+    auto issued_handle = [](const RadCtx& ctx, rad_op h) {
+        for (const auto& is : ctx.issues)
+            if (is.op == h) return true;
+        return false;
+    };
+    setenv("RADIANCE_DS41_AR_PCN4", "1", 1);
+    setenv("RADIANCE_DS41_DEDUP_Q", "1", 1);
+    setenv("RADIANCE_DS41_QKV_MULTI", "1", 1);
+
+    for (int world : { 1, 4 }) {
+        RadBuilder b;
+        setup_builder(b);
+        REQUIRE_EQ(declare(b, world, 2, 64), RAD_OK);
+        const auto& m = *deepseek41::models[0];
+        REQUIRE_EQ(m.dsp.st.size(), (size_t)1);
+        const auto& moe = m.dsp.st[0].moe;
+        CHECK(moe.op_gu_swiglu_fp8 != 0);
+        const RecOp* fop = b.op_of(moe.op_gu_swiglu_fp8);
+        REQUIRE(fop != nullptr);
+        CHECK_EQ(fop->op, std::string("moe_gemm_q_swiglu_fp8"));
+        CHECK_EQ(pint(fop, "N"), (int64_t)512);
+        CHECK_EQ(pint(fop, "N_odd"), (int64_t)512);
+        CHECK_EQ(pint(fop, "K"), (int64_t)256);
+        CHECK_EQ(pint(fop, "K_odd"), (int64_t)256);
+        CHECK_EQ(pint(fop, "parts"), (int64_t)2);
+        CHECK_EQ(pint(fop, "a_group"), (int64_t)32);
+        CHECK_EQ(pint(fop, "out_group"), (int64_t)32);
+        CHECK_EQ(pint(fop, "ue8m0"), (int64_t)0);
+        CHECK_EQ(pstr(fop, "dtype"), std::string("mxfp4a8"));
+        CHECK_EQ(pstr(fop, "a_order"), std::string("token"));
+        CHECK(std::fabs(pflt(fop, "limit") - 10.0) < 1e-9);
+        CHECK_EQ(pint(fop, "n_expert"), (int64_t)(8 / world));
+        CHECK_EQ(pint(fop, "top_k"), (int64_t)2);
+        REQUIRE(param(fop, "M") != nullptr);
+        CHECK_EQ(param(fop, "M")->ihi, m.dsp.Q);
+        if (world > 1) CHECK_EQ(pint(fop, "no_zero_tail"), (int64_t)1);
+        else CHECK(param(fop, "no_zero_tail") == nullptr);
+        const RecOp* unf = b.op_of(moe.cohorts[0].op[0]);
+        REQUIRE(unf != nullptr);
+        CHECK_EQ(unf->op, std::string("moe_gemm_q"));
+        CHECK_EQ(pstr(unf, "dtype"), std::string("mxfp4a8"));
+
+        auto dqry = query_pass(b, 1, 3, 3);
+        const auto steps = run_passes(b, deepseek41::step, { dqry.get() }, 0, world);
+        REQUIRE(steps_ok(steps));
+        CHECK(issue_of(b, *steps[0], "moe_gemm_q_swiglu_fp8") != nullptr);
+        CHECK(issue_of(b, *steps[0], "swiglu_clamped_quant_fp8") == nullptr);
+    }
+
+    /* mode 0: the library does not declare the fused op; 1: the op is declared but refused;
+     * 2: a query pass past the launcher's small-M band. All three fall back to the pair. */
+    for (int mode : { 0, 1, 2 }) {
+        RadBuilder b;
+        setup_builder(b);
+        if (mode == 0) b.undeclared.insert("moe_gemm_q_swiglu_fp8");
+        if (mode == 1) b.refuse.insert("moe_gemm_q_swiglu_fp8");
+        REQUIRE_EQ(declare(b, 1, mode == 2 ? 128 : 2, mode == 2 ? 384 : 64), RAD_OK);
+        const auto& m = *deepseek41::models[0];
+        REQUIRE_EQ(m.dsp.st.size(), (size_t)1);
+        const auto& moe = m.dsp.st[0].moe;
+        if (mode == 0) {
+            CHECK_EQ(moe.op_gu_swiglu_fp8, (rad_op)0);
+            CHECK_EQ(count_op(b, "moe_gemm_q_swiglu_fp8"), 0);
+            bool asked = false;
+            for (const auto& s : b.asked_undeclared) asked |= s == "moe_gemm_q_swiglu_fp8";
+            CHECK(!asked);   /* gated by rad_op_declared, like the other optional fusions */
+        } else if (mode == 1) {
+            CHECK_EQ(moe.op_gu_swiglu_fp8, (rad_op)0);
+            const RecOp* fop = find_op(b, "moe_gemm_q_swiglu_fp8");
+            REQUIRE(fop != nullptr);
+            CHECK(!fop->resolved);
+            CHECK(fop->optional);
+        } else {
+            CHECK_EQ(m.dsp.Q, (int64_t)384);
+            CHECK(moe.op_gu_swiglu_fp8 != 0);
+        }
+        const int64_t nseq = mode == 2 ? 128 : 1;
+        auto dqry = query_pass(b, nseq, 3, 3);
+        const auto steps = run_passes(b, deepseek41::step, { dqry.get() }, 0, 1);
+        REQUIRE(steps_ok(steps));
+        CHECK(issue_of(b, *steps[0], "moe_gemm_q_swiglu_fp8") == nullptr);
+        CHECK(issued_handle(*steps[0], moe.cohorts[0].op[0]));
+        CHECK(issue_of(b, *steps[0], "swiglu_clamped_quant_fp8") != nullptr);
+        for (const std::string& lf : lint_step(b, view(steps)))
+            CHECK(lf.find("null op") == std::string::npos);
+    }
+    unsetenv("RADIANCE_DS41_AR_PCN4");
+    unsetenv("RADIANCE_DS41_DEDUP_Q");
+    unsetenv("RADIANCE_DS41_QKV_MULTI");
+}
+
 /* The HF vision checkpoint stores vision.patch_embed.proj.weight at 3*14*14 = 588 columns, while
  * gemm_nt_bias requires 8-aligned K = 592. v.patch.weight must declare a RAD_MAP_PAD name map along
  * dim 1 to patch_dim so rad-convert zero-pads the 4 tail columns automatically. */

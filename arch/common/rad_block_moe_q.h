@@ -532,7 +532,8 @@ struct MoeQ {
     /* The caller's read writes the rotated pair (HyperConn::Config::rotate), so this block declares
      * no quantiser for it. Set before declare. */
     bool   hr_in = false;
-    rad_op op_gu = 0, op_gu_gated = 0, op_gu_relu2_fp8 = 0, op_dn = 0, op_gather = 0;
+    rad_op op_gu = 0, op_gu_gated = 0, op_gu_relu2_fp8 = 0, op_gu_swiglu_fp8 = 0, op_dn = 0,
+           op_gather = 0;
     /* The routed arm's activations are int8: rotated codes with an f32 scale per (row, group),
      * which the grouped GEMMs meet with the iu8 WMMA (the `a8i8` and `i8a8h` dtypes). The
      * architecture asks for it by feeding `Wire::eff` int8 (ActQ::q8_fed with q8_rot); int8
@@ -2215,6 +2216,35 @@ inline int MoeQ::declare(RadBuilder* b, Names& nm, const Geom& geom, int l,
         }
         if (all_r2) op_gu_relu2_fp8 = cohorts[0].op_gu_relu2_fp8;
     }
+    /* Fused routed MXFP4 gate_up + clamped SwiGLU + per-32 FP8 quantisation (moe_gemm_q_swiglu_fp8)
+     * without requiring down_eff.ue8m0 so DS4.1 V2 f32-scale MXFP4 DSpark fires it natively with
+     * byte-identical drafter proposals. */
+    if (cohorts.size() == 1 && cohorts[0].len >= 2 && cohorts[0].s[0].f == 8 && ncls == 2 &&
+        !c.cyclic6 && prot.empty() && gu == 2 && !src.experts_gate_up_bias && !a8 && !rot &&
+        gin_g == RAD_MX_GROUP && down_eff.q && down_eff.s && !down_eff.q8_fed &&
+        down_eff.group == RAD_MX_GROUP && !gq_exp.silu_only &&
+        wq[0] == wq[1] && (wq[0] % RAD_MX_GROUP) == 0 && (g.n_embd % 256) == 0 &&
+        !std::strcmp(gact, "silu") && act_limit > 0.0 && c.swiglu_step == 0 &&
+        c.swiglu_alpha == 0.0 && c.situ_gate_cap == 0.0 && c.situ_up_cap == 0.0 && !c.calib &&
+        !c.calib_exp_hook.fn && rad_op_declared(b, "moe_gemm_q_swiglu_fp8")) {
+        const Cohort& co = cohorts[0];
+        const char* const dtype = edtype_of(co, 0);
+        if (dtype && !std::strcmp(dtype, "mxfp4a8")) {
+            const std::vector<rad_weight> tab = tables(co, w_gu, w_gus);
+            const RadParam ps[] = { RAD_RANGE("M", 1, c.rows), RAD_INT("N", gu * wq[0]),
+                                    RAD_INT("K", g.n_embd), RAD_INT("n_expert", co.len),
+                                    RAD_INT("top_k", c.top_k), RAD_INT("group", RAD_SCALE_GROUP),
+                                    RAD_STR("a_order", "token"), RAD_STR("dtype", dtype),
+                                    RAD_INT("N_odd", gu * wq[1]), RAD_INT("K_odd", g.n_embd),
+                                    RAD_INT("parts", gu), RAD_INT("a_group", gin_g),
+                                    RAD_F64("limit", act_limit), RAD_INT("out_group", 32),
+                                    RAD_INT("ue8m0", down_eff.ue8m0 ? 1 : 0) };
+            rad_op hs = decl_q("moe_gemm_q_swiglu_fp8", ps, (int)(sizeof ps / sizeof *ps), tab,
+                               true, gq_gated_tail);
+            if (hs) op_gu_swiglu_fp8 = rw(b, hs, {gin_q, gin_s, w.sorted, w.eoff},
+                                          {down_eff.cq(), down_eff.cs()});
+        }
+    }
     for (Cohort& co : cohorts) {
         const std::vector<rad_weight> tab = tables(co, w_dn, w_dns);
         const char* const dtype = edtype_of(co, 1);
@@ -3036,7 +3066,13 @@ inline void MoeQ::pass(RadCtx* c_, int64_t T, int64_t r0, int64_t rows, bool own
     const bool use_gu_gated = op_gu_gated && !ct_posted && !split_on && !op_gu_bias;
     const bool use_gu_relu2_fp8 = !use_gu_gated && op_gu_relu2_fp8 && !ct_posted && !split_on &&
                                   !op_gu_bias;
-    const bool use_gu_fused = use_gu_gated || use_gu_relu2_fp8;
+    const bool use_gu_swiglu_fp8 =
+        !use_gu_gated && !use_gu_relu2_fp8 && op_gu_swiglu_fp8 && !ct_posted && !split_on &&
+        !op_gu_bias && gin_g == RAD_MX_GROUP && ct_wq[0] == ct_wq[1] &&
+        (ct_wq[0] % RAD_MX_GROUP) == 0 && (g.n_embd % 256) == 0 && cohorts.size() == 1 &&
+        rows * k < std::max<int64_t>(512, 4 * cohorts[0].len) &&
+        !(2 * ct_wq[0] <= 1024 && g.n_embd >= 2048);
+    const bool use_gu_fused = use_gu_gated || use_gu_relu2_fp8 || use_gu_swiglu_fp8;
     if (act_bf16())
         RAD_ISSUE_N(c_, op_gu, rows, brow_slice(w.h.x, r0, rows, g.n_embd),
                     RAD_WTAB(w_gu[0], ne), brows(w.sorted, rows * k), brows(w.eoff, ne + 1),
@@ -3061,9 +3097,11 @@ inline void MoeQ::pass(RadCtx* c_, int64_t T, int64_t r0, int64_t rows, bool own
                 brows(w.sorted, rows * k), coff,
                 RAD_WTAB(w_gu[(size_t)(b + 1)], n1), RAD_WTAB(w_gus[(size_t)(b + 1)], n1),
                 brows(gq_exp.a.cq(), rows * k), brows(gq_exp.a.cs(), rows * k) };
-            rad_issue(c_, use_gu_gated ? op_gu_gated : co.op_gu_relu2_fp8, o_,
-                      (int)(sizeof o_ / sizeof *o_), rows);
-            if (use_gu_gated) break;
+            rad_issue(c_, use_gu_gated    ? op_gu_gated
+                         : use_gu_relu2_fp8 ? co.op_gu_relu2_fp8
+                                            : op_gu_swiglu_fp8,
+                      o_, (int)(sizeof o_ / sizeof *o_), rows);
+            if (use_gu_gated || use_gu_swiglu_fp8) break;
         }
     } else
         issue_cohorts(0, w_gu, w_gus, brow_slice(gin_q, r0, rows, g.n_embd),

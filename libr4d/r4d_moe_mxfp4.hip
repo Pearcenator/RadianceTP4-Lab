@@ -21,6 +21,7 @@ struct MxMeta {
     int wrow[2], srow[2], n[2], k[2];
     long ar, asr, yr, qsr;
     int T, Arows, N, K, experts, topk, sorted_a, parts;
+    int outN;
     int stage_out, out16, ag32, as16, no_zero_tail;
     float limit, inv_limit;
     int relu2_round, ue8m0;
@@ -113,7 +114,7 @@ __device__ __forceinline__ void mx_relu2_quant32_from_bf16_lds(
         const int lr = idx / kGpr;
         const int g = idx % kGpr;
         const int n0 = col0 + g * 32;
-        if (n0 >= m.N) continue;
+        if (n0 >= m.outN) continue;
         const int d_phys = (g * 16 + slane * 4) ^ ((lr & 1) << 3) ^ ((lr & 8) << 1);
         const r4d_u32x4 in = *reinterpret_cast<const r4d_u32x4*>(ob_u32 + lr * kPoDw + d_phys);
         const long row_out = (long)(first + lr);
@@ -173,7 +174,7 @@ __device__ __forceinline__ void mx_quant32_from_lds(const uint8_t* ob, int live_
         const int r = idx / kGpr;
         const int g = idx % kGpr;
         const int n0 = col0 + g * 32;
-        if (n0 >= m.N) return;
+        if (n0 >= m.outN) return;
         const int c_off = g * 32 + slane * 8;
         const uint4 in = *reinterpret_cast<const uint4*>(ob + r * PO + 2 * c_off);
         const uint32_t w[4] = { in.x, in.y, in.z, in.w };
@@ -195,6 +196,77 @@ __device__ __forceinline__ void mx_quant32_from_lds(const uint8_t* ob, int live_
         const long row_out = (long)(first + r);
         if (slane == 0) qs[row_out * m.qsr + (n0 >> 5)] = sc;
         const float isc = m.ue8m0 ? mx_ue8m0_inv(sc) : (1.0f / sc);
+        const uint32_t pk0 = q8_pack4<false>(v[0], v[1], v[2], v[3], isc);
+        const uint32_t pk1 = q8_pack4<false>(v[4], v[5], v[6], v[7], isc);
+        uint8_t* qdst = q_out + row_out * m.yr + n0 + slane * 8;
+        if (m.out16) {
+            *reinterpret_cast<uint2*>(qdst) = make_uint2(pk0, pk1);
+        } else {
+            const uint32_t pks[2] = { pk0, pk1 };
+            __builtin_memcpy(qdst, pks, 8);
+        }
+    };
+    if constexpr (MaxRows > 0 && MaxRows * kGpr <= kSubgroups) {
+        if (sg < total_grps) do_grp(sg);
+    } else {
+        for (int idx = sg; idx < total_grps; idx += kSubgroups) do_grp(idx);
+    }
+}
+/* Fused clamped-SwiGLU + per-32 FP8 quantization from two BF16 LDS planes (gate and up), each
+ * row-major with pitch PO bytes. Mirrors gated_quant_fp8_g32_body<ACT=4, UE8M0>: one BF16
+ * rounding of silu(min(gate, limit)) * clamp(up, -limit, limit), then the per-32 E4M3 codes and
+ * f32 scales of the rounded product. Byte-identical to swiglu_clamped_quant_fp8 over the BF16
+ * output of moe_gemm_mxfp4a8. */
+template <int Threads, int BN, int PO, int MaxRows = 0>
+__device__ __forceinline__ void mx_swiglu_quant32_from_lds(
+    const uint8_t* gate_buf, const uint8_t* up_buf, int live_rows, int first, int col0,
+    uint8_t* q_out, float* qs, const MxMeta& m) {
+    static_assert(BN % 32 == 0 && Threads % 4 == 0 && PO % 16 == 0,
+                  "swiglu quant32 LDS staging requires 32-col groups and 16-byte aligned rows");
+    constexpr int kGpr = BN / 32;
+    constexpr int kSubgroups = Threads / 4;
+    const int tid = threadIdx.x;
+    const int sg = tid >> 2, slane = tid & 3;
+    const int total_grps = live_rows * kGpr;
+    const float limit = m.limit;
+    const bool ue8m0 = (m.ue8m0 != 0);
+    auto do_grp = [&](int idx) __attribute__((always_inline)) {
+        const int r = idx / kGpr;
+        const int g = idx % kGpr;
+        const int n0 = col0 + g * 32;
+        if (n0 >= m.outN) return;
+        const int c_off = g * 32 + slane * 8;
+        const uint4 gin = *reinterpret_cast<const uint4*>(gate_buf + r * PO + 2 * c_off);
+        const uint4 uin = *reinterpret_cast<const uint4*>(up_buf + r * PO + 2 * c_off);
+        const uint32_t gw[4] = { gin.x, gin.y, gin.z, gin.w };
+        const uint32_t uw[4] = { uin.x, uin.y, uin.z, uin.w };
+        float v[8];
+#pragma unroll
+        for (int q4 = 0; q4 < 4; ++q4) {
+            const float g0 = bf16_to_f32((uint16_t)gw[q4]);
+            const float g1 = bf16_to_f32((uint16_t)(gw[q4] >> 16));
+            const float u0 = bf16_to_f32((uint16_t)uw[q4]);
+            const float u1 = bf16_to_f32((uint16_t)(uw[q4] >> 16));
+            const float cg0 = fminf(g0, limit), cg1 = fminf(g1, limit);
+            const float a0 = cg0 / (1.0f + expf(-cg0));
+            const float a1 = cg1 / (1.0f + expf(-cg1));
+            const float uc0 = fminf(fmaxf(u0, -limit), limit);
+            const float uc1 = fminf(fmaxf(u1, -limit), limit);
+            v[2 * q4] = bf16_to_f32(f32_to_bf16(a0 * uc0));
+            v[2 * q4 + 1] = bf16_to_f32(f32_to_bf16(a1 * uc1));
+        }
+        float m0 = fmaxf(fmaxf(fabsf(v[0]), fabsf(v[1])), fmaxf(fabsf(v[2]), fabsf(v[3])));
+        float m1 = fmaxf(fmaxf(fabsf(v[4]), fabsf(v[5])), fmaxf(fabsf(v[6]), fabsf(v[7])));
+        float am = fmaxf(m0, m1);
+        am = fmaxf(am, r4d_xor_lane<2>(am));
+        am = fmaxf(am, r4d_xor_lane<1>(am));
+        const float sc = am > 0.0f
+                             ? (ue8m0 ? mx_ue8m0_ceil(am * (1.0f / 448.0f))
+                                      : am * (1.0f / 448.0f))
+                             : 1.0f;
+        const long row_out = (long)(first + r);
+        if (slane == 0) qs[row_out * m.qsr + (n0 >> 5)] = sc;
+        const float isc = ue8m0 ? mx_ue8m0_inv(sc) : (1.0f / sc);
         const uint32_t pk0 = q8_pack4<false>(v[0], v[1], v[2], v[3], isc);
         const uint32_t pk1 = q8_pack4<false>(v[4], v[5], v[6], v[7], isc);
         uint8_t* qdst = q_out + row_out * m.yr + n0 + slane * 8;
@@ -258,7 +330,7 @@ __device__ __forceinline__ void mx_zero_tail_fp8(int r0, int rows, int colb, uin
                                                  float* qs, const MxMeta& m) {
     const int tid = threadIdx.x;
     if (rows <= 0) return;
-    const int col_end = min(colb + ColSpan, m.N);
+    const int col_end = min(colb + ColSpan, m.outN);
     const int n_cols = col_end - colb;
     if (n_cols <= 0) return;
     const int g0 = colb >> 5;
@@ -1818,7 +1890,7 @@ struct MxSmall {
     float sa[SAChunks];
     uint32_t ok;
 };
-template <int StageK, bool AG32>
+template <int StageK, bool AG32, bool GATED = false>
 struct MxSmallLds {
     static constexpr int BN = 64, KB = StageK / 128, KS = KB * (AG32 ? 4 : 1);
     static constexpr int PA = StageK + 8, PB = StageK / 2 + 8;
@@ -1828,29 +1900,43 @@ struct MxSmallLds {
     float sa[16 * KS];
     int src[16];
 };
+template <int StageK, bool AG32>
+struct MxSmallLds<StageK, AG32, true> {
+    static constexpr int BN = 64, KB = StageK / 128, KS = KB * (AG32 ? 4 : 1);
+    static constexpr int PA = StageK + 8, PB = StageK / 2 + 8;
+    static constexpr int GatePitch = 2 * BN + 16;
+    uint8_t aa[16 * PA];
+    uint8_t bb[BN * PB];
+    uint32_t ss[BN * KB];
+    float sa[16 * KS];
+    int src[16];
+    uint8_t gate[16 * GatePitch];
+};
 /* At StageK = 256 with ag32 = 1, XOR-swizzled 256-byte A / 128-byte B pitches, wave-exchanged
  * weight exponents, and register-broadcast row indices pack LDS into 12,800 B (10 resident
  * workgroups per 128 KiB WGP instead of 9) with zero LDS bank conflicts. */
 template <>
-struct MxSmallLds<256, true> {
+struct MxSmallLds<256, true, false> {
     static constexpr int PA = 256, PB = 128;
     uint8_t aa[16 * PA];
     uint8_t bb[64 * PB];
     float sa[16 * 8];
 };
-template <int StageK, int ColTiles, bool AG32 = false, bool FUSED_RELU2_FP8 = false>
+template <int StageK, int ColTiles, bool AG32 = false, bool FUSED_RELU2_FP8 = false,
+          bool FUSED_SWIGLU_FP8 = false>
 __device__ __forceinline__ void moe_mxfp4_small_body(
     const uint8_t* a, const float* as, const void* w0, const void* s0, const void* w1,
     const void* s1, const int* sorted, const int* offset, void* y_out, float* qs, MxMeta m) {
     using St = MxSmall<StageK, AG32>;
-    using Lds = MxSmallLds<StageK, AG32>;
-    constexpr bool kCompact256 = (StageK == 256 && AG32);
+    using Lds = MxSmallLds<StageK, AG32, FUSED_SWIGLU_FP8>;
+    constexpr bool kCompact256 = (StageK == 256 && AG32 && !FUSED_SWIGLU_FP8);
     constexpr bool kRegFused = (FUSED_RELU2_FP8 && ColTiles == 2);
     constexpr int BN = St::BN, Threads = St::Threads, KB = St::KB, KS = St::KS,
                   SStep = St::SStep, PA = Lds::PA, PB = Lds::PB;
     static_assert(St::AChunks <= 8 && St::WChunks <= 16 && St::SChunks <= 4 &&
                       (AG32 || 16 * KB <= Threads) && St::SAChunks <= 32 &&
                       (!FUSED_RELU2_FP8 || kRegFused || BN * PB >= 16 * (2 * BN + 16)) &&
+                      (!FUSED_SWIGLU_FP8 || BN * PB >= 16 * (2 * BN + 16)) &&
                       (!kCompact256 || sizeof(Lds) == 12800),
                   "stage chunks must fit the load mask and compact LDS budget");
     __shared__ __align__(16) Lds sl;
@@ -1861,7 +1947,7 @@ __device__ __forceinline__ void moe_mxfp4_small_body(
         if (m.no_zero_tail || (int)blockIdx.y > exp_rows) return;
         const int r0 = offset[m.experts];
         if (r0 < m.T) {
-            if constexpr (FUSED_RELU2_FP8) {
+            if constexpr (FUSED_RELU2_FP8 || FUSED_SWIGLU_FP8) {
                 mx_zero_tail_fp8<Threads, BN * ColTiles>(r0, m.T - r0, colb,
                                                          reinterpret_cast<uint8_t*>(y_out), qs, m);
             } else if (m.out16) {
@@ -1902,27 +1988,34 @@ __device__ __forceinline__ void moe_mxfp4_small_body(
     lo = __builtin_amdgcn_readfirstlane(lo);
     hi = __builtin_amdgcn_readfirstlane(hi);
     const int cls = e & 1, kc = m.k[cls];
-    [[maybe_unused]] const int pw = FUSED_RELU2_FP8 ? m.N : (m.N / m.parts);
+    [[maybe_unused]] const int pw = FUSED_RELU2_FP8 ? m.N
+                                      : FUSED_SWIGLU_FP8 ? m.outN
+                                                         : (m.N / m.parts);
     [[maybe_unused]] const int cw = FUSED_RELU2_FP8 ? m.n[cls] : (m.n[cls] / m.parts);
     const auto* w = entry(cls ? w1 : w0, cls ? m.wstep[1] : m.wstep[0], e / 2);
     const auto* ws = entry(cls ? s1 : s0, cls ? m.sstep[1] : m.sstep[0], e / 2);
     [[maybe_unused]] const int ksn = (kc + StageK - 1) / StageK;
     [[maybe_unused]] const int tiles =
-        kRegFused ? 2 : min(ColTiles, (m.N - colb + BN - 1) / BN);
+        kRegFused ? 2 : min(ColTiles, (m.outN - colb + BN - 1) / BN);
     [[maybe_unused]] const int S = tiles * ksn;
     const int rowbase = (lane >> 4) * 8, mycol = wave * 16 + (lane & 15);
-    auto wrow = [&](int n, bool& valid) __attribute__((always_inline)) {
+    auto wrow_at = [&](int part, int col, bool& valid) __attribute__((always_inline)) {
         if constexpr (FUSED_RELU2_FP8) {
-            valid = n < m.n[cls];
-            return n;
+            (void)part;
+            valid = col < m.n[cls];
+            return col;
+        } else if constexpr (FUSED_SWIGLU_FP8) {
+            valid = col < pw && col < cw;
+            return part * cw + col;
         } else {
+            (void)part;
             if (m.parts == 1) {
-                valid = n < m.n[cls];
-                return n;
+                valid = col < m.n[cls];
+                return col;
             }
-            const int within = n % pw;
-            valid = n < m.N && within < cw;
-            return (n / pw) * cw + within;
+            const int within = col % pw;
+            valid = col < m.N && within < cw;
+            return (col / pw) * cw + within;
         }
     };
     for (int r0 = lo; r0 < hi; r0 += 16) {
@@ -1980,7 +2073,7 @@ __device__ __forceinline__ void moe_mxfp4_small_body(
                 return colb + tile * BN + c;
         };
         // kCompact256 is only dispatched when kc is a multiple of 256, so every 256-K stage is full.
-        auto load = [&](int tile, int k0, St& L) __attribute__((always_inline)) {
+        auto load = [&](int tile, int k0, int part, St& L) __attribute__((always_inline)) {
             uint32_t ok = 0;
             if constexpr (kCompact256) {
                 if (wave_has_bits & 1u) {
@@ -2021,7 +2114,7 @@ __device__ __forceinline__ void moe_mxfp4_small_body(
                     const int j = tid + i * Threads, c = j / (StageK / 32),
                               d = (j % (StageK / 32)) * 16;
                     bool valid;
-                    const int wn = wrow(col_of(tile, c), valid);
+                    const int wn = wrow_at(part, col_of(tile, c), valid);
                     const bool v = valid && (kCompact256 || k0 + 2 * d < kc);
                     const r4d_u32x4 q =
                         mx_ldg16(w + (v ? (long)wn * m.wrow[cls] + (k0 >> 1) + d : 0));
@@ -2031,7 +2124,7 @@ __device__ __forceinline__ void moe_mxfp4_small_body(
             }
             if constexpr (kCompact256) {
                 bool valid;
-                const int wn = wrow(col_of(tile, mycol), valid);
+                const int wn = wrow_at(part, col_of(tile, mycol), valid);
                 const int kb_k = k0 + (lane >> 4) * 128;
                 L.s[0] = mx_ldg4(ws + (valid ? (long)wn * m.srow[cls] + (kb_k >> 5) : 0));
                 ok |= (uint32_t)valid << 24;
@@ -2042,7 +2135,7 @@ __device__ __forceinline__ void moe_mxfp4_small_body(
                 for (int i = 0; i < St::SChunks; ++i) {
                     const int j = tid + i * Threads, c = j / KB, kb = k0 + (j % KB) * 128;
                     bool valid;
-                    const int wn = wrow(col_of(tile, c), valid);
+                    const int wn = wrow_at(part, col_of(tile, c), valid);
                     const bool v = j < BN * KB && valid && kb < kc;
                     L.s[i] = mx_ldg4(ws + (v ? (long)wn * m.srow[cls] + (kb >> 5) : 0));
                     ok |= (uint32_t)v << (24 + i);
@@ -2226,7 +2319,7 @@ __device__ __forceinline__ void moe_mxfp4_small_body(
             auto total = r4d_fp8::acc_zero();
             uint32_t h0[4] = { 0u, 0u, 0u, 0u };
             St L;
-            load(0, 0, L);
+            load(0, 0, 0, L);
             if constexpr (kCompact256) {
                 if (r0 > lo) lds_barrier();
             }
@@ -2242,7 +2335,7 @@ __device__ __forceinline__ void moe_mxfp4_small_body(
                     nxt_k = 0;
                     ++nxt_tile;
                 }
-                if (s + 1 < S) load(nxt_tile, nxt_k, L);
+                if (s + 1 < S) load(nxt_tile, nxt_k, 0, L);
                 compute_k(cur_k, s_cur, total);
                 if (tile_end && cur_tile == 0) {
                     // Pack Tile 0 clamped ReLU^2 BF16 outputs into 4 registers so one K-loop and
@@ -2279,7 +2372,7 @@ __device__ __forceinline__ void moe_mxfp4_small_body(
                 cur_k = nxt_k;
             }
             const int wave_col0 = colb + wave * 32;
-            if (wave_col0 < m.N) {
+            if (wave_col0 < m.outN) {
                 const int c = lane & 15;
 #pragma unroll
                 for (int j = 0; j < 8; ++j) {
@@ -2296,6 +2389,38 @@ __device__ __forceinline__ void moe_mxfp4_small_body(
                                        reinterpret_cast<uint8_t*>(y_out), qs, m);
                     sched_barrier();
                 }
+            }
+        } else if constexpr (FUSED_SWIGLU_FP8) {
+            constexpr int PO = 2 * BN + 16;
+            for (int tile = 0; tile < tiles; ++tile) {
+                const int tile_col0 = colb + tile * BN;
+                for (int part = 0; part < 2; ++part) {
+                    auto total = r4d_fp8::acc_zero();
+                    St L;
+                    load(tile, 0, part, L);
+                    for (int k0 = 0; k0 < kc; k0 += StageK) {
+                        store(L);
+                        lds_barrier();
+                        if (k0 + StageK < kc) load(tile, k0 + StageK, part, L);
+                        compute_k(k0, 0u, total);
+                        if (k0 + StageK < kc) lds_barrier();
+                    }
+                    lds_barrier();
+                    uint8_t* dst = part == 0 ? sl.gate : sl.bb;
+#pragma unroll
+                    for (int row = 0; row < 8; ++row) {
+                        const int r_loc = rowbase + row;
+                        if (r_loc < cnt) {
+                            const uint16_t h =
+                                (live_mask & (1u << r_loc)) ? f32_to_bf16(total[row]) : 0;
+                            *reinterpret_cast<uint16_t*>(dst + r_loc * PO + 2 * mycol) = h;
+                        }
+                    }
+                }
+                lds_barrier();
+                mx_swiglu_quant32_from_lds<Threads, BN, PO, 16>(
+                    sl.gate, sl.bb, cnt, r0, tile_col0, reinterpret_cast<uint8_t*>(y_out), qs, m);
+                lds_barrier();
             }
         } else {
             auto emit_lds_epilogue = [&](int tile_col0, const r4d_fp8::f8v& acc)
@@ -2342,7 +2467,7 @@ __device__ __forceinline__ void moe_mxfp4_small_body(
             if constexpr (ColTiles == 1) {
                 auto total = r4d_fp8::acc_zero();
                 St L;
-                load(0, 0, L);
+                load(0, 0, 0, L);
                 if constexpr (kCompact256) {
                     if (r0 > lo) lds_barrier();
                 }
@@ -2351,7 +2476,7 @@ __device__ __forceinline__ void moe_mxfp4_small_body(
                     const uint32_t s_cur =
                         kCompact256 ? ((L.ok & (1u << 24)) ? L.s[0] : 0x7f7f7f7fu) : 0u;
                     lds_barrier();
-                    if (k0 + StageK < kc) load(0, k0 + StageK, L);
+                    if (k0 + StageK < kc) load(0, k0 + StageK, 0, L);
                     compute_k(k0, s_cur, total);
                     if (k0 + StageK < kc) lds_barrier();
                 }
@@ -2359,7 +2484,7 @@ __device__ __forceinline__ void moe_mxfp4_small_body(
             } else {
                 auto total = r4d_fp8::acc_zero();
                 St L;
-                load(0, 0, L);
+                load(0, 0, 0, L);
                 if constexpr (kCompact256) {
                     if (r0 > lo) lds_barrier();
                 }
@@ -2375,7 +2500,7 @@ __device__ __forceinline__ void moe_mxfp4_small_body(
                         nxt_k = 0;
                         ++nxt_tile;
                     }
-                    if (s + 1 < S) load(nxt_tile, nxt_k, L);
+                    if (s + 1 < S) load(nxt_tile, nxt_k, 0, L);
                     compute_k(cur_k, s_cur, total);
                     if (tile_end) {
                         emit_lds_epilogue(colb + cur_tile * BN, total);
@@ -2406,6 +2531,16 @@ __global__ __launch_bounds__(128)
     if (CH::on) r4d_chain_wait_vec();
     moe_mxfp4_small_body<StageK, ColTiles, AG32, true>(a, as, w0, s0, w1, s1, sorted, offset, q, qs,
                                                        m);
+    if (CH::on) r4d_chain_done();
+}
+template <int StageK, int ColTiles, bool AG32 = false, class CH = R4dUnchained>
+__global__ __launch_bounds__(128)
+    R4D_WAVES((StageK == 256 ? 8 : 4)) void moe_mxfp4_small_swiglu_fp8_kernel(
+        const uint8_t* a, const float* as, const void* w0, const void* s0, const void* w1,
+        const void* s1, const int* sorted, const int* offset, uint8_t* q, float* qs, MxMeta m) {
+    if (CH::on) r4d_chain_wait_vec();
+    moe_mxfp4_small_body<StageK, ColTiles, AG32, false, true>(a, as, w0, s0, w1, s1, sorted,
+                                                              offset, q, qs, m);
     if (CH::on) r4d_chain_done();
 }
 
@@ -2749,6 +2884,7 @@ int body(const RadArgs* a, RadStream stream) {
         if (rc < 0) return rc;
     }
     m.N = (int)std::max(nn[0], nn[1]);
+    m.outN = m.N;
     m.K = (int)std::max(kk[0], kk[1]);
     if (aq->dtype != RAD_F8E4M3 || as->dtype != RAD_F32 || y->dtype != RAD_BF16 ||
         sorted->dtype != RAD_I32 || off->dtype != RAD_I32)
@@ -3054,6 +3190,7 @@ int body_relu2_fp8(const RadArgs* a, RadStream stream) {
         if (rc < 0) return rc;
     }
     m.N = (int)std::max(nn[0], nn[1]);
+    m.outN = m.N;
     m.K = (int)std::max(kk[0], kk[1]);
     if (m.N % 32) return RAD_E_SHAPE;
     if (aq->dtype != RAD_F8E4M3 || as->dtype != RAD_F32 || q->dtype != RAD_F8E4M3 ||
@@ -3213,8 +3350,123 @@ int body_relu2_fp8(const RadArgs* a, RadStream stream) {
     return ch ? MX_PRE_R2(false, r4dchain) : MX_PRE_R2(false, R4dUnchained);
 #undef MX_PRE_R2
 }
+int body_swiglu_fp8(const RadArgs* a, RadStream stream) {
+    if (!a || a->n_t < 10) return RAD_E_INVAL;
+    const auto *aq = rad_arg_in(a, 0), *as = rad_arg_in(a, 1), *sorted = rad_arg_in(a, 4),
+               *off = rad_arg_in(a, 5);
+    const auto *q = rad_arg_in(a, 8), *qs = rad_arg_in(a, 9);
+    if (!aq || !as || !sorted || !off || !q || !qs) return RAD_E_INVAL;
+    MxMeta m{};
+    const long n0 = r4d_geti_or(a, "N", 0), k0 = r4d_geti_or(a, "K", 0);
+    const long nn[2] = { n0, r4d_geti_or(a, "N_odd", n0) },
+               kk[2] = { k0, r4d_geti_or(a, "K_odd", k0) };
+    const long ne = r4d_geti_or(a, "n_expert", 0), top = r4d_geti_or(a, "top_k", 0),
+               parts = r4d_geti_or(a, "parts", 1);
+    if (ne < 2 || ne > 512 || top < 1 || top > ne || parts != 2 ||
+        r4d_geti_or(a, "group", 0) != 128)
+        return RAD_E_SHAPE;
+    const long ag = r4d_geti_or(a, "a_group", 128);
+    if (ag != 32) return RAD_E_UNSUPPORTED;
+    const long og = r4d_geti_or(a, "out_group", 32);
+    if (og != 32) return RAD_E_SHAPE;
+    const double limit = r4d_getf(a, "limit", 0.0);
+    if (!std::isfinite(limit) || !(limit > 0.0)) return RAD_E_SHAPE;
+    m.limit = (float)limit;
+    m.ue8m0 = r4d_geti_or(a, "ue8m0", 1) != 0 ? 1 : 0;
+    m.ag32 = 1;
+    const RadTensor* w[2] = { rad_arg_in(a, 2), rad_arg_in(a, 6) };
+    const RadTensor* s[2] = { rad_arg_in(a, 3), rad_arg_in(a, 7) };
+    for (int qi = 0; qi < 2; ++qi) {
+        if (nn[qi] < 2 || nn[qi] > INT_MAX - 16 || (nn[qi] & 1) || kk[qi] < 128 ||
+            kk[qi] > INT_MAX || kk[qi] % 128)
+            return RAD_E_SHAPE;
+        m.n[qi] = (int)nn[qi];
+        m.k[qi] = (int)kk[qi];
+        int rc = table(w[qi], RAD_FP4E2M1, 4, (ne + 1 - qi) / 2, nn[qi], kk[qi], &m.wstep[qi],
+                       &m.wrow[qi]);
+        if (rc < 0) return rc;
+        const uint32_t dt = s[qi] ? s[qi]->dtype : 0;
+        if (dt != RAD_U8 && dt != RAD_E8M0) return RAD_E_DTYPE;
+        rc = table(s[qi], dt, 8, (ne + 1 - qi) / 2, nn[qi], kk[qi] / 32, &m.sstep[qi],
+                   &m.srow[qi]);
+        if (rc < 0) return rc;
+    }
+    m.N = (int)std::max(nn[0], nn[1]);
+    m.K = (int)std::max(kk[0], kk[1]);
+    if (m.N % 64) return RAD_E_SHAPE;
+    m.outN = m.N / 2;
+    if (m.outN % 32) return RAD_E_SHAPE;
+    if (aq->dtype != RAD_F8E4M3 || as->dtype != RAD_F32 || q->dtype != RAD_F8E4M3 ||
+        qs->dtype != RAD_F32 || sorted->dtype != RAD_I32 || off->dtype != RAD_I32)
+        return RAD_E_DTYPE;
+    if (aq->rank != 2 || aq->shape[0] > INT_MAX || aq->shape[1] != m.K || aq->stride[1] != 1 ||
+        aq->stride[0] < m.K || as->rank != 2 || as->shape[0] != aq->shape[0] ||
+        as->shape[1] != m.K / ag || as->stride[1] != 1 || as->stride[0] < m.K / ag ||
+        q->rank != 2 || q->shape[0] < 1 || q->shape[0] > INT_MAX || q->shape[1] != m.outN ||
+        q->stride[1] != 1 || q->stride[0] < m.outN || qs->rank != 2 ||
+        qs->shape[0] != q->shape[0] || qs->shape[1] != m.outN / 32 || qs->stride[1] != 1 ||
+        qs->stride[0] < m.outN / 32 || sorted->rank != 1 || sorted->stride[0] != 1 ||
+        sorted->shape[0] < q->shape[0] || off->rank != 1 || off->stride[0] != 1 ||
+        off->shape[0] < ne + 1)
+        return RAD_E_SHAPE;
+    const char* ord = r4d_gets(a, "a_order");
+    if (!ord || (std::strcmp(ord, "token") && std::strcmp(ord, "sorted"))) return RAD_E_INVAL;
+    m.sorted_a = !std::strcmp(ord, "sorted");
+    m.T = (int)q->shape[0];
+    m.Arows = (int)aq->shape[0];
+    if (m.T % top || m.Arows < (m.sorted_a ? m.T : m.T / top)) return RAD_E_SHAPE;
+    m.experts = (int)ne;
+    m.topk = (int)top;
+    m.parts = 2;
+    m.ar = aq->stride[0];
+    m.asr = as->stride[0];
+    m.yr = q->stride[0];
+    m.qsr = qs->stride[0];
+    m.out16 = (reinterpret_cast<uintptr_t>(q->data) & 7u) == 0 && (m.yr & 7) == 0;
+    m.as16 = (reinterpret_cast<uintptr_t>(as->data) & 15u) == 0 && (m.asr & 3) == 0;
+    m.no_zero_tail = r4d_geti_or(a, "no_zero_tail", 0) != 0 ? 1 : 0;
+    const bool chain = r4d_geti_or(a, "chain", 0) != 0;
+    const bool decode = m.T / m.topk <= 2;
+    const bool decode_chain = decode && chain;
+    const long tail_row = m.no_zero_tail ? 0 : 1;
+
+    if (nn[0] != nn[1] || kk[0] != kk[1] || kk[0] % 256 != 0) return RAD_E_UNSUPPORTED;
+    const long p64_min_T = std::max<long>(512, 4L * m.experts);
+    if (m.T >= p64_min_T) return RAD_E_UNSUPPORTED;
+    if (m.N <= 1024 && kk[0] >= 2048) return RAD_E_UNSUPPORTED;
+    const long rows = std::min<long>(m.experts, m.T) + tail_row;
+#define MX_SMALL_AG32_SW(SK, CT)                                                                   \
+    [&]() {                                                                                        \
+        const long gx = ((long)m.outN + 64 * (CT) - 1) / (64 * (CT));                              \
+        const long lrows = (long)r4d_cliff_rows((uint32_t)rows, (uint32_t)gx, 4u);                 \
+        return (decode_chain && gx * lrows <= 96)                                                  \
+                   ? R4D_EMIT(stream,                                                              \
+                              (moe_mxfp4_small_swiglu_fp8_kernel<SK, CT, true, r4dchain>),         \
+                              dim3(gx, lrows), dim3(128), 0, (const uint8_t*)aq->data,             \
+                              (const float*)as->data, w[0]->data, s[0]->data, w[1]->data,          \
+                              s[1]->data, (const int*)sorted->data, (const int*)off->data,         \
+                              (uint8_t*)q->data, (float*)qs->data, m)                              \
+                   : R4D_EMIT(stream,                                                              \
+                              (moe_mxfp4_small_swiglu_fp8_kernel<SK, CT, true, R4dUnchained>),     \
+                              dim3(gx, lrows), dim3(128), 0, (const uint8_t*)aq->data,             \
+                              (const float*)as->data, w[0]->data, s[0]->data, w[1]->data,          \
+                              s[1]->data, (const int*)sorted->data, (const int*)off->data,         \
+                              (uint8_t*)q->data, (float*)qs->data, m);                             \
+    }()
+    if (kk[0] <= 512) return MX_SMALL_AG32_SW(256, 2);
+    if (m.N <= 1024) return MX_SMALL_AG32_SW(256, 1);
+    if (kk[0] % 512 == 0) {
+        if (m.T > 32 && m.N > 1024) return MX_SMALL_AG32_SW(512, 2);
+        return MX_SMALL_AG32_SW(512, 1);
+    }
+    return MX_SMALL_AG32_SW(256, 2);
+#undef MX_SMALL_AG32_SW
+}
 }
 extern "C" int r4d_rad_moe_mxfp4(const RadArgs* a, RadStream stream) { return body(a, stream); }
 extern "C" int r4d_rad_moe_mxfp4_relu2_fp8(const RadArgs* a, RadStream stream) {
     return body_relu2_fp8(a, stream);
+}
+extern "C" int r4d_rad_moe_mxfp4_swiglu_fp8(const RadArgs* a, RadStream stream) {
+    return body_swiglu_fp8(a, stream);
 }

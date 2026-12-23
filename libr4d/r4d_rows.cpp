@@ -40,6 +40,7 @@ int r4d_rad_ar_mhc_wide_host_init(const RadParam*, int, int rank, int world, voi
 int r4d_rad_moe_gemm_i8a8_gated(const RadArgs*, RadStream);
 int r4d_shape_moe_gemm_i8_gated(const RadParam*, int, int operand, RadOpdDesc*);
 int r4d_rad_moe_mxfp4_relu2_fp8(const RadArgs*, RadStream);
+int r4d_rad_moe_mxfp4_swiglu_fp8(const RadArgs*, RadStream);
 int r4d_rad_gemm_i8a8_gated(const RadArgs*, RadStream);
 int64_t r4d_rad_gemm_i8a8_gated_scratch(const RadArgs*);
 int r4d_rad_gemm_i8a8_quant_fp8(const RadArgs*, RadStream);
@@ -1889,6 +1890,11 @@ static const RadConstraint cMoeMxRelu2Fp8[] = {
     C_GE("n_expert", 2), C_LE("n_expert", 512), C_GE("top_k", 1), C_LE("top_k", 32),
     C_EQ("group", 128), C_IN("a_order", "token"), C_IN("dtype", "mxfp4a8"),
 };
+static const RadConstraint cMoeMxSwigluFp8[] = {
+    C_GE("M", 1), C_LE("M", 32767), C_DIV("N", 64), C_DIV("K", 128),
+    C_GE("n_expert", 2), C_LE("n_expert", 512), C_GE("top_k", 1), C_LE("top_k", 32),
+    C_EQ("group", 128), C_IN("a_order", "token"), C_IN("dtype", "mxfp4a8"),
+};
 static int shape_moe_mxfp4_relu2_fp8(const RadParam* p, int n_p, int operand, RadOpdDesc* out) {
     if (!out) return RAD_E_INVAL;
     const int64_t M = rad_param_getdim(p, n_p, "M", 0);
@@ -1945,6 +1951,70 @@ static int shape_moe_mxfp4_relu2_fp8(const RadParam* p, int n_p, int operand, Ra
         s1,
         mk((uint32_t)RAD_F8E4M3, M * top, nn),
         mk((uint32_t)RAD_F32, M * top, nn / og),
+        none,
+    };
+    if (operand < 0 || operand >= (int)(sizeof(l) / sizeof(l[0]))) return RAD_E_SHAPE;
+    *out = l[operand];
+    return RAD_OK;
+}
+static int shape_moe_mxfp4_swiglu_fp8(const RadParam* p, int n_p, int operand, RadOpdDesc* out) {
+    if (!out) return RAD_E_INVAL;
+    const int64_t M = rad_param_getdim(p, n_p, "M", 0);
+    const int64_t N = rad_param_getdim(p, n_p, "N", 0);
+    const int64_t K = rad_param_getdim(p, n_p, "K", 0);
+    const int64_t N1 = rad_param_geti(p, n_p, "N_odd", N);
+    const int64_t K1 = rad_param_geti(p, n_p, "K_odd", K);
+    const int64_t ne = rad_param_getdim(p, n_p, "n_expert", 0);
+    const int64_t top = rad_param_getdim(p, n_p, "top_k", 0);
+    const int64_t ag = rad_param_geti(p, n_p, "a_group", 128);
+    const int64_t og = rad_param_geti(p, n_p, "out_group", 32);
+    const int64_t parts = rad_param_geti(p, n_p, "parts", 1);
+    if (M <= 0 || N <= 0 || K <= 0 || N1 <= 0 || K1 <= 0 || ne < 2 || top <= 0 ||
+        ag != 32 || og != 32 || parts != 2 || (N & 1) || (N1 & 1) ||
+        (K % 128) || (K1 % 128))
+        return RAD_E_UNSUPPORTED;
+    const int64_t nn = N > N1 ? N : N1;
+    const int64_t nk = K > K1 ? K : K1;
+    const int64_t outN = nn / 2;
+    if (outN % 32) return RAD_E_UNSUPPORTED;
+    const char* order = rad_param_gets(p, n_p, "a_order", "");
+    const int64_t ar = !std::strcmp(order, "sorted") ? M * top : M;
+    auto mk = [](uint32_t dt, int64_t d0, int64_t d1 = 0, int64_t d2 = 0) {
+        RadOpdDesc d{};
+        d.dtype = dt;
+        d.fill = RAD_FILL_NORMAL;
+        d.idx_const = -1;
+        if (d0 > 0) d.shape[d.rank++] = d0;
+        if (d1 > 0) d.shape[d.rank++] = d1;
+        if (d2 > 0) d.shape[d.rank++] = d2;
+        return d;
+    };
+    RadOpdDesc s0 = mk((uint32_t)RAD_U8, (ne + 1) / 2, N, K / 32);
+    RadOpdDesc s1 = mk((uint32_t)RAD_U8, ne / 2, N1, K1 / 32);
+    s0.fill = s1.fill = RAD_FILL_INDEX;
+    s0.idx_const = s1.idx_const = 127;
+    RadOpdDesc st = mk((uint32_t)RAD_I32, M * top);
+    st.fill = RAD_FILL_INDEX;
+    st.idx_max = M * top;
+    st.flags = RAD_OPD_F_IDX_UNIQUE;
+    RadOpdDesc eo = mk((uint32_t)RAD_I32, ne + 1);
+    eo.fill = RAD_FILL_INDEX;
+    eo.idx_max = M * top + 1;
+    eo.flags = RAD_OPD_F_IDX_PREFIX;
+    RadOpdDesc none{};
+    none.idx_const = -1;
+    none.flags = RAD_OPD_F_ABSENT;
+    const RadOpdDesc l[] = {
+        mk((uint32_t)RAD_F8E4M3, ar, nk),
+        mk((uint32_t)RAD_F32, ar, nk / ag),
+        mk((uint32_t)RAD_FP4E2M1, (ne + 1) / 2, N, K),
+        s0,
+        st,
+        eo,
+        mk((uint32_t)RAD_FP4E2M1, ne / 2, N1, K1),
+        s1,
+        mk((uint32_t)RAD_F8E4M3, M * top, outN),
+        mk((uint32_t)RAD_F32, M * top, outN / 32),
         none,
     };
     if (operand < 0 || operand >= (int)(sizeof(l) / sizeof(l[0]))) return RAD_E_SHAPE;
@@ -5750,6 +5820,12 @@ ROW_DEV_NOTUNE("moe_mxfp4_relu2_fp8", "moe_gemm_q_relu2_fp8", "moe",
     "E2M1 and E8M0 weights, E4M3 activations and f32 scales; E4M3 codes [T, N] and f32 scales [T, N/32] out (ue8m0 optional); byte-identical to moe_gemm_mxfp4a8 followed by relu2_clamped_quant_fp8",
     R4D_PRIO_ONLY, cMoeMxRelu2Fp8, r4d_rad_moe_mxfp4_relu2_fp8, nullptr, r4d_rad_layout_moe_mxfp4, nullptr, shape_moe_mxfp4_relu2_fp8),
 
+ROW_DEV_NOTUNE("moe_mxfp4_swiglu_fp8", "moe_gemm_q_swiglu_fp8", "moe",
+    "fused canonical MXFP4 grouped gate_up GEMM + clamped SwiGLU + per-32 E4M3 activation quantisation in the small-M band, reusing K-loop LDS to avoid intermediate bf16 DRAM traffic and swiglu_clamped_quant_fp8 launches",
+    "N multiple 64 (parts 2), K multiple 128, group 128, a_group 32, out_group 32, n_expert 2..512, a_order token, dtype mxfp4a8",
+    "E2M1 and E8M0 weights, E4M3 activations and f32 scales; E4M3 codes [T, N/2] and f32 scales [T, N/64] out (ue8m0 optional); byte-identical to moe_gemm_mxfp4a8 followed by swiglu_clamped_quant_fp8",
+    R4D_PRIO_ONLY, cMoeMxSwigluFp8, r4d_rad_moe_mxfp4_swiglu_fp8, nullptr, r4d_rad_layout_moe_mxfp4, nullptr, shape_moe_mxfp4_swiglu_fp8),
+
 ROW_DEV_NOTUNE("moe_gemm_w4a8", "moe_gemm_q", "moe",
     "grouped FOUR-BIT GEMM: signed I4 in 16-column/64-K fragment tiles, loaded directly into WMMA registers for one-token routing or staged through LDS otherwise; codebook formats keep row-major packed nibbles expanded to E4M3, with the fp8 kernel's WMMA arithmetic",
     "N a multiple of 64, K a multiple of 128, group 128; the same 16-row/32-row band, and the same argument for it",
@@ -7143,6 +7219,7 @@ extern "C" int rad_kernel_chain(int i) {
         /* the routed GEMM's other formats at decode heights (r4d_moe.hip's decode band, the
          * sorted operand's down kernel among them) */
         "moe_gemm_w4a8", "moe_gemm_w4a8_mod4", "moe_gemm_mxfp4a8", "moe_mxfp4_relu2_fp8",
+        "moe_mxfp4_swiglu_fp8",
         "moe_gemm_i8a8", "moe_gemm_i8a8_gated", "moe_gemm_i8a8_mod4", "moe_gemm_w4a8i8", "moe_gemm_w4a8i8_mod4",
         /* the sparse-attention layers' selection: the pages' work list and tail store, the block
          * keys, the WMMA score, the per-query select (its split forms stay plain), and the
