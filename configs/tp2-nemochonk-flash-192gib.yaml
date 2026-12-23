@@ -1,7 +1,9 @@
 # 2 x 32 GiB Radeon AI PRO R9700 (64 GiB VRAM); 192 GiB installed host RAM.
 # Live-verified zero-disk-paging TP2 preset for NemoChonk-Flash-422B-A24B-Preview
 # (`pearce-165g`, 165.60 GiB IQ3R-Pruned: ~20.03 GiB VRAM + ~59.87 GiB RAM per rank).
-# Measured on BetterBench v26.12.2.2 (`--passes 5`): 49.4 tok/s weighted, 1,498 tok/s 16K prefill.
+# Measured on BetterBench v26.12.2.2:
+#   - default (PrefillStager on, 4.36 GiB ring): 49.4 tok/s decode, 1,498 tok/s 16K PF, 2.42 GiB KV/card
+#   - RADIANCE_PREFILL_STAGER=0 (off): 49.9 tok/s decode, 1,952 / 1,975 / 1,986 tok/s 16K/32K/64K PF (+30–66%), 6.78 GiB KV/card (2.8x)
 # Edit `model:`, `cards:`, and `draft-vocab:` paths before starting.
 server:
   host: 127.0.0.1

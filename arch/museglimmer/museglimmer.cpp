@@ -1030,7 +1030,7 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
             o.prefetch     = (int64_t)16 << 20;
             {
                 const char* re = std::getenv("RADIANCE_DF2_REPL");
-                o.repl_layers = (g.world > 1) && !(re && re[0] == '0' && !re[1]);
+                o.repl_layers = (g.world > 1) && (re && re[0] == '1' && !re[1]);
             }
             o.src_buf      = m.taps.src;
             o.tok_embd     = m.w_tok;

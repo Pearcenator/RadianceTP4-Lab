@@ -1,9 +1,10 @@
 # 4 x 32 GiB Radeon AI PRO R9700 (128 GiB VRAM) — Radiance v2.12.1 + Glimmer 1.5 TP4 stack.
 # Standalone TP4 preset for Danielkgr/Muse-Glimmer-1.5-30B-IQ8R-Radiance (34.04 GiB, integrated
 # IQ8R DFlash2 drafter + BF16 vision tower).
-# Verified on 4x R9700 (210 W / -70 mV, DFlash2 depth 15 + draft-coupling traversal, i8 KV):
-#   - 263.1 tok/s weighted BetterBench v26.12.2.2 decode (21.8 ms p99, 83 ms TTFT)
-#   - 5,384 tok/s 16K prefill, 5,436 tok/s 32K prefill, 5,196 tok/s 64K prefill (base_d15)
+# Verified on 4x R9700 (210 W / -70 mV, DFlash2 depth 15 + draft-coupling traversal, bf16 KV):
+#   - 270.8 tok/s weighted BetterBench v26.12.2.2 decode (21.6 ms p99, 84 ms TTFT)
+#   - 5,473 tok/s 16K prefill, 5,393 tok/s 32K prefill, 5,136 tok/s 64K prefill
+#   - For high concurrency (c=2/4/8), prefer d7/d3 (d7 c=4: 561.6 agg; d3 c=8: 724.2 agg)
 server:
   host: 127.0.0.1
   port: 11437
@@ -19,7 +20,7 @@ models:
     tp-wire: exact
     p2p: auto
     placement: all_vram
-    kv-cache-dtype: i8
+    kv-cache-dtype: bf16
     num-speculative-tokens: 15
     draft-hybrid: "off"
     draft-coupling: "on"

@@ -1,6 +1,6 @@
 # Radiance TP4 Lab — Continuity (`CONTEXT.md`)
 
-As of **2026-12-22 5:53 p.m. CST**. Repo: `/Users/stephanpearce/GitPearce/Radiance`, branch `main` (upstream **Radiance `v2.12.1`**, `60883f88`, ABI `52`).
+As of **2026-12-22 7:28 p.m. CST**. Repo: `/Users/stephanpearce/GitPearce/Radiance`, branch `main` (upstream **Radiance `v2.12.1`**, `60883f88`, ABI `52`).
 
 ## Campaign
 
@@ -14,9 +14,13 @@ As of **2026-12-22 5:53 p.m. CST**. Repo: `/Users/stephanpearce/GitPearce/Radian
   - **Completed Wave G0 Glimmer 1.5 `d15` sweep on `v2.12.1` (`--passes 5`):** `couple_d15` (`draft-coupling: "on"`, `traversal`, `draft-suffix: "off"`) won at **`263.1 tok/s`** (`+4.7%` vs `base_d15` `251.3`, `both_d15` `248.9`, `suffix_d15` `220.9`); `base_d15` PF `5,384 / 5,436 / 5,196 tok/s`. Updated `configs/tp4-muse-glimmer-1.5.yaml` and recorded in `history.json`/`summary.svg`.
   - **Completed Wave 5 DS4.1 V2 Engram A/B on TP4 `256 GiB` (`v2.12.1`, `--passes 3`):** `ram` (`212 s` boot) `118.8 tok/s` / `6,465` 64K PF; `disk` page cache (`32 s` boot) **`120.6 tok/s`** / `6,161` 64K PF (95% of RAM, 6.6× faster boot); `odirect` (`32 s` boot) `114.7 tok/s` / `2,478` 64K PF (`-62%` cold prefill).
   - Wired Pushover updates via existing login Keychain entries `pearce-harness-pushover` (scratch helper `notify_pushover.py`).
-- **In flight — Dec 22, 5:53 p.m. CST:**
+  - **Completed Wave G0b/G1 Glimmer 1.5 + DS4.1 TP2 `128 GiB` + ML5 TP2 `PrefillStager=OFF` (`v2.12.1`):**
+    - Glimmer `bf16` KV (`couple_d15`): **`270.8 tok/s`** (`+3.8%` vs `i8`, `p99 21.6 ms`, `16K PF 5,473`); `d7` wins `c=2/4` (`359.3 / 561.6`), `d3` wins `c=8` (`724.2`). `o.repl_layers=true` **NO-GO** (`-3.0 ms/step`, default kept `false`, opt-in `RADIANCE_DF2_REPL=1`); `KW=8` `ngrp=26` + `g256` DFlash2 multi-ops + `16 MiB` prefetch passed **`r4d_selftest`** 100% (`ngrp=9, 26`) and `211/211` unit tests.
+    - DS4.1 V2 TP2 `128 GiB` cgroup: `pagecache` (`34 s`) `59.4 tok/s` / **`3,127 / 3,569 / 3,629`** PF vs `odirect` (`32 s`) `59.7 tok/s` / `2,180 / 2,469 / 2,516` PF (`-31%`). Keep `O_DIRECT` off by default.
+    - Mistral Flash TP2 `192 GiB` **`RADIANCE_PREFILL_STAGER=0`**: KV cache **`2.8×`** (`2.42 -> 6.78 GiB/card`), decode `49.4 -> 49.9 tok/s`, cold prefill **`+30%` to `+66%`** (`1,498 -> 1,952` 16K, `1,504 -> 1,986` 64K).
+- **In flight — Dec 22, 7:28 p.m. CST:**
   - No running jobs on `aibuild`; all 4 GPUs idle (`57 MiB`/card).
-  - Next GPU execution (in [`docs/OPTIMIZATION_QUEUE.md`](docs/OPTIMIZATION_QUEUE.md)): `PrefillStager` ON/OFF on TP4/TP2, DS4.1 V2 Engram A/B under `--memory=128g` TP2 cap, remaining Glimmer G0 (`c=1..8`, `bf16` vs `i8` KV, `reasoning_strength`) / G1 (`KW=8`, `repl_layers`, `group=256` multi-op) / G2 (`dyn8-i8` vs `KTQ h709`), rebuild `opencast.so` against `v2.12.1`'s `abi/` fingerprint (`ac67f1455a609478`), restart `radiance-qwen4-prod`, remove Unraid `/tmp/pearcegpt-successor-health.hold`.
+  - Next in [`docs/OPTIMIZATION_QUEUE.md`](docs/OPTIMIZATION_QUEUE.md): Glimmer G0 `reasoning_strength` sweep, Glimmer G2 (`dyn8-i8` vs **`keptn/muse-glimmer-1.5-30b-ktq` `h709` `31.33 GiB`**), ML5 TP4 `16K` chunk + `tip-only` test, rebuild `opencast.so` against `v2.12.1`'s `abi/` fingerprint (`ac67f1455a609478`), restart `radiance-qwen4-prod`, remove Unraid `/tmp/pearcegpt-successor-health.hold`.
 - **Blocked / operator-gated:**
   - Create `Pearcenator/radiance` fork on Codeberg and sign in so `a81fd07c` (`Radiance-pr-colf`, `tcq_order=1` + `tcq_colf=1` guard) can be pushed upstream.
   - Locate `RadianceOpenCast` plugin source so `opencast.so` can be rebuilt for `v2.12.1`.

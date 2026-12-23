@@ -20,7 +20,7 @@ All 8 active production models (plus Hemmingway 1.5 retained from v2.11.0) were 
 | **Qwen 4 35B OpenCast** *(default live)* | 35B-A3B MoE (`IQ6R`, MTP-11, OpenCast v5.8b) | **438.4 tok/s** | 446.9 / 389.7 | 12.1 ms | 30 ms | 10,466 tok/s | 10,563 tok/s | [`configs/tp4-qwen4-35b-opencast.yaml`](configs/tp4-qwen4-35b-opencast.yaml) |
 | **Mistral Nano 95B** | 95B-A7B latent MoE (`IQ8R`, `all_vram`, MTP-4) | **321.9 tok/s** | 324.7 / 288.0 | 8.8 ms | 36 ms | 13,457 tok/s | 13,213 tok/s | [`configs/tp4-nemochonk-nano-allvram.yaml`](configs/tp4-nemochonk-nano-allvram.yaml) |
 | **Qwen 3.8 Flash Next** | MoE (`IQR-V4`, 114 GiB, `all_vram`, i8 KV) | **321.4 tok/s** | 339.6 / 268.2 | 15.1 ms | 50 ms | 8,461 tok/s | 8,361 tok/s | [`configs/tp4-qwen38-flash-next.yaml`](configs/tp4-qwen38-flash-next.yaml) |
-| **Muse Glimmer 1.5 30B** | 30B multimodal (`IQ8R`, `all_vram`, DFlash2-15 + coupling, i8 KV) | **263.1 tok/s** | 235.3 / 248.3 | 21.8 ms | 83 ms | 5,384 tok/s | 5,196 tok/s | [`configs/tp4-muse-glimmer-1.5.yaml`](configs/tp4-muse-glimmer-1.5.yaml) |
+| **Muse Glimmer 1.5 30B** | 30B multimodal (`IQ8R`, `all_vram`, DFlash2-15 + coupling, `bf16` KV) | **270.8 tok/s** | 274.5 / 254.0 | 21.6 ms | 84 ms | 5,473 tok/s | 5,136 tok/s | [`configs/tp4-muse-glimmer-1.5.yaml`](configs/tp4-muse-glimmer-1.5.yaml) |
 | **Hy4 Flash Auto Router** | 220B MoE (`IQR-V4`, 141 GiB, CAST v3 `hy4:auto`) | **201.0 tok/s** | 205.0 / 185.3 | 16.8 ms | 51 ms | 5,256 tok/s | 4,955 tok/s | [`configs/tp4-hy4-flash-ar.yaml`](configs/tp4-hy4-flash-ar.yaml) |
 | **ERNIE 5.5 Flash Preview** | MoE (`IQ8R` + `IQR-V4`, 121 GiB, DSpark-7) | **144.3 tok/s** | 161.5 / 112.6 | 32.4 ms | 78 ms | 2,213 tok/s | 1,939 tok/s | [`configs/tp4-ernie55-flash.yaml`](configs/tp4-ernie55-flash.yaml) |
 | **Mistral Flash 422B (`pearce-165g`)** | 422B-A24B latent MoE (`IQ3R-Pruned`, 165.60 GiB, MTP-3 + Suffix) | **143.8 tok/s** | 142.1 / 132.8 | 26.7 ms | 104 ms | 4,610 tok/s | 4,523 tok/s | [`configs/tp4-nemochonk-flash-256gib.yaml`](configs/tp4-nemochonk-flash-256gib.yaml) / [`TP2 192G`](configs/tp2-nemochonk-flash-192gib.yaml) |
@@ -34,6 +34,17 @@ All 8 active production models (plus Hemmingway 1.5 retained from v2.11.0) were 
   - `ram` (103 GiB pinned, `212 s` boot): `118.8 tok/s` (`p99 26.5 ms`, `TTFT 100 ms`), PF `2K 3,635 / 8K 4,500 / 16K 6,066 / 32K 6,136 / 64K 6,465 tok/s`.
   - `disk` (OS page cache, `prefix-cache-mib: 0`, **`32 s` boot**): **`120.6 tok/s`** (`p99 28.4 ms`, `TTFT 115 ms`), PF `2K 2,730 / 8K 3,579 / 16K 4,754 / 32K 5,546 / 64K 6,161 tok/s` (**95% of pinned RAM at 64K**, 6.6× faster boot).
   - `disk` + `RADIANCE_ENGRAM_ODIRECT=1` (`32 s` boot): `114.7 tok/s` (`p99 27.6 ms`, `TTFT 120 ms`), PF `2K 1,793 / 8K 2,029 / 16K 2,304 / 32K 2,248 / 64K 2,478 tok/s` (**-62% cold prefill** — only use when RAM-starved).
+
+- **DeepSeek V4.1 V2 Engram A/B (TP2 `128 GiB` cgroup cap, `--passes 3`, cold NVMe):**
+  - `disk` (OS page cache, `34 s` boot): `59.4 tok/s` (`p99 69.8 ms`, `TTFT 483 ms`), PF `2K 869 / 8K 1,672 / 16K 3,127 / 32K 3,569 / 64K 3,629 tok/s`.
+  - `disk` + `RADIANCE_ENGRAM_ODIRECT=1` (`32 s` boot): `59.7 tok/s` (`p99 69.4 ms`, `TTFT 486 ms`), PF `2K 804 / 8K 1,298 / 16K 2,180 / 32K 2,469 / 64K 2,516 tok/s` (**`O_DIRECT` cuts prefill by ~31% even at 128 GiB** — leave off by default).
+- **Muse Glimmer 1.5 30B `bf16` KV + Concurrency × Depth (`v2.12.1`, `draft-coupling: "on"`):**
+  - `bf16` KV (`couple_d15`): **`270.8 tok/s`** (`p99 21.6 ms`, `TTFT 84 ms`, `16K/32K/64K` PF `5,473 / 5,393 / 5,136`) — beats `i8` KV (`258.3–263.1`) with zero KV quant loss.
+  - Concurrency (`i8` KV, `48/48` ok): `d15` wins `c=1` (`228.9 agg`, `291.0` med/req); **`d7`** wins `c=2` (`359.3`) & `c=4` (**`561.6`** vs `387.1` at `d15`); **`d3`** wins `c=8` (**`724.2`**, `150.6 ms` TTFT).
+  - Wave G1 (`57741810`): `o.repl_layers=true` **NO-GO** (`246.2 tok/s`, `+3.0 ms/step`, `p99 24.7 ms`; flipped default back to `false`, opt-in `RADIANCE_DF2_REPL=1`); `KW=8` `ngrp=26` + `g256` DFlash2 multi-ops + `16 MiB` prefetch held `266.3 tok/s` (`p50 20.5–20.7 ms`, `16K PF 5,482`), **`r4d_selftest gemm_i8a8_multi_m16` passed 100%** (incl. `ngrp=9, 26`).
+- **`PrefillStager` ON vs OFF A/B (Mistral Flash 422B Pruned `IQ3R` GPTQ, TP2 `192 GiB`, `RADIANCE_PREFILL_STAGER=0`):**
+  - Stager ON (`4.36 GiB` ring): `49.4 tok/s` (`p99 93.0 ms`), `2.42 GiB` KV/card (`1.8` sessions), PF `2K 623 / 8K 1,190 / 16K 1,498 / 32K 1,517 / 64K 1,504 tok/s`.
+  - **Stager OFF:** **`49.9 tok/s`** (`p99 91.4 ms`), **`6.78 GiB` KV/card (`5.7` sessions, `2.8×`)**, PF **`2K 1,032 (+65.7%) / 8K 1,701 (+43.0%) / 16K 1,952 (+30.3%) / 32K 1,975 (+30.1%) / 64K 1,986 (+32.1%) tok/s`**!
 
 ### Mistral Flash 422B `pearce-165g` Wave 4 (v2.12.0, `bf947001`)
 
