@@ -23,7 +23,8 @@ models:
     kv-cache-dtype: i8
     prefix-cache-mib: 20480
     prefix-cache-ttl: 0
-    max-num-batched-tokens: 8192
+    max-num-batched-tokens: 4096
+    checkpoint-policy: tip-only
     tp-wire: exact
     weight-prefetch: "off"
     num-speculative-tokens: 9

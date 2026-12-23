@@ -1,8 +1,19 @@
 # Radiance TP4 Lab — Optimization Queue (`docs/OPTIMIZATION_QUEUE.md`)
 
-As of **2026-12-23 4:00 a.m. CST**. Base repo: `Pearcenator/RadianceTP4-Lab` (upstream **Radiance `v2.12.1`**, `60883f88`, ABI `52`; no `v2.12.2` tag yet). Hardware: **4× AMD Radeon AI PRO R9700 (`gfx1201`, 128 GiB VRAM, 256 GiB RAM, 210 W / -70 mV, stock 1258/1259 MHz MCLK, `tp-wire: exact`)**.
+As of **2026-12-23 5:17 a.m. CST**. Base repo: `Pearcenator/RadianceTP4-Lab` (upstream **Radiance `v2.12.1`**, `60883f88`, ABI `52`; no `v2.12.2` tag yet). Hardware: **4× AMD Radeon AI PRO R9700 (`gfx1201`, 128 GiB VRAM, 256 GiB RAM, 210 W / -70 mV, stock 1258/1259 MHz MCLK, `tp-wire: exact`, PCIe 4.0 x16 root ports)**.
 
 Spine playbook: [`docs/PEARCE_MODEL_OPTIMIZATION_RUNBOOK.md`](PEARCE_MODEL_OPTIMIZATION_RUNBOOK.md).
+
+---
+
+## Neon Overnight Waves 3 & 4 (Fleet Sweep + `--passes 20` Lock-In) — **DONE Dec 23 (5:17 a.m. CST)**
+- **Qwen 4 35B OpenCast (`4K/48G/tip-only`, `moe_iqr`):** `434.9 tok/s` (`--passes 20`, `470.4` 5-pass), `p99 12.0 ms`, `16K PF 11,387`, `64K PF 11,196`. *(Kept existing live `radiance-qwen4-prod` intact; staged build ready in `/srv/radiance-flash/tp4-main-v2121-post/build` for morning approval.)*
+- **Mistral Nano 95B (`--passes 5`):** `329.9 tok/s` (`+2.5%`), **`p99 8.6 ms`**, `16K PF 13,422`, `12.74 GiB/card` KV.
+- **Qwen 3.8 Flash Next (`4K/n9/tip-only`):** `322.2 tok/s` (`--passes 20`, `343.2` 5-pass), `p99 15.0 ms`, `16K PF 8,512`, `64K PF 8,482`, `10.61 GiB/card` KV. Updated `configs/tp4-qwen38-flash-next.yaml`.
+- **Muse Glimmer 1.5 TP4 (`bf16` KV, `#1675`):** Default `couple_d15` **`262.3 tok/s`** (`--passes 20`, `p99 21.6 ms`, `16K PF 5,456`, tool/SVG pass) beats opt-in `RADIANCE_MUSE_DRAFT_TREE=1` (`256.9 tok/s`, `p99 25.2 ms`, `16K PF 5,516`; tree still wins `c=2/4/8`). `FUNC_JSON` truncated in `</think>` at `max_tokens=256`.
+- **ERNIE 5.5 Flash (`prefill-staging: "off"`, `--passes 5`):** **`154.2 tok/s` (`+6.9%`)**, **`16K PF 2,598 (+17.4%)`**. Updated `configs/tp4-ernie55-flash.yaml`.
+- **Hy4 Flash (`--passes 5`, no CAST vector):** `188.3 tok/s`, `p99 16.4 ms`, `16K PF 5,281`.
+- **DeepSeek V4.1 V2 TP4 (`prefill-staging: "off"`, `--passes 20`):** **`121.2 tok/s`**, `p99 26.6 ms`, **`8K PF 5,311`**, **`16K PF 6,467`**, **`32K PF 7,070`**, **`64K PF 7,441.0 (+16.2%)`**, **`9.51 GiB/card` KV (`14.2` full 400K ctx)**.
 
 ---
 

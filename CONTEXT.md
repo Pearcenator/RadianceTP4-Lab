@@ -1,6 +1,6 @@
 # Radiance TP4 Lab — Continuity (`CONTEXT.md`)
 
-As of **2026-12-23 4:00 a.m. CST**. Repo: `/Users/stephanpearce/GitPearce/Radiance`, branch `main` (upstream **Radiance `v2.12.1`**, `60883f88`, ABI `52`; no `v2.12.2` tag yet).
+As of **2026-12-23 5:17 a.m. CST**. Repo: `/Users/stephanpearce/GitPearce/Radiance`, branch `main` (upstream **Radiance `v2.12.1`**, `60883f88`, ABI `52`; no `v2.12.2` tag yet). `radiance-qwen4-prod` live on `11437` (`tp4-main-v2121`), Unraid hold cleared, `572G` free on `aibuild`. Staged winning overnight build (`PR #50` + `PR #51` + Wave 3/4 `--passes 20` lock-ins) ready in `/srv/radiance-flash/tp4-main-v2121-post/build`.
 
 ## Campaign
 

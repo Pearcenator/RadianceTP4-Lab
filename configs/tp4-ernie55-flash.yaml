@@ -29,6 +29,7 @@ models:
     max-num-batched-tokens: 8192
     checkpoint-interval: 2048
     prefill-span: 4
+    prefill-staging: "off"
     prefill-span-min: 0
     prefill-span-first: "on"
     busy-prefill-chunk: 1088
