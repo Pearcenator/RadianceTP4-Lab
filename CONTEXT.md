@@ -1,6 +1,6 @@
 # Radiance TP4 Lab — Continuity (`CONTEXT.md`)
 
-As of **2026-12-22 7:28 p.m. CST**. Repo: `/Users/stephanpearce/GitPearce/Radiance`, branch `main` (upstream **Radiance `v2.12.1`**, `60883f88`, ABI `52`).
+As of **2026-12-22 8:49 p.m. CST**. Repo: `/Users/stephanpearce/GitPearce/Radiance`, branch `main` (upstream **Radiance `v2.12.1`**, `60883f88`, ABI `52`).
 
 ## Campaign
 
@@ -18,12 +18,18 @@ As of **2026-12-22 7:28 p.m. CST**. Repo: `/Users/stephanpearce/GitPearce/Radian
     - Glimmer `bf16` KV (`couple_d15`): **`270.8 tok/s`** (`+3.8%` vs `i8`, `p99 21.6 ms`, `16K PF 5,473`); `d7` wins `c=2/4` (`359.3 / 561.6`), `d3` wins `c=8` (`724.2`). `o.repl_layers=true` **NO-GO** (`-3.0 ms/step`, default kept `false`, opt-in `RADIANCE_DF2_REPL=1`); `KW=8` `ngrp=26` + `g256` DFlash2 multi-ops + `16 MiB` prefetch passed **`r4d_selftest`** 100% (`ngrp=9, 26`) and `211/211` unit tests.
     - DS4.1 V2 TP2 `128 GiB` cgroup: `pagecache` (`34 s`) `59.4 tok/s` / **`3,127 / 3,569 / 3,629`** PF vs `odirect` (`32 s`) `59.7 tok/s` / `2,180 / 2,469 / 2,516` PF (`-31%`). Keep `O_DIRECT` off by default.
     - Mistral Flash TP2 `192 GiB` **`RADIANCE_PREFILL_STAGER=0`**: KV cache **`2.8×`** (`2.42 -> 6.78 GiB/card`), decode `49.4 -> 49.9 tok/s`, cold prefill **`+30%` to `+66%`** (`1,498 -> 1,952` 16K, `1,504 -> 1,986` 64K).
-- **In flight — Dec 22, 7:28 p.m. CST:**
-  - No running jobs on `aibuild`; all 4 GPUs idle (`57 MiB`/card).
-  - Next in [`docs/OPTIMIZATION_QUEUE.md`](docs/OPTIMIZATION_QUEUE.md): Glimmer G0 `reasoning_strength` sweep, Glimmer G2 (`dyn8-i8` vs **`keptn/muse-glimmer-1.5-30b-ktq` `h709` `31.33 GiB`**), ML5 TP4 `16K` chunk + `tip-only` test, rebuild `opencast.so` against `v2.12.1`'s `abi/` fingerprint (`ac67f1455a609478`), restart `radiance-qwen4-prod`, remove Unraid `/tmp/pearcegpt-successor-health.hold`.
-- **Blocked / operator-gated:**
-  - Create `Pearcenator/radiance` fork on Codeberg and sign in so `a81fd07c` (`Radiance-pr-colf`, `tcq_order=1` + `tcq_colf=1` guard) can be pushed upstream.
-  - Locate `RadianceOpenCast` plugin source so `opencast.so` can be rebuilt for `v2.12.1`.
+  - **Completed Wave G2 Glimmer 1.5 shootout + cleared all 3 blockers (`v2.12.1`, Dec 22 8:00–8:49 p.m. CST):**
+    - **Codeberg PR #1668 opened** (`vick2djax/radiance` via `aibuild` token): `libquant: refuse tcq_order=1 with tcq_colf=1` (`https://codeberg.org/StillDeadcode/radiance/pulls/1668`).
+    - **`opencast 4.1.0` rebuilt cleanly against `v2.12.1`** from `/srv/radiance-flash/ocast-v58b-test/RadianceOpenCast` (`ocast_plugin_test` passed; `rad-info --plugins` verified clean load).
+    - **HF `.rad` file renamed atomically** (`47bfe682`) to `nemochonk-flash-422b-pruned-iq3r-gptq.rad` inside `Pearcenator/NemoChonk-Flash-422B-Pruned-IQ3R-GPTQ-RAD` (zero re-upload, `README.md` updated).
+    - **ML5 TP4 `16K` chunk prefill check:** `4,544.1 tok/s` at 64K (`+10.1%` vs Gostar's `4,129`); `2K–32K` trailed `4K` preset (`6.66 GiB/card` arena cut experts), so `4K` stays default.
+    - **Glimmer 1.5 Wave G2 (`bf16` KV, `d15`, `tp-wire: exact`, `--passes 5`):** Stock `IQ8R` won speed on **TP4** (`270.8` vs `dyn8-i8` `252.1` vs `KTQ h750-iq8r` `230.7 tok/s`) and **TP2** (`167.7` vs `h750-iq8r` `155.3` vs `dyn8-i8` `153.6 tok/s`, `16K PF 3,957` vs `3,186` vs `3,815`). `h750-iq8r` `c=8` TP4 dropped to `408.3` (`int8_verify` auto-off > `5.10 bpw`). `draft-verify: block` **NO-GO** (`227.1 tok/s`). **`RADIANCE_MUSE_DRAFT_TREE=1` jumped `h750-iq8r` TP4 `+6.2%` (`230.7 -> 245.1 tok/s`)**, making `draft_tree` on stock `IQ8R` the top Wave G3 target.
+- **In flight — Dec 22, 8:49 p.m. CST:**
+  - No running jobs on `aibuild`; all 4 GPUs idle. `radiance-ktq` Glimmer plugins built from source against `v2.12.1` SDK at `/srv/radiance-flash/oot-plugins/ktq-2.12.1-src/radiance_home`.
+  - Next in [`docs/OPTIMIZATION_QUEUE.md`](docs/OPTIMIZATION_QUEUE.md): Glimmer G3 (**`draft_tree` (`o.tree` / `tree_pays`) on stock `IQ8R`**, `gemm_i8a8_gated` `g256`, NoPE full-attn kernel), Glimmer G0 `reasoning_strength` sweep, restart `radiance-qwen4-prod` onto `v2.12.1` (now with verified `opencast 4.1.0`) + config sweep + clear Unraid `/tmp/pearcegpt-successor-health.hold`, optional `kld-record` / `RADIANCE_ML5_MTP_QTEMP`, DS4.1 Pelican V1 vs V2 max A/B.
+- **Open operator choice:**
+  - Whether to redirect or keep the older public `NemoChonk-Flash-422B-IQ3R-RAD` HF repo.
+  - Note: `RadianceOpenCast` on `aibuild` (`/srv/radiance-flash/ocast-v58b-test/RadianceOpenCast`) still has uncommitted local chain/opt changes (`M src/exports.cpp`, `M src/opencast_hip.hip`); do not overwrite or pull over it.
 - **Guardrails:** 210 W / -70 mV, stock 1258/1259 MHz MCLK, `tp-wire: exact`, `--ulimit memlock=-1`, drain VRAM `< 2 GiB`/card between swaps, native Antigravity harness only, never push `.github/workflows/*.yml`, keep `control_vector_ok` local, never print secrets, never overwrite `tp4-main-v2110`/`tp4-main-v2120`, never `grep -rn` `/srv/radiance-flash/`.
 - **GitHub push note:** `osxkeychain` defaults to `vick2djax`; push to `github` using `-c credential.helper= -c credential.helper='!gh auth git-credential'` (active `gh` account is `Pearcenator`).
 

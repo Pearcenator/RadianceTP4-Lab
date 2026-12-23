@@ -45,6 +45,13 @@ All 8 active production models (plus Hemmingway 1.5 retained from v2.11.0) were 
 - **`PrefillStager` ON vs OFF A/B (Mistral Flash 422B Pruned `IQ3R` GPTQ, TP2 `192 GiB`, `RADIANCE_PREFILL_STAGER=0`):**
   - Stager ON (`4.36 GiB` ring): `49.4 tok/s` (`p99 93.0 ms`), `2.42 GiB` KV/card (`1.8` sessions), PF `2K 623 / 8K 1,190 / 16K 1,498 / 32K 1,517 / 64K 1,504 tok/s`.
   - **Stager OFF:** **`49.9 tok/s`** (`p99 91.4 ms`), **`6.78 GiB` KV/card (`5.7` sessions, `2.8×`)**, PF **`2K 1,032 (+65.7%) / 8K 1,701 (+43.0%) / 16K 1,952 (+30.3%) / 32K 1,975 (+30.1%) / 64K 1,986 (+32.1%) tok/s`**!
+- **Mistral Flash 422B TP4 `16K` chunk prefill comparison (matching Gostar's `16384` chunk, `max_num_seqs: 2`, `tip-only`, `RADIANCE_PREFILL_STAGER=0`, `host-pool-mib: 90112`):**
+  - PF `2K 3,261.0 / 8K 4,277.7 / 16K 4,318.0 / 32K 4,440.7 / 64K 4,544.1 tok/s` (`+10.1%` over Gostar's `4,129 tok/s` at 64K). `2K–32K` trailed our `4K` preset (`3,514 / 4,342 / 4,610 / 4,598 / 4,523`) because the `16K` arena took `6.66 GiB/card` from experts, so `4K` stays default.
+- **Muse Glimmer 1.5 30B Wave G2 shootout (`v2.12.1`, `bf16` KV, `d15`, `tp-wire: exact`, `--passes 5`):**
+  - `draft-verify: block` on TP4 stock `IQ8R` (`tp4-main-v2121-g1`): **NO-GO** (`227.1 tok/s`, `p99 23.9 ms`, `TTFT 89 ms`, `-14.7%` vs `traversal` `266.3 tok/s`).
+  - **TP4 (`4× R9700`):** Stock `IQ8R` (`34.04 GiB`) **`270.8 tok/s`** (`p99 21.6 ms`, `TTFT 84 ms`, `16K/64K` PF `5,473 / 5,136`) > `eniga` `dyn8-i8` (`36.29 GiB`) `252.1 tok/s` (`p99 22.5 ms`, `16K/64K` PF `5,376 / 5,002`) > `keptn` KTQ Rev 2.1 `h750-iq8r` (`32.50 GiB`, `+0.00080` wt2 KLD) `230.7 tok/s` (`p99 26.6 ms`, `TTFT 101 ms`, `16K/64K` PF `5,245 / 4,952`; `c=1..8`: `192.7 / 292.4 / 385.7 / 408.3` — `c=8` dropped `-40%` vs stock because `int8_verify` auto-disables above `5.10 bpw`).
+  - **DFlash2 tree (`RADIANCE_MUSE_DRAFT_TREE=1`) on `h750-iq8r` TP4:** **`245.1 tok/s`** (`p99 26.1 ms`, **`+6.2%`** over coupled chain `230.7 tok/s`) — top Wave G3 target for stock `IQ8R`.
+  - **TP2 (`2× R9700`):** Stock `IQ8R` **`167.7 tok/s`** (`p99 36.0 ms`, `TTFT 108 ms`, PF `2K 3,674 / 8K 3,920 / 16K 3,957 / 32K 3,882 / 64K 3,676`) > `keptn` `h750-iq8r` `155.3 tok/s` (`p99 36.7 ms`, `TTFT 139 ms`, PF `3,006 / 3,182 / 3,186 / 3,139 / 3,008`) > `eniga` `dyn8-i8` `153.6 tok/s` (`p99 36.8 ms`, `TTFT 115 ms`, PF `3,528 / 3,789 / 3,815 / 3,741 / 3,548`). `2× TP2` on stock `IQ8R` yields `~335 tok/s` aggregate.
 
 ### Mistral Flash 422B `pearce-165g` Wave 4 (v2.12.0, `bf947001`)
 
