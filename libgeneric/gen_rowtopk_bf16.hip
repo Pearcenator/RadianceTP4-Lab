@@ -887,11 +887,50 @@ extern "C" int gen_rad_rowtopk_merge(const RadArgs* a, RadStream s) {
  * compares give no total order with one present. */
 #define GEN_TOPK_F32_CH 1024   // columns a stage-1 chunk: 4 KB, eight float4 loads a lane
 
-__device__ __forceinline__ unsigned long long tk_key_f32z(float v, unsigned idx) {
+// Order-preserving 32-bit image of one f32 (-0 orders as +0, as a float compare sees it): the
+// high 32 bits of the tk_key_f32z_o key for every one of the 2^32 bit patterns, so a load's
+// largest image can be compared against a key threshold before any key is built.
+__device__ __forceinline__ uint32_t tk_ord32(float v) {
   unsigned u = __float_as_uint(v);
-  if ((u << 1) == 0u) u = 0u;                       // -0 orders as +0, as a float compare sees it
+  if ((u << 1) == 0u) u = 0u;
   u = (u & 0x80000000u) ? ~u : (u | 0x80000000u);
-  return ((unsigned long long)u << 32) | (unsigned)(0xFFFFFFFFu - idx);
+  return u;
+}
+
+__device__ __forceinline__ unsigned long long tk_key_f32z_o(uint32_t ord, unsigned idx) {
+  return ((unsigned long long)ord << 32) | (unsigned)(0xFFFFFFFFu - idx);
+}
+
+__device__ __forceinline__ unsigned long long tk_key_f32z(float v, unsigned idx) {
+  return tk_key_f32z_o(tk_ord32(v), idx);
+}
+
+// Exact wave-wide lower bound on the PT-th largest ord32 seen so far in the chunk (PT <= 32).
+template <int PT>
+__device__ __forceinline__ uint32_t tk_wave_floor32(uint32_t top32) {
+  uint32_t m = top32;
+#pragma unroll
+  for (int d = 1; d < PT; d <<= 1)
+    m = tk_min_u32(m, (uint32_t)__shfl_xor((int)m, d, 32));
+#pragma unroll
+  for (int d = PT; d < GEN_TOPK_WAVE; d <<= 1)
+    m = tk_max_u32(m, (uint32_t)__shfl_xor((int)m, d, 32));
+  return m;
+}
+
+// One float4 against the wave's threshold: skip whole when the max image cannot beat it.
+template <int PT>
+__device__ __forceinline__ void tk_insert_vec4_f32(
+    unsigned long long* t, const float4& p, unsigned base, uint32_t thr) {
+  const uint32_t o0 = tk_ord32(p.x);
+  const uint32_t o1 = tk_ord32(p.y);
+  const uint32_t o2 = tk_ord32(p.z);
+  const uint32_t o3 = tk_ord32(p.w);
+  if (tk_max_u32(tk_max_u32(o0, o1), tk_max_u32(o2, o3)) < thr) return;
+  if (o0 >= thr) tk_insert<PT>(t, tk_key_f32z_o(o0, base));
+  if (o1 >= thr) tk_insert<PT>(t, tk_key_f32z_o(o1, base + 1));
+  if (o2 >= thr) tk_insert<PT>(t, tk_key_f32z_o(o2, base + 2));
+  if (o3 >= thr) tk_insert<PT>(t, tk_key_f32z_o(o3, base + 3));
 }
 
 // Single-sequence Markov proposal top-8. The key, scratch, id,
@@ -1009,34 +1048,36 @@ __global__ __launch_bounds__(GEN_TOPK_WAVE * GEN_TOPK_WPB) void gen_rowtopk_f32_
   if (h > c1) h = c1;
   const int nv = (c1 - h) >> 2;
   const int tail = h + 4 * nv;
-  for (int i = c0 + lane; i < h; i += GEN_TOPK_WAVE)
-    tk_insert<PT>(t, tk_key_f32z(row[i], (unsigned)i));
+  uint32_t wave_floor = 0u;   // lower bound on the wave's PT-th largest ord32 so far
+  for (int i = c0 + lane; i < h; i += GEN_TOPK_WAVE) {
+    const uint32_t o = tk_ord32(row[i]);
+    if (o >= (uint32_t)(t[PT - 1] >> 32)) tk_insert<PT>(t, tk_key_f32z_o(o, (unsigned)i));
+  }
   const float4* const rv = (const float4*)(row + h);
   const int step = GEN_TOPK_WAVE * GEN_TOPK_UNROLL;
-  int v = lane;
-  for (; v + step - GEN_TOPK_WAVE < nv; v += step) {
+  int vb = 0;
+  /* Uniform trip count: tk_wave_floor32 shuffles across the whole wave, so every lane must enter
+   * each unrolled iteration together. */
+  for (; vb + step <= nv; vb += step) {
+    const int v = vb + lane;
     float4 p[GEN_TOPK_UNROLL];
 #pragma unroll
     for (int u = 0; u < GEN_TOPK_UNROLL; u++) p[u] = rv[v + u * GEN_TOPK_WAVE];
 #pragma unroll
-    for (int u = 0; u < GEN_TOPK_UNROLL; u++) {
-      const unsigned base = (unsigned)(h + 4 * (v + u * GEN_TOPK_WAVE));
-      tk_insert<PT>(t, tk_key_f32z(p[u].x, base));
-      tk_insert<PT>(t, tk_key_f32z(p[u].y, base + 1));
-      tk_insert<PT>(t, tk_key_f32z(p[u].z, base + 2));
-      tk_insert<PT>(t, tk_key_f32z(p[u].w, base + 3));
-    }
+    for (int u = 0; u < GEN_TOPK_UNROLL; u++)
+      tk_insert_vec4_f32<PT>(t, p[u], (unsigned)(h + 4 * (v + u * GEN_TOPK_WAVE)),
+                             tk_max_u32(wave_floor, (uint32_t)(t[PT - 1] >> 32)));
+    wave_floor = tk_wave_floor32<PT>((uint32_t)(t[0] >> 32));
   }
-  for (; v < nv; v += GEN_TOPK_WAVE) {
-    const float4 p = rv[v];
-    const unsigned base = (unsigned)(h + 4 * v);
-    tk_insert<PT>(t, tk_key_f32z(p.x, base));
-    tk_insert<PT>(t, tk_key_f32z(p.y, base + 1));
-    tk_insert<PT>(t, tk_key_f32z(p.z, base + 2));
-    tk_insert<PT>(t, tk_key_f32z(p.w, base + 3));
+  for (int v = vb + lane; v < nv; v += GEN_TOPK_WAVE) {
+    tk_insert_vec4_f32<PT>(t, rv[v], (unsigned)(h + 4 * v),
+                           tk_max_u32(wave_floor, (uint32_t)(t[PT - 1] >> 32)));
   }
-  for (int i = tail + lane; i < c1; i += GEN_TOPK_WAVE)
-    tk_insert<PT>(t, tk_key_f32z(row[i], (unsigned)i));
+  for (int i = tail + lane; i < c1; i += GEN_TOPK_WAVE) {
+    const uint32_t o = tk_ord32(row[i]);
+    if (o >= tk_max_u32(wave_floor, (uint32_t)(t[PT - 1] >> 32)))
+      tk_insert<PT>(t, tk_key_f32z_o(o, (unsigned)i));
+  }
 
   unsigned long long* const out = P + ((size_t)m * NCH + c) * R;
   unsigned long long win = 0ull;

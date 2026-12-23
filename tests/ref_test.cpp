@@ -15225,6 +15225,35 @@ TEST(row_topk_merge_equals_a_top_r_over_the_unsharded_row) {
     CHECK(std::isinf(vh.at(0)) && vh.at(0) < 0);
 }
 
+/* The f32 head's live shape: a row wider than one 1024-column stage-1 chunk at R = 32, so the
+ * chunked scan, the partial plane and stage 2 all run at their real depth. */
+TEST(row_topk_f32_wide_row_keeps_the_exact_top_r) {
+    const int64_t N = 1056, R = 32, off = 32320;
+    std::vector<float> row((size_t)N, 0.0f);
+    row[40] = 5.0f;
+    row[1000] = 5.0f;
+    for (int j = 0; j < 30; ++j) row[1024 + j] = 4.0f - 0.0625f * (float)j;
+    T x(RAD_F32, {1, N}); x.f(row);
+    T idx(RAD_I32, {1, R}), val(RAD_F32, {1, R}), pr(RAD_F32, {1, 2 * R});
+    CHECK_OK(run("row_topk", A().t(x).t(idx).t(val).t(pr).i("M", 1).i("N", N).i("R", R)
+                 .i("vocab_off", off).s("dtype", "f32")));
+    CHECK_EQ(idx.iat(0), 40 + off);
+    CHECK_EQ(idx.iat(1), 1000 + off);
+    CHECK_EQ(val.at(0), 5.0f);
+    CHECK_EQ(val.at(1), 5.0f);
+    for (int j = 0; j < 30; ++j) {
+        CHECK_EQ(idx.iat(2 + j), (int64_t)(1024 + j) + off);
+        CHECK_EQ(val.at(2 + j), 4.0f - 0.0625f * (float)j);
+    }
+    const float* const q = (const float*)pr.t.data;
+    for (int r = 0; r < R; ++r) {
+        int32_t id;
+        std::memcpy(&id, q + 2 * r, sizeof(id));
+        CHECK_EQ((int64_t)id, idx.iat(r));
+        CHECK_EQ(q[2 * r + 1], val.at(r));
+    }
+}
+
 /* logit_rerank rescores each candidate with the exact head row, sorts descending with ties to the
  * lower id, and turns an id outside this rank's slice into a pad that sorts last. */
 TEST(logit_rerank_rescores_sorts_and_pads) {

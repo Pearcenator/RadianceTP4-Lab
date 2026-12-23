@@ -43758,10 +43758,11 @@ static void device_phase(const Plugin& pl) {
                                  (int64_t)17 })
             logits_cols_check(pl, M, 2051);
         logits_cols_check(pl, 6, 19360);
-        for (const int64_t M : { (int64_t)1, (int64_t)2, (int64_t)6, (int64_t)8, (int64_t)9,
-                                 (int64_t)17 })
+        for (const int64_t M : { (int64_t)1, (int64_t)2, (int64_t)3, (int64_t)4, (int64_t)5,
+                                 (int64_t)6, (int64_t)8, (int64_t)9, (int64_t)17 })
             logits_cols_check(pl, M, 2051, 0, 5120);
         logits_cols_check(pl, 8, 19360, 0, 5120);
+        logits_cols_check(pl, 5, 2048, 0, 5120);
         for (const int64_t M : { (int64_t)1, (int64_t)2, (int64_t)6, (int64_t)8, (int64_t)9,
                                  (int64_t)17 })
             logits_cols_check(pl, M, 2051, 0, 256);

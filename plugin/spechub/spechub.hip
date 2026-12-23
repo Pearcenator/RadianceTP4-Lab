@@ -590,7 +590,7 @@ __device__ void dflash_couple_body(
     __shared__ float   lv[8], slot_v[8];
     __shared__ int     sn;
     __shared__ float   stop;
-    __shared__ double  w[8], wq[8], ssum;
+    __shared__ double  w[8], wq[8];
     __shared__ RadMtpCoupleState sst;
     const int64_t s   = blockIdx.x;
     const int     tid = threadIdx.x;
@@ -710,13 +710,13 @@ __device__ void dflash_couple_body(
         __syncthreads();
         if (tid < 8 && tid < sn) w[tid] = ::exp((double)lv[tid] - stop);
         __syncthreads();
-        if (tid == 0 && sn > 0) {
-            double sum = 0;
+        /* Every live lane sums the same weights in the same order, so its FP64 total is the
+         * host's bit for bit and no barrier hands a serial sum back to the workgroup. */
+        if (tid < 8 && tid < sn) {
+            double sum = 0.0;
             for (int i = 0; i < sn; ++i) sum += w[i];
-            ssum = sum;
+            wq[tid] = w[tid] / sum;
         }
-        __syncthreads();
-        if (tid < 8 && tid < sn) wq[tid] = w[tid] / ssum;
         __syncthreads();
         /* The state is built in LDS: a private struct indexed by a runtime count lives in scratch,
          * and every access to it is a memory round trip. */

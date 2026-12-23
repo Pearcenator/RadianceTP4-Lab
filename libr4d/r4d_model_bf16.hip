@@ -606,6 +606,82 @@ __global__ __launch_bounds__(kThreads) void logits_gemm_cols_k_kernel(
     }
 }
 
+template <uint32_t NR, uint32_t KI, uint32_t K, uint32_t C>
+__device__ __forceinline__ void logits_cols_smallm_q(
+    const uint16_t* __restrict__ a, const uint16_t* __restrict__ w, uint32_t q, uint32_t lane,
+    uint32_t j0, uint32_t N, uint32_t a_ld, float (&v)[C][NR]) {
+    const uint32_t k0 = (q * kWave + lane) * kLgVec;
+    uint4 wv[C][KI];
+#pragma unroll
+    for (uint32_t x = 0; x < C; ++x) {
+        const uint16_t* wr = w + (size_t)(j0 + x < N ? j0 + x : N - 1) * K + k0;
+#pragma unroll
+        for (uint32_t t = 0; t < KI; ++t) wv[x][t] = *(const uint4*)(wr + t * kLgSpan);
+    }
+#pragma unroll
+    for (uint32_t i = 0; i < NR; ++i) {
+        const uint16_t* ar = a + (size_t)i * a_ld + k0;
+        float af[KI * kLgVec];
+#pragma unroll
+        for (uint32_t t = 0; t < KI; ++t) {
+            const uint4 av = *(const uint4*)(ar + t * kLgSpan);
+            const uint32_t aw[4] = { av.x, av.y, av.z, av.w };
+#pragma unroll
+            for (uint32_t p = 0; p < kLgVec; ++p)
+                af[t * kLgVec + p] = bf16_to_f32((uint16_t)(aw[p / 2] >> (16 * (p & 1))));
+        }
+#pragma unroll
+        for (uint32_t x = 0; x < C; ++x) {
+            float acc = 0.0f;
+#pragma unroll
+            for (uint32_t t = 0; t < KI; ++t) {
+                const uint32_t ww[4] = { wv[x][t].x, wv[x][t].y, wv[x][t].z, wv[x][t].w };
+                float wf[kLgVec];
+#pragma unroll
+                for (uint32_t p = 0; p < kLgVec; ++p)
+                    wf[p] = bf16_to_f32((uint16_t)(ww[p / 2] >> (16 * (p & 1))));
+                float s = 0.0f;
+#pragma unroll
+                for (uint32_t p = 0; p < kLgVec; ++p)
+                    s += af[t * kLgVec + p] * wf[p];
+                acc += s;
+            }
+            v[x][i] += r4d_wave_sum(acc);
+        }
+    }
+}
+
+template <uint32_t NR, uint32_t K>
+__global__ __launch_bounds__(kThreads) void logits_gemm_cols_smallm_kernel(
+    const uint16_t* __restrict__ a, const uint16_t* __restrict__ w, float* __restrict__ c,
+    uint32_t N, uint32_t a_ld, uint32_t c_ld) {
+    static_assert(K % (kWave * kLgVec) == 0, "a wave's 32 lanes must hold the same chunk count");
+    static_assert(NR >= 1 && NR <= kLgRows, "the templated row count stays within an 8-row chunk");
+    constexpr uint32_t C = kLgCols, KLO = K / kLgSpan, QB = (K % kLgSpan) / (kWave * kLgVec);
+    const uint32_t lane = threadIdx.x & (kWave - 1), wave = threadIdx.x / kWave;
+    const uint32_t j0 = (blockIdx.x * kWaves + wave) * C;
+    if (j0 >= N) return;
+    float v[C][NR];
+#pragma unroll
+    for (uint32_t x = 0; x < C; ++x)
+#pragma unroll
+        for (uint32_t i = 0; i < NR; ++i) v[x][i] = 0.0f;
+#pragma unroll 1
+    for (uint32_t q = 0; q < QB; ++q)
+        logits_cols_smallm_q<NR, KLO + 1, K, C>(a, w, q, lane, j0, N, a_ld, v);
+#pragma unroll 1
+    for (uint32_t q = QB; q < kWaves; ++q)
+        logits_cols_smallm_q<NR, KLO, K, C>(a, w, q, lane, j0, N, a_ld, v);
+#pragma unroll
+    for (uint32_t x = 0; x < C; ++x) {
+        float out = 0.0f;
+#pragma unroll
+        for (uint32_t i = 0; i < NR; ++i)
+            if (i == lane) out = v[x][i];
+        if (lane < NR && j0 + x < N) c[(size_t)lane * c_ld + j0 + x] = out;
+    }
+}
+
 }  // namespace
 
 //   a  [M][K]       bf16, `a_ld` elements a row (0 = K)
@@ -693,6 +769,20 @@ static int logits_gemm_bf16_cols_emit(long a, long w, long c, int M, int K, int 
         hipLaunchKernelGGL(logits_gemm_cols_kernel, grid, dim3(kThreads), 0, (hipStream_t)stream,
                            (const uint16_t*)a, (const uint16_t*)w, (float*)c, (uint32_t)M,
                            (uint32_t)N, (uint32_t)a_ld, (uint32_t)c_ld);
+    } else if (K == 5120 && M <= 6) {
+#define LG_SMALLM(R)                                                                              \
+    hipLaunchKernelGGL((logits_gemm_cols_smallm_kernel<R, 5120>), grid, dim3(kThreads), 0,         \
+                       (hipStream_t)stream, (const uint16_t*)a, (const uint16_t*)w, (float*)c,     \
+                       (uint32_t)N, (uint32_t)a_ld, (uint32_t)c_ld);
+        switch (M) {
+        case 1: LG_SMALLM(1); break;
+        case 2: LG_SMALLM(2); break;
+        case 3: LG_SMALLM(3); break;
+        case 4: LG_SMALLM(4); break;
+        case 5: LG_SMALLM(5); break;
+        default: LG_SMALLM(6); break;
+        }
+#undef LG_SMALLM
     } else if (K == 5120) {
         hipLaunchKernelGGL((logits_gemm_cols_k_kernel<5120, kLgCols, kLgCols, kLgRows / 2, kLgCols,
                                                        kLgRows>),

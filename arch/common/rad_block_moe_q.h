@@ -2850,6 +2850,16 @@ inline void MoeQ::pass(RadCtx* c_, int64_t T, int64_t r0, int64_t rows, bool own
 
     if (!ext_in) nq_h.step(c_, T, r0, rows);
 
+    /* The expert input quantisation, when the caller did not write it. When it writes the same
+     * pair the shared arm reads, and `sh_router` issues that arm under the router below, it must
+     * precede the router. A rotated expert's quantiser writes its own pair (the shared arm reads
+     * the trunk's), so it stays at its declared position after the router/scatter. */
+    const bool hq_shared = op_hq && gin_q == w.h.cq() && gin_s == w.h.cs();
+    if (hq_shared)
+        RAD_ISSUE_N(c_, op_hq, rows, brow_slice(w.h.x, r0, rows, g.n_embd),
+                    brow_slice(gin_q, r0, rows, g.n_embd),
+                    brow_slice(gin_s, r0, rows, g.n_embd / gin_g));
+
     /* The shared arm is interleaved with the routed arm on the same queue. It reads the same
      * input and writes nothing the routed arm touches before the gather, so each of its stages
      * (gate + gate_up, quantiser, down) is issued right behind the matching routed stage (its
@@ -2947,7 +2957,7 @@ inline void MoeQ::pass(RadCtx* c_, int64_t T, int64_t r0, int64_t rows, bool own
     /* The rotated quantisation of the input, when the experts are rotated and the caller did not
      * write it. Unrotated, the GEMM reads `h`'s pair. */
     const bool rot = c.expert_rot != 0;
-    if (op_hq)
+    if (op_hq && !hq_shared)
         RAD_ISSUE_N(c_, op_hq, rows, brow_slice(w.h.x, r0, rows, g.n_embd),
                     brow_slice(gin_q, r0, rows, g.n_embd),
                     brow_slice(gin_s, r0, rows, g.n_embd / gin_g));
