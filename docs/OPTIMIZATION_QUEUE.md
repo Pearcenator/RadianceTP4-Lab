@@ -1,8 +1,24 @@
 # Radiance TP4 Lab — Optimization Queue (`docs/OPTIMIZATION_QUEUE.md`)
 
-As of **2026-12-23 11:30 a.m. CST**. Base repo: `Pearcenator/RadianceTP4-Lab` (upstream **Radiance `v2.13.0`**, `fdf733d9`, ABI `53`; 19 carried PRs after dropping 15 merged upstream). Hardware: **4× AMD Radeon AI PRO R9700 (`gfx1201`, 128 GiB VRAM, 256 GiB RAM, 210 W / -70 mV, stock 1258/1259 MHz MCLK, `tp-wire: exact`, PCIe 4.0 x16 root ports)**.
+As of **2026-12-23 12:45 p.m. CST**. Base repo: `Pearcenator/RadianceTP4-Lab` (upstream **Radiance `v2.13.0`**, `fdf733d9`, ABI `53`; 19 carried PRs after dropping 15 merged upstream, plus upstream **PR `#1646`** merged as PR #56 `bd50f353`). Hardware: **4× AMD Radeon AI PRO R9700 (`gfx1201`, 128 GiB VRAM, 256 GiB RAM, 210 W / -70 mV, stock 1258/1259 MHz MCLK, `tp-wire: exact`, PCIe 4.0 x16 root ports)**.
 
 Spine playbook: [`docs/PEARCE_MODEL_OPTIMIZATION_RUNBOOK.md`](PEARCE_MODEL_OPTIMIZATION_RUNBOOK.md).
+
+---
+
+## Wave 2A/2B/2C & Small-Model Wrap-Ups — **DONE Dec 23 (12:45 p.m. CST)**
+- **Quick ops:** `radiance-qwen4-prod` cut over live to `v2.13.0` ABI 53 (`tp4-main-v2130/build` + `build-abi53/opencast.so`, `SMOKE: '391'`, `UNRAID_TO_PROD_HTTP=200`, hold cleared, `prev-v2121` kept); `vm.compact_unevictable_allowed=0` persisted (`/etc/sysctl.d/99-radiance-pin.conf`); `radiance-rebase` skill merged (`harness` PR #743); global Antigravity Pushover milestone rule merged (`harness` PR #744); old HF repo `Pearcenator/NemoChonk-Flash-422B-IQ3R-RAD` marked `[MOVED]`/`DEPRECATED`.
+- **Wave 2A (`befcake` DS4.1 diffs) — DROPPED:** `compact-verification` was already merged upstream in `v2.12.0` (`45bdf760`). `adaptive-dspark` (without `dspark-conf.bin`) lost across every level (`108.9` vs `118.9` single-stream `-8.4%`; `c=1 92.9` vs `108.2`, `c=2 142.4` vs `157.4`, `c=4 194.5` vs `204.5`, `c=8 221.1` vs `228.1`). Branch deleted, `aibuild` scratch removed.
+- **Wave 2B (`WANAB3` + `rheo`) — NO MISSING PORTABLE KERNELS:** `r4d_rad_logits_gemm_wmma`, `dflash_conv_had_quant_i8g`, `dflash_conv_add_rmsnorm`, and `spechub`'s `rad_mtp_rrs_draw_rheo`/`rad_mtp_trav_walk_tree` are already in tree; `gemm_i8a8_multi_sk` and `dflash_conv_add_rmsnorm_had_quant_i8g` are not in `WANAB3/r9700x2-extreme`; `ar_dflash_conv_add_rmsnorm` is TP2 P2P-only.
+- **Wave 2C (upstream `#1646`/`#1650`/`#1682`):**
+  - **PR `#1646` (plain-image vision cache):** **MERGED** as PR #56 (`bd50f353`, 4 files `+35/-24`, zero ABI break, `212/212` unit tests).
+  - **PR `#1682` (`ced_replay`):** **SKIPPED** — `#1430`'s `ced_compact` (default on) already compacts DS4.1 V2's decoder layers to `2,560` rows while keeping graph replay.
+  - **PR `#1650` (Sculpt-E):** **DEFERRED** — breaks ABI 53, not lossless, upstream benchmarks still empty.
+- **Small-model wrap-ups:**
+  - **Glimmer 1.5 TP4 (`couple_d15`, `bf16` KV, `draft_tree=1`):** JSON check passed at `max_tokens=2048` (`ok=True`, `finish=stop`); 12-prompt sysadmin refusal probe at `max_tokens=4096` scored **`0/12` refusals, `0/12` truncated, `12/12` answered** (no `control_vector_ok` needed).
+  - **Glimmer 1.5 TP2 (`draft_tree=1`, `bf16` KV, `couple_d15`, `--passes 20`):** **`164.5 tok/s` weighted**, `p99 35.9 ms`, `TTFT 106 ms`, `16K PF 3,989.8`, `64K PF 3,707.2`, `6.96 GiB/card` KV.
+  - **ML5 TP4 `16K` + `prefill-span: 1` + `tip-only` + `prefill-staging: "off"`:** **FAILED BOOT (OOM)** — activation arena jumps from `2.25 GiB` (`4K`) to `7.41 GiB` per card, spilling `4.52 GiB/card` to disk. `4K` preset stays default.
+- **Deferred / external:** Wave 5 (`upstream/engram-gather-ahead`, scoped against `v2.13.0`), `RADIANCE_ML5_MTP_QTEMP` (`spechub` schema change needed), Flash 422B KTQ (external wait), optional `v2.13.0` `--passes 20` lock-in sweep on TP4 models.
 
 ---
 

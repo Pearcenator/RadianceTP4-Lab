@@ -1,6 +1,6 @@
 # Radiance TP4 Lab — Continuity (`CONTEXT.md`)
 
-As of **2026-12-23 11:30 a.m. CST**. Repo: `/Users/stephanpearce/GitPearce/Radiance`, branch `main` (upstream **Radiance `v2.13.0`**, `fdf733d9`, ABI `53`; **19** carried PRs after dropping 15 merged upstream). `radiance-qwen4-prod` live on `11437` (`tp4-main-v2121`, `HTTP 200`), Unraid hold cleared, `568G` free on `aibuild`. Verified `v2.13.0` build (with `build-abi53/opencast.so`) staged in `/srv/radiance-flash/tp4-main-v2130/build` — see [`docs/merges/2026-12-23-v2.13.0.md`](docs/merges/2026-12-23-v2.13.0.md).
+As of **2026-12-23 12:45 p.m. CST**. Repo: `/Users/stephanpearce/GitPearce/Radiance`, branch `main` (upstream **Radiance `v2.13.0`**, `fdf733d9`, ABI `53`; **19** carried PRs after dropping 15 merged upstream, plus upstream **PR `#1646`** plain-image vision cache merged as PR #56 `bd50f353`). **`radiance-qwen4-prod` is live on `11437` on `v2.13.0` ABI 53** (`tp4-main-v2130/build` + `build-abi53/opencast.so`, `SMOKE: '391'`, `UNRAID_TO_PROD_HTTP=200`, hold cleared, `prev-v2121` rollback kept). `vm.compact_unevictable_allowed=0` persisted on `aibuild` (`/etc/sysctl.d/99-radiance-pin.conf`). `568G` free on `aibuild` (`tp4-main-v2130-w2c` holds the latest `bd50f353` build, `212/212` unit tests). See [`docs/merges/2026-12-23-v2.13.0.md`](docs/merges/2026-12-23-v2.13.0.md).
 
 ## Campaign
 
@@ -32,12 +32,23 @@ As of **2026-12-23 11:30 a.m. CST**. Repo: `/Users/stephanpearce/GitPearce/Radia
     - **Upstream PR sweep caught (`sync_upstream_prs.py`, 10:48 p.m. CST):** `StillDeadcode` **manually merged 13 of 20 carried PRs for the next release** (`#1596`, `#1589`, `#1582`, `#1564`, `#1575`, `#1576`, `#1591`, `#1595`, `#1592`, `#1515`, `#1587`, `#1588`, `#1577`). Declined/deferred (6): `#1581`, `#1430`, `#1537`, `#1561`, `#1493`, `#1590`. Open (2): `#1495` (WIP), `#1668` (new).
     - **DS4.1 V1 vs V2 true-`max` (`100`, `131072` tok) Pelican SVG A/B DONE (10:59 p.m. CST):** V1 (`2.08 bpw`) finished `stop` in `398.4 s` (`44,181` tok, `110.9 tok/s`, `14,194 B`, `20` anims); V2 (`1.83 bpw`) finished `stop` in `777.8 s` (`85,415` tok, `109.8 tok/s`, `18,638 B`, `23` anims). Side-by-side HTML written. `radiance-qwen4-prod` restored live & Unraid hold cleared.
     - **Cleanup + Glimmer TP4 `profile-ops` DONE (11:34 p.m. CST):** Deleted unused `h750-iq8r` & `dyn8-i8` test downloads (`505G -> 574G` free). Profiled Glimmer `IQ8R` TP4: `gemm_nt_q` `55.86%`, `ar_rmsnorm_post_had_quant_i8g` `17.86%`, `gemm_nt_q_multi` `8.32%` (`82.04%` combined); `gated_had_quant_i8g` (`1.61%`) and `attn_paged(full_NoPE)` (`0.62%`) fell well under `3%` so both Wave G3 kernels are skipped. `radiance-qwen4-prod` restored live & Unraid hold cleared.
-- **In flight — Dec 22, 11:34 p.m. CST:**
-  - `radiance-qwen4-prod` is **live and healthy** on `aibuild:11437` (`v2.12.1`, `opencast 4.1.0`, `4K`, `48G`, `tip-only`), Unraid healthy, hold cleared, **`574G` free**.
-  - Active queue is **fully drained**. Only external/optional items remain: rebase onto upstream `v2.12.2` once tagged (absorbs 13 carried PRs), watch for Flash 422B KTQ, decide on old public `NemoChonk-Flash-422B-IQ3R-RAD` HF repo.
-- **Open operator choice:**
-  - Whether to redirect or keep the older public `NemoChonk-Flash-422B-IQ3R-RAD` HF repo.
+- **In flight — Dec 23, 12:45 p.m. CST:**
+  - `radiance-qwen4-prod` is **live and healthy** on `aibuild:11437` (`v2.13.0`, ABI `53`, `opencast 4.1.0`, `4K`, `48G`, `tip-only`, `2.08 GiB` static weights, `19.57 GiB` KV, `SMOKE: '391'`), Unraid `HTTP 200`, hold cleared, `prev-v2121` rollback preserved, `vm.compact_unevictable_allowed=0` persisted, `568G` free.
+  - **Completed Dec 23 afternoon:**
+    - `pearce/harness` PR #743 (`radiance-rebase` skill) and PR #744 (global Antigravity Pushover milestone standard in `runtime/agy/GEMINI.md`) merged.
+    - Old public HF repo `Pearcenator/NemoChonk-Flash-422B-IQ3R-RAD` marked `[MOVED]`/`DEPRECATED` pointing to `NemoChonk-Flash-422B-Pruned-IQ3R-GPTQ-RAD` (commit `18b25338`).
+    - **Wave 2A (DS4.1 `befcake` diffs):** `compact-verification` was already merged upstream in `v2.12.0` (`45bdf760`). `adaptive-dspark` (without `dspark-conf.bin`) lost across every level (`108.9` vs `118.9` single-stream `-8.4%`, `c=1 92.9` vs `108.2`, `c=2 142.4` vs `157.4`, `c=4 194.5` vs `204.5`, `c=8 221.1` vs `228.1`), so Wave 2A was dropped cleanly.
+    - **Wave 2B (`WANAB3` + `rheo`):** Audited — `r4d_rad_logits_gemm_wmma`, `dflash_conv_had_quant_i8g`, `dflash_conv_add_rmsnorm`, and `spechub`'s `rad_mtp_rrs_draw_rheo`/`rad_mtp_trav_walk_tree` are already in tree; `gemm_i8a8_multi_sk` and `dflash_conv_add_rmsnorm_had_quant_i8g` do not exist in `WANAB3/r9700x2-extreme`; `ar_dflash_conv_add_rmsnorm` is TP2 P2P-only.
+    - **Wave 2C (`#1646`/`#1650`/`#1682`):** PR `#1646` (plain-image vision output cache) merged as PR #56 (`bd50f353`, `212/212` unit tests). PR `#1682` (`ced_replay`) skipped — `#1430`'s `ced_compact` already compacts DS4.1 V2's decoder layers to `2,560` rows with graph replay intact. PR `#1650` (Sculpt-E) deferred (breaks ABI 53, not lossless, upstream benchmarks empty).
+    - **Small-model wrap-ups:** Glimmer TP4 `JSON_CHECK` passed at `max_tokens=2048` (`ok=True`, `finish=stop`); 12-prompt sysadmin refusal probe at `max_tokens=4096` scored **`0/12` refusals, `0/12` truncated, `12/12` answered** (no `control_vector_ok` needed). Glimmer TP2 `draft_tree=1` (`bf16` KV, `couple_d15`) `--passes 20` locked in at **`164.5 tok/s` (`p99 35.9 ms`, `TTFT 106 ms`, `16K PF 3,989.8`, `64K PF 3,707.2`, `6.96 GiB/card` KV)**. ML5 TP4 `16K` + `prefill-span: 1` + `tip-only` + `prefill-staging: "off"` failed boot (OOM: `7.41 GiB` arena vs `2.25 GiB` at `4K`, `4.52 GiB/card` spilled), so `4K` stays default.
+  - **Open / deferred items:**
+    - Wave 5 (`upstream/engram-gather-ahead`) scoped against `v2.13.0` (`ctx.h`, `ctx.cpp`, `issue.cpp`, `rowprefetch.h`, `deepseek41.cpp`); not yet extracted onto an upstream PR branch (no public Codeberg push).
+    - `RADIANCE_ML5_MTP_QTEMP` deferred (`spechub` schema change required).
+    - External wait: Flash 422B KTQ.
+    - Check `microPi` daemon selector on Mac if still running an older build.
   - Note: `RadianceOpenCast` on `aibuild` (`/srv/radiance-flash/ocast-v58b-test/RadianceOpenCast`) still has uncommitted local chain/opt changes (`M src/exports.cpp`, `M src/opencast_hip.hip`); do not overwrite or pull over it.
+- **Open operator choice:**
+  - Whether to extract and open the standalone Wave 5 Engram gather-ahead PR (`upstream/engram-gather-ahead`) or run a fresh 5-model `v2.13.0` `--passes 20` lock-in sweep.
 - **Guardrails:** 210 W / -70 mV, stock 1258/1259 MHz MCLK, `tp-wire: exact`, `--ulimit memlock=-1`, drain VRAM `< 2 GiB`/card between swaps, native Antigravity harness only, never push `.github/workflows/*.yml`, keep `control_vector_ok` local, never print secrets, never overwrite `tp4-main-v2110`/`tp4-main-v2120`, never `grep -rn` `/srv/radiance-flash/`.
 - **GitHub push note:** `osxkeychain` defaults to `vick2djax`; push to `github` using `-c credential.helper= -c credential.helper='!gh auth git-credential'` (active `gh` account is `Pearcenator`).
 
