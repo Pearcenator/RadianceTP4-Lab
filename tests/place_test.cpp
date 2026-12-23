@@ -3077,6 +3077,14 @@ struct PrefillRig {
             f.prog.meta.n_layers = layers - 1;
         }
         Config cfg = make_config("expert_tiered", vram_mib, host_mib);
+        if (with_serial_drafter) {
+            /* The head's layer stays in the host pool, as these tests have always assumed: the
+             * planner's draft-expert VRAM priority would otherwise seat its experts before the
+             * trunk's on any budget that fits them. --draft-expert-placement host is the
+             * explicit way to keep that premise whatever the budget. */
+            cfg.draft_expert_placement = "host";
+            cfg.draft_expert_placement_given = true;
+        }
         CHECK_OK(run_plan(f.prog, cfg, &plan));
         REQUIRE(plan.dynamic);
         CHECK_OK(rig.init(f.prog, plan));
@@ -5026,6 +5034,136 @@ TEST(draft_placement_host_refuses_when_the_pool_is_short) {
     Plan p;
     CHECK_EQ(run_plan(f.prog, c, &p), RAD_E_NOMEM);
     CHECK(p.report(f.prog).find("DID NOT FIT") != std::string::npos);
+}
+
+/* The drafter's routed experts run on every draft pass of every decode step, so they take VRAM
+ * slots ahead of the trunk's experts whatever the profile shares say: a container profile carries
+ * no draft-pass counts for them and would rank them cold. */
+TEST(drafter_expert_units_take_vram_before_the_trunk) {
+    Fixture f;
+    build_drafted(f, 2, 1, 4, 1 * MiB);
+
+    /* The trunk's experts are hot in the profile; the drafter layer has no entries at all. */
+    std::vector<RadFileProfile> prof;
+    for (int l = 0; l < 2; ++l)
+        for (int e = 0; e < 4; ++e) prof.push_back(RadFileProfile{ l, e, 0.9f, 0.0f });
+
+    /* A budget that binds: the 12 experts plus the fixed weights do not fit, so the rank order
+     * decides who is resident. */
+    Config c = make_config("expert_tiered", 10, 64);
+
+    Plan p;
+    {
+        PlannerInput in{&f.prog, &c, 0, 1, prof.data(), (int64_t)prof.size()};
+        CHECK_OK(Planner(in).plan(&p));
+    }
+
+    int draft_n = 0, draft_res = 0, trunk_n = 0, trunk_res = 0;
+    int newest_resident = INT32_MIN, coldest_stranded = INT32_MAX;
+    for (const MoveUnit& mu : p.units) {
+        if (mu.expert < 0) continue;
+        if (mu.layer >= 2) {
+            ++draft_n;
+            if (mu.tier == Tier::VRAM) ++draft_res;
+        } else {
+            ++trunk_n;
+            if (mu.tier == Tier::VRAM) {
+                ++trunk_res;
+                newest_resident = std::max(newest_resident, mu.expert);
+            } else {
+                coldest_stranded = std::min(coldest_stranded, mu.expert);
+            }
+        }
+    }
+    CHECK_EQ(draft_n, 4);
+    /* All of the drafter's experts are resident, ahead of any trunk expert. */
+    CHECK_EQ(draft_res, 4);
+    /* The budget still binds on the trunk: it is not simply an all-in-VRAM plan. */
+    CHECK(trunk_res > 0 && trunk_res < trunk_n);
+    /* Expert-major within the trunk: a stranded expert strands every higher index above it, so
+     * the residents are a prefix of the rank order -- the drafter's priority did not scramble
+     * it. */
+    if (coldest_stranded != INT32_MAX) CHECK(newest_resident < coldest_stranded);
+}
+
+/* Rank-invariance: the plan depends only on the model and the profile, never on the rank, so all
+ * TP ranks hold the same resident set (planner.h, MoveUnit). The drafter priority keys on the
+ * model's layer numbering, which every rank declares alike. */
+TEST(drafter_priority_is_rank_invariant) {
+    Fixture f;
+    build_drafted(f, 2, 1, 4, 1 * MiB);
+
+    std::vector<RadFileProfile> prof;
+    for (int l = 0; l < 3; ++l)
+        for (int e = 0; e < 4; ++e) prof.push_back(RadFileProfile{ l, e, 0.5f, 0.0f });
+
+    Config c = make_config("expert_tiered", 10, 64);
+    Plan a, b;
+    {
+        PlannerInput in{&f.prog, &c, 0, 1, prof.data(), (int64_t)prof.size()};
+        CHECK_OK(Planner(in).plan(&a));
+    }
+    {
+        PlannerInput in{&f.prog, &c, 3, 1, prof.data(), (int64_t)prof.size()};
+        CHECK_OK(Planner(in).plan(&b));
+    }
+    CHECK_EQ(digest(f.prog, a), digest(f.prog, b));
+}
+
+/* --expert-pin-top pins the resident drafter experts by rank, not by share: a container profile
+ * carries no draft-pass counts for them, so their share reads 0 -- at or below any threshold --
+ * while every draft pass routes through all of them. */
+TEST(expert_pin_top_pins_the_resident_drafter_experts) {
+    Fixture f;
+    build_drafted(f, 2, 1, 4, 1 * MiB);
+
+    Config c = make_config("expert_tiered", 1024, 64);
+    c.expert_pin_top = 0.5f;
+
+    Plan p;
+    CHECK_OK(run_plan(f.prog, c, &p));
+
+    int draft_pinned = 0, trunk_pinned = 0;
+    for (const MoveUnit& mu : p.units) {
+        if (mu.expert < 0 || !mu.pinned) continue;
+        if (mu.layer >= 2) ++draft_pinned;
+        else               ++trunk_pinned;
+    }
+    /* No profile at all: every share is 0, so the share threshold pins nothing on the trunk,
+     * and the drafter's four residents are pinned by rank. */
+    CHECK_EQ(draft_pinned, 4);
+    CHECK_EQ(trunk_pinned, 0);
+    CHECK_EQ(p.pinned_units, (int64_t)4);
+}
+
+/* --draft-expert-placement host stays: the drafter's experts are forced into the pinned host
+ * pool before any strategy runs, and --expert-pin-top does not pull them back (the pin skips
+ * host_forced units, as it always has). */
+TEST(draft_host_placement_beats_expert_pin_top) {
+    Fixture f;
+    build_drafted(f, 2, 1, 4, 1 * MiB);
+
+    Config c = make_config("expert_tiered", 1024, 64);
+    c.draft_expert_placement = "host";
+    c.draft_expert_placement_given = true;
+    c.expert_pin_top = 0.5f;
+
+    Plan p;
+    CHECK_OK(run_plan(f.prog, c, &p));
+
+    int draft_host = 0;
+    for (const MoveUnit& mu : p.units) {
+        if (mu.expert < 0 || mu.layer < 2) continue;
+        CHECK(mu.host_forced);
+        CHECK(mu.tier == Tier::HostPinned);
+        CHECK(mu.site == Site::DeviceZeroCopy);
+        CHECK(!mu.pinned);      /* pin_hot skips host_forced units */
+        CHECK(!mu.movable);
+        ++draft_host;
+    }
+    CHECK_EQ(draft_host, 4);
+    /* No profile: the share threshold pins nothing else either. */
+    CHECK_EQ(p.pinned_units, (int64_t)0);
 }
 
 TEST(expert_pin_top_keeps_the_hottest_resident) {

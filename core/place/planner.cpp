@@ -467,6 +467,13 @@ void Planner::build_units(const Program& prog, Plan* p) {
         /* The drafter's own weights (the "mtp." namespace) run on every draft pass of every
          * decode step; the expert fill pins them in the host pool ahead of everything ranked. */
         if (wi.name.rfind("mtp.", 0) == 0) mu.draft_head = true;
+        /* The DSpark drafter shares the trunk's blk.* numbering, so a name prefix cannot mark
+         * its routed experts; the layer number does (the test pin_draft_experts and
+         * weight_footprint use). Only expert units carry it: a drafter layer's dense weights are
+         * non-conditional and resident under any strategy, so nothing ranks them. */
+        if (mu.expert >= 0 && prog.drafter.kind != RAD_DRAFT_NONE && prog.meta.n_layers > 0 &&
+            layer >= (int32_t)prog.meta.n_layers)
+            mu.draft_expert = true;
         if (wi.first_use_op >= 0 && (mu.first_use_op < 0 || wi.first_use_op < mu.first_use_op))
             mu.first_use_op = wi.first_use_op;
         if (wi.last_use_op > mu.last_use_op) mu.last_use_op = wi.last_use_op;
@@ -539,6 +546,12 @@ void Planner::rank_units(Plan* p, std::vector<int32_t>* order) const {
          * anything the profile could rank -- so they take the pool first, before heat or the
          * share order gets a vote. */
         if (ua.draft_head != ub.draft_head) return ua.draft_head > ub.draft_head;
+        /* The drafter's routed experts next, ahead of the trunk's whatever their profile shares
+         * say: a container profile carries no draft-pass counts for them (xs_profile_load's
+         * draft substitution is the only source), so share order would rank them cold while
+         * every draft pass routes through all of them. Rank-invariant: the flag comes from the
+         * model's layer numbering, not the rank, a clock or the device. */
+        if (ua.draft_expert != ub.draft_expert) return ua.draft_expert > ub.draft_expert;
         if (ua.profile_share != ub.profile_share) return ua.profile_share > ub.profile_share;
         /* Expert-major tie-break, which is the whole policy without a profile (every share is
          * 0.0). Layer-major would fill layer 0, then layer 1, and leave the layers past the
@@ -546,7 +559,8 @@ void Planner::rank_units(Plan* p, std::vector<int32_t>* order) const {
          * the link inside the GEMM every step, and heat's hysteresis repairs the skew only slowly.
          * Expert-major puts expert 0 of every layer before expert 1 of any, so the cut lands at
          * the same expert index everywhere and residency starts balanced. Layers that run more
-         * than once a step (a draft head) are not weighted here; heat's counters see them. */
+         * than once a step are not weighted here -- a drafter's layers are weighted above by
+         * draft_expert, and among the trunk's the heat counters see the rest. */
         if (ua.expert != ub.expert) return ua.expert < ub.expert;
         return ua.layer < ub.layer;
     });
@@ -1466,12 +1480,22 @@ int Planner::pin_draft_experts(const Program& prog, const Config& cfg, Plan* p) 
  * was given (the container's, or --expert-profile's decode counts), stay resident. They are marked
  * unmovable, so the heat engine never demotes them and the decode-hot set never pays the host
  * pool's PCIe read. The cut keeps the hottest ceil(F * n), and a tie at the cut stays movable: the
- * threshold is the share just below the hot set, and only a share strictly above it pins. Runs
+ * threshold is the share just below the hot set, and only a share strictly above it pins. The
+ * drafter's routed experts are in the hot set by rank, not by share: they run on every draft pass
+ * of every decode step, so a resident one is pinned whatever its share reads -- a container
+ * profile carries no draft-pass counts for them, and even the draft counts are shares within a
+ * 128-expert layer, which reads higher than a 384-expert trunk layer's uniform share for the
+ * right reason (fewer experts, hotter per unit). Runs
  * after the strategy, which has already put the hot set in VRAM; a hot unit the strategy had to
  * leave on the host stays there and is counted, since pinning it would need VRAM the card does
  * not have. */
 void Planner::pin_hot(const Config& cfg, Plan* p) const {
     if (cfg.expert_pin_top <= 0.0f) return;
+    /* Shares are per-layer fractions (xs_profile_load divides by the layer row's total), so they
+     * are comparable across layers of different expert counts with no rescaling: a uniformly
+     * popular 128-expert drafter layer reads 1/128 against a trunk's 1/384, which is the correct
+     * order -- the drafter's units are routed on every draft pass, roughly 2x the decode steps.
+     * The threshold below stays a single cut over all shares, drafter included. */
     std::vector<float> shares;
     for (const MoveUnit& mu : p->units)
         if (mu.expert >= 0 && mu.tier != Tier::Mapped) shares.push_back(mu.profile_share);
@@ -1484,20 +1508,24 @@ void Planner::pin_hot(const Config& cfg, Plan* p) const {
                                      : (hot < shares.size() ? shares[shares.size() - hot - 1] : -1.0f);
     p->pin_threshold = threshold;
     p->profile_units = (int64_t)shares.size();
-    int64_t pinned = 0, left = 0;
+    int64_t pinned = 0, left = 0, drafter = 0;
     for (MoveUnit& mu : p->units) {
         if (mu.expert < 0 || mu.tier == Tier::Mapped || mu.host_forced) continue;
-        if (mu.profile_share <= threshold) continue;
+        /* A drafter expert is hot by rank; the share threshold decides the trunk's experts. */
+        const bool hot_unit = mu.draft_expert || mu.profile_share > threshold;
+        if (!hot_unit) continue;
         if (mu.tier != Tier::VRAM) { ++left; continue; }
         mu.pinned = true;
         mu.movable = false;
         ++pinned;
+        if (mu.draft_expert) ++drafter;
     }
     p->pinned_units = pinned;
-    RAD_INFO("placement: --expert-pin-top %.4g pins %lld of %lld routed experts resident (share "
-             "above %.4g); %lld of the hot set had no VRAM slot and stay where the strategy put "
-             "them", (double)cfg.expert_pin_top, (long long)pinned, (long long)shares.size(),
-             (double)threshold, (long long)left);
+    RAD_INFO("placement: --expert-pin-top %.4g pins %lld of %lld routed experts resident (%lld "
+             "the drafter's, by rank; the rest share above %.4g); %lld of the hot set had no "
+             "VRAM slot and stay where the strategy put them",
+             (double)cfg.expert_pin_top, (long long)pinned, (long long)shares.size(),
+             (long long)drafter, (double)threshold, (long long)left);
 }
 
 /* ------------------------------------------------------------------ plan */
@@ -1706,8 +1734,8 @@ std::string Plan::report(const Program& prog) const {
                  "-", humanb(draft_host_bytes).c_str());
     if (pinned_units)
         s += fmt("  pinned hot    %12s  %12lld   (--expert-pin-top: resident, heat never demotes them, "
-                 "share above %.4g of %lld)\n", "-", (long long)pinned_units, (double)pin_threshold,
-                 (long long)profile_units);
+                 "share above %.4g or drafter rank, of %lld)\n", "-", (long long)pinned_units,
+                 (double)pin_threshold, (long long)profile_units);
     if (ngram_copy_bytes)
         s += fmt("  n-gram copy   %12s  %12s   (--ngram-placement ram, %s, filled at load)\n",
                  "-", humanb(ngram_copy_bytes).c_str(),

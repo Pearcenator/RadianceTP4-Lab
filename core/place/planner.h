@@ -115,6 +115,15 @@ struct MoveUnit {
      * if they land in the file tier -- so the expert fill pins them in the host pool ahead of
      * everything ranked. One layer's experts, a fraction of the pool. */
     bool    draft_head = false;
+
+    /* A drafter's routed expert unit: an expert unit on a layer at meta.n_layers and above, when
+     * the program declares a drafter (the same test pin_draft_experts and weight_footprint use).
+     * The DSpark drafter shares the trunk's blk.* numbering, so no name prefix marks it; the
+     * layer number does. These run on every draft pass of every decode step -- measured ~2x the
+     * decode steps on DeepSeek-V4.1 + DSpark -- so rank_units seats them in VRAM ahead of the
+     * trunk's experts whatever the profile shares say, and pin_hot pins the ones that got a slot:
+     * a draft pass that streams its experts over the link pays the link twice per step. */
+    bool    draft_expert = false;
 };
 
 /* The strongest access class in a group, "read most surely", decides the group's: a group with
