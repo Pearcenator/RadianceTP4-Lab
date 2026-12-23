@@ -1369,8 +1369,11 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
     trunk_sdsa_cfg.reduce_out = !fuse_ar_wres;
     NemoChonkMoe::Config trunk_moe_cfg = m.moe_cfg;
     trunk_moe_cfg.own_reduce = !fuse_ar_wres;
+    const bool dual_world = g.world == 2 ||
+        (g.world == 4 && g.wire_exact && g.n_embd <= 6144 && !g.w_bf16 &&
+         rad_op_declared(b, "ar_wres_write_read_had_quant_i8g") != 0);
     const bool lane1_win = (g.world > 1 && s.n_moe > 0) || m.lane1_overlap;
-    trunk_moe_cfg.overlap_lane = lane1_win && fuse_ar_wres && !m.lane1_overlap && g.world == 2;
+    trunk_moe_cfg.overlap_lane = lane1_win && fuse_ar_wres && !m.lane1_overlap && dual_world;
     m.b_proj_on   = HcProject::declare_mask(b, nm.f("projection_on"), g, ctx->cvec);
     m.b_row_gates = HcProject::declare_row_gates(b, nm.f("cvec_row_gates"), g, ctx->cvec);
     if (lane1_win) RAD_ARCH_TRY(rad_lane1_window_begin(b));
@@ -1419,7 +1422,7 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
                 read_src(nm, j, "ffn_connection", "ffn_norm"), m.S, m.rd, m.act));
             RAD_ARCH_TRY(lay.ffn_junc.declare(b, g, s.wr, pending, &lay.ffn_read, nullptr,
                                               bl.ffn == 'E' && lane1_win && fuse_ar_wres &&
-                                                  !m.lane1_overlap && g.world == 2));
+                                                  !m.lane1_overlap && dual_world));
             pending = nullptr;
 
             rad_buf u2 = 0;
@@ -1434,8 +1437,8 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
                 lc.own_reduce = !fuse_ar_wres;
                 /* 4-rank junctions and wrn_fuse reduce only `u` (not `u2`); combine routed + shared
                  * partials locally so `u2 == 0` and all 4 ranks reduce the full sum cleanly. */
-                lc.combine_before_reduce = fuse_ar_wres && (wrn_fuse || g.world == 4 || steer_here);
-                lc.overlap_lane = lane1_win && fuse_ar_wres && !m.lane1_overlap && g.world == 2;
+                lc.combine_before_reduce = fuse_ar_wres && (steer_here || (wrn_fuse && !dual_world));
+                lc.overlap_lane = lane1_win && fuse_ar_wres && !m.lane1_overlap && dual_world;
                 if (m.calib_out_dir && j >= m.calib_layer_lo && j < m.calib_layer_hi) {
                     lc.calib = true;
                     lc.calib_dir = m.calib_out_dir;
