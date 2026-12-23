@@ -6,6 +6,22 @@ Spine playbook: [`docs/PEARCE_MODEL_OPTIMIZATION_RUNBOOK.md`](PEARCE_MODEL_OPTIM
 
 ---
 
+## `meeow` TP4 Stack (W0–W5) & Profundus DS4.1 Stack (P1–P4) — **DONE Dec 23 (5:35 p.m. CST)**
+- **Branch `feat/profundus-p4-moe-swiglu-fp8` (12 stacked commits over `main` `4695b3d7`, zero ABI 53 break, all `SMOKE: '391'`):**
+  - **W0 (`0ce55ea4`):** `#1653` exact resume grid + `#1652` GGML multi-row `M=17..48` (`212/212` unit, `MRVERDICT 50/50`).
+  - **W1A (`5debbc6c`):** `#1684` TP4 g128 `fc2` shard + `#1687` wres unroll + `#1688` 4-rank 1-shot fast path (`ML5` `143.4 -> 149.6`, KV `4.04 -> 4.26 GiB/card`).
+  - **W1B (`da7d5698`):** `#1685` decode half (`nt_bytes4` + `dsa_token_score8_kernel`; `ML5` `149.9 tok/s`, `p99 24.9 ms`). W1C (`KWaves=8` prefill) reverted.
+  - **W2S (`e0ba44b3`):** `#1686` + Neon zero-spill `rank%3` `pslot`/`prank` stagger (`ML5` `149.9 -> 152.0 tok/s`, `+6.0%` vs `v2.13.0`; `DS4.1` `120.5`, `8K PF 5,454.0`, `64K PF 7,456.8`).
+  - **W3 (`68e0b8c2`):** Incremental `#1694` (`ar_wres_write_read_i8g_4rank` + TP4 `dual_world` + `#1592`/`!wr->u2` guards; `ML5` `16K PF 4,668.9`, `Nano` `321.4 -> 329.0`).
+  - **W4A (`929094e5`) & W4B (`768da8ba`):** Incremental `#1695` (`link_wake` + `handshake_lds`) + `#1696` (TP4 MTP SDSA fusion). `DS4.1` **`124.5 tok/s` (`+4.7%`)**, `Nano` **`331.5 tok/s` (`+3.1%`, `p99 8.5 ms`)**, `ML5` `64K PF` **`4,635.4`**.
+  - **W5 (`8ff2587b`):** `#1699` dual drafter `drafter: auto|dflash2|mtp` + opt-in `RADIANCE_ML5_MOE_ROWS`.
+  - **Profundus P1 (`bd83fcfa`):** `47036393fd`, `7b7a5495a2+5fbcc0a58d`, `9e2eb0538e` (byte-identical; `DS4.1` `16K PF 6,525.9`, `Glimmer` `p99 21.2 ms`).
+  - **Profundus P2 (`7c0367a3`):** `1f1115e052` (DSpark expert VRAM pin; `pinned hot` `97 -> 193` = `96` drafter + `97` trunk, KV unchanged `9.51 GiB`).
+  - **Profundus P3 (`5a08ad80`) & P4 (`0ebba5e7`):** `swiglu_clamped_quant_fp8` UE8M0 + `no_zero_tail` + fused `moe_gemm_q_swiglu_fp8` (`f5834569f9`, `decode_chain`, DS4.1 f32-scale fix; `24/24` unit). `DS4.1` `update p50` dropped `-0.1` to `-0.4 ms/step` across every category (`chat 17.4->17.2`, `code 17.6->17.4`, `json 22.8->22.4`, `math 21.7->20.7`), `64K PF` **`7,483.4 tok/s`** (`TTFT 95 ms`).
+  - **Qwen 4 OpenCast ABI-53 smoke:** `BOOT=OK`, `SMOKE: '391'`, `425.6 tok/s`, `p99 12.2 ms`.
+
+---
+
 ## Wave 2A/2B/2C & Small-Model Wrap-Ups — **DONE Dec 23 (12:45 p.m. CST)**
 - **Quick ops:** `radiance-qwen4-prod` cut over live to `v2.13.0` ABI 53 (`tp4-main-v2130/build` + `build-abi53/opencast.so`, `SMOKE: '391'`, `UNRAID_TO_PROD_HTTP=200`, hold cleared, `prev-v2121` kept); `vm.compact_unevictable_allowed=0` persisted (`/etc/sysctl.d/99-radiance-pin.conf`); `radiance-rebase` skill merged (`harness` PR #743); global Antigravity Pushover milestone rule merged (`harness` PR #744); old HF repo `Pearcenator/NemoChonk-Flash-422B-IQ3R-RAD` marked `[MOVED]`/`DEPRECATED`.
 - **Wave 2A (`befcake` DS4.1 diffs) — DROPPED:** `compact-verification` was already merged upstream in `v2.12.0` (`45bdf760`). `adaptive-dspark` (without `dspark-conf.bin`) lost across every level (`108.9` vs `118.9` single-stream `-8.4%`; `c=1 92.9` vs `108.2`, `c=2 142.4` vs `157.4`, `c=4 194.5` vs `204.5`, `c=8 221.1` vs `228.1`). Branch deleted, `aibuild` scratch removed.
