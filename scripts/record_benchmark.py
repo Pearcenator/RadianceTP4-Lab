@@ -420,7 +420,7 @@ def render_summary_svg(hist: dict[str, Any], svg_path: Path) -> None:
         "</defs>",
         f'<rect class="bg" x="0.5" y="0.5" width="{width-1}" height="{height-1}" rx="10" />',
         f'<text class="title" x="{pad_x}" y="34">RadianceTP4-Lab · Production Model Speeds (4x R9700, 210 W)</text>',
-        f'<text class="sub" x="{pad_x}" y="56">Radiance v2.12.1 + TP4-Lab · BetterBench 26.12.2.2 weighted decode &amp; 16K cold prefill</text>',
+        f'<text class="sub" x="{pad_x}" y="56">Radiance v2.13.0 + TP4-Lab · BetterBench 26.12.2.2 weighted decode &amp; 16K cold prefill</text>',
         f'<rect class="badge" x="{width - pad_x - 196}" y="20" width="196" height="24" rx="12" />',
         f'<text class="badge-txt" x="{width - pad_x - 98}" y="35.5" text-anchor="middle">gfx1201 · 128 GiB VRAM</text>',
         f'<line class="grid" x1="{pad_x}" y1="{header_h - 6}" x2="{width - pad_x}" y2="{header_h - 6}" />',

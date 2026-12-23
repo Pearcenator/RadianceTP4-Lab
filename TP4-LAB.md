@@ -2,7 +2,7 @@
 
 > **Unofficial personal lab fork** of [StillDeadcode/radiance](https://codeberg.org/StillDeadcode/radiance) targeting a **4x AMD Radeon AI PRO R9700 (128 GiB VRAM, `gfx1201`)** tensor-parallel (TP4) setup.
 >
-> This is **not** an official upstream Radiance repository. Everything here is developed with the intent to upstream proven fixes and optimizations back into main Radiance, and this branch is based on each new upstream Radiance release (currently **v2.12.1**, commit `60883f88`, **ABI 52**).
+> This is **not** an official upstream Radiance repository. Everything here is developed with the intent to upstream proven fixes and optimizations back into main Radiance, and this branch is based on each new upstream Radiance release (currently **v2.13.0**, commit `fdf733d9`, **ABI 53**).
 
 ## Hardware Baseline
 
@@ -11,21 +11,21 @@
 - **Host RAM:** 256 GiB DDR4-3200 ECC RDIMM (used for `expert_tiered` pinned host pools and DeepSeek V4.1's 103 GiB Engram n-gram page cache)
 - **Software:** ROCm 7.2 (`rf-build-env:7.2-openblas` for builds/tests, `rf-build-env:7.2-ffmpeg` for serving), BetterBench v26.12.2.2
 
-## Active Production Models (Unified v2.12.0 Build)
+## Active Production Models (`v2.13.0` + TP4-Lab Build, ABI 53)
 
-All 8 active production models (plus Hemmingway 1.5 retained from v2.11.0) were measured on `BetterBench v26.12.2.2` (`--decode --passes 5 --warmup 2 --seed 42` plus `--prefill` 2K–64K sweep, 210 W / -70 mV per card):
+All 7 active TP4 production models were verified on `v2.13.0` (`BetterBench v26.12.2.2`, `--decode --passes 5 --warmup 2 --seed 42` plus `--prefill` 2K–64K sweep, 210 W / -70 mV per card, PCIe 4.0 x16). Hy4 CAST v3 is retained from `v2.12.0` and Hemmingway 1.5 from `v2.11.0`:
 
 | Model | Role / Quant | Weighted Decode | Code / Reasoning | Update p99 | TTFT p50 | Prefill 16K | Prefill 64K | Primary Config |
 | --- | --- | ---: | ---: | ---: | ---: | ---: | ---: | --- |
-| **Qwen 4 35B OpenCast** *(default live)* | 35B-A3B MoE (`IQ6R`, MTP-11, OpenCast `4.1.0`, `4K` chunk, `v2.12.1`) | **456.0 tok/s** | 500.1 / 391.3 | 12.1 ms | 30 ms | 11,399 tok/s | 11,173 tok/s | [`configs/tp4-qwen4-35b-opencast.yaml`](configs/tp4-qwen4-35b-opencast.yaml) |
-| **Mistral Nano 95B** | 95B-A7B latent MoE (`IQ8R`, `all_vram`, MTP-4) | **321.9 tok/s** | 324.7 / 288.0 | 8.8 ms | 36 ms | 13,457 tok/s | 13,213 tok/s | [`configs/tp4-nemochonk-nano-allvram.yaml`](configs/tp4-nemochonk-nano-allvram.yaml) |
-| **Qwen 3.8 Flash Next** | MoE (`IQR-V4`, 114 GiB, `all_vram`, i8 KV) | **321.4 tok/s** | 339.6 / 268.2 | 15.1 ms | 50 ms | 8,461 tok/s | 8,361 tok/s | [`configs/tp4-qwen38-flash-next.yaml`](configs/tp4-qwen38-flash-next.yaml) |
-| **Muse Glimmer 1.5 30B** | 30B multimodal (`IQ8R`, `all_vram`, DFlash2-15 + coupling, `bf16` KV) | **270.8 tok/s** | 274.5 / 254.0 | 21.6 ms | 84 ms | 5,473 tok/s | 5,136 tok/s | [`configs/tp4-muse-glimmer-1.5.yaml`](configs/tp4-muse-glimmer-1.5.yaml) |
+| **Qwen 4 35B OpenCast** *(default live)* | 35B-A3B MoE (`IQ6R`, MTP-11, OpenCast `4.1.0` ABI 53, `4K` chunk) | **451.8 tok/s** | 482.0 / 399.0 | 12.0 ms | 29 ms | 11,355 tok/s | 11,220 tok/s | [`configs/tp4-qwen4-35b-opencast.yaml`](configs/tp4-qwen4-35b-opencast.yaml) |
+| **Mistral Nano 95B** | 95B-A7B latent MoE (`IQ8R`, `all_vram`, MTP-4) | **321.4 tok/s** | 328.3 / 287.6 | 8.7 ms | 36 ms | 13,452 tok/s | 13,195 tok/s | [`configs/tp4-nemochonk-nano-allvram.yaml`](configs/tp4-nemochonk-nano-allvram.yaml) |
+| **Qwen 3.8 Flash Next** | MoE (`IQR-V4`, 114 GiB, `all_vram`, i8 KV, `4K/n9/tip-only`) | **346.1 tok/s** | 366.6 / 280.7 | 15.1 ms | 50 ms | 8,513 tok/s | 8,508 tok/s | [`configs/tp4-qwen38-flash-next.yaml`](configs/tp4-qwen38-flash-next.yaml) |
+| **Muse Glimmer 1.5 30B** | 30B multimodal (`IQ8R`, `all_vram`, DFlash2-15 + coupling, `bf16` KV) | **263.9 tok/s** | 252.7 / 245.9 | 21.5 ms | 81 ms | 5,539 tok/s | 5,180 tok/s | [`configs/tp4-muse-glimmer-1.5.yaml`](configs/tp4-muse-glimmer-1.5.yaml) |
 | **Hy4 Flash Auto Router** | 220B MoE (`IQR-V4`, 141 GiB, CAST v3 `hy4:auto`) | **201.0 tok/s** | 205.0 / 185.3 | 16.8 ms | 51 ms | 5,256 tok/s | 4,955 tok/s | [`configs/tp4-hy4-flash-ar.yaml`](configs/tp4-hy4-flash-ar.yaml) |
-| **ERNIE 5.5 Flash Preview** | MoE (`IQ8R` + `IQR-V4`, 121 GiB, DSpark-7) | **144.3 tok/s** | 161.5 / 112.6 | 32.4 ms | 78 ms | 2,213 tok/s | 1,939 tok/s | [`configs/tp4-ernie55-flash.yaml`](configs/tp4-ernie55-flash.yaml) |
-| **Mistral Flash 422B (`pearce-165g`)** | 422B-A24B latent MoE (`IQ3R-Pruned`, 165.60 GiB, MTP-3 + Suffix) | **143.8 tok/s** | 142.1 / 132.8 | 26.7 ms | 104 ms | 4,610 tok/s | 4,523 tok/s | [`configs/tp4-nemochonk-flash-256gib.yaml`](configs/tp4-nemochonk-flash-256gib.yaml) / [`TP2 192G`](configs/tp2-nemochonk-flash-192gib.yaml) |
+| **ERNIE 5.5 Flash Preview** | MoE (`IQ8R` + `IQR-V4`, 121 GiB, DSpark-7, `staging: off`) | **152.5 tok/s** | 165.5 / 126.1 | 32.4 ms | 79 ms | 2,619 tok/s | 2,262 tok/s | [`configs/tp4-ernie55-flash.yaml`](configs/tp4-ernie55-flash.yaml) |
+| **Mistral Flash 422B (`pearce-165g`)** | 422B-A24B latent MoE (`IQ3R-Pruned`, 165.60 GiB, MTP-3 + Suffix, `staging: off`) | **143.4 tok/s** | 144.3 / 135.1 | 25.7 ms | 105 ms | 4,558 tok/s | 4,563 tok/s | [`configs/tp4-nemochonk-flash-256gib.yaml`](configs/tp4-nemochonk-flash-256gib.yaml) / [`TP2 192G`](configs/tp2-nemochonk-flash-192gib.yaml) |
 | **Hemmingway 1.5** *(v2.11.0)* | 27B fine-tune (`IQ4R-S`, 14 GiB, TP2 `all_vram`) | **133.1 tok/s** | 127.4 / 110.6 | 26.3 ms | 87 ms | 3,870 tok/s | 3,078 tok/s | [`configs/tp4-hemmingway-1.5.yaml`](configs/tp4-hemmingway-1.5.yaml) |
-| **DeepSeek V4.1 Flash 1214 V2** | MoE + MLA + RAM Engram + MXFP4 DSpark (`1.83 bpw` IQR-V4, 236.1 GiB) | **126.1 tok/s** | 132.6 / 106.5 | 26.7 ms | 96 ms | 6,010 tok/s | 6,437 tok/s | [`configs/tp4-ds41-256gib.yaml`](configs/tp4-ds41-256gib.yaml) |
+| **DeepSeek V4.1 Flash 1214 V2** | MoE + MLA + RAM Engram + MXFP4 DSpark (`1.83 bpw` IQR-V4, 236.1 GiB, `staging: off`) | **118.9 tok/s** | 120.5 / 105.0 | 26.7 ms | 96 ms | 6,517 tok/s | 7,444 tok/s | [`configs/tp4-ds41-256gib.yaml`](configs/tp4-ds41-256gib.yaml) |
 
 ### Wave 5 Results (`v2.12.1`, `210 W / -70 mV`, `tp-wire: exact`)
 
