@@ -6,6 +6,13 @@
   "abi_version": 52,
   "carried_prs": [
     {
+      "number": 1668,
+      "author": "Pearcenator (vick2djax)",
+      "area": "libquant / GPTQ TCQ",
+      "summary": "Refuse tcq_order=1 with tcq_colf=1 (prevents un-unpermuted scale.col)",
+      "notes": "Caught during Mistral 5 Flash 422B Phase 2.3 GPTQ (+0.0029 mean KLD bug); equivalent guard carried locally"
+    },
+    {
       "number": 1596,
       "author": "Pearcenator (vick2djax)",
       "area": "libgeneric / Coupled MTP",

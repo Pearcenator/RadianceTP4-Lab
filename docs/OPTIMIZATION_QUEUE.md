@@ -17,8 +17,7 @@ Spine playbook: [`docs/PEARCE_MODEL_OPTIMIZATION_RUNBOOK.md`](PEARCE_MODEL_OPTIM
 ---
 
 ## Longer-Tail Fleet Queue
-1. **DeepSeek V4.1 V1 vs V2 true-`max` (`100`, `131072` tokens) Pelican SVG A/B:**
-   - Render side-by-side HTML + GIFs and fix mislabeled `winner_animated_max` heading in `build_pelican_gallery.py`.
+1. ~~**DeepSeek V4.1 V1 vs V2 true-`max` (`100`, `131072` tokens) Pelican SVG A/B:**~~ **DONE Dec 22 (10:59 p.m. CST):** Both finished `stop` with valid animated SVGs (`seed 42`, `temp 1.0`). V1 (`2.08 bpw`): `44,181` tok (`38,766` think / `5,415` ans) in `398.4 s` (`110.9 tok/s`), `14,194 B` / `274` lines / `20` anims. V2 (`1.83 bpw`): `85,415` tok (`78,202` think / `7,213` ans) in `777.8 s` (`109.8 tok/s`), `18,638 B` / `341` lines / `23` anims. `build_pelican_gallery.py` heading already corrected to `High Effort, 75`.
 2. **Shared engine & sampler wins:**
    - `RADIANCE_DS41_U1_PACK10` & `moe_iqr` mid-`T` tuning; opt-in phase-aware *NOWAIT* + soft `</think>` exit ramp; upstream PR `#1552` (CPU-tail MXFP4/IQR-V4); `DoSA++` audit for 8-head DSA prefill.
 3. **All-VRAM 27B–35B models (Qwen 4 35B, Gemma 4):**

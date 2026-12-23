@@ -2,7 +2,7 @@
 
 End-to-end playbook for onboarding, quantizing, accelerating, verifying, and releasing frontier open-weight models on **4× AMD Radeon AI PRO R9700 (128 GiB VRAM, `gfx1201`, ROCm 7.2, 210 W / -70 mV, 256 GiB host RAM)** with Radiance.
 
-> Status: Updated Dec 22, 2026 (12:18 p.m. CST) after Mistral 5 Flash 422B Phase 2.3 (`pearce-165g`) verification, the `libquant/lq_registry.cpp:209` `tcq_order=1` + `tcq_colf=1` bug catch, and Dec 22 community `draft-suffix` / MTP vs DFlash2 findings. Will be finalized after Mistral Waves 0–4 and the post-Mistral production fleet sweep finish.
+> Status: Updated Dec 22, 2026 (10:48 p.m. CST) with empirical `v2.12.1` lessons from Qwen 4 35B OpenCast, Muse Glimmer 1.5 (`IQ8R` vs `dyn8-i8` vs KTQ Rev 2.1 `h750-iq8r`, `draft_tree`), Mistral 5 Flash 422B (`PrefillStager=OFF`, HF release), and DeepSeek V4.1 V2 Engram A/B.
 
 ---
 
@@ -73,3 +73,12 @@ End-to-end playbook for onboarding, quantizing, accelerating, verifying, and rel
 6. Push clean, isolated upstream PRs to `StillDeadcode/radiance` (including `libquant/lq_registry.cpp:209` `|| g.tcq_colf` guard).
 7. Upload to a **PRIVATE** Hugging Face repo first with a crisp, human-written card; flip public **only** after operator approval.
 8. Merge to `origin` (Gitea PR) and push `main` to `github` (`Pearcenator/RadianceTP4-Lab`). Verify `HEAD == origin/main == github/main`.
+
+## 8. Dec 22, 2026 Empirical Lessons (`v2.12.1`, `210 W / -70 mV`, `tp-wire: exact`)
+- **Chunk size beats bigger chunks on `all_vram` MoEs:** On Qwen 4 35B OpenCast, `max-num-batched-tokens: 4096` beat `8192` on every metric (`456.0` vs `452.6 tok/s`, `11,399` vs `10,511` 16K PF, `19.57` vs `18.14 GiB` KV). On `expert_tiered` Mistral 5 Flash TP4, `4K` also beat `16K` at `2K–32K` because the `16K` arena took `6.66 GiB/card` from experts. Always drop `prefill-span-pass` / `prefill-span-min` / `prefill-span-first` when `prefill-span: 1`.
+- **`RADIANCE_PREFILL_STAGER=0` on VRAM-tight TP2:** Removing the `4.36 GiB` staging ring on Mistral 5 Flash TP2 `192 GiB` expanded KV cache `2.8×` (`2.42 -> 6.78 GiB/card`), kept decode slightly faster (`49.4 -> 49.9 tok/s`), and jumped cold prefill `+30%` to `+66%`.
+- **Keep `O_DIRECT` off for Engram unless RAM-starved:** On DeepSeek V4.1 V2, OS page cache hit `120.6 tok/s` / `6,161` 64K PF in a `32 s` boot (vs `212 s` for pinned RAM), while `RADIANCE_ENGRAM_ODIRECT=1` cut cold prefill by `-62%` on TP4 `256 GiB` and `-31%` on TP2 `128 GiB`.
+- **KTQ vs `IQ8R` on 4× R9700 (`128 GiB` VRAM):** On Glimmer 1.5 30B, `keptn` KTQ Rev 2.1 `h750-iq8r` (`32.50 GiB`) edged stock `IQ8R` (`35.29 GiB`) by only `0.000145` `wikitext-2` Delta KLD (`+0.14 pp` Top-1), while losing `14.8%` TP4 decode (`230.7` vs `270.8`), `40%` at `c=8` (`int8_verify` auto-off > `5.10 bpw`), and `19.5%` TP2 16K prefill. Reserve KTQ for VRAM-pinched cards; keep stock `IQ8R` on 128 GiB rigs.
+- **DFlash2 flags & trees:** `draft-coupling: "on"` + `bf16` KV + `traversal` beat `i8` KV (`+3.8%`), `draft-suffix` (`220.9`), and `draft-verify: block` (`227.1`). Opt-in `RADIANCE_MUSE_DRAFT_TREE=1` (`attn_paged_qrow_tree`) tied TP4 single-stream (`270.0`), lifted TP4 `c=4` **`+42.9%` (`553.2`)**, and lifted TP2 **`+6.9%` (`179.2 tok/s`)**; fusing `muse_attn_paged_gate_tree` regressed single-stream (`265.5` TP4 / `177.6` TP2).
+- **`reasoning_effort` for everyday prompts:** On Glimmer 1.5 (`temp=0`, 4 simple tasks), `low` scored `4/4` in `1.91 s` (5× faster than `xhigh` `9.54 s`).
+- **Host RAM savings:** `checkpoint-policy: tip-only` cut Qwen 4 pinned host checkpoint RAM from `9.56` to `2.12 GiB` (`-7.44 GiB`).

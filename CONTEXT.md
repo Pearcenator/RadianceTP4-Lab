@@ -1,6 +1,6 @@
 # Radiance TP4 Lab — Continuity (`CONTEXT.md`)
 
-As of **2026-12-22 10:29 p.m. CST**. Repo: `/Users/stephanpearce/GitPearce/Radiance`, branch `main` (upstream **Radiance `v2.12.1`**, `60883f88`, ABI `52`).
+As of **2026-12-22 10:59 p.m. CST**. Repo: `/Users/stephanpearce/GitPearce/Radiance`, branch `main` (upstream **Radiance `v2.12.1`**, `60883f88`, ABI `52`).
 
 ## Campaign
 
@@ -29,9 +29,11 @@ As of **2026-12-22 10:29 p.m. CST**. Repo: `/Users/stephanpearce/GitPearce/Radia
     - **Glimmer 1.5 `muse_attn_paged_gate_tree`:** **NO-GO** (`265.5` TP4 / `177.6` TP2 vs `270.0` / `179.2` with `attn_paged_qrow_tree`); reverted cleanly.
     - **Qwen 4 35B OpenCast `v2.12.1` isolated sweep (`opencast 4.1.0`, `--passes 5`):** `8K/24G` hit `452.6 tok/s` (`+3.2%` vs `v2.12.0` `438.4`); **`4K/24G` won every metric** at **`456.0 tok/s` (`+4.0%`)**, **`19.57 GiB` KV (`+7.9%`)**, and **`11,399` 16K PF (`+8.4%`) / `11,173` 64K PF (`+5.2%`)** (`configs/tp4-qwen4-35b-opencast.yaml` updated). `tip-only` dropped host checkpoint RAM `9.56 -> 2.12 GiB` (`-7.44 GiB`).
     - **Live `radiance-qwen4-prod` cutover DONE (10:29 p.m. CST):** Running `v2.12.1` (`opencast 4.1.0`, `4K` chunk, `48 GiB` prefix cache, `tip-only`, `19.57 GiB` KV, `2.12 GiB` host ckpt RAM, `19.5 s` boot, `SMOKE: '391'`, live `--passes 3`: `431.4 tok/s`, **`p99 11.8 ms`**, `16K PF 11,410`, `64K PF 11,179`). Dropped `prefill-span-pass: step`/`min`/`first` (rejected when `prefill-span: 1`). Rollback kept stopped as `radiance-qwen4-prod.prev-v2120`. Unraid healthy and `/tmp/pearcegpt-successor-health.hold` cleared.
-- **In flight — Dec 22, 10:29 p.m. CST:**
-  - `radiance-qwen4-prod` is **live and healthy** on `aibuild:11437`. Clean `8f81e6e4` `museglimmer.so` sits in `/srv/radiance-flash/oot-plugins/muse-attn-only`.
-  - Remaining queue in [`docs/OPTIMIZATION_QUEUE.md`](docs/OPTIMIZATION_QUEUE.md): DS4.1 Pelican V1 vs V2 max A/B, deeper Glimmer G3 (`gemm_i8a8_gated` `g256`, NoPE full-attn kernel), shared engine/fleet items, optional cleanup of `h750-iq8r`/`dyn8-i8` test files (`~70 GiB`). (`RADIANCE_ML5_MTP_QTEMP` deferred: `mtp_couple_propose` has no `q_temp` operand.)
+    - **Upstream PR sweep caught (`sync_upstream_prs.py`, 10:48 p.m. CST):** `StillDeadcode` **manually merged 13 of 20 carried PRs for the next release** (`#1596`, `#1589`, `#1582`, `#1564`, `#1575`, `#1576`, `#1591`, `#1595`, `#1592`, `#1515`, `#1587`, `#1588`, `#1577`). Declined/deferred (6): `#1581`, `#1430`, `#1537`, `#1561`, `#1493`, `#1590`. Open (2): `#1495` (WIP), `#1668` (new).
+    - **DS4.1 V1 vs V2 true-`max` (`100`, `131072` tok) Pelican SVG A/B DONE (10:59 p.m. CST):** V1 (`2.08 bpw`) finished `stop` in `398.4 s` (`44,181` tok, `110.9 tok/s`, `14,194 B`, `20` anims); V2 (`1.83 bpw`) finished `stop` in `777.8 s` (`85,415` tok, `109.8 tok/s`, `18,638 B`, `23` anims). Side-by-side HTML written. `radiance-qwen4-prod` restored live & Unraid hold cleared.
+- **In flight — Dec 22, 10:59 p.m. CST:**
+  - `radiance-qwen4-prod` is **live and healthy** on `aibuild:11437` (`v2.12.1`, `opencast 4.1.0`, `4K`, `48G`, `tip-only`), Unraid healthy, hold cleared.
+  - Only longer-tail items remain in [`docs/OPTIMIZATION_QUEUE.md`](docs/OPTIMIZATION_QUEUE.md): rebase onto upcoming upstream `v2.12.2` (once tagged with the 13 merged PRs!), Glimmer G3 (`gemm_i8a8_gated` `g256`, NoPE full-attn), shared engine ideas, Hero KTQ watchlist, optional `~70 GiB` test-download cleanup, and HF old-repo choice.
 - **Open operator choice:**
   - Whether to redirect or keep the older public `NemoChonk-Flash-422B-IQ3R-RAD` HF repo.
   - Note: `RadianceOpenCast` on `aibuild` (`/srv/radiance-flash/ocast-v58b-test/RadianceOpenCast`) still has uncommitted local chain/opt changes (`M src/exports.cpp`, `M src/opencast_hip.hip`); do not overwrite or pull over it.
