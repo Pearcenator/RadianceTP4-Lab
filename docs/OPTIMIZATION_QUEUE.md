@@ -1,8 +1,18 @@
 # Radiance TP4 Lab — Optimization Queue (`docs/OPTIMIZATION_QUEUE.md`)
 
-As of **2026-12-22 4:28 p.m. CST**. Base repo: `Pearcenator/RadianceTP4-Lab` at **`b5ffb266`** (merged upstream **Radiance `v2.12.1`**, `60883f88`, ABI `52`). Hardware: **4× AMD Radeon AI PRO R9700 (`gfx1201`, 128 GiB VRAM, 256 GiB RAM, 210 W / -70 mV, stock 1258/1259 MHz MCLK, `tp-wire: exact`)**.
+As of **2026-12-23 1:59 a.m. CST**. Base repo: `Pearcenator/RadianceTP4-Lab` (upstream **Radiance `v2.12.1`**, `60883f88`, ABI `52`; no `v2.12.2` tag yet). Hardware: **4× AMD Radeon AI PRO R9700 (`gfx1201`, 128 GiB VRAM, 256 GiB RAM, 210 W / -70 mV, stock 1258/1259 MHz MCLK, `tp-wire: exact`)**.
 
 Spine playbook: [`docs/PEARCE_MODEL_OPTIMIZATION_RUNBOOK.md`](PEARCE_MODEL_OPTIMIZATION_RUNBOOK.md).
+
+---
+
+## Post-`v2.12.1` PR Batch (`feat/post-v2121-pr-batch`) — **DONE Dec 23**
+Applied and verified `#1637` (`kDmaBehindMax=2048`, merged upstream), `#1638` (`KVManager::prereclaim`, merged upstream), `#1672` (`r4d_ggml_wmma_moe` live-expert walk), `#1673` (`MADV_NOHUGEPAGE` post-lock), and `#1675` (`gate_had_quant_i8g` on Muse Glimmer). `211/211` unit tests pass (`museglimmer_test` updated for `gate_had_quant_i8g`).
+- **Glimmer 1.5 TP4 (`couple_d15`, `bf16` KV, `--passes 5`):** `270.8 -> 275.6 tok/s` (`+1.8%`), `TTFT p50 84 -> 81 ms`, `p99 21.5 ms`, `2K PF +7.1%`, `16K PF 5,519.7`, `64K PF 5,181.4`.
+- **Glimmer 1.5 TP4 (`RADIANCE_MUSE_DRAFT_TREE=1` + `#1675`, `--passes 5`):** `270.0 -> 291.5 tok/s` (`+8.0%`), `TTFT p50 86 -> 84 ms`, `16K PF 5,452.5 (+2.9%)`, `64K PF 5,191.1`; `c=1 230.0`, `c=2 358.6`, `c=4 536.1`, `c=8 627.1` (`48/48` ok each).
+- **DeepSeek V4.1 V2 TP4 (`ds41-ram`, `--passes 5`):** `118.8 -> 124.0 tok/s` (`+4.4%`), `TTFT p50 100 -> 96 ms`, `8K` PF min `1,561 -> 4,232`, `64K` PF min `5,463 -> 6,386`.
+- **Mistral 5 Flash `pearce-165g` TP4 (`--passes 5`):** `139.7 tok/s`, `p99 25.9 ms`, `16K PF 4,522.8`, `64K PF 4,534.5`, zero DMA fallback warnings.
+- **Open upstream candidates next:** PR `#1680` (`--prefill-staging off` flag), PR `#1681` (lock ROCr runtime ranges + `vm.compact_unevictable_allowed=0` warning), standalone Engram gather-ahead PR split from `#1430`.
 
 ---
 

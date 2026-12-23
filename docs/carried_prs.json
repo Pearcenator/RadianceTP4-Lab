@@ -6,6 +6,41 @@
   "abi_version": 52,
   "carried_prs": [
     {
+      "number": 1675,
+      "author": "demilenos",
+      "area": "Muse Glimmer / libr4d",
+      "summary": "Fuse attention gating and rotated o_proj quantisation via gate_had_quant_i8g",
+      "notes": "Verified on 4x R9700 IQ8R bf16 KV: couple_d15 270.8 -> 275.6 tok/s (+1.8%, TTFT 84->81 ms); with draft_tree=1 270.0 -> 291.5 tok/s (+8.0%)"
+    },
+    {
+      "number": 1673,
+      "author": "gregnetau",
+      "area": "Device / Host Pinning",
+      "summary": "Advise MADV_NOHUGEPAGE after pin_pieces locks host memory to stop khugepaged stalls",
+      "notes": "Prevents 0.1s+ all-card stalls when 4 KiB fallback pages sit in pinned ranges (14.0 GiB seen on aibuild ds41-ram boot)"
+    },
+    {
+      "number": 1672,
+      "author": "gregnetau",
+      "area": "libr4d / DeepSeek V4.1",
+      "summary": "Walk live experts in r4d_ggml_wmma_moe at every decode height when sharded across ranks",
+      "notes": "Verified on 4x R9700 ds41-ram: 118.8 -> 124.0 tok/s (+4.4%), TTFT 100 -> 96 ms"
+    },
+    {
+      "number": 1638,
+      "author": "gostar",
+      "area": "Scheduler / KV Loan",
+      "summary": "Pre-reclaim KV loan once at admission for lone multi-chunk prefills",
+      "notes": "Manually merged upstream for next release (post-v2.12.1)"
+    },
+    {
+      "number": 1637,
+      "author": "gostar",
+      "area": "Mover / DMA Queue",
+      "summary": "Raise soft DMA queue limit kDmaBehindMax from 512 to 2048",
+      "notes": "Manually merged upstream for next release (post-v2.12.1)"
+    },
+    {
       "number": 1668,
       "author": "Pearcenator (vick2djax)",
       "area": "libquant / GPTQ TCQ",
