@@ -6,6 +6,62 @@
   "abi_version": 52,
   "carried_prs": [
     {
+      "number": 1681,
+      "author": "gregnetau",
+      "area": "Device / Host Pinning",
+      "summary": "Lock ROCr shared host ranges and warn when vm.compact_unevictable_allowed=1",
+      "notes": "Verified clean startup warning on aibuild (19-65 GiB pinned); no hangs or shutdown issues"
+    },
+    {
+      "number": 1680,
+      "author": "bakon",
+      "area": "Config / Prefill Staging",
+      "summary": "Add --prefill-staging on|off flag (extended in vram_budget.cpp to skip ring reservation)",
+      "notes": "Huge TP4/TP2 wins: DS4.1 64K PF 6,386 -> 7,422 (+16.2%, +1.0 GiB KV/card); ML5 TP4 145.2 t/s / 4,580 16K PF / 4.04 GiB KV; ML5 TP2 50.0 t/s / 1,976 16K PF / 7.83 GiB KV (3.2x)"
+    },
+    {
+      "number": 1657,
+      "author": "ErikBAndersen",
+      "area": "Muse Glimmer / libr4d",
+      "summary": "Windowed decode rows (gqa16w) for sliding layers at q_len <= 16",
+      "notes": "Applies to TP1/TP2 (TP4 Glimmer uses gqa8); neutral/slight gain on TP4 (276.2 couple, c=4 543.8 / c=8 647.5 tree)"
+    },
+    {
+      "number": 1649,
+      "author": "sodre90",
+      "area": "libr4d / DeepSeek V4.1",
+      "summary": "Keep fast index_score and 2-level index_topk active past 262,144 positions",
+      "notes": "Supports 400K context preset; verified clean on DS4.1 V2 TP4 (124.1 t/s, 16K PF 5,982 -> 6,381 w/ staging off)"
+    },
+    {
+      "number": 1645,
+      "author": "gostar",
+      "area": "libr4d / Pixtral Vision",
+      "summary": "Sweep all M bands per N-tile for M>=2048 in gemm_bf16_nt_tiled",
+      "notes": "Bit-exact; 2.12x faster Pixtral ram encode (paired with #1644 and #1643)"
+    },
+    {
+      "number": 1644,
+      "author": "gostar",
+      "area": "libr4d / Pixtral Vision",
+      "summary": "Generalize 1-pass WMMA FlashAttention embed_attn to head_dim 128",
+      "notes": "Token-identical; 1.77x faster Pixtral encode"
+    },
+    {
+      "number": 1643,
+      "author": "gostar",
+      "area": "NemoChonk / Pixtral Vision",
+      "summary": "Run replicated Pixtral encoder only on stage lead rank",
+      "notes": "Token-identical; cuts duplicate rank work on image TTFT"
+    },
+    {
+      "number": 1641,
+      "author": "foolian25",
+      "area": "Engine / Bringup",
+      "summary": "Fix TpCardPause self-deadlock loading an n-gram model next to a resident engine",
+      "notes": "v2.12.1 regression fix"
+    },
+    {
       "number": 1675,
       "author": "demilenos",
       "area": "Muse Glimmer / libr4d",

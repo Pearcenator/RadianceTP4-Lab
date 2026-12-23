@@ -1,8 +1,19 @@
 # Radiance TP4 Lab — Optimization Queue (`docs/OPTIMIZATION_QUEUE.md`)
 
-As of **2026-12-23 1:59 a.m. CST**. Base repo: `Pearcenator/RadianceTP4-Lab` (upstream **Radiance `v2.12.1`**, `60883f88`, ABI `52`; no `v2.12.2` tag yet). Hardware: **4× AMD Radeon AI PRO R9700 (`gfx1201`, 128 GiB VRAM, 256 GiB RAM, 210 W / -70 mV, stock 1258/1259 MHz MCLK, `tp-wire: exact`)**.
+As of **2026-12-23 4:00 a.m. CST**. Base repo: `Pearcenator/RadianceTP4-Lab` (upstream **Radiance `v2.12.1`**, `60883f88`, ABI `52`; no `v2.12.2` tag yet). Hardware: **4× AMD Radeon AI PRO R9700 (`gfx1201`, 128 GiB VRAM, 256 GiB RAM, 210 W / -70 mV, stock 1258/1259 MHz MCLK, `tp-wire: exact`)**.
 
 Spine playbook: [`docs/PEARCE_MODEL_OPTIMIZATION_RUNBOOK.md`](PEARCE_MODEL_OPTIMIZATION_RUNBOOK.md).
+
+---
+
+## Neon Overnight Wave 1 (`feat/upstream-wave2-pr-batch`) — **DONE Dec 23 (4:00 a.m. CST)**
+Applied `#1641`, `#1643`, `#1644`, `#1645`, `#1649`, `#1657`, `#1680` (+ `vram_budget.cpp` fix so `--prefill-staging off` skips ring reservation!), `#1681`, `gostar@48369e3ea1` (`moe_iqr_kernel` fast-path), and `gostar@5c7c6d138c` (drop unused BF16 `eff.x` on Mistral `expert_a8`). `211/211` unit tests pass.
+- **Qwen 4 35B OpenCast TP4:** **`456.0 -> 470.4 tok/s` (`+3.2%`)**, `p99 11.8 ms`, `TTFT 30 ms`, `16K PF 11,381`, `64K PF 11,212`.
+- **Muse Glimmer 1.5 TP4 (`couple_d15`):** **`275.6 -> 276.2 tok/s`** (`+5.4` vs `v2.12.1`), `p99 21.5 ms`, `TTFT 82 ms`, `16K PF 5,496`.
+- **Muse Glimmer 1.5 TP4 (`draft_tree=1`):** `c=1 230.6`, `c=2 362.9`, `c=4 543.8`, `c=8 647.5`, `16K PF 5,524`, `64K PF 5,204` (`#1657` `gqa16w` applies to TP1/TP2; TP4 uses `gqa8`).
+- **Mistral 5 Flash `pearce-165g` TP4 (`prefill-staging: "off"`):** **`145.2 tok/s`**, **`4,580` 16K PF**, **`4,528` 64K PF**, **`4.04 GiB/card` KV** (vs `3.65`). *(Caught & fixed `eff.x` drop triggering `1.15 GiB` ring which tanked PF to `3,008`!)*
+- **Mistral 5 Flash `pearce-165g` TP2 `192G` (`prefill-staging: "off"`):** **`50.0 tok/s`**, **`1,976 / 2,006 / 2,002` PF**, **`7.83 GiB/card` KV (`3.2×` stock!)**.
+- **DeepSeek V4.1 V2 TP4 (`prefill-staging: "off"`):** `123.4 tok/s` (`124.1` w/ staging on), `TTFT 96 ms`, **`8K PF 5,280 (+23.5%)`**, **`16K PF 6,381 (+6.7%)`**, **`32K PF 7,050 (+16.2%)`**, **`64K PF 7,422.3 (+16.2%)`**, **`9.51 GiB/card` KV (`14.2` full 400K ctx!)**.
 
 ---
 

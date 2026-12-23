@@ -27,6 +27,7 @@ models:
     max-num-seqs: 16
     max-num-batched-tokens: 4096
     prefill-span: 4
+    prefill-staging: "off"
     prefill-span-first: "on"
     prefill-span-min: 0
     prefill-tail-snapshot: "on"

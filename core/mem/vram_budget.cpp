@@ -355,7 +355,7 @@ static int resolve(Config& cfg, const std::vector<VramFacts>& per_rank, VramBudg
      * every expert resident) still sizes its rings per rank. */
     bool stage_from_experts = false;
     const char* stager_env = std::getenv("RADIANCE_PREFILL_STAGER");
-    const bool stager_off = stager_env && std::strcmp(stager_env, "0") == 0;
+    const bool stager_off = !cfg.prefill_staging || (stager_env && std::strcmp(stager_env, "0") == 0);
     const bool off_card = !stager_off && layer_max > 0 && b.expert_ceiling > b.experts;
     const int64_t one =
         off_card ? stage_buffer(b.expert_ceiling - b.experts, b.expert_ceiling, layer_max) : 0;
@@ -536,7 +536,9 @@ static int resolve(Config& cfg, const std::vector<VramFacts>& per_rank, VramBudg
               "                                  once its pools are final (the `prefill ring:` "
               "lines)\n"
             : (stager_off && layer_max > 0 && b.expert_ceiling > b.experts)
-            ? "    prefill staging         off   disabled by RADIANCE_PREFILL_STAGER=0\n"
+            ? (!cfg.prefill_staging
+                ? "    prefill staging         off   disabled by --prefill-staging off\n"
+                : "    prefill staging         off   disabled by RADIANCE_PREFILL_STAGER=0\n")
             : "",
         humanb(cfg.vram_weights_mib * kMiB).c_str(), "static + experts",
         humanb(cfg.vram_kv_mib * kMiB).c_str(), "the cache's share",
