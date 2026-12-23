@@ -1,6 +1,6 @@
 # Radiance TP4 Lab — Continuity (`CONTEXT.md`)
 
-As of **2026-12-22 9:21 p.m. CST**. Repo: `/Users/stephanpearce/GitPearce/Radiance`, branch `main` (upstream **Radiance `v2.12.1`**, `60883f88`, ABI `52`).
+As of **2026-12-22 9:54 p.m. CST**. Repo: `/Users/stephanpearce/GitPearce/Radiance`, branch `main` (upstream **Radiance `v2.12.1`**, `60883f88`, ABI `52`).
 
 ## Campaign
 
@@ -26,9 +26,11 @@ As of **2026-12-22 9:21 p.m. CST**. Repo: `/Users/stephanpearce/GitPearce/Radian
     - **Glimmer 1.5 Wave G2 (`bf16` KV, `d15`, `tp-wire: exact`, `--passes 5`):** Stock `IQ8R` won speed on **TP4** (`270.8` vs `dyn8-i8` `252.1` vs `KTQ h750-iq8r` `230.7 tok/s`) and **TP2** (`167.7` vs `h750-iq8r` `155.3` vs `dyn8-i8` `153.6 tok/s`, `16K PF 3,957` vs `3,186` vs `3,815`). `h750-iq8r` `c=8` TP4 dropped to `408.3` (`int8_verify` auto-off > `5.10 bpw`). `draft-verify: block` **NO-GO** (`227.1 tok/s`). **`RADIANCE_MUSE_DRAFT_TREE=1` jumped `h750-iq8r` TP4 `+6.2%` (`230.7 -> 245.1 tok/s`)**, making `draft_tree` on stock `IQ8R` the top Wave G3 target.
     - **Glimmer 1.5 Wave G3 `draft_tree` (opt-in `RADIANCE_MUSE_DRAFT_TREE=1`, `attn_paged_qrow_tree` via `libr4d_museglimmer.so`):** Wired into stock `arch/museglimmer/museglimmer.cpp` (default off; smoke `17×23=391` exact). **TP4:** `270.0` single (`p99 24.9 ms`, `16K/64K PF 5,301 / 5,152`), `c=1 224.2`, **`c=2 356.5 (+6.9%)`**, **`c=4 553.2 (+42.9%)`**, `c=8 658.2`. **TP2:** **`179.2 tok/s (+6.9%)`** (`16K/64K PF 3,967 / 3,680`, `2× TP2 ≈ 358 tok/s`).
     - **Glimmer 1.5 Wave G0 `reasoning_effort` 4-task smoke (`temp=0`):** `low` **`4/4` in `1.91 s` (5× faster)** vs `medium` `6.05 s`, `high` `9.80 s`, `xhigh` `9.54 s`.
-- **In flight — Dec 22, 9:21 p.m. CST:**
-  - No running jobs on `aibuild`; all 4 GPUs idle. `muse-attn-only` plugin dir (`museglimmer.so` + `libr4d_museglimmer.so`) ready at `/srv/radiance-flash/oot-plugins/muse-attn-only`.
-  - Next in [`docs/OPTIMIZATION_QUEUE.md`](docs/OPTIMIZATION_QUEUE.md): restart `radiance-qwen4-prod` onto `v2.12.1` (verified `opencast 4.1.0`) + config sweep (`8K` chunk, `48 GiB` prefix cache, `tip-only`) + clear Unraid `/tmp/pearcegpt-successor-health.hold` (operator approval before touching prod); Glimmer G3 remaining (`muse_attn_paged_gate_tree` fusion for `-3.3 ms` p99, `gemm_i8a8_gated` `g256`, NoPE full-attn kernel); DS4.1 Pelican V1 vs V2 max A/B; optional `RADIANCE_ML5_MTP_QTEMP`.
+    - **Glimmer 1.5 `muse_attn_paged_gate_tree`:** **NO-GO** (`265.5` TP4 / `177.6` TP2 vs `270.0` / `179.2` with `attn_paged_qrow_tree`); reverted cleanly.
+    - **Qwen 4 35B OpenCast `v2.12.1` isolated sweep (`opencast 4.1.0`, `--passes 5`):** `8K/24G` hit `452.6 tok/s` (`+3.2%` vs `v2.12.0` `438.4`); **`4K/24G` won every metric** at **`456.0 tok/s` (`+4.0%`)**, **`19.57 GiB` KV (`+7.9%`)**, and **`11,399` 16K PF (`+8.4%`) / `11,173` 64K PF (`+5.2%`)** (`configs/tp4-qwen4-35b-opencast.yaml` updated). `tip-only` dropped host checkpoint RAM `9.56 -> 2.12 GiB` (`-7.44 GiB`).
+- **In flight — Dec 22, 9:54 p.m. CST:**
+  - No running jobs on `aibuild`; all 4 GPUs idle. Clean `8f81e6e4` `museglimmer.so` restored in `/srv/radiance-flash/oot-plugins/muse-attn-only`.
+  - Next in [`docs/OPTIMIZATION_QUEUE.md`](docs/OPTIMIZATION_QUEUE.md): operator approval to restart `radiance-qwen4-prod` onto `v2.12.1` + `4K` chunk (optionally `48 GiB` prefix cache + `tip-only`) and clear Unraid `/tmp/pearcegpt-successor-health.hold`; Glimmer G3 (`gemm_i8a8_gated` `g256`, NoPE full-attn kernel); DS4.1 Pelican V1 vs V2 max A/B; optional `RADIANCE_ML5_MTP_QTEMP`.
 - **Open operator choice:**
   - Whether to redirect or keep the older public `NemoChonk-Flash-422B-IQ3R-RAD` HF repo.
   - Note: `RadianceOpenCast` on `aibuild` (`/srv/radiance-flash/ocast-v58b-test/RadianceOpenCast`) still has uncommitted local chain/opt changes (`M src/exports.cpp`, `M src/opencast_hip.hip`); do not overwrite or pull over it.

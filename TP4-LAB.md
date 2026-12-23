@@ -17,7 +17,7 @@ All 8 active production models (plus Hemmingway 1.5 retained from v2.11.0) were 
 
 | Model | Role / Quant | Weighted Decode | Code / Reasoning | Update p99 | TTFT p50 | Prefill 16K | Prefill 64K | Primary Config |
 | --- | --- | ---: | ---: | ---: | ---: | ---: | ---: | --- |
-| **Qwen 4 35B OpenCast** *(default live)* | 35B-A3B MoE (`IQ6R`, MTP-11, OpenCast v5.8b) | **438.4 tok/s** | 446.9 / 389.7 | 12.1 ms | 30 ms | 10,466 tok/s | 10,563 tok/s | [`configs/tp4-qwen4-35b-opencast.yaml`](configs/tp4-qwen4-35b-opencast.yaml) |
+| **Qwen 4 35B OpenCast** *(default live)* | 35B-A3B MoE (`IQ6R`, MTP-11, OpenCast `4.1.0`, `4K` chunk, `v2.12.1`) | **456.0 tok/s** | 500.1 / 391.3 | 12.1 ms | 30 ms | 11,399 tok/s | 11,173 tok/s | [`configs/tp4-qwen4-35b-opencast.yaml`](configs/tp4-qwen4-35b-opencast.yaml) |
 | **Mistral Nano 95B** | 95B-A7B latent MoE (`IQ8R`, `all_vram`, MTP-4) | **321.9 tok/s** | 324.7 / 288.0 | 8.8 ms | 36 ms | 13,457 tok/s | 13,213 tok/s | [`configs/tp4-nemochonk-nano-allvram.yaml`](configs/tp4-nemochonk-nano-allvram.yaml) |
 | **Qwen 3.8 Flash Next** | MoE (`IQR-V4`, 114 GiB, `all_vram`, i8 KV) | **321.4 tok/s** | 339.6 / 268.2 | 15.1 ms | 50 ms | 8,461 tok/s | 8,361 tok/s | [`configs/tp4-qwen38-flash-next.yaml`](configs/tp4-qwen38-flash-next.yaml) |
 | **Muse Glimmer 1.5 30B** | 30B multimodal (`IQ8R`, `all_vram`, DFlash2-15 + coupling, `bf16` KV) | **270.8 tok/s** | 274.5 / 254.0 | 21.6 ms | 84 ms | 5,473 tok/s | 5,136 tok/s | [`configs/tp4-muse-glimmer-1.5.yaml`](configs/tp4-muse-glimmer-1.5.yaml) |
@@ -55,6 +55,11 @@ All 8 active production models (plus Hemmingway 1.5 retained from v2.11.0) were 
 - **Muse Glimmer 1.5 30B Wave G3 `draft_tree` on stock `IQ8R` (opt-in `RADIANCE_MUSE_DRAFT_TREE=1`, `attn_paged_qrow_tree` via `libr4d_museglimmer.so`, `bf16` KV, `d15`, smoke `17×23=391` exact):**
   - **TP4:** **`270.0 tok/s`** single-stream (`p99 24.9 ms`, `TTFT 86 ms`, `16K/64K` PF `5,301 / 5,152`; `+3.3 ms` p99 vs `couple_d15` because `op_attn_tree` skips `attn_decode_ghq` fusion). Concurrency (`48/48` ok, auto short-block 7-node tree from `c=2` on): `c=1 224.2`, **`c=2 356.5 (+6.9%)`**, **`c=4 553.2 (+42.9% vs 387.1)`**, `c=8 658.2`.
   - **TP2:** **`179.2 tok/s`** (**`+6.9%`** vs `couple_d15` `167.7 tok/s`, `p99 36.9 ms`, `TTFT 109 ms`, PF `2K 3,701 / 8K 3,941 / 16K 3,967 / 32K 3,892 / 64K 3,680`) — **`2× TP2` ≈ `358 tok/s` aggregate**.
+  - Fused `muse_attn_paged_gate_tree`: **NO-GO** (`265.5 tok/s` / `p99 25.7 ms` TP4, `177.6 tok/s` TP2; reverted to `attn_paged_qrow_tree`).
+- **Qwen 4 35B OpenCast `v2.12.1` isolated sweep (`opencast 4.1.0`, `OPENCAST_BUNDLE` + `RADIANCE_AR_CODED=1` + `RADIANCE_HC_QUANT_E4M3=1`, `--passes 5`):**
+  - `8K / 24G` (parity vs `v2.12.0` `438.4 tok/s`): `452.6 tok/s` (`+3.2%`, `p99 12.1 ms`, `18.14 GiB` KV, PF `8K 10,406 / 16K 10,511 / 32K 10,490 / 64K 10,617`).
+  - **`4K / 24G` (winner):** **`456.0 tok/s` (`+4.0%` vs `v2.12.0`)**, `p99 12.1 ms`, **`19.57 GiB` KV (`+7.9%`, `6.5` sessions)**, PF **`2K 10,422 / 8K 11,301 (+8.6%) / 16K 11,399 (+8.4%) / 32K 11,267 (+7.4%) / 64K 11,173 (+5.2%)`**.
+  - `8K / 48G / tip-only`: `449.2 tok/s` (`p99 12.3 ms`, PF `16K 10,514 / 64K 10,556`), pinned host checkpoint RAM dropped **`9.56 -> 2.12 GiB` (`-7.44 GiB`)**.
 
 ### Mistral Flash 422B `pearce-165g` Wave 4 (v2.12.0, `bf947001`)
 

@@ -23,7 +23,7 @@ models:
     kv-cache-dtype: bf16
     prefix-cache-mib: 24576
     prefix-cache-ttl: 0
-    max-num-batched-tokens: 8192
+    max-num-batched-tokens: 4096
     checkpoint-interval: 4096
     tp-wire: exact
     weight-prefetch: "off"
@@ -35,7 +35,7 @@ models:
     draft-depth-stop: 0.88
     draft-verify: traversal
     draft-suffix: "off"
-    prefill-span: 2
+    prefill-span: 1
     prefill-span-min: 0
     prefill-span-first: "on"
     prefill-tail-snapshot: "off"
