@@ -1,8 +1,18 @@
 # Radiance TP4 Lab — Optimization Queue (`docs/OPTIMIZATION_QUEUE.md`)
 
-As of **2026-12-23 9:00 a.m. CST**. Base repo: `Pearcenator/RadianceTP4-Lab` (upstream **Radiance `v2.12.1`**, `60883f88`, ABI `52`; **new upstream `v2.13.0` (`fdf733d9`) tagged 2:15 a.m. CST** — next rebase target). Hardware: **4× AMD Radeon AI PRO R9700 (`gfx1201`, 128 GiB VRAM, 256 GiB RAM, 210 W / -70 mV, stock 1258/1259 MHz MCLK, `tp-wire: exact`, PCIe 4.0 x16 root ports)**.
+As of **2026-12-23 11:30 a.m. CST**. Base repo: `Pearcenator/RadianceTP4-Lab` (upstream **Radiance `v2.13.0`**, `fdf733d9`, ABI `53`; 19 carried PRs after dropping 15 merged upstream). Hardware: **4× AMD Radeon AI PRO R9700 (`gfx1201`, 128 GiB VRAM, 256 GiB RAM, 210 W / -70 mV, stock 1258/1259 MHz MCLK, `tp-wire: exact`, PCIe 4.0 x16 root ports)**.
 
 Spine playbook: [`docs/PEARCE_MODEL_OPTIMIZATION_RUNBOOK.md`](PEARCE_MODEL_OPTIMIZATION_RUNBOOK.md).
+
+---
+
+## Upstream `v2.13.0` Rebase (`merge/v2.13.0`, ABI `53`) — **DONE Dec 23 (11:30 a.m. CST)**
+Full summary: [`docs/merges/2026-12-23-v2.13.0.md`](merges/2026-12-23-v2.13.0.md).
+- Merged `v2.13.0` (`fdf733d9`, 232 files changed) with Neon diff audit; dropped 15 merged/superseded PRs (`docs/carried_prs.json`: `34 -> 19`), kept `#1592`'s 6 TP4 safety guards + `#1515` `router_fuse` guard in `lab_only_stacks`.
+- **`212/212` host unit tests passed (`0` failed)**; rebuilt `opencast 4.1.0` against merged ABI `53` headers (`build-abi53/opencast.so`, `ocast_plugin_test` passed, `rad-info --plugins` clean).
+- **7-model 5-pass prod speed check (zero regressions, all `SMOKE: '391'`):** Qwen 4 `451.8` (`p99 12.0 ms`, `16K PF 11,355`, `19.57 GiB` KV), Nano `321.4` (`8.6 ms`, `13,452`), QFN `346.1` (`15.1 ms`, `8,513`), Glimmer `263.9` (`21.5 ms`, `5,539`), ERNIE `152.5` (`32.4 ms`, `2,619`), ML5 TP4 `143.4` (`25.7 ms`, `4,558`, `4.04 GiB` KV), DS4.1 V2 `118.9` (`26.7 ms`, `6,517` 16K / `7,444` 64K, `9.51 GiB` KV).
+- Staged at `/srv/radiance-flash/tp4-main-v2130/build` awaiting cutover approval; live `radiance-qwen4-prod` intact (`HTTP 200` on `11437`, Unraid hold cleared, `568G` free).
+- Created reusable skill `radiance-rebase` (`~/.agents/skills/radiance-rebase`).
 
 ---
 

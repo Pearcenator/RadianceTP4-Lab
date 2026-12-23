@@ -1180,6 +1180,7 @@ private:
      * the hold is spent, or the chunk would wait as long as the decoders keep stepping ahead. */
     int64_t interleave_left_ = 0;
     int64_t held_prefill_ = 0;
+    int64_t held_decode_ = 0;
     /* --prefill-interleave auto: the decode-only steps after a chunk (interleave_steps), sized by
      * the running means of a step that carried a chunk and of a decode step, in seconds, fed by
      * step_finished. */

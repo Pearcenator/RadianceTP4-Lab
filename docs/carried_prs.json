@@ -1,9 +1,9 @@
 {
   "upstream_repo": "StillDeadcode/radiance",
   "upstream_url": "https://codeberg.org/StillDeadcode/radiance",
-  "base_tag": "v2.12.1",
-  "base_commit": "60883f88",
-  "abi_version": 52,
+  "base_tag": "v2.13.0",
+  "base_commit": "fdf733d9",
+  "abi_version": 53,
   "carried_prs": [
     {
       "number": 1681,
@@ -16,22 +16,22 @@
       "number": 1680,
       "author": "bakon",
       "area": "Config / Prefill Staging",
-      "summary": "Add --prefill-staging on|off flag (extended in vram_budget.cpp to skip ring reservation)",
-      "notes": "Huge TP4/TP2 wins: DS4.1 64K PF 6,386 -> 7,422 (+16.2%, +1.0 GiB KV/card); ML5 TP4 145.2 t/s / 4,580 16K PF / 4.04 GiB KV; ML5 TP2 50.0 t/s / 1,976 16K PF / 7.83 GiB KV (3.2x)"
+      "summary": "Add --prefill-staging on|off flag (extended in vram_budget.cpp + engine_bringup.cpp to skip ring reservation)",
+      "notes": "Combined with v2.13.0 heavy_spill auto-skip; major TP4/TP2 wins on PCIe 4.0 x16 rigs (DS4.1 64K PF 7,441.0 +16.2%, ML5 TP4 145.2 / 4.04 GiB KV, ML5 TP2 7.83 GiB KV 3.2x)"
     },
     {
       "number": 1657,
       "author": "ErikBAndersen",
       "area": "Muse Glimmer / libr4d",
       "summary": "Windowed decode rows (gqa16w) for sliding layers at q_len <= 16",
-      "notes": "Applies to TP1/TP2 (TP4 Glimmer uses gqa8); neutral/slight gain on TP4 (276.2 couple, c=4 543.8 / c=8 647.5 tree)"
+      "notes": "Applies to TP1/TP2 (TP4 Glimmer uses gqa8); neutral/slight gain on TP4"
     },
     {
       "number": 1649,
       "author": "sodre90",
       "area": "libr4d / DeepSeek V4.1",
       "summary": "Keep fast index_score and 2-level index_topk active past 262,144 positions",
-      "notes": "Supports 400K context preset; verified clean on DS4.1 V2 TP4 (124.1 t/s, 16K PF 5,982 -> 6,381 w/ staging off)"
+      "notes": "Supports 400K context preset; verified clean on DS4.1 V2 TP4"
     },
     {
       "number": 1645,
@@ -59,21 +59,21 @@
       "author": "foolian25",
       "area": "Engine / Bringup",
       "summary": "Fix TpCardPause self-deadlock loading an n-gram model next to a resident engine",
-      "notes": "v2.12.1 regression fix"
+      "notes": "v2.12.1 regression fix; still not in v2.13.0"
     },
     {
       "number": 1675,
       "author": "demilenos",
       "area": "Muse Glimmer / libr4d",
       "summary": "Fuse attention gating and rotated o_proj quantisation via gate_had_quant_i8g",
-      "notes": "Verified on 4x R9700 IQ8R bf16 KV: couple_d15 270.8 -> 275.6 tok/s (+1.8%, TTFT 84->81 ms); with draft_tree=1 270.0 -> 291.5 tok/s (+8.0%)"
+      "notes": "Verified on 4x R9700 IQ8R bf16 KV: couple_d15 270.8 -> 275.6 tok/s (+1.8%); with draft_tree=1 270.0 -> 291.5 tok/s (+8.0%)"
     },
     {
       "number": 1673,
       "author": "gregnetau",
       "area": "Device / Host Pinning",
       "summary": "Advise MADV_NOHUGEPAGE after pin_pieces locks host memory to stop khugepaged stalls",
-      "notes": "Prevents 0.1s+ all-card stalls when 4 KiB fallback pages sit in pinned ranges (14.0 GiB seen on aibuild ds41-ram boot)"
+      "notes": "Prevents 0.1s+ all-card stalls when 4 KiB fallback pages sit in pinned ranges"
     },
     {
       "number": 1672,
@@ -83,53 +83,18 @@
       "notes": "Verified on 4x R9700 ds41-ram: 118.8 -> 124.0 tok/s (+4.4%), TTFT 100 -> 96 ms"
     },
     {
-      "number": 1638,
-      "author": "gostar",
-      "area": "Scheduler / KV Loan",
-      "summary": "Pre-reclaim KV loan once at admission for lone multi-chunk prefills",
-      "notes": "Manually merged upstream for next release (post-v2.12.1)"
-    },
-    {
-      "number": 1637,
-      "author": "gostar",
-      "area": "Mover / DMA Queue",
-      "summary": "Raise soft DMA queue limit kDmaBehindMax from 512 to 2048",
-      "notes": "Manually merged upstream for next release (post-v2.12.1)"
-    },
-    {
       "number": 1668,
       "author": "Pearcenator (vick2djax)",
       "area": "libquant / GPTQ TCQ",
       "summary": "Refuse tcq_order=1 with tcq_colf=1 (prevents un-unpermuted scale.col)",
-      "notes": "Caught during Mistral 5 Flash 422B Phase 2.3 GPTQ (+0.0029 mean KLD bug); equivalent guard carried locally"
-    },
-    {
-      "number": 1596,
-      "author": "Pearcenator (vick2djax)",
-      "area": "libgeneric / Coupled MTP",
-      "summary": "Honor shortlist ids in row_topk f32 dsp8_s2 fast path",
-      "notes": "Fixes v2.12.0 regression that dropped coupled --draft-vocab decode (~60% loss) on Mistral Nano 95B and Flash 422B"
-    },
-    {
-      "number": 1589,
-      "author": "Pearcenator (vick2djax)",
-      "area": "NemoChonk / MoE MTP",
-      "summary": "Pass unscoped glm_router stem in MoeQ to prevent doubled mtp.mtp. router prefix on v2.11+ containers",
-      "notes": "Fixes boot crash on pruned NemoChonk Flash 422B .rad files while keeping legacy doubled-prefix containers working"
+      "notes": "Open upstream on Codeberg; equivalent guard carried locally"
     },
     {
       "number": 1581,
       "author": "Pearcenator (vick2djax)",
       "area": "DSpark / DeepSeek",
       "summary": "Truncate DSpark post-backbone head, top-k, and walk to draft-depth-max",
-      "notes": "Eliminates wasted draft slots beyond configured draft-depth-max"
-    },
-    {
-      "number": 1582,
-      "author": "Pearcenator (vick2djax)",
-      "area": "DeepSeek V4.1 ViT",
-      "summary": "Fuse ViT residual add, SiLU act_mul, and merger GELU (-65 launches/image)",
-      "notes": "Speeds up DeepSeek V4.1 vision tower prefill"
+      "notes": "Declined upstream; carried locally to avoid wasted draft slots"
     },
     {
       "number": 1430,
@@ -146,60 +111,11 @@
       "notes": "Halves collective synchronization overhead on paired projections"
     },
     {
-      "number": 1564,
-      "author": "gostar",
-      "area": "NemoChonk / rad-convert",
-      "summary": "Support per-layer pruned expert widths and --reuse missing shards",
-      "notes": "Required for width-pruned NemoChonk Flash 422B and Kintsugi mixed-rate conversion"
-    },
-    {
-      "number": 1575,
-      "author": "gostar",
-      "area": "NemoChonk / TP4 AR",
-      "summary": "Enable bounded AR slots and raise TP4 P2P window cap to 16 MiB",
-      "notes": "Reduces prefill collective chunking overhead on 4x R9700"
-    },
-    {
-      "number": 1576,
-      "author": "gostar",
-      "area": "Placement / Vision",
-      "summary": "Share one pinned host copy of replicated encoder towers across TP ranks",
-      "notes": "Cuts pinned host RAM usage by 4x on TP4 multimodal models"
-    },
-    {
-      "number": 1591,
-      "author": "gostar",
-      "area": "TP4 Collectives / libr4d",
-      "summary": "Window ar_gather_4rank over bounded AR slots",
-      "notes": "Eliminates staging bottlenecks on large TP4 prefill batches"
-    },
-    {
-      "number": 1595,
-      "author": "gostar",
-      "area": "NemoChonk / libr4d",
-      "summary": "Support group=256 (IQ8R) in wres_read_had_quant_i8g{,_dual}",
-      "notes": "Fuses wide-residual read + RMSNorm + FWHT128 + per-256 int8 quantisation on IQ8R Nano 95B and Flash 422B"
-    },
-    {
-      "number": 1592,
-      "author": "gostar",
-      "area": "NemoChonk / libr4d",
-      "summary": "Fuse 4-rank exact coded two-shot all_reduce with wres_write (+ 4 TP4 lab correctness fixes)",
-      "notes": "Includes Wres4Args 88B padding fix, exact coded slot_bytes floor, bounds/alias/wire guards, and decode-only chaining"
-    },
-    {
-      "number": 1515,
-      "author": "Nunze",
-      "area": "NemoChonk / libr4d",
-      "summary": "Fused logit-bias sigmoid router and wres_read REG_CACHE for n <= 6144 (Mistral Flash 422B)",
-      "notes": "Eliminates router launches and keeps wide-residual vectors in VGPRs on 422B"
-    },
-    {
       "number": 1561,
       "author": "ErikBAndersen",
       "area": "Engine / Offloaded Prefill",
       "summary": "Choose prefill chunk size from host-tiered expert traffic with mid-chunk resume checkpoints",
-      "notes": "Reduces host-RAM expert PCIe re-reads during long prefill on offloaded MoEs"
+      "notes": "Adds RadBatch::ckpt_next (ABI 53 +8 B vs stock upstream)"
     },
     {
       "number": 1493,
@@ -221,27 +137,6 @@
       "area": "Prefix Cache",
       "summary": "Prefer keeping checkpoints needed by queued text requests",
       "notes": "Prevents premature checkpoint eviction under concurrent agent traffic"
-    },
-    {
-      "number": 1587,
-      "author": "demilenos",
-      "area": "Scheduler",
-      "summary": "Discard stale waiting queue indices before overdue preemption checks",
-      "notes": "Concurrency stability fix"
-    },
-    {
-      "number": 1588,
-      "author": "eniga",
-      "area": "Chat / Tool Calling",
-      "summary": "Honour tool_choice and parallel_tool_calls on Muse Glimmer and forced calls generally",
-      "notes": "Improves structured tool calling reliability"
-    },
-    {
-      "number": 1577,
-      "author": "mabe9000",
-      "area": "HIP / Kernel Safety",
-      "summary": "Make HIP kernel argument struct padding explicit",
-      "notes": "Prevents uninitialized kernarg padding UB on ROCm 7.2"
     }
   ],
   "lab_only_stacks": [
@@ -250,12 +145,12 @@
       "summary": "u1_pack10, fused ar_mhc_pcn_hq_tail, swiglu_clamped_had_quant_i8g, pitched-Y gemm_i8a8, 16 MiB weight prefetch, CHAIN_MAX_ROWS=64, lock-free EMA depth cut, 3+ width 0-spill pinning, RADIANCE_ENGRAM_ODIRECT=1, and opt-in RADIANCE_DS41_EFFORT_TIERS=1"
     },
     {
-      "name": "NemoChonk TP4 Super-Optimizations",
-      "summary": "Fused wres_write_read_rmsnorm_had_quant_i8g (toggleable via RADIANCE_ML5_WRN_FUSE=0|1) and Wave 1C group=128 ar_rmsnorm_had_quant_i8g_4rank"
+      "name": "NemoChonk TP4 Super-Optimizations & Upstream Safety Guards",
+      "summary": "Fused wres_write_read_rmsnorm_had_quant_i8g (toggleable via RADIANCE_ML5_WRN_FUSE=0|1), Wave 1C group=128 ar_rmsnorm_had_quant_i8g_4rank, #1515 router_fuse guard for sigmoid_logit n_group<=1, and 6 TP4 safety guards on merged #1592 ar_wres_write_4rank (wire!=0, alias, M/max_numel bounds, decode-only chaining, Wres4Args pad=0, min_coded slot_bytes floor)"
     },
     {
       "name": "Lab Plugins, Configs & Benchmark Dashboard",
-      "summary": "20-cell DeepSeek & 8-model TP4 verified configs, tools/ds41_presets.py, plugin/glm (Hy4), out-of-tree OpenCast v2 ABI 52 build support, YAML/radisa CI checks, live Codeberg PR tracker, and interactive BetterBench dashboard"
+      "summary": "20-cell DeepSeek & 8-model TP4 verified configs, tools/ds41_presets.py, plugin/glm (Hy4), out-of-tree OpenCast v2 ABI 53 build support, YAML/radisa CI checks, live Codeberg PR tracker, and interactive BetterBench dashboard"
     }
   ]
 }

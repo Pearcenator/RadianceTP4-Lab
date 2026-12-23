@@ -73,10 +73,10 @@ int strategy_parse(const char* s, Strategy* out) {
     return RAD_E_INVAL;
 }
 
-Budgets Budgets::from(const Config& c) {
+Budgets Budgets::from(const Config& c, int rank) {
     Budgets b;
     b.vram_weights = c.vram_weights_mib * 1024 * 1024;
-    b.host_pool    = c.host_pool_total_mib_for_rank(0) * 1024 * 1024;
+    b.host_pool    = c.host_pool_total_mib_for_rank(rank) * 1024 * 1024;
     b.ssd          = c.weights_disk_tier;
     return b;
 }
@@ -1511,7 +1511,7 @@ int Planner::plan(Plan* out) {
     out->world_size = in_.world_size;
     out->dynamic = !cfg.deterministic;
 
-    const Budgets b = Budgets::from(cfg);
+    const Budgets b = Budgets::from(cfg, in_.rank);
     out->vram_budget = b.vram_weights;
     out->host_budget = b.host_pool;
     ssd_ = b.ssd;

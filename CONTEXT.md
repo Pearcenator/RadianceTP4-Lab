@@ -1,6 +1,6 @@
 # Radiance TP4 Lab — Continuity (`CONTEXT.md`)
 
-As of **2026-12-23 9:00 a.m. CST**. Repo: `/Users/stephanpearce/GitPearce/Radiance`, branch `main` (upstream **Radiance `v2.12.1`**, `60883f88`, ABI `52`; **new upstream tag `v2.13.0` (`fdf733d9`, 232 files changed) dropped at 2:15 a.m. CST today** — next rebase target). `radiance-qwen4-prod` live on `11437` (`tp4-main-v2121`, `HTTP 200`), Unraid hold cleared, `572G` free on `aibuild`. Staged winning overnight build (`PR #50` + `PR #51` + Wave 3/4 `--passes 20` lock-ins) ready in `/srv/radiance-flash/tp4-main-v2121-post/build`.
+As of **2026-12-23 11:30 a.m. CST**. Repo: `/Users/stephanpearce/GitPearce/Radiance`, branch `main` (upstream **Radiance `v2.13.0`**, `fdf733d9`, ABI `53`; **19** carried PRs after dropping 15 merged upstream). `radiance-qwen4-prod` live on `11437` (`tp4-main-v2121`, `HTTP 200`), Unraid hold cleared, `568G` free on `aibuild`. Verified `v2.13.0` build (with `build-abi53/opencast.so`) staged in `/srv/radiance-flash/tp4-main-v2130/build` — see [`docs/merges/2026-12-23-v2.13.0.md`](docs/merges/2026-12-23-v2.13.0.md).
 
 ## Campaign
 

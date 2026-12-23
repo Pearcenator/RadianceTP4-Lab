@@ -50,7 +50,7 @@ struct Budgets {
     int64_t host_pool = 0;       /* bytes; the pinned host tier. 0 = no host tier */
     bool    ssd = false;         /* --weights-disk-tier was given */
 
-    static Budgets from(const Config& c);
+    static Budgets from(const Config& c, int rank = 0);
 };
 
 /* ------------------------------------------------------------------ the movement unit */

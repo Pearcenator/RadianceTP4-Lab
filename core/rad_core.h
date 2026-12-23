@@ -9,10 +9,12 @@
 #include "lora/config.h"
 #include "plugin/options.h"
 
+#include <cstddef>
 #include <map>
 #include <memory>
 #include <optional>
 #include <string>
+#include <type_traits>
 #include <unordered_map>
 #include <vector>
 
@@ -393,6 +395,17 @@ struct LoraAlias {
     int64_t     from_lo = 0, from_hi = 0, to_lo = 0;
 };
 
+/* Every RadVideoGenBatch the core hands a plugin (RadBatch::vgen_b) is the first member of one of
+ * these, so rad_video_gen_cont finds the pass's continuation state beside it. */
+struct VideoGenPass {
+    RadVideoGenBatch v{};
+    RadVideoGenCont  cont{};
+    static const VideoGenPass* of(const RadVideoGenBatch* b) {
+        return reinterpret_cast<const VideoGenPass*>(b);
+    }
+};
+static_assert(std::is_standard_layout_v<VideoGenPass> && offsetof(VideoGenPass, v) == 0);
+
 /* Everything declare produced. The core owns it; the plugin only ever sees handles into it. */
 class Program {
 public:
@@ -502,10 +515,13 @@ public:
         /* "" for an absent template; tmpl_ref and ref_item RadAudioGenDecl's references */
         std::string name, tmpl, tmpl_plain, neg_tmpl, tmpl_ref, ref_item;
         std::string tmpl_ref_instruct, neg_tmpl_ref;
+        std::vector<std::string> voices;    /* rad_audio_voices */
     } agen_str;
     bool is_audio_generator() const { return audio_gen.max_lanes != 0; }
     /* What it makes (rad_audio_kind): RAD_AUDIO_SPEECH or RAD_AUDIO_MUSIC, 0 when not stated. */
     int32_t audio_kind = 0;
+    /* rad_audio_voices: 1 when names beyond agen_str.voices are taken too. */
+    int32_t audio_voice_free = 0;
     /* The declared video generator (rad_declare_video_generator); `max_lanes` 0 when none. */
     RadVideoGenDecl video_gen{};
     struct VideoGenStrings {
@@ -518,6 +534,12 @@ public:
         std::vector<int64_t>     decoder_max_area;
     } vgen_str;
     bool is_video_generator() const { return video_gen.max_lanes != 0; }
+    /* rad_video_long: all zero when not stated. */
+    struct VideoLong {
+        int64_t max_long_chunks = 0;
+        int32_t long_overlap_chunks = 0;
+        int32_t keyframes_with_refs = 0;
+    } video_long;
     /* The image or video generator's recommended ranges (rad_gen_recommend): min_steps 0 when
      * none were stated, the guidance pair negative when none was. */
     struct GenRecommended {
@@ -1586,6 +1608,7 @@ struct Config {
     int32_t     calib_layer_hi = 0;
     bool calib() const { return !calib_corpus.empty(); }
     std::string kld_out;                /* --kld-out FILE: the report as JSON, rows beside it */
+    std::string kld_progress;           /* --kld-progress FILE: a line a document as it finishes */
     bool kld() const { return !kld_record.empty() || !kld_ref.empty(); }
 
     /* ---------------- DIAGNOSIS (core/diag/diagnose.h, core/engine_diagnose.cpp) ----------------
@@ -1784,8 +1807,13 @@ struct Config {
      * container's profile. */
     std::string expert_profile;
     /* --expert-split LIST: the routed experts a layer each rank holds, in rank order
-     * (RadBuildCtx::expert_split, arch/common/rad_expert_split.h); empty is the even split. */
+     * (RadBuildCtx::expert_split, rad_expert_split.h); empty is the even split. */
     std::string expert_split;
+    /* --per-card-budget on|off: under an uneven --expert-split on cards of different capacity,
+     * `on` sizes each card by its own memory, moving a larger card's surplus to its weights pool
+     * (core/mem/vram_budget.h, VramBudget::per_card); `off` (the default) keeps the smallest card's
+     * budget for every rank. Equal cards are unaffected either way. */
+    std::string per_card_budget = "off";
     /* --weight-sidecar FILE: a container whose entries replace the model container's of the same
      * name and logical shape in another encoding (Engine::open_weight_sidecar); empty is none. */
     std::string weight_sidecar;

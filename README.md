@@ -27,14 +27,12 @@ Measured on **Radiance `v2.12.1` + TP4-Lab** (`BetterBench v26.12.2.2`, `210 W /
 <!-- UPSTREAM-PRS:START -->
 ## Upstream PRs Carried Here (Not Yet in Base Radiance)
 
-Base upstream release: **[Radiance `v2.12.1`](https://codeberg.org/StillDeadcode/radiance/src/tag/v2.12.1)** (`60883f88`, ABI `52`). Carrying **34** upstream PRs (13 open, 21 closed).
-
-> **New upstream Radiance tag detected:** [`v2.13.0`](https://codeberg.org/StillDeadcode/radiance/src/tag/v2.13.0) (this branch is currently based on `v2.12.1`).
+Base upstream release: **[Radiance `v2.13.0`](https://codeberg.org/StillDeadcode/radiance/src/tag/v2.13.0)** (`fdf733d9`, ABI `53`). Carrying **19** upstream PRs (13 open, 6 closed).
 
 | Upstream PR | Author | Area | What It Adds | Live Upstream Status |
 | --- | --- | --- | --- | --- |
 | [#1681](https://codeberg.org/StillDeadcode/radiance/pulls/1681) | gregnetau | Device / Host Pinning | Lock ROCr shared host ranges and warn when vm.compact_unevictable_allowed=1 | Open upstream |
-| [#1680](https://codeberg.org/StillDeadcode/radiance/pulls/1680) | bakon | Config / Prefill Staging | Add --prefill-staging on\|off flag (extended in vram_budget.cpp to skip ring reservation) | Open upstream |
+| [#1680](https://codeberg.org/StillDeadcode/radiance/pulls/1680) | bakon | Config / Prefill Staging | Add --prefill-staging on\|off flag (extended in vram_budget.cpp + engine_bringup.cpp to skip ring reservation) | Open upstream |
 | [#1657](https://codeberg.org/StillDeadcode/radiance/pulls/1657) | ErikBAndersen | Muse Glimmer / libr4d | Windowed decode rows (gqa16w) for sliding layers at q_len <= 16 | Open upstream |
 | [#1649](https://codeberg.org/StillDeadcode/radiance/pulls/1649) | sodre90 | libr4d / DeepSeek V4.1 | Keep fast index_score and 2-level index_topk active past 262,144 positions | Open upstream |
 | [#1645](https://codeberg.org/StillDeadcode/radiance/pulls/1645) | gostar | libr4d / Pixtral Vision | Sweep all M bands per N-tile for M>=2048 in gemm_bf16_nt_tiled | Open upstream |
@@ -44,36 +42,21 @@ Base upstream release: **[Radiance `v2.12.1`](https://codeberg.org/StillDeadcode
 | [#1675](https://codeberg.org/StillDeadcode/radiance/pulls/1675) | demilenos | Muse Glimmer / libr4d | Fuse attention gating and rotated o_proj quantisation via gate_had_quant_i8g | Open upstream |
 | [#1673](https://codeberg.org/StillDeadcode/radiance/pulls/1673) | gregnetau | Device / Host Pinning | Advise MADV_NOHUGEPAGE after pin_pieces locks host memory to stop khugepaged stalls | Open upstream |
 | [#1672](https://codeberg.org/StillDeadcode/radiance/pulls/1672) | gregnetau | libr4d / DeepSeek V4.1 | Walk live experts in r4d_ggml_wmma_moe at every decode height when sharded across ranks | Open upstream |
-| [#1638](https://codeberg.org/StillDeadcode/radiance/pulls/1638) | gostar | Scheduler / KV Loan | Pre-reclaim KV loan once at admission for lone multi-chunk prefills | Closed upstream (review) |
-| [#1637](https://codeberg.org/StillDeadcode/radiance/pulls/1637) | gostar | Mover / DMA Queue | Raise soft DMA queue limit kDmaBehindMax from 512 to 2048 | Closed upstream (review) |
 | [#1668](https://codeberg.org/StillDeadcode/radiance/pulls/1668) | Pearcenator (vick2djax) | libquant / GPTQ TCQ | Refuse tcq_order=1 with tcq_colf=1 (prevents un-unpermuted scale.col) | Open upstream |
-| [#1596](https://codeberg.org/StillDeadcode/radiance/pulls/1596) | Pearcenator (vick2djax) | libgeneric / Coupled MTP | Honor shortlist ids in row_topk f32 dsp8_s2 fast path | Closed upstream (review) |
-| [#1589](https://codeberg.org/StillDeadcode/radiance/pulls/1589) | Pearcenator (vick2djax) | NemoChonk / MoE MTP | Pass unscoped glm_router stem in MoeQ to prevent doubled mtp.mtp. router prefix on v2.11+ containers | Closed upstream (review) |
 | [#1581](https://codeberg.org/StillDeadcode/radiance/pulls/1581) | Pearcenator (vick2djax) | DSpark / DeepSeek | Truncate DSpark post-backbone head, top-k, and walk to draft-depth-max | Closed upstream (review) |
-| [#1582](https://codeberg.org/StillDeadcode/radiance/pulls/1582) | Pearcenator (vick2djax) | DeepSeek V4.1 ViT | Fuse ViT residual add, SiLU act_mul, and merger GELU (-65 launches/image) | Closed upstream (review) |
 | [#1430](https://codeberg.org/StillDeadcode/radiance/pulls/1430) | Pearcenator (vick2djax) | DeepSeek V4.1 / Scheduler | History-end chat snapshots, helper-thread Engram gather-ahead, and checkpoint-guarded CED prefill skip | Closed upstream (review) |
 | [#1537](https://codeberg.org/StillDeadcode/radiance/pulls/1537) | gostar | TP4 Collectives | all_reduce2: pack two messages through one exact TP4 collective | Closed upstream (review) |
-| [#1564](https://codeberg.org/StillDeadcode/radiance/pulls/1564) | gostar | NemoChonk / rad-convert | Support per-layer pruned expert widths and --reuse missing shards | Closed upstream (review) |
-| [#1575](https://codeberg.org/StillDeadcode/radiance/pulls/1575) | gostar | NemoChonk / TP4 AR | Enable bounded AR slots and raise TP4 P2P window cap to 16 MiB | Closed upstream (review) |
-| [#1576](https://codeberg.org/StillDeadcode/radiance/pulls/1576) | gostar | Placement / Vision | Share one pinned host copy of replicated encoder towers across TP ranks | Closed upstream (review) |
-| [#1591](https://codeberg.org/StillDeadcode/radiance/pulls/1591) | gostar | TP4 Collectives / libr4d | Window ar_gather_4rank over bounded AR slots | Closed upstream (review) |
-| [#1595](https://codeberg.org/StillDeadcode/radiance/pulls/1595) | gostar | NemoChonk / libr4d | Support group=256 (IQ8R) in wres_read_had_quant_i8g{,_dual} | Closed upstream (review) |
-| [#1592](https://codeberg.org/StillDeadcode/radiance/pulls/1592) | gostar | NemoChonk / libr4d | Fuse 4-rank exact coded two-shot all_reduce with wres_write (+ 4 TP4 lab correctness fixes) | Closed upstream (review) |
-| [#1515](https://codeberg.org/StillDeadcode/radiance/pulls/1515) | Nunze | NemoChonk / libr4d | Fused logit-bias sigmoid router and wres_read REG_CACHE for n <= 6144 (Mistral Flash 422B) | Closed upstream (review) |
 | [#1561](https://codeberg.org/StillDeadcode/radiance/pulls/1561) | ErikBAndersen | Engine / Offloaded Prefill | Choose prefill chunk size from host-tiered expert traffic with mid-chunk resume checkpoints | Closed upstream (review) |
 | [#1493](https://codeberg.org/StillDeadcode/radiance/pulls/1493) | ErikBAndersen | Engram / Host Pinning | Pin the n-gram table's host copy alongside its disk read | Closed upstream (review) |
 | [#1495](https://codeberg.org/StillDeadcode/radiance/pulls/1495) | meeow | Muse Glimmer / libr4d | Extend gemm_i8a8_multi_m16 to group=256 (IQ8R) and fuse Q+gate+K+V | Open upstream |
 | [#1590](https://codeberg.org/StillDeadcode/radiance/pulls/1590) | demilenos | Prefix Cache | Prefer keeping checkpoints needed by queued text requests | Closed upstream (review) |
-| [#1587](https://codeberg.org/StillDeadcode/radiance/pulls/1587) | demilenos | Scheduler | Discard stale waiting queue indices before overdue preemption checks | Closed upstream (review) |
-| [#1588](https://codeberg.org/StillDeadcode/radiance/pulls/1588) | eniga | Chat / Tool Calling | Honour tool_choice and parallel_tool_calls on Muse Glimmer and forced calls generally | Closed upstream (review) |
-| [#1577](https://codeberg.org/StillDeadcode/radiance/pulls/1577) | mabe9000 | HIP / Kernel Safety | Make HIP kernel argument struct padding explicit | Closed upstream (review) |
 
 **Lab-only stacks not yet PR'd upstream:**
 - **DeepSeek V4.1 V2 TP4 Stack (Waves 4-7C):** u1_pack10, fused ar_mhc_pcn_hq_tail, swiglu_clamped_had_quant_i8g, pitched-Y gemm_i8a8, 16 MiB weight prefetch, CHAIN_MAX_ROWS=64, lock-free EMA depth cut, 3+ width 0-spill pinning, RADIANCE_ENGRAM_ODIRECT=1, and opt-in RADIANCE_DS41_EFFORT_TIERS=1
-- **NemoChonk TP4 Super-Optimizations:** Fused wres_write_read_rmsnorm_had_quant_i8g (toggleable via RADIANCE_ML5_WRN_FUSE=0|1) and Wave 1C group=128 ar_rmsnorm_had_quant_i8g_4rank
-- **Lab Plugins, Configs & Benchmark Dashboard:** 20-cell DeepSeek & 8-model TP4 verified configs, tools/ds41_presets.py, plugin/glm (Hy4), out-of-tree OpenCast v2 ABI 52 build support, YAML/radisa CI checks, live Codeberg PR tracker, and interactive BetterBench dashboard
+- **NemoChonk TP4 Super-Optimizations & Upstream Safety Guards:** Fused wres_write_read_rmsnorm_had_quant_i8g (toggleable via RADIANCE_ML5_WRN_FUSE=0|1), Wave 1C group=128 ar_rmsnorm_had_quant_i8g_4rank, #1515 router_fuse guard for sigmoid_logit n_group<=1, and 6 TP4 safety guards on merged #1592 ar_wres_write_4rank (wire!=0, alias, M/max_numel bounds, decode-only chaining, Wres4Args pad=0, min_coded slot_bytes floor)
+- **Lab Plugins, Configs & Benchmark Dashboard:** 20-cell DeepSeek & 8-model TP4 verified configs, tools/ds41_presets.py, plugin/glm (Hy4), out-of-tree OpenCast v2 ABI 53 build support, YAML/radisa CI checks, live Codeberg PR tracker, and interactive BetterBench dashboard
 
-_Auto-checked against Codeberg on Dec 23, 2026 at 9:00 AM CST via [`scripts/sync_upstream_prs.py`](scripts/sync_upstream_prs.py) (manifest: [`docs/carried_prs.json`](docs/carried_prs.json))._
+_Auto-checked against Codeberg on Dec 23, 2026 at 11:29 AM CST via [`scripts/sync_upstream_prs.py`](scripts/sync_upstream_prs.py) (manifest: [`docs/carried_prs.json`](docs/carried_prs.json))._
 <!-- UPSTREAM-PRS:END -->
 
 ## Recent Fix Release (`reasoning_effort` & `block-fp8` Refusal)
@@ -205,7 +188,7 @@ Radiance serves self-contained `.rad` containers (weights, tokenizer, chat templ
 | **OpenAI GPT-OSS** | GPT-OSS 120B MoE (128E top-4), GPT-OSS 20B MoE (32E top-4), Harmony reasoning & tool calls | [120B IQ4R-V4](https://huggingface.co/AustinM731/gpt-oss-120b-iq4r-v4) · [20B IQ4R-V4](https://huggingface.co/AustinM731/gpt-oss-20b-iq4r-v4) · `tools/gptoss_prep.py` + `rad-convert` |
 | **Nemotron / Ling / Inkling / Flint** | Nemotron-3.5-Bolt 74B-A9B & E4B, Ling-3.0-tiny, Inkling 2 Mini (vision, DFlash2), Recursive Flint (DFlash2) | [Inkling 2 Mini IQR-V4](https://huggingface.co/StillDeadcode/inkling-2-mini-iq4r-v4) · [Bolt-E4B EXL3](https://huggingface.co/keptn/nemotron-3.5-bolt-e4b-exl3) · [Flint IQ8R](https://huggingface.co/StillDeadcode/flint-iq8r) · [Ling-3.0-tiny](https://huggingface.co/StillDeadcode/ling-3.0-tiny-iq8r) |
 | **MiniCPM / Spark / Muse / LFM / Hy / Raon** | MiniCPM5-2B (DSpark), Spark X2.6 4B (DSpark), Meta Muse Glimmer 30B (vision/video, DFlash2), LFM2/LFM3, Hy-Memory-30B-A3B, Hy4-Flash (vision, DFlash2/MTP), KRAFTON Raon-1 mini 30B-A4B (DFlash2) | [MiniCPM5-2B IQ8R](https://huggingface.co/StillDeadcode/minicpm5-2b-iq8r) · [Muse Glimmer IQ8R](https://huggingface.co/StillDeadcode/muse-glimmer-30b-iq8r-dflash) · [Muse Glimmer IQ4R-V4](https://huggingface.co/gostar77/muse-glimmer-30b-iq4r-v4-radiance) · [Muse Glimmer IQ4R-S-V4](https://huggingface.co/gostar77/muse-glimmer-30b-iq4r-s-v4-radiance) · [Spark X2.6](https://huggingface.co/gostar77/spark-x2.6-4b-radiance) · [Hy-Memory](https://huggingface.co/gostar77/hy-memory-30b-a3b-radiance) · `rad-convert` |
-| **OCR & Decision** | Unlimited-OCR, Cloudflare Clef (27B / Flash), Convai Laya, akivet Mica, Liquid AI D1, Qwen3.5 readout models (GLiDE, Meteor, Adjudex, pplx-decider), hindsight-ai hs-decide-1-flash | [Unlimited-OCR](https://huggingface.co/Aijuus/unlimited-ocr-bf16) · Clef (w8a8) · Laya (bf16) · Mica (w8a8) · D1 (w8a8) · hs-decide-1-flash (bf16, `--set decision.type=hsdecide`) · `rad-convert` |
+| **OCR & Decision** | Unlimited-OCR, Cloudflare Clef (27B / Flash), [Clef-2](https://huggingface.co/Cloudflare/clef-2) (35B-A3B), Convai Laya, akivet Mica, Liquid AI D1, Qwen3.5 readout models (GLiDE, Meteor, Adjudex, pplx-decider), hindsight-ai hs-decide-1-flash | [Unlimited-OCR](https://huggingface.co/Aijuus/unlimited-ocr-bf16) · Clef (w8a8) · Laya (bf16) · Mica (w8a8) · D1 (w8a8) · hs-decide-1-flash (bf16, `--set decision.type=hsdecide`) · `rad-convert` |
 
 ### Image, Video, Audio & 3D Generation
 

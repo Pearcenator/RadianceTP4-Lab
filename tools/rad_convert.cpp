@@ -297,14 +297,21 @@ void usage() {
         "                       weight that reads one is converted; the rest are copied\n"
         "      --lora FILE|DIR  a PEFT adapter (.safetensors file or directory of them) merged\n"
         "                       into the checkpoint tensors it names before they are converted:\n"
-        "                       W + strength * (alpha/r where the adapter states one) * B @ A.\n"
+        "                       W + strength * scale * B @ A. The scale is the one the runtime\n"
+        "                       loader uses: adapter_config.json's lora_alpha / r (/ sqrt(r) with\n"
+        "                       use_rslora; rank_pattern / alpha_pattern per module); without\n"
+        "                       one, a .alpha tensor or __metadata__ alpha over r, else 1.\n"
+        "                       Any adapter_config.json in a FILE's own directory applies to it,\n"
+        "                       an unrelated one too: keep single-file adapters apart from it.\n"
         "                       Repeatable, merged in the order given; each merged tensor joins\n"
         "                       the --changed set, so --reuse never copies an unmerged weight.\n"
         "                       A PEFT adapter on a fused MoE layer's stacked experts (its\n"
         "                       adapter_config.json lists them in target_parameters) merges into\n"
         "                       each expert of that [E, N, K] tensor\n"
         "      --lora-strength F\n"
-        "                       the strength of every --lora (default 1)\n"
+        "                       the strength of every --lora (default 1), a multiplier on\n"
+        "                       the adapter's own scale (1 merges it as PEFT and the runtime\n"
+        "                       loader apply it)\n"
         "      --lora-map FILE  with --lora: a JSON map for adapters trained on module names this\n"
         "                       checkpoint does not use. {\"strip\": [\"prefix\", ...], "
         "\"modules\":\n"
@@ -1910,7 +1917,16 @@ int main(int argc, char** argv) {
     if (!tokjson2.empty()) {
         VocabBuild vb2;
         RAD_INFO("vocab 2  %s", tokjson2.c_str());
-        if (parse_tokenizer_json(tokjson2.c_str(), vb2) < 0) { w.abort(); return 1; }
+        /* The second vocab's whole job is the specials the reference stack's encode() adds, and
+         * T5-family tokenizer.json files state the rule only in post_processor (TemplateProcessing
+         * `<Sequence> <SpecialToken </s>>`). Without use_post_processor_ids the flags are read but
+         * the id is not, eos stays -1, and Tokenizer::encode(add_special) drops the trailing </s> --
+         * Anima's LLMAdapter amplifies that one missing row into a ~50% conditioning divergence
+         * encoder relies on seeing the trailing EOS token. Read the ids too. */
+        if (parse_tokenizer_json(tokjson2.c_str(), vb2, /*use_post_processor_ids=*/true) < 0) {
+            w.abort();
+            return 1;
+        }
         std::vector<uint8_t> blob2;
         if (vocab_serialize(vb2, sink, 0, blob2) < 0 ||
             w.set_aux_vocab_section(blob2.data(), (int64_t)blob2.size()) < 0) {

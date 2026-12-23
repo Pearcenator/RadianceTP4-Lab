@@ -29,6 +29,7 @@
 #include "rad_row_macros.h"
 
 #include <dirent.h>
+#include <unistd.h>
 
 #include <cstdio>
 /* The four-rank mHC collectives' shared init / host_init (r4d_ar_entry.hip): ar_mhc_post_collapse_rmsnorm
@@ -5000,6 +5001,12 @@ ROW_DEV_NOTUNE("hc_project_bf16", "hc_project", "norm",
     "bf16 stream, f32 direction, i32 switch",
     R4D_PRIO_ONLY, cHcProject, r4d_rad_hc_project, nullptr, nullptr, nullptr, r4d_shape_hc_project, nullptr, nullptr, RAD_KERNEL_CAP_CVEC_ROW_OFFSET | RAD_KERNEL_CAP_CVEC_ADD),
 
+ROW_DEV_NOTUNE("hc_project_mean_bf16", "hc_project_mean", "norm",
+    "GLP fold-site control vector: project the streams' mean, subtract from every stream",
+    "any M, any n, hc 1..8",
+    "bf16 stream, f32 direction, i32 switch",
+    R4D_PRIO_ONLY, cHcProject, r4d_rad_hc_project_mean, nullptr, nullptr, nullptr, r4d_shape_hc_project),
+
 ROW_DEV_NOTUNE("hc_cast_route_bf16", "hc_cast_route", "norm",
     "sequence-latched CAST activation router with optional OOD abstention",
     "any M, any n, hc 1..8, n_routes 1..16",
@@ -6813,6 +6820,7 @@ extern "C" int rad_plugin_open(void) {
         return RAD_E_INVAL;
     }
 
+    if (::access("/dev/kfd", R_OK | W_OK) != 0) return RAD_OK;
     const char* root = "/sys/class/kfd/kfd/topology/nodes";
     DIR* d = opendir(root);
     if (!d) return RAD_OK;
@@ -7065,7 +7073,7 @@ extern "C" int rad_kernel_chain(int i) {
          * gemm_bf16x12_nt_tiled, stays plain) */
         "gemm_bf16x12_nt_m16", "gemm_bf16x12_nt_m64",
         "ar_oneshot_3rank_exact", "ar_oneshot_4rank_exact", "ar_twoshot_4rank_exact",
-        "ar_oneshot_8rank_exact", "ar_oneshot2_4rank_exact",
+        "ar_oneshot_8rank_exact", "ar_twoshot_8rank_exact", "ar_oneshot2_4rank_exact",
         /* the two-rank one-shot at a decode-sized message, and the rotated wire's row for the
          * messages under its size floor, which the exact kernel carries */
         "ar_oneshot_2rank_exact", "ar_oneshot_2rank_wht6",
