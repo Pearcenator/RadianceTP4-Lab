@@ -313,7 +313,7 @@ struct Layer {
     rad_weight comp_w = 0, comp_norm = 0, ik_w = 0, ik_norm = 0, iq_w = 0, iproj = 0;
     rad_weight e_mult = 0, e_vsz = 0, e_off = 0, e_kv = 0, e_gate = 0;
     /* ops, in issue order */
-    rad_op e_ids = 0, e_emb = 0, e_copy = 0, e_gemm = 0, e_gate_op = 0, e_back = 0;
+    rad_op e_ids = 0, e_emb = 0, e_copy = 0, e_gemm = 0, e_gate_op = 0, e_gate_op_full = 0, e_back = 0;
     /* Over several ranks, a one-token step's GEMM over this rank's block of the weight's rows and
      * the all_gather that lays the blocks out in ekv (Model::e_cols). */
     rad_weight e_kv_rows = 0;
@@ -506,7 +506,7 @@ struct Model {
             ik = 0, ikn = 0;
     rad_buf sel_part = 0;
     rad_buf iq = 0, iw = 0, score = 0, keep = 0, sel = 0, cs_a = 0, cs_b = 0;
-    rad_buf ctok = 0, emb = 0, embd = 0, ekv = 0, ekv_part = 0;
+    rad_buf ctok = 0, emb = 0, embd = 0, ekv = 0, ekv_full = 0, ekv_part = 0;
     rad_buf final_hidden = 0, logit_input = 0, logits = 0;
     /* The row pitch every activation buffer was declared with, by handle: compact prefill slices
      * rows off these with brow_slice/bcol_at, whose offset is in elements (buffers() records it). */
@@ -1690,6 +1690,7 @@ static int buffers(RadBuilder* b, Model& m) {
             }
         }
         m.ekv = bf("engram_kv", { T, m.e_cols ? R * m.e_cols : E });
+        if (m.e_cols && R * m.e_cols != E) m.ekv_full = bf("engram_kv_full", { T, E });
         if (m.e_cols) m.ekv_part = bf("engram_kv_part", { 1, m.e_cols });
     }
     /* The routed FFN's wires (rad_block_moe_q.h), bf16 throughout. */
@@ -2026,7 +2027,8 @@ static int layer(RadBuilder* b, Model& m, Layer& L, int l) {
                       { RAD_RANGE("M", 1, T), RAD_INT("n", H * c.ple_dim), RAD_STR("from", "bf16"),
                         RAD_STR("to", "bf16") },
                       {}, { rows }, { m.embd });
-        L.e_gemm = linear(b, m, T, L.e_kv, (c.hc + 1) * D, H * c.ple_dim, m.embd, m.ekv);
+        const rad_buf ekv_full = m.ekv_full ? m.ekv_full : m.ekv;
+        L.e_gemm = linear(b, m, T, L.e_kv, (c.hc + 1) * D, H * c.ple_dim, m.embd, ekv_full);
         if (m.e_cols) {
             L.e_gemm1 = linear(b, m, 1, L.e_kv_rows, m.e_n, H * c.ple_dim, m.embd, m.ekv_part);
             L.e_gath = op(b, "all_gather",
@@ -2040,6 +2042,14 @@ static int layer(RadBuilder* b, Model& m, Layer& L, int l) {
                            RAD_F64("eps", c.eps), RAD_F64("gate_eps", 1e-6),
                            RAD_STR("dtype", "bf16") },
                          { L.e_gate }, { m.h0, m.ekv }, { m.h1 });
+        if (m.ekv_full) {
+            L.e_gate_op_full = op(b, "stream_gate_add",
+                                  { RAD_RANGE("M", 1, T), RAD_INT("n", D), RAD_INT("hc", c.hc),
+                                    RAD_F64("eps", c.eps), RAD_F64("gate_eps", 1e-6),
+                                    RAD_STR("dtype", "bf16") },
+                                  { L.e_gate }, { m.h0, m.ekv_full }, { m.h1 });
+            if (!L.e_gate_op_full) return RAD_E_INVAL;
+        }
         /* The block reads the streams from h0: the gated streams go back there. */
         L.e_back = op(b, "cast",
                       { RAD_RANGE("M", 1, T), RAD_INT("n", c.hc * D), RAD_STR("from", "bf16"),
@@ -4618,25 +4628,26 @@ static void step(RadCtx* x, const RadBatch* batch) {
             else
                 RAD_ISSUE_N(x, L.e_emb, T * H, brows(L.ids, T), RAD_W(m.ple_table), brows(rows, T));
             RAD_ISSUE_N(x, L.e_copy, T, brows(rows, T), brows(m.embd, T));
-            if (L.e_gath && T == 1) {
+            const bool use_e_gath = L.e_gath && T == 1;
+            const rad_buf ekv_in = (!use_e_gath && m.ekv_full) ? m.ekv_full : m.ekv;
+            const rad_op gate_op = (!use_e_gath && L.e_gate_op_full) ? L.e_gate_op_full : L.e_gate_op;
+            if (use_e_gath) {
                 lin_issue(x, m, L.e_gemm1, 1, brows(m.embd, 1), L.e_kv_rows,
                           m.e_n < m.e_cols ? bcol(m.ekv_part, 0, m.e_n, 1) : brows(m.ekv_part, 1));
                 RAD_ISSUE_N(x, L.e_gath, m.e_cols, brows(m.ekv_part, 1), brows(m.ekv, 1));
             } else {
-                /* A column view only where ekv's rows are padded past (hc + 1) * D (three ranks):
-                 * gemm_nt_q writes its rows at pitch N, so a whole-width y stays a plain row view. */
-                const bool e_pad = m.e_cols && m.g.world * m.e_cols != (c.hc + 1) * D;
-                lin_issue(x, m, L.e_gemm, T, brows(m.embd, T), L.e_kv,
-                          e_pad ? bcol(m.ekv, 0, (c.hc + 1) * D, T) : brows(m.ekv, T));
+                /* Contiguous unpadded buffer when ekv's rows are padded past (hc + 1) * D
+                 * (three ranks): gemm_nt_q requires stride[0] == N for M > 1. */
+                lin_issue(x, m, L.e_gemm, T, brows(m.embd, T), L.e_kv, brows(ekv_in, T));
             }
             /* Image-span rows shut the Engram gate (model.py: engram_mask = ~image_mask). */
             if (batch->vl_mask)
-                RAD_ISSUE_N(x, L.e_gate_op, T, brows(m.h0, T), bcol(m.ekv, 0, c.hc * D, T),
-                            bcol(m.ekv, c.hc * D, D, T), RAD_W(L.e_gate), brows(m.h1, T),
+                RAD_ISSUE_N(x, gate_op, T, brows(m.h0, T), bcol(ekv_in, 0, c.hc * D, T),
+                            bcol(ekv_in, c.hc * D, D, T), RAD_W(L.e_gate), brows(m.h1, T),
                             praw(batch->vl_mask, RAD_I32, T));
             else
-                RAD_ISSUE_N(x, L.e_gate_op, T, brows(m.h0, T), bcol(m.ekv, 0, c.hc * D, T),
-                            bcol(m.ekv, c.hc * D, D, T), RAD_W(L.e_gate), brows(m.h1, T));
+                RAD_ISSUE_N(x, gate_op, T, brows(m.h0, T), bcol(ekv_in, 0, c.hc * D, T),
+                            bcol(ekv_in, c.hc * D, D, T), RAD_W(L.e_gate), brows(m.h1, T));
             RAD_ISSUE_N(x, L.e_back, T, brows(m.h1, T), brows(m.h0, T));
         }
         if (L.tap) {

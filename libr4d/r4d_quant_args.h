@@ -80,7 +80,7 @@ static inline int i8_gemm_ops(const RadArgs* a, I8GemmOps* g, bool allow_y_pitch
     if (wp < 0 || sp < 0 || yp < 0) return R4D_NO(RAD_E_STRIDE);
     /* Non-multi kernels have no output pitch argument -- libr4d writes C[r*N + c]. Multi-slice
      * kernels may pass allow_y_pitch=true and carry g->y_ld per slice. */
-    if (!allow_y_pitch && yp != g->N) return R4D_NO(RAD_E_STRIDE);
+    if (!allow_y_pitch && g->M > 1 && yp != g->N) return R4D_NO(RAD_E_STRIDE);
     g->y_ld = yp;
     g->w_ld = wp;      /* elements == bytes for int8 */
     g->sw_ld = sp;
