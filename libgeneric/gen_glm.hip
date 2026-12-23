@@ -462,6 +462,7 @@ int clamped_quant_body(const RadArgs* a, RadStream stream) {
     if (gu.dtype != RAD_BF16 || q.dtype != RAD_F8E4M3 || sc.dtype != RAD_F32 ||
         (y && y->dtype != RAD_BF16))
         return RAD_E_DTYPE;
+    if (gen_geti_or(a, "ue8m0", 0) != 0) return RAD_E_UNSUPPORTED;
     if (gen_geti_or(a, "group", 128) != 128 || n < 4 || n % 4 || n > INT_MAX / 2 ||
         !std::isfinite(limit) || limit <= 0 || !gu.data || !q.data || !sc.data || gu.rank != 2 ||
         q.rank != 2 || sc.rank != 2 || gu.shape[0] < 1 || gu.shape[1] != 2 * n ||

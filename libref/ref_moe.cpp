@@ -628,6 +628,7 @@ static int moe_gemm_impl(const RadArgs* a, bool quant, int ncls = 2) {
      * live range and zeroed, matching the device MoE kernels. */
     const int64_t row_lo = ld_int(off->dtype, off->data, offlin(off, 0));
     const int64_t row_hi = ld_int(off->dtype, off->data, offlin(off, n_expert));
+    const bool no_zero_tail = p_int(a, "no_zero_tail", 0) != 0;
     std::vector<int64_t> ex((size_t)T, -1), tk((size_t)T, 0);
     REF_PAR_FOR(T * N)
     for (int64_t i = 0; i < T; ++i) {
@@ -644,9 +645,11 @@ static int moe_gemm_impl(const RadArgs* a, bool quant, int ncls = 2) {
             if (tok < AR && !(skip >= 0 && lo % 6 == skip)) { e = lo; tk[(size_t)i] = tok; }
         }
         ex[(size_t)i] = e;
-        const int64_t fc = e >= 0 ? en[(size_t)e] / parts : 0;
-        for (int64_t n = 0; n < N; ++n)
-            if (n - (n / fy) * fy >= fc) stt(Y, i * y_rs + n * y_cs, 0.0f);
+        if (e >= 0 || i < row_hi || !no_zero_tail) {
+            const int64_t fc = e >= 0 ? en[(size_t)e] / parts : 0;
+            for (int64_t n = 0; n < N; ++n)
+                if (n - (n / fy) * fy >= fc) stt(Y, i * y_rs + n * y_cs, 0.0f);
+        }
     }
 
     /* The live rows grouped by expert, ascending within one, and the tiles over them: one per

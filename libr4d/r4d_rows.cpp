@@ -5968,8 +5968,8 @@ ROW_DEV_NOTUNE("swiglu_clamped_quant_fp8", "swiglu_clamped_quant_fp8", "quant",
     R4D_PRIO_ONLY, cQuantActFp8, r4d_rad_swiglu_clamped_quant_fp8, nullptr, nullptr, nullptr, r4d_shape_gated_quant_fp8, nullptr, r4d_fuse_swiglu_clamped_quant_fp8),
 
 ROW_DEV_NOTUNE("swiglu_clamped_quant_fp8_g32", "swiglu_clamped_quant_fp8", "quant",
-    "swiglu_clamped_quant_fp8 at MXFP's group: one E4M3 scale per 32 columns",
-    "positive finite limit; n a multiple of 32; the gated operand is [M][2n], gate then up; group 32; strides in elements; optional live row count",
+    "swiglu_clamped_quant_fp8 at MXFP's group: one E4M3 scale per 32 columns, ue8m0 optional for MXFP4 expert inputs",
+    "positive finite limit; n a multiple of 32; the gated operand is [M][2n], gate then up; group 32; strides in elements; optional live row count; ue8m0 only with group 32",
     "bf16 in, E4M3 out with an f32 scale per (row, 32 columns) and an optional bf16 out; the codes are taken over the BF16-ROUNDED product",
     R4D_PRIO_ONLY, cQuantActFp8G32, r4d_rad_swiglu_clamped_quant_fp8, nullptr, nullptr, nullptr, r4d_shape_gated_quant_fp8, nullptr, r4d_fuse_swiglu_clamped_quant_fp8),
 

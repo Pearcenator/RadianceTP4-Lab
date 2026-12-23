@@ -2059,6 +2059,14 @@ inline int MoeQ::declare(RadBuilder* b, Names& nm, const Geom& geom, int l,
         ep_no_tail && c.ungated && act_limit > 0 && !rot && !w.eff.q8_fed && w.eff.ue8m0 &&
         w.eff.cg() == 32 && (c.n_ff_exp & 31) == 0 && !gq_exp.silu_only &&
         rad_op_declared(b, "relu2_clamped_quant_fp8");
+    /* The gated twin (without requiring w.eff.ue8m0 so DS4.1 V2 f32-scale MXFP4 DSpark fires it
+     * too, keeping 100% byte-identical drafter proposals): swiglu_clamped_quant_fp8_g32 enforces
+     * live_buf for both ue8m0=0 and ue8m0=1. */
+    const bool gq_gated_tail =
+        ep_no_tail && !c.ungated && !c.situ && act_limit > 0 && c.swiglu_step == 0 &&
+        c.swiglu_alpha == 0 && !rot && !w.eff.q8_fed && w.eff.q && w.eff.s &&
+        w.eff.cg() == 32 && (c.n_ff_exp & 31) == 0 && !gq_exp.silu_only && g.world > 1 &&
+        rad_op_declared(b, "swiglu_clamped_quant_fp8");
     /* One GEMM a projection a cohort, over that cohort's window of the routing counts: `n_expert` is
      * the window's length and the issue passes its slice of `w.eoff` (as the protected experts' pair
      * does). With one cohort this is the layer as it was, one launch a projection over all of it. */
@@ -2109,14 +2117,14 @@ inline int MoeQ::declare(RadBuilder* b, Names& nm, const Geom& geom, int l,
             : ncls == 4
             ? decl_q("moe_gemm_q_mod4", p4, (int)(sizeof p4 / sizeof *p4) - cut, tab)
             : decl_q("moe_gemm_q", p2, (int)(sizeof p2 / sizeof *p2) - cut, tab, false,
-                     (gq_skips_tail || !is_last_co) && co.s[0].f == 8);
+                     (gq_skips_tail || gq_gated_tail || !is_last_co) && co.s[0].f == 8);
         co.op[0] = rw(b, h, {gin_q, gin_s, w.sorted, w.eoff}, {w.egu});
     }
     op_gu = cohorts.empty() ? 0 : cohorts[0].op[0];
     /* The down projection's input can be rotated in place: `w.eff` is read only by the down GEMM,
      * which takes the codes alone (no bf16 product is written), so the gated quantiser resolves to
      * the rotated op at no extra launch. */
-    gq_exp.fuse_clamped = c.swiglu_quant != 0 && !(c.calib && calib_bf16());
+    gq_exp.fuse_clamped = (c.swiglu_quant != 0 || gq_gated_tail) && !(c.calib && calib_bf16());
     /* Gate_up and down are separate GEMMs. A trellis gate uses int8 input while a codebook (W5NL,
      * W6NL) down reads rotated E4M3: select the latter pair only for the gated intermediate. */
     ActQ down_eff = w.eff;
@@ -2135,6 +2143,9 @@ inline int MoeQ::declare(RadBuilder* b, Names& nm, const Geom& geom, int l,
                                 act_limit, c.swiglu_step != 0, c.swiglu_alpha,
                                 ep_compact ? w.eoff : 0));
     if (gq_skips_tail && cohorts[0].s[0].f == 8 && !gq_exp.clamped_fp8) return RAD_E_STATE;
+    if (gq_gated_tail && cohorts[0].s[0].f == 8 &&
+        (!gq_exp.clamped_fused || gq_exp.clamped_fp8 || !gq_exp.live_ok))
+        return RAD_E_STATE;
     /* Fused routed gate_up + SiLU + FWHT-128 + int8 quantisation (moe_gemm_q_gated) when a single
      * two-class i8a8h cohort has no bias, no clamps, no protected experts, and 128-aligned width.
      * Eliminates the intermediate bf16 plane write/read and the gated_had_quant_i8g launch; unfused

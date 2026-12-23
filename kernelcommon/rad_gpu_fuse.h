@@ -270,6 +270,7 @@ extern "C" int RAD_FUSE_FN(fuse_gated_quant_fp8)(const RadParam* p, int n_p, uin
     case 1: {
         Step s(out, "quant_act_fp8");
         s.mirror(p, n_p, "M").mirror(p, n_p, "n").mirror(p, n_p, "group").mirror(p, n_p, "dtype");
+        s.mirror_opt(p, n_p, "ue8m0");
         return s.wire({ mid, 1, 2 });               /* x, q, scale */
     }
     default:
@@ -295,9 +296,10 @@ extern "C" int RAD_FUSE_FN(fuse_swiglu_clamped_quant_fp8)(const RadParam* p, int
 #if RAD_FUSE_IS_R4D
     const int64_t grp = pi(p, n_p, "group", RAD_FUSE_SYM(I8_GROUP));
     const bool g_ok = M > 0 && n > 0 &&
-                      (grp == RAD_FUSE_SYM(I8_GROUP) || (grp == 32 && (n % 32) == 0));
+                      (grp == RAD_FUSE_SYM(I8_GROUP) || (grp == 32 && (n % 32) == 0)) &&
+                      (pi(p, n_p, "ue8m0", 0) == 0 || grp == 32);
 #else
-    const bool g_ok = fp8_geometry_ok(p, n_p, M, n);
+    const bool g_ok = fp8_geometry_ok(p, n_p, M, n) && pi(p, n_p, "ue8m0", 0) == 0;
 #endif
     if (!g_ok) return RAD_E_UNSUPPORTED;
     if (RAD_FUSE_HAS(present, 4)) return RAD_E_UNSUPPORTED;
@@ -312,6 +314,7 @@ extern "C" int RAD_FUSE_FN(fuse_swiglu_clamped_quant_fp8)(const RadParam* p, int
     case 1: {
         Step s(out, "quant_act_fp8");
         s.mirror(p, n_p, "M").mirror(p, n_p, "n").mirror(p, n_p, "group").mirror(p, n_p, "dtype");
+        s.mirror_opt(p, n_p, "ue8m0");
         return s.wire({ mid, 1, 2 });               /* x, q, scale */
     }
     default:

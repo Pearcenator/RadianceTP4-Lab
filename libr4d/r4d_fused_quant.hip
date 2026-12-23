@@ -835,6 +835,10 @@ __device__ __forceinline__ float gq_ue8m0_ceil(float raw) {
     if (e > 0x7f000000u) e = 0x7f000000u;
     return __uint_as_float(e);
 }
+__device__ __forceinline__ float gq_ue8m0_inv(float sc) {
+    const uint32_t sb = __float_as_uint(sc);
+    return __uint_as_float(sb == 0x7f000000u ? 0x00400000u : (0x7f000000u - sb));
+}
 #define R4D_GQ_PARAMS const uint16_t* __restrict__ gu, uint16_t* __restrict__ y,                 \
     uint8_t* __restrict__ q, float* __restrict__ s, uint32_t M, uint32_t n, uint32_t nkb,         \
     uint32_t gu_ld, uint32_t y_ld, uint32_t q_ld, uint32_t s_ld, float gcap, float ucap,          \
@@ -946,7 +950,7 @@ __global__ __launch_bounds__(1024) void r4dchain_gated_quant(R4D_GQ_PARAMS) {
 }
 
 // Per-32 E4M3 swiglu_clamped quantiser (four 8-lane sub-groups per wave, matching quant_act_fp8_g32).
-template <bool LIVE = false>
+template <bool LIVE = false, bool UE8M0 = false>
 __device__ __forceinline__ void swiglu_clamped_quant_fp8_g32_body(R4D_GQ_PARAMS) {
     const uint32_t row = blockIdx.x;
     if constexpr (LIVE) {
@@ -1004,9 +1008,11 @@ __device__ __forceinline__ void swiglu_clamped_quant_fp8_g32_body(R4D_GQ_PARAMS)
         m = fmaxf(m, __shfl_xor(m, 4, 32));
         m = fmaxf(m, __shfl_xor(m, 2, 32));
         m = fmaxf(m, __shfl_xor(m, 1, 32));
-        const float sc = m > 0.0f ? m * (1.0f / 448.0f) : 1.0f;
+        const float sc = m > 0.0f
+            ? (UE8M0 ? gq_ue8m0_ceil(m * (1.0f / 448.0f)) : m * (1.0f / 448.0f))
+            : 1.0f;
         if (slane == 0 && kb < nkb) s[(size_t)row * s_ld + kb] = sc;
-        const float inv = 1.0f / sc;
+        const float inv = UE8M0 ? gq_ue8m0_inv(sc) : (1.0f / sc);
         int pk = 0;
         pk = __builtin_amdgcn_cvt_pk_fp8_f32(fminf(fmaxf(v[0] * inv, -448.0f), 448.0f),
                                              fminf(fmaxf(v[1] * inv, -448.0f), 448.0f), pk, false);
@@ -1015,17 +1021,17 @@ __device__ __forceinline__ void swiglu_clamped_quant_fp8_g32_body(R4D_GQ_PARAMS)
         if (c0 < n) *(uint32_t*)(qr + c0) = (uint32_t)pk;
     }
 }
-template <bool LIVE = false>
+template <bool LIVE = false, bool UE8M0 = false>
 __global__ __launch_bounds__(1024) void swiglu_clamped_quant_fp8_g32_kernel(R4D_GQ_PARAMS) {
-    swiglu_clamped_quant_fp8_g32_body<LIVE>(gu, y, q, s, M, n, nkb, gu_ld, y_ld, q_ld, s_ld, gcap,
-                                            ucap, LIVE ? live : (const int32_t*)nullptr);
+    swiglu_clamped_quant_fp8_g32_body<LIVE, UE8M0>(gu, y, q, s, M, n, nkb, gu_ld, y_ld, q_ld, s_ld,
+                                                   gcap, ucap, LIVE ? live : (const int32_t*)nullptr);
 }
-template <bool LIVE = false>
+template <bool LIVE = false, bool UE8M0 = false>
 __global__ __launch_bounds__(1024) void r4dchain_swiglu_clamped_quant_fp8_g32(R4D_GQ_PARAMS) {
     if constexpr (LIVE) r4d_chain_wait();
     else                r4d_chain_wait_vec();
-    swiglu_clamped_quant_fp8_g32_body<LIVE>(gu, y, q, s, M, n, nkb, gu_ld, y_ld, q_ld, s_ld, gcap,
-                                            ucap, LIVE ? live : (const int32_t*)nullptr);
+    swiglu_clamped_quant_fp8_g32_body<LIVE, UE8M0>(gu, y, q, s, M, n, nkb, gu_ld, y_ld, q_ld, s_ld,
+                                                   gcap, ucap, LIVE ? live : (const int32_t*)nullptr);
     r4d_chain_done();
 }
 
@@ -5186,11 +5192,21 @@ static int gated_quant_fp8_launch(long gu, long y, long q, long s, int M, int n,
          else R4D_GQ_NOG32(a); } while (0)
     if (g32 && mode == 4) {
         if (ch) {
-            if (live) R4D_GQ_K((r4dchain_swiglu_clamped_quant_fp8_g32<true>));
-            else      R4D_GQ_K((r4dchain_swiglu_clamped_quant_fp8_g32<false>));
+            if (ue8m0) {
+                if (live) R4D_GQ_K((r4dchain_swiglu_clamped_quant_fp8_g32<true, true>));
+                else      R4D_GQ_K((r4dchain_swiglu_clamped_quant_fp8_g32<false, true>));
+            } else {
+                if (live) R4D_GQ_K((r4dchain_swiglu_clamped_quant_fp8_g32<true, false>));
+                else      R4D_GQ_K((r4dchain_swiglu_clamped_quant_fp8_g32<false, false>));
+            }
         } else {
-            if (live) R4D_GQ_K((swiglu_clamped_quant_fp8_g32_kernel<true>));
-            else      R4D_GQ_K((swiglu_clamped_quant_fp8_g32_kernel<false>));
+            if (ue8m0) {
+                if (live) R4D_GQ_K((swiglu_clamped_quant_fp8_g32_kernel<true, true>));
+                else      R4D_GQ_K((swiglu_clamped_quant_fp8_g32_kernel<false, true>));
+            } else {
+                if (live) R4D_GQ_K((swiglu_clamped_quant_fp8_g32_kernel<true, false>));
+                else      R4D_GQ_K((swiglu_clamped_quant_fp8_g32_kernel<false, false>));
+            }
         }
     } else if (mode == 0) R4D_GQ(0);
     else if (mode == 1)   R4D_GQ(1);
@@ -6303,11 +6319,13 @@ static int rad_swiglu_clamped_quant(const RadArgs* a, RadStream stream, bool rot
     if (gp < 0 || qp < 0 || sp < 0 || yp < 0) return R4D_NO(RAD_E_STRIDE);
     const double lim = r4d_getf(a, "limit", 0.0);
     if (!(lim > 0.0) || !std::isfinite(lim)) return R4D_NO(RAD_E_INVAL);
+    const bool ue8m0 = !rot && r4d_geti_or(a, "ue8m0", 0) != 0;
+    if (ue8m0 && !g32) return R4D_NO(RAD_E_UNSUPPORTED);
     const int e = gated_quant_fp8_launch(r4d_addr(gu), y ? r4d_addr(y) : 0, r4d_addr(q),
                                          r4d_addr(sc), (int)M, (int)K, 4, (int)gp, (int)yp,
                                          (int)qp, (int)sp, stream, rot, rot, wide,
                                          r4d_geti_or(a, "chain", 0) != 0, (float)lim, (float)lim,
-                                         g32, false, lv ? (const int32_t*)lv->data : nullptr);
+                                         g32, ue8m0, lv ? (const int32_t*)lv->data : nullptr);
     return e == 0 ? RAD_OK : RAD_E_SHAPE;
 }
 

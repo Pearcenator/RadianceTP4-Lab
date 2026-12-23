@@ -938,6 +938,27 @@ inline int GateQuant::declare(RadBuilder* b, const Geom& g, rad_buf gate_up, con
         const bool hi8 = a.q8_fed && a.q8_rot;
         const int64_t rows = max_rows > 0 ? max_rows : g.max_tok;
         const bool oss = alpha > 0.0;
+        /* The MXFP4 expert's per-32 pair: the same fused op at group 32 with UE8M0 scales, one
+         * launch in place of swiglu_clamped + quant_act_fp8(group=32, ue8m0=1). */
+        if (fuse_clamped && !step && !oss && !bf16 && !a.q8_fed && a.ue8m0 && a.cg() == 32 &&
+            (n % 32) == 0 && !std::strcmp(g.dtype, "bf16") && a.cq() && a.cs() &&
+            rad_op_declared(b, "swiglu_clamped_quant_fp8")) {
+            op = RAD_OP(b, "swiglu_clamped_quant_fp8",
+                        RAD_PARAMS(RAD_RANGE("M", 1, rows), RAD_INT("n", n), RAD_F64("limit", limit),
+                                   RAD_INT("group", a.cg()), RAD_INT("ue8m0", 1),
+                                   RAD_STR("dtype", g.dtype)),
+                        RAD_NOWEIGHTS);
+            if (op) {
+                live_ok = (live_buf != 0);
+                const rad_buf rd[2] = { gate_up, live_buf };
+                const rad_buf wr[3] = { a.cq(), a.cs(), a.x };
+                rad_op_reads(b, op, rd, live_ok ? 2 : 1);
+                rad_op_writes(b, op, wr, want_x ? 3 : 2);
+                clamped_fused = true;
+                clamped_fp8 = false;
+                return RAD_OK;
+            }
+        }
         if (fuse_clamped && !step && !oss && !bf16 && !a.q8_fed && !a.ue8m0 && a.cq() && a.cs() &&
             rad_op_declared(b, "swiglu_clamped_quant_fp8")) {
             op =

@@ -269,6 +269,7 @@ static const RadParamSpec kRadSp_217[] = { RAD_SP_I("M"), RAD_SP_I("n"), RAD_SP_
 static const RadParamSpec kRadSp_218[] = { RAD_SP_I("M") };
 static const RadParamSpec kRadSp_219[] = { RAD_SP_I("M"), RAD_SP_I("n"), RAD_SP_F("limit"), RAD_SP_S("dtype") };
 static const RadParamSpec kRadSp_220[] = { RAD_SP_I("M"), RAD_SP_I("n"), RAD_SP_F("limit"), RAD_SP_I("group"), RAD_SP_S("dtype") };
+static const RadParamSpec kRadSp_220_ue8m0[] = { RAD_SP_I("M"), RAD_SP_I("n"), RAD_SP_F("limit"), RAD_SP_I("group"), RAD_SP_S("dtype"), RAD_SP_IO("ue8m0") };
 static const RadParamSpec kRadSp_221[] = { RAD_SP_I("M"), RAD_SP_I("n"), RAD_SP_I("L"), RAD_SP_S("dtype") };
 static const RadParamSpec kRadSp_222[] = { RAD_SP_I("M"), RAD_SP_I("C"), RAD_SP_S("dtype") };
 static const RadParamSpec kRadSp_223[] = { RAD_SP_I("M"), RAD_SP_I("tile"), RAD_SP_I("stride"), RAD_SP_SO("rule"), RAD_SP_IO("min"), RAD_SP_IO("tile_t"), RAD_SP_IO("stride_t"), RAD_SP_IO("min_t"), RAD_SP_IO("tail") };
@@ -1211,7 +1212,7 @@ static const RadOpSchema kRadOpSchemas[] = {
     { "subframe_expand", RAD_SCH_ARR(kRadSp_306), RAD_SCH_ARR(kRadSo_342), "y[i * mult + j, c] = x[i, c] + w[j, c], every one of an encoder row's `mult` subframes carrying the row's projection and its own learned embedding; rows past x's are zero. f32 sum, one rounding. `M` is x's rows." },
     { "swiglu_clamped", RAD_SCH_ARR(kRadSp_219), RAD_SCH_ARR(kRadSo_97), "silu(min(gate,limit))*clamp(up,-limit,limit); gate is the first half." },
     { "swiglu_clamped_had_quant_i8g", RAD_SCH_ARR(kRadSp_220), RAD_SCH_ARR(kRadSo_gated_quant_live), "swiglu_clamped followed by had_quant_act_i8g in one op: the product silu(min(gate, limit)) * clamp(up, -limit, limit) rounded to bf16, then a `group`-wide Walsh-Hadamard and int8 codes at amax / 127 per group. `out_bf16` holds the unrotated product the codes were taken over." },
-    { "swiglu_clamped_quant_fp8", RAD_SCH_ARR(kRadSp_220), RAD_SCH_ARR(kRadSo_gated_quant_live), "`swiglu_clamped` then `quant_act_fp8` over its product, in one pass: the codes are taken over the BF16-ROUNDED product, which `out_bf16` receives when present." },
+    { "swiglu_clamped_quant_fp8", RAD_SCH_ARR(kRadSp_220_ue8m0), RAD_SCH_ARR(kRadSo_gated_quant_live), "`swiglu_clamped` then `quant_act_fp8` over its product, in one pass: the codes are taken over the BF16-ROUNDED product, which `out_bf16` receives when present. `ue8m0` 1 rounds scales up to powers of two, at group 32 only." },
     { "swiglu_oss", RAD_SCH_ARR(kRadSp_253), RAD_SCH_ARR(kRadSo_97), "(clamp(up,-limit,limit)+1)*min(gate,limit)*sigmoid(alpha*min(gate,limit)); gate is first half." },
     { "swiglu_step", RAD_SCH_ARR(kRadSp_219), RAD_SCH_ARR(kRadSo_97), "min(silu(gate),limit)*clamp(up,-limit,limit); gate is the first half." },
     { "table_add", RAD_SCH_ARR(kRadSp_221), RAD_SCH_ARR(kRadSo_249), "y[r, l n + c] = x[r, c] + t[l, c]: a shared modulation row plus each of L learned rows, f32 sum rounded once; `M` is y's rows." },

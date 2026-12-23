@@ -15806,6 +15806,60 @@ TEST(moe_gemm_q_rows_are_their_experts_chains) {
     CHECK_EQ(bad, 0LL);
 }
 
+/* The expert-parallel tail contract (rad_block_moe_q.h's ep_no_tail / gq_skips_tail / gq_gated_tail):
+ * with `no_zero_tail`, rows at or past off[n_expert] are left untouched instead of zero-filled. */
+TEST(moe_gemm_q_no_zero_tail_leaves_dropped_rows_untouched) {
+    const int64_t M = 4, top_k = 2, ne = 3, N = 20, K = 256, g = 128, T_ = M * top_k;
+    std::vector<float> av((size_t)(M * K)), wv((size_t)(2 * N * K)), w1v((size_t)(N * K));
+    for (auto& v : av) v = fp8e4m3_to_f32(f32_to_fp8e4m3(chain_val()));
+    for (auto& v : wv) v = fp8e4m3_to_f32(f32_to_fp8e4m3(chain_val()));
+    for (auto& v : w1v) v = fp8e4m3_to_f32(f32_to_fp8e4m3(chain_val()));
+    std::vector<float> sav((size_t)(M * 2)), wsv((size_t)(2 * 2)), ws1v(2);
+    for (auto& v : sav) v = std::fabs(chain_val()) / 64.0f + 0.01f;
+    for (auto& v : wsv) v = round_dt(RAD_BF16, std::fabs(chain_val()) / 64.0f + 0.01f);
+    for (auto& v : ws1v) v = round_dt(RAD_BF16, std::fabs(chain_val()) / 64.0f + 0.01f);
+    T a_(RAD_F8E4M3, {M, K}); a_.f(av);
+    T as(RAD_F32, {M, 2}); as.f(sav);
+    T w(RAD_F8E4M3, {2, N, K}); w.f(wv);
+    T ws(RAD_BF16, {2, 1, 2}); ws.f(wsv);
+    T w1(RAD_F8E4M3, {1, N, K}); w1.f(w1v);
+    T ws1(RAD_BF16, {1, 1, 2}); ws1.f(ws1v);
+    T st(RAD_I32, {T_}); st.n({0, 5, 6, 1, 2, 3, 4, -1});
+    T off(RAD_I32, {ne + 1}); off.n({0, 3, 5, 7});
+    const float sentinel = 7.0f;
+    const int64_t row_hi = 7;
+    auto build = [&](const T& y, bool no_zero_tail) {
+        A a; a.t(a_).t(as).t(w).t(ws).t(st).t(off).t(w1).t(ws1).t(y)
+              .i("M", M).i("N", N).i("K", K).i("n_expert", ne).i("top_k", top_k).i("group", g)
+              .s("a_order", "token").s("dtype", "fp8a8");
+        if (no_zero_tail) a.i("no_zero_tail", 1);
+        return a;
+    };
+    T y_skip(RAD_F32, {T_, N}); y_skip.f(std::vector<float>((size_t)T_ * N, sentinel));
+    T y_zero(RAD_F32, {T_, N}); y_zero.f(std::vector<float>((size_t)T_ * N, sentinel));
+    A a1 = build(y_skip, true);
+    A a0 = build(y_zero, false);
+    CHECK_OK(run("moe_gemm_q", a1));
+    CHECK_OK(run("moe_gemm_q", a0));
+    int64_t bad = 0;
+    for (int64_t i = 0; i < row_hi; ++i)
+        for (int64_t n = 0; n < N; ++n)
+            bad += !same_bits(y_skip.at(i * N + n), y_zero.at(i * N + n));
+    for (int64_t n = 0; n < N; ++n) {
+        const float* wr = &wv[(size_t)(n * K)];
+        const float* sr = &wsv[0];
+        const float want = group_chain(&av[0], wr, K, g,
+                                       [&](int64_t gi) { return sav[gi]; },
+                                       [&](int64_t gi) { return sr[gi]; });
+        bad += !same_bits(y_skip.at(n), want);
+    }
+    for (int64_t n = 0; n < N; ++n) {
+        bad += !same_bits(y_skip.at((T_ - 1) * N + n), sentinel);
+        bad += !same_bits(y_zero.at((T_ - 1) * N + n), 0.0f);
+    }
+    CHECK_EQ(bad, 0LL);
+}
+
 /* ================================================================== every op, generically
  * A small geometry per op, the operands sized and filled from libref's own descriptions
  * (RadKernelInfo::opd_shape) as rad-kbench fills them. Two contracts are checked across the whole
