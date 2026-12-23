@@ -1,6 +1,6 @@
 # Radiance TP4 Lab — Continuity (`CONTEXT.md`)
 
-As of **2026-12-22 9:54 p.m. CST**. Repo: `/Users/stephanpearce/GitPearce/Radiance`, branch `main` (upstream **Radiance `v2.12.1`**, `60883f88`, ABI `52`).
+As of **2026-12-22 10:29 p.m. CST**. Repo: `/Users/stephanpearce/GitPearce/Radiance`, branch `main` (upstream **Radiance `v2.12.1`**, `60883f88`, ABI `52`).
 
 ## Campaign
 
@@ -28,9 +28,10 @@ As of **2026-12-22 9:54 p.m. CST**. Repo: `/Users/stephanpearce/GitPearce/Radian
     - **Glimmer 1.5 Wave G0 `reasoning_effort` 4-task smoke (`temp=0`):** `low` **`4/4` in `1.91 s` (5× faster)** vs `medium` `6.05 s`, `high` `9.80 s`, `xhigh` `9.54 s`.
     - **Glimmer 1.5 `muse_attn_paged_gate_tree`:** **NO-GO** (`265.5` TP4 / `177.6` TP2 vs `270.0` / `179.2` with `attn_paged_qrow_tree`); reverted cleanly.
     - **Qwen 4 35B OpenCast `v2.12.1` isolated sweep (`opencast 4.1.0`, `--passes 5`):** `8K/24G` hit `452.6 tok/s` (`+3.2%` vs `v2.12.0` `438.4`); **`4K/24G` won every metric** at **`456.0 tok/s` (`+4.0%`)**, **`19.57 GiB` KV (`+7.9%`)**, and **`11,399` 16K PF (`+8.4%`) / `11,173` 64K PF (`+5.2%`)** (`configs/tp4-qwen4-35b-opencast.yaml` updated). `tip-only` dropped host checkpoint RAM `9.56 -> 2.12 GiB` (`-7.44 GiB`).
-- **In flight — Dec 22, 9:54 p.m. CST:**
-  - No running jobs on `aibuild`; all 4 GPUs idle. Clean `8f81e6e4` `museglimmer.so` restored in `/srv/radiance-flash/oot-plugins/muse-attn-only`.
-  - Next in [`docs/OPTIMIZATION_QUEUE.md`](docs/OPTIMIZATION_QUEUE.md): operator approval to restart `radiance-qwen4-prod` onto `v2.12.1` + `4K` chunk (optionally `48 GiB` prefix cache + `tip-only`) and clear Unraid `/tmp/pearcegpt-successor-health.hold`; Glimmer G3 (`gemm_i8a8_gated` `g256`, NoPE full-attn kernel); DS4.1 Pelican V1 vs V2 max A/B; optional `RADIANCE_ML5_MTP_QTEMP`.
+    - **Live `radiance-qwen4-prod` cutover DONE (10:29 p.m. CST):** Running `v2.12.1` (`opencast 4.1.0`, `4K` chunk, `48 GiB` prefix cache, `tip-only`, `19.57 GiB` KV, `2.12 GiB` host ckpt RAM, `19.5 s` boot, `SMOKE: '391'`, live `--passes 3`: `431.4 tok/s`, **`p99 11.8 ms`**, `16K PF 11,410`, `64K PF 11,179`). Dropped `prefill-span-pass: step`/`min`/`first` (rejected when `prefill-span: 1`). Rollback kept stopped as `radiance-qwen4-prod.prev-v2120`. Unraid healthy and `/tmp/pearcegpt-successor-health.hold` cleared.
+- **In flight — Dec 22, 10:29 p.m. CST:**
+  - `radiance-qwen4-prod` is **live and healthy** on `aibuild:11437`. Clean `8f81e6e4` `museglimmer.so` sits in `/srv/radiance-flash/oot-plugins/muse-attn-only`.
+  - Remaining queue in [`docs/OPTIMIZATION_QUEUE.md`](docs/OPTIMIZATION_QUEUE.md): DS4.1 Pelican V1 vs V2 max A/B, deeper Glimmer G3 (`gemm_i8a8_gated` `g256`, NoPE full-attn kernel), shared engine/fleet items, optional cleanup of `h750-iq8r`/`dyn8-i8` test files (`~70 GiB`). (`RADIANCE_ML5_MTP_QTEMP` deferred: `mtp_couple_propose` has no `q_temp` operand.)
 - **Open operator choice:**
   - Whether to redirect or keep the older public `NemoChonk-Flash-422B-IQ3R-RAD` HF repo.
   - Note: `RadianceOpenCast` on `aibuild` (`/srv/radiance-flash/ocast-v58b-test/RadianceOpenCast`) still has uncommitted local chain/opt changes (`M src/exports.cpp`, `M src/opencast_hip.hip`); do not overwrite or pull over it.

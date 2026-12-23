@@ -21,10 +21,11 @@ models:
     embedding-placement: vram
     ngram-placement: ram
     kv-cache-dtype: bf16
-    prefix-cache-mib: 24576
+    prefix-cache-mib: 49152
     prefix-cache-ttl: 0
     max-num-batched-tokens: 4096
     checkpoint-interval: 4096
+    checkpoint-policy: tip-only
     tp-wire: exact
     weight-prefetch: "off"
     num-speculative-tokens: 11
@@ -36,11 +37,8 @@ models:
     draft-verify: traversal
     draft-suffix: "off"
     prefill-span: 1
-    prefill-span-min: 0
-    prefill-span-first: "on"
     prefill-tail-snapshot: "off"
     busy-prefill-chunk: 1088
-    prefill-span-pass: step
     prefix-resume: nearest
     profile-ops: false
     reasoning-effort: xhigh
