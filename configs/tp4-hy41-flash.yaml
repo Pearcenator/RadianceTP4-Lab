@@ -1,0 +1,28 @@
+server:
+  host: 127.0.0.1
+  port: 11437
+  kernels: libr4d,spechub,libavx,libgeneric,libref
+memory:
+  gpu-memory-mib: 31232
+  host-mib: 225280
+models:
+  hy4.1-flash:
+    preload: true
+    model: /models/hy41-flash-iqr-v4-4.66bpw.rad
+    tp: 4
+    tp-wire: exact
+    placement: expert_tiered
+    host-pool-mib: 24576
+    vision-tower-placement: ram
+    ngram-placement: ram
+    kv-cache-dtype: i8
+    prefix-cache-mib: 65536
+    max-model-len: 524288
+    max-num-seqs: 16
+    max-num-batched-tokens: 4096
+    prefill-staging: "off"
+    num-speculative-tokens: 4
+    draft-window: fixed
+    draft-coupling: "on"
+    draft-verify: traversal
+    draft-suffix: "on"

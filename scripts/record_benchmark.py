@@ -37,7 +37,6 @@ MODEL_CATALOG: dict[str, dict[str, Any]] = {
         "tp": 4,
         "config": "configs/tp4-qwen4-35b-opencast.yaml",
         "color": "#e5484d",
-        "default_live": True,
     },
     "qwen38-flash-next": {
         "name": "Qwen 3.8 Flash Next",
@@ -56,6 +55,16 @@ MODEL_CATALOG: dict[str, dict[str, Any]] = {
         "tp": 4,
         "config": "configs/tp4-nemochonk-nano-allvram.yaml",
         "color": "#38bdf8",
+    },
+    "hy4.1-flash": {
+        "name": "Hy4.1 Flash",
+        "short": "Hy4.1 Flash",
+        "quant": "IQR-V4 4.66 bpw · DFly2.1-4 · 512K i8 KV",
+        "file": "hy41-flash-iqr-v4-4.66bpw.rad",
+        "tp": 4,
+        "config": "configs/tp4-hy41-flash.yaml",
+        "color": "#22c55e",
+        "default_live": True,
     },
     "hy4-flash-ar": {
         "name": "Hy4 Flash Auto Router",
