@@ -393,11 +393,15 @@
     .snap-id {
       display: block;
       padding-left: 15px;
-      margin-bottom: 6px;
+      margin-bottom: 2px;
+      font-family: var(--mono);
       font-weight: 400;
-      font-size: 0.74rem;
+      font-size: 0.71rem;
       color: var(--muted);
       overflow-wrap: anywhere;
+    }
+    .snap-id.last {
+      margin-bottom: 6px;
     }
     .snap-ver {
       font-family: var(--mono);
@@ -1084,7 +1088,8 @@
             <span class="snap-name"><span class="dot" style="display:inline-block;width:8px;height:8px;flex-shrink:0;border-radius:50%;background:${esc(meta.color)}"></span>${esc(meta.name)}</span>
             <span class="snap-ver">${esc(r.radiance_version)} · ${esc(fmtShortDateCST(r.timestamp_utc))}</span>
           </div>
-          ${meta.hf_name ? `<div class="snap-id">${esc(meta.hf_name)}</div>` : ""}
+          ${meta.quant ? `<div class="snap-id${meta.file || meta.hf_name ? "" : " last"}">${esc(meta.quant)}</div>` : ""}
+          ${meta.file || meta.hf_name ? `<div class="snap-id last">${esc(meta.file || meta.hf_name)}</div>` : ""}
           <div class="bar-pair">
             <span class="bar-lbl">Decode</span>
             <div class="bar-track"><div class="bar-fill" style="width:${dec ? (dec / maxDec * 100).toFixed(1) : 0}%;background:var(--accent)"></div></div>

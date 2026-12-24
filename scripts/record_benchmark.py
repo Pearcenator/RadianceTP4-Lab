@@ -33,6 +33,7 @@ MODEL_CATALOG: dict[str, dict[str, Any]] = {
         "name": "Qwen 4 35B OpenCast",
         "short": "Qwen 4 35B",
         "quant": "IQ6R + MTP-11 + OpenCast v2",
+        "file": "qwen4-35b-a3b-iq6r-long-mtp.rad",
         "tp": 4,
         "config": "configs/tp4-qwen4-35b-opencast.yaml",
         "color": "#e5484d",
@@ -42,6 +43,7 @@ MODEL_CATALOG: dict[str, dict[str, Any]] = {
         "name": "Qwen 3.8 Flash Next",
         "short": "Qwen 3.8 Flash",
         "quant": "IQR-V4 · all_vram · i8 KV",
+        "file": "qwen3.8-next-flash-iqr-v4.rad",
         "tp": 4,
         "config": "configs/tp4-qwen38-flash-next.yaml",
         "color": "#f97316",
@@ -50,6 +52,7 @@ MODEL_CATALOG: dict[str, dict[str, Any]] = {
         "name": "Mistral Nano 95B",
         "short": "Mistral Nano 95B",
         "quant": "IQ8R · all_vram · MTP-4",
+        "file": "nemochonk-nano-iq8r-head-tp4.rad",
         "tp": 4,
         "config": "configs/tp4-nemochonk-nano-allvram.yaml",
         "color": "#38bdf8",
@@ -58,6 +61,7 @@ MODEL_CATALOG: dict[str, dict[str, Any]] = {
         "name": "Hy4 Flash Auto Router",
         "short": "Hy4 Flash AR",
         "quant": "IQR-V4 · CAST v3 hy4:auto",
+        "file": "hy4-flash-iqr-v4-np.rad",
         "tp": 4,
         "config": "configs/tp4-hy4-flash-ar.yaml",
         "color": "#3fb950",
@@ -66,6 +70,7 @@ MODEL_CATALOG: dict[str, dict[str, Any]] = {
         "name": "ERNIE 5.5 Flash Preview",
         "short": "ERNIE 5.5 Flash",
         "quant": "IQ8R + IQR-V4 · DSpark-7",
+        "file": "ernie55-u21.rad",
         "tp": 4,
         "config": "configs/tp4-ernie55-flash.yaml",
         "color": "#a78bfa",
@@ -74,6 +79,7 @@ MODEL_CATALOG: dict[str, dict[str, Any]] = {
         "name": "Mistral Flash 422B",
         "short": "Mistral Flash 422B",
         "quant": "Pruned IQ3R GPTQ · MTP-3 + Suffix",
+        "file": "nemochonk-flash-422b-pruned-iq3r-gptq.rad",
         "tp": 4,
         "config": "configs/tp4-nemochonk-flash-256gib.yaml",
         "color": "#ec4899",
@@ -82,6 +88,7 @@ MODEL_CATALOG: dict[str, dict[str, Any]] = {
         "name": "Hemmingway 1.5",
         "short": "Hemmingway 1.5",
         "quant": "IQ4R-S · TP2 all_vram · MTP-5",
+        "file": "hemmingway-1.5-iq4r-s-tool-tail-mtp-gptq.rad",
         "tp": 2,
         "config": "configs/tp4-hemmingway-1.5.yaml",
         "color": "#14b8a6",
@@ -89,7 +96,8 @@ MODEL_CATALOG: dict[str, dict[str, Any]] = {
     "deepseek-v41-flash": {
         "name": "DeepSeek V4.1 Flash 1214",
         "short": "DeepSeek V4.1",
-        "quant": "V2 1.83 bpw · MXFP4 · RAM Engram",
+        "quant": "V2 1.83 bpw · MXFP4 DSpark · RAM Engram",
+        "file": "deepseek-v4.1-flash-1214-tp4-phaseb-b5-mxfp4.rad",
         "tp": 4,
         "config": "configs/tp4-ds41-256gib.yaml",
         "color": "#f59e0b",
@@ -97,7 +105,8 @@ MODEL_CATALOG: dict[str, dict[str, Any]] = {
     "muse-glimmer-1.5": {
         "name": "Muse Glimmer 1.5 30B",
         "short": "Muse Glimmer 1.5",
-        "quant": "IQ8R · DFlash2-15 · bf16 KV",
+        "quant": "IQ8R · all_vram · DFlash2-15 + coupling · bf16 KV",
+        "file": "Muse-Glimmer-1.5-30B-IQ8R.rad",
         "tp": 4,
         "config": "configs/tp4-muse-glimmer-1.5.yaml",
         "color": "#94a3b8",
@@ -372,6 +381,7 @@ def render_summary_svg(hist: dict[str, Any], svg_path: Path) -> None:
                 "key": mk,
                 "name": meta["name"],
                 "quant": meta["quant"],
+                "file": meta.get("file", ""),
                 "color": meta["color"],
                 "decode": dec or 0.0,
                 "prefill": pf_headline or 0.0,
@@ -391,18 +401,18 @@ def render_summary_svg(hist: dict[str, Any], svg_path: Path) -> None:
     max_dec = max(max(r["decode"] for r in rows), 100.0)
     max_pf = max(max(r["prefill"] for r in rows), 1000.0)
 
-    width = 1180
+    width = 1210
     pad_x = 28
     header_h = 84
     col_header_h = 30
-    row_h = 46
+    row_h = 62
     footer_h = 44
     height = header_h + col_header_h + len(rows) * row_h + footer_h
 
     name_x = pad_x
-    dec_x = 366
+    dec_x = 396
     dec_w = 312
-    pf_x = 776
+    pf_x = 806
     pf_w = 290
 
     updated_cst = hist.get("updated_cst") or format_central(dt.datetime.now(dt.timezone.utc))
@@ -447,18 +457,21 @@ def render_summary_svg(hist: dict[str, Any], svg_path: Path) -> None:
         if idx > 0:
             parts.append(f'<line class="grid" x1="{pad_x}" y1="{ry}" x2="{width - pad_x}" y2="{ry}" />')
 
-        # Model label + quant subline
+        # Model label + quant subline + filename subline
         name_esc = html.escape(r["name"])
         quant_esc = html.escape(r["quant"])
+        file_esc = html.escape(r["file"])
         parts.append(f'<circle cx="{name_x + 5}" cy="{ry + 16}" r="4" fill="{r["color"]}" />')
         parts.append(f'<text class="mname" x="{name_x + 16}" y="{ry + 20}">{name_esc}</text>')
         if r["default_live"]:
             parts.append(f'<rect class="live" x="{name_x + 178}" y="{ry + 9}" width="40" height="15" rx="7.5" />')
             parts.append(f'<text class="live-txt" x="{name_x + 198}" y="{ry + 19.5}" text-anchor="middle">LIVE</text>')
         parts.append(f'<text class="mmeta" x="{name_x + 16}" y="{ry + 36}" clip-path="url(#model-col)">{quant_esc}</text>')
+        if file_esc:
+            parts.append(f'<text class="mmeta" x="{name_x + 16}" y="{ry + 51}" clip-path="url(#model-col)">{file_esc}</text>')
 
         # Decode bar
-        bar_y = ry + 11
+        bar_y = ry + 18
         bar_h = 16
         dec_bw = max(4.0, (r["decode"] / max_dec) * dec_w) if r["decode"] > 0 else 0.0
         parts.append(f'<rect class="track" x="{dec_x}" y="{bar_y}" width="{dec_w}" height="{bar_h}" rx="4" />')
@@ -466,9 +479,9 @@ def render_summary_svg(hist: dict[str, Any], svg_path: Path) -> None:
             parts.append(f'<rect x="{dec_x}" y="{bar_y}" width="{dec_bw:.1f}" height="{bar_h}" rx="4" fill="#e5484d" />')
         dec_lbl = f'{r["decode"]:.1f}' if r["decode"] > 0 else "—"
         ttft_lbl = f'TTFT {r["ttft"]:.0f} ms' if r["ttft"] is not None else ""
-        parts.append(f'<text class="val" x="{dec_x + dec_w + 10}" y="{ry + 23}">{dec_lbl}</text>')
+        parts.append(f'<text class="val" x="{dec_x + dec_w + 10}" y="{ry + 30}">{dec_lbl}</text>')
         if ttft_lbl:
-            parts.append(f'<text class="valm" x="{dec_x}" y="{ry + 39}">{ttft_lbl}</text>')
+            parts.append(f'<text class="valm" x="{dec_x}" y="{ry + 46}">{ttft_lbl}</text>')
 
         # Prefill bar
         pf_bw = max(4.0, (r["prefill"] / max_pf) * pf_w) if r["prefill"] > 0 else 0.0
@@ -476,7 +489,7 @@ def render_summary_svg(hist: dict[str, Any], svg_path: Path) -> None:
         if pf_bw > 0:
             parts.append(f'<rect x="{pf_x}" y="{bar_y}" width="{pf_bw:.1f}" height="{bar_h}" rx="4" fill="#f59e0b" />')
         pf_lbl = f'{r["prefill"]:,.0f}' if r["prefill"] > 0 else "—"
-        parts.append(f'<text class="val" x="{pf_x + pf_w + 10}" y="{ry + 23}">{pf_lbl}</text>')
+        parts.append(f'<text class="val" x="{pf_x + pf_w + 10}" y="{ry + 30}">{pf_lbl}</text>')
         if r["prefill"] > 0:
             depth_k = int(round(r["prefill_depth"] / 1000))
             sec_lbl = ""
@@ -484,7 +497,7 @@ def render_summary_svg(hist: dict[str, Any], svg_path: Path) -> None:
                 sec_lbl = f' · 16K: {r["prefill_16k"]:,.0f}'
             elif r.get("prefill_64k") and r["prefill_64k"] > r["prefill"] * 1.01:
                 sec_lbl = f' · 64K: {r["prefill_64k"]:,.0f}'
-            parts.append(f'<text class="valm" x="{pf_x}" y="{ry + 39}">@{depth_k}K prompt{sec_lbl}</text>')
+            parts.append(f'<text class="valm" x="{pf_x}" y="{ry + 46}">@{depth_k}K prompt{sec_lbl}</text>')
 
     fy = height - 16
     parts.append(f'<line class="grid" x1="{pad_x}" y1="{height - footer_h + 4}" x2="{width - pad_x}" y2="{height - footer_h + 4}" />')
