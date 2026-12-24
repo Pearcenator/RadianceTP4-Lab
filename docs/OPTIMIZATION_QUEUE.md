@@ -1,8 +1,31 @@
 # Radiance TP4 Lab — Optimization Queue (`docs/OPTIMIZATION_QUEUE.md`)
 
-As of **2026-12-23 12:45 p.m. CST**. Base repo: `Pearcenator/RadianceTP4-Lab` (upstream **Radiance `v2.13.0`**, `fdf733d9`, ABI `53`; 19 carried PRs after dropping 15 merged upstream, plus upstream **PR `#1646`** merged as PR #56 `bd50f353`). Hardware: **4× AMD Radeon AI PRO R9700 (`gfx1201`, 128 GiB VRAM, 256 GiB RAM, 210 W / -70 mV, stock 1258/1259 MHz MCLK, `tp-wire: exact`, PCIe 4.0 x16 root ports)**.
+As of **2026-12-23 7:29 p.m. CST**. Base repo: `Pearcenator/RadianceTP4-Lab` (upstream **Radiance `v2.13.0`**, `fdf733d9`, ABI `53`; 19 carried PRs + PR #56 `#1646` + PR #58 `meeow`/Profundus + PR #59 TP3 Engram fix). Hardware: **4× AMD Radeon AI PRO R9700 (`gfx1201`, 128 GiB VRAM, 256 GiB RAM, 210 W / -70 mV, stock 1258/1259 MHz MCLK, `tp-wire: exact`, PCIe 4.0 x16 root ports)**.
 
 Spine playbook: [`docs/PEARCE_MODEL_OPTIMIZATION_RUNBOOK.md`](PEARCE_MODEL_OPTIMIZATION_RUNBOOK.md).
+
+---
+
+## HF Renames, GitHub Issues #1–#3, Prod Cutover & 20-Pass Lock-In — **DONE Dec 23 (7:29 p.m. CST)**
+- **HF repos renamed (auto-redirects active):**
+  - `Pearcenator/DeepSeek-V4.1-Flash-1214-V2-IQR-V4-1.83bpw-RAD` (recommended V2)
+  - `Pearcenator/DeepSeek-V4.1-Flash-1214-V1-Legacy-IQR-V4-2.08bpw-RAD` (legacy V1, banner updated)
+- **GitHub issues resolved & closed (`Pearcenator/RadianceTP4-Lab`):**
+  - **#1 (`lbofeng-alt`, DS4.1 vision grid crash):** Confirmed fixed on `main` (`processor.cpp` checks `ceil(gh/3)*ceil(gw/3) <= P/9`, `engine_mm.cpp` rejects bad items per request via `fail_media_item`).
+  - **#2 (`lbofeng-alt`, FlashNext TP2 `2.10.1 -> 2.11.0` drop):** Mapped exact SHAs (`v2.10.1..v2.13.0`), verified reporter's exact TP2 `wht6`/`expert_tiered` config on `main` (`330.7 tok/s` code vs `247.6` on `2.11.0` and `319.9` on `2.10.1`; `335.9` JSON vs `253.0` / `323.0`).
+  - **#3 (`hirisov`, `tp: 3` DS4.1 V2 `N=25600` abort):** Fixed in PR #59 (`5df9cbe0`: contiguous `engram_kv_full` for `T>1` when padded + `g->M > 1` check in `libr4d/r4d_quant_args.h`); verified `deepseek41_test` (`1/1`) and live 3× R9700 (`17*23=391`, `0` refusals).
+- **A/B tuning checks (`RADIANCE_ML5_DUAL_LANE`, `RADIANCE_AR4_NB_CAP_OV`):**
+  - **Nano 95B (`RADIANCE_AR4_NB_CAP_OV=8` vs `4`):** Won every metric (`336.1 -> 339.3 tok/s`, `p99 8.6 -> 8.5 ms`, `16K PF 13,224.1 -> 13,351.1`, `64K PF 12,924.9 -> 13,120.7 tok/s`).
+  - **Mistral Flash TP4 (`RADIANCE_ML5_DUAL_LANE=0` vs `1`):** `0` restores decode (`148.6 -> 152.1 tok/s`, `p99 26.3 -> 25.5 ms`, `KV 4.23 -> 4.26 GiB`) while dropping `64K PF` (`4,616.4 -> 4,407.5`).
+- **Live `radiance-qwen4-prod` cut over** to `tp4-main-v2130-meeow/build` (`prev-v2130` kept stopped for rollback, `OPENCAST_BUNDLE`, `AR_CODED=1`, `HC_QUANT_E4M3=1`, `4K/48G/tip-only`): **`447.4 tok/s`** 5p, `p99 12.0 ms`, `16K PF 11,388.1`, `64K PF 11,199.8`, `19.57 GiB` KV, `UNRAID_TO_PROD_HTTP=200`, hold cleared.
+- **BetterBench `26.12.2.2` lock-in sweep (`history.json` + `summary.svg` updated):**
+  - **DS4.1 V2 TP4 (20p):** `119.5 tok/s`, `p99 26.4 ms`, `TTFT 96 ms`, `16K PF 6,428.8`, **`64K PF 7,458.5`**, `9.51 GiB/card` KV.
+  - **ML5 Flash 422B TP4 (20p, `dual_lane=1`):** `146.7 tok/s`, `p99 26.0 ms`, `TTFT 103 ms`, `16K PF 4,644.4`, **`64K PF 4,625.1`**, `4.23 GiB/card` KV.
+  - **Nano 95B TP4 (20p, `nb_cap_ov=8`):** **`333.7 tok/s`**, `p99 8.5 ms`, `TTFT 38 ms`, `16K PF 13,334.6`, `64K PF 13,051.2`, `12.70 GiB/card` KV.
+  - **Glimmer 1.5 TP4 (20p):** `254.6 tok/s`, `p99 21.6 ms`, `TTFT 83 ms`, **`16K PF 5,522.2`**, `64K PF 5,181.9`, `13.58 GiB/card` KV.
+  - **QFN TP4 (5p):** `334.3 tok/s`, `p99 15.0 ms`, `TTFT 50 ms`, `16K PF 8,489.2`, `64K PF 8,517.1`, `10.58 GiB/card` KV.
+  - **ERNIE 5.5 Flash TP4 (5p):** `149.2 tok/s`, `p99 32.5 ms`, `TTFT 78 ms`, `16K PF 2,607.0`, `64K PF 2,252.0`, `3.78 GiB/card` KV.
+- **Quick audits:** `microPi` `models.json` lists all 9 local prod models + `local-current` (`upi-daemon` up since Dec 22 3:07 p.m. CST, before `models.json` updated Dec 23 9:07 a.m. CST). Upstream PR `#1552` still open (`merged: False`). `RADIANCE_DS41_U1_PACK10` already wired opt-in (`r4d_moe_iqr.hip:1197`); `q_temp` hardcoded `0.6` (`rad_block_dflash2.h:1907`); `op_qgkv_multi` capped `T <= 16` (`museglimmer.cpp:1235`). Pre-existing `v2.13.0` selftest lines located (`r4d_selftest.cpp:35091, 43994`). `engram-gather-ahead` scoped across `ctx.h`, `ctx.cpp`, `issue.cpp`, `rowprefetch.h`, `deepseek41.cpp` (interleaved with `host_async`/`engram_odirect_on_`, not yet extracted/pushed to Codeberg).
 
 ---
 

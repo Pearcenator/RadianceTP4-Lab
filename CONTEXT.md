@@ -1,6 +1,6 @@
 # Radiance TP4 Lab — Continuity (`CONTEXT.md`)
 
-As of **2026-12-23 5:35 p.m. CST**. Repo: `/Users/stephanpearce/GitPearce/Radiance`, branch `feat/profundus-p4-moe-swiglu-fp8` (12 stacked commits over `main` `4695b3d7`, upstream `v2.13.0`, ABI `53` unchanged). **`radiance-qwen4-prod` is live on `11437` on `v2.13.0` ABI 53** (`tp4-main-v2130/build` + `build-abi53/opencast.so`, `SMOKE: '391'`, `UNRAID_TO_PROD_HTTP=200`, hold cleared, `prev-v2121` rollback kept). `vm.compact_unevictable_allowed=0` persisted on `aibuild` (`/etc/sysctl.d/99-radiance-pin.conf`). `568G` free on `aibuild` (`tp4-main-v2130-w2c` holds the latest `bd50f353` build, `212/212` unit tests). See [`docs/merges/2026-12-23-v2.13.0.md`](docs/merges/2026-12-23-v2.13.0.md).
+As of **2026-12-23 7:29 p.m. CST**. Repo: `/Users/stephanpearce/GitPearce/Radiance`, branch `main` (upstream `v2.13.0`, ABI `53` unchanged, + PR #58 `meeow`/Profundus + PR #59 TP3 Engram fix `5df9cbe0`). **`radiance-qwen4-prod` is live on `11437` on `tp4-main-v2130-meeow/build`** (`opencast 4.1.0`, `4K/48G/tip-only`, `AR_CODED=1`, `HC_QUANT_E4M3=1`, `447.4 tok/s` 5p, `p99 12.0 ms`, `16K PF 11,388.1`, `64K PF 11,199.8`, `19.57 GiB` KV, `LIVE_SMOKE: '391'`, `UNRAID_TO_PROD_HTTP=200`, hold cleared, `prev-v2130` rollback stopped). `vm.compact_unevictable_allowed=0` persisted on `aibuild`. `558G` free on `aibuild`. See [`docs/merges/2026-12-23-v2.13.0.md`](docs/merges/2026-12-23-v2.13.0.md).
 
 ## Campaign
 

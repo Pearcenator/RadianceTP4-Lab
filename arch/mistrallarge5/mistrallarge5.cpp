@@ -1387,8 +1387,12 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
     trunk_sdsa_cfg.reduce_out = !fuse_ar_wres;
     NemoChonkMoe::Config trunk_moe_cfg = m.moe_cfg;
     trunk_moe_cfg.own_reduce = !fuse_ar_wres;
+    const bool dual_lane_env = [] {
+        const char* e = std::getenv("RADIANCE_ML5_DUAL_LANE");
+        return !e || !*e || std::strcmp(e, "0") != 0;
+    }();
     const bool dual_world = g.world == 2 ||
-        (g.world == 4 && g.wire_exact && g.n_embd <= 6144 && !g.w_bf16 &&
+        (dual_lane_env && g.world == 4 && g.wire_exact && g.n_embd <= 6144 && !g.w_bf16 &&
          rad_op_declared(b, "ar_wres_write_read_had_quant_i8g") != 0);
     const bool lane1_win = (g.world > 1 && s.n_moe > 0) || m.lane1_overlap;
     trunk_moe_cfg.overlap_lane = lane1_win && fuse_ar_wres && !m.lane1_overlap && dual_world;
