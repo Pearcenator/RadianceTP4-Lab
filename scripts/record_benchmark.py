@@ -530,7 +530,7 @@ def main() -> None:
         save_history(args.history, hist)
         print(
             f"Recorded {entry['id']}: decode={((entry['decode'] or {}).get('weighted_tps'))} tok/s, "
-            f"prefill16k={((entry['prefill'] or {}).get('headline_tps'))} tok/s"
+            f"prefill64k={((entry['prefill'] or {}).get('headline_tps'))} tok/s"
         )
     render_summary_svg(hist, args.svg)
     print(f"Wrote {args.svg}")
