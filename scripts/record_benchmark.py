@@ -255,9 +255,9 @@ def extract_prefill(data: dict[str, Any]) -> dict[str, Any] | None:
         }
     if not depths:
         return None
-    # Headline prefill metric: 16K depth if present, else closest depth.
-    headline_depth = "16000" if "16000" in depths else sorted(
-        depths.keys(), key=lambda k: abs(int(k) - 16000)
+    # Headline prefill metric: 64K depth if present, else closest depth.
+    headline_depth = "64000" if "64000" in depths else sorted(
+        depths.keys(), key=lambda k: abs(int(k) - 64000)
     )[0]
     peak_tps = max(v["pp_tps"] for v in depths.values() if v["pp_tps"] is not None)
     return {
@@ -356,9 +356,16 @@ def render_summary_svg(hist: dict[str, Any], svg_path: Path) -> None:
         dec = (run.get("decode") or {}).get("weighted_tps")
         ttft = (run.get("decode") or {}).get("ttft_p50_ms")
         pf = run.get("prefill") or {}
-        pf16 = pf.get("headline_tps")
-        pf_depth = pf.get("headline_depth") or 16000
-        if dec is None and pf16 is None:
+        depths = pf.get("depths") or {}
+        pf64 = (depths.get("64000") or {}).get("pp_tps")
+        pf16 = (depths.get("16000") or {}).get("pp_tps")
+        if pf64 is not None:
+            pf_headline = pf64
+            pf_depth = 64000
+        else:
+            pf_headline = pf.get("headline_tps")
+            pf_depth = pf.get("headline_depth") or 64000
+        if dec is None and pf_headline is None:
             continue
         rows.append(
             {
@@ -367,9 +374,10 @@ def render_summary_svg(hist: dict[str, Any], svg_path: Path) -> None:
                 "quant": meta["quant"],
                 "color": meta["color"],
                 "decode": dec or 0.0,
-                "prefill": pf16 or 0.0,
+                "prefill": pf_headline or 0.0,
                 "prefill_depth": pf_depth,
-                "prefill_64k": ((pf.get("depths") or {}).get("64000") or {}).get("pp_tps"),
+                "prefill_16k": pf16,
+                "prefill_64k": pf64,
                 "ttft": ttft,
                 "version": run.get("radiance_version") or "",
                 "default_live": bool(meta.get("default_live")),
@@ -422,7 +430,7 @@ def render_summary_svg(hist: dict[str, Any], svg_path: Path) -> None:
         "</defs>",
         f'<rect class="bg" x="0.5" y="0.5" width="{width-1}" height="{height-1}" rx="10" />',
         f'<text class="title" x="{pad_x}" y="34">RadianceTP4-Lab · Production Model Speeds (4x R9700, 210 W)</text>',
-        f'<text class="sub" x="{pad_x}" y="56">Radiance v2.13.0 + TP4-Lab (meeow + Profundus) · BetterBench 26.12.2.2 weighted decode &amp; 16K cold prefill</text>',
+        f'<text class="sub" x="{pad_x}" y="56">Radiance v2.13.0 + TP4-Lab (meeow + Profundus) · BetterBench 26.12.2.2 weighted decode &amp; 64K cold prefill</text>',
         f'<rect class="badge" x="{width - pad_x - 196}" y="20" width="196" height="24" rx="12" />',
         f'<text class="badge-txt" x="{width - pad_x - 98}" y="35.5" text-anchor="middle">gfx1201 · 128 GiB VRAM</text>',
         f'<line class="grid" x1="{pad_x}" y1="{header_h - 6}" x2="{width - pad_x}" y2="{header_h - 6}" />',
@@ -431,7 +439,7 @@ def render_summary_svg(hist: dict[str, Any], svg_path: Path) -> None:
     ch_y = header_h + 15
     parts.append(f'<text class="col" x="{name_x}" y="{ch_y}">MODEL</text>')
     parts.append(f'<text class="col" x="{dec_x}" y="{ch_y}">WEIGHTED DECODE (TOK/S)</text>')
-    parts.append(f'<text class="col" x="{pf_x}" y="{ch_y}">PREFILL 16K (TOK/S)</text>')
+    parts.append(f'<text class="col" x="{pf_x}" y="{ch_y}">PREFILL 64K (TOK/S)</text>')
 
     y0 = header_h + col_header_h
     for idx, r in enumerate(rows):
@@ -471,10 +479,12 @@ def render_summary_svg(hist: dict[str, Any], svg_path: Path) -> None:
         parts.append(f'<text class="val" x="{pf_x + pf_w + 10}" y="{ry + 23}">{pf_lbl}</text>')
         if r["prefill"] > 0:
             depth_k = int(round(r["prefill_depth"] / 1000))
-            peak_lbl = ""
-            if r.get("prefill_64k") and r["prefill_64k"] > r["prefill"] * 1.01:
-                peak_lbl = f' · 64K: {r["prefill_64k"]:,.0f}'
-            parts.append(f'<text class="valm" x="{pf_x}" y="{ry + 39}">@{depth_k}K prompt{peak_lbl}</text>')
+            sec_lbl = ""
+            if depth_k == 64 and r.get("prefill_16k") is not None:
+                sec_lbl = f' · 16K: {r["prefill_16k"]:,.0f}'
+            elif r.get("prefill_64k") and r["prefill_64k"] > r["prefill"] * 1.01:
+                sec_lbl = f' · 64K: {r["prefill_64k"]:,.0f}'
+            parts.append(f'<text class="valm" x="{pf_x}" y="{ry + 39}">@{depth_k}K prompt{sec_lbl}</text>')
 
     fy = height - 16
     parts.append(f'<line class="grid" x1="{pad_x}" y1="{height - footer_h + 4}" x2="{width - pad_x}" y2="{height - footer_h + 4}" />')
@@ -520,7 +530,7 @@ def main() -> None:
         save_history(args.history, hist)
         print(
             f"Recorded {entry['id']}: decode={((entry['decode'] or {}).get('weighted_tps'))} tok/s, "
-            f"prefill16k={((entry['prefill'] or {}).get('headline_tps'))} tok/s"
+            f"prefill64k={((entry['prefill'] or {}).get('headline_tps'))} tok/s"
         )
     render_summary_svg(hist, args.svg)
     print(f"Wrote {args.svg}")

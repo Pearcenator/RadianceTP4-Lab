@@ -651,8 +651,8 @@
               <th class="num"><button type="button" data-sort="decode">Decode tok/s</button></th>
               <th class="num"><button type="button" data-sort="code">Code</button></th>
               <th class="num"><button type="button" data-sort="reasoning">Reasoning</button></th>
-              <th class="num"><button type="button" data-sort="prefill">Prefill 16K</button></th>
               <th class="num"><button type="button" data-sort="prefill64">Prefill 64K</button></th>
+              <th class="num"><button type="button" data-sort="prefill16">Prefill 16K</button></th>
               <th class="num"><button type="button" data-sort="ttft">TTFT p50</button></th>
               <th class="num"><button type="button" data-sort="delta">vs Prior</button></th>
             </tr>
@@ -670,13 +670,15 @@
   </div>
 
   <script>
+    const prefill64Tps = r => r?.prefill?.depths?.["64000"]?.pp_tps ?? (r?.prefill?.headline_depth === 64000 ? r.prefill?.headline_tps : null) ?? null;
+
     const METRICS = [
       { id: "decode", label: "Weighted Decode (tok/s)", unit: "tok/s", higherBetter: true,
         get: r => r.decode?.weighted_tps ?? null, fmt: v => v.toFixed(1) },
-      { id: "prefill", label: "Prefill 16K (tok/s)", unit: "tok/s", higherBetter: true,
-        get: r => r.prefill?.headline_tps ?? null, fmt: v => Math.round(v).toLocaleString() },
       { id: "prefill64", label: "Prefill 64K (tok/s)", unit: "tok/s", higherBetter: true,
-        get: r => r.prefill?.depths?.["64000"]?.pp_tps ?? null, fmt: v => Math.round(v).toLocaleString() },
+        get: r => prefill64Tps(r), fmt: v => Math.round(v).toLocaleString() },
+      { id: "prefill16", label: "Prefill 16K (tok/s)", unit: "tok/s", higherBetter: true,
+        get: r => r.prefill?.depths?.["16000"]?.pp_tps ?? null, fmt: v => Math.round(v).toLocaleString() },
       { id: "code", label: "Code Decode (tok/s)", unit: "tok/s", higherBetter: true,
         get: r => r.decode?.categories?.code?.decode_tps ?? null, fmt: v => v.toFixed(1) },
       { id: "reasoning", label: "Reasoning Decode (tok/s)", unit: "tok/s", higherBetter: true,
@@ -864,10 +866,8 @@
       const latest = Array.from(latestRunsByModel(runs).values());
       const bestDec = latest.filter(r => r.decode?.weighted_tps != null)
         .sort((a, b) => b.decode.weighted_tps - a.decode.weighted_tps)[0];
-      const bestPf = latest.filter(r => r.prefill?.headline_tps != null)
-        .sort((a, b) => b.prefill.headline_tps - a.prefill.headline_tps)[0];
-      const bestPf64 = latest.filter(r => r.prefill?.depths?.["64000"]?.pp_tps != null)
-        .sort((a, b) => b.prefill.depths["64000"].pp_tps - a.prefill.depths["64000"].pp_tps)[0];
+      const bestPf64 = latest.filter(r => prefill64Tps(r) != null)
+        .sort((a, b) => (prefill64Tps(b) ?? 0) - (prefill64Tps(a) ?? 0))[0];
       const bestTtft = latest.filter(r => r.decode?.ttft_p50_ms != null)
         .sort((a, b) => a.decode.ttft_p50_ms - b.decode.ttft_p50_ms)[0];
 
@@ -878,13 +878,8 @@
           sub: bestDec ? `${modelMeta(bestDec.model_key).name} (${bestDec.radiance_version})` : "Select a model"
         },
         {
-          label: "Fastest 16K Cold Prefill",
-          val: bestPf ? `${Math.round(bestPf.prefill.headline_tps).toLocaleString()} tok/s` : "—",
-          sub: bestPf ? `${modelMeta(bestPf.model_key).name} (@${Math.round((bestPf.prefill.headline_depth || 16000)/1000)}K)` : "No prefill runs in filter"
-        },
-        {
           label: "Fastest 64K Cold Prefill",
-          val: bestPf64 ? `${Math.round(bestPf64.prefill.depths["64000"].pp_tps).toLocaleString()} tok/s` : "—",
+          val: bestPf64 ? `${Math.round(prefill64Tps(bestPf64)).toLocaleString()} tok/s` : "—",
           sub: bestPf64 ? `${modelMeta(bestPf64.model_key).name} (@64K)` : "No 64K prefill runs in filter"
         },
         {
@@ -1027,7 +1022,8 @@
               <div class="tt-row"><span>${esc(m.label)}</span><strong>${esc(m.fmt(p.val))} ${esc(m.unit)}</strong></div>
               <div class="tt-row"><span>Change</span><span>${esc(deltaStr)}</span></div>
               ${r.decode?.weighted_tps != null ? `<div class="tt-row"><span>Weighted Decode</span><span>${r.decode.weighted_tps.toFixed(1)} tok/s</span></div>` : ""}
-              ${r.prefill?.headline_tps != null ? `<div class="tt-row"><span>Prefill 16K</span><span>${Math.round(r.prefill.headline_tps).toLocaleString()} tok/s</span></div>` : ""}
+              ${r.prefill?.depths?.["64000"]?.pp_tps != null ? `<div class="tt-row"><span>Prefill 64K</span><span>${Math.round(r.prefill.depths["64000"].pp_tps).toLocaleString()} tok/s</span></div>` : ""}
+              ${r.prefill?.depths?.["16000"]?.pp_tps != null ? `<div class="tt-row"><span>Prefill 16K</span><span>${Math.round(r.prefill.depths["16000"].pp_tps).toLocaleString()} tok/s</span></div>` : ""}
               ${r.decode?.ttft_p50_ms != null ? `<div class="tt-row"><span>TTFT p50</span><span>${r.decode.ttft_p50_ms.toFixed(0)} ms</span></div>` : ""}
               ${r.label ? `<div class="tt-meta" style="margin-top:6px;margin-bottom:0">${esc(r.label)}</div>` : ""}
             `;
@@ -1069,8 +1065,8 @@
 
       const maxDec = Math.max(...latest.map(r => r.decode?.weighted_tps ?? 0), 100);
       const maxPf = Math.max(
-        ...latest.map(r => r.prefill?.headline_tps ?? 0),
-        ...latest.map(r => r.prefill?.depths?.["64000"]?.pp_tps ?? 0),
+        ...latest.map(r => prefill64Tps(r) ?? 0),
+        ...latest.map(r => r.prefill?.depths?.["16000"]?.pp_tps ?? 0),
         1000
       );
 
@@ -1078,8 +1074,8 @@
       for (const r of latest) {
         const meta = modelMeta(r.model_key);
         const dec = r.decode?.weighted_tps ?? null;
-        const pf = r.prefill?.headline_tps ?? null;
-        const pf64 = r.prefill?.depths?.["64000"]?.pp_tps ?? null;
+        const pf16 = r.prefill?.depths?.["16000"]?.pp_tps ?? null;
+        const pf64 = prefill64Tps(r);
         const row = document.createElement("div");
         row.className = `snap-row${r.model_key === state.focusedModel ? " active" : ""}`;
         row.tabIndex = 0;
@@ -1094,15 +1090,15 @@
             <div class="bar-track"><div class="bar-fill" style="width:${dec ? (dec / maxDec * 100).toFixed(1) : 0}%;background:var(--accent)"></div></div>
             <span class="bar-val">${dec != null ? `${dec.toFixed(1)} t/s` : "—"}</span>
           </div>
-          <div class="bar-pair">
-            <span class="bar-lbl">PF 16K</span>
-            <div class="bar-track"><div class="bar-fill" style="width:${pf ? (pf / maxPf * 100).toFixed(1) : 0}%;background:var(--prefill)"></div></div>
-            <span class="bar-val">${pf != null ? `${Math.round(pf).toLocaleString()} t/s` : "—"}</span>
-          </div>
           ${pf64 != null ? `<div class="bar-pair">
             <span class="bar-lbl">PF 64K</span>
-            <div class="bar-track"><div class="bar-fill" style="width:${(pf64 / maxPf * 100).toFixed(1)}%;background:var(--prefill);opacity:0.75"></div></div>
+            <div class="bar-track"><div class="bar-fill" style="width:${(pf64 / maxPf * 100).toFixed(1)}%;background:var(--prefill)"></div></div>
             <span class="bar-val">${Math.round(pf64).toLocaleString()} t/s</span>
+          </div>` : ""}
+          ${pf16 != null ? `<div class="bar-pair">
+            <span class="bar-lbl">PF 16K</span>
+            <div class="bar-track"><div class="bar-fill" style="width:${(pf16 / maxPf * 100).toFixed(1)}%;background:var(--prefill);opacity:0.75"></div></div>
+            <span class="bar-val">${Math.round(pf16).toLocaleString()} t/s</span>
           </div>` : ""}
         `;
         const select = () => { state.focusedModel = r.model_key; renderAll(); };
@@ -1210,8 +1206,8 @@
           case "decode": return r.decode?.weighted_tps ?? -1;
           case "code": return r.decode?.categories?.code?.decode_tps ?? -1;
           case "reasoning": return r.decode?.categories?.reasoning?.decode_tps ?? -1;
-          case "prefill": return r.prefill?.headline_tps ?? -1;
-          case "prefill64": return r.prefill?.depths?.["64000"]?.pp_tps ?? -1;
+          case "prefill64": return prefill64Tps(r) ?? -1;
+          case "prefill16": return r.prefill?.depths?.["16000"]?.pp_tps ?? -1;
           case "ttft": return r.decode?.ttft_p50_ms ?? 999999;
           case "delta": {
             const p = priors.get(r.id);
@@ -1248,8 +1244,8 @@
             <td class="num"><strong>${r.decode?.weighted_tps != null ? r.decode.weighted_tps.toFixed(1) : "—"}</strong></td>
             <td class="num">${r.decode?.categories?.code?.decode_tps != null ? r.decode.categories.code.decode_tps.toFixed(1) : "—"}</td>
             <td class="num">${r.decode?.categories?.reasoning?.decode_tps != null ? r.decode.categories.reasoning.decode_tps.toFixed(1) : "—"}</td>
-            <td class="num">${r.prefill?.headline_tps != null ? Math.round(r.prefill.headline_tps).toLocaleString() : "—"}</td>
-            <td class="num">${r.prefill?.depths?.["64000"]?.pp_tps != null ? Math.round(r.prefill.depths["64000"].pp_tps).toLocaleString() : "—"}</td>
+            <td class="num">${prefill64Tps(r) != null ? Math.round(prefill64Tps(r)).toLocaleString() : "—"}</td>
+            <td class="num">${r.prefill?.depths?.["16000"]?.pp_tps != null ? Math.round(r.prefill.depths["16000"].pp_tps).toLocaleString() : "—"}</td>
             <td class="num">${r.decode?.ttft_p50_ms != null ? `${r.decode.ttft_p50_ms.toFixed(0)} ms` : "—"}</td>
             <td class="num">${deltaHtml}</td>
           </tr>
