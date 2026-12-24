@@ -86,6 +86,12 @@ static const TemplateFixture& hyv3() {
     return f;
 }
 
+static const TemplateFixture& hyv4flash() {
+    static const TemplateFixture f("RAD_TEST_HYV4FLASH_JINJA", "hyv4flash/chat_template.jinja",
+                                   "", "<｜hy_end:opensource｜>");
+    return f;
+}
+
 static json tools_json() {
     return json::parse(R"([{
       "type": "function",
@@ -2112,6 +2118,73 @@ TEST(audit24_jinja_dos_crash_and_macro_guards) {
         ChatPrompt p;
         CHECK_OK(t.apply(big, json::array(), opt, &p));
         CHECK_EQ(p.prompt, std::string("40000"));
+    }
+}
+
+/* Hy4.0 / Hy4.1 chat_template.jinja (.format(HYTK) + the 3 tencent/Hy4-flash#16 edge cases):
+ *   1. `.format(HYTK)` expands every `:opensource` token marker.
+ *   2. Replayed assistant tool_calls with `arguments`: `"{}"`, `""`, or `null`.
+ *   3. `reasoning_effort: null` raises the template's own error rather than crashing.
+ *   4. `input_text` content part (Responses API shape). */
+TEST(hyv4flash_template_format_hytk_and_issue16_cases) {
+    if (!hyv4flash().need()) return;
+    ChatOptions opt;
+    opt.add_generation_prompt = true;
+    opt.quiet = true;
+
+    /* 1. `.format(HYTK)` renders `:opensource` markers cleanly. */
+    {
+        const json msgs = json::array({ { { "role", "user" }, { "content", "hello" } } });
+        ChatPrompt p;
+        CHECK_OK(hyv4flash().t->apply(msgs, hyv3_tools_json(), opt, &p));
+        CHECK(p.prompt.find("<｜hy_start:opensource｜>user<｜hy_middle:opensource｜>hello"
+                            "<｜hy_end:opensource｜>") != std::string::npos);
+        CHECK(p.prompt.find("<tool_calls:opensource>") != std::string::npos);
+        CHECK(p.prompt.find("<｜reasoning_mode:opensource｜>reasoning_effort:high") !=
+              std::string::npos);
+    }
+
+    /* 2. Replayed tool_call with `arguments: "{}"`, `""`, and `null` (Hy4-flash#16). */
+    const json tools = hyv3_tools_json();
+    for (const json& args : { json("{}"), json(""), json(nullptr) }) {
+        json msgs = json::array({
+            { { "role", "user" }, { "content", "run it" } },
+            { { "role", "assistant" }, { "content", "" },
+              { "tool_calls", json::array({
+                  { { "id", "c1" }, { "type", "function" },
+                    { "function", { { "name", "add" }, { "arguments", args } } } } }) } },
+            { { "role", "tool" }, { "tool_call_id", "c1" }, { "content", "ok" } },
+        });
+        ChatPrompt p;
+        const int rc = hyv4flash().t->apply(msgs, tools, opt, &p);
+        CHECK_OK(rc);
+        CHECK(p.prompt.find("<tool_call:opensource>add</tool_call:opensource>") !=
+              std::string::npos);
+    }
+
+    /* 3. `reasoning_effort: null` (passed via template kwargs) is handled cleanly. */
+    {
+        const json msgs = json::array({ { { "role", "user" }, { "content", "hi" } } });
+        ChatOptions o = opt;
+        o.template_kwargs["reasoning_effort"] = "null";
+        ChatPrompt p;
+        const int rc = hyv4flash().t->apply(msgs, json::array(), o, &p);
+        CHECK(rc < 0);
+        CHECK(p.error.find("reasoning_effort") != std::string::npos);
+    }
+
+    /* 4. `input_text` content part (Hy4-flash#16): verify pre-template normalization in
+     * ChatTemplate::apply converts input_text to text without leaking raw dict syntax. */
+    {
+        const json msgs = json::array({
+            { { "role", "user" },
+              { "content", json::array({ { { "type", "input_text" }, { "text", "ping" } } }) } }
+        });
+        ChatPrompt p;
+        CHECK_OK(hyv4flash().t->apply(msgs, json::array(), opt, &p));
+        CHECK(p.prompt.find("ping") != std::string::npos);
+        CHECK(p.prompt.find("input_text") == std::string::npos);
+        CHECK(p.prompt.find("{'") == std::string::npos);
     }
 }
 
