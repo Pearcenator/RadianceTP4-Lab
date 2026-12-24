@@ -29,6 +29,21 @@ Spine playbook: [`docs/PEARCE_MODEL_OPTIMIZATION_RUNBOOK.md`](PEARCE_MODEL_OPTIM
 
 ---
 
+## Saved Backlog — `microBenchmark` Community Eval
+- **Repo:** [Code000-211/microBenchmark](https://github.com/Code000-211/microBenchmark) (pure Python stdlib, deterministic grading, no LLM-as-a-judge, automatic Radiance/Saber/Xenithium config audit).
+- **Suite:** 52 tasks across 7 areas (Coding 10, Tools & Agents 8, Math & Science 6, Safety 6, Language & Grounding 12, Reasoning 6, Multimodal 4; 48 with `--text-only`). Default `5×` runs at `temperature=1.0`, `32k` token cap (`--seeds 42` for quick 1× run, `--no-cap` to lift cap).
+- **Calibration:** `Gemini Helium (low, no tools)` = `34/52` (`65.4%`, macro `63.8%`) on `extreme`.
+- **Quickstart (submit Pareto/leaderboard PR from `report.html` or `report --submission-out`):**
+  ```bash
+  git clone https://github.com/Code000-211/microBenchmark.git && cd microBenchmark
+  python -m microbenchmark generate tasks.jsonl          # add --text-only for text-only models
+  python -m microbenchmark run tasks.jsonl run.jsonl --label stock --allow-exec --workers 16
+  python -m microbenchmark report run.jsonl --html-out report.html --config server.yaml
+  ```
+- **Why run it:** Cross-check quality on our active TP4 models (DeepSeek V4.1 V2, Mistral Flash 422B Pruned IQ3R, Qwen 4 35B OpenCast, Muse Glimmer 1.5, Nano 95B) and confirm `tp-wire: exact` / lossless settings in the audit.
+
+---
+
 ## `meeow` TP4 Stack (W0–W5) & Profundus DS4.1 Stack (P1–P4) — **DONE Dec 23 (5:35 p.m. CST)**
 - **Branch `feat/profundus-p4-moe-swiglu-fp8` (12 stacked commits over `main` `4695b3d7`, zero ABI 53 break, all `SMOKE: '391'`):**
   - **W0 (`0ce55ea4`):** `#1653` exact resume grid + `#1652` GGML multi-row `M=17..48` (`212/212` unit, `MRVERDICT 50/50`).

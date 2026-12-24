@@ -1321,7 +1321,7 @@
         state.data = await resp.json();
         for (const r of state.data.runs) state.selectedModels.add(r.model_key);
         document.getElementById("subtitle").textContent =
-          `BetterBench 0.6.1 · ROCm 7.2 · Last updated ${state.data.updated_cst || ""}`;
+          `BetterBench 26.12.2.2 · ROCm 7.2 · Last updated ${state.data.updated_cst || ""}`;
         renderAll();
       } catch (err) {
         document.getElementById("subtitle").textContent = `Could not load docs/benchmarks/history.json (${err.message}).`;

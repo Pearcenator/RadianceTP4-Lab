@@ -89,7 +89,7 @@ MODEL_CATALOG: dict[str, dict[str, Any]] = {
     "deepseek-v41-flash": {
         "name": "DeepSeek V4.1 Flash 1214",
         "short": "DeepSeek V4.1",
-        "quant": "V2 1.83 bpw · MXFP4 DSpark · RAM Engram",
+        "quant": "V2 1.83 bpw · MXFP4 · RAM Engram",
         "tp": 4,
         "config": "configs/tp4-ds41-256gib.yaml",
         "color": "#f59e0b",
@@ -97,7 +97,7 @@ MODEL_CATALOG: dict[str, dict[str, Any]] = {
     "muse-glimmer-1.5": {
         "name": "Muse Glimmer 1.5 30B",
         "short": "Muse Glimmer 1.5",
-        "quant": "IQ8R · all_vram · DFlash2-15 + coupling · bf16 KV",
+        "quant": "IQ8R · DFlash2-15 · bf16 KV",
         "tp": 4,
         "config": "configs/tp4-muse-glimmer-1.5.yaml",
         "color": "#94a3b8",
@@ -369,6 +369,7 @@ def render_summary_svg(hist: dict[str, Any], svg_path: Path) -> None:
                 "decode": dec or 0.0,
                 "prefill": pf16 or 0.0,
                 "prefill_depth": pf_depth,
+                "prefill_64k": ((pf.get("depths") or {}).get("64000") or {}).get("pp_tps"),
                 "ttft": ttft,
                 "version": run.get("radiance_version") or "",
                 "default_live": bool(meta.get("default_live")),
@@ -382,7 +383,7 @@ def render_summary_svg(hist: dict[str, Any], svg_path: Path) -> None:
     max_dec = max(max(r["decode"] for r in rows), 100.0)
     max_pf = max(max(r["prefill"] for r in rows), 1000.0)
 
-    width = 1120
+    width = 1180
     pad_x = 28
     header_h = 84
     col_header_h = 30
@@ -391,9 +392,9 @@ def render_summary_svg(hist: dict[str, Any], svg_path: Path) -> None:
     height = header_h + col_header_h + len(rows) * row_h + footer_h
 
     name_x = pad_x
-    dec_x = 306
+    dec_x = 366
     dec_w = 312
-    pf_x = 716
+    pf_x = 776
     pf_w = 290
 
     updated_cst = hist.get("updated_cst") or format_central(dt.datetime.now(dt.timezone.utc))
@@ -417,10 +418,11 @@ def render_summary_svg(hist: dict[str, Any], svg_path: Path) -> None:
         '    .live { fill: #132a1c; stroke: #2ea043; stroke-width: 1; }',
         '    .live-txt { fill: #3fb950; font: 600 9.5px ui-monospace, SFMono-Regular, Menlo, monospace; }',
         "  </style>",
+        f'  <clipPath id="model-col"><rect x="{name_x}" y="0" width="{dec_x - name_x - 14}" height="{height}" /></clipPath>',
         "</defs>",
         f'<rect class="bg" x="0.5" y="0.5" width="{width-1}" height="{height-1}" rx="10" />',
         f'<text class="title" x="{pad_x}" y="34">RadianceTP4-Lab · Production Model Speeds (4x R9700, 210 W)</text>',
-        f'<text class="sub" x="{pad_x}" y="56">Radiance v2.13.0 + TP4-Lab · BetterBench 26.12.2.2 weighted decode &amp; 16K cold prefill</text>',
+        f'<text class="sub" x="{pad_x}" y="56">Radiance v2.13.0 + TP4-Lab (meeow + Profundus) · BetterBench 26.12.2.2 weighted decode &amp; 16K cold prefill</text>',
         f'<rect class="badge" x="{width - pad_x - 196}" y="20" width="196" height="24" rx="12" />',
         f'<text class="badge-txt" x="{width - pad_x - 98}" y="35.5" text-anchor="middle">gfx1201 · 128 GiB VRAM</text>',
         f'<line class="grid" x1="{pad_x}" y1="{header_h - 6}" x2="{width - pad_x}" y2="{header_h - 6}" />',
@@ -445,7 +447,7 @@ def render_summary_svg(hist: dict[str, Any], svg_path: Path) -> None:
         if r["default_live"]:
             parts.append(f'<rect class="live" x="{name_x + 178}" y="{ry + 9}" width="40" height="15" rx="7.5" />')
             parts.append(f'<text class="live-txt" x="{name_x + 198}" y="{ry + 19.5}" text-anchor="middle">LIVE</text>')
-        parts.append(f'<text class="mmeta" x="{name_x + 16}" y="{ry + 36}">{quant_esc}</text>')
+        parts.append(f'<text class="mmeta" x="{name_x + 16}" y="{ry + 36}" clip-path="url(#model-col)">{quant_esc}</text>')
 
         # Decode bar
         bar_y = ry + 11
@@ -469,7 +471,10 @@ def render_summary_svg(hist: dict[str, Any], svg_path: Path) -> None:
         parts.append(f'<text class="val" x="{pf_x + pf_w + 10}" y="{ry + 23}">{pf_lbl}</text>')
         if r["prefill"] > 0:
             depth_k = int(round(r["prefill_depth"] / 1000))
-            parts.append(f'<text class="valm" x="{pf_x}" y="{ry + 39}">@{depth_k}K prompt</text>')
+            peak_lbl = ""
+            if r.get("prefill_64k") and r["prefill_64k"] > r["prefill"] * 1.01:
+                peak_lbl = f' · 64K: {r["prefill_64k"]:,.0f}'
+            parts.append(f'<text class="valm" x="{pf_x}" y="{ry + 39}">@{depth_k}K prompt{peak_lbl}</text>')
 
     fy = height - 16
     parts.append(f'<line class="grid" x1="{pad_x}" y1="{height - footer_h + 4}" x2="{width - pad_x}" y2="{height - footer_h + 4}" />')
