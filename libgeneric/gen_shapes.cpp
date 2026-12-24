@@ -436,6 +436,12 @@ extern "C" int gen_shape_silu_mul(const RadParam* p, int n_p, int operand, RadOp
     GEN_RET(opd(D, M, 2 * n), opd(D, M, n));
 }
 
+extern "C" int gen_shape_silu_mul_split(const RadParam* p, int n_p, int operand, RadOpdDesc* out) {
+    const int64_t M = PI("M"), n = PI("n");
+    const uint32_t D = DT("dtype");
+    GEN_RET(opd(D, M, n), opd(D, M, n), opd(D, M, n));
+}
+
 extern "C" int gen_shape_attn_res_mix(const RadParam* p, int n_p, int operand, RadOpdDesc* out) {
     const int64_t M = PI("M"), n = PI("n"), nS = PI("n_state"), nQ = PI("n_query");
     if (M <= 0 || n <= 0 || nS < 0 || nQ <= 0) return RAD_E_UNSUPPORTED;

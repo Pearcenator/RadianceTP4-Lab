@@ -182,6 +182,7 @@ int gen_shape_quant_act_i8(const RadParam* p, int n_p, int operand, RadOpdDesc* 
 int gen_shape_dflash_conv(const RadParam* p, int n_p, int operand, RadOpdDesc* out);
 int gen_shape_dflash_select(const RadParam* p, int n_p, int operand, RadOpdDesc* out);
 int gen_shape_silu_mul(const RadParam* p, int n_p, int operand, RadOpdDesc* out);
+int gen_shape_silu_mul_split(const RadParam* p, int n_p, int operand, RadOpdDesc* out);
 int gen_shape_lili_cand(const RadParam* p, int n_p, int operand, RadOpdDesc* out);
 int gen_shape_attn_res_mix(const RadParam* p, int n_p, int operand, RadOpdDesc* out);
 int gen_shape_lili_attn(const RadParam* p, int n_p, int operand, RadOpdDesc* out);
@@ -420,6 +421,7 @@ int gen_rad_logit_softcap(const RadArgs* a, RadStream s);
 int gen_rad_multimax(const RadArgs* a, RadStream s);
 int gen_rad_scale(const RadArgs* a, RadStream s);
 int gen_rad_silu_mul(const RadArgs* a, RadStream s);
+int gen_rad_silu_mul_split(const RadArgs* a, RadStream s);
 int gen_rad_gelu_mul(const RadArgs* a, RadStream s);
 int gen_rad_rope(const RadArgs* a, RadStream s);
 int gen_rad_rope_rows(const RadArgs* a, RadStream s);

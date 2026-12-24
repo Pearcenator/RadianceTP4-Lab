@@ -50,6 +50,7 @@ int r4d_rad_router_sigmoid_gemm_topk_scatter_init(const RadParam*, int, int rank
 void r4d_rad_router_sigmoid_gemm_topk_scatter_fini(void*);
 int r4d_rad_router_sigmoid_gemm_topk_scatter(const RadArgs*, RadStream);
 int r4d_shape_router_sigmoid_gemm_topk_scatter(const RadParam*, int, int operand, RadOpdDesc*);
+int r4d_rad_mla_row_norm_rope_store(const RadArgs*, RadStream);
 }
 
 #include <cstdlib>
@@ -1653,7 +1654,7 @@ static const RadConstraint cGemmNtF32[] = { C_GE("M", 1),         C_LE("M", 6553
                                             C_GE("K", 1),         C_LE("K", 16384),
                                             C_IN("dtype", "bf16") };
 static const RadConstraint cDsaScore[] = {
-    C_GE("M", 1),      C_LE("M", 65535), C_EQ("n", 128),           C_EQ("heads", 32),
+    C_GE("M", 1),      C_LE("M", 65535), C_EQ("n", 128),           C_IN("heads", "16 32"),
     C_GE("blocks", 1), C_GE("seqs", 1),  C_IN("dtype", "fp8_e4m3")
 };
 static const RadConstraint cMlaAttn[] = {
@@ -3047,8 +3048,12 @@ static const RadConstraint cSampleLogprobs[] = { C_GE("n_vocab", 1), C_GE("k", 1
 static const RadConstraint cLogitsGemm[] = { C_DIV("n_embd", 8), C_IN("dtype", "bf16") };
 static const RadConstraint cLogitsGemmWmma[] = { C_GE("M", 17), C_LE("M", 64), C_DIV("n_embd", 16),
                                                  C_IN("dtype", "bf16") };
-static const RadConstraint cLogitsGemmCols[] = { C_IN("n_embd", "256 4096 5120"),
+static const RadConstraint cLogitsGemmCols[] = { C_IN("n_embd", "128 256 3072 4096 5120"),
                                                  C_IN("dtype", "bf16") };
+static const RadConstraint cLogitsGemmK128ScaleAddTopk[] = {
+    C_GE("M", 1), C_EQ("n_embd", 128), C_GE("n_vocab", 1),
+    C_GE("R", 1), C_LE("R", 8), C_IN("dtype", "bf16"),
+};
 /* The 8-bit head: n_embd on the 128 scale block, and no cap on M. The row relayouts the weight, so
  * it must cover the whole range; above a cap the bf16 projection would read the codes as bf16.
  * The kernel chunks above 32, and core/build/rad_builder.cpp refuses a capped arrangement.
@@ -3237,6 +3242,76 @@ static const int64_t kMlaKvMb[] = { 0, 1, 2, 4, 8 };
 static const int64_t kMlaKvStage[] = { 0, 1 };
 static const int64_t kAkvSinkBq[] = { 64, 128 };
 
+static const RadConstraint cMlaRowNormRopeStore[] = {
+    C_GE("M", 1), C_LE("M", 65535), C_GE("latent", 1), C_GE("rope_dim", 2),
+    C_DIV("rope_dim", 2), C_GE("block_size", 1), C_IN("mode", "gptj imrope_gptj"),
+    C_IN("dtype", "bf16"), C_IN("kv_dtype", "bf16 i8"),
+};
+static const RadParamSpec kMlaRowNormRopeStoreParams[] = {
+    { "M", RAD_P_INT, RAD_REQUIRED, 0 },
+    { "latent", RAD_P_INT, RAD_REQUIRED, 0 },
+    { "rope_dim", RAD_P_INT, RAD_REQUIRED, 0 },
+    { "eps", RAD_P_F64, RAD_REQUIRED, 0 },
+    { "theta", RAD_P_F64, RAD_REQUIRED, 0 },
+    { "scale", RAD_P_F64, RAD_REQUIRED, 0 },
+    { "mode", RAD_P_STR, RAD_REQUIRED, 0 },
+    { "sections", RAD_P_STR, RAD_OPTIONAL, 0 },
+    { "block_size", RAD_P_INT, RAD_REQUIRED, 0 },
+    { "dtype", RAD_P_STR, RAD_REQUIRED, 0 },
+    { "kv_dtype", RAD_P_STR, RAD_OPTIONAL, 0 },
+};
+static const RadOperandSpec kMlaRowNormRopeStoreOperands[] = {
+    { "row", RAD_OPD_INOUT, 0 },
+    { "gain", RAD_OPD_WEIGHT, 0 },
+    { "pos", RAD_OPD_IN, 0 },
+    { "slot", RAD_OPD_IN, 0 },
+    { "cache", RAD_OPD_INOUT, 0 },
+};
+static const RadOpSchema kMlaRowNormRopeStoreSchema = {
+    "mla_row_norm_rope_store",
+    kMlaRowNormRopeStoreParams,
+    (int)(sizeof(kMlaRowNormRopeStoreParams) / sizeof(kMlaRowNormRopeStoreParams[0])),
+    kMlaRowNormRopeStoreOperands,
+    (int)(sizeof(kMlaRowNormRopeStoreOperands) / sizeof(kMlaRowNormRopeStoreOperands[0])),
+    "In-place rmsnorm on row[0:latent], GPT-J/IMRoPE rotary on row[latent:latent+rope_dim], "
+    "and paged latent KV store (bf16 row or WHT128-rotated i8 row) in one launch."
+};
+static int r4d_shape_mla_row_norm_rope_store(const RadParam* p, int n_p, int operand,
+                                             RadOpdDesc* out) {
+    const int64_t M  = rad_param_geti(p, n_p, "M", 0);
+    const int64_t L  = rad_param_geti(p, n_p, "latent", 0);
+    const int64_t R  = rad_param_geti(p, n_p, "rope_dim", 0);
+    const int64_t bs = rad_param_geti(p, n_p, "block_size", 0);
+    const char* kv_dt = rad_param_gets(p, n_p, "kv_dtype", nullptr);
+    if (!out || M <= 0 || L <= 0 || R <= 0 || (R & 1) || bs <= 0) return RAD_E_UNSUPPORTED;
+    const bool i8 = kv_dt && !std::strcmp(kv_dt, "i8");
+    if (kv_dt && *kv_dt && !i8 && std::strcmp(kv_dt, "bf16")) return RAD_E_UNSUPPORTED;
+    if (i8 && (L % 128 != 0)) return RAD_E_UNSUPPORTED;
+    *out = {};
+    switch (operand) {
+        case 0:
+            out->dtype = RAD_BF16; out->rank = 2; out->shape[0] = M; out->shape[1] = L + R;
+            return RAD_OK;
+        case 1:
+            out->dtype = RAD_F32; out->rank = 1; out->shape[0] = L;
+            return RAD_OK;
+        case 2:
+            out->dtype = RAD_I32; out->rank = 1; out->shape[0] = M;
+            return RAD_OK;
+        case 3:
+            out->dtype = RAD_I32; out->rank = 1; out->shape[0] = M;
+            return RAD_OK;
+        case 4: {
+            const int64_t blocks = (M + bs - 1) / bs;
+            out->dtype = i8 ? RAD_I8 : RAD_BF16;
+            out->rank = 4;
+            out->shape[0] = blocks; out->shape[1] = 1; out->shape[2] = bs;
+            out->shape[3] = i8 ? (L + 4 * (L / 128) + 2 * R) : (L + R);
+            return RAD_OK;
+        }
+        default: return RAD_E_UNSUPPORTED;
+    }
+}
 static const RadConstraint cAttnKvSink[] = {
     C_GE("M", 1), C_GE("N", 1), C_GE("heads", 1), C_LE("heads", 65535), C_EQ("head_dim", 256),
     C_GE("window", 0), C_IN("dtype", "bf16"),
@@ -3430,8 +3505,8 @@ ROW_DEV_NOTUNE("mla_attn_fp8kv", "mla_attn", "attn",
     "bf16 Q/output, fp8-e4m3 cache at descale 1, f32 softmax and partials",
     R4D_PRIO_ONLY + 3, cMlaAttnFp8, r4d_rad_mla_attn_fp8kv, r4d_rad_mla_attn_scratch, nullptr, nullptr, r4d_shape_mla_attn),
 ROW_DEV_NOTUNE("dsa_score_fp8", "dsa_score", "attn",
-    "32-head FP8 WMMA index scoring over paged keys",
-    "n=128, heads=32; ragged sequences and pitched tensors",
+    "16- or 32-head FP8 WMMA index scoring over paged keys",
+    "n=128, heads=16 or 32; ragged sequences and pitched tensors",
     "E4M3 codes, f32 scales and gates",
     R4D_PRIO_ONLY, cDsaScore, r4d_rad_dsa_score, nullptr, nullptr, nullptr, r4d_shape_dsa_score),
 ROW_DEV_NOTUNE("mla_attn_paged_bf16", "mla_attn_paged", "attn",
@@ -3639,7 +3714,7 @@ ROW_DEV_NOTUNE("logits_gemm_bf16_wmma", "logits_gemm", "vocab",
 
 ROW_DEV_NOTUNE("logits_gemm_bf16_cols", "logits_gemm", "vocab",
     "logits_gemm_bf16 with a wave per four vocabulary columns: lane l runs that row's threads 32q + l in turn, so each column keeps its k chunks, lane butterfly and wave order; at M <= 6 with n_embd 5120 an NR-templated form of the same order stages each q step's weight chunks raw and widens them per row -- same bytes, about half the live registers a thread",
-    "any M and any vocabulary; n_embd 4096 or 5120; the activation's row pitch whole 16 bytes",
+    "any M and any vocabulary; n_embd 128, 256, 3072, 4096 or 5120; the activation's row pitch whole 16 bytes",
     "bf16 x and lm_head, F32 LOGITS OUT, fp32 accumulate. BYTE-IDENTICAL to logits_gemm_bf16",
     R4D_PRIO_LOGITS_COLS, cLogitsGemmCols, r4d_rad_logits_gemm_cols, nullptr, nullptr, nullptr, r4d_shape_logits_gemm),
 
@@ -3660,6 +3735,12 @@ ROW_DEV_NOTUNE("logits_gemm_iqr", "logits_gemm", "vocab",
     "logits_gemm_fp8's: any M, n_embd a multiple of 128",
     "bf16 x, an IQR head (r4d_iqr.h's lm form: 2- to 6-bit codes indexing an int8 table, a bf16 scale per ROW per 128 columns in the row's tail), F32 LOGITS OUT, fp32 accumulate",
     R4D_PRIO_LOGITS_8BIT, cLogitsGemmFp8, r4d_rad_logits_gemm_iqr, nullptr, r4d_rad_layout_iqr_logits, r4d_rad_relayout_iqr_logits, nullptr, r4d_rad_unrelayout_iqr_logits),
+
+ROW_DEV_NOTUNE("logits_gemm_k128_scale_add_topk_bf16", "logits_gemm_k128_scale_add_topk", "vocab",
+    "DFly2.1 fused lc_slot_scale + K=128 lc_out GEMM + base_logits add + canonical bf16 round + exact per-row top-R",
+    "M >= 1 (chained <= 64), n_embd == 128, 1 <= R <= 8, bf16 x/lm_head, f32 or bf16 scalar scale, f32 base_logits",
+    "bf16 x/lm_head, f32/bf16 scale[0], f32 base_logits, i32 idx, f32 val, optional f32 pairs; byte-identical to mul_weight + logits_gemm + add + cast + row_topk",
+    R4D_PRIO_ONLY, cLogitsGemmK128ScaleAddTopk, r4d_rad_logits_gemm_k128_scale_add_topk, r4d_rad_logits_gemm_k128_scale_add_topk_scratch, nullptr, nullptr, r4d_shape_logits_gemm_k128_scale_add_topk),
 
 /* ---------------------------- the decomposed sampler chain (r4d_sample_stages_f32.hip) ------
  *
@@ -6703,6 +6784,14 @@ ROW_DEV_NOTUNE("conv3d_ndhwc_bf16", "conv3d_ndhwc", "conv",
   RAD_DOMAIN_DEVICE, R4D_PRIO_ONLY, ROW(cMlaExpandGateQuant), NOTUNE,
   nullptr, nullptr, r4d_rad_mla_expand_gate_had_quant_i8g, nullptr, nullptr, nullptr,
   r4d_shape_mla_expand_gate_had_quant_i8g, nullptr, nullptr },
+{ "mla_row_norm_rope_store_bf16", "mla_row_norm_rope_store", "attn",
+  "fused MLA latent RMSNorm, GPT-J/IMRoPE key rotary and paged KV store (bf16 or WHT128 i8 row), "
+  "1D grid, r4dchain-enabled",
+  "M 1..65535, any latent (multiple of 128 for i8 cache), even rope_dim, mode gptj or imrope_gptj",
+  "bf16 row in place, f32/bf16 gain, i32 pos and slot_mapping, bf16 or WHT128-rotated i8 cache",
+  RAD_DOMAIN_DEVICE, R4D_PRIO_ONLY, ROW(cMlaRowNormRopeStore), NOTUNE,
+  nullptr, nullptr, r4d_rad_mla_row_norm_rope_store, nullptr, nullptr, nullptr,
+  r4d_shape_mla_row_norm_rope_store },
 { "mla_kv_split_bf16", "mla_kv_split", "attn", "kv_b output split into k and v heads, a copy",
   "any heads and widths; 16-byte accesses when the widths and pitches are multiples of 8",
   "bf16",
@@ -6943,18 +7032,31 @@ extern "C" int rad_plugin_open(void) {
     return card && !gfx12 ? RAD_E_UNSUPPORTED : RAD_OK;
 }
 
-static const RadKernelSchemaSubset& plugin_schemas(void) {
-    static const RadKernelSchemaSubset sub =
-        rad_build_kernel_schema_subset(kKernels, (int)(sizeof(kKernels) / sizeof(kKernels[0])));
-    return sub;
+static const std::vector<const RadOpSchema*>& plugin_schemas(void) {
+    static const std::vector<const RadOpSchema*> all = []() {
+        const int total = (int)(sizeof(kKernels) / sizeof(kKernels[0]));
+        std::vector<RadKernelInfo> canon;
+        canon.reserve((size_t)total);
+        for (int i = 0; i < total; ++i)
+            if (std::strcmp(kKernels[i].op, "mla_row_norm_rope_store") != 0)
+                canon.push_back(kKernels[i]);
+        const RadKernelSchemaSubset sub =
+            rad_build_kernel_schema_subset(canon.data(), (int)canon.size());
+        std::vector<const RadOpSchema*> out;
+        out.reserve((size_t)sub.count + 1);
+        for (int i = 0; i < sub.count; ++i) out.push_back(sub.items[i]);
+        out.push_back(&kMlaRowNormRopeStoreSchema);
+        return out;
+    }();
+    return all;
 }
 extern "C" int rad_kernel_schema_count(void) {
-    return plugin_schemas().count;
+    return (int)plugin_schemas().size();
 }
 extern "C" const RadOpSchema* rad_kernel_schema_at(int i) {
-    const RadKernelSchemaSubset& sub = plugin_schemas();
-    if (i < 0 || i >= sub.count) return nullptr;
-    return sub.items[i];
+    const auto& sub = plugin_schemas();
+    if (i < 0 || i >= (int)sub.size()) return nullptr;
+    return sub[i];
 }
 /* ================================================================================ the host twins
  *
@@ -7312,9 +7414,10 @@ extern "C" int rad_kernel_chain(int i) {
         "kv_clip_norm_store_bf16", "kv_clip_norm_store_i8", "qr_l2_clip_bf16",
         "attn_res_mix3_bf16", "attn_res_mix4_bf16",
         "vha_postmix_bf16", "vha_postmix_partial_bf16", "vha_postmix_finish_bf16",
-        "logits_gemm_bf16_cols",
+        "logits_gemm_bf16_cols", "logits_gemm_k128_scale_add_topk_bf16",
         /* Hy4Flash decode chain: already-compiled r4dchain forms (eliminates ~600 ord1 drains) */
         "mla_attn_paged_sink_bf16", "mla_attn_sel_sink_bf16",
+        "mla_row_norm_rope_store_bf16",
         "mla_expand_gate_had_quant_i8g", "mla_expand_gate_bf16", "mla_project_kv_bf16",
         "rmsnorm_ihc_junction_bf16", "ar_rmsnorm_ihc_junction_4rank",
         "ihc_pre_bf16", "ihc_post_bf16",

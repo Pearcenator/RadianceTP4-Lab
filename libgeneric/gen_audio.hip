@@ -1016,10 +1016,13 @@ __global__ __launch_bounds__(kT) void interleave2_kernel(
 // ---------------------------------------------------------------------------- indices
 // y[i] = start + i step, or with `period` > 0 start + (i % period) step: positions that restart
 // every `period` rows.
+template <class CH = GenUnchained>
 __global__ __launch_bounds__(kT) void iota_kernel(int* __restrict__ y, int n, int start, int step,
                                                   int period) {
+    if constexpr (CH::on) gen_chain_wait_vec();
     const int i = blockIdx.x * kT + threadIdx.x;
     if (i < n) y[i] = start + (period > 0 ? i % period : i) * step;
+    if constexpr (CH::on) gen_chain_done();
 }
 
 // y[j] = (src[j] < 0 ? 0 : x[src[j]]) * mul[j] + add[j], the lists by value.
@@ -2174,10 +2177,11 @@ extern "C" int gen_rad_iota(const RadArgs* a, RadStream s) {
     if (!gen_contig(y)) return GEN_NO(RAD_E_STRIDE);
     const long long n = gen_numel(y), period = gen_geti_or(a, "period", 0);
     if (n <= 0 || period < 0) return GEN_NO(RAD_E_SHAPE);
-    hipLaunchKernelGGL(iota_kernel, dim3(blocks_for(n)), dim3(kT), 0, (hipStream_t)s, (int*)y->data,
-                       (int)n, (int)gen_geti_or(a, "start", 0), (int)gen_geti_or(a, "step", 1),
-                       (int)period);
-    return st_of(hipGetLastError());
+    const bool ch = gen_geti_or(a, "chain", 0) != 0 && n <= 16384;
+    return GEN_EMIT(s, ch ? iota_kernel<r4dchain> : iota_kernel<GenUnchained>,
+                    dim3(blocks_for(n)), dim3(kT), 0, (int*)y->data,
+                    (int)n, (int)gen_geti_or(a, "start", 0),
+                    (int)gen_geti_or(a, "step", 1), (int)period);
 }
 
 namespace {

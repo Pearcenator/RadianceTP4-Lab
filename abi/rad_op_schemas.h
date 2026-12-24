@@ -175,6 +175,7 @@ static const RadParamSpec kRadSp_126[] = { RAD_SP_I("M"), RAD_SP_I("n"), RAD_SP_
 static const RadParamSpec kRadSp_127[] = { RAD_SP_I("M"), RAD_SP_I("R"), RAD_SP_I("n_vocab"), RAD_SP_I("n_embd"), RAD_SP_IO("vocab_off"), RAD_SP_S("dtype") };
 static const RadParamSpec kRadSp_128[] = { RAD_SP_I("M"), RAD_SP_I("n"), RAD_SP_F("cap"), RAD_SP_S("dtype") };
 static const RadParamSpec kRadSp_129[] = { RAD_SP_I("M"), RAD_SP_I("n_vocab"), RAD_SP_I("n_embd"), RAD_SP_S("dtype") };
+static const RadParamSpec kRadSp_lg_k128_sat[] = { RAD_SP_I("M"), RAD_SP_I("n_vocab"), RAD_SP_I("n_embd"), RAD_SP_I("R"), RAD_SP_IO("vocab_off"), RAD_SP_S("dtype") };
 static const RadParamSpec kRadSp_130[] = { RAD_SP_I("M"), RAD_SP_I("n_vocab"), RAD_SP_I("n_embd"), RAD_SP_S("type"), RAD_SP_S("dtype") };
 static const RadParamSpec kRadSp_131[] = { RAD_SP_I("M"), RAD_SP_I("n_vocab"), RAD_SP_I("n_embd"), RAD_SP_S("dtype"), RAD_SP_I("vocab_offset"), RAD_SP_I("rows0"), RAD_SP_IO("rows1"), RAD_SP_IO("rows2"), RAD_SP_IO("rows3") };
 static const RadParamSpec kRadSp_132[] = { RAD_SP_I("M"), RAD_SP_I("n"), RAD_SP_I("rank"), RAD_SP_F("eps"), RAD_SP_S("dtype") };
@@ -463,6 +464,7 @@ static const RadOperandSpec kRadSo_94[] = { RAD_SO_IN("k"), RAD_SO_IN("beta"), R
 static const RadOperandSpec kRadSo_95[] = { RAD_SO_IN("q"), RAD_SO_IN("k"), RAD_SO_IN("v"), RAD_SO_IN("a"), RAD_SO_IN("b"), RAD_SO_WGT("A_log"), RAD_SO_WGT("dt_bias"), RAD_SO_IO("state"), RAD_SO_IN("state_idx"), RAD_SO_IN("num_accepted"), RAD_SO_IN("cu"), RAD_SO_INO("z"), RAD_SO_WGTO("norm_w"), RAD_SO_OUT("o"), RAD_SO_OUTO("o_q"), RAD_SO_OUTO("o_scale") };
 static const RadOperandSpec kRadSo_96[] = { RAD_SO_IN("q"), RAD_SO_IN("k"), RAD_SO_IN("v"), RAD_SO_IN("a"), RAD_SO_IN("b"), RAD_SO_WGT("A_log"), RAD_SO_WGT("dt_bias"), RAD_SO_IO("state"), RAD_SO_IN("state_idx"), RAD_SO_IN("num_accepted"), RAD_SO_IN("cu"), RAD_SO_INO("z"), RAD_SO_WGTO("norm_w"), RAD_SO_OUT("o"), RAD_SO_OUTO("o_q"), RAD_SO_OUTO("o_scale"), RAD_SO_IN("spec_parent") };
 static const RadOperandSpec kRadSo_97[] = { RAD_SO_IN("gate_up"), RAD_SO_OUT("y") };
+static const RadOperandSpec kRadSo_silu_mul_split[] = { RAD_SO_IN("gate"), RAD_SO_IN("up"), RAD_SO_OUT("y") };
 static const RadOperandSpec kRadSo_98[] = { RAD_SO_IN("a"), RAD_SO_WGT("b"), RAD_SO_OUT("y") };
 static const RadOperandSpec kRadSo_99[] = { RAD_SO_IN("a"), RAD_SO_WGT("b"), RAD_SO_WGT("bias"), RAD_SO_INO("res"), RAD_SO_OUT("y") };
 static const RadOperandSpec kRadSo_100[] = { RAD_SO_IN("a"), RAD_SO_WGT("w"), RAD_SO_OUT("y") };
@@ -508,6 +510,7 @@ static const RadOperandSpec kRadSo_139[] = { RAD_SO_IN("x"), RAD_SO_IN("s"), RAD
 static const RadOperandSpec kRadSo_140[] = { RAD_SO_INO("y"), RAD_SO_INO("g"), RAD_SO_IN("s"), RAD_SO_IN("cu_seqlens"), RAD_SO_IO("x"), RAD_SO_OUT("q"), RAD_SO_OUT("scale"), RAD_SO_OUTO("z") };
 static const RadOperandSpec kRadSo_141[] = { RAD_SO_IN("x"), RAD_SO_WGT("head"), RAD_SO_IN("idx_in"), RAD_SO_OUT("idx"), RAD_SO_OUT("val"), RAD_SO_OUTO("pairs") };
 static const RadOperandSpec kRadSo_142[] = { RAD_SO_IN("x"), RAD_SO_WGT("lm_head"), RAD_SO_OUT("logits") };
+static const RadOperandSpec kRadSo_lg_k128_sat[] = { RAD_SO_IN("x"), RAD_SO_WGT("lm_head"), RAD_SO_WGT("scale"), RAD_SO_IN("base_logits"), RAD_SO_OUT("idx"), RAD_SO_OUT("val"), RAD_SO_OUTO("pairs") };
 static const RadOperandSpec kRadSo_143[] = { RAD_SO_IN("x"), RAD_SO_WGT("w0"), RAD_SO_WGT("s0"), RAD_SO_WGT("ids0"), RAD_SO_WGTO("w1"), RAD_SO_WGTO("s1"), RAD_SO_WGTO("ids1"), RAD_SO_WGTO("w2"), RAD_SO_WGTO("s2"), RAD_SO_WGTO("ids2"), RAD_SO_WGTO("w3"), RAD_SO_WGTO("s3"), RAD_SO_WGTO("ids3"), RAD_SO_WGT("vrow"), RAD_SO_OUT("logits") };
 static const RadOperandSpec kRadSo_144[] = { RAD_SO_IN("x"), RAD_SO_IN("msg"), RAD_SO_WGT("w_down"), RAD_SO_WGT("w_gain"), RAD_SO_WGT("w_forget"), RAD_SO_OUT("y") };
 static const RadOperandSpec kRadSo_145[] = { RAD_SO_IN("x"), RAD_SO_IN("msg"), RAD_SO_IN("gp"), RAD_SO_IN("fp"), RAD_SO_OUT("y") };
@@ -1015,6 +1018,7 @@ static const RadOpSchema kRadOpSchemas[] = {
     { "logit_softcap", RAD_SCH_ARR(kRadSp_128), RAD_SCH_ARR(kRadSo_2), "y = cap * tanh(x / cap); the final-logit softcap." },
     { "logits_gemm", RAD_SCH_ARR(kRadSp_129), RAD_SCH_ARR(kRadSo_142), "logits[M, n_vocab] = x[M, n_embd] @ lm_head[n_vocab, n_embd]^T. Separate from gemm_nt because lm_head is its own access class and the sampler wants to fuse against it." },
     { "logits_gemm_ggml", RAD_SCH_ARR(kRadSp_130), RAD_SCH_ARR(kRadSo_142), "logits_gemm with lm_head in llama.cpp's blocks of GGUF type `type`, read as gemm_nt_ggml reads its weight: logits[M, n_vocab] (f32) = x[M, n_embd] . lm_head^T." },
+    { "logits_gemm_k128_scale_add_topk", RAD_SCH_ARR(kRadSp_lg_k128_sat), RAD_SCH_ARR(kRadSo_lg_k128_sat), "Fused DFly2.1 logit correction head: scale x (rounded to bf16), K=128 dot against lm_head, add base_logits (f32), canonical bf16 round, and exact per-row top-R descending with ties to the lower column (optional pairs plane for vocab-parallel merge, -1 pad id)." },
     { "logits_gemm_vocab", RAD_SCH_ARR(kRadSp_131), RAD_SCH_ARR(kRadSo_143), "logits[M, n_vocab] = x[M, n_embd] @ lm_head^T over a head stored as width classes of the vocabulary's rows: class i is a weight of rows<i> rows on this rank (w<i> its codes, s<i> its scales) and ids<i> the global vocabulary id of each, whose logit it writes; ids outside [vocab_offset, vocab_offset + n_vocab) are dropped. The classes cover the rank's share of the vocabulary once; ascending ids within a class keep the stores together. vrow[n_vocab] is the inverse, each of the rank's ids' class width in the top four bits and its row in the class's whole tensor below, which must fall in this rank's rows (vocab_offset / n_vocab is the rank)." },
     { "loop_ctl", RAD_SCH_ARR(kRadSp_132), RAD_SCH_ARR(kRadSo_144), "Inkling 2 core controller fused: weightless rmsnorm of x and msg, down projection, gain/forget projections, tanh and gated blend (1 - tanh(fp)) * x + tanh(gp) * msg." },
     { "loop_ctl_blend", RAD_SCH_ARR(kRadSp_31), RAD_SCH_ARR(kRadSo_145), "Inkling 2 core controller tail: (1 - tanh(fp)) * x + tanh(gp) * msg." },
@@ -1199,6 +1203,7 @@ static const RadOpSchema kRadOpSchemas[] = {
     { "sigmoid", RAD_SCH_ARR(kRadSp_31), RAD_SCH_ARR(kRadSo_2), "y = 1 / (1 + exp(-x))." },
     { "silu", RAD_SCH_ARR(kRadSp_31), RAD_SCH_ARR(kRadSo_2), "y = x * sigmoid(x)." },
     { "silu_mul", RAD_SCH_ARR(kRadSp_31), RAD_SCH_ARR(kRadSo_97), "y[i] = silu(gate_up[i]) * gate_up[n + i]. The GATE IS THE FIRST HALF, which is the order rad-convert fuses gate and up into one weight in." },
+    { "silu_mul_split", RAD_SCH_ARR(kRadSp_31), RAD_SCH_ARR(kRadSo_silu_mul_split), "y[i] = silu(gate[i]) * up[i] over separate [M, n] gate and up planes, matching silu_mul bit for bit." },
     { "situ_mul", RAD_SCH_ARR(kRadSp_211), RAD_SCH_ARR(kRadSo_97), "SiTU, Inkling 2's expert activation, over a fused gate_up with the gate in the first half: y = gcap * tanh(g / gcap) * sigmoid(g) * ucap * tanh(u / ucap), the sigmoid on the raw gate. A cap of 0 leaves that side uncapped." },
     { "snake", RAD_SCH_ARR(kRadSp_212), RAD_SCH_ARR(kRadSo_242), "the snake activation per channel: x + sin(alpha x)^2 / (alpha + 1e-9), or with `beta` x + (1 / (beta + 1e-9)) sin(alpha x)^2; `log` 1 stores both as logarithms." },
     { "snake_aa", RAD_SCH_ARR(kRadSp_213), RAD_SCH_ARR(kRadSo_243), "BigVGAN's alias-free SnakeBeta over each sequence, f32: replicate-padded, upsampled `ratio` times by the transposed `f_up` filter, SnakeBeta, replicate-padded and filtered by `f_down` at stride `ratio` (docs/OPS.md has the paddings and crops); `log` 1 reads alpha and beta as logarithms." },

@@ -40,6 +40,15 @@ struct SelOut {
     int64_t first = 0;           /* the plane row the window starts at (layer base + step row) */
 };
 
+/* TP4 row-sharded DSA score+select prefill helper (opt-out: RADIANCE_DSA_ROW_SHARD=0).
+ * Runs are multiples of 4 rows so i32/f32 gathers of [R, G], [R], [R] are always 16B-aligned. */
+static constexpr int64_t kIxRowShardMin = 128;
+inline bool ix_row_shard_enabled() {
+    const char* e = std::getenv("RADIANCE_DSA_ROW_SHARD");
+    return !e || std::strcmp(e, "0") != 0;
+}
+inline int64_t ix_shard_run_rows(int64_t rows) { return 4 * ((rows + 15) / 16); }
+
 /* The planes every sparse layer's indexer shares. */
 struct IndexWire {
     rad_buf tk = 0;       /* [T, D] token keys */
@@ -52,9 +61,13 @@ struct IndexWire {
     rad_buf iq = 0;       /* [T, Hi, D] the rotated query */
     rad_buf iw = 0;       /* [T, Hi] head weights */
     rad_buf score = 0;    /* [T, blocks] f32 */
-    rad_buf sel = 0;      /* [T, group_topk] i32 page table a row */
-    rad_buf nsel = 0;     /* [T] i32 */
-    rad_buf len = 0;      /* [T] i32 */
+    rad_buf sel = 0;      /* [pad_T, group_topk] i32 page table a row */
+    rad_buf nsel = 0;     /* [pad_T] i32 */
+    rad_buf len = 0;      /* [pad_T] i32 */
+    /* TP4 row-sharded score+select scratch (per-rank slice before all_gather) */
+    rad_buf sel_part = 0;  /* [max_part, group_topk] i32 */
+    rad_buf nsel_part = 0; /* [max_part] i32 */
+    rad_buf len_part = 0;  /* [max_part] i32 */
     /* RADIANCE_HY4_INDEXER=fp8 / int8 only */
     rad_buf iqf = 0;      /* [T * Hi, D] the rotated query, a row a head (dsa_query's form) */
     rad_buf qcodes = 0;   /* [T * Hi, D] int8 */
@@ -64,9 +77,13 @@ struct IndexWire {
     rad_buf zero_pos = 0; /* [work] i32 zeros: the pooled key before its rotation */
     rad_buf ident = 0;    /* [seqs, blocks] i32 the identity table: selections as group indices */
     rad_buf sel_ids = 0;  /* [T, group_topk] i32 */
-    int64_t work = 0, blocks = 0, ring = 0;
+    int64_t work = 0, blocks = 0, ring = 0, shard_part = 0;
     int declare(RadBuilder* b, Names& nm, const Shape& s, const Geom& g) {
         const int64_t T = g.max_tok, D = s.ix_dim, R = s.sparse.qk_rope, Hi = s.ix_heads;
+        const bool row_shard = s.world == 4 && !taps_on() && T >= kIxRowShardMin &&
+                               ix_row_shard_enabled() && rad_op_declared(b, "all_gather");
+        shard_part = row_shard ? ix_shard_run_rows(T) : 0;
+        const int64_t pad_T = row_shard ? 4 * shard_part : T;
         work = (T + s.ix_pool - 1) / s.ix_pool + g.max_seqs;
         blocks = (g.max_ctx + s.ix_pool - 1) / s.ix_pool + 1;
         ring = s.ix_pool + g.max_spec;
@@ -83,12 +100,18 @@ struct IndexWire {
         iq = decl_b(b, nm.f("ix.query"), RAD_BF16, { T, Hi, D });
         iw = decl_b(b, nm.f("ix.head_weights"), RAD_BF16, { T, Hi });
         score = decl_b(b, nm.f("ix.score"), RAD_F32, { T, blocks });
-        sel = decl_b(b, nm.f("ix.selected"), RAD_I32, { T, s.ix_group_topk });
-        nsel = decl_b(b, nm.f("ix.nsel"), RAD_I32, { T });
-        len = decl_b(b, nm.f("ix.length"), RAD_I32, { T });
+        sel = decl_b(b, nm.f("ix.selected"), RAD_I32, { pad_T, s.ix_group_topk });
+        nsel = decl_b(b, nm.f("ix.nsel"), RAD_I32, { pad_T });
+        len = decl_b(b, nm.f("ix.length"), RAD_I32, { pad_T });
         if (!tk || !stage || !page || !bpos || !nc || !iqn || !iqr || !iq || !iw || !score ||
             !sel || !nsel || !len)
             return RAD_E_INVAL;
+        if (row_shard) {
+            sel_part = decl_b(b, nm.f("ix.selected_part"), RAD_I32, { shard_part, s.ix_group_topk });
+            nsel_part = decl_b(b, nm.f("ix.nsel_part"), RAD_I32, { shard_part });
+            len_part = decl_b(b, nm.f("ix.length_part"), RAD_I32, { shard_part });
+            if (!sel_part || !nsel_part || !len_part) return RAD_E_INVAL;
+        }
         if (s.ix_fp8) {
             iqf = decl_b(b, nm.f("ix.query_rows"), RAD_BF16, { T * Hi, D });
             qcodes = decl_b(b, nm.f("ix.query_codes"), s.ix_i8 ? RAD_I8 : RAD_F8E4M3, { T * Hi, D });
@@ -124,6 +147,8 @@ struct Indexer {
      * across all M, all T - S (including > max_spec), and all 3 precisions (bf16, fp8, int8). */
     rad_op op_norm_front = 0;
     rad_op op_q_rope = 0, op_qn_copy = 0, op_qr_copy = 0, op_score = 0, op_select = 0;
+    rad_op op_gather_sel = 0, op_gather_nsel = 0, op_gather_len = 0;
+    rad_op op_copy_sel = 0, op_copy_nsel = 0;
     rad_op op_q_rows = 0, op_q_quant = 0, op_gate_f32 = 0;   /* RADIANCE_HY4_INDEXER=int8 */
     rad_op op_tap_zero = 0, op_tap_pool = 0, op_tap_ident = 0, op_tap_select = 0, op_tap_nsel0 = 0;
     Tap t_token_keys{}, t_group_keys{}, t_sel{}, t_nsel{}, t_score{};
@@ -336,6 +361,41 @@ struct Indexer {
                          RAD_INT("seqs", g.max_seqs), RAD_INT("signed", 1) },
                        {}, { w.score, w.nc }, { w.sel, w.nsel, w.len });
         HY4_NEED(op_select, "qsa_select");
+        if (w.shard_part > 0 && w.sel_part && w.nsel_part && w.len_part && !taps_on()) {
+            const int64_t G = s.ix_group_topk;
+            /* all_gather moves raw 32-bit words; f32 matches i32 element width and cArGather4. */
+            rad_op gs = mk_opt(b, "all_gather",
+                               { RAD_INT("world_size", s.world),
+                                 RAD_RANGE("numel", 4 * G, w.shard_part * G),
+                                 RAD_STR("dtype", "f32") },
+                               {}, { w.sel_part }, { w.sel });
+            rad_op gn = mk_opt(b, "all_gather",
+                               { RAD_INT("world_size", s.world),
+                                 RAD_RANGE("numel", 4, w.shard_part),
+                                 RAD_STR("dtype", "f32") },
+                               {}, { w.nsel_part }, { w.nsel });
+            rad_op gl = mk_opt(b, "all_gather",
+                               { RAD_INT("world_size", s.world),
+                                 RAD_RANGE("numel", 4, w.shard_part),
+                                 RAD_STR("dtype", "f32") },
+                               {}, { w.len_part }, { w.len });
+            if (gs && gn && gl) {
+                op_gather_sel = gs;
+                op_gather_nsel = gn;
+                op_gather_len = gl;
+                RAD_ARCH_TRY(rad_op_writes(b, op_select,
+                                           RAD_BUFS(w.sel_part, w.nsel_part, w.len_part)));
+                /* Used only when sel_out points directly into a persistent snapshot plane. */
+                op_copy_sel = mk(b, "cast",
+                                 { RAD_RANGE("M", 1, T), RAD_INT("n", G),
+                                   RAD_STR("from", "i32"), RAD_STR("to", "i32") },
+                                 {}, { w.sel }, {});
+                op_copy_nsel = mk(b, "cast",
+                                  { RAD_RANGE("M", 1, T), RAD_INT("n", 1),
+                                    RAD_STR("from", "i32"), RAD_STR("to", "i32") },
+                                  {}, { w.nsel }, {});
+            }
+        }
 
         /* Taps: the token keys; each closing group's pooled key before its rotation (the pool
          * again at position 0, which turns nothing); the selection as group indices (the select
@@ -482,8 +542,51 @@ struct Indexer {
             head.step(c, act(xa), w.iw, T, src, count, dst);
         });
         const RadOperand score = bcol_at(w.score, 0, w.blocks, 0, p.live, M);
+        const int64_t G = s.ix_group_topk;
+        /* w.nsel is read by kv_resolve when the latent cache streams (ab->stream), by
+         * op_copy_nsel when sel_out targets a DFly snapshot window, and by dfly.snap_step on
+         * non-direct multi-span steps (rows.ids != nullptr). Skip the gather otherwise. */
+        const bool need_nsel = (ab && ab->stream) || sel_out || rows.ids;
+        const bool row_shard = op_gather_sel && op_gather_nsel && op_gather_len &&
+                               !taps_on() && S == 1 && M >= kIxRowShardMin &&
+                               p.live > G - 1 && (!sel_out || (op_copy_sel && op_copy_nsel));
         if (s.ix_fp8) {
             const int64_t Hi = s.ix_heads;
+            if (row_shard) {
+                const int64_t Rp = ix_shard_run_rows(M);
+                const int64_t r0 = (int64_t)s.rank * Rp;
+                const int64_t rn = std::min(Rp, M - r0);
+                const RadOperand score_r = bcol_at(w.score, 0, w.blocks, 0, p.live, rn);
+                /* Shard query flattening, quantisation, and gate cast to this rank's rows. */
+                RAD_ISSUE_N(c, op_q_rows, rn * Hi,
+                            brow_slice(w.iq, r0, rn, Hi * D), brows(w.iqf, rn * Hi));
+                RAD_ISSUE_N(c, op_q_quant, rn * Hi,
+                            brows(w.iqf, rn * Hi), brows(w.qcodes, rn * Hi),
+                            brows(w.qscale, rn * Hi));
+                RAD_ISSUE_N(c, op_gate_f32, rn,
+                            brow_slice(w.iw, r0, rn, Hi), brows(w.iwf, rn));
+                /* The packed cache in place of `k` and its scales (dsa_score's packed form). */
+                RAD_ISSUE_N(c, op_score, rn,
+                            brows(w.qcodes, rn * Hi), brows(w.qscale, rn * Hi),
+                            brows(w.iwf, rn), kv_cache(index, layer), RAD_NONE,
+                            praw2(ib->block_table, RAD_I32, S, ib->block_table_pitch), qcu,
+                            brows(w.nc, S), score_r, RAD_NONE);
+                RAD_ISSUE_N(c, op_select, rn, score_r,
+                            praw2(ab->block_table, RAD_I32, S, ab->block_table_pitch),
+                            brows(w.nc, S), praw(queries->positions + r0, RAD_I32, rn), qcu,
+                            brows(w.sel_part, rn), brows(w.nsel_part, rn), brows(w.len_part, rn));
+                RAD_ISSUE_N(c, op_gather_sel, Rp * G, brows(w.sel_part, Rp), brows(w.sel, 4 * Rp));
+                if (need_nsel)
+                    RAD_ISSUE_N(c, op_gather_nsel, Rp, brows(w.nsel_part, Rp), brows(w.nsel, 4 * Rp));
+                RAD_ISSUE_N(c, op_gather_len, Rp, brows(w.len_part, Rp), brows(w.len, 4 * Rp));
+                if (sel_out) {
+                    RAD_ISSUE_N(c, op_copy_sel, M, brows(w.sel, M),
+                                brow_slice(sel_out->sel, sel_out->first, M, G));
+                    RAD_ISSUE_N(c, op_copy_nsel, M, brows(w.nsel, M),
+                                brow_slice(sel_out->nsel, sel_out->first, M, 1));
+                }
+                return true;
+            }
             RAD_ISSUE_N(c, op_q_rows, M * Hi, brows(w.iq, M), brows(w.iqf, M * Hi));
             RAD_ISSUE_N(c, op_q_quant, M * Hi, brows(w.iqf, M * Hi), brows(w.qcodes, M * Hi),
                         brows(w.qscale, M * Hi));
@@ -494,6 +597,33 @@ struct Indexer {
                         praw2(ib->block_table, RAD_I32, S, ib->block_table_pitch), qcu,
                         brows(w.nc, S), score, RAD_NONE);
         } else {
+            if (row_shard) {
+                const int64_t Hi = s.ix_heads;
+                const int64_t Rp = ix_shard_run_rows(M);
+                const int64_t r0 = (int64_t)s.rank * Rp;
+                const int64_t rn = std::min(Rp, M - r0);
+                const RadOperand score_r = bcol_at(w.score, 0, w.blocks, 0, p.live, rn);
+                RAD_ISSUE_N(c, op_score, rn,
+                            brow_slice(w.iq, r0, rn, Hi * D),
+                            brow_slice(w.iw, r0, rn, Hi), kv_cache(index, layer),
+                            praw2(ib->block_table, RAD_I32, S, ib->block_table_pitch), qcu,
+                            brows(w.nc, S), score_r);
+                RAD_ISSUE_N(c, op_select, rn, score_r,
+                            praw2(ab->block_table, RAD_I32, S, ab->block_table_pitch),
+                            brows(w.nc, S), praw(queries->positions + r0, RAD_I32, rn), qcu,
+                            brows(w.sel_part, rn), brows(w.nsel_part, rn), brows(w.len_part, rn));
+                RAD_ISSUE_N(c, op_gather_sel, Rp * G, brows(w.sel_part, Rp), brows(w.sel, 4 * Rp));
+                if (need_nsel)
+                    RAD_ISSUE_N(c, op_gather_nsel, Rp, brows(w.nsel_part, Rp), brows(w.nsel, 4 * Rp));
+                RAD_ISSUE_N(c, op_gather_len, Rp, brows(w.len_part, Rp), brows(w.len, 4 * Rp));
+                if (sel_out) {
+                    RAD_ISSUE_N(c, op_copy_sel, M, brows(w.sel, M),
+                                brow_slice(sel_out->sel, sel_out->first, M, G));
+                    RAD_ISSUE_N(c, op_copy_nsel, M, brows(w.nsel, M),
+                                brow_slice(sel_out->nsel, sel_out->first, M, 1));
+                }
+                return true;
+            }
             RAD_ISSUE_N(c, op_score, M, brows(w.iq, M), brows(w.iw, M), kv_cache(index, layer),
                         praw2(ib->block_table, RAD_I32, S, ib->block_table_pitch), qcu,
                         brows(w.nc, S), score);

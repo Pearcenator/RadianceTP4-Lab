@@ -862,4 +862,24 @@ extern "C" int r4d_shape_router_sigmoid_gemm_topk_scatter(const RadParam* p, int
     };
     R4D_PICK(l);
 }
+extern "C" int r4d_shape_logits_gemm_k128_scale_add_topk(
+    const RadParam* p, int n_p, int operand, RadOpdDesc* out) {
+    const int64_t M = pi(p, n_p, "M");
+    const int64_t V = pi(p, n_p, "n_vocab");
+    const int64_t K = pi(p, n_p, "n_embd");
+    const int64_t R = pi(p, n_p, "R");
+    if (M <= 0 || V <= 0 || K != 128 || R < 1 || R > 8) return RAD_E_UNSUPPORTED;
+    const uint32_t D = dt_act(p, n_p, "dtype");
+    if (D != (uint32_t)RAD_BF16) return RAD_E_UNSUPPORTED;
+    const RadOpdDesc l[] = {
+        opd(D, M, K),
+        opd(D, V, K),
+        opd((uint32_t)RAD_F32, 1),
+        opd((uint32_t)RAD_F32, M, V),
+        opd((uint32_t)RAD_I32, M, R),
+        opd((uint32_t)RAD_F32, M, R),
+        opd((uint32_t)RAD_F32, M, R, 2),
+    };
+    R4D_PICK(l);
+}
 #undef R4D_PICK

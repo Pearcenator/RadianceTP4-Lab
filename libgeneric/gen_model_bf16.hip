@@ -201,16 +201,20 @@ __global__ __launch_bounds__(kThreads) void gather_rows_u8_kernel(
 }
 
 // The mirror. A negative index writes nothing: the destination is a live pool, so the gather's
-// zero-fill would be data loss here.
+// zero-fill would be data loss here. Full chain acquire guards block-uniform idx[m] scalar loads.
+template <class CH = GenUnchained>
 __global__ __launch_bounds__(kThreads) void scatter_rows_u8_kernel(
     const uchar4* __restrict__ v, const int32_t* __restrict__ idx, uchar4* __restrict__ x,
     uint32_t n4, int32_t dst_rows, uint32_t v_ld4, uint32_t x_ld4) {
+    if constexpr (CH::on) gen_chain_wait();
     const uint32_t m = blockIdx.x;
     const int32_t r = idx[m];
-    if (r < 0 || r >= dst_rows) return;
-    const uchar4* __restrict__ src = v + (size_t)m * v_ld4;
-    uchar4* __restrict__ dst = x + (size_t)r * x_ld4;
-    for (uint32_t i = threadIdx.x; i < n4; i += kThreads) dst[i] = src[i];
+    if (r >= 0 && r < dst_rows) {
+        const uchar4* __restrict__ src = v + (size_t)m * v_ld4;
+        uchar4* __restrict__ dst = x + (size_t)r * x_ld4;
+        for (uint32_t i = threadIdx.x; i < n4; i += kThreads) dst[i] = src[i];
+    }
+    if constexpr (CH::on) gen_chain_done();
 }
 
 // ---------------------------------------------------------------------------- rmsnorm
@@ -624,6 +628,35 @@ __global__ __launch_bounds__(kThreads) void silu_mul_kernel(
     if constexpr (CH::on) gen_chain_done();
 }
 
+template <class CH = GenUnchained>
+__global__ __launch_bounds__(kThreads) void silu_mul_split_kernel(
+    const uint16_t* __restrict__ gate, const uint16_t* __restrict__ up,
+    uint16_t* __restrict__ y, uint32_t n, uint32_t g_ld, uint32_t u_ld, uint32_t y_ld,
+    uint32_t chunks) {
+    if constexpr (CH::on) gen_chain_wait_vec();
+    const uint32_t bid = blockIdx.x;
+    const uint32_t m = bid / chunks;
+    const uint32_t ch = bid - m * chunks;
+    const uint16_t* __restrict__ gr = gate + (size_t)m * g_ld;
+    const uint16_t* __restrict__ ur = up + (size_t)m * u_ld;
+    uint16_t* __restrict__ yr = y + (size_t)m * y_ld;
+    const uint32_t i0 = ch * (kSiluPer * kThreads) + threadIdx.x;
+    uint16_t gv[kSiluPer], uv[kSiluPer];
+#pragma unroll
+    for (uint32_t u = 0; u < kSiluPer; ++u) {
+        const uint32_t i = i0 + u * kThreads, ic = i < n ? i : n - 1u;
+        gv[u] = gr[ic];
+        uv[u] = ur[ic];
+    }
+#pragma unroll
+    for (uint32_t u = 0; u < kSiluPer; ++u) {
+        const uint32_t i = i0 + u * kThreads;
+        const float g = bf16_to_f32(gv[u]);
+        if (i < n) yr[i] = f32_to_bf16((g / (1.0f + expf(-g))) * bf16_to_f32(uv[u]));
+    }
+    if constexpr (CH::on) gen_chain_done();
+}
+
 // ---------------------------------------------------------------------------- gelu_mul
 template <class CH = GenUnchained>
 __global__ __launch_bounds__(kThreads) void gelu_mul_kernel(
@@ -715,6 +748,21 @@ __device__ __forceinline__ void cast_store(void* p, size_t idx, uint32_t dt, flo
         default: break;
     }
 }
+template <typename T, class CH = GenUnchained>
+__global__ __launch_bounds__(kThreads) void cast_copy_words_kernel(
+    const T* __restrict__ x, T* __restrict__ y, uint32_t n, uint32_t x_ld, uint32_t y_ld,
+    uint32_t gy) {
+    if constexpr (CH::on) gen_chain_wait_vec();
+    const uint32_t bid = blockIdx.x;
+    const uint32_t m = bid / gy;
+    const uint32_t by = bid - m * gy;
+    const T* __restrict__ xr = x + (size_t)m * x_ld;
+    T* __restrict__ yr = y + (size_t)m * y_ld;
+    for (uint32_t i = by * kThreads + threadIdx.x; i < n; i += gy * kThreads)
+        yr[i] = xr[i];
+    if constexpr (CH::on) gen_chain_done();
+}
+
 __global__ __launch_bounds__(kThreads) void cast_generic_kernel(
     const void* __restrict__ x, void* __restrict__ y, uint32_t n, uint32_t x_ld, uint32_t y_ld,
     uint32_t from_dt, uint32_t to_dt) {
@@ -801,17 +849,24 @@ static int gather_rows_bf16_emit(long x, long idx, long y, int M, int n, int src
 
 template <bool SCATTER>
 static int rows_u8_emit(long a, long idx, long b, int M, int n, int other_rows,
-                        int a_ld, int b_ld, RadStream stream) {
+                        int a_ld, int b_ld, RadStream stream, bool chain = false) {
     if (!a || !idx || !b) return -1;
     if (M <= 0 || n <= 0 || other_rows <= 0) return -2;
     if (!a_ld) a_ld = n;
     if (!b_ld) b_ld = n;
     if ((n | a_ld | b_ld) & 3) return -2;
-    auto* kern = SCATTER ? scatter_rows_u8_kernel : gather_rows_u8_kernel;
-    return emit_rc(gen_emit(stream, kern, dim3((uint32_t)M), dim3(kThreads), 0,
-                            (const uchar4*)a, (const int32_t*)idx, (uchar4*)b,
-                            (uint32_t)(n / 4), (int32_t)other_rows,
-                            (uint32_t)(a_ld / 4), (uint32_t)(b_ld / 4)));
+    if constexpr (SCATTER) {
+        auto* kern = chain ? scatter_rows_u8_kernel<r4dchain> : scatter_rows_u8_kernel<GenUnchained>;
+        return emit_rc(gen_emit(stream, kern, dim3((uint32_t)M), dim3(kThreads), 0,
+                                (const uchar4*)a, (const int32_t*)idx, (uchar4*)b,
+                                (uint32_t)(n / 4), (int32_t)other_rows,
+                                (uint32_t)(a_ld / 4), (uint32_t)(b_ld / 4)));
+    } else {
+        return emit_rc(gen_emit(stream, gather_rows_u8_kernel, dim3((uint32_t)M), dim3(kThreads), 0,
+                                (const uchar4*)a, (const int32_t*)idx, (uchar4*)b,
+                                (uint32_t)(n / 4), (int32_t)other_rows,
+                                (uint32_t)(a_ld / 4), (uint32_t)(b_ld / 4)));
+    }
 }
 
 constexpr uint32_t kShortNormMax = 256;
@@ -1240,8 +1295,9 @@ extern "C" int gen_rad_scatter_rows_bf16(const RadArgs* a, RadStream stream) {
     GEN_NEED(dt_bf16(v)); GEN_NEED(dt_i32(idx)); GEN_NEED(dt_bf16(x));
     long long M, dst, n, v_ld, x_ld;
     GEN_NEED(rad_idx_rows(a, idx, v, x, &M, &dst, &n, &v_ld, &x_ld));
+    const bool ch = gen_geti_or(a, "chain", 0) != 0 && M <= 64;
     return rows_u8_emit<true>(gen_addr(v), gen_addr(idx), gen_addr(x), (int)M, (int)(2 * n),
-                              (int)dst, (int)(2 * v_ld), (int)(2 * x_ld), stream) == 0
+                              (int)dst, (int)(2 * v_ld), (int)(2 * x_ld), stream, ch) == 0
                ? RAD_OK : RAD_E_DEVICE;
 }
 
@@ -1329,6 +1385,32 @@ extern "C" int gen_rad_cast(const RadArgs* a, RadStream s) {
     if (M <= 0 || Mx < M) return GEN_NO(RAD_E_SHAPE);
     if (x->dtype == y->dtype && (x->dtype == RAD_BF16 || x->dtype == RAD_F32 || x->dtype == RAD_I32)) {
         const size_t es = x->dtype == RAD_BF16 ? 2u : 4u;
+        const bool ch = (x->dtype == RAD_BF16 || x->dtype == RAD_I32) &&
+                        gen_geti_or(a, "chain", 0) != 0 && M <= 64;
+        if (ch) {
+            const bool vec16 = ((n * (long long)es) & 15LL) == 0 &&
+                               ((x_ld * (long long)es) & 15LL) == 0 &&
+                               ((y_ld * (long long)es) & 15LL) == 0 &&
+                               gen_aligned(gen_p(x), 16) && gen_aligned(gen_wp(y), 16);
+            const uint32_t nw = vec16 ? (uint32_t)((n * (long long)es) >> 4) : (uint32_t)n;
+            const uint32_t gy = std::min<uint32_t>(
+                std::max<uint32_t>((nw + kThreads - 1u) / kThreads, 1u), 16u);
+            if (vec16)
+                return gen_emit(s, cast_copy_words_kernel<uint4, r4dchain>,
+                                dim3((uint32_t)M * gy), dim3(kThreads), 0,
+                                (const uint4*)gen_p(x), (uint4*)gen_wp(y), nw,
+                                (uint32_t)((x_ld * (long long)es) >> 4),
+                                (uint32_t)((y_ld * (long long)es) >> 4), gy);
+            if (es == 2u)
+                return gen_emit(s, cast_copy_words_kernel<uint16_t, r4dchain>,
+                                dim3((uint32_t)M * gy), dim3(kThreads), 0,
+                                (const uint16_t*)gen_p(x), (uint16_t*)gen_wp(y), (uint32_t)n,
+                                (uint32_t)x_ld, (uint32_t)y_ld, gy);
+            return gen_emit(s, cast_copy_words_kernel<uint32_t, r4dchain>,
+                            dim3((uint32_t)M * gy), dim3(kThreads), 0,
+                            (const uint32_t*)gen_p(x), (uint32_t*)gen_wp(y), (uint32_t)n,
+                            (uint32_t)x_ld, (uint32_t)y_ld, gy);
+        }
         return hipMemcpy2DAsync(gen_wp(y), (size_t)y_ld * es, gen_p(x), (size_t)x_ld * es,
                                 (size_t)n * es, (size_t)M, hipMemcpyDeviceToDevice,
                                 (hipStream_t)s) == hipSuccess ? RAD_OK : RAD_E_DEVICE;
@@ -1644,6 +1726,28 @@ extern "C" int gen_rad_silu_mul(const RadArgs* a, RadStream s) {
     return silu_mul_emit(gen_addr(gu), gen_addr(y), (int)M, (int)n, (int)gu_ld, (int)y_ld,
                          (long)(uintptr_t)s,
                          gen_geti_or(a, "chain", 0) != 0 && M <= 1024) == 0 ? RAD_OK : RAD_E_DEVICE;
+}
+
+extern "C" int gen_rad_silu_mul_split(const RadArgs* a, RadStream s) {
+    const RadTensor* gate = gen_opt(a, 0), *up = gen_opt(a, 1), *y = gen_opt(a, 2);
+    if (!gate || !up || !y) return GEN_NO(RAD_E_INVAL);
+    GEN_NEED(dt_bf16(gate)); GEN_NEED(dt_bf16(up)); GEN_NEED(dt_bf16(y));
+    const long long n = gen_geti_or(a, "n", gen_dim(y, (int)y->rank - 1));
+    if (n <= 0) return GEN_NO(RAD_E_SHAPE);
+    long long M = 0, Mg = 0, Mu = 0;
+    const long long y_ld = gen_rows_pitch(y, n, &M);
+    const long long g_ld = gen_rows_pitch(gate, n, &Mg);
+    const long long u_ld = gen_rows_pitch(up, n, &Mu);
+    if (y_ld < 0 || g_ld < 0 || u_ld < 0) return GEN_NO(RAD_E_STRIDE);
+    if (M <= 0 || Mg < M || Mu < M) return GEN_NO(RAD_E_SHAPE);
+    const bool chain = gen_geti_or(a, "chain", 0) != 0 && M <= 1024;
+    const uint32_t chunks = ((uint32_t)n + kSiluPer * kThreads - 1u) / (kSiluPer * kThreads);
+    if ((long long)M * chunks > 0x7fffffffLL) return GEN_NO(RAD_E_SHAPE);
+    return gen_emit(s, chain ? silu_mul_split_kernel<r4dchain> : silu_mul_split_kernel<GenUnchained>,
+                    dim3((uint32_t)M * chunks), dim3(kThreads), 0,
+                    (const uint16_t*)gen_p(gate), (const uint16_t*)gen_p(up),
+                    (uint16_t*)gen_wp(y), (uint32_t)n,
+                    (uint32_t)g_ld, (uint32_t)u_ld, (uint32_t)y_ld, chunks);
 }
 
 extern "C" int gen_rad_gelu_mul(const RadArgs* a, RadStream s) {

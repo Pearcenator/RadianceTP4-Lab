@@ -572,7 +572,7 @@ __device__ __forceinline__ void logits_cols_q(
 // C columns a wave; the steps whose threads hold KLO + 1 chunks work XH_HI columns x RH_HI rows at
 // a time, the others XH_LO x RH_LO.
 template <uint32_t K, uint32_t C, uint32_t XH_HI, uint32_t RH_HI, uint32_t XH_LO, uint32_t RH_LO>
-__global__ __launch_bounds__(kThreads) void logits_gemm_cols_k_kernel(
+__device__ __forceinline__ void logits_gemm_cols_k_body(
     const uint16_t* __restrict__ a, const uint16_t* __restrict__ w, float* __restrict__ c,
     uint32_t M, uint32_t N, uint32_t a_ld, uint32_t c_ld) {
     static_assert(K % (kWave * kLgVec) == 0, "a wave's 32 lanes must hold the same chunk count");
@@ -604,6 +604,16 @@ __global__ __launch_bounds__(kThreads) void logits_gemm_cols_k_kernel(
             if (lane < nr && j0 + x < N) c[(size_t)(r0 + lane) * c_ld + j0 + x] = out;
         }
     }
+}
+
+template <uint32_t K, uint32_t C, uint32_t XH_HI, uint32_t RH_HI, uint32_t XH_LO, uint32_t RH_LO,
+          class CH = R4dUnchained>
+__global__ __launch_bounds__(kThreads) void logits_gemm_cols_k_kernel(
+    const uint16_t* __restrict__ a, const uint16_t* __restrict__ w, float* __restrict__ c,
+    uint32_t M, uint32_t N, uint32_t a_ld, uint32_t c_ld) {
+    if constexpr (CH::on) r4d_chain_wait();
+    logits_gemm_cols_k_body<K, C, XH_HI, RH_HI, XH_LO, RH_LO>(a, w, c, M, N, a_ld, c_ld);
+    if constexpr (CH::on) r4d_chain_done();
 }
 
 template <uint32_t NR, uint32_t KI, uint32_t K, uint32_t C>
@@ -652,7 +662,7 @@ __device__ __forceinline__ void logits_cols_smallm_q(
 }
 
 template <uint32_t NR, uint32_t K>
-__global__ __launch_bounds__(kThreads) void logits_gemm_cols_smallm_kernel(
+__device__ __forceinline__ void logits_gemm_cols_smallm_body(
     const uint16_t* __restrict__ a, const uint16_t* __restrict__ w, float* __restrict__ c,
     uint32_t N, uint32_t a_ld, uint32_t c_ld) {
     static_assert(K % (kWave * kLgVec) == 0, "a wave's 32 lanes must hold the same chunk count");
@@ -682,6 +692,15 @@ __global__ __launch_bounds__(kThreads) void logits_gemm_cols_smallm_kernel(
     }
 }
 
+template <uint32_t NR, uint32_t K, class CH = R4dUnchained>
+__global__ __launch_bounds__(kThreads) void logits_gemm_cols_smallm_kernel(
+    const uint16_t* __restrict__ a, const uint16_t* __restrict__ w, float* __restrict__ c,
+    uint32_t N, uint32_t a_ld, uint32_t c_ld) {
+    if constexpr (CH::on) r4d_chain_wait();
+    logits_gemm_cols_smallm_body<NR, K>(a, w, c, N, a_ld, c_ld);
+    if constexpr (CH::on) r4d_chain_done();
+}
+
 }  // namespace
 
 //   a  [M][K]       bf16, `a_ld` elements a row (0 = K)
@@ -706,6 +725,50 @@ extern "C" int r4d_logits_gemm_bf16(long a, long w, long c, int M, int K, int N,
                            (hipStream_t)stream, (const uint16_t*)a, (const uint16_t*)w, (float*)c,
                            (uint32_t)M, (uint32_t)K, (uint32_t)N, (uint32_t)a_ld, (uint32_t)c_ld);
     return hipGetLastError() == hipSuccess ? 0 : -4;
+}
+
+// K = 128 (one 16-lane half-wave across 8-bf16 vectors): two half-waves run in each 32-lane wave
+// with zero idle lanes and no LDS. All 32 lanes stay active across the half-wave DPP reduction,
+// matching r4d_wave_sum's order (offset 16 against 0.0f, then 8, 4, 2, 1) bit for bit.
+template <uint32_t C, class CH = R4dUnchained>
+__global__ __launch_bounds__(kThreads) void logits_gemm_cols_k128_kernel(
+    const uint16_t* __restrict__ a, const uint16_t* __restrict__ w, float* __restrict__ c,
+    uint32_t M, uint32_t N, uint32_t a_ld, uint32_t c_ld) {
+    if (CH::on) r4d_chain_wait();
+    const uint32_t lane = threadIdx.x & (kWave - 1), wave = threadIdx.x / kWave;
+    const uint32_t hw = lane >> 4, l = lane & 15u;
+    const uint32_t j0 = ((blockIdx.x * kWaves + wave) * 2u + hw) * C;
+    const uint32_t k0 = l * kLgVec;
+    for (uint32_t r0 = 0; r0 < M; r0 += kLgRows) {
+        const uint32_t nr = (M - r0) < kLgRows ? (M - r0) : kLgRows;
+        uint4 wv[C];
+#pragma unroll
+        for (uint32_t x = 0; x < C; ++x) {
+            const uint32_t col = j0 + x < N ? j0 + x : N - 1;
+            wv[x] = *(const uint4*)(w + (size_t)col * 128u + k0);
+        }
+        float wf[C][kLgVec];
+#pragma unroll
+        for (uint32_t x = 0; x < C; ++x) lg_widen8(wv[x], wf[x]);
+        for (uint32_t i = 0; i < nr; ++i) {
+            const uint4 av = *(const uint4*)(a + (size_t)(r0 + i) * a_ld + k0);
+            float af[kLgVec];
+            lg_widen8(av, af);
+#pragma unroll
+            for (uint32_t x = 0; x < C; ++x) {
+                float s = 0.0f;
+#pragma unroll
+                for (uint32_t p = 0; p < kLgVec; ++p) s += af[p] * wf[x][p];
+                float v = (0.0f + s) + 0.0f;      // acc += s, then xor-16 add with 0.0f
+                v = r4d_dpp_xor_add<0x168>(v);    // xor 8 (stays inside the 16-lane half-wave)
+                v = r4d_dpp_xor_add<0x164>(v);    // xor 4
+                v = r4d_dpp_xor_add<0x162>(v);    // xor 2
+                v = r4d_dpp_xor_add<0x161>(v);    // xor 1
+                if (l == 0 && j0 + x < N) c[(size_t)(r0 + i) * c_ld + j0 + x] = v;
+            }
+        }
+    }
+    if (CH::on) r4d_chain_done();
 }
 
 // K = 256 (one 32-lane wave across 8-bf16 vectors): each wave independently sums C full
@@ -757,12 +820,44 @@ static int logits_gemm_bf16_cols_emit(long a, long w, long c, int M, int K, int 
     if (a_ld % (int)kLgVec) return -3;
     const uint32_t per = kWaves * kLgCols;
     const dim3 grid(((uint32_t)N + per - 1) / per);
-    if (K == 256) {
+    if (K == 128) {
+        constexpr uint32_t C128 = 8;
+        const dim3 g128(((uint32_t)N + kWaves * 2u * C128 - 1) / (kWaves * 2u * C128));
+        hipLaunchKernelGGL((chain ? logits_gemm_cols_k128_kernel<C128, r4dchain>
+                                  : logits_gemm_cols_k128_kernel<C128, R4dUnchained>),
+                           g128, dim3(kThreads), 0, (hipStream_t)stream, (const uint16_t*)a,
+                           (const uint16_t*)w, (float*)c, (uint32_t)M, (uint32_t)N,
+                           (uint32_t)a_ld, (uint32_t)c_ld);
+    } else if (K == 256) {
         constexpr uint32_t C256 = 8;
         const dim3 g256(((uint32_t)N + kWaves * C256 - 1) / (kWaves * C256));
         hipLaunchKernelGGL((chain ? logits_gemm_cols_k256_kernel<C256, r4dchain>
                                   : logits_gemm_cols_k256_kernel<C256, R4dUnchained>),
                            g256, dim3(kThreads), 0, (hipStream_t)stream, (const uint16_t*)a,
+                           (const uint16_t*)w, (float*)c, (uint32_t)M, (uint32_t)N,
+                           (uint32_t)a_ld, (uint32_t)c_ld);
+    } else if (K == 3072 && M <= 6) {
+#define LG_SMALLM(R)                                                                              \
+    hipLaunchKernelGGL((chain ? logits_gemm_cols_smallm_kernel<R, 3072, r4dchain>                 \
+                              : logits_gemm_cols_smallm_kernel<R, 3072, R4dUnchained>),           \
+                       grid, dim3(kThreads), 0,                                                   \
+                       (hipStream_t)stream, (const uint16_t*)a, (const uint16_t*)w, (float*)c,     \
+                       (uint32_t)N, (uint32_t)a_ld, (uint32_t)c_ld);
+        switch (M) {
+        case 1: LG_SMALLM(1); break;
+        case 2: LG_SMALLM(2); break;
+        case 3: LG_SMALLM(3); break;
+        case 4: LG_SMALLM(4); break;
+        case 5: LG_SMALLM(5); break;
+        default: LG_SMALLM(6); break;
+        }
+#undef LG_SMALLM
+    } else if (K == 3072) {
+        hipLaunchKernelGGL((chain ? logits_gemm_cols_k_kernel<3072, kLgCols, kLgCols, kLgRows,
+                                                             kLgCols, kLgRows, r4dchain>
+                                  : logits_gemm_cols_k_kernel<3072, kLgCols, kLgCols, kLgRows,
+                                                             kLgCols, kLgRows, R4dUnchained>),
+                           grid, dim3(kThreads), 0, (hipStream_t)stream, (const uint16_t*)a,
                            (const uint16_t*)w, (float*)c, (uint32_t)M, (uint32_t)N,
                            (uint32_t)a_ld, (uint32_t)c_ld);
     } else if (K == (int)(kLgKi * kThreads * kLgVec)) {
@@ -795,7 +890,7 @@ static int logits_gemm_bf16_cols_emit(long a, long w, long c, int M, int K, int 
     return hipGetLastError() == hipSuccess ? 0 : -4;
 }
 
-// The column form; n_embd must be 256, 4096, or 5120 and an activation row whole 16 bytes.
+// The column form; n_embd must be 128, 256, 3072, 4096, or 5120 and an activation row whole 16 bytes.
 extern "C" int r4d_logits_gemm_bf16_cols(long a, long w, long c, int M, int K, int N, int a_ld,
                                          int c_ld, long stream) {
     return logits_gemm_bf16_cols_emit(a, w, c, M, K, N, a_ld, c_ld, stream, false);
@@ -1031,7 +1126,8 @@ extern "C" int r4d_rad_logits_gemm_cols(const RadArgs* a, RadStream s) {
     if (!r4d_contig(w)) return R4D_NO(RAD_E_STRIDE);
     const long long n_vocab = r4d_geti_or(a, "n_vocab", r4d_dim(w, 0));
     const long long n_embd  = r4d_geti_or(a, "n_embd", r4d_dim(w, 1));
-    if (n_vocab <= 0 || (n_embd != 256 && n_embd != 4096 && n_embd != 5120))
+    if (n_vocab <= 0 ||
+        (n_embd != 128 && n_embd != 256 && n_embd != 3072 && n_embd != 4096 && n_embd != 5120))
         return R4D_NO(RAD_E_SHAPE);
     if (w->rank != 2 || w->shape[0] != n_vocab || w->shape[1] != n_embd)
         return R4D_NO(RAD_E_SHAPE);
@@ -1042,8 +1138,433 @@ extern "C" int r4d_rad_logits_gemm_cols(const RadArgs* a, RadStream s) {
     if (M <= 0 || My < M) return R4D_NO(RAD_E_SHAPE);
     if (!r4d_aligned(x->data, 16) || !r4d_aligned(w->data, 16) || x_ld % 8)
         return R4D_NO(RAD_E_ALIGN);
-    const bool chain = n_embd == 256 && r4d_geti_or(a, "chain", 0) != 0 && M <= 64;
+    const bool chain = (n_embd == 128 || n_embd == 256 || n_embd == 3072) &&
+                       r4d_geti_or(a, "chain", 0) != 0 && M <= 64;
     return logits_gemm_bf16_cols_emit(r4d_addr(x), r4d_addr(w), r4d_addr(y), (int)M, (int)n_embd,
                                      (int)n_vocab, (int)x_ld, (int)y_ld,
                                      (long)(uintptr_t)s, chain) == 0 ? RAD_OK : RAD_E_DEVICE;
+}
+
+/* ------------------------------------------------------------------ logits_gemm_k128_scale_add_topk
+ * Fused DFly2.1 logit correction head: mul_weight(lc_low, scale[0]) -> bf16 -> K=128 lc_out GEMM
+ * -> base_logits add (f32) -> canonical bf16 round -> exact per-row top-R (1 <= R <= 8).
+ * Helpers mirror libgeneric/gen_common.h (gen_f2bf) and libgeneric/gen_rowtopk_bf16.hip bit for bit.
+ */
+namespace {
+
+constexpr int kLgSatMaxR = 8;
+constexpr uint32_t kLgSatChMax = 65408u;   // multiple of 128 <= GEN_TOPK_CH_U32 (65528)
+constexpr uint32_t kLgSatWave = 32u;
+constexpr uint32_t kLgSatUnroll = 4u;
+
+__device__ __forceinline__ uint16_t lg_f32_to_bf16_nan(float f) {
+    uint32_t u = __float_as_uint(f);
+    if ((u & 0x7fffffffu) > 0x7f800000u) return (uint16_t)((u >> 16) | 0x0040u);
+    u += 0x7fffu + ((u >> 16) & 1u);
+    return (uint16_t)(u >> 16);
+}
+
+__device__ __forceinline__ uint32_t lg_tk_max_u32(uint32_t a, uint32_t b) { return a > b ? a : b; }
+__device__ __forceinline__ uint32_t lg_tk_min_u32(uint32_t a, uint32_t b) { return a < b ? a : b; }
+
+__device__ __forceinline__ uint32_t lg_tk_ord16(uint16_t bf) {
+    return (bf & 0x8000u) ? ((uint32_t)bf ^ 0xFFFFu) : ((uint32_t)bf | 0x8000u);
+}
+
+__device__ __forceinline__ float lg_tk_val(unsigned long long k) {
+    unsigned u = (unsigned)(k >> 32);
+    u = (u & 0x80000000u) ? (u & 0x7FFFFFFFu) : ~u;
+    return __uint_as_float(u);
+}
+
+__device__ __forceinline__ int lg_tk_idx(unsigned long long k) {
+    return (int)(0xFFFFFFFFu - (unsigned)(k & 0xFFFFFFFFull));
+}
+
+__device__ __forceinline__ unsigned long long lg_tk_expand_u32(uint32_t w32, unsigned c0) {
+    if (!w32) return 0ull;
+    const uint32_t o16 = w32 >> 16;
+    const uint32_t u = (o16 & 0x8000u) ? (o16 << 16) : ((o16 << 16) | 0xFFFFu);
+    const unsigned idx = c0 + (0xFFFFu - (w32 & 0xFFFFu));
+    return ((unsigned long long)u << 32) | (unsigned)(0xFFFFFFFFu - idx);
+}
+
+template <int PT>
+__device__ __forceinline__ void lg_tk_insert32(uint32_t* t, uint32_t k) {
+    if (k > t[PT - 1]) {
+        uint32_t c = k;
+#pragma unroll
+        for (int q = 0; q < PT; ++q) {
+            const uint32_t hi = lg_tk_max_u32(t[q], c);
+            c = lg_tk_min_u32(t[q], c);
+            t[q] = hi;
+        }
+    }
+}
+
+template <int N>
+__device__ __forceinline__ uint32_t lg_tk_xor_max32(uint32_t m) {
+    const uint32_t p = (uint32_t)__shfl_xor((int)m, N, 32);
+    return lg_tk_max_u32(p, m);
+}
+
+template <int PT>
+__device__ __forceinline__ uint32_t lg_tk_round32(uint32_t* t) {
+    uint32_t m = t[0];
+    m = lg_tk_xor_max32<16>(m);
+    m = lg_tk_xor_max32<8>(m);
+    m = lg_tk_xor_max32<4>(m);
+    m = lg_tk_xor_max32<2>(m);
+    m = lg_tk_xor_max32<1>(m);
+    if (m && t[0] == m) {
+#pragma unroll
+        for (int q = 0; q < PT - 1; ++q) t[q] = t[q + 1];
+        t[PT - 1] = 0u;
+    }
+    return m;
+}
+
+__device__ __forceinline__ uint32_t lg_tk_ballot32(bool cond) {
+    const unsigned long long m = __ballot(cond);
+    if (warpSize == 64) return (uint32_t)(m >> (threadIdx.x & 32));
+    return (uint32_t)m;
+}
+
+template <int N>
+__device__ __forceinline__ unsigned long long lg_tk_xor_lane_u64(unsigned long long v) {
+    const uint32_t lo = (uint32_t)__shfl_xor((int)(uint32_t)v, N, 32);
+    const uint32_t hi = (uint32_t)__shfl_xor((int)(uint32_t)(v >> 32), N, 32);
+    return ((unsigned long long)hi << 32) | lo;
+}
+
+__device__ __forceinline__ unsigned long long lg_tk_shfl_u64(unsigned long long v, int src) {
+    const uint32_t lo = (uint32_t)__shfl((int)(uint32_t)v, src, 32);
+    const uint32_t hi = (uint32_t)__shfl((int)(uint32_t)(v >> 32), src, 32);
+    return ((unsigned long long)hi << 32) | lo;
+}
+
+__device__ __forceinline__ unsigned long long lg_tk_shfl_up_u64(unsigned long long v, unsigned d) {
+    const uint32_t lo = (uint32_t)__shfl_up((int)(uint32_t)v, d, 32);
+    const uint32_t hi = (uint32_t)__shfl_up((int)(uint32_t)(v >> 32), d, 32);
+    return ((unsigned long long)hi << 32) | lo;
+}
+
+template <int D>
+__device__ __forceinline__ unsigned long long lg_tk_bitonic_step(
+    unsigned long long v, bool asc, int lane) {
+    const unsigned long long p = lg_tk_xor_lane_u64<D>(v);
+    const bool keep_hi = ((lane & D) != 0) == asc;
+    return ((p > v) == keep_hi) ? p : v;
+}
+
+__device__ __forceinline__ unsigned long long lg_tk_bitonic_merge32(
+    unsigned long long v, bool asc, int lane) {
+    v = lg_tk_bitonic_step<16>(v, asc, lane);
+    v = lg_tk_bitonic_step<8>(v, asc, lane);
+    v = lg_tk_bitonic_step<4>(v, asc, lane);
+    v = lg_tk_bitonic_step<2>(v, asc, lane);
+    v = lg_tk_bitonic_step<1>(v, asc, lane);
+    return v;
+}
+
+__device__ __forceinline__ unsigned long long lg_tk_bitonic_sort16(
+    unsigned long long v, bool asc, int lane) {
+    v = lg_tk_bitonic_step<1>(v, (lane & 2) != 0, lane);
+    const bool d4 = (lane & 4) != 0;
+    v = lg_tk_bitonic_step<2>(v, d4, lane);
+    v = lg_tk_bitonic_step<1>(v, d4, lane);
+    const bool d8 = (lane & 8) != 0;
+    v = lg_tk_bitonic_step<4>(v, d8, lane);
+    v = lg_tk_bitonic_step<2>(v, d8, lane);
+    v = lg_tk_bitonic_step<1>(v, d8, lane);
+    v = lg_tk_bitonic_step<8>(v, asc, lane);
+    v = lg_tk_bitonic_step<4>(v, asc, lane);
+    v = lg_tk_bitonic_step<2>(v, asc, lane);
+    v = lg_tk_bitonic_step<1>(v, asc, lane);
+    return v;
+}
+
+__device__ __forceinline__ unsigned long long lg_tk_bitonic_sort32(
+    unsigned long long v, bool asc, int lane) {
+    v = lg_tk_bitonic_sort16(v, (lane & 16) != 0, lane);
+    return lg_tk_bitonic_merge32(v, asc, lane);
+}
+
+__device__ __forceinline__ void lg_tk_wave_insert_one(
+    unsigned long long& a, unsigned long long k1, int lane) {
+    const unsigned long long prev = lg_tk_shfl_up_u64(a, 1u);
+    const bool gt = (k1 > a);
+    const bool prev_gt = (lane > 0) && (k1 > prev);
+    a = gt ? (prev_gt ? prev : k1) : a;
+}
+
+__device__ __forceinline__ void lg_tk_wave_merge32(
+    unsigned long long& a, unsigned long long& thresh, unsigned long long k, int R, int lane) {
+    const bool hit = (k > thresh);
+    const uint32_t mask = lg_tk_ballot32(hit);
+    if (!mask) return;
+    const uint32_t m1 = mask & (mask - 1u);
+    if (m1 == 0u) {
+        lg_tk_wave_insert_one(a, lg_tk_shfl_u64(k, __builtin_ctz(mask)), lane);
+    } else if ((m1 & (m1 - 1u)) == 0u) {
+        const unsigned long long k0 = lg_tk_shfl_u64(k, __builtin_ctz(mask));
+        const unsigned long long k1 = lg_tk_shfl_u64(k, __builtin_ctz(m1));
+        lg_tk_wave_insert_one(a, k0, lane);
+        lg_tk_wave_insert_one(a, k1, lane);
+    } else {
+        unsigned long long b = hit ? k : 0ull;
+        b = lg_tk_bitonic_sort32(b, true, lane);
+        a = (a > b) ? a : b;
+        a = lg_tk_bitonic_merge32(a, false, lane);
+    }
+    thresh = lg_tk_shfl_u64(a, R - 1);
+}
+
+template <bool SCALE_F32, class CH = R4dUnchained>
+__global__ __launch_bounds__(kThreads) void logits_gemm_k128_scale_add_topk_s1_kernel(
+    const uint16_t* __restrict__ a, const uint16_t* __restrict__ w,
+    const void* __restrict__ scale, const float* __restrict__ base_logits,
+    unsigned long long* __restrict__ P, uint32_t M, uint32_t N, uint32_t a_ld, uint32_t b_ld,
+    int R, uint32_t nch, uint32_t ch_w) {
+    if constexpr (CH::on) r4d_chain_wait();
+    __shared__ uint32_t s_cand[16 * kLgSatMaxR];
+    const uint32_t bid = blockIdx.x;
+    const uint32_t c = bid / M;
+    const uint32_t m = bid - c * M;
+    const uint32_t lane = threadIdx.x & (kWave - 1u);
+    const uint32_t wave = threadIdx.x / kWave;
+    const uint32_t hw = lane >> 4;
+    const uint32_t l = lane & 15u;
+    const uint32_t hw_id = wave * 2u + hw;
+    const uint32_t k0 = l * kLgVec;
+    const uint32_t c0 = c * ch_w;
+    const uint32_t c1 = (c0 + ch_w) < N ? (c0 + ch_w) : N;
+
+    // Full r4d_chain_wait() above invalidates the scalar data cache before reading scale[0].
+    const float sc = SCALE_F32 ? ((const float*)scale)[0]
+                               : bf16_to_f32(((const uint16_t*)scale)[0]);
+    const uint4 av = *(const uint4*)(a + (size_t)m * a_ld + k0);
+    float af[kLgVec];
+    lg_widen8(av, af);
+#pragma unroll
+    for (uint32_t p = 0; p < kLgVec; ++p)
+        af[p] = bf16_to_f32(lg_f32_to_bf16_nan(af[p] * sc));
+
+    const float* __restrict__ base_row = base_logits + (size_t)m * b_ld;
+    uint32_t t[kLgSatMaxR];
+#pragma unroll
+    for (int q = 0; q < kLgSatMaxR; ++q) t[q] = 0u;
+
+    constexpr uint32_t C = 8u;
+    for (uint32_t col_base = c0; col_base < c1; col_base += 16u * C) {
+        const uint32_t j0 = col_base + hw_id * C;
+        uint4 wv[C];
+#pragma unroll
+        for (uint32_t x = 0; x < C; ++x) {
+            const uint32_t col = (j0 + x) < N ? (j0 + x) : (N - 1u);
+            wv[x] = *(const uint4*)(w + (size_t)col * 128u + k0);
+        }
+#pragma unroll
+        for (uint32_t x = 0; x < C; ++x) {
+            float wf[kLgVec];
+            lg_widen8(wv[x], wf);
+            float s = 0.0f;
+#pragma unroll
+            for (uint32_t p = 0; p < kLgVec; ++p) s += af[p] * wf[p];
+            float v = (0.0f + s) + 0.0f;
+            v = r4d_dpp_xor_add<0x168>(v);
+            v = r4d_dpp_xor_add<0x164>(v);
+            v = r4d_dpp_xor_add<0x162>(v);
+            v = r4d_dpp_xor_add<0x161>(v);
+            const uint32_t col = j0 + x;
+            if (l == 0 && col < c1) {
+                const uint16_t bf = lg_f32_to_bf16_nan(base_row[col] + v);
+                const uint32_t o = lg_tk_ord16(bf);
+                lg_tk_insert32<kLgSatMaxR>(t, (o << 16) | (0xFFFFu - (col - c0)));
+            }
+        }
+    }
+
+    if (l == 0) {
+        for (uint32_t r = 0; r < (uint32_t)R; ++r)
+            s_cand[hw_id * (uint32_t)R + r] = t[r];
+    }
+    __syncthreads();
+    if (wave == 0) {
+        uint32_t wt[kLgSatMaxR];
+#pragma unroll
+        for (int q = 0; q < kLgSatMaxR; ++q) wt[q] = 0u;
+        const uint32_t total = 16u * (uint32_t)R;
+        for (uint32_t idx = lane; idx < total; idx += kLgSatWave) {
+            const uint32_t kv = s_cand[idx];
+            if (kv) lg_tk_insert32<kLgSatMaxR>(wt, kv);
+        }
+        unsigned long long* const out = P + ((size_t)m * nch + c) * (uint32_t)R;
+        uint32_t win = 0u;
+        for (int r = 0; r < R; ++r) {
+            const uint32_t w32 = lg_tk_round32<kLgSatMaxR>(wt);
+            if ((int)lane == r) win = w32;
+        }
+        if ((int)lane < R) out[lane] = lg_tk_expand_u32(win, c0);
+    }
+    if constexpr (CH::on) r4d_chain_done();
+}
+
+template <class CH = R4dUnchained>
+__global__ __launch_bounds__(kLgSatWave) void logits_gemm_k128_scale_add_topk_s2_kernel(
+    const unsigned long long* __restrict__ P, float* __restrict__ OV, int* __restrict__ OI,
+    float* __restrict__ OP, int off, int R, int n) {
+    if constexpr (CH::on) r4d_chain_wait();
+    const int m = (int)blockIdx.x;
+    const int lane = (int)threadIdx.x;
+
+    unsigned long long a = 0ull;
+    unsigned long long thresh = 0ull;
+    const unsigned long long* const p = P + (size_t)m * n;
+
+    int base = 0;
+    constexpr int STEP = (int)(kLgSatWave * kLgSatUnroll);
+    for (; base + STEP <= n; base += STEP) {
+        unsigned long long kv[kLgSatUnroll];
+#pragma unroll
+        for (uint32_t u = 0; u < kLgSatUnroll; ++u)
+            kv[u] = p[base + (int)(u * kLgSatWave) + lane];
+#pragma unroll
+        for (uint32_t u = 0; u < kLgSatUnroll; ++u)
+            lg_tk_wave_merge32(a, thresh, kv[u], R, lane);
+    }
+    for (; base < n; base += (int)kLgSatWave) {
+        const unsigned long long k = (base + lane < n) ? p[base + lane] : 0ull;
+        lg_tk_wave_merge32(a, thresh, k, R, lane);
+    }
+
+    if (lane < R) {
+        const float v = a ? lg_tk_val(a) : -INFINITY;
+        OV[(size_t)m * R + lane] = v;
+        OI[(size_t)m * R + lane] = a ? lg_tk_idx(a) + off : 0;
+        if (OP) {
+            float* const q = OP + ((size_t)m * R + lane) * 2;
+            const int id = a ? lg_tk_idx(a) + off : -1;
+            __builtin_memcpy(q, &id, sizeof(int));
+            q[1] = v;
+        }
+    }
+    if constexpr (CH::on) r4d_chain_done();
+}
+
+static int lg_k128_sat_chunk(long long N) {
+    int ch = N <= 16384 ? 256 : (N <= 65536 ? 512 : 1024);
+    while ((N + ch - 1) / ch > 65535) {
+        ch += 128;
+        if (ch > (int)kLgSatChMax) return 0;
+    }
+    return ch;
+}
+
+}  // namespace
+
+extern "C" int64_t r4d_rad_logits_gemm_k128_scale_add_topk_scratch(const RadArgs* a) {
+    const RadTensor* x = r4d_opt(a, 0);
+    const long long n_embd = r4d_geti_or(a, "n_embd", 0);
+    const long long n_vocab = r4d_geti_or(a, "n_vocab", 0);
+    const long long R = r4d_geti_or(a, "R", 0);
+    if (n_embd != 128 || n_vocab <= 0 || R < 1 || R > kLgSatMaxR) return R4D_NO(RAD_E_SHAPE);
+    long long M = 0;
+    if (x) {
+        if (r4d_rows_pitch(x, n_embd, &M) < 0) return R4D_NO(RAD_E_STRIDE);
+    } else {
+        M = r4d_geti_or(a, "M", 0);
+    }
+    if (M < 1 || M > 65535) return R4D_NO(RAD_E_SHAPE);
+    const int ch = lg_k128_sat_chunk(n_vocab);
+    if (!ch) return R4D_NO(RAD_E_SHAPE);
+    const int64_t nch = (n_vocab + ch - 1) / ch;
+    return M * nch * R * (int64_t)sizeof(unsigned long long);
+}
+
+extern "C" int r4d_rad_logits_gemm_k128_scale_add_topk(const RadArgs* a, RadStream s) {
+    const RadTensor* x = r4d_opt(a, 0);
+    const RadTensor* w = r4d_opt(a, 1);
+    const RadTensor* sc = r4d_opt(a, 2);
+    const RadTensor* base = r4d_opt(a, 3);
+    const RadTensor* idx = r4d_opt(a, 4);
+    const RadTensor* val = r4d_opt(a, 5);
+    const RadTensor* pairs = r4d_opt(a, 6);
+    if (!x || !w || !sc || !base || !idx || !val) return R4D_NO(RAD_E_INVAL);
+    R4D_NEED(dt_bf16(x));
+    R4D_NEED(dt_bf16(w));
+    if (sc->dtype != RAD_F32 && sc->dtype != RAD_BF16) return R4D_NO(RAD_E_DTYPE);
+    if (base->dtype != RAD_F32 || idx->dtype != RAD_I32 || val->dtype != RAD_F32)
+        return R4D_NO(RAD_E_DTYPE);
+    if (!r4d_contig(w) || !r4d_contig(idx) || !r4d_contig(val)) return R4D_NO(RAD_E_STRIDE);
+
+    const long long n_vocab = r4d_geti_or(a, "n_vocab", r4d_dim(w, 0));
+    const long long n_embd = r4d_geti_or(a, "n_embd", r4d_dim(w, 1));
+    const long long R = r4d_geti_or(a, "R", 0);
+    const long long off = r4d_geti_or(a, "vocab_off", 0);
+    if (n_embd != 128 || n_vocab <= 0 || R < 1 || R > kLgSatMaxR || off < 0)
+        return R4D_NO(RAD_E_SHAPE);
+    if (w->rank != 2 || w->shape[0] != n_vocab || w->shape[1] != n_embd)
+        return R4D_NO(RAD_E_SHAPE);
+    if (r4d_numel(sc) < 1) return R4D_NO(RAD_E_SHAPE);
+
+    long long M = 0, Mb = 0;
+    const long long x_ld = r4d_rows_pitch(x, n_embd, &M);
+    const long long b_ld = r4d_rows_pitch(base, n_vocab, &Mb);
+    if (x_ld < 0 || b_ld < 0) return R4D_NO(RAD_E_STRIDE);
+    if (M < 1 || M > 65535 || Mb < M) return R4D_NO(RAD_E_SHAPE);
+    if (r4d_numel(idx) < M * R || r4d_numel(val) < M * R) return R4D_NO(RAD_E_SHAPE);
+    if (pairs) {
+        if (pairs->dtype != RAD_F32 || !r4d_contig(pairs)) return R4D_NO(RAD_E_STRIDE);
+        if (r4d_numel(pairs) < M * R * 2) return R4D_NO(RAD_E_SHAPE);
+    }
+    if (!r4d_aligned(x->data, 16) || !r4d_aligned(w->data, 16) || (x_ld & 7))
+        return R4D_NO(RAD_E_ALIGN);
+
+    if (n_vocab < 1 || n_vocab > INT_MAX || off < 0 || off > INT_MAX - n_vocab)
+        return R4D_NO(RAD_E_SHAPE);
+    const int ch_w = lg_k128_sat_chunk(n_vocab);
+    if (!ch_w) return R4D_NO(RAD_E_SHAPE);
+    const uint32_t nch = (uint32_t)((n_vocab + ch_w - 1) / ch_w);
+    if ((long long)nch * R > INT_MAX || (long long)M * nch > 0x7fffffffLL)
+        return R4D_NO(RAD_E_SHAPE);
+    const int64_t need = M * (int64_t)nch * R * (int64_t)sizeof(unsigned long long);
+    if (!a->scratch || a->scratch_bytes < need) return R4D_NO(RAD_E_SCRATCH);
+
+    const bool chain = r4d_geti_or(a, "chain", 0) != 0 && M <= 64;
+    const bool sc_f32 = sc->dtype == RAD_F32;
+    const dim3 g1((unsigned)((long long)M * nch));
+    const int rc1 = sc_f32
+        ? (chain ? R4D_EMIT(s, (logits_gemm_k128_scale_add_topk_s1_kernel<true, r4dchain>),
+                            g1, dim3(kThreads), 0,
+                            (const uint16_t*)x->data, (const uint16_t*)w->data, sc->data,
+                            (const float*)base->data, (unsigned long long*)a->scratch,
+                            (uint32_t)M, (uint32_t)n_vocab, (uint32_t)x_ld, (uint32_t)b_ld,
+                            (int)R, nch, (uint32_t)ch_w)
+                 : R4D_EMIT(s, (logits_gemm_k128_scale_add_topk_s1_kernel<true, R4dUnchained>),
+                            g1, dim3(kThreads), 0,
+                            (const uint16_t*)x->data, (const uint16_t*)w->data, sc->data,
+                            (const float*)base->data, (unsigned long long*)a->scratch,
+                            (uint32_t)M, (uint32_t)n_vocab, (uint32_t)x_ld, (uint32_t)b_ld,
+                            (int)R, nch, (uint32_t)ch_w))
+        : (chain ? R4D_EMIT(s, (logits_gemm_k128_scale_add_topk_s1_kernel<false, r4dchain>),
+                            g1, dim3(kThreads), 0,
+                            (const uint16_t*)x->data, (const uint16_t*)w->data, sc->data,
+                            (const float*)base->data, (unsigned long long*)a->scratch,
+                            (uint32_t)M, (uint32_t)n_vocab, (uint32_t)x_ld, (uint32_t)b_ld,
+                            (int)R, nch, (uint32_t)ch_w)
+                 : R4D_EMIT(s, (logits_gemm_k128_scale_add_topk_s1_kernel<false, R4dUnchained>),
+                            g1, dim3(kThreads), 0,
+                            (const uint16_t*)x->data, (const uint16_t*)w->data, sc->data,
+                            (const float*)base->data, (unsigned long long*)a->scratch,
+                            (uint32_t)M, (uint32_t)n_vocab, (uint32_t)x_ld, (uint32_t)b_ld,
+                            (int)R, nch, (uint32_t)ch_w));
+    if (rc1 != RAD_OK) return rc1;
+    return R4D_EMIT(s, chain ? logits_gemm_k128_scale_add_topk_s2_kernel<r4dchain>
+                             : logits_gemm_k128_scale_add_topk_s2_kernel<R4dUnchained>,
+                    dim3((uint32_t)M), dim3(kLgSatWave), 0,
+                    (const unsigned long long*)a->scratch,
+                    (float*)val->data, (int*)idx->data,
+                    (float*)(pairs ? pairs->data : nullptr),
+                    (int)off, (int)R, (int)(nch * (uint32_t)R));
 }

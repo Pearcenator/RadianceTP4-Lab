@@ -398,7 +398,7 @@ struct Dfly {
          * (mla_row_norm_rope_store), and the residual add with the norm after it (add_rmsnorm). */
         rad_op op_attn_norm_q = 0, op_qa_norm_q = 0, op_ffn_norm_q = 0, op_row_q = 0,
                op_expand_q = 0, op_gated = 0, op_final_add = 0;
-        /* fused exact AR + residual add + next rmsnorm_had_quant_i8g (world == 2). */
+        /* fused exact AR + residual add + next rmsnorm_had_quant_i8g (world == 2 or 4). */
         rad_op op_ar_ffn_norm_q = 0, op_ar_next_norm_q = 0;
         bool ra = false;   /* whether q_a writes `qa_raw` (the fused q residual norm reads it) */
         rad_op op_tap_tab = 0;
@@ -409,9 +409,9 @@ struct Dfly {
     struct Step {
         rad_buf rowk = 0;   /* the chain's one row-index plane (Dfly::rowk); round k fills rows k */
         rad_op op_rowk = 0, op_pe = 0, op_en = 0,
-               op_silu = 0, op_add = 0, op_head = 0, op_lcast = 0, op_topk = 0,
+               op_silu = 0, op_silu_split = 0, op_add = 0, op_head = 0, op_lcast = 0, op_topk = 0,
                op_ctopk = 0, op_tok = 0, op_prev = 0, op_gcp = 0, op_ucp = 0;
-        rad_op op_lc_down = 0, op_lc_scale = 0, op_lc_out = 0, op_lc_add = 0;
+        rad_op op_lc_down = 0, op_lc_scale = 0, op_lc_out = 0, op_lc_add = 0, op_lc_fused = 0;
         rad_op op_rowk_lo = 0;   /* rowk at the short block's stride (rounds < block_lo - 1) */
         rad_op op_couple = 0;
         rad_op op_gather = 0, op_merge = 0;   /* TP: the vocabulary shards' merge; 0 at one rank */
@@ -624,22 +624,29 @@ struct Dfly {
          * output as a column half of one [S, 2*CW] buffer is strided once two sequences draft, and
          * libr4d's GEMMs refuse a strided output (the copies are exact, so the bytes are unchanged).
          * At TP each holds this rank's width: the gate's and the up's rows and the down's input. */
+        const bool want_silu_split = rad_op_declared(b, "silu_mul_split");
+        const bool want_lc_fused = logit_correction && !taps_on() && lc_rank == 128 && R <= 8 &&
+                                   rad_op_declared(b, "logits_gemm_k128_scale_add_topk");
         const int64_t CW = logit_correction ? lc_inter_w : Ew;
         cg = bf("chain_gate", { S, CW });
         cup = bf("chain_up", { S, CW });
-        cgu = bf("chain_gate_up", { S, 2 * CW });
+        if (!want_silu_split) cgu = bf("chain_gate_up", { S, 2 * CW });
         cff = bf("chain_act", { S, CW });
         if (logit_correction) {
             lc_low = bf("lc_low", { S, lc_rank });
-            lc_scaled = bf("lc_scaled", { S, lc_rank });
             base_logits = decl_b(b, nm.f("dfly.base_logits"), RAD_F32, { depth * S, Vr });
-            lc_logits = decl_b(b, nm.f("dfly.lc_logits"), RAD_F32, { S, Vr });
+            if (!want_lc_fused) {
+                lc_scaled = bf("lc_scaled", { S, lc_rank });
+                lc_logits = decl_b(b, nm.f("dfly.lc_logits"), RAD_F32, { S, Vr });
+            }
         } else {
             cd = bf("chain_delta", { S, E });
             zc = bf("corrected", { S, E });
         }
-        logits = decl_b(b, nm.f("dfly.logits"), RAD_F32, { S, Vr });
-        lbf = bf("logits_bf16", { S, Vr });
+        if (!want_lc_fused) {
+            logits = decl_b(b, nm.f("dfly.logits"), RAD_F32, { S, Vr });
+            lbf = bf("logits_bf16", { S, Vr });
+        }
         cidx = i32("cand_idx", { S, R });
         /* f32: row_topk's and row_topk_merge's `val` is f32 by the op's contract (docs/OPS.md,
          * libref's shape hook), whatever the logits' dtype; libr4d's kernels write f32 there. A bf16
@@ -664,10 +671,12 @@ struct Dfly {
         if (!tokens || !x || !xn || !y || !ffgu || !ffo || !qa || !q || !q_nope ||
             !q_rope || !row || !q_lat || !lat || !ao || !gt || !ag || !o || !z || !row0 ||
             (fuse012 && (!row_s || !fu_g)) || !ea ||
-            !th || !cat || !fu || !rowk || !zk || !pe || !ccat || !cg || !cup || !cgu || !cff ||
-            (logit_correction ? (!lc_low || !lc_scaled || !base_logits || !lc_logits)
+            !th || !cat || !fu || !rowk || !zk || !pe || !ccat || !cg || !cup ||
+            (!want_silu_split && !cgu) || !cff ||
+            (logit_correction ? (!lc_low || !base_logits ||
+                                 (!want_lc_fused && (!lc_scaled || !lc_logits)))
                               : (!cd || !zc)) ||
-            !logits || !lbf || !cidx || !cval || !prev)
+            (!want_lc_fused && (!logits || !lbf)) || !cidx || !cval || !prev)
             return RAD_E_INVAL;
         for (int64_t i = 0; i < layers; ++i) {
             Layer& d = lay[(size_t)i];
@@ -907,9 +916,9 @@ struct Dfly {
                        RAD_STR("kv_dtype", "bf16") },
                      {}, { row }, {});
             /* The row's front in one launch (mla_row_norm_rope_store): the latent norm, the key's
-             * rotary and the store, byte-identical to the three. It is not the streamed store's,
-             * nor the debug taps' (t_row reads the row between the norm and the store), nor the
-             * late store's. */
+             * rotary and the store, byte-identical to the three for both bf16 and WHT128 i8 KV.
+             * It is not the streamed store's, nor the debug taps' (t_row reads the row between the
+             * norm and the store), nor the late store's. */
             if (!taps_on() && rad_op_declared(b, "mla_row_norm_rope_store")) {
                 d.op_row_q = (sec && *sec)
                     ? mk_opt(b, "mla_row_norm_rope_store",
@@ -917,13 +926,15 @@ struct Dfly {
                                RAD_F64("eps", dfly_eps), RAD_F64("theta", s.theta_sparse),
                                RAD_F64("scale", 1.0), RAD_STR("mode", "imrope_gptj"),
                                RAD_STR("sections", sec), RAD_INT("block_size", s.ix_pool),
-                               RAD_STR("dtype", "bf16") },
+                               RAD_STR("dtype", "bf16"),
+                               RAD_STR("kv_dtype", s.kv_i8 ? "i8" : "bf16") },
                              { d.kv_norm }, { row }, { row })
                     : mk_opt(b, "mla_row_norm_rope_store",
                              { RAD_RANGE("M", 1, Md), RAD_INT("latent", L), RAD_INT("rope_dim", RO),
                                RAD_F64("eps", dfly_eps), RAD_F64("theta", s.theta_sparse),
                                RAD_F64("scale", 1.0), RAD_STR("mode", "gptj"),
-                               RAD_INT("block_size", s.ix_pool), RAD_STR("dtype", "bf16") },
+                               RAD_INT("block_size", s.ix_pool), RAD_STR("dtype", "bf16"),
+                               RAD_STR("kv_dtype", s.kv_i8 ? "i8" : "bf16") },
                              { d.kv_norm }, { row }, { row });
             }
             if (rad_op_declared(b, "kv_store_streamed"))
@@ -1011,8 +1022,9 @@ struct Dfly {
                 d.p_gu.lin.g8 == RAD_SCALE_GROUP && E % d.p_gu.lin.g8 == 0)
                 d.op_ffn_norm_q = decl_norm_codes(b, Md, E, dfly_eps, d.ffn_norm, x, xn,
                                                   d.p_gu.lin.q8, d.p_gu.lin.s8, d.p_gu.lin.g8);
-            if (!d.post && s.world == 2 && !taps_on() && calib_dir() == nullptr &&
-                d.op_ffn_norm_q && rad_op_declared(b, "ar_rmsnorm_had_quant_i8g")) {
+            if (!d.post && (s.world == 2 || s.world == 4) && E <= 28672 && !taps_on() &&
+                calib_dir() == nullptr && d.op_ffn_norm_q &&
+                rad_op_declared(b, "ar_rmsnorm_had_quant_i8g")) {
                 d.op_ar_ffn_norm_q = mk_opt(b, "ar_rmsnorm_had_quant_i8g",
                                             { RAD_RANGE("M", 1, Md), RAD_INT("n", E),
                                               RAD_F64("eps", dfly_eps), RAD_INT("group", d.p_gu.lin.g8),
@@ -1090,7 +1102,7 @@ struct Dfly {
         HY4_NEED(op_final || op_final_add, "rmsnorm");
         RAD_ARCH_TRY(t_final.declare(b, nm, Md, "dfly.final", -1, RAD_BF16, E, z));
 
-        if (s.world == 2 && !taps_on() && calib_dir() == nullptr &&
+        if ((s.world == 2 || s.world == 4) && E <= 28672 && !taps_on() && calib_dir() == nullptr &&
             rad_op_declared(b, "ar_rmsnorm_had_quant_i8g")) {
             for (int64_t i = 0; i + 1 < layers; ++i) {
                 Layer& d = lay[(size_t)i];
@@ -1158,23 +1170,65 @@ struct Dfly {
                                 RAD_INT("n_vocab", s.n_vocab), RAD_STR("dtype", "bf16") },
                               { token }, { prev }, { pe });
             st.op_en = decl_rmsnorm(b, S, E, dfly_eps, c_enorm, pe, ccat);
-            st.op_gcp = decl_copy(b, S, CW, RAD_BF16, cg, cgu);
-            st.op_ucp = decl_copy(b, S, CW, RAD_BF16, cup, cgu);
-            st.op_silu = mk(b, "silu_mul", { RAD_RANGE("M", 1, S), RAD_INT("n", CW), RAD_STR("dtype", "bf16") },
-                            {}, { cgu }, { cff });
+            if (want_silu_split)
+                st.op_silu_split = mk_opt(b, "silu_mul_split",
+                                          { RAD_RANGE("M", 1, S), RAD_INT("n", CW),
+                                            RAD_STR("dtype", "bf16") },
+                                          {}, { cg, cup }, { cff });
+            if (!st.op_silu_split) {
+                if (!cgu) {
+                    cgu = bf("chain_gate_up", { S, 2 * CW });
+                    if (!cgu) return RAD_E_INVAL;
+                }
+                st.op_gcp = decl_copy(b, S, CW, RAD_BF16, cg, cgu);
+                st.op_ucp = decl_copy(b, S, CW, RAD_BF16, cup, cgu);
+                st.op_silu = mk(b, "silu_mul", { RAD_RANGE("M", 1, S), RAD_INT("n", CW), RAD_STR("dtype", "bf16") },
+                                {}, { cgu }, { cff });
+            }
             if (logit_correction) {
                 st.op_lc_down = gemm(S, lc_rank, CW, lc_down, cff, lc_low);
-                st.op_lc_scale = mk(b, "mul_weight",
-                                    { RAD_RANGE("M", 1, S), RAD_INT("n", lc_rank),
-                                      RAD_INT("scalar", 1), RAD_STR("dtype", "bf16") },
-                                    { lc_slot_scale }, { lc_low }, { lc_scaled });
-                st.op_lc_out = mk(b, "logits_gemm",
-                                  { RAD_RANGE("M", 1, S), RAD_INT("n_vocab", Vr),
-                                    RAD_INT("n_embd", lc_rank), RAD_STR("dtype", "bf16") },
-                                  { lc_out }, { lc_scaled }, { lc_logits });
-                st.op_lc_add = mk(b, "add",
-                                  { RAD_RANGE("M", 1, S), RAD_INT("n", Vr), RAD_STR("dtype", "f32") },
-                                  {}, { base_logits, lc_logits }, { logits });
+                if (want_lc_fused) {
+                    if (s.world > 1)
+                        st.op_lc_fused = mk_opt(b, "logits_gemm_k128_scale_add_topk",
+                                                { RAD_RANGE("M", 1, S), RAD_INT("n_vocab", Vr),
+                                                  RAD_INT("n_embd", lc_rank), RAD_INT("R", R),
+                                                  RAD_INT("vocab_off", g.vocab_off),
+                                                  RAD_STR("dtype", "bf16") },
+                                                { lc_out, lc_slot_scale }, { lc_low, base_logits },
+                                                { cidx, cval, pairs });
+                    else
+                        st.op_lc_fused = mk_opt(b, "logits_gemm_k128_scale_add_topk",
+                                                { RAD_RANGE("M", 1, S), RAD_INT("n_vocab", Vr),
+                                                  RAD_INT("n_embd", lc_rank), RAD_INT("R", R),
+                                                  RAD_STR("dtype", "bf16") },
+                                                { lc_out, lc_slot_scale }, { lc_low, base_logits },
+                                                { cidx, cval });
+                }
+                if (!st.op_lc_fused) {
+                    if (!lc_scaled) {
+                        lc_scaled = bf("lc_scaled", { S, lc_rank });
+                        if (!lc_scaled) return RAD_E_INVAL;
+                    }
+                    if (!lc_logits) {
+                        lc_logits = decl_b(b, nm.f("dfly.lc_logits"), RAD_F32, { S, Vr });
+                        if (!lc_logits) return RAD_E_INVAL;
+                    }
+                    if (!logits) {
+                        logits = decl_b(b, nm.f("dfly.logits"), RAD_F32, { S, Vr });
+                        if (!logits) return RAD_E_INVAL;
+                    }
+                    st.op_lc_scale = mk(b, "mul_weight",
+                                        { RAD_RANGE("M", 1, S), RAD_INT("n", lc_rank),
+                                          RAD_INT("scalar", 1), RAD_STR("dtype", "bf16") },
+                                        { lc_slot_scale }, { lc_low }, { lc_scaled });
+                    st.op_lc_out = mk(b, "logits_gemm",
+                                      { RAD_RANGE("M", 1, S), RAD_INT("n_vocab", Vr),
+                                        RAD_INT("n_embd", lc_rank), RAD_STR("dtype", "bf16") },
+                                      { lc_out }, { lc_scaled }, { lc_logits });
+                    st.op_lc_add = mk(b, "add",
+                                      { RAD_RANGE("M", 1, S), RAD_INT("n", Vr), RAD_STR("dtype", "f32") },
+                                      {}, { base_logits, lc_logits }, { logits });
+                }
             } else {
                 st.op_add = add(S, zk, cd, zc);
                 RAD_ARCH_TRY(st.t_corr.declare(b, nm, S, "dfly.corrected", ki, RAD_BF16, E, zc));
@@ -1183,34 +1237,40 @@ struct Dfly {
                                   RAD_STR("dtype", "bf16") },
                                 { head }, { zc }, { logits });
             }
-            RAD_ARCH_TRY(st.t_logits.declare(b, nm, S, "dfly.logits", ki, RAD_F32, Vr, logits));
-            if (rad_op_declared(b, "cast_row_topk")) {
-                if (s.world > 1)
-                    st.op_ctopk = mk_opt(b, "cast_row_topk",
-                                         { RAD_RANGE("M", 1, S), RAD_INT("N", Vr), RAD_INT("R", R),
-                                           RAD_INT("vocab_off", g.vocab_off), RAD_STR("dtype", "f32") },
-                                         {}, { logits }, { cidx, cval, pairs });
-                else
-                    st.op_ctopk = mk_opt(b, "cast_row_topk",
-                                         { RAD_RANGE("M", 1, S), RAD_INT("N", Vr), RAD_INT("R", R),
-                                           RAD_STR("dtype", "f32") },
-                                         {}, { logits }, { cidx, cval });
-            }
-            if (!st.op_ctopk) {
-                st.op_lcast = mk(b, "cast",
-                                 { RAD_RANGE("M", 1, S), RAD_INT("n", Vr), RAD_STR("from", "f32"),
-                                   RAD_STR("to", "bf16") },
-                                 {}, { logits }, { lbf });
-                if (s.world > 1)
-                    st.op_topk = mk(b, "row_topk",
-                                    { RAD_RANGE("M", 1, S), RAD_INT("N", Vr), RAD_INT("R", R),
-                                      RAD_INT("vocab_off", g.vocab_off), RAD_STR("dtype", "bf16") },
-                                    {}, { lbf }, { cidx, cval, pairs });
-                else
-                    st.op_topk = mk(b, "row_topk",
-                                    { RAD_RANGE("M", 1, S), RAD_INT("N", Vr), RAD_INT("R", R),
-                                      RAD_STR("dtype", "bf16") },
-                                    {}, { lbf }, { cidx, cval });
+            if (!st.op_lc_fused) {
+                RAD_ARCH_TRY(st.t_logits.declare(b, nm, S, "dfly.logits", ki, RAD_F32, Vr, logits));
+                if (rad_op_declared(b, "cast_row_topk")) {
+                    if (s.world > 1)
+                        st.op_ctopk = mk_opt(b, "cast_row_topk",
+                                             { RAD_RANGE("M", 1, S), RAD_INT("N", Vr), RAD_INT("R", R),
+                                               RAD_INT("vocab_off", g.vocab_off), RAD_STR("dtype", "f32") },
+                                             {}, { logits }, { cidx, cval, pairs });
+                    else
+                        st.op_ctopk = mk_opt(b, "cast_row_topk",
+                                             { RAD_RANGE("M", 1, S), RAD_INT("N", Vr), RAD_INT("R", R),
+                                               RAD_STR("dtype", "f32") },
+                                             {}, { logits }, { cidx, cval });
+                }
+                if (!st.op_ctopk) {
+                    if (!lbf) {
+                        lbf = bf("logits_bf16", { S, Vr });
+                        if (!lbf) return RAD_E_INVAL;
+                    }
+                    st.op_lcast = mk(b, "cast",
+                                     { RAD_RANGE("M", 1, S), RAD_INT("n", Vr), RAD_STR("from", "f32"),
+                                       RAD_STR("to", "bf16") },
+                                     {}, { logits }, { lbf });
+                    if (s.world > 1)
+                        st.op_topk = mk(b, "row_topk",
+                                        { RAD_RANGE("M", 1, S), RAD_INT("N", Vr), RAD_INT("R", R),
+                                          RAD_INT("vocab_off", g.vocab_off), RAD_STR("dtype", "bf16") },
+                                        {}, { lbf }, { cidx, cval, pairs });
+                    else
+                        st.op_topk = mk(b, "row_topk",
+                                        { RAD_RANGE("M", 1, S), RAD_INT("N", Vr), RAD_INT("R", R),
+                                          RAD_STR("dtype", "bf16") },
+                                        {}, { lbf }, { cidx, cval });
+                }
             }
             if (s.world > 1) {
                 /* Row-interleaved, so a row's pairs from every rank are adjacent, as
@@ -1252,18 +1312,21 @@ struct Dfly {
             HY4_NEED(k == 0 || st.op_pe, "embed_lookup");
             HY4_NEED(st.op_en, "rmsnorm");
             if (logit_correction) {
-                HY4_NEED(c_g.ok() && c_u.ok() && st.op_lc_down && st.op_silu,
+                HY4_NEED(c_g.ok() && c_u.ok() && st.op_lc_down && (st.op_silu_split || st.op_silu),
                          "gemm_nt / silu_mul");
-                HY4_NEED(st.op_lc_scale, "mul_weight (lc_slot_scale)");
-                HY4_NEED(st.op_lc_out, "logits_gemm (lc_out)");
-                HY4_NEED(st.op_lc_add, "add (f32)");
+                HY4_NEED(st.op_lc_fused || st.op_lc_scale, "mul_weight (lc_slot_scale)");
+                HY4_NEED(st.op_lc_fused || st.op_lc_out, "logits_gemm (lc_out)");
+                HY4_NEED(st.op_lc_fused || st.op_lc_add, "add (f32)");
             } else {
-                HY4_NEED(c_g.ok() && c_u.ok() && c_d.ok() && st.op_add && st.op_silu,
+                HY4_NEED(c_g.ok() && c_u.ok() && c_d.ok() && st.op_add &&
+                             (st.op_silu_split || st.op_silu),
                          "gemm_nt / silu_mul / add");
                 HY4_NEED(st.op_head, "logits_gemm");
             }
-            HY4_NEED((coupled || (st.op_tok && st.op_prev)) && st.op_gcp && st.op_ucp, "cast");
-            HY4_NEED(st.op_ctopk || (st.op_lcast && st.op_topk), "cast and row_topk (bf16)");
+            HY4_NEED((coupled || (st.op_tok && st.op_prev)) &&
+                         (st.op_silu_split || (st.op_gcp && st.op_ucp)), "cast");
+            HY4_NEED(st.op_lc_fused || st.op_ctopk || (st.op_lcast && st.op_topk),
+                     "cast and row_topk (bf16)");
         }
         RAD_ARCH_TRY(t_tokens.declare(b, nm, S, "dfly.tokens", -1, RAD_I32, depth, tokens));
         if (taps_on()) {
@@ -1583,18 +1646,30 @@ struct Dfly {
             RAD_ISSUE_N(c, st.op_en, n, brows(pe, n), RAD_W(c_enorm), bcol_at(ccat, r0, 2 * E, E, E, n));
             corr(c_g, r0, cg, false);
             corr(c_u, r0, cup, up_fed);
-            RAD_ISSUE_N(c, st.op_gcp, n, brows(cg, n), bcol(cgu, 0, CW, n));
-            RAD_ISSUE_N(c, st.op_ucp, n, brows(cup, n), bcol(cgu, CW, CW, n));
-            RAD_ISSUE_N(c, st.op_silu, n, brows(cgu, n), brows(cff, n));
+            if (st.op_silu_split) {
+                RAD_ISSUE_N(c, st.op_silu_split, n, brows(cg, n), brows(cup, n), brows(cff, n));
+            } else {
+                RAD_ISSUE_N(c, st.op_gcp, n, brows(cg, n), bcol(cgu, 0, CW, n));
+                RAD_ISSUE_N(c, st.op_ucp, n, brows(cup, n), bcol(cgu, CW, CW, n));
+                RAD_ISSUE_N(c, st.op_silu, n, brows(cgu, n), brows(cff, n));
+            }
             if (logit_correction) {
                 RAD_ISSUE_N(c, st.op_lc_down, n, brows(cff, n), RAD_W(lc_down), brows(lc_low, n));
                 issue_all_reduce(c, op_ar_c, lc_low, n, lc_rank);
-                RAD_ISSUE_N(c, st.op_lc_scale, n, brows(lc_low, n), wslice1(lc_slot_scale, k),
-                            brows(lc_scaled, n));
-                RAD_ISSUE_N(c, st.op_lc_out, n, brows(lc_scaled, n), RAD_W(lc_out),
-                            brows(lc_logits, n));
-                RAD_ISSUE_N(c, st.op_lc_add, n, brow_slice(base_logits, r0, n, g.n_vocab),
-                            brows(lc_logits, n), brows(logits, n));
+                if (st.op_lc_fused) {
+                    RAD_ISSUE_N(c, st.op_lc_fused, n,
+                                brows(lc_low, n), RAD_W(lc_out), wslice1(lc_slot_scale, k),
+                                brow_slice(base_logits, r0, n, g.n_vocab),
+                                brows(cidx, n), brows(cval, n),
+                                st.op_merge ? brows(pairs, n) : RAD_NONE);
+                } else {
+                    RAD_ISSUE_N(c, st.op_lc_scale, n, brows(lc_low, n), wslice1(lc_slot_scale, k),
+                                brows(lc_scaled, n));
+                    RAD_ISSUE_N(c, st.op_lc_out, n, brows(lc_scaled, n), RAD_W(lc_out),
+                                brows(lc_logits, n));
+                    RAD_ISSUE_N(c, st.op_lc_add, n, brow_slice(base_logits, r0, n, g.n_vocab),
+                                brows(lc_logits, n), brows(logits, n));
+                }
             } else {
                 run(c, c_d, cff, cd, n, false);
                 issue_all_reduce(c, op_ar_c, cd, n, E);
@@ -1602,18 +1677,25 @@ struct Dfly {
                 st.t_corr.step(c, brows(zc, n), n);
                 RAD_ISSUE_N(c, st.op_head, n, brows(zc, n), RAD_W(head), brows(logits, n));
             }
-            st.t_logits.step(c, brows(logits, n), n);
-            if (!st.op_ctopk) RAD_ISSUE_N(c, st.op_lcast, n, brows(logits, n), brows(lbf, n));
-            /* cast_row_topk reads the f32 logits where row_topk reads their bf16 copy */
-            const rad_op topk = st.op_ctopk ? st.op_ctopk : st.op_topk;
-            const rad_buf tin = st.op_ctopk ? logits : lbf;
-            if (st.op_merge) {
-                RAD_ISSUE_N(c, topk, n, brows(tin, n), brows(cidx, n), brows(cval, n),
-                            brows(pairs, n));
-                RAD_ISSUE(c, st.op_gather, RAD_B(pairs), RAD_B(gath));
-                RAD_ISSUE_N(c, st.op_merge, n, brows(gath, n), brows(cidx, n), brows(cval, n));
+            if (st.op_lc_fused) {
+                if (st.op_merge) {
+                    RAD_ISSUE(c, st.op_gather, RAD_B(pairs), RAD_B(gath));
+                    RAD_ISSUE_N(c, st.op_merge, n, brows(gath, n), brows(cidx, n), brows(cval, n));
+                }
             } else {
-                RAD_ISSUE_N(c, topk, n, brows(tin, n), brows(cidx, n), brows(cval, n), RAD_NONE);
+                st.t_logits.step(c, brows(logits, n), n);
+                if (!st.op_ctopk) RAD_ISSUE_N(c, st.op_lcast, n, brows(logits, n), brows(lbf, n));
+                /* cast_row_topk reads the f32 logits where row_topk reads their bf16 copy */
+                const rad_op topk = st.op_ctopk ? st.op_ctopk : st.op_topk;
+                const rad_buf tin = st.op_ctopk ? logits : lbf;
+                if (st.op_merge) {
+                    RAD_ISSUE_N(c, topk, n, brows(tin, n), brows(cidx, n), brows(cval, n),
+                                brows(pairs, n));
+                    RAD_ISSUE(c, st.op_gather, RAD_B(pairs), RAD_B(gath));
+                    RAD_ISSUE_N(c, st.op_merge, n, brows(gath, n), brows(cidx, n), brows(cval, n));
+                } else {
+                    RAD_ISSUE_N(c, topk, n, brows(tin, n), brows(cidx, n), brows(cval, n), RAD_NONE);
+                }
             }
             st.t_idx.step(c, brows(cidx, n), n);
             st.t_val.step(c, brows(cval, n), n);
