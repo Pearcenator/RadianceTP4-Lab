@@ -798,6 +798,403 @@ __device__ __forceinline__ void merge_sink_body(const float* scratch, const floa
     o[3] = f32_to_bf16(value.w * inv);
 }
 
+/* Wave-group tiled sliding/paged MLA prefill (BQ=4 query rows x 16 heads per 512-thread workgroup).
+ * Repurposes HG=4 wave-groups so group = wave >> 2 owns query row r = r0 + group while all four
+ * groups share the single staged key tile keys[16 * kPitch] in LDS (KB=1, ~36 KiB LDS total).
+ * Uses a 1D flattened grid (n_rtiles * n_htiles) to avoid blockIdx.y (TTMP7) on gfx12.
+ * Active rows sharing one sequence share span_pages and walk [min_lo, max_hi) with per-group
+ * visibility masks; tiles crossing a sequence boundary fall back to cooperative bq=1 per group. */
+template <bool WIDE, bool KV8>
+__device__ __forceinline__ void mla_sink_bq4_body(
+    const uint16_t* q, const uint16_t* qrot, const uint16_t* kv, const int* bt,
+    const float* sinks, uint16_t* out, SinkMeta m, int r0, int htile,
+    const int* grp_lo, const int* grp_hi, const int* grp_trow,
+    int same_seq, int min_lo, int max_hi, int first_block_shared, int spanned_shared,
+    int* span_pages) {
+    constexpr int HG = 4;
+    constexpr int NT = HG * 128;
+    constexpr int kCodePieces = D / 16;
+    constexpr int kRowPieces = KV8 ? (D + RD * 2) / 16 : W / 8;
+    static_assert(!KV8 || (D % r4d_row_i8::kBlock == 0 && (RD * 2) % 16 == 0 &&
+                           r4d_row_i8::rope_offset(D) % 16 == 0 &&
+                           r4d_row_i8::row_elems((D + RD) / 2, RD) ==
+                               r4d_row_i8::rope_offset(D) + RD * 2),
+                  "int8 row layout must pack cleanly into 16-byte code and rope pieces");
+    constexpr int kChunkPieces = 16 * kRowPieces;
+    constexpr int LOADS = (kChunkPieces + NT - 1) / NT;
+    static_assert(LOADS <= 32, "staged mask bits");
+    __shared__ __align__(16) uint16_t keys[16 * kPitch];
+    __shared__ __align__(16) float row_scale[2][KV8 ? 16 : 1][4];
+    __shared__ __align__(32) float partial[HG * 4][32 * 8];
+    __shared__ int visible[2][16];
+    __shared__ long rows_at[2][16];
+    static_assert(sizeof(keys) + sizeof(row_scale) + sizeof(partial) + sizeof(visible) +
+                      sizeof(rows_at) + kSpanPages * sizeof(int) + 18 * sizeof(int) <= 65536,
+                  "BQ4 LDS must fit gfx1201 64 KiB per workgroup");
+
+    const int tid = threadIdx.x, lane = tid & 31, wave = tid >> 5, quarter = wave & 3,
+              group = wave >> 2;
+    const int r = r0 + group;
+    const bool row_live = r < m.rows;
+    const int head = htile * 16 + (lane & 15);
+    const bool mine = row_live && head < m.heads;
+
+    v8bf query[9];
+    {
+        const uint16_t* qp =
+            q + (long)(mine ? r : 0) * m.qr + (long)(mine ? head : 0) * m.qh +
+            quarter * 128 + 4 * (lane >> 4);
+        const uint16_t* rp =
+            qrot + (long)(mine ? r : 0) * m.rr + (long)(mine ? head : 0) * m.rh +
+            quarter * 16 + 4 * (lane >> 4);
+#pragma unroll
+        for (int s = 0; s < 9; ++s) {
+            const uint16_t* src = s < 8 ? qp + s * 16 : rp;
+            union {
+                uint16_t h[8];
+                v8bf f;
+            } u;
+#pragma unroll
+            for (int e = 0; e < 4; ++e) {
+                u.h[e] = mine ? src[e] : (uint16_t)0;
+                u.h[4 + e] = mine ? src[8 + e] : (uint16_t)0;
+            }
+            query[s] = u.f;
+        }
+    }
+    if (m.rope && row_live) {
+        const int sec[3] = { m.s0, m.s1, m.s2 };
+        const uint32_t i0 = (uint32_t)(quarter * 16 + 4 * (lane >> 4)) >> 1;
+        const uint32_t at = (uint32_t)r;
+        union {
+            uint16_t h[8];
+            v8bf f;
+        } u;
+        u.f = query[8];
+#pragma unroll
+        for (int e = 0; e < 4; ++e) {
+            float cc, sn;
+            rope_turn(m.pos, at, i0 + (uint32_t)(e < 2 ? e : e + 2), RD, RD / 2, m.theta,
+                      m.rscale, m.mode, sec, m.n_sec, (uint32_t)m.plane, RadYarn{}, RadLlama3{},
+                      &cc, &sn);
+            const float x0 = bf16_to_f32(u.h[2 * e]), x1 = bf16_to_f32(u.h[2 * e + 1]);
+            u.h[2 * e] = f32_to_bf16(x0 * cc - x1 * sn);
+            u.h[2 * e + 1] = f32_to_bf16(x0 * sn + x1 * cc);
+        }
+        query[8] = u.f;
+    }
+
+    const int my_lo = grp_lo[group];
+    const int my_hi = grp_hi[group];
+    uint4 staged[LOADS];
+    unsigned staged_ok = 0;
+
+    auto token_at = [&](int token, int begin, int end, const int* table, int first_block,
+                        bool spanned) -> long {
+        if (token < begin || token >= end) return -1;
+        const int block = token >> m.bs_shift;
+        const int page = spanned ? span_pages[block - first_block] : table[(long)block * m.bc];
+        return page >= 0 && page < m.pages
+                   ? (long)page * m.kp + (long)(token & (m.bs - 1)) * m.kt
+                   : -1;
+    };
+    auto load_scale = [&](long row) -> float4 {
+        float4 s = make_float4(0, 0, 0, 0);
+        if (row >= 0)
+            s = *(const float4*)((const uint8_t*)kv + row + r4d_row_i8::scales_offset(D));
+        return s;
+    };
+    auto row_load_scale = [&](int slot, int token, long row) {
+        if constexpr (KV8) *(float4*)row_scale[slot][token] = load_scale(row);
+    };
+    auto fetch = [&](int slot) {
+#pragma unroll
+        for (int j = 0; j < LOADS; ++j) {
+            const int flat = tid + j * NT;
+            if (LOADS * NT > kChunkPieces && flat >= kChunkPieces) continue;
+            const int piece = flat % kRowPieces;
+            const long row = rows_at[slot][flat / kRowPieces];
+            const bool ok = row >= 0;
+            const long at =
+                !ok ? 0
+                    : KV8 ? row + (piece < kCodePieces
+                                       ? piece * 16
+                                       : r4d_row_i8::rope_offset(D) + (piece - kCodePieces) * 16)
+                          : row + piece * 8;
+            if constexpr (WIDE) {
+                staged[j] = KV8 ? *(const uint4*)((const uint8_t*)kv + at)
+                                : *(const uint4*)(kv + at);
+                if (!ok) staged[j] = make_uint4(0, 0, 0, 0);
+            } else {
+                uint32_t w[4];
+#pragma unroll
+                for (int i = 0; i < 4; ++i)
+                    w[i] = ok ? (uint32_t)kv[at + 2 * i] | (uint32_t)kv[at + 2 * i + 1] << 16 : 0u;
+                staged[j] = make_uint4(w[0], w[1], w[2], w[3]);
+            }
+            staged_ok = ok ? staged_ok | 1u << j : staged_ok & ~(1u << j);
+        }
+    };
+    auto stash = [&](int b) {
+#pragma unroll
+        for (int j = 0; j < LOADS; ++j) {
+            const int flat = tid + j * NT;
+            if (LOADS * NT > kChunkPieces && flat >= kChunkPieces) continue;
+            const int token = flat / kRowPieces, piece = flat % kRowPieces;
+            if constexpr (KV8) {
+                if (piece < kCodePieces) {
+                    uint4 lo, hi;
+                    r4d_row_i8::decode16(staged[j], row_scale[b][token][piece >> 3], lo, hi);
+                    uint16_t* const dst = keys + token * kPitch + piece * 16;
+                    *(uint4*)dst = lo;
+                    *(uint4*)(dst + 8) = hi;
+                } else {
+                    *(uint4*)(keys + token * kPitch + D + (piece - kCodePieces) * 8) = staged[j];
+                }
+            } else {
+                *(uint4*)(keys + token * kPitch + piece * 8) = staged[j];
+            }
+            if (!piece) visible[b][token] = (int)(staged_ok >> j & 1u);
+        }
+    };
+
+    v8f value[8];
+#pragma unroll
+    for (int mt = 0; mt < 8; ++mt) value[mt] = (v8f){ 0 };
+    float run_max = -INFINITY, run_den = 0;
+
+    auto run_range = [&](int begin, int end, const int* table, int first_block, bool spanned,
+                         bool active_group) {
+        if (tid < 32) {
+            const long row = tid < end - begin
+                                 ? token_at(begin + tid, begin, end, table, first_block, spanned)
+                                 : -1;
+            rows_at[tid >> 4][tid & 15] = row;
+            row_load_scale(tid >> 4, tid & 15, row);
+        }
+        __syncthreads();
+        staged_ok = 0;
+        fetch(0);
+        stash(0);
+        __syncthreads();
+        int buf = 0;
+        int start = begin;
+        for (;;) {
+            const bool more = end - start > 16;
+            if (more) fetch(buf ^ 1);
+            long ahead = -1;
+            [[maybe_unused]] float4 ahead_sc = make_float4(0, 0, 0, 0);
+            if (tid < 16 && end - start > 32 && tid < end - (start + 32)) {
+                ahead = token_at(start + 32 + tid, begin, end, table, first_block, spanned);
+                if constexpr (KV8) ahead_sc = load_scale(ahead);
+            }
+            const int vis_lo = my_lo - start, vis_hi = my_hi - start;
+            const bool group_live =
+                active_group && my_lo < my_hi && vis_lo < 16 && vis_hi > 0;
+            v8f dot = { 0 };
+            if (group_live) {
+#pragma unroll
+                for (int s = 0; s < 8; ++s)
+                    dot = mma(frag(keys, kPitch, 0, quarter * 128 + s * 16, lane), query[s], dot);
+                dot = mma(frag(keys, kPitch, 0, D + quarter * 16, lane), query[8], dot);
+                *(v8f*)&partial[wave][lane * 8] = dot;
+            }
+            lds_barrier();
+            if (group_live) {
+                v8f score = quarter == 0 ? dot : *(const v8f*)&partial[group * 4][lane * 8];
+#pragma unroll
+                for (int k = 1; k < 4; ++k)
+                    score += k == quarter ? dot : *(const v8f*)&partial[group * 4 + k][lane * 8];
+                float chunk_max = -INFINITY;
+#pragma unroll
+                for (int e = 0; e < 8; ++e) {
+                    const int tok_off = 8 * (lane >> 4) + e;
+                    const bool vis =
+                        visible[buf][tok_off] && tok_off >= vis_lo && tok_off < vis_hi;
+                    score[e] = vis ? score[e] * m.scale : -INFINITY;
+                    chunk_max = fmaxf(chunk_max, score[e]);
+                }
+                chunk_max = fmaxf(chunk_max, swap16(chunk_max));
+                const float next_max = fmaxf(run_max, chunk_max);
+                const float alpha = isfinite(next_max) ? expf(run_max - next_max) : 1;
+                float p[8], sum = 0;
+#pragma unroll
+                for (int e = 0; e < 8; ++e) {
+                    p[e] = isfinite(score[e]) ? expf(score[e] - next_max) : 0;
+                    sum += p[e];
+                }
+                const float other = swap16(sum);
+                run_den = run_den * alpha + (lane < 16 ? sum + other : other + sum);
+                run_max = next_max;
+                uint32_t phi[4], plo[4];
+#pragma unroll
+                for (int i = 0; i < 4; ++i) {
+                    const uint16_t h0 = f32_to_bf16(p[2 * i]), h1 = f32_to_bf16(p[2 * i + 1]);
+                    phi[i] = (uint32_t)h0 | (uint32_t)h1 << 16;
+                    plo[i] = (uint32_t)f32_to_bf16(p[2 * i] - bf16_to_f32(h0)) |
+                             (uint32_t)f32_to_bf16(p[2 * i + 1] - bf16_to_f32(h1)) << 16;
+                }
+                const bool low = lane < 16;
+                const uint32_t hx0 = r4d_xor_lane_u32<16>(low ? phi[2] : phi[0]),
+                               hx1 = r4d_xor_lane_u32<16>(low ? phi[3] : phi[1]),
+                               lx0 = r4d_xor_lane_u32<16>(low ? plo[2] : plo[0]),
+                               lx1 = r4d_xor_lane_u32<16>(low ? plo[3] : plo[1]);
+                union {
+                    uint32_t w[4];
+                    v8bf f;
+                } ph, pl;
+                ph.w[0] = low ? phi[0] : hx0;
+                ph.w[1] = low ? phi[1] : hx1;
+                ph.w[2] = low ? hx0 : phi[2];
+                ph.w[3] = low ? hx1 : phi[3];
+                pl.w[0] = low ? plo[0] : lx0;
+                pl.w[1] = low ? plo[1] : lx1;
+                pl.w[2] = low ? lx0 : plo[2];
+                pl.w[3] = low ? lx1 : plo[3];
+#pragma unroll
+                for (int mt = 0; mt < 8; ++mt) {
+                    const auto v = fragT(keys, kPitch, quarter * 128 + mt * 16, 0, lane);
+                    value[mt] *= alpha;
+                    value[mt] = mma(v, ph.f, value[mt]);
+                    value[mt] = mma(v, pl.f, value[mt]);
+                }
+            }
+            if (more) {
+                lds_barrier();
+                stash(buf ^ 1);
+            }
+            if (tid < 16) {
+                rows_at[buf][tid] = ahead;
+                if constexpr (KV8) *(float4*)row_scale[buf][tid] = ahead_sc;
+            }
+            lds_barrier();
+            if (!more) break;
+            start += 16;
+            buf ^= 1;
+        }
+    };
+
+    if (same_seq) {
+        if (min_lo < max_hi) {
+            const int* const table = bt + (long)grp_trow[0] * m.bp;
+            run_range(min_lo, max_hi, table, first_block_shared, spanned_shared != 0, row_live);
+        }
+    } else {
+        /* Tile crosses a sequence boundary: run bq=1 sequentially per live group with keys. */
+        for (int g = 0; g < 4; ++g) {
+            const int lo_g = grp_lo[g], hi_g = grp_hi[g], trow_g = grp_trow[g];
+            if (r0 + g >= m.rows || lo_g >= hi_g) continue;
+            const int* const table_g = bt + (long)trow_g * m.bp;
+            const int fb_g = lo_g >> m.bs_shift;
+            const int span_g = ((hi_g - 1) >> m.bs_shift) - fb_g + 1;
+            const bool spanned_g = span_g <= kSpanPages;
+            if (spanned_g) {
+                for (int i = tid; i < span_g; i += NT)
+                    span_pages[i] = table_g[(long)(fb_g + i) * m.bc];
+            }
+            __syncthreads();
+            run_range(lo_g, hi_g, table_g, fb_g, spanned_g, group == g);
+        }
+    }
+
+    if (mine) {
+        const float inv = sink_inv(run_max, run_den, sinks[(long)head * m.ss]);
+        uint16_t* const o = out + (long)r * m.orr + (long)head * m.oh;
+        if (m.rot) {
+            r4d_fwht_tile<8>(value, lane);
+            sink_out_rot(o, value, quarter, inv * r4d_row_i8::kRotScale, lane, true);
+        } else {
+#pragma unroll
+            for (int mt = 0; mt < 8; ++mt)
+#pragma unroll
+                for (int e = 0; e < 8; ++e) {
+                    const int col = quarter * 128 + mt * 16 + 8 * (lane >> 4) + e;
+                    o[col] = f32_to_bf16(value[mt][e] * inv);
+                }
+        }
+    }
+}
+
+template <bool WIDE, bool KV8, class CH>
+__global__ __launch_bounds__(512) void mla_sink_bq4(
+    const uint16_t* q, const uint16_t* qrot, const uint16_t* kv, const int* bt, const int* used,
+    const int* cu, const float* sinks, uint16_t* out, SinkMeta m) {
+    __shared__ int span_pages[kSpanPages];
+    __shared__ int grp_lo[4], grp_hi[4], grp_trow[4];
+    __shared__ int s_same_seq, s_min_lo, s_max_hi, s_first_block, s_span, s_spanned;
+    const int tid = threadIdx.x;
+    const int n_htiles = (m.heads + 15) >> 4;
+    const int bid = (int)blockIdx.x;
+    const int rtile = bid / n_htiles;
+    const int htile = bid - rtile * n_htiles;
+    const int r0 = rtile * 4;
+    if (tid == 0) {
+        const int cap = m.blocks * m.bs;
+        int s = sink_seq(cu, m.seqs, r0);
+        int same = 1, first_trow = -1;
+        int has_any = 0, min_lo = cap, max_hi = 0;
+        for (int g = 0; g < 4; ++g) {
+            const int rr = r0 + g;
+            if (rr >= m.rows) {
+                grp_lo[g] = 0;
+                grp_hi[g] = 0;
+                grp_trow[g] = -1;
+                continue;
+            }
+            while (s + 1 < m.seqs && cu[s + 1] <= rr) ++s;
+            const int qlen = cu[s + 1] - cu[s], i = rr - cu[s];
+            const long p = (long)used[s] - qlen + i + m.row0;
+            const long top = p + 1 < 0 ? 0 : p + 1 < cap ? p + 1 : cap,
+                       bottom = m.window > 0 && p + 1 - m.window > 0 ? p + 1 - m.window : 0;
+            const int hi = (int)top;
+            const int lo = (int)(bottom < top ? bottom : top);
+            grp_lo[g] = lo;
+            grp_hi[g] = hi;
+            grp_trow[g] = s;
+            if (g == 0) first_trow = s;
+            else if (s != first_trow) same = 0;
+            if (lo < hi) {
+                if (!has_any) {
+                    min_lo = lo;
+                    max_hi = hi;
+                    has_any = 1;
+                } else {
+                    if (lo < min_lo) min_lo = lo;
+                    if (hi > max_hi) max_hi = hi;
+                }
+            }
+        }
+        s_same_seq = same;
+        if (same && has_any) {
+            const int fb = min_lo >> m.bs_shift;
+            const int sp = ((max_hi - 1) >> m.bs_shift) - fb + 1;
+            s_min_lo = min_lo;
+            s_max_hi = max_hi;
+            s_first_block = fb;
+            s_span = sp;
+            s_spanned = sp <= kSpanPages ? 1 : 0;
+        } else {
+            s_min_lo = 0;
+            s_max_hi = 0;
+            s_first_block = 0;
+            s_span = 0;
+            s_spanned = 0;
+        }
+    }
+    __syncthreads();
+    if (s_same_seq && s_min_lo < s_max_hi && s_spanned) {
+        const int* const table = bt + (long)grp_trow[0] * m.bp;
+        for (int i = tid; i < s_span; i += 512)
+            span_pages[i] = table[(long)(s_first_block + i) * m.bc];
+    }
+    __syncthreads();
+    if (CH::on) r4d_chain_wait_vec();
+    mla_sink_bq4_body<WIDE, KV8>(q, qrot, kv, bt, sinks, out, m, r0, htile, grp_lo, grp_hi,
+                                 grp_trow, s_same_seq, s_min_lo, s_max_hi, s_first_block,
+                                 s_spanned, span_pages);
+    if (CH::on) r4d_chain_done();
+}
+
 /* CH `r4dchain`: the chained forms (r4d_chain.h) of both kernels of the launch. The bodies keep
  * their early returns (!mine lanes, empty slots); the wrappers bracket them so every block counts
  * once. The sink's own reads -- the keys, the scratch, the rotary'd query, and the selection form's
@@ -1118,6 +1515,29 @@ int sink_body(const RadArgs* a, RadStream stream) {
         last_reduce = ctr != nullptr;
     }
     const bool chain = r4d_geti_or(a, "chain", 0) != 0 && rows <= 64;   /* decode heights */
+    if constexpr (!SEL) {
+        static const bool s_bq4_env = []() {
+            const char* e = std::getenv("RADIANCE_MLA_BQ4");
+            return !e || e[0] != '0';
+        }();
+        const bool use_bq4 = s_bq4_env && !form && !r4d_geti_or(a, "hg", 0) &&
+                             splits == 1 && !fused && !stable && rows >= 16;
+        if (use_bq4) {
+            const unsigned n_rtiles = (unsigned)((rows + 3) / 4);
+            const unsigned n_htiles = (unsigned)((heads + 15) / 16);
+            const dim3 bq4_grid(n_rtiles * n_htiles);
+            const dim3 bq4_block(512);
+#define BQ4_EMIT2(WD, K8, CH)                                                                      \
+    R4D_EMIT(stream, (mla_sink_bq4<WD, K8, CH>), bq4_grid, bq4_block, 0,                           \
+             qp, rp, kp, bp, up, cp, sp, op, m)
+#define BQ4_EMIT(WD, K8)                                                                           \
+    (chain ? BQ4_EMIT2(WD, K8, r4dchain) : BQ4_EMIT2(WD, K8, R4dUnchained))
+            if (kv8) return BQ4_EMIT(true, true);
+            return wide ? BQ4_EMIT(true, false) : BQ4_EMIT(false, false);
+#undef BQ4_EMIT
+#undef BQ4_EMIT2
+        }
+    }
 #define SINK_EMIT4(HG, WD, K8, FU, CH, KB, LR)                                                     \
     R4D_EMIT(stream, (mla_sink_rows<HG, WD, K8, SEL, FU, CH, KB, LR>),                             \
              dim3((unsigned)rows, (unsigned)((heads + 16 * HG - 1) / (16 * HG)), (unsigned)splits), \
