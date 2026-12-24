@@ -352,7 +352,7 @@ void iqr_gemv_kernel(Ctx c0, const int8_t* __restrict__ X, const float* __restri
  * waves' partials are summed through LDS in ascending wave order, so the output is the product
  * within f32 rounding, not the int8 tile's bytes. */
 template <class F, uint32_t KW, bool GATED, uint32_t NT, class CH>
-__global__ __launch_bounds__((GATED ? 2u : 1u) * KW * kWave) R4D_WAVES(6)
+__global__ __launch_bounds__((GATED ? 2u : 1u) * KW * kWave) R4D_WAVES(NT >= 3u ? 4u : 6u)
 void iqr_m16_kernel(Ctx c0, const int8_t* __restrict__ X, const float* __restrict__ XS,
                     uint16_t* __restrict__ Y, uint32_t N, uint32_t M, uint32_t x_ld, uint32_t xs_ld,
                     GatedOut go) {
@@ -744,7 +744,7 @@ __device__ __forceinline__ void iqr_m64_body(R4D_IQR_M64_PARAMS) {
 /* The kernel around the body, whose blocks past the split's K return at once: CH `r4dchain` is
  * the chained form (r4d_chain.h). */
 template <class F, uint32_t NT, uint32_t MW, class CH>
-__global__ __launch_bounds__(MW * kWave) R4D_WAVES(MW >= 8u ? 4u : 6u)
+__global__ __launch_bounds__(MW * kWave) R4D_WAVES(MW >= 8u || F::B >= 6u ? 4u : 6u)
 void iqr_m64_kernel(R4D_IQR_M64_PARAMS) {
     if (CH::on) r4d_chain_wait_vec();
     iqr_m64_body<F, NT, MW>(c0, Bp, Sb, Y, C, Ctr, rows, cols, nb, b_ld, sb_ld, ck);
@@ -1305,8 +1305,13 @@ int m64_part(const Operands& g, void* scratch, long long scratch_bytes, int spli
     if constexpr (in_part<F>()) {
         if constexpr (F::word() == verify::U6::word()) {
             // One to eight 128-column units per wave, without a mid-loop flush.
+            static const bool s_u6_anym = []() {
+                const char* e = std::getenv("RADIANCE_IQR_U6_ANYM");
+                return e && e[0] == '1';
+            }();
             const auto waves = g.N >= 4096 ? 4 : 8;
-            if (g.M >= 1 && g.M <= 16 && g.N > 0 && g.N <= 65536 && form(g.word).lrun >= 4 &&
+            const bool m_ok = s_u6_anym ? (g.M >= 1 && g.M <= 16) : (g.M == 6);
+            if (m_ok && g.N > 0 && g.N <= 65536 && form(g.word).lrun >= 4 &&
                 g.nkb >= waves && g.nkb <= waves * kRbFlush && r4d_aligned(g.y->data, 16) &&
                 r4d_aligned(g.a->data, 8) && g.a_ld % 8 == 0 && g.sa_ld <= 65536 &&
                 g.a_ld <= 65536)

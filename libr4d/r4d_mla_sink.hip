@@ -246,9 +246,16 @@ __device__ __forceinline__ void mla_sink_rows_body(
     const int* cu, const int* len, const float* sinks, uint16_t* out, float* scratch,
     unsigned* ctr, SinkMeta m, SinkPro pro, int* span_pages) {
     constexpr int NT = HG * 128;
-    /* A staged piece is 16 bytes: eight bf16 columns of a bf16 row, or sixteen codes of an int8
-     * one (its 656 bytes are 41 whole pieces, so a piece never straddles a part of the row). */
-    constexpr int kRowPieces = KV8 ? (int)(r4d_row_i8::row_elems((D + RD) / 2, RD) / 16) : W / 8;
+    /* A staged piece is 16 bytes: eight bf16 columns of a bf16 row, or sixteen codes / eight bf16
+     * rope columns of an int8 one (its 4 scales travel through row_scale, leaving 32 code + 8 rope
+     * = 40 exact pieces, so 16 * 40 = 640 divides NT = 128 * 5 cleanly at HG = 1). */
+    constexpr int kCodePieces = D / 16;
+    constexpr int kRowPieces = KV8 ? (D + RD * 2) / 16 : W / 8;
+    static_assert(!KV8 || (D % r4d_row_i8::kBlock == 0 && (RD * 2) % 16 == 0 &&
+                           r4d_row_i8::rope_offset(D) % 16 == 0 &&
+                           r4d_row_i8::row_elems((D + RD) / 2, RD) ==
+                               r4d_row_i8::rope_offset(D) + RD * 2),
+                  "int8 row layout must pack cleanly into 16-byte code and rope pieces");
     constexpr int kChunkPieces = 16 * kRowPieces;
     constexpr int LOADS = (kChunkPieces + NT - 1) / NT;
     static_assert(LOADS <= 32, "staged mask bits");
@@ -362,13 +369,14 @@ __device__ __forceinline__ void mla_sink_rows_body(
     unsigned staged_ok = 0;
     /* A row's four scales (the one 16-byte piece they are), read with the row's address two chunks
      * ahead. Zeros where the token is not visible: its codes are zero there too. */
+    auto load_scale = [&](long row) -> float4 {
+        float4 s = make_float4(0, 0, 0, 0);
+        if (row >= 0)
+            s = *(const float4*)((const uint8_t*)kv + row + r4d_row_i8::scales_offset(D));
+        return s;
+    };
     auto row_load_scale = [&](int slot, int token, long row) {
-        if constexpr (KV8) {
-            float4 s = make_float4(0, 0, 0, 0);
-            if (row >= 0)
-                s = *(const float4*)((const uint8_t*)kv + row + r4d_row_i8::scales_offset(D));
-            *(float4*)row_scale[slot][token] = s;
-        }
+        if constexpr (KV8) *(float4*)row_scale[slot][token] = load_scale(row);
     };
     auto fetch = [&](int slot) {
 #pragma unroll
@@ -377,9 +385,15 @@ __device__ __forceinline__ void mla_sink_rows_body(
             if (LOADS * NT > kChunkPieces && flat >= kChunkPieces) continue;
             const int piece = flat % kRowPieces;
             const long row = rows_at[slot][flat / kRowPieces];
-            /* The int8 row's scale piece is row_load_scale's; no thread stashes it. */
-            const bool ok = row >= 0 && !(KV8 && piece * 16 == D);
-            const long at = ok ? row + piece * (KV8 ? 16 : 8) : 0;
+            /* The int8 row's scale piece is loaded by load_scale/row_load_scale; pieces [0..31]
+             * are latent codes and [32..39] are rotary columns after the scales. */
+            const bool ok = row >= 0;
+            const long at =
+                !ok ? 0
+                    : KV8 ? row + (piece < kCodePieces
+                                       ? piece * 16
+                                       : r4d_row_i8::rope_offset(D) + (piece - kCodePieces) * 16)
+                          : row + piece * 8;
             if constexpr (WIDE) {
                 staged[j] = KV8 ? *(const uint4*)((const uint8_t*)kv + at)
                                 : *(const uint4*)(kv + at);
@@ -407,15 +421,16 @@ __device__ __forceinline__ void mla_sink_rows_body(
                 /* The codes are the row's first D bytes, sixteen a piece, and they land where the
                  * bf16 row's eight columns would: `scale * code` as bf16, the rotated value the
                  * store put there, so the tile below is read the same way for both rows. */
-                if (piece < D / 16) {
+                if (piece < kCodePieces) {
                     uint4 lo, hi;
                     r4d_row_i8::decode16(staged[j], row_scale[b][token][piece >> 3], lo, hi);
                     uint16_t* const dst = keys[slot] + token * kPitch + piece * 16;
                     *(uint4*)dst = lo;
                     *(uint4*)(dst + 8) = hi;
-                } else if (piece > D / 16) {
+                } else {
                     /* The rope columns, 16 bytes a piece: copied as they arrived. */
-                    *(uint4*)(keys[slot] + token * kPitch + D + (piece - D / 16 - 1) * 8) = staged[j];
+                    *(uint4*)(keys[slot] + token * kPitch + D + (piece - kCodePieces) * 8) =
+                        staged[j];
                 }
             } else {
                 *(uint4*)(keys[slot] + token * kPitch + piece * 8) = staged[j];
@@ -498,9 +513,12 @@ __device__ __forceinline__ void mla_sink_rows_body(
         const bool more = start + 16 < end;
         if (more) fetch(buf ^ 1);
         long ahead = -1;
+        [[maybe_unused]] float4 ahead_sc = make_float4(0, 0, 0, 0);
         if (tid < 16) {
-            if (start + 32 < end) ahead = token_at(start + 32 + tid);
-            row_load_scale(buf, tid, ahead);
+            if (start + 32 < end) {
+                ahead = token_at(start + 32 + tid);
+                if constexpr (KV8) ahead_sc = load_scale(ahead);
+            }
         }
         const uint16_t* tile = keys[buf & KMASK];
         v8f dot = { 0 };
@@ -509,10 +527,11 @@ __device__ __forceinline__ void mla_sink_rows_body(
             dot = mma(frag(tile, kPitch, 0, quarter * 128 + s * 16, lane), query[s], dot);
         dot = mma(frag(tile, kPitch, 0, D + quarter * 16, lane), query[8], dot);
         *(v8f*)&partial[wave][lane * 8] = dot;
-        __syncthreads();
-        v8f score = *(const v8f*)&partial[group * 4][lane * 8];
+        lds_barrier();
+        v8f score = quarter == 0 ? dot : *(const v8f*)&partial[group * 4][lane * 8];
 #pragma unroll
-        for (int k = 1; k < 4; ++k) score += *(const v8f*)&partial[group * 4 + k][lane * 8];
+        for (int k = 1; k < 4; ++k)
+            score += k == quarter ? dot : *(const v8f*)&partial[group * 4 + k][lane * 8];
         float chunk_max = -INFINITY;
 #pragma unroll
         for (int e = 0; e < 8; ++e) {
@@ -568,11 +587,14 @@ __device__ __forceinline__ void mla_sink_rows_body(
         }
         if (more) {
             /* One buffer: every wave's reads of the chunk are done before it is overwritten. */
-            if constexpr (KB == 1) __syncthreads();
+            if constexpr (KB == 1) lds_barrier();
             stash(buf ^ 1);
         }
-        if (tid < 16) rows_at[buf][tid] = ahead;
-        __syncthreads();
+        if (tid < 16) {
+            rows_at[buf][tid] = ahead;
+            if constexpr (KV8) *(float4*)row_scale[buf][tid] = ahead_sc;
+        }
+        lds_barrier();
         buf ^= 1;
     }
     /* fold() runs for every lane -- one without a head folds nothing -- so that the rotated
@@ -1085,7 +1107,12 @@ int sink_body(const RadArgs* a, RadStream stream) {
     const unsigned grid_y = (unsigned)((heads + 16 * hg - 1) / (16 * hg));
     unsigned* ctr = nullptr;
     bool last_reduce = false;
-    if (splits > 1 && !fused && rows <= kMaxMlaSinkRows && rows * (long)grid_y <= kMaxMlaSinkCtr) {
+    static const bool s_last_reduce_env = []() {
+        const char* e = std::getenv("RADIANCE_MLA_LAST_REDUCE");
+        return e && e[0] == '1';
+    }();
+    if (s_last_reduce_env && splits > 1 && !fused && rows <= kMaxMlaSinkRows &&
+        rows * (long)grid_y <= kMaxMlaSinkCtr) {
         ctr = r4d::keyed_block(r4d::Keyed::MlaSink, (const void*)stream, (const void*)o.data,
                                (size_t)kMaxMlaSinkCtr * sizeof(unsigned));
         last_reduce = ctr != nullptr;

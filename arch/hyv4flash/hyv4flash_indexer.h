@@ -42,7 +42,7 @@ struct SelOut {
 
 /* TP4 row-sharded DSA score+select prefill helper (opt-out: RADIANCE_DSA_ROW_SHARD=0).
  * Runs are multiples of 4 rows so i32/f32 gathers of [R, G], [R], [R] are always 16B-aligned. */
-static constexpr int64_t kIxRowShardMin = 256;
+static constexpr int64_t kIxRowShardMin = 128;
 inline bool ix_row_shard_enabled() {
     const char* e = std::getenv("RADIANCE_DSA_ROW_SHARD");
     return !e || std::strcmp(e, "0") != 0;
@@ -543,6 +543,10 @@ struct Indexer {
         });
         const RadOperand score = bcol_at(w.score, 0, w.blocks, 0, p.live, M);
         const int64_t G = s.ix_group_topk;
+        /* w.nsel is read by kv_resolve when the latent cache streams (ab->stream), by
+         * op_copy_nsel when sel_out targets a DFly snapshot window, and by dfly.snap_step on
+         * non-direct multi-span steps (rows.ids != nullptr). Skip the gather otherwise. */
+        const bool need_nsel = (ab && ab->stream) || sel_out || rows.ids;
         const bool row_shard = op_gather_sel && op_gather_nsel && op_gather_len &&
                                !taps_on() && S == 1 && M >= kIxRowShardMin &&
                                p.live > G - 1 && (!sel_out || (op_copy_sel && op_copy_nsel));
@@ -572,7 +576,8 @@ struct Indexer {
                             brows(w.nc, S), praw(queries->positions + r0, RAD_I32, rn), qcu,
                             brows(w.sel_part, rn), brows(w.nsel_part, rn), brows(w.len_part, rn));
                 RAD_ISSUE_N(c, op_gather_sel, Rp * G, brows(w.sel_part, Rp), brows(w.sel, 4 * Rp));
-                RAD_ISSUE_N(c, op_gather_nsel, Rp, brows(w.nsel_part, Rp), brows(w.nsel, 4 * Rp));
+                if (need_nsel)
+                    RAD_ISSUE_N(c, op_gather_nsel, Rp, brows(w.nsel_part, Rp), brows(w.nsel, 4 * Rp));
                 RAD_ISSUE_N(c, op_gather_len, Rp, brows(w.len_part, Rp), brows(w.len, 4 * Rp));
                 if (sel_out) {
                     RAD_ISSUE_N(c, op_copy_sel, M, brows(w.sel, M),
@@ -608,7 +613,8 @@ struct Indexer {
                             brows(w.nc, S), praw(queries->positions + r0, RAD_I32, rn), qcu,
                             brows(w.sel_part, rn), brows(w.nsel_part, rn), brows(w.len_part, rn));
                 RAD_ISSUE_N(c, op_gather_sel, Rp * G, brows(w.sel_part, Rp), brows(w.sel, 4 * Rp));
-                RAD_ISSUE_N(c, op_gather_nsel, Rp, brows(w.nsel_part, Rp), brows(w.nsel, 4 * Rp));
+                if (need_nsel)
+                    RAD_ISSUE_N(c, op_gather_nsel, Rp, brows(w.nsel_part, Rp), brows(w.nsel, 4 * Rp));
                 RAD_ISSUE_N(c, op_gather_len, Rp, brows(w.len_part, Rp), brows(w.len, 4 * Rp));
                 if (sel_out) {
                     RAD_ISSUE_N(c, op_copy_sel, M, brows(w.sel, M),

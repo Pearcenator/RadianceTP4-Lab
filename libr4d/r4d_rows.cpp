@@ -3050,6 +3050,10 @@ static const RadConstraint cLogitsGemmWmma[] = { C_GE("M", 17), C_LE("M", 64), C
                                                  C_IN("dtype", "bf16") };
 static const RadConstraint cLogitsGemmCols[] = { C_IN("n_embd", "128 256 3072 4096 5120"),
                                                  C_IN("dtype", "bf16") };
+static const RadConstraint cLogitsGemmK128ScaleAddTopk[] = {
+    C_GE("M", 1), C_EQ("n_embd", 128), C_GE("n_vocab", 1),
+    C_GE("R", 1), C_LE("R", 8), C_IN("dtype", "bf16"),
+};
 /* The 8-bit head: n_embd on the 128 scale block, and no cap on M. The row relayouts the weight, so
  * it must cover the whole range; above a cap the bf16 projection would read the codes as bf16.
  * The kernel chunks above 32, and core/build/rad_builder.cpp refuses a capped arrangement.
@@ -3731,6 +3735,12 @@ ROW_DEV_NOTUNE("logits_gemm_iqr", "logits_gemm", "vocab",
     "logits_gemm_fp8's: any M, n_embd a multiple of 128",
     "bf16 x, an IQR head (r4d_iqr.h's lm form: 2- to 6-bit codes indexing an int8 table, a bf16 scale per ROW per 128 columns in the row's tail), F32 LOGITS OUT, fp32 accumulate",
     R4D_PRIO_LOGITS_8BIT, cLogitsGemmFp8, r4d_rad_logits_gemm_iqr, nullptr, r4d_rad_layout_iqr_logits, r4d_rad_relayout_iqr_logits, nullptr, r4d_rad_unrelayout_iqr_logits),
+
+ROW_DEV_NOTUNE("logits_gemm_k128_scale_add_topk_bf16", "logits_gemm_k128_scale_add_topk", "vocab",
+    "DFly2.1 fused lc_slot_scale + K=128 lc_out GEMM + base_logits add + canonical bf16 round + exact per-row top-R",
+    "M >= 1 (chained <= 64), n_embd == 128, 1 <= R <= 8, bf16 x/lm_head, f32 or bf16 scalar scale, f32 base_logits",
+    "bf16 x/lm_head, f32/bf16 scale[0], f32 base_logits, i32 idx, f32 val, optional f32 pairs; byte-identical to mul_weight + logits_gemm + add + cast + row_topk",
+    R4D_PRIO_ONLY, cLogitsGemmK128ScaleAddTopk, r4d_rad_logits_gemm_k128_scale_add_topk, r4d_rad_logits_gemm_k128_scale_add_topk_scratch, nullptr, nullptr, r4d_shape_logits_gemm_k128_scale_add_topk),
 
 /* ---------------------------- the decomposed sampler chain (r4d_sample_stages_f32.hip) ------
  *
@@ -7404,7 +7414,7 @@ extern "C" int rad_kernel_chain(int i) {
         "kv_clip_norm_store_bf16", "kv_clip_norm_store_i8", "qr_l2_clip_bf16",
         "attn_res_mix3_bf16", "attn_res_mix4_bf16",
         "vha_postmix_bf16", "vha_postmix_partial_bf16", "vha_postmix_finish_bf16",
-        "logits_gemm_bf16_cols",
+        "logits_gemm_bf16_cols", "logits_gemm_k128_scale_add_topk_bf16",
         /* Hy4Flash decode chain: already-compiled r4dchain forms (eliminates ~600 ord1 drains) */
         "mla_attn_paged_sink_bf16", "mla_attn_sel_sink_bf16",
         "mla_row_norm_rope_store_bf16",

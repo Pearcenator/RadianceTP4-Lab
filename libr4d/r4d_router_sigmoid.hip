@@ -766,21 +766,33 @@ static_assert(sizeof(RouterScatterLds<32u, true>) <= 32768, "NW=32 multi scatter
  * the <= k winning probabilities from LDS) and sorts the <= 32 winning local expert placements
  * directly in wave registers (writing ids/weights/sorted/inv without a second barrier), and all
  * NW waves emit off[0..n_local-1] and cnt[0..n_local-1]. */
-template <uint32_t NW, bool INV, bool MULTI, bool OPT_BIAS>
+template <uint32_t NW, bool INV, bool MULTI, bool OPT_BIAS, bool PRELOAD_BIAS = false>
 __device__ __forceinline__ void r4d_router_sigmoid_scatter_m1(
     RouterScatterLds<NW, MULTI>& sl, const float* logits, const float* bias, int* __restrict__ ids,
     float* __restrict__ weights, int32_t* __restrict__ sorted, int32_t* __restrict__ off,
     int32_t* __restrict__ cnt, uint16_t* __restrict__ gate, int32_t* __restrict__ inv, long bp,
     int ne, int n_local, int k, int norm, float factor, int base, Protect prot, uint32_t tid,
-    uint32_t lane, uint32_t wave, int logit_bias = 0) {
+    uint32_t lane, uint32_t wave, int logit_bias = 0, float pre_bv0 = 0.0f, float pre_bv1 = 0.0f) {
     constexpr uint32_t kStride = NW * 32u;
     if constexpr (NW == 8u) {
         const uint32_t e0 = tid, e1 = tid + 256u;
         const float lv0 = (e0 < (uint32_t)ne) ? logits[e0] : 0.0f;
         const float lv1 = (e1 < (uint32_t)ne) ? logits[e1] : 0.0f;
-        float bv0 = 0.0f, bv1 = 0.0f;
-        if constexpr (OPT_BIAS) {
-            if (bias) {
+        float bv0 = pre_bv0, bv1 = pre_bv1;
+        if constexpr (!PRELOAD_BIAS) {
+            bv0 = 0.0f;
+            bv1 = 0.0f;
+            if constexpr (OPT_BIAS) {
+                if (bias) {
+                    if (bp == 1) {
+                        if (e0 < (uint32_t)ne) bv0 = bias[e0];
+                        if (e1 < (uint32_t)ne) bv1 = bias[e1];
+                    } else {
+                        if (e0 < (uint32_t)ne) bv0 = bias[(long)e0 * bp];
+                        if (e1 < (uint32_t)ne) bv1 = bias[(long)e1 * bp];
+                    }
+                }
+            } else {
                 if (bp == 1) {
                     if (e0 < (uint32_t)ne) bv0 = bias[e0];
                     if (e1 < (uint32_t)ne) bv1 = bias[e1];
@@ -788,14 +800,6 @@ __device__ __forceinline__ void r4d_router_sigmoid_scatter_m1(
                     if (e0 < (uint32_t)ne) bv0 = bias[(long)e0 * bp];
                     if (e1 < (uint32_t)ne) bv1 = bias[(long)e1 * bp];
                 }
-            }
-        } else {
-            if (bp == 1) {
-                if (e0 < (uint32_t)ne) bv0 = bias[e0];
-                if (e1 < (uint32_t)ne) bv1 = bias[e1];
-            } else {
-                if (e0 < (uint32_t)ne) bv0 = bias[(long)e0 * bp];
-                if (e1 < (uint32_t)ne) bv1 = bias[(long)e1 * bp];
             }
         }
         const float pv0 = (e0 < (uint32_t)ne) ? r4d_fast_sigmoid(lv0) : 0.0f;
@@ -1055,10 +1059,19 @@ __global__ void __launch_bounds__(NW * 32) router_sigmoid_scatter_kernel(
     const uint32_t tid = threadIdx.x, lane = tid & 31u, wave = tid >> 5;
     if constexpr (NW == 8u) {
         if (m == 1) {
+            const uint32_t e0 = tid, e1 = tid + 256u;
+            float bv0 = 0.0f, bv1 = 0.0f;
+            if (bp == 1) {
+                if (e0 < (uint32_t)ne) bv0 = bias[e0];
+                if (e1 < (uint32_t)ne) bv1 = bias[e1];
+            } else {
+                if (e0 < (uint32_t)ne) bv0 = bias[(long)e0 * bp];
+                if (e1 < (uint32_t)ne) bv1 = bias[(long)e1 * bp];
+            }
             if (CH::on) r4d_chain_wait_vec();
-            r4d_router_sigmoid_scatter_m1<NW, INV, false, false>(
+            r4d_router_sigmoid_scatter_m1<NW, INV, false, false, true>(
                 sl, logits, bias, ids, weights, sorted, off, cnt, gate, inv, bp, ne, n_local, k,
-                norm, factor, base, prot, tid, lane, wave, logit_bias);
+                norm, factor, base, prot, tid, lane, wave, logit_bias, bv0, bv1);
             if (CH::on) r4d_chain_done();
             return;
         }
@@ -1155,7 +1168,8 @@ __device__ __forceinline__ rsg_v8bf rsg_unpack_frag(r4d_u32x4 v, bool hi) {
 template <int MB>
 __device__ __forceinline__ void rsg_item(const uint16_t* __restrict__ A,
                                          const uint16_t* __restrict__ W, int M, int K, int N,
-                                         int n0, int ks, int SK, int lane, rsg_v8f (&acc)[MB]) {
+                                         int n0, int ks, int SK, int lane, rsg_v8f (&acc)[MB],
+                                         r4d_u32x4 bw_pre) {
     if (n0 >= N) return;
     const int Ks = K / SK, ksteps = Ks / 16, kbase = ks * Ks;
     const bool hi = (lane & 16) != 0;
@@ -1185,7 +1199,7 @@ __device__ __forceinline__ void rsg_item(const uint16_t* __restrict__ A,
             r4d_u32x4 bw[2][4], aw[2][4];
 #pragma unroll
             for (int u = 0; u < 4; ++u) {
-                bw[0][u] = rsg_load128(wbase, woff, u);
+                bw[0][u] = (u == 0) ? bw_pre : rsg_load128(wbase, woff, u);
                 aw[0][u] = rsg_load128(abase[0], aoff0, u);
             }
             wbase += 128u;
@@ -1244,7 +1258,7 @@ __device__ __forceinline__ void rsg_item(const uint16_t* __restrict__ A,
             }
         }
         for (; s < ksteps; ++s) {
-            const r4d_u32x4 b = rsg_load128(wbase, woff, 0);
+            const r4d_u32x4 b = (s == 0) ? bw_pre : rsg_load128(wbase, woff, 0);
             const r4d_u32x4 a = rsg_load128(abase[0], aoff0, 0);
             wbase += 32u;
             abase[0] += 32u;
@@ -1257,7 +1271,7 @@ __device__ __forceinline__ void rsg_item(const uint16_t* __restrict__ A,
             r4d_u32x4 bw[2][2], aw[2][2][2];
 #pragma unroll
             for (int u = 0; u < 2; ++u) {
-                bw[0][u] = rsg_load128(wbase, woff, u);
+                bw[0][u] = (u == 0) ? bw_pre : rsg_load128(wbase, woff, u);
                 aw[0][u][0] = rsg_load128(abase[0], aoff0, u);
                 aw[0][u][1] = rsg_load128(abase[1], aoff1, u);
             }
@@ -1333,7 +1347,7 @@ __device__ __forceinline__ void rsg_item(const uint16_t* __restrict__ A,
             }
         }
         for (; s < ksteps; ++s) {
-            const r4d_u32x4 b = rsg_load128(wbase, woff, 0);
+            const r4d_u32x4 b = (s == 0) ? bw_pre : rsg_load128(wbase, woff, 0);
             const r4d_u32x4 a0 = rsg_load128(abase[0], aoff0, 0);
             const r4d_u32x4 a1 = rsg_load128(abase[1], aoff1, 0);
             wbase += 32u;
@@ -1346,7 +1360,7 @@ __device__ __forceinline__ void rsg_item(const uint16_t* __restrict__ A,
     } else {
         if (ksteps >= 1) {
             r4d_u32x4 bw[2], aw[2][MB];
-            bw[0] = rsg_load128(wbase, woff, 0);
+            bw[0] = bw_pre;
 #pragma unroll
             for (int i = 0; i < MB; ++i) aw[0][i] = rsg_load128(abase[i], aoff_of(i), 0);
             wbase += 32u;
@@ -1521,7 +1535,7 @@ __global__ __launch_bounds__(8 * 32) R4D_WAVES(8) void router_sigmoid_gemv_scatt
     long lp, long bp, long ip, long wp, RsgGeom g, Protect prot) {
     static_assert(BM == 1 || BM == 4 || BM == 8, "supported GEMV row tiles");
     constexpr uint32_t kNW = 8u;
-    if (CH::on) r4d_chain_wait_vec();
+    constexpr size_t kStepBytes = 256u * sizeof(uint16_t);
     extern __shared__ __align__(16) unsigned char rsg_smem[];
     const uint32_t tid = threadIdx.x, lane = tid & 31u;
     const uint32_t wave = (uint32_t)__builtin_amdgcn_readfirstlane((int)(tid >> 5));
@@ -1531,6 +1545,17 @@ __global__ __launch_bounds__(8 * 32) R4D_WAVES(8) void router_sigmoid_gemv_scatt
     const int N = (int)g.n_expert;
     const uint32_t r0 = blockIdx.x * 16u + wave * 2u;
     const int iters = K >> 8;
+    const uint32_t r1 = (r0 + 1u < (uint32_t)N) ? (r0 + 1u) : r0;
+    const uint32_t lane_off = lane * 16u;
+    const uint8_t* pw0 = (const uint8_t*)(W + (size_t)r0 * (size_t)K);
+    const uint8_t* pw1 = (const uint8_t*)(W + (size_t)r1 * (size_t)K);
+    r4d_u32x4 w0_pre = { 0u, 0u, 0u, 0u };
+    r4d_u32x4 w1_pre = { 0u, 0u, 0u, 0u };
+    if (r0 < (uint32_t)N && iters > 0) {
+        w0_pre = rsg_load128_g(pw0, lane_off);
+        w1_pre = rsg_load128_g(pw1, lane_off);
+    }
+    if (CH::on) r4d_chain_wait_vec();
 
     float acc[2][BM];
 #pragma unroll
@@ -1539,12 +1564,6 @@ __global__ __launch_bounds__(8 * 32) R4D_WAVES(8) void router_sigmoid_gemv_scatt
         for (int m = 0; m < BM; ++m) acc[r][m] = 0.0f;
 
     if (r0 < (uint32_t)N && iters > 0) {
-        constexpr size_t kStepBytes = 256u * sizeof(uint16_t);
-        const uint32_t r1 = (r0 + 1u < (uint32_t)N) ? (r0 + 1u) : r0;
-        const uint32_t lane_off = lane * 16u;
-        const uint8_t* pw0 = (const uint8_t*)(W + (size_t)r0 * (size_t)K);
-        const uint8_t* pw1 = (const uint8_t*)(W + (size_t)r1 * (size_t)K);
-
         if constexpr (BM == 1) {
             const uint8_t* pa0 = (const uint8_t*)A;
             auto fma1 = [&](r4d_u32x4 w0, r4d_u32x4 w1, r4d_u32x4 a) {
@@ -1581,7 +1600,10 @@ __global__ __launch_bounds__(8 * 32) R4D_WAVES(8) void router_sigmoid_gemv_scatt
             if (iters >= 2) {
                 r4d_u32x4 wbuf[2][4];
                 r4d_u32x4 abuf[2][2];
-                load_w2(wbuf[0]);
+                wbuf[0][0] = w0_pre;
+                wbuf[0][1] = w1_pre;
+                wbuf[0][2] = rsg_load128_g(pw0 + kStepBytes, lane_off);
+                wbuf[0][3] = rsg_load128_g(pw1 + kStepBytes, lane_off);
                 load_a2(abuf[0]);
                 int t = 2;
                 for (; t + 3 < iters; t += 4) {
@@ -1632,10 +1654,8 @@ __global__ __launch_bounds__(8 * 32) R4D_WAVES(8) void router_sigmoid_gemv_scatt
                     fma2(wbuf[0], abuf[0]);
                 }
             } else {
-                const r4d_u32x4 w0 = rsg_load128_g(pw0, lane_off);
-                const r4d_u32x4 w1 = rsg_load128_g(pw1, lane_off);
                 const r4d_u32x4 a0 = rsg_load128_g(pa0, lane_off);
-                fma1(w0, w1, a0);
+                fma1(w0_pre, w1_pre, a0);
             }
         } else if constexpr (BM == 4) {
             const uint8_t* pa[4];
@@ -1676,7 +1696,8 @@ __global__ __launch_bounds__(8 * 32) R4D_WAVES(8) void router_sigmoid_gemv_scatt
             };
             r4d_u32x4 wbuf[2][2];
             r4d_u32x4 abuf[2][4];
-            load_w(wbuf[0]);
+            wbuf[0][0] = w0_pre;
+            wbuf[0][1] = w1_pre;
             load_a(abuf[0]);
             int t = 1;
             for (; t + 1 < iters; t += 2) {
@@ -1757,7 +1778,8 @@ __global__ __launch_bounds__(8 * 32) R4D_WAVES(8) void router_sigmoid_gemv_scatt
             };
             r4d_u32x4 wbuf[2][2];
             r4d_u32x4 abuf_lo[4], abuf_hi[4];
-            load_w(wbuf[0]);
+            wbuf[0][0] = w0_pre;
+            wbuf[0][1] = w1_pre;
             load_a_lo(abuf_lo);
             load_a_hi(abuf_hi);
             int t = 1;
@@ -1872,7 +1894,6 @@ __global__ __launch_bounds__(NW * 32) R4D_WAVES(8) void router_sigmoid_gemm_scat
     float* __restrict__ weights, int32_t* __restrict__ sorted, int32_t* __restrict__ off,
     int32_t* __restrict__ cnt, int32_t* __restrict__ inv, unsigned int* __restrict__ ctr,
     long lp, long bp, long ip, long wp, RsgGeom g, Protect prot) {
-    if (CH::on) r4d_chain_wait_vec();
     extern __shared__ __align__(16) unsigned char rsg_smem[];
     float* const red = (float*)rsg_smem;
     const uint32_t tid = threadIdx.x, lane = tid & 31u;
@@ -1884,11 +1905,24 @@ __global__ __launch_bounds__(NW * 32) R4D_WAVES(8) void router_sigmoid_gemm_scat
     const int N = (int)g.n_expert;
     const int n0 = (int)(blockIdx.x * 16u);
 
+    r4d_u32x4 bw_pre = { 0u, 0u, 0u, 0u };
+    if (wave < (uint32_t)SK && n0 < N && K >= 16 && (K / SK) >= 16) {
+        const int Ks = K / SK, kbase = (int)wave * Ks;
+        const int lr = (int)(lane & 15u);
+        const uint32_t kh_el = 8u * (lane >> 4);
+        const int wr_lim = (N - 1) - n0;
+        const int wr = lr < wr_lim ? lr : wr_lim;
+        const uint32_t woff = ((uint32_t)wr * (uint32_t)K + kh_el) * 2u;
+        const uint8_t* wbase = (const uint8_t*)(W + (size_t)n0 * (size_t)K + (size_t)kbase);
+        bw_pre = rsg_load128(wbase, woff, 0);
+    }
+    if (CH::on) r4d_chain_wait_vec();
+
     rsg_v8f acc[MB];
 #pragma unroll
     for (int i = 0; i < MB; ++i) acc[i] = (rsg_v8f)(0.f);
     if (wave < (uint32_t)SK)
-        rsg_item<MB>(A, W, M, K, N, n0, (int)wave, SK, (int)lane, acc);
+        rsg_item<MB>(A, W, M, K, N, n0, (int)wave, SK, (int)lane, acc, bw_pre);
 
     constexpr int kPhaseM = (MB > 2 && NW > 8u) ? 2 : MB;
     rsg_reduce_phase<0, kPhaseM, MB, NW>(red, acc, lg, lp, M, N, n0, SK, tid, wave, lane);
