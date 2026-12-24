@@ -398,7 +398,7 @@ struct Dfly {
          * (mla_row_norm_rope_store), and the residual add with the norm after it (add_rmsnorm). */
         rad_op op_attn_norm_q = 0, op_qa_norm_q = 0, op_ffn_norm_q = 0, op_row_q = 0,
                op_expand_q = 0, op_gated = 0, op_final_add = 0;
-        /* fused exact AR + residual add + next rmsnorm_had_quant_i8g (world == 2). */
+        /* fused exact AR + residual add + next rmsnorm_had_quant_i8g (world == 2 or 4). */
         rad_op op_ar_ffn_norm_q = 0, op_ar_next_norm_q = 0;
         bool ra = false;   /* whether q_a writes `qa_raw` (the fused q residual norm reads it) */
         rad_op op_tap_tab = 0;
@@ -907,9 +907,9 @@ struct Dfly {
                        RAD_STR("kv_dtype", "bf16") },
                      {}, { row }, {});
             /* The row's front in one launch (mla_row_norm_rope_store): the latent norm, the key's
-             * rotary and the store, byte-identical to the three. It is not the streamed store's,
-             * nor the debug taps' (t_row reads the row between the norm and the store), nor the
-             * late store's. */
+             * rotary and the store, byte-identical to the three for both bf16 and WHT128 i8 KV.
+             * It is not the streamed store's, nor the debug taps' (t_row reads the row between the
+             * norm and the store), nor the late store's. */
             if (!taps_on() && rad_op_declared(b, "mla_row_norm_rope_store")) {
                 d.op_row_q = (sec && *sec)
                     ? mk_opt(b, "mla_row_norm_rope_store",
@@ -917,13 +917,15 @@ struct Dfly {
                                RAD_F64("eps", dfly_eps), RAD_F64("theta", s.theta_sparse),
                                RAD_F64("scale", 1.0), RAD_STR("mode", "imrope_gptj"),
                                RAD_STR("sections", sec), RAD_INT("block_size", s.ix_pool),
-                               RAD_STR("dtype", "bf16") },
+                               RAD_STR("dtype", "bf16"),
+                               RAD_STR("kv_dtype", s.kv_i8 ? "i8" : "bf16") },
                              { d.kv_norm }, { row }, { row })
                     : mk_opt(b, "mla_row_norm_rope_store",
                              { RAD_RANGE("M", 1, Md), RAD_INT("latent", L), RAD_INT("rope_dim", RO),
                                RAD_F64("eps", dfly_eps), RAD_F64("theta", s.theta_sparse),
                                RAD_F64("scale", 1.0), RAD_STR("mode", "gptj"),
-                               RAD_INT("block_size", s.ix_pool), RAD_STR("dtype", "bf16") },
+                               RAD_INT("block_size", s.ix_pool), RAD_STR("dtype", "bf16"),
+                               RAD_STR("kv_dtype", s.kv_i8 ? "i8" : "bf16") },
                              { d.kv_norm }, { row }, { row });
             }
             if (rad_op_declared(b, "kv_store_streamed"))
@@ -1011,8 +1013,9 @@ struct Dfly {
                 d.p_gu.lin.g8 == RAD_SCALE_GROUP && E % d.p_gu.lin.g8 == 0)
                 d.op_ffn_norm_q = decl_norm_codes(b, Md, E, dfly_eps, d.ffn_norm, x, xn,
                                                   d.p_gu.lin.q8, d.p_gu.lin.s8, d.p_gu.lin.g8);
-            if (!d.post && s.world == 2 && !taps_on() && calib_dir() == nullptr &&
-                d.op_ffn_norm_q && rad_op_declared(b, "ar_rmsnorm_had_quant_i8g")) {
+            if (!d.post && (s.world == 2 || s.world == 4) && E <= 28672 && !taps_on() &&
+                calib_dir() == nullptr && d.op_ffn_norm_q &&
+                rad_op_declared(b, "ar_rmsnorm_had_quant_i8g")) {
                 d.op_ar_ffn_norm_q = mk_opt(b, "ar_rmsnorm_had_quant_i8g",
                                             { RAD_RANGE("M", 1, Md), RAD_INT("n", E),
                                               RAD_F64("eps", dfly_eps), RAD_INT("group", d.p_gu.lin.g8),
@@ -1090,7 +1093,7 @@ struct Dfly {
         HY4_NEED(op_final || op_final_add, "rmsnorm");
         RAD_ARCH_TRY(t_final.declare(b, nm, Md, "dfly.final", -1, RAD_BF16, E, z));
 
-        if (s.world == 2 && !taps_on() && calib_dir() == nullptr &&
+        if ((s.world == 2 || s.world == 4) && E <= 28672 && !taps_on() && calib_dir() == nullptr &&
             rad_op_declared(b, "ar_rmsnorm_had_quant_i8g")) {
             for (int64_t i = 0; i + 1 < layers; ++i) {
                 Layer& d = lay[(size_t)i];

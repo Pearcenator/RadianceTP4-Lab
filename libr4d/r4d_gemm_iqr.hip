@@ -1198,12 +1198,11 @@ __device__ __forceinline__ Act input_unit(const int8_t* x, const float* scale, u
     a.scale = scale[kb];
     return a;
 }
-// Reduction is 6x16, distributed over 96 threads in each workgroup.
-// Logical index = row group x 6 tokens x 8 rows.
+// Reduction is Mx16 (1 <= M <= 16), distributed over 128 threads in each workgroup.
 // kTrBytes=2176 gives 544 dwords, enough space for every partial.
 template <uint32_t KW>
-__device__ __forceinline__ void finish2(const Ctx& c, uint8_t* tr0, uint32_t rt, uint32_t tid, f8v acc,
-                                        float corr, uint16_t* Y, uint32_t ld) {
+__device__ __forceinline__ void finish2(const Ctx& c, uint8_t* tr0, uint32_t rt, uint32_t tid,
+                                        uint32_t M, f8v acc, float corr, uint16_t* Y, uint32_t ld) {
     const uint32_t lane = tid % 32u, wave = tid / 32u;
     __builtin_amdgcn_fence(__ATOMIC_RELEASE, "wavefront", "local");
     __builtin_amdgcn_wave_barrier();
@@ -1224,18 +1223,19 @@ __device__ __forceinline__ void finish2(const Ctx& c, uint8_t* tr0, uint32_t rt,
         const uint32_t r = rt * 16u + (lane >> 4) * 8u + j;
         x *= row_scale<U6>(c, r);
         y *= row_scale<U6>(c, r + 1);
-        if ((lane & 15u) < 6u) *(uint32_t*)(Y + (lane & 15u) * ld + r) = bf16x2_rne(x, y);
+        if ((lane & 15u) < M) *(uint32_t*)(Y + (lane & 15u) * ld + r) = bf16x2_rne(x, y);
     }
 }
 template <uint32_t KW, class CH>
 __global__ __launch_bounds__(KW* kWave)
     R4D_WAVES(6) void u6_project(Ctx c, const int8_t* __restrict__ X, const float* __restrict__ XS,
-                                 uint16_t* __restrict__ Y, uint32_t ld, uint32_t x_ld, uint32_t xs_ld) {
+                                 uint16_t* __restrict__ Y, uint32_t M, uint32_t ld, uint32_t x_ld,
+                                 uint32_t xs_ld) {
     __shared__ __attribute__((aligned(16))) uint8_t tr0[KW * kTrBytes];
     const uint32_t tid = threadIdx.x, lane = tid & 31;
     const uint32_t wave = __builtin_amdgcn_readfirstlane(tid / 32u);
     const uint32_t rt = blockIdx.x;
-    const uint32_t tok = min(5u, frag_c(lane));
+    const uint32_t tok = min(M - 1u, frag_c(lane));
     uint8_t* const tr = tr0 + wave * kTrBytes;
     const int8_t* x = X + tok * x_ld + frag_k0(lane);
     const float* xs = XS + tok * xs_ld;
@@ -1278,13 +1278,14 @@ __global__ __launch_bounds__(KW* kWave)
         }
     }
 
-    finish2<KW>(c, tr0, rt, tid, out, corr, Y, ld);
+    finish2<KW>(c, tr0, rt, tid, M, out, corr, Y, ld);
     if (CH::on) r4d_chain_done();
 }
 template <uint32_t KW, class CH> int send(const Operands& g, RadStream s) {
     return R4D_EMIT(s, (u6_project<KW, CH>), dim3(g.N / 16), dim3(KW * kWave), 0, ctx_of(g),
                     (const int8_t*)g.a->data, (const float*)g.as->data, (uint16_t*)g.y->data,
-                    (uint32_t)r4d_row_pitch(g.y), (uint32_t)g.a_ld, (uint32_t)g.sa_ld);
+                    (uint32_t)g.M, (uint32_t)r4d_row_pitch(g.y), (uint32_t)g.a_ld,
+                    (uint32_t)g.sa_ld);
 }
 template <uint32_t KW> int launch(const Operands& g, RadStream s) {
     if (g.chain) return send<KW, r4dchain>(g, s);
@@ -1305,9 +1306,10 @@ int m64_part(const Operands& g, void* scratch, long long scratch_bytes, int spli
         if constexpr (F::word() == verify::U6::word()) {
             // One to eight 128-column units per wave, without a mid-loop flush.
             const auto waves = g.N >= 4096 ? 4 : 8;
-            if (g.M == 6 && g.N > 0 && g.N <= 65536 && form(g.word).lrun >= 4 && g.nkb >= waves &&
-                g.nkb <= waves * kRbFlush && r4d_aligned(g.y->data, 16) && r4d_aligned(g.a->data, 8) &&
-                g.a_ld % 8 == 0 && g.sa_ld <= 65536 && g.a_ld <= 65536)
+            if (g.M >= 1 && g.M <= 16 && g.N > 0 && g.N <= 65536 && form(g.word).lrun >= 4 &&
+                g.nkb >= waves && g.nkb <= waves * kRbFlush && r4d_aligned(g.y->data, 16) &&
+                r4d_aligned(g.a->data, 8) && g.a_ld % 8 == 0 && g.sa_ld <= 65536 &&
+                g.a_ld <= 65536)
                 return verify::launch(g, s);
         }
         return m64_launch<F>(g, scratch, scratch_bytes, split_n, s);

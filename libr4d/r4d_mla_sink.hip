@@ -88,9 +88,9 @@ constexpr int kShiftWindow = 6, kShiftFull = 7, kMaxSplits = 20;
 constexpr long kRowsWindow = 16, kRowsFull = 32, kRowsStableWindow = 48, kRowsStableFull = 48;
 /* Table entries a split reads through LDS: a selection split of 128 tokens at block size 1. */
 constexpr int kSpanPages = 160;
-/* Fuse merge_sink into the last-arriving split block for M <= 6 (at most 6 * 4 = 24
+/* Fuse merge_sink into the last-arriving split block for M <= 8 (at most 8 * 4 = 32
  * (row, head-group) counters <= kMaxMlaSinkCtr). */
-constexpr int kMaxMlaSinkRows = 6;
+constexpr int kMaxMlaSinkRows = 8;
 constexpr int kMaxMlaSinkCtr  = 64;
 
 struct SinkMeta {
@@ -650,7 +650,15 @@ __device__ __forceinline__ void mla_sink_rows_body(
                 __hip_atomic_store(&ctr[cidx], 0u, __ATOMIC_RELEASE, __HIP_MEMORY_SCOPE_AGENT);
             }
             __builtin_amdgcn_fence(__ATOMIC_ACQUIRE, "agent");
+#if defined(__HIP__)
+#if defined(__GFX12__)
             asm volatile("s_dcache_inv\n\ts_wait_kmcnt 0x0" ::: "memory");
+#elif defined(__GFX10__) || defined(__GFX11__)
+            asm volatile("s_gl1_inv\n\ts_dcache_inv\n\ts_waitcnt lgkmcnt(0)" ::: "memory");
+#else
+            asm volatile("s_dcache_inv\n\ts_waitcnt lgkmcnt(0)" ::: "memory");
+#endif
+#endif
             const int t = tid & 127;
             for (int hh = 0; hh < 16; ++hh) {
                 const int h = (int)blockIdx.y * 16 * HG + group * 16 + hh;
@@ -1074,8 +1082,14 @@ int sink_body(const RadArgs* a, RadStream stream) {
     const auto* sp = (const float*)sk.data;
     auto* op = (uint16_t*)o.data;
     auto* scr = (float*)a->scratch;
+    const unsigned grid_y = (unsigned)((heads + 16 * hg - 1) / (16 * hg));
     unsigned* ctr = nullptr;
-    const bool last_reduce = false;
+    bool last_reduce = false;
+    if (splits > 1 && !fused && rows <= kMaxMlaSinkRows && rows * (long)grid_y <= kMaxMlaSinkCtr) {
+        ctr = r4d::keyed_block(r4d::Keyed::MlaSink, (const void*)stream, (const void*)o.data,
+                               (size_t)kMaxMlaSinkCtr * sizeof(unsigned));
+        last_reduce = ctr != nullptr;
+    }
     const bool chain = r4d_geti_or(a, "chain", 0) != 0 && rows <= 64;   /* decode heights */
 #define SINK_EMIT4(HG, WD, K8, FU, CH, KB, LR)                                                     \
     R4D_EMIT(stream, (mla_sink_rows<HG, WD, K8, SEL, FU, CH, KB, LR>),                             \

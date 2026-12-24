@@ -310,7 +310,8 @@ struct Attn {
         HY4_NEED(op_store, "kv_store");
         /* The row's norm, the key part's rotary and the store as one op, where a library has it and
          * nothing reads between them (the taps); declared after kv_store, whose block size the group
-         * takes. The streamed store and the staged pass keep the three. */
+         * takes. The streamed store and the staged pass keep the three. Pass kv_dtype explicitly so
+         * an older library without int8 latent-row support can never match a ki8 layer. */
         if (!taps_on() && rad_op_declared(b, "mla_row_norm_rope_store")) {
             op_row_front =
                 sec && *sec
@@ -318,13 +319,15 @@ struct Attn {
                              { RAD_RANGE("M", 1, T), RAD_INT("latent", L), RAD_INT("rope_dim", R),
                                RAD_F64("eps", s.eps), RAD_F64("theta", theta), RAD_F64("scale", 1.0),
                                RAD_STR("mode", "imrope_gptj"), RAD_STR("sections", sec),
-                               RAD_INT("block_size", bs), RAD_STR("dtype", "bf16") },
+                               RAD_INT("block_size", bs), RAD_STR("dtype", "bf16"),
+                               RAD_STR("kv_dtype", ki8 ? "i8" : "bf16") },
                              { kv_gain }, { w.row }, { w.row })
                     : mk_opt(b, "mla_row_norm_rope_store",
                              { RAD_RANGE("M", 1, T), RAD_INT("latent", L), RAD_INT("rope_dim", R),
                                RAD_F64("eps", s.eps), RAD_F64("theta", theta), RAD_F64("scale", 1.0),
                                RAD_STR("mode", "gptj"), RAD_INT("block_size", bs),
-                               RAD_STR("dtype", "bf16") },
+                               RAD_STR("dtype", "bf16"),
+                               RAD_STR("kv_dtype", ki8 ? "i8" : "bf16") },
                              { kv_gain }, { w.row }, { w.row });
         }
         /* The streamed store: kv_store's operands plus the residency map and the layer's mirror
