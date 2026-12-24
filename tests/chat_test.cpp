@@ -2146,7 +2146,7 @@ TEST(hyv4flash_template_format_hytk_and_issue16_cases) {
 
     /* 2. Replayed tool_call with `arguments: "{}"`, `""`, and `null` (Hy4-flash#16). */
     const json tools = hyv3_tools_json();
-    for (const json args : { json("{}"), json(""), json(nullptr) }) {
+    for (const json& args : { json("{}"), json(""), json(nullptr) }) {
         json msgs = json::array({
             { { "role", "user" }, { "content", "run it" } },
             { { "role", "assistant" }, { "content", "" },
@@ -2173,7 +2173,8 @@ TEST(hyv4flash_template_format_hytk_and_issue16_cases) {
         CHECK(p.error.find("reasoning_effort") != std::string::npos);
     }
 
-    /* 4. `input_text` content part (Hy4-flash#16): record whether upstream template leaks dict str. */
+    /* 4. `input_text` content part (Hy4-flash#16): verify pre-template normalization in
+     * ChatTemplate::apply converts input_text to text without leaking raw dict syntax. */
     {
         const json msgs = json::array({
             { { "role", "user" },
@@ -2182,6 +2183,8 @@ TEST(hyv4flash_template_format_hytk_and_issue16_cases) {
         ChatPrompt p;
         CHECK_OK(hyv4flash().t->apply(msgs, json::array(), opt, &p));
         CHECK(p.prompt.find("ping") != std::string::npos);
+        CHECK(p.prompt.find("input_text") == std::string::npos);
+        CHECK(p.prompt.find("{'") == std::string::npos);
     }
 }
 

@@ -76,6 +76,7 @@ struct Dfly {
     bool conf_with_lc = false;
     int cfg_post_norm = -1;
     bool sample_from_anchor = false;
+    int64_t slot_offset() const { return sample_from_anchor ? 0 : 1; }
     const char* label() const { return logit_correction ? "DFly2.1" : "DFly2"; }
     /* the short block the core stages under load (rad_drafter_short_block, --draft-short-from):
      * kShortBlock rows, the anchor and kShortBlock - 1 masks, declared when the drafter's own block
@@ -114,8 +115,6 @@ struct Dfly {
         block_lo = 0;
         if (!want) return;
         depth = ctx->max_spec;
-        block = depth + 1;
-        block_lo = block > kShortBlock ? kShortBlock : 0;
         mask = (int32_t)rad_meta_geti(m, "dfly_mask_token_id", -1);
         window = rad_meta_geti(m, "dfly_context_local_window", 0);
         topk = rad_meta_geti(m, "dfly_target_index_topk", -1);
@@ -174,8 +173,9 @@ struct Dfly {
         } else if (use_fuse012 != -1) {
             no("dfly_use_mtp_fuse012 %lld must be 0 or 1", (long long)use_fuse012);
         }
-        hidden_correction = rad_meta_geti(m, "dfly_enable_hidden_correction", 1) != 0;
         logit_correction = rad_meta_geti(m, "dfly_enable_logit_correction", 0) != 0;
+        const int64_t hc_raw = rad_meta_geti(m, "dfly_enable_hidden_correction", -1);
+        hidden_correction = hc_raw < 0 ? !logit_correction : (hc_raw != 0);
         lc_rank = rad_meta_geti(m, "dfly_logit_correction_rank", 128);
         lc_inter = rad_meta_geti(m, "dfly_logit_correction_intermediate_size", s.n_embd);
         lc_slots = rad_meta_geti(m, "dfly_logit_correction_num_slots", max_depth);
@@ -183,6 +183,8 @@ struct Dfly {
         const int64_t attn_causal = rad_meta_geti(m, "dfly_attn_causal", 1);
         cfg_post_norm = (int)rad_meta_geti(m, "dfly_attn_post_proj_norm", -1);
         sample_from_anchor = rad_meta_geti(m, "dfly_sample_from_anchor", 0) != 0;
+        block = sample_from_anchor ? std::max<int64_t>(depth, 2) : depth + 1;
+        block_lo = block > kShortBlock ? kShortBlock : 0;
 
         if (block_size < 2)
             no("dfly_block_size %lld must be at least 2", (long long)block_size);
@@ -444,8 +446,9 @@ struct Dfly {
     Proj p_fuse, c_g, c_u, c_d;   /* the fusion and the correction's three linears */
     rad_op op_rowk_1 = 0, op_zk = 0, op_hn = 0, op_base_head = 0;   /* every round's z rows, norm, and batched head */
     rad_op op_embed = 0, op_row0 = 0, op_row1 = 0, op_row2 = 0, op_row1_lo = 0, op_row2_lo = 0,
-           op_ea = 0, op_th = 0, op_fen = 0, op_fhn = 0,
-           op_fgate = 0, op_fgate1 = 0, op_fgate2 = 0, op_fadd = 0, op_scatter = 0, op_final = 0;
+           op_ea = 0, op_ea_s = 0, op_th = 0, op_fen = 0, op_fhn = 0,
+           op_fgate = 0, op_fgate1 = 0, op_fgate2 = 0, op_fadd = 0, op_fadd_s = 0,
+           op_scatter = 0, op_scatter_s = 0, op_final = 0;
     rad_op op_final_add = 0;   /* the last add with the final norm in one launch */
     rad_op op_row0_lo = 0;   /* row0 at the short block's stride */
     rad_op op_ident = 0;
@@ -758,17 +761,11 @@ struct Dfly {
         RAD_ARCH_TRY(t_embed.declare(b, nm, Md, "dfly.embed", -1, RAD_BF16, E, x));
         /* B: the fusion into slot 0 (and slots 1, 2 under fuse012). The anchors' raw embeddings
          * are gathered once, before the fusion overwrites those rows of x, and kept in `pe` for
-         * the chain's first round. */
+         * the chain's first round. Slot 1/2 ops are declared strictly after slot 0's scatter and
+         * tap using dedicated op handles so `fu`, `fu_g`, `ea`, and `row_s` keep overlapping
+         * [first_def, last_use] intervals with no aliasing or RAD_E_STATE violation. */
         op_row0 = iota(0, row0, block);
         if (block_lo) op_row0_lo = iota(0, row0, block_lo);
-        if (fuse012) {
-            op_row1 = iota(1, row_s, block);
-            op_row2 = iota(2, row_s, block);
-            if (block_lo) {
-                op_row1_lo = iota(1, row_s, block_lo);
-                op_row2_lo = iota(2, row_s, block_lo);
-            }
-        }
         op_ea = gather(S, x, row0, pe);
         op_th = gather(S, final_hidden, 0, th);
         op_fen = decl_rmsnorm(b, S, E, dfly_eps, f_enorm, pe, cat);
@@ -778,25 +775,37 @@ struct Dfly {
         const rad_buf fg_out = fuse012 ? fu_g : fu;
         op_fgate = mk(b, "mul_weight", { RAD_RANGE("M", 1, S), RAD_INT("n", E), RAD_STR("dtype", "bf16") },
                       { f_gate }, { fu }, { fg_out });
-        if (fuse012) {
-            op_fgate1 = mk(b, "mul_weight", { RAD_RANGE("M", 1, S), RAD_INT("n", E), RAD_STR("dtype", "bf16") },
-                           { f_gate1 }, { fu }, { fu_g });
-            op_fgate2 = mk(b, "mul_weight", { RAD_RANGE("M", 1, S), RAD_INT("n", E), RAD_STR("dtype", "bf16") },
-                           { f_gate2 }, { fu }, { fu_g });
-        }
         op_fadd = add(S, pe, fg_out, ea);
         op_scatter = mk(b, "scatter_rows",
                         { RAD_RANGE("M", 1, S), RAD_INT("n", E), RAD_STR("dtype", "bf16") }, {},
                         { ea, row0, x }, { x });
         HY4_NEED(op_row0, "iota");
         HY4_NEED(!block_lo || op_row0_lo, "iota");
-        HY4_NEED(!fuse012 || (op_row1 && op_row2 && (!block_lo || (op_row1_lo && op_row2_lo))), "iota");
         HY4_NEED(op_ea && op_th, "gather_rows");
         HY4_NEED(op_fen && op_fhn, "rmsnorm");
-        HY4_NEED(p_fuse.ok() && op_fgate && (!fuse012 || (op_fgate1 && op_fgate2)) && op_fadd,
-                 "gemm_nt / mul_weight / add");
+        HY4_NEED(p_fuse.ok() && op_fgate && op_fadd, "gemm_nt / mul_weight / add");
         HY4_NEED(op_scatter, "scatter_rows");
         RAD_ARCH_TRY(t_fused.declare(b, nm, S, "dfly.fused", -1, RAD_BF16, E, ea));
+        if (fuse012) {
+            op_row1 = iota(1, row_s, block);
+            op_row2 = iota(2, row_s, block);
+            if (block_lo) {
+                op_row1_lo = iota(1, row_s, block_lo);
+                op_row2_lo = iota(2, row_s, block_lo);
+            }
+            op_ea_s = gather(S, x, row_s, ea);
+            op_fgate1 = mk(b, "mul_weight", { RAD_RANGE("M", 1, S), RAD_INT("n", E), RAD_STR("dtype", "bf16") },
+                           { f_gate1 }, { fu }, { fu_g });
+            op_fgate2 = mk(b, "mul_weight", { RAD_RANGE("M", 1, S), RAD_INT("n", E), RAD_STR("dtype", "bf16") },
+                           { f_gate2 }, { fu }, { fu_g });
+            op_fadd_s = add(S, ea, fu_g, ea);
+            op_scatter_s = mk(b, "scatter_rows",
+                              { RAD_RANGE("M", 1, S), RAD_INT("n", E), RAD_STR("dtype", "bf16") }, {},
+                              { ea, row_s, x }, { x });
+            HY4_NEED(op_row1 && op_row2 && (!block_lo || (op_row1_lo && op_row2_lo)), "iota");
+            HY4_NEED(op_ea_s && op_fgate1 && op_fgate2 && op_fadd_s && op_scatter_s,
+                     "gather_rows / mul_weight / add / scatter_rows (fuse012)");
+        }
 
         /* TP: the two exact reductions a layer, the output projection's and the MLP's partial sums
          * (one op each, shared by the layers), before the post norm and the residual add. */
@@ -1113,17 +1122,20 @@ struct Dfly {
             RAD_ARCH_TRY(linear(c_d, "dfly.correct_down", gtop, S, E, CW, c_down, cff, cd, RAD_SHARD_COL, {}, true));
         }
         /* Every round's rows of z (declared in the order they are issued: the rows, the gather,
-         * the norm, then the rounds). */
-        op_rowk_1 = mk(b, "iota", { RAD_RANGE("M", 1, depth), RAD_INT("start", 1), RAD_INT("step", 1) },
+         * the norm, then the rounds). With dfly_sample_from_anchor=true slot 0 predicts proposal 0
+         * (so=0); otherwise slot 0 is the anchor and proposal 0 reads slot 1 (so=1). */
+        const int64_t so = slot_offset();
+        const int64_t lo_rounds = block_lo ? (depth - (block - block_lo)) : 0;
+        op_rowk_1 = mk(b, "iota", { RAD_RANGE("M", 1, depth), RAD_INT("start", so), RAD_INT("step", 1) },
                        {}, {}, { rowk });
         HY4_NEED(op_rowk_1, "iota");
         for (int64_t k = 0; k < depth; ++k) {
             Step& st = steps[(size_t)k];
             st.rowk = rowk;
-            st.op_rowk = iota(k + 1, st.rowk, block);
-            if (block_lo && k < block_lo - 1) st.op_rowk_lo = iota(k + 1, st.rowk, block_lo);
+            st.op_rowk = iota(k + so, st.rowk, block);
+            if (k < lo_rounds) st.op_rowk_lo = iota(k + so, st.rowk, block_lo);
             HY4_NEED(st.op_rowk, "iota");
-            HY4_NEED(!(block_lo && k < block_lo - 1) || st.op_rowk_lo, "iota");
+            HY4_NEED(!(k < lo_rounds) || st.op_rowk_lo, "iota");
         }
         op_zk = gather(depth * S, z, rowk, zk);
         op_hn = decl_rmsnorm(b, depth * S, E, dfly_eps, c_hnorm, zk, ccat);
@@ -1359,21 +1371,21 @@ struct Dfly {
         if (fuse012) {
             RAD_ISSUE_N(c, op_fgate, n, brows(fu, n), RAD_W(f_gate), brows(fu_g, n));
             RAD_ISSUE_N(c, op_fadd, n, brows(pe, n), brows(fu_g, n), brows(ea, n));
-            t_fused.step(c, brows(ea, n), n);
             RAD_ISSUE_N(c, op_scatter, n, brows(ea, n), brows(row0, n), brows(x, M));
+            t_fused.step(c, brows(ea, n), n);
             if (blk > 1) {
                 RAD_ISSUE_N(c, blk == block ? op_row1 : op_row1_lo, n, brows(row_s, n));
-                RAD_ISSUE_N(c, op_ea, n, brows(x, M), brows(row_s, n), brows(ea, n));
+                RAD_ISSUE_N(c, op_ea_s, n, brows(x, M), brows(row_s, n), brows(ea, n));
                 RAD_ISSUE_N(c, op_fgate1, n, brows(fu, n), RAD_W(f_gate1), brows(fu_g, n));
-                RAD_ISSUE_N(c, op_fadd, n, brows(ea, n), brows(fu_g, n), brows(ea, n));
-                RAD_ISSUE_N(c, op_scatter, n, brows(ea, n), brows(row_s, n), brows(x, M));
+                RAD_ISSUE_N(c, op_fadd_s, n, brows(ea, n), brows(fu_g, n), brows(ea, n));
+                RAD_ISSUE_N(c, op_scatter_s, n, brows(ea, n), brows(row_s, n), brows(x, M));
             }
             if (blk > 2) {
                 RAD_ISSUE_N(c, blk == block ? op_row2 : op_row2_lo, n, brows(row_s, n));
-                RAD_ISSUE_N(c, op_ea, n, brows(x, M), brows(row_s, n), brows(ea, n));
+                RAD_ISSUE_N(c, op_ea_s, n, brows(x, M), brows(row_s, n), brows(ea, n));
                 RAD_ISSUE_N(c, op_fgate2, n, brows(fu, n), RAD_W(f_gate2), brows(fu_g, n));
-                RAD_ISSUE_N(c, op_fadd, n, brows(ea, n), brows(fu_g, n), brows(ea, n));
-                RAD_ISSUE_N(c, op_scatter, n, brows(ea, n), brows(row_s, n), brows(x, M));
+                RAD_ISSUE_N(c, op_fadd_s, n, brows(ea, n), brows(fu_g, n), brows(ea, n));
+                RAD_ISSUE_N(c, op_scatter_s, n, brows(ea, n), brows(row_s, n), brows(x, M));
             }
         } else {
             RAD_ISSUE_N(c, op_fgate, n, brows(fu, n), RAD_W(f_gate), brows(fu, n));

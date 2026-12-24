@@ -1,7 +1,12 @@
-/* hyv4flash_dfly21_test.cpp -- static manifest/declare/step/refusal/schema tests and libref
- * numerical parity check for Hy4.1-flash DFly2.1 (`fuse012` + `logit_correction` + `slot_scale`
- * pre-`out_proj` + `dfly_rms_norm_eps=1e-5` + `confidence_head [1, E+rank]`) alongside Hy4.0 DFly2
- * backward compatibility (`slot0` + `hidden_correction` + `depth=5`). */
+/* hyv4flash_dfly21_test.cpp -- host-only manifest/declare/step/refusal/schema/liveness tests and
+ * standalone C++ numerical oracle for Hy4.1-flash DFly2.1 (`fuse012` + `logit_correction` +
+ * `slot_scale` pre-`out_proj` + `dfly_rms_norm_eps=1e-5` + `dfly_sample_from_anchor=1` +
+ * `confidence_head [1, E+rank]`) alongside Hy4.0 DFly2 backward compatibility (`slot0` +
+ * `hidden_correction` + `depth=5`).
+ *
+ * Uses arch_fakes.h (RAD_TESTS_NO_CORE, does not link rad_core or rad_bufplan); validates buffer
+ * [first_def, last_use] liveness intervals and declared read/write membership directly over the
+ * recorded declare() and step() sequences. */
 #define RAD_ARCH_NO_EXPORTS 1
 
 #include "arch_fakes.h"
@@ -210,6 +215,80 @@ rad_weight w_handle(const RadBuilder& b, const std::string& name) {
     return 0;
 }
 
+struct LivenessResult {
+    bool ok = true;
+    std::string why;
+};
+
+/* Mirrors rad_bufplan's [first_def, last_use] check over declared ops and verifies every issued
+ * transient buffer operand is declared in its op's reads or writes and lies inside its live
+ * interval. Also checks that two named transient buffers overlap in lifetime when required. */
+LivenessResult validate_liveness(const RadBuilder& b, const RadCtx& c,
+                                 const std::string& no_alias_a = "",
+                                 const std::string& no_alias_b = "") {
+    LivenessResult res;
+    auto fail = [&](std::string msg) {
+        if (res.ok) {
+            res.ok = false;
+            res.why = std::move(msg);
+        }
+        return res;
+    };
+    const size_t nb = b.bufs.size();
+    std::vector<int> first_def(nb, -1), last_use(nb, -1);
+    for (size_t oi = 0; oi < b.ops.size(); ++oi) {
+        const RecOp& op = b.ops[oi];
+        auto touch = [&](rad_buf bh) {
+            if (bh < 1 || (size_t)bh > nb) return;
+            const size_t bi = (size_t)(bh - 1);
+            if (first_def[bi] < 0) first_def[bi] = (int)oi;
+            last_use[bi] = (int)oi;
+        };
+        for (rad_buf bh : op.reads) touch(bh);
+        for (rad_buf bh : op.writes) touch(bh);
+    }
+    for (size_t ii = 0; ii < c.issues.size(); ++ii) {
+        const RecIssue& is = c.issues[ii];
+        if (is.op < 1 || (size_t)is.op > b.ops.size()) continue;
+        const int oi = (int)(is.op - 1);
+        const RecOp& op = b.ops[(size_t)oi];
+        for (size_t k = 0; k < is.opd.size(); ++k) {
+            const RadOperand& od = is.opd[k];
+            if (od.kind != RAD_OPK_BUF || od.handle < 1 || (size_t)od.handle > nb) continue;
+            const size_t bi = (size_t)(od.handle - 1);
+            const RecBuf& buf = b.bufs[bi];
+            if (buf.d.kind == RAD_BUF_PERSIST) continue;
+            if (op.uses_declared) {
+                const bool in_r = std::find(op.reads.begin(), op.reads.end(), od.handle) != op.reads.end();
+                const bool in_w = std::find(op.writes.begin(), op.writes.end(), od.handle) != op.writes.end();
+                if (!in_r && !in_w)
+                    return fail("issue #" + std::to_string(ii) + " (" + op.op + ") uses undeclared buffer '" +
+                                buf.name + "'");
+            }
+            if (first_def[bi] < 0 || oi < first_def[bi] || oi > last_use[bi])
+                return fail("issue #" + std::to_string(ii) + " (" + op.op + ") uses buffer '" +
+                            buf.name + "' at op " + std::to_string(oi) + " outside [" +
+                            std::to_string(first_def[bi]) + ", " + std::to_string(last_use[bi]) + "]");
+        }
+    }
+    if (!no_alias_a.empty() && !no_alias_b.empty()) {
+        int ia = -1, ib = -1;
+        for (size_t i = 0; i < nb; ++i) {
+            if (b.bufs[i].name == no_alias_a) ia = (int)i;
+            if (b.bufs[i].name == no_alias_b) ib = (int)i;
+        }
+        if (ia < 0 || ib < 0) return fail("missing overlap check buffer");
+        const bool overlap = first_def[(size_t)ia] <= last_use[(size_t)ib] &&
+                             first_def[(size_t)ib] <= last_use[(size_t)ia];
+        if (!overlap)
+            return fail("buffers '" + no_alias_a + "' [" + std::to_string(first_def[(size_t)ia]) +
+                        ", " + std::to_string(last_use[(size_t)ia]) + "] and '" + no_alias_b +
+                        "' [" + std::to_string(first_def[(size_t)ib]) + ", " +
+                        std::to_string(last_use[(size_t)ib]) + "] do not overlap");
+    }
+    return res;
+}
+
 rad_kvgroup sparse_kv_handle(const RadBuilder& b) {
     for (size_t i = 0; i < b.kv_groups.size(); ++i)
         if (b.kv_groups[i].name == "kv_latent_sparse") return (rad_kvgroup)(i + 1);
@@ -270,16 +349,38 @@ TEST(hyv4flash_dfly21_manifest_declare_tp1_and_tp4) {
         CHECK(df.fuse012);
         CHECK(!df.hidden_correction);
         CHECK(df.logit_correction);
+        CHECK(df.sample_from_anchor);
+        CHECK_EQ(df.slot_offset(), 0);
         CHECK_EQ(df.block_size, 8);
         CHECK_EQ(df.max_depth, 7);
         CHECK_EQ(df.depth, 7);
-        CHECK_EQ(df.block, 8);
+        CHECK_EQ(df.block, 7);
         CHECK_EQ(df.block_lo, 4);
         CHECK(std::fabs(df.dfly_eps - 1e-5) < 1e-12);
         CHECK_EQ(std::string(b.drafter.name), std::string("dfly2.1"));
         CHECK_EQ(b.drafter.depth, 7);
-        CHECK_EQ(b.drafter.block, (int64_t)8);
+        CHECK_EQ(b.drafter.block, (int64_t)7);
         CHECK_EQ(b.drafter.kind, (int)RAD_DRAFT_BLOCK);
+
+        /* sample_from_anchor=true: op_rowk_1 and st.op_rowk start at 0; short block has 4 rounds. */
+        REQUIRE(df.op_rowk_1 != 0);
+        CHECK_EQ(pint(b.op_of(df.op_rowk_1), "start"), 0);
+        for (int k = 0; k < 7; ++k) {
+            CHECK_EQ(pint(b.op_of(df.steps[(size_t)k].op_rowk), "start"), k);
+            if (k < 4) {
+                REQUIRE(df.steps[(size_t)k].op_rowk_lo != 0);
+                CHECK_EQ(pint(b.op_of(df.steps[(size_t)k].op_rowk_lo), "start"), k);
+            } else {
+                CHECK_EQ(df.steps[(size_t)k].op_rowk_lo, (rad_op)0);
+            }
+        }
+        /* fuse012 uses dedicated slot-1/2 ops declared strictly after slot 0's scatter. */
+        CHECK(df.op_ea_s != 0 && df.op_ea_s != df.op_ea);
+        CHECK(df.op_fadd_s != 0 && df.op_fadd_s != df.op_fadd);
+        CHECK(df.op_scatter_s != 0 && df.op_scatter_s != df.op_scatter);
+        CHECK(df.op_ea_s > df.op_scatter);
+        CHECK(df.op_fgate1 > df.op_scatter && df.op_fgate2 > df.op_scatter);
+        CHECK(df.op_fadd_s > df.op_fgate2 && df.op_scatter_s > df.op_fadd_s);
 
         /* New DFly2.1 tensors present; removed DFly2.0 hidden_correction tensors absent. */
         CHECK(find_w_local(b, "dfly.fusion_gate1") != nullptr);
@@ -340,13 +441,16 @@ TEST(hyv4flash_dfly21_manifest_declare_tp1_and_tp4) {
             }
         CHECK_EQ(n_batched_head, 1);
 
-        /* Step sequence verification (full block = 8, rounds = 7; short block = 4, rounds = 3). */
-        for (int blk : { 8, 4 }) {
-            const int rounds = blk == 8 ? 7 : 3;
+        /* Step sequence verification (full block = 7, rounds = 7; short block = 4, rounds = 4). */
+        for (int blk : { 7, 4 }) {
+            const int rounds = blk == 7 ? 7 : 4;
             DraftHarness h(b, sparse_kv_handle(b), 2, blk, ctx.rank, world);
             hyv4flash::step(&h.ctx, &h.batch);
             CHECK(h.ctx.step_fail.empty());
             check_schemas(b, h.ctx);
+            const LivenessResult lv = validate_liveness(b, h.ctx, "dfly.fusion_out", "dfly.anchor_embed");
+            if (!lv.ok) fprintf(stderr, "    LIVENESS FAIL: %s\n", lv.why.c_str());
+            CHECK(lv.ok);
 
             /* fuse012 applies gate, gate1, gate2 and scatters 3 slots. */
             int n_fuse_sc = 0, n_lc_scale = 0, n_lc_out = 0, n_lc_add = 0;
@@ -442,6 +546,71 @@ TEST(hyv4flash_dfly21_refuses_invalid_configs) {
     { MetaKV m = hy41_dfly21_meta(); m.set("dfly_rms_norm_eps", "0"); expect_refuse(m, 7, 1, "positive"); }
     { MetaKV m = hy41_dfly21_meta(); m.set("dfly_logit_correction_rank", "12"); expect_refuse(m, 7, 1, "divisible by 8"); }
     { MetaKV m = hy41_dfly21_meta(); m.set("dfly_logit_correction_intermediate_size", "66"); expect_refuse(m, 7, 4, "evenly"); }
+
+    /* Omitting dfly_enable_hidden_correction when dfly_enable_logit_correction=1 defaults it off. */
+    {
+        MetaKV m = hy41_dfly21_meta();
+        m.drop("dfly_enable_hidden_correction");
+        RadBuilder b;
+        RadBuildCtx ctx = hy4_ctx(0, 1, 7);
+        REQUIRE_EQ(hyv4flash::declare(&b, m.meta(), &ctx), RAD_OK);
+        CHECK(hyv4flash::models[0]->df.served);
+        CHECK(!hyv4flash::models[0]->df.hidden_correction);
+        CHECK(hyv4flash::models[0]->df.logit_correction);
+    }
+}
+
+TEST(hyv4flash_dfly21_depth1_sample_from_anchor) {
+    MetaKV mk = hy41_dfly21_meta();
+    RadBuilder b;
+    RadBuildCtx ctx = hy4_ctx(0, 1, 1);
+    REQUIRE_EQ(hyv4flash::declare(&b, mk.meta(), &ctx), RAD_OK);
+    const auto& df = hyv4flash::models[0]->df;
+    REQUIRE(df.served);
+    CHECK(df.sample_from_anchor);
+    CHECK_EQ(df.depth, 1);
+    CHECK_EQ(df.block, 2);     /* rad_builder requires block >= 2 */
+    CHECK_EQ(df.block_lo, 0);
+    CHECK_EQ(b.drafter.block, (int64_t)2);
+    CHECK_EQ(pint(b.op_of(df.steps[0].op_rowk), "start"), 0);
+    DraftHarness h(b, sparse_kv_handle(b), 1, 2, 0, 1);
+    hyv4flash::step(&h.ctx, &h.batch);
+    CHECK(h.ctx.step_fail.empty());
+    check_schemas(b, h.ctx);
+    const LivenessResult lv = validate_liveness(b, h.ctx, "dfly.fusion_out", "dfly.anchor_embed");
+    if (!lv.ok) fprintf(stderr, "    LIVENESS FAIL: %s\n", lv.why.c_str());
+    CHECK(lv.ok);
+}
+
+TEST(hyv4flash_dfly21_liveness_validator_catches_old_fuse012_bug) {
+    /* Recreates the f496d9cf defect: op_ea declared for (x, row0 -> pe) and reused with
+     * (x, row_s -> ea), with op_row1 declared before op_scatter so row_s expires early. */
+    RadBuilder b;
+    RadBufDecl bd{};
+    bd.kind = RAD_BUF_TRANSIENT;
+    bd.dtype = RAD_BF16;
+    bd.rank = 2;
+    bd.shape[0] = 4;
+    bd.shape[1] = 16;
+    const rad_buf x = rad_decl_buffer(&b, "x", &bd);
+    const rad_buf pe = rad_decl_buffer(&b, "pe", &bd);
+    const rad_buf ea = rad_decl_buffer(&b, "ea", &bd);
+    const rad_buf fu = rad_decl_buffer(&b, "fu", &bd);
+    const rad_buf row0 = rad_decl_buffer(&b, "row0", &bd);
+    const rad_buf row_s = rad_decl_buffer(&b, "row_s", &bd);
+
+    const rad_op op_row1 = hyv4flash::mk(&b, "iota", {}, {}, {}, { row_s });
+    const rad_op op_ea = hyv4flash::mk(&b, "gather_rows", {}, {}, { x, row0 }, { pe });
+    const rad_op op_fgate = hyv4flash::mk(&b, "mul_weight", {}, {}, { fu }, { fu });
+    const rad_op op_scatter = hyv4flash::mk(&b, "scatter_rows", {}, {}, { ea, row0, x }, { x });
+    (void)op_row1; (void)op_fgate;
+
+    RadCtx c{};
+    c.b = &b;
+    /* Reusing op_ea with row_s and ea must fail validate_liveness. */
+    c.issues.push_back({ op_ea, { RAD_B(x), RAD_B(row_s), RAD_B(ea) }, 1, 0 });
+    c.issues.push_back({ op_scatter, { RAD_B(ea), RAD_B(row_s), RAD_B(x) }, 1, 0 });
+    CHECK(!validate_liveness(b, c).ok);
 }
 
 TEST(hyv4flash_dfly21_numerical_parity_tp1_and_tp4) {

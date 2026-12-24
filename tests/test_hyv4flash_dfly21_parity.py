@@ -38,7 +38,7 @@ def silu(x: np.ndarray) -> np.ndarray:
 
 def main() -> int:
     rng = np.random.default_rng(20261224)
-    E, R, I, V, B, ROUNDS, W = 64, 128, 128, 256, 8, 7, 4
+    E, R, I, V, B, ROUNDS, W = 64, 128, 128, 256, 7, 7, 4
     r = lambda *sh: bf16_rne(rng.normal(0.0, 0.25, size=sh).astype(np.float32))
 
     # fuse012
@@ -73,8 +73,8 @@ def main() -> int:
     slot_scale = np.array([0.15, -0.3, 0.55, 0.8, 1.2, -0.45, 0.95], dtype=np.float32)
 
     # Pre- vs post-out_proj slot_scale differ once bf16-rounded into out_proj.
-    # Batched base logits: zk = z[1 : 1 + ROUNDS]
-    zk = z[1 : 1 + ROUNDS]
+    # sample_from_anchor=True: slot 0..ROUNDS-1 predict proposals 0..ROUNDS-1 (B = 7).
+    zk = z[:ROUNDS]
     base_batched = zk.astype(np.float64) @ lm_head.astype(np.float64).T
     full_logits = np.empty((ROUNDS, V), dtype=np.float32)
     tp4_logits = np.empty((ROUNDS, V), dtype=np.float32)
