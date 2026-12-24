@@ -17,7 +17,7 @@ models:
     ngram-placement: ram
     kv-cache-dtype: i8
     prefix-cache-mib: 65536
-    max-model-len: 524288
+    max-model-len: 262144
     max-num-seqs: 16
     max-num-batched-tokens: 4096
     prefill-staging: "off"
