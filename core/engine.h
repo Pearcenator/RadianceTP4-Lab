@@ -1106,10 +1106,11 @@ private:
     rad_buf  couple_state_buf_ = 0;                    /* rank 0's state plane */
     std::vector<rad_buf> couple_draws_rank_;           /* the draws plane, by rank */
     int64_t  couple_rows_ = 0;                       /* the state plane's rows per round */
-    RadMtpCoupleDraw*  couple_draw_stage_ = nullptr;   /* pinned [max_seqs] */
+    RadMtpCoupleDraw*  couple_draw_stage_[2] = {};     /* double-buffered pinned [max_seqs] */
+    int                couple_stage_slot_ = 0;         /* active slot in couple_draw_stage_ */
     RadMtpCoupleState* couple_readback_  = nullptr;    /* pinned [rounds, couple_rows_] */
-    std::vector<RadEvent> couple_copy_ev_;             /* per-rank H2D copy fence for couple_draw_stage_ */
-    std::vector<uint8_t>  couple_copy_armed_;          /* whether couple_copy_ev_[r] has an in-flight copy */
+    std::vector<RadEvent> couple_copy_ev_[2];          /* per-slot, per-rank H2D copy fence */
+    std::vector<uint8_t>  couple_copy_armed_[2];       /* whether couple_copy_ev_[slot][r] is in flight */
     std::vector<RadMtpCoupleDraw> couple_by_card_;      /* the plan's draw per card slot */
     RadMtpCoupleState  couple_bound_[RAD_MTP_COUPLE_MAX_ROUNDS] = {};
     bool couple_evidence_ = false;   /* the completed-verify line was written (once a process) */

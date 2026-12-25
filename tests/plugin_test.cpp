@@ -931,34 +931,36 @@ TEST(libr4d_resolves_the_all_reduce_by_message_size) {
     };
 
     CHECK_EQ(band_names(bands(3, 1, chunk)),
-             "8192:ar_oneshot_3rank_exact 524288:ar_oneshot_3rank_exact "
-             "5242880:ar_twoshot_3rank_exact ");
+             "8192:ar_oneshot_3rank_exact 131072:ar_oneshot_3rank_exact "
+             "524288:ar_oneshot_3rank_exact 5242880:ar_twoshot_3rank_exact ");
     CHECK_EQ(band_names(bands(4, 1, chunk)),
-             "8192:ar_oneshot_4rank_exact 524288:ar_oneshot_4rank_exact "
-             "5242880:ar_twoshot_4rank_exact ");
+             "8192:ar_oneshot_4rank_exact 131072:ar_oneshot_4rank_exact "
+             "524288:ar_twoshot_4rank_exact 5242880:ar_twoshot_4rank_exact ");
     CHECK_EQ(band_names(bands(8, 1, chunk)),
-             "8192:ar_oneshot_8rank_exact 524288:ar_twoshot_8rank_exact "
-             "5242880:ar_twoshot_8rank_exact ");
+             "8192:ar_oneshot_8rank_exact 131072:ar_twoshot_8rank_exact "
+             "524288:ar_twoshot_8rank_exact 5242880:ar_twoshot_8rank_exact ");
     CHECK_EQ(band_names(bands(3, 0, chunk)),
-             "8192:ar_twoshot_3rank_ti8 524288:ar_twoshot_3rank_ti8 5242880:ar_twoshot_3rank_ti8 ");
+             "8192:ar_twoshot_3rank_ti8 131072:ar_twoshot_3rank_ti8 "
+             "524288:ar_twoshot_3rank_ti8 5242880:ar_twoshot_3rank_ti8 ");
     CHECK_EQ(band_names(bands(4, 0, chunk)),
-             "8192:ar_twoshot_4rank_ti8 524288:ar_twoshot_4rank_ti8 5242880:ar_twoshot_4rank_ti8 ");
+             "8192:ar_twoshot_4rank_ti8 131072:ar_twoshot_4rank_ti8 "
+             "524288:ar_twoshot_4rank_ti8 5242880:ar_twoshot_4rank_ti8 ");
     CHECK_EQ(band_names(bands(2, 0, chunk)),
-             "8192:ar_oneshot_2rank_wht6 524288:ar_oneshot_2rank_wht6 "
-             "5242880:ar_oneshot_2rank_wht6 ");
+             "8192:ar_oneshot_2rank_wht6 131072:ar_oneshot_2rank_wht6 "
+             "524288:ar_oneshot_2rank_wht6 5242880:ar_oneshot_2rank_wht6 ");
     CHECK_EQ(band_names(bands(2, 1, chunk)),
-             "8192:ar_oneshot_2rank_exact 524288:ar_oneshot_2rank_exact "
-             "5242880:ar_oneshot_2rank_exact ");
+             "8192:ar_oneshot_2rank_exact 131072:ar_oneshot_2rank_exact "
+             "524288:ar_oneshot_2rank_exact 5242880:ar_oneshot_2rank_exact ");
 
     /* A 16384-token chunk is two-shot to its end: the two-shot's bound guards its word offsets,
      * it is not a prefill size, and a chunk past 20971520 elements would otherwise fall back to
      * the one-shot's twice-as-heavy send. */
     CHECK_EQ(band_names(bands(4, 1, 16384)),
-             "8192:ar_oneshot_4rank_exact 524288:ar_oneshot_4rank_exact "
-             "41943040:ar_twoshot_4rank_exact ");
+             "8192:ar_oneshot_4rank_exact 131072:ar_oneshot_4rank_exact "
+             "524288:ar_twoshot_4rank_exact 41943040:ar_twoshot_4rank_exact ");
     CHECK_EQ(band_names(bands(3, 1, 16384)),
-             "8192:ar_oneshot_3rank_exact 524288:ar_oneshot_3rank_exact "
-             "41943040:ar_twoshot_3rank_exact ");
+             "8192:ar_oneshot_3rank_exact 131072:ar_oneshot_3rank_exact "
+             "524288:ar_oneshot_3rank_exact 41943040:ar_twoshot_3rank_exact ");
 
     /* At `overlap` 1 (an all-reduce beside compute) the four-rank two-shot band takes the lane
      * rows, exact and lossy; the one-shot band has no lane row past two ranks. Three and eight ranks
@@ -972,24 +974,29 @@ TEST(libr4d_resolves_the_all_reduce_by_message_size) {
         g.set_i("overlap", 1);
         return r.build_bands("all_reduce", "numel", width, chunk * width, g);
     };
-    CHECK_EQ(band_names(lane(4, 1)), "8192:ar_oneshot_4rank_exact 524288:ar_oneshot_4rank_exact "
-             "5242880:ar_twoshot_4rank_exact_lane ");
-    CHECK_EQ(band_names(lane(4, 0)), "8192:ar_twoshot_4rank_ti8_lane 524288:ar_twoshot_4rank_ti8_lane "
-             "5242880:ar_twoshot_4rank_ti8_lane ");
-    CHECK_EQ(band_names(lane(3, 1)), "8192:ar_oneshot_3rank_exact 524288:ar_oneshot_3rank_exact "
-             "5242880:ar_twoshot_3rank_exact ");
-    CHECK_EQ(band_names(lane(8, 1)), "8192:ar_oneshot_8rank_exact 524288:ar_twoshot_8rank_exact "
-             "5242880:ar_twoshot_8rank_exact ");
+    CHECK_EQ(band_names(lane(4, 1)),
+             "8192:ar_oneshot_4rank_exact 131072:ar_oneshot_4rank_exact "
+             "524288:ar_twoshot_4rank_exact_lane 5242880:ar_twoshot_4rank_exact_lane ");
+    CHECK_EQ(band_names(lane(4, 0)),
+             "8192:ar_twoshot_4rank_ti8_lane 131072:ar_twoshot_4rank_ti8_lane "
+             "524288:ar_twoshot_4rank_ti8_lane 5242880:ar_twoshot_4rank_ti8_lane ");
+    CHECK_EQ(band_names(lane(3, 1)),
+             "8192:ar_oneshot_3rank_exact 131072:ar_oneshot_3rank_exact "
+             "524288:ar_oneshot_3rank_exact 5242880:ar_twoshot_3rank_exact ");
+    CHECK_EQ(band_names(lane(8, 1)),
+             "8192:ar_oneshot_8rank_exact 131072:ar_twoshot_8rank_exact "
+             "524288:ar_twoshot_8rank_exact 5242880:ar_twoshot_8rank_exact ");
 
     /* Above the two-shot's bound the one-shot takes the message back. */
     CHECK_EQ(band_names(bands(4, 1, 131072)),
-             "8192:ar_oneshot_4rank_exact 524288:ar_oneshot_4rank_exact "
-             "268435456:ar_twoshot_4rank_exact 335544320:ar_oneshot_4rank_exact ");
+             "8192:ar_oneshot_4rank_exact 131072:ar_oneshot_4rank_exact "
+             "524288:ar_twoshot_4rank_exact 268435456:ar_twoshot_4rank_exact "
+             "335544320:ar_oneshot_4rank_exact ");
 
-    /* A step that never exceeds the bound stays on the one-shot, split only at the eight-rank
-     * edge. */
+    /* A step up to 327680 elements splits into 1-shot <= 131072 and 2-shot > 131072 on 4 ranks. */
     CHECK_EQ(band_names(bands(4, 1, 128)),
-             "8192:ar_oneshot_4rank_exact 327680:ar_oneshot_4rank_exact ");
+             "8192:ar_oneshot_4rank_exact 131072:ar_oneshot_4rank_exact "
+             "327680:ar_twoshot_4rank_exact ");
 
     /* Eight ranks have no lossy wire: every band is a miss that names the request. */
     const std::vector<Band> none = bands(8, 0, chunk);
@@ -1005,10 +1012,11 @@ TEST(libr4d_resolves_the_all_reduce_by_message_size) {
     for (const Band& b : bands(3, 0, chunk)) CHECK_EQ(b.dom[RAD_DOMAIN_DEVICE].ranged_div, 32ll);
     for (const Band& b : bands(4, 0, chunk)) CHECK_EQ(b.dom[RAD_DOMAIN_DEVICE].ranged_div, 128ll);
     const std::vector<Band> exact4 = bands(4, 1, chunk);
-    REQUIRE_EQ(exact4.size(), 3u);
+    REQUIRE_EQ(exact4.size(), 4u);
     CHECK_EQ(exact4[0].dom[RAD_DOMAIN_DEVICE].ranged_div, 0ll);
     CHECK_EQ(exact4[1].dom[RAD_DOMAIN_DEVICE].ranged_div, 0ll);
     CHECK_EQ(exact4[2].dom[RAD_DOMAIN_DEVICE].ranged_div, 64ll);
+    CHECK_EQ(exact4[3].dom[RAD_DOMAIN_DEVICE].ranged_div, 64ll);
     for (const Band& b : bands(3, 1, chunk)) CHECK_EQ(b.dom[RAD_DOMAIN_DEVICE].ranged_div, 0ll);
 }
 

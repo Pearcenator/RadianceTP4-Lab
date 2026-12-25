@@ -4463,6 +4463,7 @@ __global__ __launch_bounds__(THR) void ar_rmsnorm_had_quant_i8g_wide_kernel(
     FqArWideKargs<WS> K_arg) {
     (void)K_arg;
     constexpr int NPEERS = WS - 1;
+    if (CH::on) r4d_chain_flush_scalar();
     {
         const auto Kw0 = fq_ar_wide_karg<WS>();
         R4DArWidePeers<int4, NPEERS> wake_peers;
@@ -4687,6 +4688,8 @@ __global__ __launch_bounds__(THR) void ar_rmsnorm_post_had_quant_i8g_wide_kernel
     uint32_t nkb, float eps, float post_eps, float wadd, uint32_t r_ld, uint32_t y_ld,
     uint32_t q_ld, uint32_t s_ld, int slot_stride16, int rank, int drain, int acq, int pub,
     long long* gate, unsigned int* gate_ctr) {
+    if (CH::on) r4d_chain_flush_scalar();
+    r4d_ar_wide_link_wake<WS>(peers);
     if (CH::on) r4d_chain_wait();
     constexpr int NPEERS = WS - 1;
     extern __shared__ uint16_t rowbuf[];
@@ -4713,7 +4716,7 @@ __global__ __launch_bounds__(THR) void ar_rmsnorm_post_had_quant_i8g_wide_kernel
         for (int p = 0; p < NPEERS; ++p) ps[p][k] = v;
     }
 
-    r4d_ar_handshake<WS>(peers, my_flags, b, rank, 2u * sq, drain, acq, pub);
+    r4d_ar_handshake_lds<WS>(peers, my_flags, b, rank, 2u * sq, drain, acq, pub);
     r4d_ar_link_landed(gate, gate_word, gate_ctr, (unsigned int)nb, tid);
 
     const int4* src4[WS];
@@ -4784,7 +4787,7 @@ __device__ __forceinline__ void ar_rmsnorm_post_had_quant_i8g_tail_body(
             const int lim = w1 < R4D_PHT_LEN(owner) ? w1 : R4D_PHT_LEN(owner);
             for (int k = w0 + tid; k < lim; k += nt) dst[k] = src[k];
         }
-        r4d_ar_handshake<WS>(peers, my_flags, b, rank, 2u * sq - 1u, drain, acq, pub);
+        r4d_ar_handshake_lds<WS>(peers, my_flags, b, rank, 2u * sq - 1u, drain, acq, pub);
         const int4* src[WS];
 #pragma unroll
         for (int r = 0; r < WS; ++r)
@@ -4798,7 +4801,7 @@ __device__ __forceinline__ void ar_rmsnorm_post_had_quant_i8g_tail_body(
 #pragma unroll
             for (int p = 0; p < NPEERS; ++p) pa[p][sh_max + k] = o;
         }
-        r4d_ar_handshake<WS>(peers, my_flags, b, rank, 2u * sq, drain, acq, pub);
+        r4d_ar_handshake_lds<WS>(peers, my_flags, b, rank, 2u * sq, drain, acq, pub);
         r4d_ar_link_landed(gate, gate_word, gate_ctr, (unsigned int)nbt, (unsigned int)tid);
         for (int p = 0; p < NPEERS; ++p) {
             const int owner = peers.rank[p];
@@ -4911,7 +4914,7 @@ __device__ __forceinline__ void ar_rmsnorm_post_had_quant_i8g_sp_body(
         int4* dst = peers.scratch[p] + my_slot + (size_t)b * n16;
         for (int k = (int)tid; k < n16; k += (int)THR) dst[k] = src[k];
     }
-    r4d_ar_handshake<WS>(peers, my_flags, b, rank, 2u * sq - 1u, drain, acq, pub);
+    r4d_ar_handshake_lds<WS>(peers, my_flags, b, rank, 2u * sq - 1u, drain, acq, pub);
 
     if (b < R4D_PHSP_NR(rank)) {
         const int row = R4D_PHSP_R0(rank) + b;
@@ -4956,7 +4959,7 @@ __device__ __forceinline__ void ar_rmsnorm_post_had_quant_i8g_sp_body(
         }
     }
 
-    r4d_ar_handshake<WS>(peers, my_flags, b, rank, 2u * sq, drain, acq, pub);
+    r4d_ar_handshake_lds<WS>(peers, my_flags, b, rank, 2u * sq, drain, acq, pub);
     r4d_ar_link_landed(gate, gate_word, gate_ctr, (unsigned int)gridDim.x, tid);
 
     for (int p = 0; p < NPEERS; ++p) {
@@ -4991,10 +4994,13 @@ __device__ __forceinline__ void ar_rmsnorm_post_had_quant_i8g_sp_body(
     eps, post_eps, wadd, r_ld, q_ld, s_ld, slot_stride16, rank, drain, acq, pub, gate, gate_ctr
 template <bool WF32, uint32_t THR, int WS, uint32_t SUB = 2>
 __global__ __launch_bounds__(THR) void ar_rmsnorm_post_had_quant_i8g_sp_kernel(R4D_ARPHSP_PARAMS) {
+    r4d_ar_wide_link_wake<WS>(peers);
     ar_rmsnorm_post_had_quant_i8g_sp_body<WF32, THR, WS, SUB>(R4D_ARPHSP_ARGS);
 }
 template <bool WF32, uint32_t THR, int WS, uint32_t SUB = 2>
 __global__ __launch_bounds__(THR) void r4dchain_ar_rmsnorm_post_had_quant_i8g_sp(R4D_ARPHSP_PARAMS) {
+    r4d_chain_flush_scalar();
+    r4d_ar_wide_link_wake<WS>(peers);
     r4d_chain_wait();
     ar_rmsnorm_post_had_quant_i8g_sp_body<WF32, THR, WS, SUB>(R4D_ARPHSP_ARGS);
     r4d_chain_done();
@@ -6036,6 +6042,8 @@ extern "C" int r4d_ar_rmsnorm_post_had_quant_i8g_4rank(
     try {
         const long slot_bytes = 2L * WS * slot_stride16 * 16;
         const long flag_bytes = (long)nb * WS * (long)sizeof(unsigned int);
+        const long wake_bytes =
+            ((long)(WS + 2) * R4D_AR_WIDE_MAX_BLOCKS + 1) * (long)sizeof(unsigned int);
         r4d_ar_check_extent(my_scratch, slot_bytes, "ar_rmsnorm_post_had_quant_i8g_4rank", "my_scratch");
         r4d_ar_check_extent(my_flags, flag_bytes, "ar_rmsnorm_post_had_quant_i8g_4rank", "my_flags");
         r4d_ar_check_extent(seq_ctrs, 2L * R4D_AR_WIDE_MAX_BLOCKS * (long)sizeof(unsigned int),
@@ -6043,6 +6051,8 @@ extern "C" int r4d_ar_rmsnorm_post_had_quant_i8g_4rank(
         for (int i = 0; i < NPEERS; ++i) {
             r4d_ar_check_extent(ps[i], slot_bytes, "ar_rmsnorm_post_had_quant_i8g_4rank", "peer scratch");
             r4d_ar_check_extent(pf[i], flag_bytes, "ar_rmsnorm_post_had_quant_i8g_4rank", "peer flags");
+            r4d_ar_check_extent(pf[i], wake_bytes, "ar_rmsnorm_post_had_quant_i8g_4rank",
+                                "peer flags (wake word)");
         }
     } catch (...) {
         return -8;

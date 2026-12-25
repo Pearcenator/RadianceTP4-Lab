@@ -70,6 +70,10 @@ int r4d_rad_mla_row_norm_rope_store(const RadArgs*, RadStream);
  * (32 sequences verifying four tokens) and a 2048-token prefill chunk is 10 MiB. A multiple of 128
  * (see pAllReduce's `numel`). */
 #define R4D_AR_WIDE_ONESHOT_MAX_ELEMS 524288
+/* Four-rank exact crossover: on 4x R9700 PCIe 4.0 x16, coded two-shot (1.5x message) beats
+ * one-shot (3x message) above 256 KiB BF16 (131072 elements). Keep 3- and 6-rank on the
+ * wider bound above. Multiple of 128 so band boundaries stay aligned with C_DIV(numel, 64/128). */
+#define R4D_AR_4RANK_ONESHOT_MAX_ELEMS 131072
 /* The same bound at eight ranks, where the one-shot's (ws-1)*N is seven times the message and
  * loses early: on eight R9700 the two-shot is faster from 16384 elements on (21.6 against 26.3
  * us), at a 48-row decode message of 4096 wide 3.4 times. A multiple of 64, the 8-rank
@@ -1466,7 +1470,7 @@ static const RadConstraint cArTsExact6[] = {
 };
 static const RadConstraint cArTsExact4[] = {
     C_EQ("world_size", 4), C_EQ("exact", 1), C_IN("dtype", "bf16 fp16 f16 fp32 f32"),
-    C_DIV("numel", 64), C_GE("numel", R4D_AR_WIDE_ONESHOT_MAX_ELEMS + 1),
+    C_DIV("numel", 64), C_GE("numel", R4D_AR_4RANK_ONESHOT_MAX_ELEMS + 1),
     C_LE("numel", R4D_AR_TWOSHOT_WIDE_MAX_ELEMS),
     C_P2P,
 };
@@ -1474,7 +1478,7 @@ static const RadConstraint cArTsExact4[] = {
  * wide launch above, which holds the card beside the other piece's work. */
 static const RadConstraint cArTsExact4Lane[] = {
     C_EQ("world_size", 4), C_EQ("exact", 1), C_IN("dtype", "bf16 fp16 f16 fp32 f32"),
-    C_DIV("numel", 64), C_GE("numel", R4D_AR_WIDE_ONESHOT_MAX_ELEMS + 1),
+    C_DIV("numel", 64), C_GE("numel", R4D_AR_4RANK_ONESHOT_MAX_ELEMS + 1),
     C_LE("numel", R4D_AR_TWOSHOT_WIDE_MAX_ELEMS),
     C_EQ("overlap", 1), C_P2P,
 };
@@ -2247,6 +2251,10 @@ static const RadConstraint cGemmNtQGatedIqr[] = {
 };
 static const RadConstraint cGemmNtQGatedI8[] = {
     C_LE("M", 64), C_DIV("K", R4D_I8_GROUP), C_DIV("N", 256), C_EQ("group", R4D_I8_GROUP),
+    C_IN("dtype", "i8a8h"), C_IN("act", "silu"),
+};
+static const RadConstraint cGemmNtQGatedIq8r[] = {
+    C_LE("M", 64), C_DIV("K", R4D_I8_GROUP_WIDE), C_DIV("N", 512), C_EQ("group", R4D_I8_GROUP_WIDE),
     C_IN("dtype", "i8a8h"), C_IN("act", "silu"),
 };
 static const RadConstraint cGemmNtQQuantFp8I8[] = {
@@ -5639,6 +5647,12 @@ ROW_DEV_NOTUNE("gemm_i8a8_gated", "gemm_nt_q_gated", "gemm",
     "M <= 64; K a multiple of 128; N a multiple of 256; group 128; dtype i8a8h; act silu",
     "i8 A with f32 scale per (row, 128 K), fragment-order i8 W with bf16 scale per (row, 128 K), rotated int8 codes and f32 scales out; byte-identical to K-parallel gemm_i8a8 + gated_had_quant_i8g",
     R4D_PRIO_ONLY, cGemmNtQGatedI8, r4d_rad_gemm_i8a8_gated, r4d_rad_gemm_i8a8_gated_scratch, r4d_rad_layout_i8_block, r4d_rad_relayout_i8_block, nullptr, r4d_rad_unrelayout_i8_block),
+
+ROW_DEV_NOTUNE("gemm_iq8r_gated", "gemm_nt_q_gated", "gemm",
+    "gemm_i8a8_gated at IQ8R's group 256: a block per 16-column tile computes gate and up, stages bf16(silu(gate)*up) to scratch, and the 16th block of each 256-column group rotates each 128-wide half and quantises under one shared scale into (q, scale)",
+    "M <= 64; K a multiple of 256; N a multiple of 512; group 256; dtype i8a8h; act silu",
+    "i8 A with f32 scale per (row, 256 K), fragment-order rotated i8 gate_up W with bf16 scale per (row, 256 K), rotated int8 codes and f32 scales per (row, 256) out (plus optional bf16 y)",
+    R4D_PRIO_ONLY, cGemmNtQGatedIq8r, r4d_rad_gemm_i8a8_gated, r4d_rad_gemm_i8a8_gated_scratch, r4d_rad_layout_i8_block, r4d_rad_relayout_i8_block, nullptr, r4d_rad_unrelayout_i8_block),
 
 ROW_DEV_NOTUNE("gemm_i8a8_quant_fp8", "gemm_nt_q_quant_fp8", "gemm",
     "K-parallel int8 GEMM with fused per-32 E4M3 activation quantisation: a block per 32-column group runs KW waves on each 16-row half, reduces in LDS, rounds to bf16, takes the 32-column absmax via one cross-half lane exchange, and writes E4M3 codes and f32 scales (ue8m0 optional) with no global scratch or atomics",

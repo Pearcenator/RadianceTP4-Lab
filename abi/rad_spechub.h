@@ -93,7 +93,13 @@ static inline RAD_SPECHUB_HD uint32_t rad_mtp_couple_pack_mode(int sampled, floa
 }
 static inline RAD_SPECHUB_HD float rad_mtp_couple_eff_temp(uint32_t mode, float fallback) {
     const uint32_t tm = mode >> 8;
-    return tm > 0u ? (float)tm * 0.001f : fallback;
+    if (tm == 0u) return fallback;
+    const float req = (float)tm * 0.001f;
+    /* Serial drafters pass fallback == 1.0f (exact request temperature). Block drafters pass a
+     * sharpness multiplier < 1.0f (e.g. 0.6f): scale request temperature down, clamping the
+     * multiplier below req = 0.5f so low-temp requests stay sharp and never collapse past 0.05f. */
+    const float eff = (fallback > 0.0f && fallback < 1.0f && req >= 0.5f) ? (req * fallback) : req;
+    return eff > 0.05f ? eff : 0.05f;
 }
 
 static inline RAD_SPECHUB_HD double rad_spechub_positive(double a) { return a > 0 ? a : 0; }

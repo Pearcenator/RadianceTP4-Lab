@@ -529,6 +529,13 @@ public:
     int detach_compute();
     /* Whether copies go to the DMA engine (bound device supports a prefetch DMA queue). */
     bool dma_active() const { return mover_dma_; }
+    /* Number of swap/promotion copies currently in flight on this rank. */
+    int64_t in_flight() const {
+        int64_t n = 0;
+        for (const Move& m : moves_)
+            if (m.state == Move::State::Copying) ++n;
+        return n;
+    }
     /* Whether transfer_stream() is currently sharing the compute stream. */
     bool shares_compute_stream() const { return mover_shared_; }
 

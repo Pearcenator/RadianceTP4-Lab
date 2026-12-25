@@ -618,7 +618,9 @@ extern "C" void r4d_ar_wres_write_4rank_coded(
 /* The coded form's conditions: bf16, a message that shards evenly into whole waves' 32 chunks
  * (256 values) a rank, and a slot that holds two coded regions. */
 int r4d_ar_twoshot_coded_ok(long n_elem, long dtype, long world, long slot_stride16) {
-  if (dtype != 0 || world <= 0 || n_elem % (world * 256) != 0) return 0;
+  if (dtype != 0 || world <= 0) return 0;
+  if (world == 4) return r4d_coded4::coded_u4_fits_slot(n_elem, slot_stride16 * 16) ? 1 : 0;
+  if (n_elem % (world * 256) != 0) return 0;
   const long SL = n_elem / 8 / world;
   return 2 * r4d_arc_region_bytes(SL) <= (size_t)slot_stride16 * 16 ? 1 : 0;
 }

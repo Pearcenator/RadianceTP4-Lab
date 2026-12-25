@@ -79,6 +79,7 @@ __global__ void r4d_ar_oneshot_wide_exact_kernel(
     int drain, int acq, int pub, long long* gate, unsigned int* gate_ctr,
     const int4* __restrict__ in4b = nullptr, int4* __restrict__ out4b = nullptr, int n16a = 0) {
   constexpr int NPEERS = WS - 1;
+  if (CH::on) r4d_chain_flush_scalar();
   r4d_ar_wide_link_wake<WS>(peers);
   if (CH::on) r4d_chain_wait();
   // The reduce holds WS source words live per output word, so the 2x unroll spills at ws=8.
@@ -175,6 +176,7 @@ __global__ void r4d_ar_hc_write_wide_kernel(
     int hc, long irow, long hrow, int slot_stride16, int rank, int drain, int acq, int pub,
     long long* gate, unsigned int* gate_ctr) {
   constexpr int NPEERS = WS - 1;
+  if (CH::on) r4d_chain_flush_scalar();
   r4d_ar_wide_link_wake<WS>(peers);
   if (CH::on) r4d_chain_wait();
 
@@ -253,6 +255,7 @@ __global__ void r4d_ar_gather_hc_write_wide_kernel(
     int hc, long irow, long hrow, int slot_stride16, int rank, int drain, int acq, int pub,
     R4dArGather G, const int* __restrict__ inv, long long* gate, unsigned int* gate_ctr) {
   constexpr int NPEERS = WS - 1;
+  if (CH::on) r4d_chain_flush_scalar();
   r4d_ar_wide_link_wake<WS>(peers);
   if (CH::on) r4d_chain_wait();
 
@@ -404,6 +407,7 @@ __global__ void r4d_ar_hc_write_wide_reg_kernel(
     int hc, long irow, long hrow, int slot_stride16, int rank, int drain, int acq, int pub,
     long long* gate, unsigned int* gate_ctr) {
   constexpr int NPEERS = WS - 1;
+  if (CH::on) r4d_chain_flush_scalar();
   r4d_ar_wide_link_wake<WS>(peers);
   if (CH::on) r4d_chain_wait();
   const int b = blockIdx.x, nb = gridDim.x, tid = threadIdx.x;
@@ -452,6 +456,7 @@ __global__ void r4d_ar_gather_hc_write_wide_reg_kernel(
     int hc, long irow, long hrow, int slot_stride16, int rank, int drain, int acq, int pub,
     R4dArGather G, long long* gate, unsigned int* gate_ctr) {
   constexpr int NPEERS = WS - 1;
+  if (CH::on) r4d_chain_flush_scalar();
   r4d_ar_wide_link_wake<WS>(peers);
   if (CH::on) r4d_chain_wait();
   const int b = blockIdx.x, nb = gridDim.x, tid = threadIdx.x, nt = blockDim.x;
@@ -567,6 +572,8 @@ static void ar_wide_launch(const long* peer_scratch, const long* peer_flags, lon
   // (block, source rank), seq a handshake and a parity word per block of capacity (r4d_ar_seq.h).
   const long slot_bytes = 2L * WS * (long)slot_stride16 * 16;
   const long flag_bytes = (long)nb * WS * (long)sizeof(unsigned int);
+  const long wake_bytes =
+      ((long)(WS + 2) * R4D_AR_WIDE_MAX_BLOCKS + 1) * (long)sizeof(unsigned int);
   r4d_ar_check_extent(my_scratch, slot_bytes, "all_reduce", "my_scratch");
   r4d_ar_check_extent(my_flags, flag_bytes, "all_reduce", "my_flags");
   r4d_ar_check_extent(seq_ctrs, 2L * R4D_AR_WIDE_MAX_BLOCKS * (long)sizeof(unsigned int),
@@ -574,6 +581,7 @@ static void ar_wide_launch(const long* peer_scratch, const long* peer_flags, lon
   for (int i = 0; i < NPEERS; ++i) {
     r4d_ar_check_extent(peer_scratch[i], slot_bytes, "all_reduce", "peer scratch");
     r4d_ar_check_extent(peer_flags[i], flag_bytes, "all_reduce", "peer flags");
+    r4d_ar_check_extent(peer_flags[i], wake_bytes, "all_reduce", "peer flags (wake word)");
   }
 
   hipStream_t st = (hipStream_t)stream_i;
@@ -990,6 +998,7 @@ __global__ void r4d_ar_wres_write_wide_kernel(
     int slot_stride16, int rank, int drain, int acq, int pub,
     long long* gate, unsigned int* gate_ctr) {
   constexpr int NPEERS = WS - 1;
+  if (CH::on) r4d_chain_flush_scalar();
   r4d_ar_wide_link_wake<WS>(peers);
   if (CH::on) r4d_chain_wait();
 
@@ -1105,6 +1114,8 @@ extern "C" void r4d_ar_wres_write_4rank_oneshot(
 
   const long slot_bytes = 2L * WS * slot_stride16 * 16;
   const long flag_bytes = (long)nb * WS * (long)sizeof(unsigned int);
+  const long wake_bytes =
+      ((long)(WS + 2) * R4D_AR_WIDE_MAX_BLOCKS + 1) * (long)sizeof(unsigned int);
   r4d_ar_check_extent(my_scratch, slot_bytes, "ar_wres_write_4rank_oneshot", "my_scratch");
   r4d_ar_check_extent(my_flags, flag_bytes, "ar_wres_write_4rank_oneshot", "my_flags");
   r4d_ar_check_extent(seq_ctrs, 2L * R4D_AR_WIDE_MAX_BLOCKS * (long)sizeof(unsigned int),
@@ -1112,6 +1123,8 @@ extern "C" void r4d_ar_wres_write_4rank_oneshot(
   for (int i = 0; i < NPEERS; ++i) {
     r4d_ar_check_extent(ps_arr[i], slot_bytes, "ar_wres_write_4rank_oneshot", "peer scratch");
     r4d_ar_check_extent(pf_arr[i], flag_bytes, "ar_wres_write_4rank_oneshot", "peer flags");
+    r4d_ar_check_extent(pf_arr[i], wake_bytes, "ar_wres_write_4rank_oneshot",
+                        "peer flags (wake word)");
   }
 
   hipStream_t st = (hipStream_t)stream;

@@ -289,7 +289,7 @@ struct Dec {
             static_assert(!TR || (pbit(1) + F::L - B <= 32u && pbit(2) + F::L - B <= 32u &&
                                   pbit(3) + F::L - B <= 32u),
                           "a column's continuation in one dword");
-            const uint32_t rp = rt % c.run_tiles == 0u ? rt + c.run_tiles - 1u : rt - 1u;
+            const uint32_t rp = (rt & (c.run_tiles - 1u)) == 0u ? rt + c.run_tiles - 1u : rt - 1u;
             const r4d_iqr_gu32 up = (r4d_iqr_gu32)(c.W + ((size_t)rp * c.nkb + kb) * ub +
                                                    (size_t)lane * (LANE_BITS / 8u));
 #pragma unroll

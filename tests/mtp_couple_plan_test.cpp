@@ -396,7 +396,13 @@ TEST(pack_temp_encodes_request_temperature_and_keeps_validity) {
     CHECK_EQ(stage[0].mode & 0xFFu, 1u);
     CHECK_EQ(stage[0].mode >> 8, 700u);
     const float eff = rad_mtp_couple_eff_temp(stage[0].mode, 0.6f);
-    CHECK(eff > 0.6999f && eff < 0.7001f);
+    CHECK(eff > 0.4199f && eff < 0.4201f);
+    const float eff_serial = rad_mtp_couple_eff_temp(stage[0].mode, 1.0f);
+    CHECK(eff_serial > 0.6999f && eff_serial < 0.7001f);
+    const float eff_low = rad_mtp_couple_eff_temp(rad_mtp_couple_pack_mode(1, 0.3f), 0.6f);
+    CHECK(eff_low > 0.2999f && eff_low < 0.3001f);
+    const float eff_floor = rad_mtp_couple_eff_temp(rad_mtp_couple_pack_mode(1, 0.02f), 0.6f);
+    CHECK(eff_floor > 0.0499f && eff_floor < 0.0501f);
     CHECK_EQ(stage[1].mode, 0u);
     CHECK_EQ(rad_mtp_couple_eff_temp(1u, 0.6f), 0.6f);
 
