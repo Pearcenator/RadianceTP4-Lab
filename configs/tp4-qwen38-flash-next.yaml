@@ -1,7 +1,5 @@
 # 4 x 32 GiB Radeon AI PRO R9700 (128 GiB VRAM, gfx1201, 210 W); 256 GiB host RAM.
 # Qwen 3.8 Flash Next (114 GiB IQR-V4 container, all_vram at TP4, 256K context, i8 KV).
-# Launch with:
-#   RADIANCE_HC_QUANT_E4M3=1
 # Edit `model:` path before starting.
 server:
   host: 127.0.0.1
@@ -20,10 +18,12 @@ models:
     max-model-len: 262144
     placement: all_vram
     embedding-placement: vram
+    ngram-placement: ram
     kv-cache-dtype: i8
     prefix-cache-mib: 20480
     prefix-cache-ttl: 0
     max-num-batched-tokens: 4096
+    checkpoint-interval: 4096
     checkpoint-policy: tip-only
     tp-wire: exact
     weight-prefetch: "off"
@@ -36,13 +36,10 @@ models:
     draft-depth-stop: 0.88
     draft-depth-lag: 1
     draft-depth-load: "on"
-    prefill-span: 4
-    prefill-span-min: 0
-    prefill-span-first: "on"
+    prefill-span: 1
     busy-prefill-chunk: 1088
     prefix-resume: nearest
     reasoning-effort-map:
-      high: medium
       "off": "off"
       none: "off"
       minimal: "off"

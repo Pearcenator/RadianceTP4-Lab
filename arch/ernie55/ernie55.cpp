@@ -102,6 +102,7 @@ struct Model {
     rad_buf head_bf16 = 0;
     rad_op embed = 0, embed_ar = 0, attn_ar = 0, ar_post_attn = 0, ar_post_l0 = 0, zero_y = 0,
            expand = 0, contract = 0, norm = 0, gather = 0, head_op = 0, head_cast = 0, multimax = 0;
+    int64_t ar_post_max = 0;
     /* --calib-dir: trunk linear Hessians (`calib` when lo == 0) or routed-expert Hessians
      * (`exp_calib` when lo >= 1). */
     CalibFull     calib;
@@ -917,8 +918,9 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
     if (ErnieHca::split_of(g).out) {
         m.attn_ar = GlmTp::reduce(b, g, m.y, true);
         if (!m.attn_ar) return RAD_E_INVAL;
-        if (g.world == 3 && rad_op_declared(b, "ar_mhc_post") != 0) {
-            const int64_t fuse_max = g.max_tok < 32 ? g.max_tok : 32;
+        if ((g.world == 3 || g.world == 4) && rad_op_declared(b, "ar_mhc_post") != 0) {
+            const int64_t fuse_cap = g.world == 4 ? 64 : 32;
+            const int64_t fuse_max = g.max_tok < fuse_cap ? g.max_tok : fuse_cap;
             auto decl_ar_post = [&](rad_buf h, rad_buf out) {
                 return rw(b,
                           RAD_OP(b, "ar_mhc_post",
@@ -931,6 +933,7 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
             m.ar_post_attn = decl_ar_post(m.h0, m.h1);
             m.ar_post_l0 = decl_ar_post(m.h1, m.h0);
             if (!m.ar_post_attn || !m.ar_post_l0) return RAD_E_INVAL;
+            m.ar_post_max = fuse_max;
         }
         if (g.attn_zero) {
             m.zero_y = rw(b, RAD_OP(b, "fill",
@@ -1030,7 +1033,7 @@ static void step(RadCtx* c, const RadBatch* batch) {
         }
         /* The split inputs join their gather on every rank, before the attention all_reduce. */
         if (l.cs_gated >= 0) m.calib.tap(c, (size_t)l.cs_gated, T);
-        if (m.ar_post_attn && T <= 32) {
+        if (m.ar_post_attn && T <= m.ar_post_max) {
             RAD_ISSUE_N(c, m.ar_post_attn, T, brows(m.y, T), brows(m.h0, T), brows(m.post, T),
                         brows(m.comb, T), brows(m.h1, T));
         } else {
@@ -1052,7 +1055,7 @@ static void step(RadCtx* c, const RadBatch* batch) {
                 if (l.cs_ffn >= 0) m.calib.tap(c, (size_t)l.cs_ffn, T);
             }
             if (l.cs_dff >= 0) m.calib.tap(c, (size_t)l.cs_dff, T);
-            if (m.ar_post_l0 && T <= 32) {
+            if (m.ar_post_l0 && T <= m.ar_post_max) {
                 RAD_ISSUE_N(c, m.ar_post_l0, T, brows(m.y, T), brows(m.h1, T), brows(m.post, T),
                             brows(m.comb, T), brows(m.h0, T));
             } else {
@@ -1060,7 +1063,7 @@ static void step(RadCtx* c, const RadBatch* batch) {
                 l.ffn_hc.write(c, T);
             }
         } else {
-            const bool take_ar = m.ar_post_l0 && l.moe.op_trunk_ar && T <= 32;
+            const bool take_ar = m.ar_post_l0 && l.moe.op_trunk_ar && T <= m.ar_post_max;
             if (l.ffn_hc.op_pre_nq) {
                 l.ffn_hc.read_nq(c, T, l.ffn_gain, m.act);
             } else {

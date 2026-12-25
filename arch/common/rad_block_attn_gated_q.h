@@ -796,9 +796,9 @@ inline int AttnGatedQ::declare(RadBuilder* b, Names& nm, const Geom& geom, int l
                                          RAD_STR("act", "sigmoid")),
                               RAD_NOWEIGHTS);
         };
-        /* Verify/decode band ceiling: gated decode handles up to 8 query rows (`q_len * gqa` within
+        /* Verify/decode band ceiling: gated decode handles up to 16 query rows (`q_len * gqa` within
          * the wave budget), falling back to op_attn + op_gq for larger prefill steps. */
-        constexpr int64_t kDecodeGqMax = 8;
+        constexpr int64_t kDecodeGqMax = 16;
         op_attn_gq_dense = probe_gq_dense(g.max_tok);
         if (op_attn_gq_dense) {
             attn_gq_dense_qmax = g.max_tok;
