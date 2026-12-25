@@ -36,7 +36,7 @@
 <text class="val" x="718" y="144">447.4</text>
 <text class="valm" x="396" y="160">TTFT 30 ms</text>
 <rect class="track" x="806" y="132" width="290" height="16" rx="4" />
-<rect x="806" y="132" width="235.6" height="16" rx="4" fill="#f59e0b" />
+<rect x="806" y="132" width="235.5" height="16" rx="4" fill="#f59e0b" />
 <text class="val" x="1106" y="144">11,200</text>
 <text class="valm" x="806" y="160">@64K prompt · 16K: 11,388</text>
 <line class="grid" x1="28" y1="176" x2="1182" y2="176" />
@@ -45,13 +45,13 @@
 <text class="mmeta" x="44" y="212" clip-path="url(#model-col)">IQ8R · all_vram · MTP-4</text>
 <text class="mmeta" x="44" y="227" clip-path="url(#model-col)">nemochonk-nano-iq8r-head-tp4.rad</text>
 <rect class="track" x="396" y="194" width="312" height="16" rx="4" />
-<rect x="396" y="194" width="242.0" height="16" rx="4" fill="#e5484d" />
-<text class="val" x="718" y="206">347.0</text>
+<rect x="396" y="194" width="252.2" height="16" rx="4" fill="#e5484d" />
+<text class="val" x="718" y="206">361.7</text>
 <text class="valm" x="396" y="222">TTFT 40 ms</text>
 <rect class="track" x="806" y="194" width="290" height="16" rx="4" />
 <rect x="806" y="194" width="290.0" height="16" rx="4" fill="#f59e0b" />
-<text class="val" x="1106" y="206">13,785</text>
-<text class="valm" x="806" y="222">@64K prompt · 16K: 13,688</text>
+<text class="val" x="1106" y="206">13,789</text>
+<text class="valm" x="806" y="222">@64K prompt · 16K: 13,673</text>
 <line class="grid" x1="28" y1="238" x2="1182" y2="238" />
 <circle cx="33" cy="254" r="4" fill="#f97316" />
 <text class="mname" x="44" y="258">Qwen 3.8 Flash Next</text>
@@ -62,7 +62,7 @@
 <text class="val" x="718" y="268">334.3</text>
 <text class="valm" x="396" y="284">TTFT 50 ms</text>
 <rect class="track" x="806" y="256" width="290" height="16" rx="4" />
-<rect x="806" y="256" width="179.2" height="16" rx="4" fill="#f59e0b" />
+<rect x="806" y="256" width="179.1" height="16" rx="4" fill="#f59e0b" />
 <text class="val" x="1106" y="268">8,517</text>
 <text class="valm" x="806" y="284">@64K prompt · 16K: 8,489</text>
 <line class="grid" x1="28" y1="300" x2="1182" y2="300" />
@@ -142,7 +142,7 @@
 <text class="val" x="718" y="640">133.1</text>
 <text class="valm" x="396" y="656">TTFT 87 ms</text>
 <rect class="track" x="806" y="628" width="290" height="16" rx="4" />
-<rect x="806" y="628" width="64.8" height="16" rx="4" fill="#f59e0b" />
+<rect x="806" y="628" width="64.7" height="16" rx="4" fill="#f59e0b" />
 <text class="val" x="1106" y="640">3,078</text>
 <text class="valm" x="806" y="656">@64K prompt · 16K: 3,870</text>
 <line class="grid" x1="28" y1="672" x2="1182" y2="672" />
@@ -159,6 +159,6 @@
 <text class="val" x="1106" y="702">7,458</text>
 <text class="valm" x="806" y="718">@64K prompt · 16K: 6,429</text>
 <line class="grid" x1="28" y1="738" x2="1182" y2="738" />
-<text class="sub" x="28" y="762">Updated Dec 24, 2026 · 9:04 p.m. CST · Source: docs/benchmarks/history.json</text>
+<text class="sub" x="28" y="762">Updated Dec 24, 2026 · 9:40 p.m. CST · Source: docs/benchmarks/history.json</text>
 <text class="valm" x="1182" y="762" text-anchor="end">Interactive history &amp; filters: pearcenator.github.io/RadianceTP4-Lab</text>
 </svg>
