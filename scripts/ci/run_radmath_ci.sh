@@ -463,6 +463,14 @@ run_stage_3() {
   local stage3_md="${OUT_DIR}/stage3_summary.md"
   : > "${stage3_md}"
 
+  if [[ -f "${RADIANCE_DIR}/scripts/record_benchmark.py" && -f "${RADIANCE_DIR}/docs/benchmarks/history.json" ]]; then
+    echo "=== Benchmark sync check (history.json == summary.svg == README.md) ==="
+    python3 "${RADIANCE_DIR}/scripts/record_benchmark.py" --check \
+      --history "${RADIANCE_DIR}/docs/benchmarks/history.json" \
+      --svg "${RADIANCE_DIR}/docs/benchmarks/summary.svg" \
+      --readme "${RADIANCE_DIR}/README.md"
+  fi
+
   cmake -S "${RADIANCE_DIR}" -B "${BUILD_DIR}" -G Ninja \
     -DRAD_WITH_HIP=OFF \
     -DRAD_BUILD_FULL_R4D=OFF \

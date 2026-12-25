@@ -37,6 +37,9 @@ MODEL_CATALOG: dict[str, dict[str, Any]] = {
         "tp": 4,
         "config": "configs/tp4-qwen4-35b-opencast.yaml",
         "color": "#e5484d",
+        "role": "35B-A3B MoE (`IQ6R` + MTP-11 + OpenCast `4.1.0`)",
+        "weights_md": "Local IQ6R + `.ocast` v2 (or [StillDeadcode IQ8R-RTN](https://huggingface.co/StillDeadcode/qwen4-35b-a3b-iq8r-rtn))",
+        "readme_notes": "5p (`4K/48G/tip-only`, `AR_CODED=1`, `HC_QUANT_E4M3=1`), `p99 12.0 ms`, `16K PF 11,388`, `19.57 GiB` KV",
     },
     "qwen38-flash-next": {
         "name": "Qwen 3.8 Flash Next",
@@ -46,6 +49,9 @@ MODEL_CATALOG: dict[str, dict[str, Any]] = {
         "tp": 4,
         "config": "configs/tp4-qwen38-flash-next.yaml",
         "color": "#f97316",
+        "role": "MoE (`IQR-V4`, 114 GiB, `all_vram`, i8 KV)",
+        "weights_md": "[StillDeadcode/qwen3.8-next-flash-iqr-v4](https://huggingface.co/StillDeadcode/qwen3.8-next-flash-iqr-v4)",
+        "readme_notes": "5p (`4K/n9`, `prefill-span: 4`, `tip-only`), `10.58 GiB/card` KV, `p99 15.0 ms`, `16K PF 8,489`",
     },
     "mistral-nano-95b": {
         "name": "Mistral Nano 95B",
@@ -55,16 +61,22 @@ MODEL_CATALOG: dict[str, dict[str, Any]] = {
         "tp": 4,
         "config": "configs/tp4-nemochonk-nano-allvram.yaml",
         "color": "#38bdf8",
+        "role": "95B-A7B latent MoE (`IQ8R`, `all_vram`, MTP-4)",
+        "weights_md": "[StillDeadcode/mistral-5-nano-iq8r-rtn](https://huggingface.co/StillDeadcode/mistral-5-nano-iq8r-rtn) or [Pearcenator TP4 RAD](https://huggingface.co/Pearcenator/NemoChonk-Nano-95B-IQ8R-Head-TP4-RAD)",
+        "readme_notes": "20p Wave C (`dot4 MXFP4 T<=320`, `mqa_sparse_pair_h256`), `p99 9.2 ms`, `c=8 951.2`, `c=16 954.9`, `16K PF 13,831`",
     },
     "hy4.1-flash": {
         "name": "Hy4.1 Flash",
         "short": "Hy4.1 Flash",
-        "quant": "IQR-V4 4.66 bpw · DFly2.1-4 · 512K i8 KV",
+        "quant": "IQR-V4 4.66 bpw · DFly2.1-5 · 256K i8 KV",
         "file": "hy41-flash-iqr-v4-4.66bpw.rad",
         "tp": 4,
         "config": "configs/tp4-hy41-flash.yaml",
         "color": "#22c55e",
         "default_live": True,
+        "role": "220B MoE + Engram + DFly2.1 (`4.66 bpw` IQR-V4 `v2`, 154 GiB, 256K i8 KV)",
+        "weights_md": "[`hy41-flash-iqr-v4-4.66bpw.rad`](https://huggingface.co/Pearcenator/Hy4.1-flash-IQR-V4-4.66bpw-RAD)",
+        "readme_notes": "20p Wave B (`spec=5`, `mb=8k`, `ckpt=8k`, `hp=24576`, `shadow=4`), `p99 16.9 ms`, `c=16 619.4`, `16K PF 6,133`, `mean KLD 0.07703` / `94.35%` top-1; env: `RADIANCE_HY4_INDEXER=fp8`, `RADIANCE_MOE_IQR_FRAGPF=0`, `RADIANCE_MLA_BQ4=1`, `RADIANCE_HY4_MOE_PASS_ROWS=2048`",
     },
     "hy4-flash-ar": {
         "name": "Hy4 Flash Auto Router",
@@ -74,6 +86,7 @@ MODEL_CATALOG: dict[str, dict[str, Any]] = {
         "tp": 4,
         "config": "configs/tp4-hy4-flash-ar.yaml",
         "color": "#3fb950",
+        "retired": True,
     },
     "ernie55-flash": {
         "name": "ERNIE 5.5 Flash Preview",
@@ -83,6 +96,9 @@ MODEL_CATALOG: dict[str, dict[str, Any]] = {
         "tp": 4,
         "config": "configs/tp4-ernie55-flash.yaml",
         "color": "#a78bfa",
+        "role": "MoE (`IQ8R` + `IQR-V4`, 121 GiB, DSpark-7)",
+        "weights_md": "Local `ernie55-u21.rad` (or [gostar77 IQ8R + DSpark](https://huggingface.co/gostar77/ernie-5.5-flash-iq8r-dspark-radiance))",
+        "readme_notes": "5p (`prefill-span: 4`, `p99 32.5 ms`, `16K PF 2,607`, `3.78 GiB` KV); Wave F config uses `prefill-span: 1` for `+5.76 GiB/card` VRAM (`2,113` 64K PF)",
     },
     "mistral-flash-422b": {
         "name": "Mistral Flash 422B",
@@ -92,6 +108,10 @@ MODEL_CATALOG: dict[str, dict[str, Any]] = {
         "tp": 4,
         "config": "configs/tp4-nemochonk-flash-256gib.yaml",
         "color": "#ec4899",
+        "role": "422B-A24B latent MoE (`IQ3R` `u3`/`u4` GPTQ, 165.6 GiB, MTP-3 + Suffix)",
+        "weights_md": "[Pearcenator/NemoChonk-Flash-422B-Pruned-IQ3R-GPTQ-RAD](https://huggingface.co/Pearcenator/NemoChonk-Flash-422B-Pruned-IQ3R-GPTQ-RAD)",
+        "extra_config_md": " / [`TP2 192G`](configs/tp2-nemochonk-flash-192gib.yaml)",
+        "readme_notes": "20p Wave C (`4K`, `hp=65536`, `shadow=4`, `mqa_sparse_pair_h256`), `p99 25.8 ms`, `c=8 309.6`, `c=16 331.0`, `16K PF 4,633`",
     },
     "hemmingway-1.5": {
         "name": "Hemmingway 1.5",
@@ -101,6 +121,9 @@ MODEL_CATALOG: dict[str, dict[str, Any]] = {
         "tp": 2,
         "config": "configs/tp4-hemmingway-1.5.yaml",
         "color": "#14b8a6",
+        "role": "27B fine-tune (`IQ4R-S`, 14 GiB, TP2 `all_vram`)",
+        "weights_md": "[gostar77/hemmingway-1.5-iq4r-s-tool-tail-mtp-gptq](https://huggingface.co/gostar77/hemmingway-1.5-iq4r-s-tool-tail-mtp-gptq)",
+        "readme_notes": "TP2 `all_vram` with adaptive MTP-5 (`16K PF 3,870`, retained from v2.11.0 baseline)",
     },
     "deepseek-v41-flash": {
         "name": "DeepSeek V4.1 Flash 1214",
@@ -110,6 +133,10 @@ MODEL_CATALOG: dict[str, dict[str, Any]] = {
         "tp": 4,
         "config": "configs/tp4-ds41-256gib.yaml",
         "color": "#f59e0b",
+        "role": "MoE + MLA + Engram + MXFP4 DSpark (`1.83 bpw` IQR-V4, 236.1 GiB, 256K fp8 KV)",
+        "weights_md": "[Pearcenator/DeepSeek-V4.1-Flash-1214-V2-IQR-V4-1.83bpw-RAD](https://huggingface.co/Pearcenator/DeepSeek-V4.1-Flash-1214-V2-IQR-V4-1.83bpw-RAD)",
+        "extra_config_md": " / [21-preset matrix](configs/tp2-ds41-128gib.yaml)",
+        "readme_notes": "Wave D (`draft-suffix: on`, persistent async workers, chained DSpark SwiGLU, `ts_min=131072`), `file_edit 166.7`, `update p50 17.3 ms`",
     },
     "muse-glimmer-1.5": {
         "name": "Muse Glimmer 1.5 30B",
@@ -119,6 +146,9 @@ MODEL_CATALOG: dict[str, dict[str, Any]] = {
         "tp": 4,
         "config": "configs/tp4-muse-glimmer-1.5.yaml",
         "color": "#94a3b8",
+        "role": "30B multimodal (`IQ8R`, `all_vram`, DFlash2-15 + coupling, `bf16` KV)",
+        "weights_md": "[Danielkgr/Muse-Glimmer-1.5-30B-IQ8R-Radiance](https://huggingface.co/Danielkgr/Muse-Glimmer-1.5-30B-IQ8R-Radiance)",
+        "readme_notes": "20p Wave E (`gemm_iq8r_gated`, chained `h128_gqa8w`, RAM vision tower `+3.24 GiB/card` KV), `c=4 586.9`, `c=8 757.1` (`840.7` adaptive); `RADIANCE_DFLASH2_QTEMP=0.75` hits `268.7` decode",
     },
 }
 
@@ -364,10 +394,12 @@ def latest_by_model(hist: dict[str, Any]) -> dict[str, dict[str, Any]]:
     return out
 
 
-def render_summary_svg(hist: dict[str, Any], svg_path: Path) -> None:
+def render_summary_svg_text(hist: dict[str, Any]) -> str:
     latest = latest_by_model(hist)
     rows: list[dict[str, Any]] = []
     for mk, meta in MODEL_CATALOG.items():
+        if meta.get("retired"):
+            continue
         run = latest.get(mk)
         if not run:
             continue
@@ -405,7 +437,7 @@ def render_summary_svg(hist: dict[str, Any], svg_path: Path) -> None:
 
     rows.sort(key=lambda r: r["decode"], reverse=True)
     if not rows:
-        return
+        return ""
 
     max_dec = max(max(r["decode"] for r in rows), 100.0)
     max_pf = max(max(r["prefill"] for r in rows), 1000.0)
@@ -449,7 +481,7 @@ def render_summary_svg(hist: dict[str, Any], svg_path: Path) -> None:
         "</defs>",
         f'<rect class="bg" x="0.5" y="0.5" width="{width-1}" height="{height-1}" rx="10" />',
         f'<text class="title" x="{pad_x}" y="34">RadianceTP4-Lab · Production Model Speeds (4x R9700, 210 W)</text>',
-        f'<text class="sub" x="{pad_x}" y="56">Radiance v2.13.0 + TP4-Lab (meeow + Profundus) · BetterBench 26.12.2.2 weighted decode &amp; 64K cold prefill</text>',
+        f'<text class="sub" x="{pad_x}" y="56">Radiance v2.13.0 + TP4-Lab (Waves A-F) · BetterBench 26.12.2.2 weighted decode &amp; 64K cold prefill</text>',
         f'<rect class="badge" x="{width - pad_x - 196}" y="20" width="196" height="24" rx="12" />',
         f'<text class="badge-txt" x="{width - pad_x - 98}" y="35.5" text-anchor="middle">gfx1201 · 128 GiB VRAM</text>',
         f'<line class="grid" x1="{pad_x}" y1="{header_h - 6}" x2="{width - pad_x}" y2="{header_h - 6}" />',
@@ -514,17 +546,100 @@ def render_summary_svg(hist: dict[str, Any], svg_path: Path) -> None:
     parts.append(f'<text class="valm" x="{width - pad_x}" y="{fy}" text-anchor="end">Interactive history &amp; filters: pearcenator.github.io/RadianceTP4-Lab</text>')
     parts.append("</svg>\n")
 
+    return "\n".join(parts)
+
+
+def render_summary_svg(hist: dict[str, Any], svg_path: Path) -> None:
+    text = render_summary_svg_text(hist)
+    if not text:
+        return
     svg_path.parent.mkdir(parents=True, exist_ok=True)
-    svg_path.write_text("\n".join(parts))
+    svg_path.write_text(text)
+
+
+README_START = "<!-- BENCHMARKS-TABLE:START -->"
+README_END = "<!-- BENCHMARKS-TABLE:END -->"
+
+
+def render_readme_table(hist: dict[str, Any]) -> str:
+    latest = latest_by_model(hist)
+    rows: list[tuple[float, str]] = []
+    for mk, meta in MODEL_CATALOG.items():
+        if meta.get("retired"):
+            continue
+        run = latest.get(mk)
+        if not run:
+            continue
+        dec = run.get("decode") or {}
+        wtps = dec.get("weighted_tps") or 0.0
+        ttft = dec.get("ttft_p50_ms")
+        cats = dec.get("categories") or {}
+        code_tps = (cats.get("code") or {}).get("decode_tps")
+        reas_tps = (cats.get("reasoning") or {}).get("decode_tps")
+        pf = run.get("prefill") or {}
+        depths = pf.get("depths") or {}
+        pf64 = (depths.get("64000") or {}).get("pp_tps")
+        if pf64 is None:
+            pf64 = pf.get("headline_tps")
+        name_md = f"**{meta['name']}**"
+        if meta.get("default_live"):
+            name_md += " *(default live)*"
+        dec_md = f"**{wtps:.1f} tok/s**" if wtps else "—"
+        pf_md = f"**{pf64:,.0f} tok/s**" if pf64 else "—"
+        cr_md = (
+            f"{code_tps:.1f} / {reas_tps:.1f}"
+            if code_tps is not None and reas_tps is not None
+            else "—"
+        )
+        ttft_md = f"{ttft:.0f} ms" if ttft is not None else "—"
+        cfg = meta["config"]
+        cfg_md = f"[`{cfg}`]({cfg}){meta.get('extra_config_md', '')}"
+        notes = meta.get("readme_notes") or run.get("notes") or ""
+        line = (
+            f"| {name_md} | {meta.get('role', meta['quant'])} | "
+            f"{meta.get('weights_md', meta.get('file', ''))} | "
+            f"{dec_md} | {pf_md} | {cr_md} | {ttft_md} | {notes} | {cfg_md} |"
+        )
+        rows.append((wtps, line))
+
+    rows.sort(key=lambda r: r[0], reverse=True)
+    updated_cst = hist.get("updated_cst") or format_central(dt.datetime.now(dt.timezone.utc))
+    header = [
+        README_START,
+        f"Measured on **Radiance `v2.13.0` + TP4-Lab (Waves A–F)** (`BetterBench v26.12.2.2`, `210 W` per card, `tp-wire: exact`, PCIe 4.0 x16 root ports; auto-synced from [`docs/benchmarks/history.json`](docs/benchmarks/history.json) via [`scripts/record_benchmark.py`](scripts/record_benchmark.py) · updated {updated_cst}):",
+        "",
+        "| Model | Role / Quant | Container / Weights | Weighted Decode | Prefill 64K | Code / Reasoning | TTFT p50 | Notes / Required Env | TP4 Config |",
+        "| --- | --- | --- | ---: | ---: | ---: | ---: | --- | --- |",
+    ]
+    return "\n".join(header + [line for _, line in rows] + [README_END])
+
+
+def sync_readme(hist: dict[str, Any], readme_path: Path, check_only: bool = False) -> bool:
+    if not readme_path.exists():
+        return True
+    cur = readme_path.read_text()
+    i0 = cur.find(README_START)
+    i1 = cur.find(README_END)
+    if i0 < 0 or i1 < 0 or i1 < i0:
+        return True
+    want_block = render_readme_table(hist)
+    new_text = cur[:i0] + want_block + cur[i1 + len(README_END):]
+    if check_only:
+        return new_text == cur
+    if new_text != cur:
+        readme_path.write_text(new_text)
+    return True
 
 
 def main() -> None:
-    ap = argparse.ArgumentParser(description="Record BetterBench JSON runs and regenerate README SVG.")
+    ap = argparse.ArgumentParser(description="Record BetterBench JSON runs and regenerate README SVG + table.")
     ap.add_argument("--history", type=Path, default=Path("docs/benchmarks/history.json"))
     ap.add_argument("--svg", type=Path, default=Path("docs/benchmarks/summary.svg"))
-    ap.add_argument("--render-only", action="store_true", help="Only regenerate summary.svg from history.json")
+    ap.add_argument("--readme", type=Path, default=Path("README.md"))
+    ap.add_argument("--render-only", action="store_true", help="Only regenerate summary.svg and README.md from history.json")
+    ap.add_argument("--check", action="store_true", help="Verify summary.svg and README.md match history.json without writing")
     ap.add_argument("--model-key", choices=sorted(MODEL_CATALOG.keys()))
-    ap.add_argument("--radiance-version", default="v2.11.0")
+    ap.add_argument("--radiance-version", default="v2.13.0")
     ap.add_argument("--label", default="")
     ap.add_argument("--decode-json", type=Path)
     ap.add_argument("--prefill-json", type=Path)
@@ -534,6 +649,17 @@ def main() -> None:
     args = ap.parse_args()
 
     hist = load_history(args.history)
+    if args.check:
+        ok_svg = args.svg.exists() and args.svg.read_text() == render_summary_svg_text(hist)
+        ok_readme = sync_readme(hist, args.readme, check_only=True)
+        if not ok_svg or not ok_readme:
+            raise SystemExit(
+                f"Benchmark drift detected: summary.svg={'ok' if ok_svg else 'STALE'}, "
+                f"README.md={'ok' if ok_readme else 'STALE'}. Run: python3 scripts/record_benchmark.py --render-only"
+            )
+        print("Benchmarks in sync (history.json == summary.svg == README.md)")
+        return
+
     if not args.render_only:
         if not args.model_key:
             ap.error("--model-key is required unless --render-only is set")
@@ -554,8 +680,11 @@ def main() -> None:
             f"Recorded {entry['id']}: decode={((entry['decode'] or {}).get('weighted_tps'))} tok/s, "
             f"prefill64k={((entry['prefill'] or {}).get('headline_tps'))} tok/s"
         )
+    else:
+        save_history(args.history, hist)
     render_summary_svg(hist, args.svg)
-    print(f"Wrote {args.svg}")
+    sync_readme(hist, args.readme)
+    print(f"Wrote {args.svg} and synced {args.readme}")
 
 
 if __name__ == "__main__":
