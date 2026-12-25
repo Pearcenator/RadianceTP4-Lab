@@ -183,8 +183,13 @@ int kvstream_replica_owners(const std::vector<const Program*>& ranks, int32_t gr
         for (const auto& op : p.ops) {
             if (op.op == "qk_norm_rope_gate_kv_store_streamed") return RAD_E_INVAL;
             if (op.op != "kv_store_streamed") continue;
-            long long marker = -1;
-            if (!op.base.get_i("mirror_rank", &marker) || marker != r || op.bands.empty()) {
+            long long marker = -1, heads = 0, dim = 0, bs = 0;
+            const char* dtype = op.base.get_s("kv_dtype");
+            if (!op.base.get_i("mirror_rank", &marker) || marker != r || op.bands.empty() ||
+                !op.base.get_i("head_dim", &dim) || dim != 256 ||
+                !op.base.get_i("n_head_kv", &heads) || heads != 1 ||
+                !op.base.get_i("block_size", &bs) || bs != g.block_size ||
+                !dtype || std::strcmp(dtype, sdsa ? "fp8_ds" : "i8") != 0) {
                 RAD_ERR("kv streaming: inconsistent shared mirror declarations on rank %d", r);
                 return RAD_E_INVAL;
             }

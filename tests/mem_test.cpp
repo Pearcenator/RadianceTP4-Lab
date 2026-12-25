@@ -1972,6 +1972,9 @@ TEST(tp4_mirror_requires_explicit_replica_metadata_and_a_capable_writer_on_every
             g.head_off = r / 2;
             g.n_head_all = 2;
             p.ops = stream_program(g, 513).ops;
+            p.ops.back().base.set_i("head_dim", 256);
+            p.ops.back().base.set_i("n_head_kv", 1);
+            p.ops.back().base.set_s("kv_dtype", sdsa ? "fp8_ds" : "i8");
             p.ops.back().bands.front().dom[RAD_DOMAIN_DEVICE].row = &row;
             ranks.push_back(&p);
         }
@@ -1993,6 +1996,9 @@ TEST(tp4_mirror_requires_explicit_replica_metadata_and_a_capable_writer_on_every
         CHECK_EQ(kvstream_replica_owners(ranks, G_FULL, true, &owners), RAD_E_INVAL);
         last.replicated = sdsa;
         last.head_off = 1;
+        programs[3].ops.back().base.set_i("block_size", 16);
+        CHECK_EQ(kvstream_replica_owners(ranks, G_FULL, true, &owners), RAD_E_INVAL);
+        programs[3].ops.back().base.set_i("block_size", last.block_size);
         programs[3].ops.back().base.set_i("mirror_rank", 2);
         CHECK_EQ(kvstream_replica_owners(ranks, G_FULL, true, &owners), RAD_E_INVAL);
     }

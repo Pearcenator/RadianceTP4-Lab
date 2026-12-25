@@ -2486,8 +2486,13 @@ TEST(flash_next_tp4_shared_i8_kv_publishes_between_collectives_on_every_rank) {
         resolve_geom(graph, &blocks, &bbytes, &pitch);
         REQUIRE_EQ(blocks, 1048576);
         REQUIRE_EQ(bbytes, 2064);
-        for (bool stage : {false, true}) {
+        for (int pass = 0; pass < 3; ++pass) {
+            const bool stage = pass != 0, history = pass == 2;
             auto k = stage ? kit(graph, {}, {32}, 5000) : kit(graph, {1}, {});
+            if (history) {
+                k = history_pass(graph, *k);
+                k->b.n_draft_out = 0;
+            }
             StreamRig rig;
             attach_stream(graph, *k, rig, blocks, bbytes);
             RadCtx ctx{};
@@ -2513,10 +2518,28 @@ TEST(flash_next_tp4_shared_i8_kv_publishes_between_collectives_on_every_rank) {
                     const auto* after = graph.op_of(ctx.issues[i + 1].op);
                     CHECK(before && before->op == "all_gather");
                     CHECK(after && after->op == "all_gather");
+                    for (size_t j : {i - 1, i + 1}) {
+                        const auto& gather = ctx.issues[j];
+                        CHECK_EQ(gather.n, 4);
+                        REQUIRE_EQ(gather.opd.size(), 2u);
+                        CHECK(gather.opd[0].handle != gather.opd[1].handle);
+                        for (int k = 0; k < 2; ++k) {
+                            const auto& a = gather.opd[k];
+                            REQUIRE(a.handle > 0 && a.handle <= graph.bufs.size());
+                            const auto& d = graph.bufs[a.handle - 1].d;
+                            CHECK_EQ(d.dtype, RAD_F32);
+                            CHECK_EQ(a.offset, 0);
+                            CHECK_EQ(a.rows, k ? 4 : 1);
+                            CHECK_EQ(d.shape[0], a.rows);
+                            CHECK_EQ(d.shape[1], 4);
+                        }
+                    }
                 }
                 if (o->op == "kv_resolve") CHECK(++resolves <= stores);
+                if (history) CHECK(o->op != "kv_store");
             }
-            CHECK_EQ(stores, 2);
+            if (history) for (const auto& copy : ctx.stages) CHECK(copy.layer < 0);
+            CHECK_EQ(stores, history ? 1 : 2);
             CHECK_EQ(resolves, stage ? 0 : stores);
         }
     }

@@ -450,6 +450,8 @@ extern "C" int r4d_rad_kv_store_streamed_fp8ds(const RadArgs* a, RadStream s) {
     const long D = (long)r4d_geti_or(a, "head_dim", 0);
     const long nkv = (long)r4d_geti_or(a, "n_head_kv", 1);
     const long bs = (long)r4d_geti_or(a, "block_size", 0);
+    if (mirror_rank >= 0 && (a->rank != mirror_rank || a->world_size != 4 || D != 256 || bs != 1))
+        return R4D_NO(RAD_E_SHAPE);
     if (D < kGroup || D % kGroup || D > 32 * kGroup || nkv != 1 || bs < 1)
         return R4D_NO(RAD_E_SHAPE);
     if ((k->dtype != RAD_BF16 && k->dtype != RAD_F16 && k->dtype != RAD_F32) ||
