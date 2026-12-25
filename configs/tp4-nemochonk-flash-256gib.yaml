@@ -20,6 +20,7 @@ models:
     placement: expert_tiered
     weights-disk-tier: false
     host-pool-mib: 65536
+    place-shadow-slots: 4
     embedding-placement: ram
     vision-tower-placement: ram
     kv-cache-dtype: fp8

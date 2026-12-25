@@ -1204,8 +1204,8 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
     const char* exp_split_opt =
         rad_param_gets(meta->options, meta->n_options, "expert-split", "auto");
     if (std::strcmp(exp_split_opt, "auto") && std::strcmp(exp_split_opt, "width") &&
-        std::strcmp(exp_split_opt, "ep")) {
-        fprintf(stderr, "radiance: mistrallarge5: -o expert-split=%s; expected auto, width or ep\n",
+        std::strcmp(exp_split_opt, "ep") && std::strcmp(exp_split_opt, "experts")) {
+        fprintf(stderr, "radiance: mistrallarge5: -o expert-split=%s; expected auto, width, ep or experts\n",
                 exp_split_opt);
         return RAD_E_INVAL;
     }
@@ -1733,7 +1733,11 @@ static void step(RadCtx* c, const RadBatch* batch) {
                 prefetch_beside(c, l.op_pf_router_v && T >= kVerifyRows ? l.op_pf_router_v
                                                                         : l.op_pf_router,
                                 l.moe.moe.glm_router.projection, T);
-            if (!ov && l.bl.ffn == 'E' && m.dual_lane && T > 64 && l.ffn_junc.op_arw && l.moe.can_overlap()) {
+            static const int64_t dual_lane_min_t = [] {
+                const char* e = std::getenv("RADIANCE_ML5_DUAL_LANE_MIN_T");
+                return (e && e[0]) ? std::max<int64_t>(0, std::atoll(e)) : 64;
+            }();
+            if (!ov && l.bl.ffn == 'E' && m.dual_lane && T > dual_lane_min_t && l.ffn_junc.op_arw && l.moe.can_overlap()) {
                 /* Overlap #1: mixer wide-residual all-reduce/read (lane 1) beside routed MoE
                  * compute over m.route (lane 0). Acyclic cross-join orders m.act into shared and
                  * routed outputs into the latent collective, then Overlap #2 runs the latent

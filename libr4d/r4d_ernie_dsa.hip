@@ -3786,8 +3786,8 @@ __device__ __forceinline__ void sel1_bitonic_sub128(uint32_t (&v)[4], bool asc, 
     for (int r = 0; r < 4; ++r) sel1_bitonic_sub32(v[r], asc, lane);
 }
 
-__global__ __launch_bounds__(kSel1Threads)
-void dsa_token_select_1pass_kernel(TokenSelectArgs a) {
+__device__ __forceinline__
+void dsa_token_select_1pass_body(TokenSelectArgs a) {
     (void)a;
     struct Sel1Lds {
         union {
@@ -4590,6 +4590,14 @@ void dsa_token_select_1pass_kernel(TokenSelectArgs a) {
     if (t == 0) dsa_stg_i32(Sw->length + (long)m * Sw->len_s, 2048);
 }
 
+template <class CH = R4dUnchained>
+__global__ __launch_bounds__(kSel1Threads)
+void dsa_token_select_1pass_kernel(TokenSelectArgs a) {
+    if constexpr (CH::on) r4d_chain_wait();
+    dsa_token_select_1pass_body(a);
+    if constexpr (CH::on) r4d_chain_done();
+}
+
 /* ====================================================================== mla_attn_sparse */
 
 constexpr int kMlaD            = 512;
@@ -4965,11 +4973,11 @@ constexpr int kWaves = 4, kRT = 2, kRows = kWaves * kRT * 16, kNK = 64, kCT = kN
  * 4 waves scoring 64 keys per block, and non-temporal FP8 index K cache loads so M = 4 speculative
  * verify reads the replicated 249k index K cache 1x instead of 4x per step without thrashing MALL. */
 template <int RG>
-__global__ __launch_bounds__(128) void dsa_token_score8_kernel(
+__device__ __forceinline__ void dsa_token_score8_body(
     const uint8_t* __restrict__ q, const float* __restrict__ qs,
     const float* __restrict__ gate, const uint8_t* __restrict__ cache,
     const int32_t* __restrict__ bt, const int32_t* __restrict__ pos,
-    const int32_t* __restrict__ cu, float* __restrict__ out, TokenScoreMeta m) {
+    const int32_t* __restrict__ cu, float* __restrict__ out, TokenScoreMeta m, int gx) {
     constexpr int kH       = 8;
     constexpr int kRpt     = 2;
     constexpr int kNr      = RG * kRpt;
@@ -4983,8 +4991,10 @@ __global__ __launch_bounds__(128) void dsa_token_score8_kernel(
     __shared__ int   sh_lo, sh_hi;
 
     const int tid = (int)threadIdx.x, lane = tid & 31, wave = tid >> 5;
-    const int r0 = (int)blockIdx.y * kNr;
-    const int kb0 = (int)blockIdx.x * m.kiter * kKeys;
+    const int bid = (int)blockIdx.x;
+    const int by = bid / gx, bx = bid - by * gx;
+    const int r0 = by * kNr;
+    const int kb0 = bx * m.kiter * kKeys;
     const int kend = min(m.cols, kb0 + m.kiter * kKeys);
     if (r0 >= m.rows || kb0 >= m.cols) return;
 
@@ -5110,12 +5120,23 @@ __global__ __launch_bounds__(128) void dsa_token_score8_kernel(
     }
 }
 
+template <int RG, class CH = R4dUnchained>
+__global__ __launch_bounds__(128) void dsa_token_score8_kernel(
+    const uint8_t* __restrict__ q, const float* __restrict__ qs,
+    const float* __restrict__ gate, const uint8_t* __restrict__ cache,
+    const int32_t* __restrict__ bt, const int32_t* __restrict__ pos,
+    const int32_t* __restrict__ cu, float* __restrict__ out, TokenScoreMeta m, int gx) {
+    if constexpr (CH::on) r4d_chain_wait();
+    dsa_token_score8_body<RG>(q, qs, gate, cache, bt, pos, cu, out, m, gx);
+    if constexpr (CH::on) r4d_chain_done();
+}
+
 template <int H>
 __global__ __launch_bounds__(tscore::kWaves * 32) void dsa_token_score_tiled_kernel(
     const uint8_t* __restrict__ q, const float* __restrict__ qs,
     const float* __restrict__ gate, const uint8_t* __restrict__ cache,
     const int32_t* __restrict__ bt, const int32_t* __restrict__ pos,
-    const int32_t* __restrict__ cu, float* __restrict__ out, TokenScoreMeta m) {
+    const int32_t* __restrict__ cu, float* __restrict__ out, TokenScoreMeta m, int gx) {
     using namespace tscore;
     static_assert(H == 4 || H == 8 || H == 16, "tiled indexer score: 4, 8 or 16 heads");
     constexpr int TOK = kRows / H;
@@ -5127,10 +5148,12 @@ __global__ __launch_bounds__(tscore::kWaves * 32) void dsa_token_score_tiled_ker
     __shared__ int   sh_lo, sh_hi;
 
     const int tid = (int)threadIdx.x, lane = tid & 31, wave = tid >> 5;
-    const int r0 = (int)blockIdx.y * TOK;
-    const int kb0 = (int)blockIdx.x * m.kiter * kNK;
+    const int bid = (int)blockIdx.x;
+    const int by = bid / gx, bx = bid - by * gx;
+    const int r0 = by * TOK;
+    const int kb0 = bx * m.kiter * kNK;
     const int kend = min(m.cols, kb0 + m.kiter * kNK);
-    if (kb0 >= m.cols) return;
+    if (kb0 >= m.cols || r0 >= m.rows) return;
 
     /* -2: no row (past the chunk); -1: a row in no sequence, scored -inf like the per-row form */
     if (tid < TOK) {
@@ -5462,12 +5485,20 @@ static int token_score_impl(const RadArgs* a, RadStream s, bool packed) {
         const long want = std::max(1L, 512L / gy);
         m.kiter = (int)std::min<long>(16L, std::max(1L, (nt + want - 1) / want));
         const unsigned gx = (unsigned)((nt + m.kiter - 1) / m.kiter);
-        const dim3 grid(gx, (unsigned)gy);
+        const unsigned nb = gx * (unsigned)gy;
+        const bool chain8 = r4d_geti_or(a, "chain", 0) != 0 && nb <= 96u;
 #define SCORE8_EMIT(RR)                                                                          \
-    R4D_EMIT(s, (dsa_token_score8_kernel<RR>), grid, dim3(128), 0,                               \
-             (const uint8_t*)q.data, (const float*)qs.data, (const float*)gate.data,             \
-             (const uint8_t*)cache.data, (const int32_t*)bt.data, (const int32_t*)pos.data,      \
-             (const int32_t*)cu.data, (float*)out.data, m)
+    (chain8                                                                                      \
+         ? R4D_EMIT(s, (dsa_token_score8_kernel<RR, r4dchain>), dim3(nb), dim3(128), 0,          \
+                    (const uint8_t*)q.data, (const float*)qs.data, (const float*)gate.data,      \
+                    (const uint8_t*)cache.data, (const int32_t*)bt.data,                         \
+                    (const int32_t*)pos.data, (const int32_t*)cu.data, (float*)out.data, m,      \
+                    (int)gx)                                                                     \
+         : R4D_EMIT(s, (dsa_token_score8_kernel<RR, R4dUnchained>), dim3(nb), dim3(128), 0,      \
+                    (const uint8_t*)q.data, (const float*)qs.data, (const float*)gate.data,      \
+                    (const uint8_t*)cache.data, (const int32_t*)bt.data,                         \
+                    (const int32_t*)pos.data, (const int32_t*)cu.data, (float*)out.data, m,      \
+                    (int)gx))
         if (rg == 4) return SCORE8_EMIT(4);
         if (rg == 2) return SCORE8_EMIT(2);
         return SCORE8_EMIT(1);
@@ -5491,17 +5522,18 @@ static int token_score_impl(const RadArgs* a, RadStream s, bool packed) {
         return R4D_EMIT(s, dsa_token_score8_reg_kernel, dim3(blocks), dim3(kP4Threads), 0, a8);
     }
 
-    /* A prefill chunk at 4, 8 or 16 heads: the tiled form, 1024 keys a block. */
+    /* A prefill chunk at 4, 8 or 16 heads: the tiled form, 1024 keys a block (1D grid). */
     if (!packed && rows >= 64 && (h == 4 || h == 8 || h == 16)) {
         m.kiter = 16;
         const int tok = tscore::kRows / (int)h;
-        const dim3 grid((unsigned)((m.cols + tscore::kNK * m.kiter - 1) / (tscore::kNK * m.kiter)),
-                        (unsigned)((rows + tok - 1) / tok));
+        const unsigned gx = (unsigned)((m.cols + tscore::kNK * m.kiter - 1) / (tscore::kNK * m.kiter));
+        const unsigned gy = (unsigned)((rows + tok - 1) / tok);
+        const unsigned nb = gx * gy;
 #define TILED_EMIT(HH)                                                                           \
-    R4D_EMIT(s, dsa_token_score_tiled_kernel<HH>, grid, dim3(tscore::kWaves * 32), 0,             \
+    R4D_EMIT(s, dsa_token_score_tiled_kernel<HH>, dim3(nb), dim3(tscore::kWaves * 32), 0,        \
              (const uint8_t*)q.data, (const float*)qs.data, (const float*)gate.data,             \
              (const uint8_t*)cache.data, (const int32_t*)bt.data, (const int32_t*)pos.data,      \
-             (const int32_t*)cu.data, (float*)out.data, m)
+             (const int32_t*)cu.data, (float*)out.data, m, (int)gx)
         if (h == 4) return TILED_EMIT(4);
         if (h == 8) return TILED_EMIT(8);
         return TILED_EMIT(16);
@@ -6099,16 +6131,20 @@ static int token_select_impl(const RadArgs* a, RadStream s, bool batched) {
             (int)s_cols
         };
         const bool chain = r4d_geti_or(a, "chain", 0) != 0 && M <= 64;
+        const bool can_1pass = scores != nullptr && topk == 2048 && win == 0 && bs == 16 &&
+                               (((uintptr_t)scores->data & 15u) == 0u) && ((s_ld & 3L) == 0L) &&
+                               sc_lim >= kSel1MinCols;
+        if (can_1pass) {
+            if (chain)
+                return R4D_EMIT(s, dsa_token_select_1pass_kernel<r4dchain>, dim3((unsigned)M),
+                                dim3(kSel1Threads), 0, sargs);
+            const unsigned gx1 = r4d_cliff_rows((uint32_t)M, 1u, (uint32_t)(kSel1Threads / 32));
+            return R4D_EMIT(s, dsa_token_select_1pass_kernel<R4dUnchained>, dim3(gx1),
+                            dim3(kSel1Threads), 0, sargs);
+        }
         if (chain)
             return R4D_EMIT(s, dsa_token_select_batched_kernel<r4dchain>, dim3((unsigned)M),
                             dim3(kSelThreads), 0, sargs);
-        if (scores != nullptr && topk == 2048 && win == 0 && bs == 16 &&
-            (((uintptr_t)scores->data & 15u) == 0u) && ((s_ld & 3L) == 0L) &&
-            sc_lim >= kSel1MinCols) {
-            const unsigned gx1 = r4d_cliff_rows((uint32_t)M, 1u, (uint32_t)(kSel1Threads / 32));
-            return R4D_EMIT(s, dsa_token_select_1pass_kernel, dim3(gx1), dim3(kSel1Threads),
-                            0, sargs);
-        }
         const unsigned gx = r4d_cliff_rows((uint32_t)M, 1u, (uint32_t)(kSelThreads / 32));
         return R4D_EMIT(s, dsa_token_select_batched_kernel<R4dUnchained>, dim3(gx),
                         dim3(kSelThreads), 0, sargs);

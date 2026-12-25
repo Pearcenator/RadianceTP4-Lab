@@ -36,7 +36,7 @@
 <text class="val" x="718" y="144">447.4</text>
 <text class="valm" x="396" y="160">TTFT 30 ms</text>
 <rect class="track" x="806" y="132" width="290" height="16" rx="4" />
-<rect x="806" y="132" width="235.5" height="16" rx="4" fill="#f59e0b" />
+<rect x="806" y="132" width="236.1" height="16" rx="4" fill="#f59e0b" />
 <text class="val" x="1106" y="144">11,200</text>
 <text class="valm" x="806" y="160">@64K prompt · 16K: 11,388</text>
 <line class="grid" x1="28" y1="176" x2="1182" y2="176" />
@@ -45,13 +45,13 @@
 <text class="mmeta" x="44" y="212" clip-path="url(#model-col)">IQ8R · all_vram · MTP-4</text>
 <text class="mmeta" x="44" y="227" clip-path="url(#model-col)">nemochonk-nano-iq8r-head-tp4.rad</text>
 <rect class="track" x="396" y="194" width="312" height="16" rx="4" />
-<rect x="396" y="194" width="252.2" height="16" rx="4" fill="#e5484d" />
-<text class="val" x="718" y="206">361.7</text>
+<rect x="396" y="194" width="257.7" height="16" rx="4" fill="#e5484d" />
+<text class="val" x="718" y="206">369.5</text>
 <text class="valm" x="396" y="222">TTFT 40 ms</text>
 <rect class="track" x="806" y="194" width="290" height="16" rx="4" />
 <rect x="806" y="194" width="290.0" height="16" rx="4" fill="#f59e0b" />
-<text class="val" x="1106" y="206">13,789</text>
-<text class="valm" x="806" y="222">@64K prompt · 16K: 13,673</text>
+<text class="val" x="1106" y="206">13,758</text>
+<text class="valm" x="806" y="222">@64K prompt · 16K: 13,831</text>
 <line class="grid" x1="28" y1="238" x2="1182" y2="238" />
 <circle cx="33" cy="254" r="4" fill="#f97316" />
 <text class="mname" x="44" y="258">Qwen 3.8 Flash Next</text>
@@ -62,7 +62,7 @@
 <text class="val" x="718" y="268">334.3</text>
 <text class="valm" x="396" y="284">TTFT 50 ms</text>
 <rect class="track" x="806" y="256" width="290" height="16" rx="4" />
-<rect x="806" y="256" width="179.1" height="16" rx="4" fill="#f59e0b" />
+<rect x="806" y="256" width="179.5" height="16" rx="4" fill="#f59e0b" />
 <text class="val" x="1106" y="268">8,517</text>
 <text class="valm" x="806" y="284">@64K prompt · 16K: 8,489</text>
 <line class="grid" x1="28" y1="300" x2="1182" y2="300" />
@@ -75,7 +75,7 @@
 <text class="val" x="718" y="330">254.6</text>
 <text class="valm" x="396" y="346">TTFT 83 ms</text>
 <rect class="track" x="806" y="318" width="290" height="16" rx="4" />
-<rect x="806" y="318" width="109.0" height="16" rx="4" fill="#f59e0b" />
+<rect x="806" y="318" width="109.2" height="16" rx="4" fill="#f59e0b" />
 <text class="val" x="1106" y="330">5,182</text>
 <text class="valm" x="806" y="346">@64K prompt · 16K: 5,522</text>
 <line class="grid" x1="28" y1="362" x2="1182" y2="362" />
@@ -88,7 +88,7 @@
 <text class="val" x="718" y="392">201.0</text>
 <text class="valm" x="396" y="408">TTFT 51 ms</text>
 <rect class="track" x="806" y="380" width="290" height="16" rx="4" />
-<rect x="806" y="380" width="104.2" height="16" rx="4" fill="#f59e0b" />
+<rect x="806" y="380" width="104.4" height="16" rx="4" fill="#f59e0b" />
 <text class="val" x="1106" y="392">4,955</text>
 <text class="valm" x="806" y="408">@64K prompt · 16K: 5,256</text>
 <line class="grid" x1="28" y1="424" x2="1182" y2="424" />
@@ -103,35 +103,35 @@
 <text class="val" x="718" y="454">185.1</text>
 <text class="valm" x="396" y="470">TTFT 51 ms</text>
 <rect class="track" x="806" y="442" width="290" height="16" rx="4" />
-<rect x="806" y="442" width="122.9" height="16" rx="4" fill="#f59e0b" />
+<rect x="806" y="442" width="123.2" height="16" rx="4" fill="#f59e0b" />
 <text class="val" x="1106" y="454">5,844</text>
 <text class="valm" x="806" y="470">@64K prompt · 16K: 6,133</text>
 <line class="grid" x1="28" y1="486" x2="1182" y2="486" />
-<circle cx="33" cy="502" r="4" fill="#ec4899" />
-<text class="mname" x="44" y="506">Mistral Flash 422B</text>
-<text class="mmeta" x="44" y="522" clip-path="url(#model-col)">Pruned IQ3R GPTQ · MTP-3 + Suffix</text>
-<text class="mmeta" x="44" y="537" clip-path="url(#model-col)">nemochonk-flash-422b-pruned-iq3r-gptq.rad</text>
+<circle cx="33" cy="502" r="4" fill="#a78bfa" />
+<text class="mname" x="44" y="506">ERNIE 5.5 Flash Preview</text>
+<text class="mmeta" x="44" y="522" clip-path="url(#model-col)">IQ8R + IQR-V4 · DSpark-7</text>
+<text class="mmeta" x="44" y="537" clip-path="url(#model-col)">ernie55-u21.rad</text>
 <rect class="track" x="396" y="504" width="312" height="16" rx="4" />
-<rect x="396" y="504" width="104.3" height="16" rx="4" fill="#e5484d" />
-<text class="val" x="718" y="516">149.6</text>
-<text class="valm" x="396" y="532">TTFT 103 ms</text>
+<rect x="396" y="504" width="104.0" height="16" rx="4" fill="#e5484d" />
+<text class="val" x="718" y="516">149.2</text>
+<text class="valm" x="396" y="532">TTFT 78 ms</text>
 <rect class="track" x="806" y="504" width="290" height="16" rx="4" />
-<rect x="806" y="504" width="102.2" height="16" rx="4" fill="#f59e0b" />
-<text class="val" x="1106" y="516">4,859</text>
-<text class="valm" x="806" y="532">@64K prompt · 16K: 4,730</text>
+<rect x="806" y="504" width="47.5" height="16" rx="4" fill="#f59e0b" />
+<text class="val" x="1106" y="516">2,252</text>
+<text class="valm" x="806" y="532">@64K prompt · 16K: 2,607</text>
 <line class="grid" x1="28" y1="548" x2="1182" y2="548" />
-<circle cx="33" cy="564" r="4" fill="#a78bfa" />
-<text class="mname" x="44" y="568">ERNIE 5.5 Flash Preview</text>
-<text class="mmeta" x="44" y="584" clip-path="url(#model-col)">IQ8R + IQR-V4 · DSpark-7</text>
-<text class="mmeta" x="44" y="599" clip-path="url(#model-col)">ernie55-u21.rad</text>
+<circle cx="33" cy="564" r="4" fill="#ec4899" />
+<text class="mname" x="44" y="568">Mistral Flash 422B</text>
+<text class="mmeta" x="44" y="584" clip-path="url(#model-col)">Pruned IQ3R GPTQ · MTP-3 + Suffix</text>
+<text class="mmeta" x="44" y="599" clip-path="url(#model-col)">nemochonk-flash-422b-pruned-iq3r-gptq.rad</text>
 <rect class="track" x="396" y="566" width="312" height="16" rx="4" />
-<rect x="396" y="566" width="104.0" height="16" rx="4" fill="#e5484d" />
-<text class="val" x="718" y="578">149.2</text>
-<text class="valm" x="396" y="594">TTFT 78 ms</text>
+<rect x="396" y="566" width="103.3" height="16" rx="4" fill="#e5484d" />
+<text class="val" x="718" y="578">148.2</text>
+<text class="valm" x="396" y="594">TTFT 105 ms</text>
 <rect class="track" x="806" y="566" width="290" height="16" rx="4" />
-<rect x="806" y="566" width="47.4" height="16" rx="4" fill="#f59e0b" />
-<text class="val" x="1106" y="578">2,252</text>
-<text class="valm" x="806" y="594">@64K prompt · 16K: 2,607</text>
+<rect x="806" y="566" width="100.5" height="16" rx="4" fill="#f59e0b" />
+<text class="val" x="1106" y="578">4,767</text>
+<text class="valm" x="806" y="594">@64K prompt · 16K: 4,633</text>
 <line class="grid" x1="28" y1="610" x2="1182" y2="610" />
 <circle cx="33" cy="626" r="4" fill="#14b8a6" />
 <text class="mname" x="44" y="630">Hemmingway 1.5</text>
@@ -142,7 +142,7 @@
 <text class="val" x="718" y="640">133.1</text>
 <text class="valm" x="396" y="656">TTFT 87 ms</text>
 <rect class="track" x="806" y="628" width="290" height="16" rx="4" />
-<rect x="806" y="628" width="64.7" height="16" rx="4" fill="#f59e0b" />
+<rect x="806" y="628" width="64.9" height="16" rx="4" fill="#f59e0b" />
 <text class="val" x="1106" y="640">3,078</text>
 <text class="valm" x="806" y="656">@64K prompt · 16K: 3,870</text>
 <line class="grid" x1="28" y1="672" x2="1182" y2="672" />
@@ -155,10 +155,10 @@
 <text class="val" x="718" y="702">122.1</text>
 <text class="valm" x="396" y="718">TTFT 94 ms</text>
 <rect class="track" x="806" y="690" width="290" height="16" rx="4" />
-<rect x="806" y="690" width="156.7" height="16" rx="4" fill="#f59e0b" />
+<rect x="806" y="690" width="157.0" height="16" rx="4" fill="#f59e0b" />
 <text class="val" x="1106" y="702">7,450</text>
 <text class="valm" x="806" y="718">@64K prompt · 16K: 6,506</text>
 <line class="grid" x1="28" y1="738" x2="1182" y2="738" />
-<text class="sub" x="28" y="762">Updated Dec 25, 2026 · 9:02 a.m. CST · Source: docs/benchmarks/history.json</text>
+<text class="sub" x="28" y="762">Updated Dec 25, 2026 · 10:06 a.m. CST · Source: docs/benchmarks/history.json</text>
 <text class="valm" x="1182" y="762" text-anchor="end">Interactive history &amp; filters: pearcenator.github.io/RadianceTP4-Lab</text>
 </svg>
