@@ -63,7 +63,7 @@ SLACK_GIB = 1.25
 CELLS = [
     # tp, RAM, ctx,    seqs, chunk, interval
     # --- TP4 (4 x 32 GiB R9700) ---
-    (4, 256, 400000, 16, 8192, 65536),
+    (4, 256, 262144, 16, 8192, 65536),
     (4, 192, 262144,  8, 8192, 65536),
     (4, 128, 131072,  6, 4096, 65536),
     (4,  96,  65536,  4, 4096, 65536),
@@ -183,8 +183,8 @@ def effective_budget(p):
     """Right-sized memory.host-mib, host-pool-mib, prefix-cache-mib, ngram-placement, and disk-tier."""
     cell = p["cell"]
     if cell == (4, 256):
-        # Empirically verified winner: 72 GiB host pool + 40 GiB prefix cache + 103 GiB RAM Engram
-        return 233472, 73728, 40960, "ram", True
+        # Empirically verified Wave 3 winner: 50 GiB host pool (+22 GiB VRAM experts, 9.5 full 256K lanes in VRAM) + 40 GiB prefix cache + 103 GiB RAM Engram
+        return 233472, 51200, 40960, "ram", True
     pool_mib = (max(p["pool"], 0) // 1024) * 1024
     prefix_mib = p["prefix_mib"]
     # Keep --host-mib tightly sized to pinned pools + tables + prefix + 8 GiB checkpoint headroom,
@@ -284,6 +284,7 @@ def cell_yaml(p):
         "    checkpoint-policy: tip-only",
         "    checkpoint-draft-window: true",
         "    prefill-span: 4",
+        '    prefill-staging: "off"',
         "    prefill-span-min: 0",
         "    prefill-span-first: on",
         "    prefill-span-pass: step",
@@ -300,8 +301,7 @@ def cell_yaml(p):
         "    temp: 1.0",
         "    top-p: 0.95",
         "    top-k: 20",
-        "    # Opt-in distinct UI effort tiers (or set RADIANCE_DS41_EFFORT_TIERS=1):",
-        "    # reasoning-effort-map: \"low=25,medium=50,high=75,max=100\"",
+        '    reasoning-effort-map: "minimal=20,low=35,medium=55,high=75,xhigh=100,max=100"',
         "",
     ]
     return "\n".join(header(p) + body)

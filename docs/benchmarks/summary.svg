@@ -151,14 +151,14 @@
 <text class="mmeta" x="44" y="708" clip-path="url(#model-col)">V2 1.83 bpw · MXFP4 DSpark · RAM Engram</text>
 <text class="mmeta" x="44" y="723" clip-path="url(#model-col)">deepseek-v4.1-flash-1214-tp4-phaseb-b5-mxfp4.rad</text>
 <rect class="track" x="396" y="690" width="312" height="16" rx="4" />
-<rect x="396" y="690" width="83.3" height="16" rx="4" fill="#e5484d" />
-<text class="val" x="718" y="702">119.5</text>
-<text class="valm" x="396" y="718">TTFT 96 ms</text>
+<rect x="396" y="690" width="85.1" height="16" rx="4" fill="#e5484d" />
+<text class="val" x="718" y="702">122.1</text>
+<text class="valm" x="396" y="718">TTFT 94 ms</text>
 <rect class="track" x="806" y="690" width="290" height="16" rx="4" />
-<rect x="806" y="690" width="156.9" height="16" rx="4" fill="#f59e0b" />
-<text class="val" x="1106" y="702">7,458</text>
-<text class="valm" x="806" y="718">@64K prompt · 16K: 6,429</text>
+<rect x="806" y="690" width="156.7" height="16" rx="4" fill="#f59e0b" />
+<text class="val" x="1106" y="702">7,450</text>
+<text class="valm" x="806" y="718">@64K prompt · 16K: 6,506</text>
 <line class="grid" x1="28" y1="738" x2="1182" y2="738" />
-<text class="sub" x="28" y="762">Updated Dec 24, 2026 · 9:40 p.m. CST · Source: docs/benchmarks/history.json</text>
+<text class="sub" x="28" y="762">Updated Dec 24, 2026 · 10:21 p.m. CST · Source: docs/benchmarks/history.json</text>
 <text class="valm" x="1182" y="762" text-anchor="end">Interactive history &amp; filters: pearcenator.github.io/RadianceTP4-Lab</text>
 </svg>

@@ -3505,7 +3505,7 @@ int body(const RadArgs* a, RadStream stream) {
      * Larger verify steps stay plain so chaining overhead does not regress multi-token runs. */
     const bool decode = m.T / m.topk <= 2;
     const bool compact = decode && m.experts < 5 * 128;
-    const bool decode_chain = chain && m.T / m.topk <= 5;
+    const bool decode_chain = chain && r4d_chain_rows_ok(m.T / m.topk);
     const long tail_row = m.no_zero_tail ? 0 : 1;
     // Validated GLM projections at TP4 and TP8: retain the small/decode path and other models.
     const bool glm_prefill = !m.ag32 && ne == 288 && top == 8 && nn[0] == nn[1] && kk[0] == kk[1] &&
@@ -3870,7 +3870,7 @@ int body_relu2_fp8(const RadArgs* a, RadStream stream) {
     const bool chain = r4d_geti_or(a, "chain", 0) != 0;
     const bool decode = m.T / m.topk <= 2;
     const bool compact = decode && m.experts < 5 * 128;
-    const bool decode_chain = chain && m.T / m.topk <= 5;
+    const bool decode_chain = chain && r4d_chain_rows_ok(m.T / m.topk);
     const long tail_row = m.no_zero_tail ? 0 : 1;
 
     const bool ag32_fast = m.ag32 && nn[0] == nn[1] && kk[0] == kk[1];
@@ -4120,7 +4120,7 @@ int body_swiglu_fp8(const RadArgs* a, RadStream stream) {
     m.as16 = (reinterpret_cast<uintptr_t>(as->data) & 15u) == 0 && (m.asr & 3) == 0;
     m.no_zero_tail = r4d_geti_or(a, "no_zero_tail", 0) != 0 ? 1 : 0;
     const bool chain = r4d_geti_or(a, "chain", 0) != 0;
-    const bool decode_chain = chain && m.T / m.topk <= 5;
+    const bool decode_chain = chain && r4d_chain_rows_ok(m.T / m.topk);
     const long tail_row = m.no_zero_tail ? 0 : 1;
 
     if (nn[0] != nn[1] || kk[0] != kk[1] || kk[0] % 256 != 0) return RAD_E_UNSUPPORTED;

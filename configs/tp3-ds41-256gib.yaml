@@ -45,6 +45,7 @@ models:
     checkpoint-policy: tip-only
     checkpoint-draft-window: true
     prefill-span: 4
+    prefill-staging: "off"
     prefill-span-min: 0
     prefill-span-first: on
     prefill-span-pass: step
@@ -61,5 +62,4 @@ models:
     temp: 1.0
     top-p: 0.95
     top-k: 20
-    # Opt-in distinct UI effort tiers (or set RADIANCE_DS41_EFFORT_TIERS=1):
-    # reasoning-effort-map: "low=25,medium=50,high=75,max=100"
+    reasoning-effort-map: "minimal=20,low=35,medium=55,high=75,xhigh=100,max=100"
