@@ -379,16 +379,35 @@ int Engine::conf_logits(int i, const StepSlot& S, int steps, float* z) const {
 int Engine::conf_decide() {
     if (!conf_on_ || !conf_pending_) return RAD_OK;
     conf_pending_ = false;
-    /* A short spin first: the pass is usually done by the time the host gets here. */
-    const auto t0 = std::chrono::steady_clock::now();
-    for (;;) {
+    static const bool conf_nosync = [] {
+        const char* e = std::getenv("RADIANCE_DRAFT_CONF_NOSYNC");
+        return e && e[0] && e[0] != '0';
+    }();
+    if (conf_nosync) {
         const int q = rad_event_query(conf_ev_);
         if (q < 0) return q;
-        if (q > 0) break;
-        if (std::chrono::duration_cast<std::chrono::microseconds>(std::chrono::steady_clock::now() - t0)
-                .count() > kDepthSpinUs) {
-            RAD_TRY(rad_event_sync(conf_ev_));
-            break;
+        if (q == 0) {
+            /* Query pass still in flight: skip host sync so issue_ahead overlaps immediately,
+             * clearing conf_got_ so stale logits are never passed to conf_resolve. */
+            const int steps = block_steps_;
+            for (int i = 0; i < block_rows_; ++i) {
+                conf_k_[(size_t)i] = steps;
+                conf_got_[(size_t)i] = 0;
+            }
+            return RAD_OK;
+        }
+    } else {
+        /* A short spin first: the pass is usually done by the time the host gets here. */
+        const auto t0 = std::chrono::steady_clock::now();
+        for (;;) {
+            const int q = rad_event_query(conf_ev_);
+            if (q < 0) return q;
+            if (q > 0) break;
+            if (std::chrono::duration_cast<std::chrono::microseconds>(std::chrono::steady_clock::now() - t0)
+                    .count() > kDepthSpinUs) {
+                RAD_TRY(rad_event_sync(conf_ev_));
+                break;
+            }
         }
     }
     const int steps = block_steps_;

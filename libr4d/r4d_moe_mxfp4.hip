@@ -4161,7 +4161,9 @@ int body_swiglu_fp8(const RadArgs* a, RadStream stream) {
     if (kk[0] <= 512) return MX_SMALL_AG32_SW(256, 2);
     if (m.N <= 1024) return MX_SMALL_AG32_SW(256, 1);
     if (kk[0] % 512 == 0) {
-        if (m.T > 32 && m.N > 1024) return MX_SMALL_AG32_SW(512, 2);
+        const long gx2 = ((long)m.outN + 127) / 128;
+        if (m.N > 1024 && (m.T > 32 || (decode_chain && gx2 * rows <= 96)))
+            return MX_SMALL_AG32_SW(512, 2);
         return MX_SMALL_AG32_SW(512, 1);
     }
     return MX_SMALL_AG32_SW(256, 2);

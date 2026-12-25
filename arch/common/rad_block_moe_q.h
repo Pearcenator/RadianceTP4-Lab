@@ -2063,8 +2063,11 @@ inline int MoeQ::declare(RadBuilder* b, Names& nm, const Geom& geom, int l,
     /* The gated twin (without requiring w.eff.ue8m0 so DS4.1 V2 f32-scale MXFP4 DSpark fires it
      * too, keeping 100% byte-identical drafter proposals): swiglu_clamped_quant_fp8_g32 enforces
      * live_buf for both ue8m0=0 and ue8m0=1. */
+    const bool full_local_no_tail =
+        c.n_expert == c.n_expert_all && cohorts.size() == 1 && prot.empty() &&
+        !c.calib && !c.calib_exp_hook.fn && ncls == 2 && !c.cyclic6;
     const bool gq_gated_tail =
-        ep_no_tail && !c.ungated && !c.situ && act_limit > 0 && c.swiglu_step == 0 &&
+        (ep_no_tail || full_local_no_tail) && !c.ungated && !c.situ && act_limit > 0 && c.swiglu_step == 0 &&
         c.swiglu_alpha == 0 && !rot && !w.eff.q8_fed && w.eff.q && w.eff.s &&
         w.eff.cg() == 32 && (c.n_ff_exp & 31) == 0 && !gq_exp.silu_only && g.world > 1 &&
         rad_op_declared(b, "swiglu_clamped_quant_fp8");
@@ -2286,7 +2289,7 @@ inline int MoeQ::declare(RadBuilder* b, Names& nm, const Geom& geom, int l,
             : ncls == 4
             ? decl_q("moe_gemm_q_mod4", p4, (int)(sizeof p4 / sizeof *p4) - cut, tab)
             : decl_q("moe_gemm_q", p2, (int)(sizeof p2 / sizeof *p2) - cut, tab, false,
-                     (ep_no_tail || !is_last_co) && co.s[1].f == 8);
+                     (ep_no_tail || full_local_no_tail || !is_last_co) && co.s[1].f == 8);
         co.op[1] = rw(b, h, {down_eff.cq(), down_eff.cs(), w.sorted, w.eoff}, {w.edn});
     }
     op_dn = cohorts.empty() ? 0 : cohorts[0].op[1];

@@ -1691,7 +1691,8 @@ static int buffers(RadBuilder* b, Model& m) {
         }
         m.ekv = bf("engram_kv", { T, m.e_cols ? R * m.e_cols : E });
         if (m.e_cols && R * m.e_cols != E) m.ekv_full = bf("engram_kv_full", { T, E });
-        if (m.e_cols) m.ekv_part = bf("engram_kv_part", { 1, m.e_cols });
+        const int64_t e_part_rows = std::min<int64_t>(T, 16);
+        if (m.e_cols) m.ekv_part = bf("engram_kv_part", { e_part_rows, m.e_cols });
     }
     /* The routed FFN's wires (rad_block_moe_q.h), bf16 throughout. */
     /* bf16 linears: each ActQ carries only its activation (`x`); the plugin norms the FFN input
@@ -2030,9 +2031,11 @@ static int layer(RadBuilder* b, Model& m, Layer& L, int l) {
         const rad_buf ekv_full = m.ekv_full ? m.ekv_full : m.ekv;
         L.e_gemm = linear(b, m, T, L.e_kv, (c.hc + 1) * D, H * c.ple_dim, m.embd, ekv_full);
         if (m.e_cols) {
-            L.e_gemm1 = linear(b, m, 1, L.e_kv_rows, m.e_n, H * c.ple_dim, m.embd, m.ekv_part);
+            const int64_t e_part_rows = std::min<int64_t>(T, 16);
+            L.e_gemm1 = linear(b, m, e_part_rows, L.e_kv_rows, m.e_n, H * c.ple_dim, m.embd, m.ekv_part);
             L.e_gath = op(b, "all_gather",
-                          { RAD_INT("world_size", m.g.world), RAD_RANGE("numel", m.e_cols, m.e_cols),
+                          { RAD_INT("world_size", m.g.world),
+                            RAD_RANGE("numel", m.e_cols, e_part_rows * m.e_cols),
                             RAD_STR("dtype", "bf16"), RAD_INT("row", m.e_cols) },
                           {}, { m.ekv_part }, { m.ekv });
             if (!L.e_gemm1 || !L.e_gath) return RAD_E_INVAL;
@@ -4628,13 +4631,13 @@ static void step(RadCtx* x, const RadBatch* batch) {
             else
                 RAD_ISSUE_N(x, L.e_emb, T * H, brows(L.ids, T), RAD_W(m.ple_table), brows(rows, T));
             RAD_ISSUE_N(x, L.e_copy, T, brows(rows, T), brows(m.embd, T));
-            const bool use_e_gath = L.e_gath && T == 1;
+            const bool use_e_gath = L.e_gath && T <= 16 && (m.e_n == m.e_cols || T == 1);
             const rad_buf ekv_in = (!use_e_gath && m.ekv_full) ? m.ekv_full : m.ekv;
             const rad_op gate_op = (!use_e_gath && L.e_gate_op_full) ? L.e_gate_op_full : L.e_gate_op;
             if (use_e_gath) {
-                lin_issue(x, m, L.e_gemm1, 1, brows(m.embd, 1), L.e_kv_rows,
-                          m.e_n < m.e_cols ? bcol(m.ekv_part, 0, m.e_n, 1) : brows(m.ekv_part, 1));
-                RAD_ISSUE_N(x, L.e_gath, m.e_cols, brows(m.ekv_part, 1), brows(m.ekv, 1));
+                lin_issue(x, m, L.e_gemm1, T, brows(m.embd, T), L.e_kv_rows,
+                          m.e_n < m.e_cols ? bcol(m.ekv_part, 0, m.e_n, T) : brows(m.ekv_part, T));
+                RAD_ISSUE_N(x, L.e_gath, T * m.e_cols, brows(m.ekv_part, T), brows(m.ekv, T));
             } else {
                 /* Contiguous unpadded buffer when ekv's rows are padded past (hc + 1) * D
                  * (three ranks): gemm_nt_q requires stride[0] == N for M > 1. */

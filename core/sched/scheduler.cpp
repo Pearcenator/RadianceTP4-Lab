@@ -561,8 +561,8 @@ int Scheduler::init(Program& prog, const Config& cfg, IKVManager* kv, IPrefixCac
                     "of them");
             return RAD_E_INVAL;
         }
-        if (cfg.draft_suffix || (cfg.draft_hybrid && cfg.given.count("--draft-hybrid"))) {
-            RAD_ERR("--draft-confidence cannot be combined with --draft-suffix or --draft-hybrid: the "
+        if (cfg.draft_hybrid && cfg.given.count("--draft-hybrid")) {
+            RAD_ERR("--draft-confidence cannot be combined with --draft-hybrid: the "
                     "lookup's proposals carry no head logits to price them by");
             return RAD_E_INVAL;
         }
@@ -4788,7 +4788,7 @@ int Scheduler::commit(StepResult& res) {
                 emit(d >= 0 && d < e.n_spec ? s.draft[d] : s.draft[j], j);
             }
             if (res.token) emit(res.token[i], a);
-            if (conf_on_) conf_resolve(s, r);
+            if (conf_on_ && !e.suffix) conf_resolve(s, r);
             if (dtrace_on_ && !e.is_prefill) dtrace_ += fmt(" %d:%d", (int)e.n_spec, (int)a);
             /* When max_tokens / ctx_limit_ truncates a speculative verify step (a > room), clamp
              * n_computed to the actually stored tokens so close_request()->publish_prefix() does
@@ -5282,16 +5282,20 @@ void Scheduler::step_finished(RadEvent done_ev, bool synced) {
     if (conf_on_ && plan_.phase == RAD_PHASE_DECODE && wall > 0) {
         int64_t rows = 0;
         bool mixed = false;
+        bool has_suffix = false;
         for (const StepEntry& e : plan_.e) {
             rows += e.is_prefill ? 0 : e.n_tokens;
             mixed = mixed || e.is_prefill;
+            has_suffix = has_suffix || e.suffix;
         }
         ++conf_since_prefill_;
         if (mixed) conf_since_prefill_ = 0;
         const bool warm = conf_steps_ >= conf_boot_skip_ && conf_since_prefill_ > conf_prefill_skip_;
-        if (rows > 0 && conf_head_now_ && warm && !mixed) conf_.step_time((int)rows, wall * 1e3);
-        conf_.observe_step(conf_head_now_, conf_head_prev_, (double)step_decode_tok_, wall * 1e3);
-        conf_head_prev_ = conf_head_now_;
+        if (!has_suffix) {
+            if (rows > 0 && conf_head_now_ && warm && !mixed) conf_.step_time((int)rows, wall * 1e3);
+            conf_.observe_step(conf_head_now_, conf_head_prev_, (double)step_decode_tok_, wall * 1e3);
+            conf_head_prev_ = conf_head_now_;
+        }
         if (++conf_steps_ % 256 == 0)
             RAD_INFO("draft confidence after %lld decode steps:%s", (long long)conf_steps_,
                      conf_.report().c_str());
