@@ -1749,9 +1749,9 @@ TEST(museglimmer_ct_serves_an_iq8r_trunk) {
             CHECK_EQ(count_op(b, "gated_had_quant_i8g"), 8);
             CHECK_EQ(count_op(b, "gate_had_quant_i8g"), 8);
             CHECK_EQ(count_op(b, "had_quant_act_i8g"), 0);
+            CHECK_EQ(count_op(b, "gemm_nt_q_gated"), 8);
             for (const char* op : { "quant_act_i8g", "quant_act_i8", "quant_act_fp8",
-                                    "rmsnorm_quant_fp8", "gated_quant_fp8", "silu_mul", "cast",
-                                    "gemm_nt_q_gated" })
+                                    "rmsnorm_quant_fp8", "gated_quant_fp8", "silu_mul", "cast" })
                 CHECK_EQ(count_op(b, op), 0);
             const int64_t w_attn_norm = w_h(b, "blk.0.attn_norm.weight");
             const int64_t w_ffn_norm = w_h(b, "blk.0.ffn_norm.weight");
@@ -1838,10 +1838,11 @@ TEST(museglimmer_ct_serves_an_iq8r_trunk) {
                 const int fused = world == 2 ? 15 : 0;
                 CHECK_EQ(count_issued(is, "ar_rmsnorm_post_had_quant_i8g"), fused);
                 CHECK_EQ(count_issued(is, "rmsnorm_had_quant_i8g"), 16 - fused);
-                CHECK_EQ(count_issued(is, "gated_had_quant_i8g"), 8);
+                CHECK_EQ(count_issued(is, "gated_had_quant_i8g"), pass == 0 ? 0 : 8);
+                CHECK_EQ(count_issued(is, "gemm_nt_q_gated"), pass == 0 ? 8 : 0);
                 CHECK_EQ(count_issued(is, "gate_had_quant_i8g"), 8);
                 CHECK_EQ(count_issued(is, "had_quant_act_i8g"), 0);
-                CHECK_EQ(count_issued(is, "gemm_nt_q"), pass == 0 ? 24 : 56);
+                CHECK_EQ(count_issued(is, "gemm_nt_q"), pass == 0 ? 16 : 56);
                 CHECK_EQ(count_issued(is, "gemm_nt_q_multi"), pass == 0 ? 8 : 0);
                 CHECK_EQ(count_issued(is, "all_reduce"), world > 1 ? 1 + 16 - fused : 0);
             }
@@ -2131,7 +2132,8 @@ TEST(museglimmer_ct_serves_an_iq8r_trunk_with_bf16_linears) {
                 CHECK_PASSES(b, v);
                 CHECK_LINT(b, v[0].get());
                 const std::vector<std::string> is = issued_ops(b, *v[0]);
-                CHECK_EQ(count_issued(is, "gemm_nt_q"), (fused && pass == 0) ? 26 : 46);
+                CHECK_EQ(count_issued(is, "gemm_nt_q"), (fused && pass == 0) ? 19 : 46);
+                CHECK_EQ(count_issued(is, "gemm_nt_q_gated"), (fused && pass == 0) ? 7 : 0);
                 CHECK_EQ(count_issued(is, "gemm_nt_q_multi"), (fused && pass == 0) ? 5 : 0);
                 CHECK_EQ(count_issued(is, "gemm_nt"), 10);
                 CHECK_EQ(count_issued(is, "silu_mul"), fused ? 1 : 8);

@@ -77,7 +77,7 @@ struct MuseJunction {
     rad_op     op = 0;
     rad_op     op_sp = 0;
     int64_t    hi = 0;
-    int64_t    sp_lo = 4, sp_hi = 16;
+    int64_t    sp_lo = 4, sp_hi = 64;
     rad_buf    x = 0, res = 0, q8 = 0, s8 = 0;
     rad_weight w = 0, wp = 0;
 
@@ -160,6 +160,8 @@ struct Layer {
 
     rad_op op_norm = 0, op_qn = 0, op_kn = 0, op_rq = 0, op_rk = 0;
     rad_op op_qgkv_multi = 0;
+    rad_op op_gu_gated = 0;
+    int64_t gu_gated_rows = 0;
     rad_op op_qkv_store = 0, op_kv = 0, op_attn = 0, op_attn_tree = 0, op_gate_mul = 0, op_sig = 0, op_mul = 0, op_ar = 0;
     /* gate_had_quant_i8g over sigmoid(gate)*attn into m.a_attn's int8 pair, for a rotated
      * o_proj only; 0 where the op does not resolve, and the BF16 gate below runs instead. */
@@ -699,7 +701,7 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
             if ((lay.rot & kRotIn) == kRotIn && m.iq8r && m.a_h.q8_fed &&
                 (q_dim % 16) == 0 && (kv_dim % 16) == 0 &&
                 (g.n_embd % m.rot_group) == 0 && rad_op_declared(b, "gemm_nt_q_multi")) {
-                const int64_t chi = g.max_tok < 16 ? g.max_tok : 16;
+                const int64_t chi = g.max_tok < 64 ? g.max_tok : 64;
                 const rad_op hm = RAD_OP_OPT(
                     b, "gemm_nt_q_multi",
                     RAD_PARAMS(RAD_RANGE("M", 1, chi), RAD_INT("K", g.n_embd),
@@ -925,6 +927,23 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
                                          RAD_STR("dtype", g.dtype)),
                               RAD_NOWEIGHTS),
                           {m.b_gu}, {m.b_ffn});
+        if ((lay.rot & kRotGU) && (lay.rot & kRotDown) && m.iq8r && m.a_h.q8_fed &&
+            m.a_ffn.q8_fed && !m.calib.records(l) &&
+            (2 * g.n_ff) % (2 * m.rot_group) == 0 && (g.n_embd % m.rot_group) == 0 &&
+            rad_op_declared(b, "gemm_nt_q_gated")) {
+            const int64_t ghi = g.max_tok < 64 ? g.max_tok : 64;
+            const rad_op hg = RAD_OP_OPT(
+                b, "gemm_nt_q_gated",
+                RAD_PARAMS(RAD_RANGE("M", 1, ghi), RAD_INT("N", 2 * g.n_ff),
+                           RAD_INT("K", g.n_embd), RAD_INT("group", m.rot_group),
+                           RAD_STR("dtype", "i8a8h"), RAD_STR("act", "silu")),
+                RAD_WEIGHTS(lay.rgu.w, lay.rgu.ws));
+            if (hg && rad_op_resolved(b, hg)) {
+                lay.op_gu_gated = rw(b, hg, {m.a_h.q8, m.a_h.s8},
+                                     {m.a_ffn.q8, m.a_ffn.s8});
+                lay.gu_gated_rows = ghi;
+            }
+        }
         if (lay.rot & kRotDown) {
             RAD_ARCH_TRY(rot_linear(l, lay.rdown, nm.f("blk.%d.ffn_down", (int)l), {src_down},
                                     g.n_embd, g.n_ff, RAD_SHARD_COL, m.a_ffn, m.b_h, {}, ff_lo,
@@ -980,7 +999,7 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
         (g.world == 2 || g.world == 4) && g.wire_exact && !m.calib.on &&
         g.n_embd % 256 == 0 && g.n_embd <= 28672 &&
         rad_op_declared(b, "ar_rmsnorm_post_had_quant_i8g")) {
-        const int64_t max_rows = g.world == 4 ? std::min<int64_t>(g.max_tok, 32) : g.max_tok;
+        const int64_t max_rows = g.world == 4 ? std::min<int64_t>(g.max_tok, 64) : g.max_tok;
         const bool allow_sp = (g.world == 4);
         bool ok = true, any = false;
         for (size_t li = 0; li < m.layers.size(); ++li) {
@@ -1232,7 +1251,7 @@ static void step(RadCtx* c, const RadBatch* batch) {
         }
         skip_attn_norm = false;
         if (l.cs_in >= 0) m.calib.tap(c, (size_t)l.cs_in, T);
-        if (l.op_qgkv_multi && T <= 16) {
+        if (l.op_qgkv_multi && T <= 64) {
             RAD_ISSUE_N(c, l.op_qgkv_multi, T,
                         brows(m.a_h.q8, T), brows(m.a_h.s8, T),
                         RAD_NONE, RAD_NONE, RAD_NONE, RAD_NONE,
@@ -1319,10 +1338,16 @@ static void step(RadCtx* c, const RadBatch* batch) {
             else RAD_ISSUE(c, l.op_fnorm, brows(m.b_x, T), RAD_W(l.w_fnorm), brows(m.b_h, T));
         }
         if (l.cs_mlp >= 0) m.calib.tap(c, (size_t)l.cs_mlp, T);
-        if (l.rot & kRotGU) l.rgu.step(c, m.a_h, m.b_gu, T);
-        else                l.lgu.step(c, m.b_h, m.b_gu, T);
-        if (l.gq_ffn.op) l.gq_ffn.step(c, m.b_gu, T);
-        else RAD_ISSUE(c, l.op_act, brows(m.b_gu, T), brows(m.b_ffn, T));
+        if (l.op_gu_gated && T <= l.gu_gated_rows) {
+            RAD_ISSUE_N(c, l.op_gu_gated, T, brows(m.a_h.q8, T), brows(m.a_h.s8, T),
+                        RAD_W(l.rgu.w), RAD_W(l.rgu.ws),
+                        brows(m.a_ffn.q8, T), brows(m.a_ffn.s8, T));
+        } else {
+            if (l.rot & kRotGU) l.rgu.step(c, m.a_h, m.b_gu, T);
+            else                l.lgu.step(c, m.b_h, m.b_gu, T);
+            if (l.gq_ffn.op) l.gq_ffn.step(c, m.b_gu, T);
+            else RAD_ISSUE(c, l.op_act, brows(m.b_gu, T), brows(m.b_ffn, T));
+        }
         if (l.rot & kRotDown) l.rdown.step(c, m.a_ffn, m.b_h, T);
         else                  l.ldown.step(c, m.b_ffn, m.b_h, T);
         if (l.cs_down >= 0) m.calib.tap(c, (size_t)l.cs_down, T);
