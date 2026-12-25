@@ -1519,7 +1519,7 @@ void Engine::tiering_dispatch(Rank& r, int step) {
     std::vector<Swap> swaps;
     if (r.heat.step(&swaps) < 0) return;
     /* What the turnover slots follow (MoverConfig::turnover_adaptive). */
-    r.mover.swap_demand((int64_t)swaps.size());
+    r.mover.swap_demand(swaps);
     for (const Swap& s : swaps) {
         /* Contract: every proposed unit is busy until `issue` takes it or `abandon` returns it;
          * a dropped proposal stays busy forever. */

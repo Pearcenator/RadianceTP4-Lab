@@ -3388,6 +3388,40 @@ TEST(the_stager_enters_a_layer_at_its_first_issued_op_when_the_declared_first_is
     CHECK_OK(rad_stream_sync(m.transfer_stream()));
 }
 
+/* Only the first of two declared forms runs. Repeat it for a second tile of
+ * rows: its copies must stay published until the next layer starts. */
+TEST(the_stager_recycles_layers_when_the_declared_last_op_is_skipped) {
+    constexpr int n = 6;
+    PrefillRig r;
+    r.init(n, 8, 16, 128, false, true);
+    Mover& m = r.rig.m;
+    RadStream compute = r.rig.s;
+    std::vector<char> region((size_t)(2 * r.most));
+    PrefillStager st;
+    CHECK_OK(st.init(r.f.prog, r.plan, &m, region.data(), nullptr, 2 * r.most, 64));
+    REQUIRE(st.enabled());
+    st.set_ring(st.ring_full());
+    RadBatch b{};
+    b.n_tok = 128;
+    CHECK(st.begin_pass(&b));
+    bool resync = false;
+    CHECK_OK(st.before_op(0, compute, &resync));
+    for (int l = 0; l < n; ++l) {
+        const int moe = 2 + 3 * l;
+        CHECK_OK(st.before_op(moe - 1, compute, &resync));
+        for (int pass = 0; pass < 2; ++pass) {
+            CHECK_OK(st.before_op(moe, compute, &resync));
+            if (l > 0) CHECK(r.at_home(r.pw[l - 1]));
+            CHECK_OK(st.after_op(moe, compute));
+            CHECK(r.in_span(r.pw[l], region.data(), 2 * r.most));
+        }
+    }
+    CHECK_OK(st.end_pass(compute));
+    CHECK_OK(rad_stream_sync(m.transfer_stream()));
+    CHECK_EQ(m.stats().stage_layers, (uint64_t)n);
+    for (const auto& layer : r.pw) CHECK(r.at_home(layer));
+}
+
 /* The ring over many layers and passes: room for 3.5 layers, six layers per pass, three passes,
  * so placements lap the region and wrap. At every op, layers published at copies do not overlap;
  * at a layer's first op all its pooled units are at copies holding the pool bytes and earlier

@@ -1109,6 +1109,9 @@ private:
 
     Arena arena_;        /* device: the buffer plan plus the shared scratch region */
     Arena host_arena_;   /* only if the program declares RAD_DOMAIN_HOST buffers */
+    void*   host_scratch_       = nullptr; /* lazily grown 4 KiB-aligned host scratch for RAD_DOMAIN_HOST ops */
+    int64_t host_scratch_bytes_ = 0;
+    void*   ensure_host_scratch(int64_t bytes);
 
     const RadBatch* batch_ = nullptr;
 
