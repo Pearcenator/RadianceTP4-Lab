@@ -12,6 +12,7 @@ models:
     preload: true
     model: /models/hemmingway-1.5-iq4r-s-tool-tail-mtp-gptq/hemmingway-1.5-iq4r-s-tool-tail-mtp-gptq.rad
     tp: 2
+    tp-wire: exact
     max-num-seqs: 8
     max-model-len: 262144
     placement: all_vram
@@ -19,3 +20,6 @@ models:
     num-speculative-tokens: auto
     draft-window: adaptive
     draft-coupling: "on"
+    reasoning-effort-map:
+      high: xhigh
+      max: xhigh

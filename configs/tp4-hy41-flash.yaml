@@ -1,3 +1,7 @@
+# 4 x 32 GiB Radeon AI PRO R9700 (128 GiB VRAM, gfx1201, 210 W); 256 GiB host RAM.
+# Hy4.1 Flash (`hy41-flash-iqr-v4-4.66bpw.rad`, 154 GiB, 256K i8 KV, DFly2.1-5).
+# Launch with:
+#   RADIANCE_HY4_INDEXER=fp8
 server:
   host: 127.0.0.1
   port: 11437
@@ -29,3 +33,8 @@ models:
     draft-suffix: "on"
     checkpoint-interval: 8192
     checkpoint-policy: tip-only
+    reasoning-effort-map:
+      low: high
+      medium: high
+      xhigh: high
+      max: high

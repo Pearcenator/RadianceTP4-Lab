@@ -18,12 +18,10 @@ models:
     max-model-len: 262144
     placement: all_vram
     embedding-placement: vram
-    ngram-placement: ram
     kv-cache-dtype: i8
     prefix-cache-mib: 20480
     prefix-cache-ttl: 0
     max-num-batched-tokens: 4096
-    checkpoint-interval: 4096
     checkpoint-policy: tip-only
     tp-wire: exact
     weight-prefetch: "off"
@@ -45,3 +43,5 @@ models:
       "off": "off"
       none: "off"
       minimal: "off"
+      high: xhigh
+      max: xhigh

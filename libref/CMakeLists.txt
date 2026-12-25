@@ -29,6 +29,10 @@ if(REF_HAVE_GGML)
   target_compile_definitions(libref PRIVATE REF_HAVE_GGML=1)
   target_include_directories(libref PRIVATE ${REF_GGML_DIR})
 endif()
+if(EXISTS ${CMAKE_CURRENT_SOURCE_DIR}/../kernelcommon/ktq_eblock_codec.h)
+  target_compile_definitions(libref PRIVATE REF_HAVE_EBLOCK=1)
+  target_include_directories(libref PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/../kernelcommon)
+endif()
 
 # -ffp-contract=off is a correctness flag: rad-kbench compares kernels against this reference to a
 # tolerance, so `a*b + c` must round twice and give the same result under any compiler

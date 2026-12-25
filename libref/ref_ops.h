@@ -251,6 +251,9 @@ REF_OP_DECL(ref_embed_lookup_ggml);
 #endif
 REF_OP_DECL(ref_token_map);
 REF_OP_DECL(ref_embed_lookup_planes);
+#ifdef REF_HAVE_EBLOCK
+REF_OP_DECL(ref_embed_lookup_eblock);
+#endif
 REF_OP_DECL(ref_stream_gate_add);
 REF_OP_DECL(ref_qk_norm_rope);
 /* image generation (ref_gen.cpp) */

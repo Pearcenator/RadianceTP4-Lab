@@ -1066,7 +1066,10 @@ TEST(ds41_engram_projection_is_row_sharded_at_one_token_steps) {
             REQUIRE_EQ(r.s.steps.size(), stock_ops.size());
             for (size_t i = 0; i < r.s.steps.size(); ++i) {
                 const auto got = issued_ops(r.s.b, *r.s.steps[i]);
-                const int more = i + 1 == r.s.steps.size() ? 1 : 0;
+                /* Even world sizes (!m.ekv_full) keep the row-sharded Engram projection up to
+                 * T <= 16 (all three steps: T=2, T=8, T=1); odd world sizes (m.ekv_full != 0,
+                 * e.g. world == 3) stay uniform across ranks by row-sharding only at T == 1. */
+                const int more = (!m.ekv_full || i + 1 == r.s.steps.size()) ? 1 : 0;
                 CHECK_EQ(count_issued(got, "all_gather"), count_issued(stock_ops[i], "all_gather") + more);
                 CHECK_EQ(got.size(), stock_ops[i].size() + (size_t)more);
             }
@@ -2248,10 +2251,10 @@ TEST(ds41_iq8r_head_declares_the_i8a8h_gemm_and_other_heads_declare_as_before) {
         CHECK_EQ(h->issued_cast, 0);
         CHECK_EQ(h->issued_logits_gemm, 1);   /* a decode step issues the trunk's head */
     }
-    /* Golden hashes updated for v2.12.0 rebase (d.tokens read on dflash_couple_propose +
-     * optional fused ops): a bf16 or int8 head's graph is unaffected by the IQ8R head path. */
-    CHECK_EQ(plain->graph, (uint64_t)0x5cac012bdca6d0feULL);
-    CHECK_EQ(i8->graph, (uint64_t)0xfb807c919b41db98ULL);
+    /* Golden hashes updated for Wave D (`qmr`/`qmt` lifted to 64, `e_part_rows` lifted to 16):
+     * a bf16 or int8 head's graph is unaffected by the IQ8R head path. */
+    CHECK_EQ(plain->graph, (uint64_t)0x7a4178b129afd5deULL);
+    CHECK_EQ(i8->graph, (uint64_t)0x7991652f6702d8f8ULL);
     std::fprintf(stderr, "ds41 head graph hash: bf16 %016llx i8 %016llx iq8r %016llx\n",
                  (unsigned long long)plain->graph, (unsigned long long)i8->graph,
                  (unsigned long long)q->graph);

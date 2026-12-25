@@ -27,10 +27,7 @@ models:
     max-num-seqs: 8
     max-num-batched-tokens: 4096
     busy-prefill-chunk: 2048
-    prefill-span: 4
     prefill-staging: "off"
-    prefill-span-first: "on"
-    prefill-span-min: 0
     prefill-tail-snapshot: "on"
     checkpoint-interval: 8192
     prefix-cache-mib: 4096

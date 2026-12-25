@@ -492,7 +492,8 @@ inline bool is_embedding_table(const Program& prog, rad_weight w) {
            read_only_by(prog, w, "embed_lookup_ggml");
 }
 inline bool is_ngram_table(const Program& prog, rad_weight w) {
-    return read_only_by(prog, w, "embed_lookup_q") || read_only_by(prog, w, "embed_lookup_planes");
+    return read_only_by(prog, w, "embed_lookup_q") || read_only_by(prog, w, "embed_lookup_planes") ||
+           read_only_by(prog, w, "embed_lookup_eblock");
 }
 
 /* "blk.12.ffn_gate_exps.3.weight" -> "blk.*.ffn_gate_exps.*.weight": the report's per-class

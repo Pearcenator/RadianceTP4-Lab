@@ -5656,15 +5656,16 @@ static int token_score_impl(const RadArgs* a, RadStream s, bool packed) {
 #undef SCORE8_EMIT
     }
 
-    /* Flash (h == 8) prefill: use KWaves=8 wide double-buffered tiled path at long contexts
-     * (rows >= 128 && cols >= 4096) unless RADIANCE_DSA_SCORE8_REG=1 forces the reg kernel;
-     * use the register-resident bs == 16 kernel for smaller prefill chunks (64 <= rows < 128). */
-    const bool wide_tiled = rows >= 128 && m.cols >= 4096;
-    static const bool force_score8_reg = []() {
-        const char* e = std::getenv("RADIANCE_DSA_SCORE8_REG");
+    /* Flash (h == 8) prefill: keep Wave C's 4-wave register-resident score8_reg kernel
+     * (128-bit dsa_ldg16 key loads + 4x4 DPP float4 coalesced stores) as default across all
+     * prefill chunks (rows >= 64), which outperforms and is more stable than the 8-wave tiled
+     * kernel on gfx1201; RADIANCE_DSA_SCORE8_TILED=1 opts into tiled<8,8> at long contexts. */
+    static const bool force_score8_tiled = []() {
+        const char* e = std::getenv("RADIANCE_DSA_SCORE8_TILED");
         return e && e[0] == '1';
     }();
-    if (!packed && rows >= 64 && h == 8 && (!wide_tiled || force_score8_reg)) {
+    const bool wide_tiled = rows >= 128 && m.cols >= 4096;
+    if (!packed && rows >= 64 && h == 8 && !(wide_tiled && force_score8_tiled)) {
         const int kiter = 16;
         const unsigned gx = (unsigned)((m.cols + kP4Keys * kiter - 1) / (kP4Keys * kiter));
         const unsigned gy = (unsigned)((rows + 15) / 16);

@@ -39,7 +39,7 @@ MODEL_CATALOG: dict[str, dict[str, Any]] = {
         "color": "#e5484d",
         "role": "35B-A3B MoE (`IQ6R` + MTP-11 + OpenCast `4.1.0`)",
         "weights_md": "Local IQ6R + `.ocast` v2 (or [StillDeadcode IQ8R-RTN](https://huggingface.co/StillDeadcode/qwen4-35b-a3b-iq8r-rtn))",
-        "readme_notes": "5p (`4K/48G/tip-only`, `AR_CODED=1`, `HC_QUANT_E4M3=1`), `p99 12.0 ms`, `16K PF 11,388`, `19.57 GiB` KV",
+        "readme_notes": "5p (`4K/48G/tip-only`, `HC_QUANT_E4M3=1`), `p99 12.0 ms`, `16K PF 11,388`, `19.57 GiB` KV",
     },
     "qwen38-flash-next": {
         "name": "Qwen 3.8 Flash Next",
@@ -51,7 +51,7 @@ MODEL_CATALOG: dict[str, dict[str, Any]] = {
         "color": "#f97316",
         "role": "MoE (`IQR-V4`, 114 GiB, `all_vram`, i8 KV)",
         "weights_md": "[StillDeadcode/qwen3.8-next-flash-iqr-v4](https://huggingface.co/StillDeadcode/qwen3.8-next-flash-iqr-v4)",
-        "readme_notes": "5p (`4K/n9`, `prefill-span: 4`, `tip-only`), `10.58 GiB/card` KV, `p99 15.0 ms`, `16K PF 8,489`",
+        "readme_notes": "5p (`4K/n9`, `prefill-span: 4`, `tip-only`, `checkpoint-interval` default), `10.58 GiB/card` KV, `p99 14.9 ms`, `c=8 767.8`, `16K PF 8,573`, `64K PF 8,536`",
     },
     "mistral-nano-95b": {
         "name": "Mistral Nano 95B",
@@ -76,7 +76,7 @@ MODEL_CATALOG: dict[str, dict[str, Any]] = {
         "default_live": True,
         "role": "220B MoE + Engram + DFly2.1 (`4.66 bpw` IQR-V4 `v2`, 154 GiB, 256K i8 KV)",
         "weights_md": "[`hy41-flash-iqr-v4-4.66bpw.rad`](https://huggingface.co/Pearcenator/Hy4.1-flash-IQR-V4-4.66bpw-RAD)",
-        "readme_notes": "20p Wave B (`spec=5`, `mb=8k`, `ckpt=8k`, `hp=24576`, `shadow=4`), `p99 16.9 ms`, `c=16 619.4`, `16K PF 6,133`, `mean KLD 0.07703` / `94.35%` top-1; env: `RADIANCE_HY4_INDEXER=fp8`, `RADIANCE_MOE_IQR_FRAGPF=0`, `RADIANCE_MLA_BQ4=1`, `RADIANCE_HY4_MOE_PASS_ROWS=2048`",
+        "readme_notes": "5p Batch 5 (`spec=5`, `mb=8k`, `ckpt=8k`, `hp=24576`, `shadow=4`, `RADIANCE_HY4_INDEXER=fp8`), `p99 16.7 ms`, `c=8 445.5` (20p Wave B: `185.1` dec, `c=16 619.4`), `16K PF 6,175`, `64K PF 5,862`, `mean KLD 0.07703` / `94.35%` top-1",
     },
     "hy4-flash-ar": {
         "name": "Hy4 Flash Auto Router",
@@ -136,7 +136,7 @@ MODEL_CATALOG: dict[str, dict[str, Any]] = {
         "role": "MoE + MLA + Engram + MXFP4 DSpark (`1.83 bpw` IQR-V4, 236.1 GiB, 256K fp8 KV)",
         "weights_md": "[Pearcenator/DeepSeek-V4.1-Flash-1214-V2-IQR-V4-1.83bpw-RAD](https://huggingface.co/Pearcenator/DeepSeek-V4.1-Flash-1214-V2-IQR-V4-1.83bpw-RAD)",
         "extra_config_md": " / [21-preset matrix](configs/tp2-ds41-128gib.yaml)",
-        "readme_notes": "Wave D (`draft-suffix: on`, persistent async workers, chained DSpark SwiGLU, `ts_min=131072`), `file_edit 166.7`, `update p50 17.3 ms`",
+        "readme_notes": "20p Batch 5 (`256K fp8 KV`, `draft-suffix: on`, persistent async workers, chained DSpark SwiGLU, `ts_min=131072`), `p99 26.8 ms`, `c=8 240.3`, `16K PF 6,462`, `64K PF 7,451`",
     },
     "muse-glimmer-1.5": {
         "name": "Muse Glimmer 1.5 30B",

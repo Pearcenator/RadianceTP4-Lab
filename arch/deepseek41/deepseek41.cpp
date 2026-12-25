@@ -28,8 +28,6 @@
 #include <arch/rad_block_hc.h>
 #include "../../kernelcommon/ktq_eblock.h"
 #include <arch/rad_block_moe_q.h>
-#include <arch/rad_block_hc.h>
-#include "../../kernelcommon/ktq_eblock.h"
 #include "rad_deepseek41_chat.h"
 #include <rad_expert_split.h>
 #include <rad_kv_fp8.h>
@@ -2012,7 +2010,9 @@ static int layer(RadBuilder* b, Model& m, Layer& L, int l) {
             std::vector<RadParam> p = emb_base;
             p.push_back(RAD_STR("dtype", "bf16"));
             L.e_emb = op(b, "embed_lookup_eblock", p, { m.ple_codes, m.ple_header, m.ple_exc },
-                         { L.ids }, { rows });
+                         ids_ahead ? std::initializer_list<rad_buf>{ L.ids, L.ids_ahead }
+                                   : std::initializer_list<rad_buf>{ L.ids },
+                         { rows });
         } else if (m.ple_group > 0 && m.ple_tab) {
             std::vector<RadParam> p = emb_base;
             p.push_back(RAD_INT("group", m.ple_group));
@@ -4545,6 +4545,7 @@ static void step(RadCtx* x, const RadBatch* batch) {
      * rows. It then reads its rows while the device runs the blocks the host has already issued;
      * ngram_ids issued at its own layer (or device-domain rows) would make the device drain before
      * every gather and idle through it. */
+    bool engram_ahead_written = false;
     for (auto& L : m.layers) {
         if (!L.e_ids) continue;
         const int l = L.l;
@@ -4577,10 +4578,11 @@ static void step(RadCtx* x, const RadBatch* batch) {
                                 RAD_NONE, brows(L.ids, T), RAD_NONE);
                     if (p == 0) rad_ckpt_snap(x, m.tok, l);
                 }
-            } else
+            } else {
                 /* The prompt past the chunk rides along when the core staged it (ahead_rows above);
                  * a step cut by a checkpoint hashes none, since the hint is only worth it on a
                  * plain chunk. */
+                if (ahead_rows > 0 && L.ids_ahead) engram_ahead_written = true;
                 RAD_ISSUE_N(x, L.e_ids, T + ahead_rows, brows(m.ctok, T + ahead_rows),
                             kv_cache(m.tok, l),
                             praw(batch->cu_seqlens + Dn, RAD_I32, P + 1), RAD_W(L.e_mult),
@@ -4588,6 +4590,7 @@ static void step(RadCtx* x, const RadBatch* batch) {
                             praw(tk_idx ? tk_idx + Dn : nullptr, RAD_I32, P),
                             praw(batch->ctx_lens + Dn, RAD_I32, P), RAD_NONE, brows(L.ids, T),
                             ahead_rows > 0 ? brows(L.ids_ahead, ahead_rows) : RAD_NONE);
+            }
         }
     }
 
@@ -4655,14 +4658,15 @@ static void step(RadCtx* x, const RadBatch* batch) {
              * read through the ids and rows as flat (rad_block_ple.h does the same). */
             if (m.ple_eblock)
                 RAD_ISSUE_N(x, L.e_emb, T * H, brows(L.ids, T), RAD_W(m.ple_codes),
-                            RAD_W(m.ple_header), RAD_W(m.ple_exc), brows(rows, T), RAD_NONE);
+                            RAD_W(m.ple_header), RAD_W(m.ple_exc), brows(rows, T),
+                            engram_ahead_written ? brows(L.ids_ahead, ahead_rows) : RAD_NONE);
             else if (m.ple_group > 0)
                 RAD_ISSUE_N(x, L.e_emb, T * H, brows(L.ids, T), RAD_W(m.ple_codes), RAD_W(m.ple_scale),
                             m.ple_tab ? RAD_W(m.ple_tab) : RAD_NONE, brows(rows, T));
             else
                 RAD_ISSUE_N(x, L.e_emb, T * H, brows(L.ids, T), RAD_W(m.ple_table), brows(rows, T));
             RAD_ISSUE_N(x, L.e_copy, T, brows(rows, T), brows(m.embd, T));
-            const bool use_e_gath = L.e_gath && T <= 16 && (m.e_n == m.e_cols || T == 1);
+            const bool use_e_gath = L.e_gath && T <= 16 && (!m.ekv_full || T == 1);
             const rad_buf ekv_in = (!use_e_gath && m.ekv_full) ? m.ekv_full : m.ekv;
             const rad_op gate_op = (!use_e_gath && L.e_gate_op_full) ? L.e_gate_op_full : L.e_gate_op;
             if (use_e_gath) {
