@@ -1,6 +1,6 @@
 # 4 x 32 GiB Radeon AI PRO R9700 (128 GiB VRAM); 128+ GiB host RAM.
 # NemoChonk-Nano-95B-A7B-Preview (54.93 GiB TP4-safe IQ8R trunk/MTP + group=128 gdp_out + int8 head).
-# Fits 100% in VRAM at TP4 (~16.4 GiB/card including Pixtral, or ~13.0 GiB/card with vision in RAM).
+# Fits 100% in VRAM at TP4 (~13.0 GiB/card with vision tower in pinned RAM, freeing ~3.4 GiB/card for KV).
 # Edit `model:` and `draft-vocab:` paths before starting.
 server:
   host: 127.0.0.1
@@ -17,7 +17,7 @@ models:
     tp-wire: exact
     placement: all_vram
     embedding-placement: vram
-    vision-tower-placement: vram
+    vision-tower-placement: ram
     kv-cache-dtype: fp8
     max-model-len: 131072
     max-num-seqs: 16
@@ -35,9 +35,13 @@ models:
     draft-depth: adaptive
     draft-depth-load: "on"
     draft-depth-load-from: 2
+    draft-suffix: "on"
     weight-prefetch: "off"
     reasoning-effort: high
     reasoning-effort-map:
+      off: low
+      none: low
+      minimal: low
       medium: high
       auto: high
       xhigh: max

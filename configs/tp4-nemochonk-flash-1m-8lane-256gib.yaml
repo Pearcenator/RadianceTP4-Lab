@@ -1,8 +1,7 @@
 # 4 x 32 GiB Radeon AI PRO R9700 (128 GiB VRAM); 256 GiB installed host RAM.
 # 8-lane long-context TP4 preset for NemoChonk-Flash-422B-A24B-Preview
-# (176.27 GiB single-cohort layer-banded IQ3R-S). Keeps `kv-streaming: "off"` because
-# `arch/mistrallarge5/rad_block_sdsa.h` does not support KV streaming on sparse SDSA caches
-# and aborts at runtime if KV streaming windows `kv_sdsa_core`.
+# (165.60 GiB IQ3R-Pruned GPTQ). Keeps `kv-streaming: "off"` so resident FP8 SDSA KV
+# stays at full speed inside VRAM (SDSA KV streaming is supported if oversubscribing beyond VRAM).
 # Edit `model:` and `draft-vocab:` paths before starting.
 server:
   host: 127.0.0.1
@@ -12,15 +11,15 @@ memory:
   host-mib: 237568
   gpu-headroom-mib: 128
 models:
-  nemochonk-flash-1m:
-    aliases: [mistral-5-flash-1m, nemochonk-flash-422b-1m, nemochonk-flash-422b-1m-tp4]
-    model: /models/nemochonk-flash-422b-iq3r-s.rad
+  nemochonk-flash:
+    aliases: [nemochonk-flash-1m, mistral-5-flash-1m, nemochonk-flash-422b-1m, nemochonk-flash-422b-1m-tp4]
+    model: /models/nemochonk-flash-422b-pruned-iq3r-gptq.rad
     preload: true
     tp: 4
     tp-wire: exact
     placement: expert_tiered
     weights-disk-tier: false
-    host-pool-mib: 81920
+    host-pool-mib: 65536
     embedding-placement: ram
     vision-tower-placement: ram
     kv-cache-dtype: fp8
@@ -29,6 +28,7 @@ models:
     max-num-seqs: 8
     max-num-batched-tokens: 4096
     prefill-span: 4
+    prefill-staging: "off"
     prefill-span-first: "on"
     prefill-span-min: 0
     prefill-tail-snapshot: "on"
@@ -39,9 +39,13 @@ models:
     draft-depth: adaptive
     draft-depth-load: "on"
     draft-depth-load-from: 2
+    draft-suffix: "on"
     weight-prefetch: "off"
     reasoning-effort: high
     reasoning-effort-map:
+      off: low
+      none: low
+      minimal: low
       medium: high
       auto: high
       xhigh: max

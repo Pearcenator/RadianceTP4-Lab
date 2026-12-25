@@ -485,7 +485,7 @@ struct TokenScore4Args {
     const int32_t* cu;
     float*         out;
     long  qr, qh, qsr, qsc, gr, gc, kp, kt, btr, btc, cur, pos_s, op;
-    int   rows, cols, seqs, pages, bs, window, row0, kiter;
+    int   rows, cols, seqs, pages, bs, window, row0, kiter, gx;
     float norm;
 };
 static_assert(sizeof(TokenScore4Args) <= RAD_CHAIN_KARG_OFF,
@@ -1500,6 +1500,562 @@ void dsa_token_score4_kernel(TokenScore4Args a) {
     else
         dsa_token_score4_body<RG>();
     if (CH::on) r4d_chain_done();
+}
+
+/* Register-resident 8-head tiled prefill body for Flash 422B (16 query tokens x 8 heads = 128
+ * query-head rows per block, 1D grid avoiding gfx1201 TTMP7): ports dsa_token_score4_reg_body's
+ * bs == 16 double-buffered 128-bit dsa_ldg16 key staging, packed scale tail in kb[2][64 * 136],
+ * and coalesced 4x4 in-register transpose + float4 epilogue stores to HH == 8. Each wave holds
+ * kRT = 2 A-tiles (4 tokens x 8 heads) permanently in VGPRs across the key loop; each half-wave
+ * owns all 8 heads of one token per rt tile so no cross-lane reduction is needed. */
+__device__ __forceinline__ void dsa_token_score8_reg_body() {
+    constexpr int kRpt   = 2;
+    constexpr int kRG    = 8;
+    constexpr int kRT    = 2;
+    constexpr int kCT    = 4;
+    constexpr int kNr    = kRG * kRpt;    /* 16 query tokens per block */
+    constexpr int kSlots = kRG * 16;      /* 128 query-head rows per block */
+
+    __shared__ __align__(16) uint8_t kb[2][kP4Keys * 136];
+    __shared__ int   sh_seq[kNr], sh_rem[kNr];
+    __shared__ int   sh_seq_min, sh_seq_max, rem_k, sh_rem_min;
+    __shared__ __align__(16) float coeffs[kSlots];
+
+    const int tid  = (int)threadIdx.x;
+    const int lane = tid & 31;
+    const int wave = __builtin_amdgcn_readfirstlane(tid >> 5);
+    int lr0, tb, tend;
+    {
+        const Score4Karg K0 = score4_karg();
+        const int rows = K0->rows, cols = K0->cols, gx = K0->gx;
+        const int bid = (int)blockIdx.x;
+        const int by  = bid / gx;
+        const int bx  = bid - by * gx;
+        lr0 = by * kNr;
+        tb  = bx * K0->kiter * kP4Keys;
+        if (lr0 >= rows || tb >= cols) return;
+        tend = min(cols, tb + K0->kiter * kP4Keys);
+
+        if (tid < 32) {
+            int my_seq = -1, my_rem = 0;
+            if (tid < kNr) {
+                const int lr = lr0 + tid, sr = K0->row0 + lr;
+                int s = -1;
+                if (lr < rows) {
+                    const int32_t* const cu = K0->cu;
+                    const long cur = K0->cur;
+                    const int seqs = K0->seqs;
+                    for (int i = 0; i < seqs; ++i)
+                        if (sr >= dsa_ldg_i32(cu + (long)i * cur) &&
+                            sr < dsa_ldg_i32(cu + (long)(i + 1) * cur)) {
+                            s = i;
+                            break;
+                        }
+                }
+                const int p = (s >= 0) ? dsa_ldg_i32(K0->pos + (long)sr * K0->pos_s) : -1;
+                my_seq = (s >= 0 && p >= 0) ? s : -1;
+                my_rem = (s >= 0 && p >= 0) ? max(0, p - K0->window + 1) : 0;
+                sh_seq[tid] = my_seq;
+                sh_rem[tid] = my_rem;
+            }
+            const bool all_valid_16 = (((uint32_t)__ballot(my_seq >= 0) & 0xFFFFu) == 0xFFFFu);
+            const int v_smin = dsa_wave_min_i32((tid < kNr && my_seq >= 0) ? my_seq : INT_MAX);
+            const int v_smax = dsa_wave_max_i32((tid < kNr) ? my_seq : -1);
+            const int v_rmax = dsa_wave_max_i32((tid < kNr && my_seq >= 0) ? my_rem : 0);
+            const int v_rmin = dsa_wave_min_i32((tid < kNr && my_seq >= 0) ? my_rem : INT_MAX);
+            if (tid == 0) {
+                sh_seq_min = v_smax >= 0 ? v_smin : -1;
+                sh_seq_max = v_smax;
+                rem_k      = v_rmax;
+                sh_rem_min = (all_valid_16 && v_smin == v_smax) ? v_rmin : 0;
+            }
+        }
+    }
+    lds_barrier();
+
+    auto fill_neginf_row = [&](int r_row, int i0, int i1) __attribute__((always_inline)) {
+        const Score4Karg Kn = score4_karg();
+        float* dst = Kn->out + (long)r_row * Kn->op;
+        if (((uintptr_t)(dst + i0) & 15u) == 0u) {
+            const int n4 = (i1 - i0) >> 2;
+            dsa_f4* dst4 = reinterpret_cast<dsa_f4*>(dst + i0);
+            const dsa_f4 neg = { -INFINITY, -INFINITY, -INFINITY, -INFINITY };
+            for (int i = tid; i < n4; i += kP4Threads) dsa_stg_f4(dst4 + i, neg);
+            const int tail = i0 + (n4 << 2) + tid;
+            if (tail < i1) dsa_stg_f32(dst + tail, -INFINITY);
+        } else {
+            for (int i = i0 + tid; i < i1; i += kP4Threads) dsa_stg_f32(dst + i, -INFINITY);
+        }
+    };
+
+    const int seq_min = __builtin_amdgcn_readfirstlane(sh_seq_min);
+    const int seq_max = __builtin_amdgcn_readfirstlane(sh_seq_max);
+    const int rem     = __builtin_amdgcn_readfirstlane(rem_k);
+    const int rem_min = __builtin_amdgcn_readfirstlane(sh_rem_min);
+    if (seq_max < 0 || rem <= 0 || tb >= rem) {
+        const int rows = score4_karg()->rows;
+        for (int k = 0; k < kNr; ++k)
+            if (lr0 + k < rows) fill_neginf_row(lr0 + k, tb, tend);
+        return;
+    }
+
+    r4d_fp8::i2v af[kRT][8];
+    {
+        const Score4Karg Kq = score4_karg();
+        const int rows = Kq->rows;
+        for (int s = tid; s < kSlots; s += kP4Threads) {
+            const int k = s >> 3, h = s & 7;
+            const bool ok = lr0 + k < rows && sh_seq[k] >= 0;
+            coeffs[s] = ok ? dsa_ldg_f32(Kq->qs + (long)(lr0 + k) * Kq->qsr + (long)h * Kq->qsc) *
+                                 dsa_ldg_f32(Kq->gate + (long)(lr0 + k) * Kq->gr + (long)h * Kq->gc)
+                           : 0.0f;
+        }
+        const uint8_t* const q_p = Kq->q;
+        const long qr = Kq->qr, qh = Kq->qh;
+        const bool q_al8 = ((((uintptr_t)q_p | (uintptr_t)qr | (uintptr_t)qh) & 7u) == 0u);
+        if (q_al8) {
+#pragma unroll
+            for (int rt = 0; rt < kRT; ++rt) {
+                const int arow = (wave * kRT + rt) * 16 + (lane & 15);
+                const int k = arow >> 3, h = arow & 7;
+                const bool ok = lr0 + k < rows && sh_seq[k] >= 0;
+                const uint8_t* src = q_p + (long)(lr0 + k) * qr + (long)h * qh + (lane >> 4) * 8;
+                if (ok) {
+#pragma unroll
+                    for (int ks = 0; ks < 8; ++ks)
+                        af[rt][ks] =
+                            *(const __attribute__((address_space(1))) r4d_fp8::i2v*)(src + ks * 16);
+                } else {
+#pragma unroll
+                    for (int ks = 0; ks < 8; ++ks) {
+                        af[rt][ks][0] = 0;
+                        af[rt][ks][1] = 0;
+                    }
+                }
+            }
+        } else {
+#pragma unroll
+            for (int rt = 0; rt < kRT; ++rt) {
+                const int arow = (wave * kRT + rt) * 16 + (lane & 15);
+                const int k = arow >> 3, h = arow & 7;
+                const bool ok = lr0 + k < rows && sh_seq[k] >= 0;
+                const uint8_t* src = q_p + (long)(lr0 + k) * qr + (long)h * qh + (lane >> 4) * 8;
+#pragma unroll
+                for (int ks = 0; ks < 8; ++ks) {
+                    af[rt][ks][0] = ok ? (int)bytes4(src + ks * 16) : 0;
+                    af[rt][ks][1] = ok ? (int)bytes4(src + ks * 16 + 4) : 0;
+                }
+            }
+        }
+    }
+    lds_barrier();
+
+    const int  g       = lane >> 4;
+    const int  col     = lane & 15;
+    const bool b1      = (lane & 1) != 0;
+    const bool b2      = (lane & 2) != 0;
+    const int  tok_off = (col & 3) * 16 + (col & 12);
+
+    auto store_epilogue = [&](int t0, int seq, bool single_seq, bool all_pg_valid,
+                              const r4d_fp8::f8v (&acc)[kRT][kCT],
+                              const float (&sc_ct)[4],
+                              const int (&pg_ok)[4]) __attribute__((always_inline)) {
+        const Score4Karg Ke = score4_karg();
+        float* const out_p  = Ke->out;
+        const long   op     = Ke->op;
+        const int    rows   = Ke->rows;
+        const int    cols   = Ke->cols;
+        const float  norm   = Ke->norm;
+        const bool out_vec4 = (((uintptr_t)out_p & 15u) == 0u) && ((op & 3L) == 0L);
+        const bool all_in   = all_pg_valid && out_vec4 && (op <= 0x1FFFFF00L) &&
+                              (t0 + kP4Keys <= cols) && (t0 + kP4Keys <= rem_min);
+        if (all_in) {
+            const uint32_t lane_off = ((g ? (uint32_t)op : 0u) + (uint32_t)tok_off) * 4u;
+            uint8_t* const base_s   = reinterpret_cast<uint8_t*>(
+                out_p + (long)(lr0 + wave * 4) * op + t0);
+            const long op_bytes = op * 4L;
+#pragma unroll
+            for (int rt = 0; rt < kRT; ++rt) {
+                const int tile = wave * kRT + rt;
+                const float4 c0 = *(const float4*)(coeffs + tile * 16 + g * 8 + 0);
+                const float4 c1 = *(const float4*)(coeffs + tile * 16 + g * 8 + 4);
+                float sv[4];
+#pragma unroll
+                for (int ct = 0; ct < 4; ++ct) {
+                    float val = dsa_relu(acc[rt][ct][0]) * c0.x;
+                    val += dsa_relu(acc[rt][ct][1]) * c0.y;
+                    val += dsa_relu(acc[rt][ct][2]) * c0.z;
+                    val += dsa_relu(acc[rt][ct][3]) * c0.w;
+                    val += dsa_relu(acc[rt][ct][4]) * c1.x;
+                    val += dsa_relu(acc[rt][ct][5]) * c1.y;
+                    val += dsa_relu(acc[rt][ct][6]) * c1.z;
+                    val += dsa_relu(acc[rt][ct][7]) * c1.w;
+                    sv[ct] = (val * sc_ct[ct]) * norm;
+                }
+                const float q0 = r4d_xor_lane<1>(r4d_pick(b1, sv[0], sv[1]));
+                const float q2 = r4d_xor_lane<1>(r4d_pick(b1, sv[2], sv[3]));
+                const float u0 = r4d_pick(b1, q0, sv[0]);
+                const float u1 = r4d_pick(b1, sv[1], q0);
+                const float u2 = r4d_pick(b1, q2, sv[2]);
+                const float u3 = r4d_pick(b1, sv[3], q2);
+                const float s0 = r4d_xor_lane<2>(r4d_pick(b2, u0, u2));
+                const float s1 = r4d_xor_lane<2>(r4d_pick(b2, u1, u3));
+                const float w0 = r4d_pick(b2, s0, u0);
+                const float w1 = r4d_pick(b2, s1, u1);
+                const float w2 = r4d_pick(b2, u2, s0);
+                const float w3 = r4d_pick(b2, u3, s1);
+                uint8_t* const row_s = base_s + (long)(rt * 2) * op_bytes;
+                dsa_stg_f4(row_s + lane_off, dsa_f4{ w0, w1, w2, w3 });
+            }
+            return;
+        }
+        const bool full_vec = out_vec4 && (t0 + kP4Keys <= cols);
+        const int  tok0     = t0 + tok_off;
+#pragma unroll
+        for (int rt = 0; rt < kRT; ++rt) {
+            const int  tile    = wave * kRT + rt;
+            const int  k       = tile * kRpt + g;
+            const bool row_ok  = (lr0 + k < rows) && (single_seq || sh_seq[k] == seq);
+            const int  row_rem = (lr0 + k < rows) ? sh_rem[k] : 0;
+            const float4 c0    = *(const float4*)(coeffs + tile * 16 + g * 8 + 0);
+            const float4 c1    = *(const float4*)(coeffs + tile * 16 + g * 8 + 4);
+            float sv[4];
+#pragma unroll
+            for (int ct = 0; ct < 4; ++ct) {
+                const int tok = t0 + ct * 16 + col;
+                float val = dsa_relu(acc[rt][ct][0]) * c0.x;
+                val += dsa_relu(acc[rt][ct][1]) * c0.y;
+                val += dsa_relu(acc[rt][ct][2]) * c0.z;
+                val += dsa_relu(acc[rt][ct][3]) * c0.w;
+                val += dsa_relu(acc[rt][ct][4]) * c1.x;
+                val += dsa_relu(acc[rt][ct][5]) * c1.y;
+                val += dsa_relu(acc[rt][ct][6]) * c1.z;
+                val += dsa_relu(acc[rt][ct][7]) * c1.w;
+                sv[ct] = (pg_ok[ct] >= 0 && tok < row_rem) ? ((val * sc_ct[ct]) * norm)
+                                                           : -INFINITY;
+            }
+            const float q0 = r4d_xor_lane<1>(r4d_pick(b1, sv[0], sv[1]));
+            const float q2 = r4d_xor_lane<1>(r4d_pick(b1, sv[2], sv[3]));
+            const float u0 = r4d_pick(b1, q0, sv[0]);
+            const float u1 = r4d_pick(b1, sv[1], q0);
+            const float u2 = r4d_pick(b1, q2, sv[2]);
+            const float u3 = r4d_pick(b1, sv[3], q2);
+            const float s0 = r4d_xor_lane<2>(r4d_pick(b2, u0, u2));
+            const float s1 = r4d_xor_lane<2>(r4d_pick(b2, u1, u3));
+            const float w0 = r4d_pick(b2, s0, u0);
+            const float w1 = r4d_pick(b2, s1, u1);
+            const float w2 = r4d_pick(b2, u2, s0);
+            const float w3 = r4d_pick(b2, u3, s1);
+            if (row_ok) {
+                float* dst = out_p + (long)(lr0 + k) * op + tok0;
+                if (full_vec) {
+                    dsa_stg_f4(dst, dsa_f4{ w0, w1, w2, w3 });
+                } else {
+                    if (tok0     < cols) dsa_stg_f32(dst,     w0);
+                    if (tok0 + 1 < cols) dsa_stg_f32(dst + 1, w1);
+                    if (tok0 + 2 < cols) dsa_stg_f32(dst + 2, w2);
+                    if (tok0 + 3 < cols) dsa_stg_f32(dst + 3, w3);
+                }
+            }
+        }
+    };
+
+    const bool single_seq = (seq_min == seq_max);
+    if (!single_seq) {
+        const int rows = score4_karg()->rows;
+        for (int k = 0; k < kNr; ++k)
+            if (lr0 + k < rows && sh_seq[k] < 0) fill_neginf_row(lr0 + k, tb, tend);
+    }
+
+    const int  off_16  = tid >> 3;
+    const int  d_16    = (tid & 7) * 16;
+    const bool load_sc = (tid & 7) == 7;
+    bool bs16_fast;
+    uint32_t k_off16;
+    {
+        const Score4Karg Kb = score4_karg();
+        const long kt = Kb->kt;
+        bs16_fast = (Kb->bs == 16) && (kt <= 0x0FFFFFF0L);
+        k_off16   = bs16_fast ? ((uint32_t)off_16 * (uint32_t)kt + (uint32_t)d_16) : 0u;
+    }
+    const uint32_t kb_w_off = (uint32_t)(off_16 * 136 + d_16);
+
+    bool need_barrier = false;
+    const int n_seq_iters = single_seq ? 1 : kNr;
+    for (int k0 = 0; k0 < n_seq_iters; ++k0) {
+        const int seq = single_seq ? seq_min : __builtin_amdgcn_readfirstlane(sh_seq[k0]);
+        if (seq < 0) continue;
+        int s_rem = rem;
+        if (!single_seq) {
+            bool seen = false;
+            for (int j = 0; j < k0; ++j)
+                if (__builtin_amdgcn_readfirstlane(sh_seq[j]) == seq) { seen = true; break; }
+            if (seen) continue;
+            s_rem = 0;
+            for (int j = k0; j < kNr; ++j)
+                if (__builtin_amdgcn_readfirstlane(sh_seq[j]) == seq)
+                    s_rem = max(s_rem, __builtin_amdgcn_readfirstlane(sh_rem[j]));
+        }
+        if (tb >= tend) continue;
+        if (tb >= s_rem) {
+            const int rows = score4_karg()->rows;
+            for (int k = 0; k < kNr; ++k)
+                if (lr0 + k < rows && (single_seq || sh_seq[k] == seq))
+                    fill_neginf_row(lr0 + k, tb, tend);
+            continue;
+        }
+        if (bs16_fast) {
+            const Score4Karg Kl = score4_karg();
+            const uint8_t* const cache_p = Kl->cache;
+            const int32_t* const bt_row  = Kl->bt + (long)seq * Kl->btr;
+            const long kp = Kl->kp, btc = Kl->btc;
+            const int  pages_n = Kl->pages, cols_n = Kl->cols;
+            const bool bt_vec4 = (btc == 1 && (((uintptr_t)bt_row & 15u) == 0u));
+
+            auto load_tile_regs = [&](int t_tile, int (&pg_out)[4], r4d_u32x4 (&v_out)[4],
+                                      float (&sc_out)[4]) __attribute__((always_inline)) {
+                const int  base_blk  = t_tile >> 4;
+                const bool full_tile = (t_tile + kP4Keys <= s_rem) && (t_tile + kP4Keys <= cols_n);
+                if (full_tile) {
+                    if (bt_vec4) {
+                        const dsa_i4 pv = *(const dsa_i4*)(bt_row + base_blk);
+                        pg_out[0] = pv[0];
+                        pg_out[1] = pv[1];
+                        pg_out[2] = pv[2];
+                        pg_out[3] = pv[3];
+                    } else {
+#pragma unroll
+                        for (int u = 0; u < 4; ++u)
+                            pg_out[u] = bt_row[(long)(base_blk + u) * btc];
+                    }
+#pragma unroll
+                    for (int u = 0; u < 4; ++u)
+                        if (pg_out[u] < 0 || pg_out[u] >= pages_n) pg_out[u] = -1;
+                    if ((pg_out[0] | pg_out[1] | pg_out[2] | pg_out[3]) >= 0) {
+                        const uint8_t* const pb0 = cache_p + (long)pg_out[0] * kp;
+                        const uint8_t* const pb1 = cache_p + (long)pg_out[1] * kp;
+                        const uint8_t* const pb2 = cache_p + (long)pg_out[2] * kp;
+                        const uint8_t* const pb3 = cache_p + (long)pg_out[3] * kp;
+                        v_out[0] = dsa_ldg16(pb0 + k_off16);
+                        v_out[1] = dsa_ldg16(pb1 + k_off16);
+                        v_out[2] = dsa_ldg16(pb2 + k_off16);
+                        v_out[3] = dsa_ldg16(pb3 + k_off16);
+                        if (load_sc) {
+                            sc_out[0] = dsa_ldg_f32(pb0 + k_off16 + 16u);
+                            sc_out[1] = dsa_ldg_f32(pb1 + k_off16 + 16u);
+                            sc_out[2] = dsa_ldg_f32(pb2 + k_off16 + 16u);
+                            sc_out[3] = dsa_ldg_f32(pb3 + k_off16 + 16u);
+                        }
+                    } else {
+#pragma unroll
+                        for (int u = 0; u < 4; ++u) {
+                            const int p = pg_out[u];
+                            if (p >= 0) {
+                                const uint8_t* const pbase = cache_p + (long)p * kp;
+                                v_out[u] = dsa_ldg16(pbase + k_off16);
+                                if (load_sc) sc_out[u] = dsa_ldg_f32(pbase + k_off16 + 16u);
+                            } else {
+                                v_out[u] = r4d_u32x4{ 0u, 0u, 0u, 0u };
+                                if (load_sc) sc_out[u] = 0.0f;
+                            }
+                        }
+                    }
+                } else {
+#pragma unroll
+                    for (int u = 0; u < 4; ++u) {
+                        const int tok_q = t_tile + u * 16;
+                        int p = (tok_q < s_rem && tok_q < cols_n)
+                            ? bt_row[(long)(base_blk + u) * btc]
+                            : -1;
+                        if (p < 0 || p >= pages_n) p = -1;
+                        pg_out[u] = p;
+                    }
+#pragma unroll
+                    for (int u = 0; u < 4; ++u) {
+                        const int  tok = t_tile + u * 16 + off_16;
+                        const int  p   = pg_out[u];
+                        const bool ok  = (p >= 0) && (tok < s_rem) && (tok < cols_n);
+                        if (ok) {
+                            const uint8_t* const pbase = cache_p + (long)p * kp;
+                            v_out[u] = dsa_ldg16(pbase + k_off16);
+                            if (load_sc) sc_out[u] = dsa_ldg_f32(pbase + k_off16 + 16u);
+                        } else {
+                            v_out[u] = r4d_u32x4{ 0u, 0u, 0u, 0u };
+                            if (load_sc) sc_out[u] = 0.0f;
+                        }
+                    }
+                }
+            };
+            auto store_tile_lds = [&](int slot, const r4d_u32x4 (&v_in)[4],
+                                      const float (&sc_in)[4]) __attribute__((always_inline)) {
+                uint8_t* const dst_kb = kb[slot] + kb_w_off;
+#pragma unroll
+                for (int u = 0; u < 4; ++u) {
+                    uint8_t* const row = dst_kb + u * (16 * 136);
+                    *(uint2*)(row)     = make_uint2(v_in[u][0], v_in[u][1]);
+                    *(uint2*)(row + 8) = make_uint2(v_in[u][2], v_in[u][3]);
+                }
+                if (load_sc) {
+#pragma unroll
+                    for (int u = 0; u < 4; ++u)
+                        *(float*)(dst_kb + u * (16 * 136) + 16) = sc_in[u];
+                }
+            };
+
+            if (need_barrier) lds_barrier();
+            need_barrier = true;
+            int       pg_cur[4];
+            r4d_u32x4 v_init[4];
+            float     sc_init[4];
+            load_tile_regs(tb, pg_cur, v_init, sc_init);
+            store_tile_lds(0, v_init, sc_init);
+            lds_barrier();
+
+            for (int t0 = tb, step = 0; t0 < tend; t0 += kP4Keys, ++step) {
+                const int  cur     = step & 1;
+                const int  nxt     = cur ^ 1;
+                const int  t_nxt   = t0 + kP4Keys;
+                const bool has_nxt = (t_nxt < tend) && (t_nxt < s_rem);
+
+                int       pg_nxt[4];
+                r4d_u32x4 v_nxt[4];
+                float     sc_nxt[4];
+                if (has_nxt) load_tile_regs(t_nxt, pg_nxt, v_nxt, sc_nxt);
+                sched_barrier();
+
+                r4d_fp8::f8v acc[kRT][kCT];
+#pragma unroll
+                for (int rt = 0; rt < kRT; ++rt)
+#pragma unroll
+                    for (int ct = 0; ct < kCT; ++ct) acc[rt][ct] = r4d_fp8::acc_zero();
+#pragma unroll
+                for (int ks = 0; ks < 8; ++ks) {
+#pragma unroll
+                    for (int ct = 0; ct < kCT; ++ct) {
+                        const auto b = r4d_fp8::frag<128>(kb[cur], ct * 16, ks * 16, lane);
+#pragma unroll
+                        for (int rt = 0; rt < kRT; ++rt)
+                            acc[rt][ct] = r4d_fp8::mma(af[rt][ks], b, acc[rt][ct]);
+                    }
+                }
+                /* Prevent ROCm 7.2 LLVM from sinking v_wmma into the divergent causal epilogue. */
+#pragma unroll
+                for (int rt = 0; rt < kRT; ++rt)
+#pragma unroll
+                    for (int ct = 0; ct < kCT; ++ct)
+                        asm volatile("" : "+v"(acc[rt][ct]));
+                sched_barrier();
+
+                float sc_ct[4];
+                const uint8_t* const cur_kb = kb[cur];
+#pragma unroll
+                for (int ct = 0; ct < 4; ++ct)
+                    sc_ct[ct] = *(const float*)(cur_kb + (ct * 16 + col) * 136 + 128);
+
+                const bool all_pg_valid = (pg_cur[0] | pg_cur[1] | pg_cur[2] | pg_cur[3]) >= 0;
+                store_epilogue(t0, seq, single_seq, all_pg_valid, acc, sc_ct, pg_cur);
+
+                if (has_nxt) {
+                    store_tile_lds(nxt, v_nxt, sc_nxt);
+#pragma unroll
+                    for (int u = 0; u < 4; ++u) pg_cur[u] = pg_nxt[u];
+                    lds_barrier();
+                } else {
+                    if (t_nxt < tend) {
+                        const int rows = score4_karg()->rows;
+                        for (int k = 0; k < kNr; ++k)
+                            if (lr0 + k < rows && (single_seq || sh_seq[k] == seq))
+                                fill_neginf_row(lr0 + k, t_nxt, tend);
+                    }
+                    break;
+                }
+            }
+            continue;
+        }
+
+        int* const pages = reinterpret_cast<int*>(kb[1]);
+        for (int t0 = tb; t0 < tend; t0 += kP4Keys) {
+            if (t0 >= s_rem) {
+                const int rows = score4_karg()->rows;
+                for (int k = 0; k < kNr; ++k)
+                    if (lr0 + k < rows && (single_seq || sh_seq[k] == seq))
+                        fill_neginf_row(lr0 + k, t0, tend);
+                break;
+            }
+            if (need_barrier) lds_barrier();
+            need_barrier = true;
+            {
+                const Score4Karg Kf = score4_karg();
+                const uint8_t* const cache_p = Kf->cache;
+                const int32_t* const bt_row  = Kf->bt + (long)seq * Kf->btr;
+                const long kp = Kf->kp, kt = Kf->kt, btc = Kf->btc;
+                const int bs = Kf->bs, pages_n = Kf->pages, cols_n = Kf->cols;
+                if (tid < kP4Keys) {
+                    const int tok = t0 + tid;
+                    int p = -1;
+                    if (tok < s_rem && tok < cols_n) {
+                        p = dsa_ldg_i32(bt_row + (long)(tok / bs) * btc);
+                        if (p < 0 || p >= pages_n) p = -1;
+                    }
+                    pages[tid] = p;
+                    const int off = tok % bs;
+                    *(float*)(kb[0] + tid * 136 + 128) = (p >= 0)
+                        ? dsa_ldg_f32(cache_p + (long)p * kp + (long)off * kt + 128)
+                        : 0.0f;
+                }
+                lds_barrier();
+                for (int j = tid; j < kP4Keys * 8; j += kP4Threads) {
+                    const int b = j >> 3, d = (j & 7) * 16;
+                    const int p = pages[b];
+                    const int tok = t0 + b;
+                    const int off = tok % bs;
+                    const r4d_u32x4 v = (p >= 0)
+                        ? dsa_ldg16(cache_p + (long)p * kp + (long)off * kt + d)
+                        : r4d_u32x4{ 0u, 0u, 0u, 0u };
+                    *(uint2*)(kb[0] + b * 136 + d)     = make_uint2(v[0], v[1]);
+                    *(uint2*)(kb[0] + b * 136 + d + 8) = make_uint2(v[2], v[3]);
+                }
+            }
+            lds_barrier();
+
+            r4d_fp8::f8v acc[kRT][kCT];
+#pragma unroll
+            for (int rt = 0; rt < kRT; ++rt)
+#pragma unroll
+                for (int ct = 0; ct < kCT; ++ct) acc[rt][ct] = r4d_fp8::acc_zero();
+#pragma unroll
+            for (int ks = 0; ks < 8; ++ks) {
+#pragma unroll
+                for (int ct = 0; ct < kCT; ++ct) {
+                    const auto b = r4d_fp8::frag<128>(kb[0], ct * 16, ks * 16, lane);
+#pragma unroll
+                    for (int rt = 0; rt < kRT; ++rt)
+                        acc[rt][ct] = r4d_fp8::mma(af[rt][ks], b, acc[rt][ct]);
+                }
+            }
+#pragma unroll
+            for (int rt = 0; rt < kRT; ++rt)
+#pragma unroll
+                for (int ct = 0; ct < kCT; ++ct)
+                    asm volatile("" : "+v"(acc[rt][ct]));
+
+            float sc_ct[4];
+            int   pg_ct[4];
+#pragma unroll
+            for (int ct = 0; ct < 4; ++ct) {
+                sc_ct[ct] = *(const float*)(kb[0] + (ct * 16 + col) * 136 + 128);
+                pg_ct[ct] = pages[ct * 16 + col];
+            }
+            store_epilogue(t0, seq, single_seq, false, acc, sc_ct, pg_ct);
+        }
+    }
+}
+
+__global__ __launch_bounds__(kP4Threads)
+__attribute__((amdgpu_waves_per_eu(6, 6)))
+void dsa_token_score8_reg_kernel(TokenScore4Args a) {
+    (void)a;
+    dsa_token_score8_reg_body();
 }
 
 /* ====================================================================== dsa_token_select */
@@ -4873,7 +5429,7 @@ static int token_score_impl(const RadArgs* a, RadStream s, bool packed) {
             (const uint8_t*)cache.data, (const int32_t*)bt.data, (const int32_t*)pos.data,
             (const int32_t*)cu.data, (float*)out.data,
             m.qr, m.qh, m.qsr, m.qsc, m.gr, m.gc, m.kp, m.kt, m.btr, m.btc, m.cur, m.pos_s, m.op,
-            m.rows, m.cols, m.seqs, m.pages, m.bs, m.window, m.row0, kiter, m.norm
+            m.rows, m.cols, m.seqs, m.pages, m.bs, m.window, m.row0, kiter, (int)gx, m.norm
         };
 #define DSA_SCORE4_LAUNCH(RR)                                                                    \
     (chain_p4                                                                                    \
@@ -4916,6 +5472,23 @@ static int token_score_impl(const RadArgs* a, RadStream s, bool packed) {
         if (rg == 2) return SCORE8_EMIT(2);
         return SCORE8_EMIT(1);
 #undef SCORE8_EMIT
+    }
+
+    /* Flash (h == 8) prefill fast path: register-resident double-buffered bs == 16 key staging
+     * with coalesced float4 epilogue stores and 1D grid (no gfx1201 TTMP7). */
+    if (!packed && rows >= 64 && h == 8) {
+        const int kiter = 16;
+        const unsigned gx = (unsigned)((m.cols + kP4Keys * kiter - 1) / (kP4Keys * kiter));
+        const unsigned gy = (unsigned)((rows + 15) / 16);
+        const TokenScore4Args a8{
+            (const uint8_t*)q.data, (const float*)qs.data, (const float*)gate.data,
+            (const uint8_t*)cache.data, (const int32_t*)bt.data, (const int32_t*)pos.data,
+            (const int32_t*)cu.data, (float*)out.data,
+            m.qr, m.qh, m.qsr, m.qsc, m.gr, m.gc, m.kp, m.kt, m.btr, m.btc, m.cur, m.pos_s, m.op,
+            m.rows, m.cols, m.seqs, m.pages, m.bs, m.window, m.row0, kiter, (int)gx, m.norm
+        };
+        const unsigned blocks = r4d_cliff_rows(gx * gy, 1u, (uint32_t)(kP4Threads / 32));
+        return R4D_EMIT(s, dsa_token_score8_reg_kernel, dim3(blocks), dim3(kP4Threads), 0, a8);
     }
 
     /* A prefill chunk at 4, 8 or 16 heads: the tiled form, 1024 keys a block. */

@@ -1073,9 +1073,9 @@ static int declare_mtp(RadBuilder* b, Model& m, const RadModelMeta* meta, const 
         hc = &m.mtp_caches;
     }
     const bool fuse_sdsa_ar =
-        !m.mtp_calib && w.shortcut_moe && Ml5Mtp::can_fuse_sdsa_ar(b, g, w.act);
+        !m.mtp_calib && Ml5Mtp::can_fuse_sdsa_ar(b, g, w.act);
     m.mtp_sdsa_cfg.reduce_out = !fuse_sdsa_ar;
-    m.mtp_sdsa_cfg.prune_history = !m.mtp_calib && w.shortcut_moe && g.max_seqs > 1;
+    m.mtp_sdsa_cfg.prune_history = !m.mtp_calib && g.max_seqs > 1;
     RAD_ARCH_TRY(m.mtp_sdsa.declare(b, m.mtp.nm, g, l, m.sdsa_wire,
                                     m.mtp.nm.ckpt("%s.attention", Ml5Mtp::kPre), hc,
                                     m.mtp_sdsa_cfg));
@@ -1530,12 +1530,12 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
             if (cb) RAD_ARCH_TRY(rad_buf_concurrent(b, cb));
     }
     /* Next-layer pinned-expert prefetch chain (v2.12.0): link each MoE block to the next. */
+    MoeQ* last_moe = nullptr;
     {
-        MoeQ* prev = nullptr;
         for (Layer& lay : m.layers) {
             if (lay.bl.ffn != 'E') continue;
-            if (prev) prev->xp_next = &lay.moe.moe;
-            prev = &lay.moe.moe;
+            if (last_moe) last_moe->xp_next = &lay.moe.moe;
+            last_moe = &lay.moe.moe;
         }
     }
     /* The final read port, the model norm and the untied head; fp32 logits from bf16 operands
@@ -1566,6 +1566,7 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
     if (!m.gather || !m.head_op) return RAD_E_INVAL;
     if (m.want_df) RAD_ARCH_TRY(declare_dflash2(b, meta, ctx, m));
     if (m.want_mtp && (!m.want_df || both_drafters())) RAD_ARCH_TRY(declare_mtp(b, m, meta, ctx));
+    if (last_moe && m.have_mtp) last_moe->xp_next = &m.mtp_moe.moe;
     rad_note(b,
              "NemoChonk-Nano (mistrallarge5): TP%d, %zu blocks over %lld sublayers: %d GDP, %d "
              "sparse attention, %d dense FFN, %d shortcut MoE (%zu pruned override(s), %zu local "
@@ -1732,7 +1733,7 @@ static void step(RadCtx* c, const RadBatch* batch) {
                 prefetch_beside(c, l.op_pf_router_v && T >= kVerifyRows ? l.op_pf_router_v
                                                                         : l.op_pf_router,
                                 l.moe.moe.glm_router.projection, T);
-            if (!ov && l.bl.ffn == 'E' && m.dual_lane && l.ffn_junc.op_arw && l.moe.can_overlap()) {
+            if (!ov && l.bl.ffn == 'E' && m.dual_lane && T > 64 && l.ffn_junc.op_arw && l.moe.can_overlap()) {
                 /* Overlap #1: mixer wide-residual all-reduce/read (lane 1) beside routed MoE
                  * compute over m.route (lane 0). Acyclic cross-join orders m.act into shared and
                  * routed outputs into the latent collective, then Overlap #2 runs the latent

@@ -23,6 +23,7 @@ struct MxMeta {
     int T, Arows, N, K, experts, topk, sorted_a, parts;
     int outN;
     int stage_out, out16, ag32, as16, no_zero_tail;
+    int gx, gy;
     float limit, inv_limit;
     int relu2_round, ue8m0;
 };
@@ -365,8 +366,10 @@ __device__ __forceinline__ void moe_mxfp4_fp8_body(const uint8_t* a, const float
                                                    const void* s1, const int* sorted,
                                                    const int* offset, uint16_t* y, MxMeta m) {
     __shared__ __align__(16) uint8_t aa[16 * 136], bb[16 * 136];
-    const int tid = threadIdx.x, lane = tid & 31, col0 = blockIdx.x * 16;
-    const int first = blockIdx.y * 16, group_end = min((int)(blockIdx.y + 1) * 16, m.T);
+    const int bid = (int)blockIdx.x, by = bid / m.gx, bx = bid - by * m.gx;
+    if (by >= m.gy) return;
+    const int tid = threadIdx.x, lane = tid & 31, col0 = bx * 16;
+    const int first = by * 16, group_end = min((by + 1) * 16, m.T);
     for (int start = first; start < group_end;) {
         if (start < offset[0]) {
             start = min(group_end, offset[0]);
@@ -561,10 +564,12 @@ __device__ __forceinline__ void moe_mxfp4_prefill_body(const uint8_t* a, const f
     __shared__ __align__(16) float ss[4 * BN];
     __shared__ __align__(16) float sa[SA_N];
     __shared__ int src[BM];
-    const int tid = threadIdx.x, lane = tid & 31, wave = tid >> 5, col0 = blockIdx.x * BN;
+    const int bid = (int)blockIdx.x, by = bid / m.gx, bx = bid - by * m.gx;
+    if (by >= m.gy) return;
+    const int tid = threadIdx.x, lane = tid & 31, wave = tid >> 5, col0 = bx * BN;
     const int wave_col = wave & 3, wave_row = wave >> 2;
     const int off0 = offset[0];
-    const int job = blockIdx.y, tail = (offset[m.experts] - off0) / BM + m.experts;
+    const int job = by, tail = (offset[m.experts] - off0) / BM + m.experts;
     if (job >= tail) {
         if (m.no_zero_tail) return;
         const int r0 = offset[m.experts] + (job - tail) * BM;
@@ -817,12 +822,14 @@ __device__ __forceinline__ void moe_mxfp4_p64_body(const uint8_t* a, const float
     __shared__ __align__(16) MxP64ScaleLds<AG32, KB, BN> scl;
     __shared__ __align__(16) float sa[SAK * BM];
     __shared__ int src[BM];
+    const int bid = (int)blockIdx.x, by = bid / m.gx, bx = bid - by * m.gx;
+    if (by >= m.gy) return;
     const int tid = threadIdx.x, lane = tid & 31,
               wave = __builtin_amdgcn_readfirstlane(tid >> 5), wave_row = wave / WC,
               wave_col = wave % WC;
     constexpr int kBmShift = __builtin_ctz(BM);
     const int off0 = offset[0];
-    const int colb = blockIdx.x * (BN * CT), job = blockIdx.y,
+    const int colb = bx * (BN * CT), job = by,
               tail = (int)((uint32_t)(offset[m.experts] - off0) >> kBmShift) + m.experts;
     if (job >= tail) {
         if (m.no_zero_tail) return;
@@ -1668,10 +1675,12 @@ __device__ __forceinline__ void moe_mxfp4_expert_body(
     __shared__ uint32_t ss[BN * KB];
     __shared__ float sa[16 * KS];
     __shared__ int src[16];
+    const int bid = (int)blockIdx.x, by = bid / m.gx, bx = bid - by * m.gx;
+    if (by >= m.gy) return;
     const int tid = threadIdx.x, lane = tid & 31, wave = __builtin_amdgcn_readfirstlane(tid >> 5);
-    const int colb = blockIdx.x * (BN * ColTiles);
+    const int colb = bx * (BN * ColTiles);
     if (!m.no_zero_tail &&
-        (COMPACT ? (int)blockIdx.y == (int)gridDim.y - 1 : (int)blockIdx.y == m.experts)) {
+        (COMPACT ? by == m.gy - 1 : by == m.experts)) {
         const int r0 = offset[m.experts];
         if constexpr (FUSED_RELU2_FP8) {
             mx_zero_tail_fp8<Threads, BN * ColTiles>(r0, m.T - r0, colb,
@@ -1685,9 +1694,9 @@ __device__ __forceinline__ void moe_mxfp4_expert_body(
         }
         return;
     }
-    int e = (int)blockIdx.y, lo, hi;
+    int e = by, lo, hi;
     if constexpr (COMPACT) {
-        if (!mx_find_live_expert(offset, m.experts, (int)blockIdx.y, lane, e, lo, hi)) return;
+        if (!mx_find_live_expert(offset, m.experts, by, lane, e, lo, hi)) return;
     } else {
         lo = offset[e];
         hi = offset[e + 1];
@@ -1940,11 +1949,13 @@ __device__ __forceinline__ void moe_mxfp4_small_body(
                       (!kCompact256 || sizeof(Lds) == 12800),
                   "stage chunks must fit the load mask and compact LDS budget");
     __shared__ __align__(16) Lds sl;
+    const int bid = (int)blockIdx.x, by = bid / m.gx, bx = bid - by * m.gx;
+    if (by >= m.gy) return;
     const int tid = threadIdx.x, lane = tid & 31, wave = __builtin_amdgcn_readfirstlane(tid >> 5);
-    const int colb = blockIdx.x * (BN * ColTiles);
+    const int colb = bx * (BN * ColTiles);
     const int exp_rows = min(m.experts, m.T);
-    if ((int)blockIdx.y >= exp_rows) {
-        if (m.no_zero_tail || (int)blockIdx.y > exp_rows) return;
+    if (by >= exp_rows) {
+        if (m.no_zero_tail || by > exp_rows) return;
         const int r0 = offset[m.experts];
         if (r0 < m.T) {
             if constexpr (FUSED_RELU2_FP8 || FUSED_SWIGLU_FP8) {
@@ -1977,12 +1988,12 @@ __device__ __forceinline__ void moe_mxfp4_small_body(
     int e, lo, hi;
     if (m.T >= m.experts) {
         /* One block row per expert when the grid already covers every expert; skip ballot scan. */
-        e = (int)blockIdx.y;
+        e = by;
         lo = offset[e];
         hi = offset[e + 1];
         if (lo >= hi) return;
     } else {
-        if (!mx_find_live_expert(offset, m.experts, (int)blockIdx.y, lane, e, lo, hi)) return;
+        if (!mx_find_live_expert(offset, m.experts, by, lane, e, lo, hi)) return;
     }
     e = __builtin_amdgcn_readfirstlane(e);
     lo = __builtin_amdgcn_readfirstlane(lo);
@@ -2556,11 +2567,13 @@ __device__ __forceinline__ void moe_mxfp4_small_kpar_body(
     constexpr int BN = 16, Threads = 128;
     __shared__ __align__(16) float red[3][16][17];
 
+    const int bid = (int)blockIdx.x, by = bid / m.gx, bx = bid - by * m.gx;
+    if (by >= m.gy) return;
     const int tid = threadIdx.x, lane = tid & 31, wave = __builtin_amdgcn_readfirstlane(tid >> 5);
-    const int col0 = (int)blockIdx.x * BN;
+    const int col0 = bx * BN;
     const int exp_rows = min(m.experts, m.T);
-    if ((int)blockIdx.y >= exp_rows) {
-        if (m.no_zero_tail || (int)blockIdx.y > exp_rows) return;
+    if (by >= exp_rows) {
+        if (m.no_zero_tail || by > exp_rows) return;
         const int r0 = offset[m.experts];
         if (r0 < m.T) {
             if (m.out16) {
@@ -2588,12 +2601,12 @@ __device__ __forceinline__ void moe_mxfp4_small_kpar_body(
 
     int e, lo, hi;
     if (m.T >= m.experts) {
-        e = (int)blockIdx.y;
+        e = by;
         lo = offset[e];
         hi = offset[e + 1];
         if (lo >= hi) return;
     } else {
-        if (!mx_find_live_expert(offset, m.experts, (int)blockIdx.y, lane, e, lo, hi)) return;
+        if (!mx_find_live_expert(offset, m.experts, by, lane, e, lo, hi)) return;
     }
     e = __builtin_amdgcn_readfirstlane(e);
     lo = __builtin_amdgcn_readfirstlane(lo);
@@ -2918,33 +2931,29 @@ int body(const RadArgs* a, RadStream stream) {
      * Larger verify steps stay plain so chaining overhead does not regress multi-token runs. */
     const bool decode = m.T / m.topk <= 2;
     const bool compact = decode && m.experts < 5 * 128;
-    const bool decode_chain = decode && chain;
+    const bool decode_chain = chain && m.T / m.topk <= 5;
     const long tail_row = m.no_zero_tail ? 0 : 1;
     // Validated GLM projections at TP4 and TP8: retain the small/decode path and other models.
     const bool glm_prefill = !m.ag32 && ne == 288 && top == 8 && nn[0] == nn[1] && kk[0] == kk[1] &&
                              ((parts == 2 && (nn[0] == 1024 || nn[0] == 512) && kk[0] == 4096) ||
                               (parts == 1 && nn[0] == 4096 && (kk[0] == 512 || kk[0] == 256)));
     const bool tp8 = glm_prefill && (nn[0] == 512 || kk[0] == 256);
-    /* The P64 form from a routed-row bound per projection, ahead of the expert-major band (its
-     * down bound overlaps it): gate_up from 769 rows, where the prefill forms begin, down from
-     * 20 rows an expert at GLM's 288. At GLM's TP8 slices only, the measured ones; a grid P64
-     * cannot address takes the forms below. The tile follows the rows an expert, measured at the
-     * TP8 slices (perfmx, cold): down BM32 BN64 K128 over four column tiles up to 3072 tokens
-     * (2048: 647 against 831 us), above BM64 BN128 K128 x4 with the LDS output (4096: 1101
-     * against 1607); gate_up BM32 BN64 K256 up to 1536 tokens (768: 563 against 660), BM64 BN64
-     * K256 up to 3072 (2048: 941 against 995), above BM64 BN128 K128 with the LDS output (4096:
-     * 1715 against 1915). */
     const bool resident = m.K <= 256, wide = m.T >= 24576;
     const long bm = wide || (!resident && m.T >= 12288) ? 64 : 32;
     if (tp8 && m.T >= (m.sorted_a ? 5760 : 769) && (m.T + bm - 1) / bm + m.experts <= 65535) {
         m.stage_out = wide;
         const long jobs = (m.T + bm - 1) / bm + m.experts;
 #define MX_P64(BM, BN, SK, CT, R)                                                                  \
-    R4D_EMIT(stream, (moe_mxfp4_p64_kernel<BM, BN, SK, CT, R, false, 1, R4dUnchained>),            \
-             dim3(((long)m.N + BN * CT - 1) / (BN * CT), jobs), dim3(256), 0,                      \
-             (const uint8_t*)aq->data, (const float*)as->data, w[0]->data, s[0]->data,             \
-             w[1]->data, s[1]->data, (const int*)sorted->data, (const int*)off->data,              \
-             (uint16_t*)y->data, m)
+    [&]() {                                                                                        \
+        const long gx = ((long)m.N + (BN) * (CT) - 1) / ((BN) * (CT));                             \
+        m.gx = (int)gx;                                                                            \
+        m.gy = (int)jobs;                                                                          \
+        const uint32_t nb = r4d_cliff_rows((uint32_t)(gx * jobs), 1u, 8u);                         \
+        return R4D_EMIT(stream, (moe_mxfp4_p64_kernel<BM, BN, SK, CT, R, false, 1, R4dUnchained>), \
+                        dim3(nb), dim3(256), 0, (const uint8_t*)aq->data, (const float*)as->data,  \
+                        w[0]->data, s[0]->data, w[1]->data, s[1]->data, (const int*)sorted->data,  \
+                        (const int*)off->data, (uint16_t*)y->data, m);                             \
+    }()
         if (resident) return wide ? MX_P64(64, 128, 128, 4, true) : MX_P64(32, 64, 128, 4, true);
         if (wide) return MX_P64(64, 128, 128, 1, false);
         return bm == 64 ? MX_P64(64, 64, 256, 1, false) : MX_P64(32, 64, 256, 1, false);
@@ -2960,17 +2969,20 @@ int body(const RadArgs* a, RadStream stream) {
 #define MX_SMALL(SK, CT)                                                                           \
     [&]() {                                                                                        \
         const long gx = ((long)m.N + 64 * (CT) - 1) / (64 * (CT));                                 \
+        m.gx = (int)gx;                                                                            \
+        m.gy = (int)rows;                                                                          \
+        const uint32_t raw_nb = (uint32_t)(gx * rows);                                             \
         return (decode_chain && gx * rows <= 96)                                                   \
                    ? R4D_EMIT(stream, (moe_mxfp4_small_kernel<SK, CT, false, r4dchain>),           \
-                              dim3(gx, rows), dim3(128), 0, (const uint8_t*)aq->data,              \
+                              dim3(raw_nb), dim3(128), 0, (const uint8_t*)aq->data,                \
                               (const float*)as->data, w[0]->data, s[0]->data, w[1]->data,          \
                               s[1]->data, (const int*)sorted->data, (const int*)off->data,         \
                               (uint16_t*)y->data, m)                                               \
                    : R4D_EMIT(stream, (moe_mxfp4_small_kernel<SK, CT, false, R4dUnchained>),       \
-                              dim3(gx, rows), dim3(128), 0, (const uint8_t*)aq->data,              \
-                              (const float*)as->data, w[0]->data, s[0]->data, w[1]->data,          \
-                              s[1]->data, (const int*)sorted->data, (const int*)off->data,         \
-                              (uint16_t*)y->data, m);                                              \
+                              dim3(r4d_cliff_rows(raw_nb, 1u, 4u)), dim3(128), 0,                  \
+                              (const uint8_t*)aq->data, (const float*)as->data, w[0]->data,        \
+                              s[0]->data, w[1]->data, s[1]->data, (const int*)sorted->data,        \
+                              (const int*)off->data, (uint16_t*)y->data, m);                       \
     }()
         return m.K <= 256 ? MX_SMALL(256, 4) : MX_SMALL(512, 1);
 #undef MX_SMALL
@@ -2981,10 +2993,10 @@ int body(const RadArgs* a, RadStream stream) {
      *   with TR=2 at >=64 rows/expert) while sparser prefill chunks retain high CU occupancy;
      *   short-K, wide-N projections (K <= 1024, N >= 2048) walk CT=2 column tiles per block so
      *   Tile 1's first K-stage prefetch overlaps Tile 0's final compute and epilogue.
-     * - Decode/verify: narrow-N, long-K projections (N <= 1024, K >= 2048) use the register-direct
-     *   K-parallel kernel (4 K-waves over BN=16); wide-N projections use ballot-compacted
-     *   small_kernel (ColTiles=2 for fused relu2_fp8) so all 4 waves share one
-     *   LDS-staged A tile. Chained only within chain_room (<= 96 4-wave blocks). */
+     * - Decode/verify: narrow-N, long-K projections (N <= 1024, K >= 2048, plus TP4 K=1024 N=768
+     *   verify) use the register-direct K-parallel kernel (4 K-waves over BN=16); wide-N
+     *   projections use ballot-compacted small_kernel (CT=2 when CT=1 exceeds chain_room <= 96)
+     *   so all 4 waves share one LDS-staged A tile. 1D grids avoid gfx1201 TTMP7. */
     const bool ag32_fast = m.ag32 && nn[0] == nn[1] && kk[0] == kk[1];
     const long p64_min_T = std::max<long>(512, 4L * m.experts);
     if (ag32_fast && m.T >= p64_min_T) {
@@ -3001,11 +3013,12 @@ int body(const RadArgs* a, RadStream stream) {
 #define MX_P64_AG32(BM, BN, SK, CT, TR)                                                            \
     [&]() {                                                                                        \
         const long gx = ((long)m.N + (BN) * (CT) - 1) / ((BN) * (CT));                             \
-        const long cj = (long)r4d_cliff_rows((uint32_t)jobs, (uint32_t)gx, 8u);                    \
-        const long lj = cj <= 65535 ? cj : jobs;                                                   \
+        m.gx = (int)gx;                                                                            \
+        m.gy = (int)jobs;                                                                          \
+        const uint32_t nb = r4d_cliff_rows((uint32_t)(gx * jobs), 1u, 8u);                         \
         return R4D_EMIT(                                                                           \
             stream, (moe_mxfp4_p64_kernel<BM, BN, SK, CT, false, true, TR, R4dUnchained>),         \
-            dim3(gx, lj), dim3(256), 0, (const uint8_t*)aq->data, (const float*)as->data,          \
+            dim3(nb), dim3(256), 0, (const uint8_t*)aq->data, (const float*)as->data,              \
             w[0]->data, s[0]->data, w[1]->data, s[1]->data, (const int*)sorted->data,              \
             (const int*)off->data, (uint16_t*)y->data, m);                                         \
     }()
@@ -3024,24 +3037,31 @@ int body(const RadArgs* a, RadStream stream) {
     }
     if (ag32_fast && m.T < p64_min_T && kk[0] % 128 == 0) {
         const long rows = std::min<long>(m.experts, m.T) + tail_row;
-        if (m.N <= 1024 && kk[0] >= 2048 && kk[0] % 256 == 0) {
+        const bool tp4_kpar_dec = m.K == 1024 && m.N == 768 &&
+                                  (m.experts == 512 || m.experts == 256) && m.topk == 10 &&
+                                  m.sorted_a && m.parts == 1 && m.T >= 20 && m.T <= 50;
+        if ((m.N <= 1024 && kk[0] >= 2048 && kk[0] % 256 == 0) || tp4_kpar_dec) {
             const long gx = ((long)m.N + 15) / 16;
-            const long lrows = (long)r4d_cliff_rows((uint32_t)rows, (uint32_t)gx, 4u);
-            if (m.K == 4096 && m.N == 768 && m.experts == 256 && m.topk == 10 &&
-                m.sorted_a && m.parts == 1 && m.T <= 50 && gx * lrows > 96)
+            m.gx = (int)gx;
+            m.gy = (int)rows;
+            const uint32_t raw_nb = (uint32_t)(gx * rows);
+            const uint32_t nb = r4d_cliff_rows(raw_nb, 1u, 4u);
+            if (tp4_kpar_dec ||
+                (m.K == 4096 && m.N == 768 && m.experts == 256 && m.topk == 10 &&
+                 m.sorted_a && m.parts == 1 && m.T <= 50 && gx * rows > 96))
                 return R4D_EMIT(stream, moe_mxfp4_small_kpar_decode_kernel,
-                                dim3(gx, lrows), dim3(128), 0, (const uint8_t*)aq->data,
+                                dim3(nb), dim3(128), 0, (const uint8_t*)aq->data,
                                 (const float*)as->data, w[0]->data, s[0]->data, w[1]->data,
                                 s[1]->data, (const int*)sorted->data, (const int*)off->data,
                                 (uint16_t*)y->data, m);
-            return (decode_chain && gx * lrows <= 96)
+            return (decode_chain && gx * rows <= 96)
                        ? R4D_EMIT(stream, (moe_mxfp4_small_kpar_kernel<r4dchain>),
-                                  dim3(gx, lrows), dim3(128), 0, (const uint8_t*)aq->data,
+                                  dim3(raw_nb), dim3(128), 0, (const uint8_t*)aq->data,
                                   (const float*)as->data, w[0]->data, s[0]->data, w[1]->data,
                                   s[1]->data, (const int*)sorted->data, (const int*)off->data,
                                   (uint16_t*)y->data, m)
                        : R4D_EMIT(stream, (moe_mxfp4_small_kpar_kernel<R4dUnchained>),
-                                  dim3(gx, lrows), dim3(128), 0, (const uint8_t*)aq->data,
+                                  dim3(nb), dim3(128), 0, (const uint8_t*)aq->data,
                                   (const float*)as->data, w[0]->data, s[0]->data, w[1]->data,
                                   s[1]->data, (const int*)sorted->data, (const int*)off->data,
                                   (uint16_t*)y->data, m);
@@ -3049,22 +3069,30 @@ int body(const RadArgs* a, RadStream stream) {
 #define MX_SMALL_AG32(SK, CT)                                                                      \
     [&]() {                                                                                        \
         const long gx = ((long)m.N + 64 * (CT) - 1) / (64 * (CT));                                 \
-        const long lrows = (long)r4d_cliff_rows((uint32_t)rows, (uint32_t)gx, 4u);                 \
-        return (decode_chain && gx * lrows <= 96)                                                  \
+        m.gx = (int)gx;                                                                            \
+        m.gy = (int)rows;                                                                          \
+        const uint32_t raw_nb = (uint32_t)(gx * rows);                                             \
+        return (decode_chain && gx * rows <= 96)                                                   \
                    ? R4D_EMIT(stream, (moe_mxfp4_small_kernel<SK, CT, true, r4dchain>),            \
-                              dim3(gx, lrows), dim3(128), 0, (const uint8_t*)aq->data,             \
+                              dim3(raw_nb), dim3(128), 0, (const uint8_t*)aq->data,                \
                               (const float*)as->data, w[0]->data, s[0]->data, w[1]->data,          \
                               s[1]->data, (const int*)sorted->data, (const int*)off->data,         \
                               (uint16_t*)y->data, m)                                               \
                    : R4D_EMIT(stream, (moe_mxfp4_small_kernel<SK, CT, true, R4dUnchained>),        \
-                              dim3(gx, lrows), dim3(128), 0, (const uint8_t*)aq->data,             \
-                              (const float*)as->data, w[0]->data, s[0]->data, w[1]->data,          \
-                              s[1]->data, (const int*)sorted->data, (const int*)off->data,         \
-                              (uint16_t*)y->data, m);                                              \
+                              dim3(r4d_cliff_rows(raw_nb, 1u, 4u)), dim3(128), 0,                  \
+                              (const uint8_t*)aq->data, (const float*)as->data, w[0]->data,        \
+                              s[0]->data, w[1]->data, s[1]->data, (const int*)sorted->data,        \
+                              (const int*)off->data, (uint16_t*)y->data, m);                       \
     }()
         if (kk[0] % 256 != 0) return MX_SMALL_AG32(128, 2);
         if (kk[0] <= 512) return MX_SMALL_AG32(256, 2);
-        if (m.N <= 1024) return MX_SMALL_AG32(256, 1);
+        if (m.N <= 1024) {
+            const long gx1 = ((long)m.N + 63) / 64;
+            const long gx2 = ((long)m.N + 127) / 128;
+            if (decode_chain && gx1 * rows > 96 && gx2 * rows <= 96)
+                return MX_SMALL_AG32(256, 2);
+            return MX_SMALL_AG32(256, 1);
+        }
         if (kk[0] % 512 == 0) {
             if (m.T > 32 && m.N > 1024) return MX_SMALL_AG32(512, 2);
             return MX_SMALL_AG32(512, 1);
@@ -3083,31 +3111,34 @@ int body(const RadArgs* a, RadStream stream) {
 #define MX_EXPERTS(SK, CT, AG)                                                                     \
     [&]() {                                                                                        \
         const long gx = ((long)m.N + 64 * (CT) - 1) / (64 * (CT));                                 \
+        m.gx = (int)gx;                                                                            \
+        m.gy = (int)erows;                                                                         \
+        const uint32_t raw_nb = (uint32_t)(gx * erows);                                            \
         if (compact) {                                                                             \
             return (decode_chain && gx * erows <= 96)                                              \
                        ? R4D_EMIT(stream, (moe_mxfp4_expert_kernel<SK, CT, AG, true, r4dchain>),   \
-                                  dim3(gx, erows), dim3(128), 0, (const uint8_t*)aq->data,         \
+                                  dim3(raw_nb), dim3(128), 0, (const uint8_t*)aq->data,            \
                                   (const float*)as->data, w[0]->data, s[0]->data, w[1]->data,      \
                                   s[1]->data, (const int*)sorted->data, (const int*)off->data,     \
                                   (uint16_t*)y->data, m)                                           \
                        : R4D_EMIT(stream,                                                          \
                                   (moe_mxfp4_expert_kernel<SK, CT, AG, true, R4dUnchained>),       \
-                                  dim3(gx, erows), dim3(128), 0, (const uint8_t*)aq->data,         \
-                                  (const float*)as->data, w[0]->data, s[0]->data, w[1]->data,      \
-                                  s[1]->data, (const int*)sorted->data, (const int*)off->data,     \
-                                  (uint16_t*)y->data, m);                                          \
+                                  dim3(r4d_cliff_rows(raw_nb, 1u, 4u)), dim3(128), 0,              \
+                                  (const uint8_t*)aq->data, (const float*)as->data, w[0]->data,    \
+                                  s[0]->data, w[1]->data, s[1]->data, (const int*)sorted->data,    \
+                                  (const int*)off->data, (uint16_t*)y->data, m);                   \
         }                                                                                          \
         return (decode_chain && gx * erows <= 96)                                                  \
                    ? R4D_EMIT(stream, (moe_mxfp4_expert_kernel<SK, CT, AG, false, r4dchain>),      \
-                              dim3(gx, erows), dim3(128), 0, (const uint8_t*)aq->data,             \
+                              dim3(raw_nb), dim3(128), 0, (const uint8_t*)aq->data,                \
                               (const float*)as->data, w[0]->data, s[0]->data, w[1]->data,          \
                               s[1]->data, (const int*)sorted->data, (const int*)off->data,         \
                               (uint16_t*)y->data, m)                                               \
                    : R4D_EMIT(stream, (moe_mxfp4_expert_kernel<SK, CT, AG, false, R4dUnchained>),  \
-                              dim3(gx, erows), dim3(128), 0, (const uint8_t*)aq->data,             \
-                              (const float*)as->data, w[0]->data, s[0]->data, w[1]->data,          \
-                              s[1]->data, (const int*)sorted->data, (const int*)off->data,         \
-                              (uint16_t*)y->data, m);                                              \
+                              dim3(r4d_cliff_rows(raw_nb, 1u, 4u)), dim3(128), 0,                  \
+                              (const uint8_t*)aq->data, (const float*)as->data, w[0]->data,        \
+                              s[0]->data, w[1]->data, s[1]->data, (const int*)sorted->data,        \
+                              (const int*)off->data, (uint16_t*)y->data, m);                       \
     }()
         if (m.K <= 256) return m.ag32 ? MX_EXPERTS(128, 4, true) : MX_EXPERTS(128, 4, false);
         return m.ag32 ? MX_EXPERTS(256, 1, true) : MX_EXPERTS(256, 1, false);
@@ -3120,9 +3151,13 @@ int body(const RadArgs* a, RadStream stream) {
     const int jobs = pipe ? (m.T + 31) / 32 + m.experts : (m.T + 15) / 16;
     if (pipe && jobs <= 65535) {
         const long gx = ((long)m.N + 63) / 64;
+        m.gx = (int)gx;
+        m.gy = jobs;
         const bool ch = chain && gx * jobs <= 48;
+        const uint32_t raw_nb = (uint32_t)(gx * jobs);
+        const dim3 gr(ch ? raw_nb : r4d_cliff_rows(raw_nb, 1u, 8u));
 #define MX_PRE(AG, CH)                                                                             \
-    R4D_EMIT(stream, (moe_mxfp4_prefill_kernel<AG, CH>), dim3(gx, jobs),                           \
+    R4D_EMIT(stream, (moe_mxfp4_prefill_kernel<AG, CH>), gr,                                       \
              dim3(256), 0, (const uint8_t*)aq->data, (const float*)as->data, w[0]->data,           \
              s[0]->data, w[1]->data, s[1]->data, (const int*)sorted->data, (const int*)off->data,  \
              (uint16_t*)y->data, m)
@@ -3133,9 +3168,13 @@ int body(const RadArgs* a, RadStream stream) {
     const int fallback_jobs = (m.T + 15) / 16;
     if (fallback_jobs > 65535) return RAD_E_SHAPE;
     const long fb_gx = ((long)m.N + 15) / 16;
+    m.gx = (int)fb_gx;
+    m.gy = fallback_jobs;
     const bool fb_ch = chain && fb_gx * fallback_jobs <= 128;
+    const uint32_t fb_nb = (uint32_t)(fb_gx * fallback_jobs);
+    const dim3 fb_gr(fb_ch ? fb_nb : r4d_cliff_rows(fb_nb, 1u, 1u));
 #define MX_FB(CH)                                                                                  \
-    R4D_EMIT(stream, (moe_mxfp4_fp8_kernel<CH>), dim3(fb_gx, fallback_jobs),                       \
+    R4D_EMIT(stream, (moe_mxfp4_fp8_kernel<CH>), fb_gr,                                            \
              dim3(32), 0, (const uint8_t*)aq->data, (const float*)as->data, w[0]->data,            \
              s[0]->data, w[1]->data, s[1]->data, (const int*)sorted->data, (const int*)off->data,  \
              (uint16_t*)y->data, m)
@@ -3224,7 +3263,7 @@ int body_relu2_fp8(const RadArgs* a, RadStream stream) {
     const bool chain = r4d_geti_or(a, "chain", 0) != 0;
     const bool decode = m.T / m.topk <= 2;
     const bool compact = decode && m.experts < 5 * 128;
-    const bool decode_chain = decode && chain;
+    const bool decode_chain = chain && m.T / m.topk <= 5;
     const long tail_row = m.no_zero_tail ? 0 : 1;
 
     const bool ag32_fast = m.ag32 && nn[0] == nn[1] && kk[0] == kk[1];
@@ -3243,12 +3282,13 @@ int body_relu2_fp8(const RadArgs* a, RadStream stream) {
 #define MX_P64_AG32_R2(BM, BN, SK, CT, TR)                                                         \
     [&]() {                                                                                        \
         const long gx = ((long)m.N + (BN) * (CT) - 1) / ((BN) * (CT));                             \
-        const long cj = (long)r4d_cliff_rows((uint32_t)jobs, (uint32_t)gx, 8u);                    \
-        const long lj = cj <= 65535 ? cj : jobs;                                                   \
+        m.gx = (int)gx;                                                                            \
+        m.gy = (int)jobs;                                                                          \
+        const uint32_t nb = r4d_cliff_rows((uint32_t)(gx * jobs), 1u, 8u);                         \
         return R4D_EMIT(                                                                           \
             stream,                                                                                \
             (moe_mxfp4_p64_relu2_fp8_kernel<BM, BN, SK, CT, false, true, TR, R4dUnchained>),       \
-            dim3(gx, lj), dim3(256), 0, (const uint8_t*)aq->data, (const float*)as->data,          \
+            dim3(nb), dim3(256), 0, (const uint8_t*)aq->data, (const float*)as->data,              \
             w[0]->data, s[0]->data, w[1]->data, s[1]->data, (const int*)sorted->data,              \
             (const int*)off->data, (uint8_t*)q->data, (float*)qs->data, m);                        \
     }()
@@ -3270,26 +3310,34 @@ int body_relu2_fp8(const RadArgs* a, RadStream stream) {
 #define MX_SMALL_AG32_R2(SK, CT)                                                                   \
     [&]() {                                                                                        \
         const long gx = ((long)m.N + 64 * (CT) - 1) / (64 * (CT));                                 \
-        const long lrows = (long)r4d_cliff_rows((uint32_t)rows, (uint32_t)gx, 4u);                 \
-        return (decode_chain && gx * lrows <= 96)                                                  \
+        m.gx = (int)gx;                                                                            \
+        m.gy = (int)rows;                                                                          \
+        const uint32_t raw_nb = (uint32_t)(gx * rows);                                             \
+        return (decode_chain && gx * rows <= 96)                                                   \
                    ? R4D_EMIT(stream,                                                              \
                               (moe_mxfp4_small_relu2_fp8_kernel<SK, CT, true, r4dchain>),          \
-                              dim3(gx, lrows), dim3(128), 0, (const uint8_t*)aq->data,             \
+                              dim3(raw_nb), dim3(128), 0, (const uint8_t*)aq->data,                \
                               (const float*)as->data, w[0]->data, s[0]->data, w[1]->data,          \
                               s[1]->data, (const int*)sorted->data, (const int*)off->data,         \
                               (uint8_t*)q->data, (float*)qs->data, m)                              \
                    : R4D_EMIT(stream,                                                              \
                               (moe_mxfp4_small_relu2_fp8_kernel<SK, CT, true, R4dUnchained>),      \
-                              dim3(gx, lrows), dim3(128), 0, (const uint8_t*)aq->data,             \
-                              (const float*)as->data, w[0]->data, s[0]->data, w[1]->data,          \
-                              s[1]->data, (const int*)sorted->data, (const int*)off->data,         \
-                              (uint8_t*)q->data, (float*)qs->data, m);                             \
+                              dim3(r4d_cliff_rows(raw_nb, 1u, 4u)), dim3(128), 0,                  \
+                              (const uint8_t*)aq->data, (const float*)as->data, w[0]->data,        \
+                              s[0]->data, w[1]->data, s[1]->data, (const int*)sorted->data,        \
+                              (const int*)off->data, (uint8_t*)q->data, (float*)qs->data, m);      \
     }()
         /* One 64-column tile per block for short latent MoE verify passes. */
         if (kk[0] == 768 && nn[0] == 4096 && m.experts == 256 && m.topk == 10 &&
             m.T >= 20 && m.T <= 50) return MX_SMALL_AG32_R2(256, 1);
         if (kk[0] <= 512) return MX_SMALL_AG32_R2(256, 2);
-        if (m.N <= 1024) return MX_SMALL_AG32_R2(256, 1);
+        if (m.N <= 1024) {
+            const long gx1 = ((long)m.N + 63) / 64;
+            const long gx2 = ((long)m.N + 127) / 128;
+            if (decode_chain && gx1 * rows > 96 && gx2 * rows <= 96)
+                return MX_SMALL_AG32_R2(256, 2);
+            return MX_SMALL_AG32_R2(256, 1);
+        }
         if (kk[0] % 512 == 0) {
             if (m.T > 32 && m.N > 1024) return MX_SMALL_AG32_R2(512, 2);
             return MX_SMALL_AG32_R2(512, 1);
@@ -3303,36 +3351,39 @@ int body_relu2_fp8(const RadArgs* a, RadStream stream) {
 #define MX_EXP_R2(SK, CT, AG)                                                                      \
     [&]() {                                                                                        \
         const long gx = ((long)m.N + 64 * (CT) - 1) / (64 * (CT));                                 \
+        m.gx = (int)gx;                                                                            \
+        m.gy = (int)erows;                                                                         \
+        const uint32_t raw_nb = (uint32_t)(gx * erows);                                            \
         if (compact) {                                                                             \
             return (decode_chain && gx * erows <= 96)                                              \
                        ? R4D_EMIT(stream,                                                          \
                                   (moe_mxfp4_expert_relu2_fp8_kernel<SK, CT, AG, true, r4dchain>), \
-                                  dim3(gx, erows), dim3(128), 0, (const uint8_t*)aq->data,         \
+                                  dim3(raw_nb), dim3(128), 0, (const uint8_t*)aq->data,            \
                                   (const float*)as->data, w[0]->data, s[0]->data, w[1]->data,      \
                                   s[1]->data, (const int*)sorted->data, (const int*)off->data,     \
                                   (uint8_t*)q->data, (float*)qs->data, m)                          \
                        : R4D_EMIT(                                                                 \
                              stream,                                                               \
                              (moe_mxfp4_expert_relu2_fp8_kernel<SK, CT, AG, true, R4dUnchained>),  \
-                             dim3(gx, erows), dim3(128), 0, (const uint8_t*)aq->data,              \
-                             (const float*)as->data, w[0]->data, s[0]->data, w[1]->data,           \
-                             s[1]->data, (const int*)sorted->data, (const int*)off->data,          \
-                             (uint8_t*)q->data, (float*)qs->data, m);                              \
+                             dim3(r4d_cliff_rows(raw_nb, 1u, 4u)), dim3(128), 0,                   \
+                             (const uint8_t*)aq->data, (const float*)as->data, w[0]->data,         \
+                             s[0]->data, w[1]->data, s[1]->data, (const int*)sorted->data,         \
+                             (const int*)off->data, (uint8_t*)q->data, (float*)qs->data, m);       \
         }                                                                                          \
         return (decode_chain && gx * erows <= 96)                                                  \
                    ? R4D_EMIT(stream,                                                              \
                               (moe_mxfp4_expert_relu2_fp8_kernel<SK, CT, AG, false, r4dchain>),    \
-                              dim3(gx, erows), dim3(128), 0, (const uint8_t*)aq->data,             \
+                              dim3(raw_nb), dim3(128), 0, (const uint8_t*)aq->data,                \
                               (const float*)as->data, w[0]->data, s[0]->data, w[1]->data,          \
                               s[1]->data, (const int*)sorted->data, (const int*)off->data,         \
                               (uint8_t*)q->data, (float*)qs->data, m)                              \
                    : R4D_EMIT(                                                                     \
                          stream,                                                                   \
                          (moe_mxfp4_expert_relu2_fp8_kernel<SK, CT, AG, false, R4dUnchained>),     \
-                         dim3(gx, erows), dim3(128), 0, (const uint8_t*)aq->data,                  \
-                         (const float*)as->data, w[0]->data, s[0]->data, w[1]->data, s[1]->data,   \
-                         (const int*)sorted->data, (const int*)off->data, (uint8_t*)q->data,       \
-                         (float*)qs->data, m);                                                     \
+                         dim3(r4d_cliff_rows(raw_nb, 1u, 4u)), dim3(128), 0,                       \
+                         (const uint8_t*)aq->data, (const float*)as->data, w[0]->data,             \
+                         s[0]->data, w[1]->data, s[1]->data, (const int*)sorted->data,             \
+                         (const int*)off->data, (uint8_t*)q->data, (float*)qs->data, m);           \
     }()
         return m.ag32 ? MX_EXP_R2(128, 4, true) : MX_EXP_R2(128, 4, false);
 #undef MX_EXP_R2
@@ -3340,9 +3391,13 @@ int body_relu2_fp8(const RadArgs* a, RadStream stream) {
     const int jobs = (m.T + 31) / 32 + m.experts;
     if (jobs > 65535) return RAD_E_SHAPE;
     const long gx = ((long)m.N + 63) / 64;
+    m.gx = (int)gx;
+    m.gy = jobs;
     const bool ch = chain && gx * jobs <= 48;
+    const uint32_t raw_nb = (uint32_t)(gx * jobs);
+    const dim3 gr(ch ? raw_nb : r4d_cliff_rows(raw_nb, 1u, 8u));
 #define MX_PRE_R2(AG, CH)                                                                          \
-    R4D_EMIT(stream, (moe_mxfp4_prefill_relu2_fp8_kernel<AG, CH>), dim3(gx, jobs), dim3(256), 0,   \
+    R4D_EMIT(stream, (moe_mxfp4_prefill_relu2_fp8_kernel<AG, CH>), gr, dim3(256), 0,               \
              (const uint8_t*)aq->data, (const float*)as->data, w[0]->data, s[0]->data, w[1]->data, \
              s[1]->data, (const int*)sorted->data, (const int*)off->data, (uint8_t*)q->data,       \
              (float*)qs->data, m)
@@ -3426,8 +3481,7 @@ int body_swiglu_fp8(const RadArgs* a, RadStream stream) {
     m.as16 = (reinterpret_cast<uintptr_t>(as->data) & 15u) == 0 && (m.asr & 3) == 0;
     m.no_zero_tail = r4d_geti_or(a, "no_zero_tail", 0) != 0 ? 1 : 0;
     const bool chain = r4d_geti_or(a, "chain", 0) != 0;
-    const bool decode = m.T / m.topk <= 2;
-    const bool decode_chain = decode && chain;
+    const bool decode_chain = chain && m.T / m.topk <= 5;
     const long tail_row = m.no_zero_tail ? 0 : 1;
 
     if (nn[0] != nn[1] || kk[0] != kk[1] || kk[0] % 256 != 0) return RAD_E_UNSUPPORTED;
@@ -3438,20 +3492,22 @@ int body_swiglu_fp8(const RadArgs* a, RadStream stream) {
 #define MX_SMALL_AG32_SW(SK, CT)                                                                   \
     [&]() {                                                                                        \
         const long gx = ((long)m.outN + 64 * (CT) - 1) / (64 * (CT));                              \
-        const long lrows = (long)r4d_cliff_rows((uint32_t)rows, (uint32_t)gx, 4u);                 \
-        return (decode_chain && gx * lrows <= 96)                                                  \
+        m.gx = (int)gx;                                                                            \
+        m.gy = (int)rows;                                                                          \
+        const uint32_t raw_nb = (uint32_t)(gx * rows);                                             \
+        return (decode_chain && gx * rows <= 96)                                                   \
                    ? R4D_EMIT(stream,                                                              \
                               (moe_mxfp4_small_swiglu_fp8_kernel<SK, CT, true, r4dchain>),         \
-                              dim3(gx, lrows), dim3(128), 0, (const uint8_t*)aq->data,             \
+                              dim3(raw_nb), dim3(128), 0, (const uint8_t*)aq->data,                \
                               (const float*)as->data, w[0]->data, s[0]->data, w[1]->data,          \
                               s[1]->data, (const int*)sorted->data, (const int*)off->data,         \
                               (uint8_t*)q->data, (float*)qs->data, m)                              \
                    : R4D_EMIT(stream,                                                              \
                               (moe_mxfp4_small_swiglu_fp8_kernel<SK, CT, true, R4dUnchained>),     \
-                              dim3(gx, lrows), dim3(128), 0, (const uint8_t*)aq->data,             \
-                              (const float*)as->data, w[0]->data, s[0]->data, w[1]->data,          \
-                              s[1]->data, (const int*)sorted->data, (const int*)off->data,         \
-                              (uint8_t*)q->data, (float*)qs->data, m);                             \
+                              dim3(r4d_cliff_rows(raw_nb, 1u, 4u)), dim3(128), 0,                  \
+                              (const uint8_t*)aq->data, (const float*)as->data, w[0]->data,        \
+                              s[0]->data, w[1]->data, s[1]->data, (const int*)sorted->data,        \
+                              (const int*)off->data, (uint8_t*)q->data, (float*)qs->data, m);      \
     }()
     if (kk[0] <= 512) return MX_SMALL_AG32_SW(256, 2);
     if (m.N <= 1024) return MX_SMALL_AG32_SW(256, 1);

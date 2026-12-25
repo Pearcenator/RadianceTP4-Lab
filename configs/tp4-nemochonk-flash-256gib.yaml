@@ -13,7 +13,7 @@ memory:
 models:
   nemochonk-flash:
     aliases: [mistral-5-flash, nemochonk-flash-422b, nemochonk-flash-422b-tp4]
-    model: /models/nemochonk-flash-422b-pearce-iq3r-pruned-165g.rad
+    model: /models/nemochonk-flash-422b-pruned-iq3r-gptq.rad
     preload: true
     tp: 4
     tp-wire: exact
@@ -45,6 +45,9 @@ models:
     weight-prefetch: "off"
     reasoning-effort: high
     reasoning-effort-map:
+      off: low
+      none: low
+      minimal: low
       medium: high
       auto: high
       xhigh: max
