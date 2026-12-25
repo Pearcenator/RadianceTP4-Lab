@@ -43,10 +43,6 @@ int64_t kvstream_map_bytes(int64_t blocks, int64_t slots, int64_t layers) {
     return map_layout(blocks, slots, layers).bytes;
 }
 
-KVStreamStore::~KVStreamStore() {
-    if (host_alloc_) release(*host_alloc_);
-}
-
 void KVStreamStore::cap(int32_t group, int64_t tokens) {
     if (group < 0) return;
     if ((size_t)group >= resident_tokens_.size()) resident_tokens_.resize((size_t)group + 1, 0);
@@ -95,7 +91,7 @@ KVStreamCost KVStreamStore::cost(const std::vector<KVGroupPlan>& plans, int64_t 
         const int64_t blocks = context_blocks(p, max_ctx, max_seqs);
         const int64_t slots  = std::min(resident_blocks(p), blocks);
         if (blocks <= 0 || slots <= 0) continue;
-        c.host_bytes += blocks * p.bytes_per_block;
+        if (p.index != shared_group_) c.host_bytes += blocks * p.bytes_per_block;
         c.map_bytes  += kvstream_map_bytes(blocks, slots, p.n_layers);
         ++c.groups;
     }
@@ -115,7 +111,31 @@ int KVStreamStore::alloc(const std::vector<KVGroupPlan>& plans, int64_t max_ctx,
         m.block_bytes       = p.layer_bytes_per_block();
         m.host_layer_stride = blocks * m.block_bytes;
         m.host_bytes        = blocks * p.bytes_per_block;
-        m.host = static_cast<uint8_t*>(host_alloc.alloc(m.host_bytes, RAD_MEM_HOST_MAPPED));
+        const size_t group = (size_t)p.index;
+        if (backing_.size() <= group) backing_.resize(group + 1);
+        auto& backing = backing_[group];
+        if (p.index == shared_group_) {
+            const Map* src = leader_ ? leader_->map(p.index) : nullptr;
+            if (!src || !src->host || src->block_bytes != m.block_bytes ||
+                src->host_layer_stride != m.host_layer_stride || src->host_bytes != m.host_bytes ||
+                src->slots != slots || group >= leader_->backing_.size() ||
+                leader_->backing_[group].get() != src->host || leader_->shared_group_ == p.index) {
+                RAD_ERR("kv streaming: invalid shared mirror layout for group '%s'", p.name.c_str());
+                release(host_alloc);
+                return RAD_E_INVAL;
+            }
+            backing = leader_->backing_[group];
+        } else {
+            auto* host = static_cast<uint8_t*>(host_alloc.alloc(m.host_bytes, RAD_MEM_HOST_MAPPED));
+            if (host) {
+                backing.reset(host, [&host_alloc](uint8_t* addr) {
+                    host_alloc.free(addr, RAD_MEM_HOST_MAPPED);
+                });
+                /* Even a previously unwritten block may be copied in on a miss. */
+                std::memset(host, 0, (size_t)m.host_bytes);
+            }
+        }
+        m.host = backing.get();
         if (!m.host) {
             RAD_ERR("KV group '%s': the host mirror of %s (%lld blocks of %s) could not be "
                     "allocated", p.name.c_str(), humanb(m.host_bytes).c_str(), (long long)blocks,
@@ -123,8 +143,6 @@ int KVStreamStore::alloc(const std::vector<KVGroupPlan>& plans, int64_t max_ctx,
             release(host_alloc);
             return RAD_E_NOMEM;
         }
-        /* A block nothing has written is still copied in on a miss, so its bytes must be defined. */
-        std::memset(m.host, 0, (size_t)m.host_bytes);
 
         /* One reservation for all of the group's maps, from the KV pool so its report names them. */
         const int64_t layers = p.n_layers > 0 ? p.n_layers : 1;
@@ -135,7 +153,6 @@ int KVStreamStore::alloc(const std::vector<KVGroupPlan>& plans, int64_t max_ctx,
         if (!at) {
             RAD_ERR("KV group '%s': its residency map and ring bookkeeping (%s) did not fit the "
                     "KV pool", p.name.c_str(), humanb(map_bytes).c_str());
-            host_alloc.free(m.host, RAD_MEM_HOST_MAPPED);
             release(host_alloc);
             return RAD_E_NOMEM;
         }
@@ -146,7 +163,6 @@ int KVStreamStore::alloc(const std::vector<KVGroupPlan>& plans, int64_t max_ctx,
         m.slot_block = reinterpret_cast<int32_t*>(at + lay.slot_block);
         m.slot_state = reinterpret_cast<int32_t*>(at + lay.slot_state);
         m.ctl        = reinterpret_cast<int32_t*>(at + lay.ctl);
-        host_alloc_  = &host_alloc;
         set_map(p.index, m);
     }
     return RAD_OK;
@@ -181,14 +197,11 @@ int KVStreamStore::init(const std::vector<KVGroupPlan>& plans, RadStream s) {
     return RAD_OK;
 }
 
-void KVStreamStore::release(MemAllocator& host_alloc) {
-    for (auto& m : maps_) {
-        if (!m.host) continue;
-        host_alloc.free(m.host, RAD_MEM_HOST_MAPPED);
-        /* Cleared, so a second call is a no-op. */
-        m = Map{};
-    }
-    host_alloc_ = nullptr;
+void KVStreamStore::release(MemAllocator&) {
+    for (auto& m : maps_) m = Map{};
+    backing_.clear();
+    shared_group_ = -1;
+    leader_ = nullptr;
 }
 
 KVStreamStats KVStreamStore::stats(const std::vector<KVGroupPlan>& plans) const {

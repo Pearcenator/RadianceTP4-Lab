@@ -2462,6 +2462,66 @@ void resolve_geom(const RadBuilder& b, int64_t* blocks, int64_t* bbytes, int64_t
             }
 }
 
+/* Every rank, including a non-writer, must join both collectives. Test the
+ * actual compiled plugin against the recording builder in both KV views. */
+TEST(flash_next_tp4_shared_i8_kv_publishes_between_collectives_on_every_rank) {
+    const auto meta = qwen4exp_meta();
+    const char* key = "RADIANCE_TP4_SHARED_KV";
+    const char* prior = std::getenv(key);
+    const bool present = prior != nullptr;
+    const std::string saved = prior ? prior : "";
+    for (int rank = 0; rank < 4; ++rank) {
+        auto cfg = qwen4exp_ctx(rank, 4, 64, 64, 3, 262144);
+        cfg.kv_dtype = RAD_I8;
+        cfg.kv_resident_blocks = 49152;
+        cfg.kv_host_tokens = 4194304;
+        RadBuilder graph;
+        graph.kv_block = 4;
+        ::setenv(key, "1", 1);
+        const int rc = qwen4exp_fp8::declare(&graph, &meta, &cfg);
+        if (present) ::setenv(key, saved.c_str(), 1);
+        else ::unsetenv(key);
+        REQUIRE_EQ(rc, RAD_OK);
+        int64_t blocks = 0, bbytes = 0, pitch = 0;
+        resolve_geom(graph, &blocks, &bbytes, &pitch);
+        REQUIRE_EQ(blocks, 1048576);
+        REQUIRE_EQ(bbytes, 2064);
+        for (bool stage : {false, true}) {
+            auto k = stage ? kit(graph, {}, {32}, 5000) : kit(graph, {1}, {});
+            StreamRig rig;
+            attach_stream(graph, *k, rig, blocks, bbytes);
+            RadCtx ctx{};
+            ctx.b = &graph;
+            ctx.batch = &k->b;
+            ctx.stage_on = stage;
+            ctx.rank = rank;
+            ctx.world = 4;
+            qwen4exp_fp8::step(&ctx, &k->b);
+            CHECK(ctx.step_fail.empty());
+            int stores = 0, resolves = 0;
+            for (size_t i = 0; i < ctx.issues.size(); ++i) {
+                const RecOp* o = graph.op_of(ctx.issues[i].op);
+                if (!o) continue;
+                CHECK(o->op != "qk_norm_rope_gate_kv_store_streamed");
+                if (o->op == "kv_store_streamed") {
+                    ++stores;
+                    int64_t marker = -1;
+                    for (const auto& p : o->p) if (p.key == "mirror_rank") marker = p.ival;
+                    CHECK_EQ(marker, rank);
+                    REQUIRE(i > 0 && i + 1 < ctx.issues.size());
+                    const auto* before = graph.op_of(ctx.issues[i - 1].op);
+                    const auto* after = graph.op_of(ctx.issues[i + 1].op);
+                    CHECK(before && before->op == "all_gather");
+                    CHECK(after && after->op == "all_gather");
+                }
+                if (o->op == "kv_resolve") CHECK(++resolves <= stores);
+            }
+            CHECK_EQ(stores, 2);
+            CHECK_EQ(resolves, stage ? 0 : stores);
+        }
+    }
+}
+
 struct StreamGeom { int64_t blocks = 0, bbytes = 0, pitch = 0; };
 
 StreamGeom require_resolve_geom(const RadBuilder& b) {

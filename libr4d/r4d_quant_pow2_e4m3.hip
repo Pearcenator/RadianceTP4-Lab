@@ -368,7 +368,7 @@ __device__ __forceinline__ void kv_store_streamed_fp8ds_body(
     const T* __restrict__ k, const T* __restrict__ v, const int32_t* __restrict__ sm,
     uint8_t* __restrict__ kv, int32_t* __restrict__ res, uint8_t* __restrict__ host,
     int32_t* __restrict__ sb, Rows kr, Rows vr, int M, int D, int bs, long blocks,
-    long slots, long kv_p, long kv_t, long h_p) {
+    long slots, long kv_p, long kv_t, long h_p, int mirror_rank) {
     const int lane = (int)threadIdx.x & 31, wave = (int)threadIdx.x >> 5;
     const long t = (long)blockIdx.x;
     if (t >= (long)M) return;
@@ -415,10 +415,12 @@ __device__ __forceinline__ void kv_store_streamed_fp8ds_body(
         const uint32_t w = code4(a, b, cval, d, inv);
         uint8_t* const mcp = m + g * kGroup + lane * 4;
         uint8_t* const msp = m + 2 * D + 4 * g;
-        kv_store_fp8ds_put<AL>(mcp, msp, w, sc);
+        if (mirror_rank <= 0) kv_store_fp8ds_put<AL>(mcp, msp, w, sc);
         if (c)
             kv_store_fp8ds_put<AL>(c + g * kGroup + lane * 4, c + 2 * D + 4 * g, w, sc);
     }
+    // The following TP collective publishes the leader's writes to the other GPUs.
+    if (mirror_rank == 0) __threadfence_system();
 }
 
 template <class T, bool AL>
@@ -426,9 +428,9 @@ __global__ __launch_bounds__(128) void kv_store_streamed_fp8ds_kernel(
     const T* __restrict__ k, const T* __restrict__ v, const int32_t* __restrict__ sm,
     uint8_t* __restrict__ kv, int32_t* __restrict__ res, uint8_t* __restrict__ host,
     int32_t* __restrict__ sb, Rows kr, Rows vr, int M, int D, int bs, long blocks,
-    long slots, long kv_p, long kv_t, long h_p) {
+    long slots, long kv_p, long kv_t, long h_p, int mirror_rank) {
     kv_store_streamed_fp8ds_body<T, AL>(k, v, sm, kv, res, host, sb, kr, vr, M, D, bs, blocks,
-                                        slots, kv_p, kv_t, h_p);
+                                        slots, kv_p, kv_t, h_p, mirror_rank);
 }
 
 } /* namespace */
@@ -443,6 +445,8 @@ extern "C" int r4d_rad_kv_store_streamed_fp8ds(const RadArgs* a, RadStream s) {
     const RadTensor* sb = r4d_opt(a, 6);
     if (!k || !v || !sm || !kv || !res || !host) return R4D_NO(RAD_E_INVAL);
 
+    const long mirror_rank = r4d_geti_or(a, "mirror_rank", -1);
+    if (mirror_rank < -1 || mirror_rank > 3) return R4D_NO(RAD_E_SHAPE);
     const long D = (long)r4d_geti_or(a, "head_dim", 0);
     const long nkv = (long)r4d_geti_or(a, "n_head_kv", 1);
     const long bs = (long)r4d_geti_or(a, "block_size", 0);
@@ -483,7 +487,7 @@ extern "C" int r4d_rad_kv_store_streamed_fp8ds(const RadArgs* a, RadStream s) {
                         (const T*)k->data, (const T*)v->data, (const int32_t*)sm->data,
                         (uint8_t*)kv->data, (int32_t*)res->data, (uint8_t*)host->data,
                         (int32_t*)(sb ? sb->data : nullptr), kr, vr, (int)M, (int)D, (int)bs,
-                        blocks, slots, (long)kv->stride[0], (long)kv->stride[2], h_row);
+                        blocks, slots, (long)kv->stride[0], (long)kv->stride[2], h_row, (int)mirror_rank);
     };
     using AT = std::true_type;
     using AF = std::false_type;

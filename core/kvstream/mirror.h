@@ -12,6 +12,7 @@
 #include <array>
 #include <atomic>
 #include <cstdint>
+#include <memory>
 #include <vector>
 
 namespace rad {
@@ -50,7 +51,12 @@ public:
         for (auto& x : cov_ident_) x.store(1, std::memory_order_relaxed);
         for (auto& x : cov_pr_)    x.store(0, std::memory_order_relaxed);
     }
-    ~KVStreamStore();
+    /* Set only after the engine has checked every rank and kernel band. The
+     * source is consulted during allocation, never during inference or teardown. */
+    void share_host(int32_t group, const KVStreamStore& leader) {
+        shared_group_ = group;
+        leader_ = &leader;
+    }
 
     /* The tokens of `group`'s context its device pool backs; 0 (the default) is all of it. Only the
      * named group: its neighbours (an indexer's block keys, read over the whole history) stay
@@ -126,7 +132,11 @@ private:
     std::vector<int64_t>  resident_tokens_;   /* by group handle: its pool's depth in tokens */
     int64_t               host_tokens_ = 0;   /* set_host_tokens(); 0 is no budget */
     std::vector<Map>      maps_;              /* set_map(), by group handle */
-    MemAllocator*         host_alloc_ = nullptr; /* allocator that backed maps_[].host */
+    int32_t               shared_group_ = -1;
+    const KVStreamStore*  leader_ = nullptr;
+    /* Each participating rank retains the backing until its own work is drained,
+     * including on partial bring-up and reverse destruction. Never share maps. */
+    std::vector<std::shared_ptr<uint8_t>> backing_;
     std::atomic<uint64_t> misses_{0};         /* note_traffic() */
     std::atomic<uint64_t> bytes_in_{0};
     static constexpr size_t kCovMaxGroups = 32;

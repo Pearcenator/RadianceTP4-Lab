@@ -670,8 +670,15 @@ void Builder::resolve_bands(OpInfo& oi) {
      * goes to the bf16 GEMM instead of being refused by the fp8 one, and one declaration serves a
      * checkpoint and its quantised container. Hookless host rows are libref, which reads
      * canonically and is gated elsewhere. */
+    long long mirror_rank = -1;
+    const bool shared_writer = oi.op == "kv_store_streamed" &&
+        oi.base.get_i("mirror_rank", &mirror_rank) && mirror_rank >= 0;
     const Registry::RowFilter accept = [&](const KernelRow& r, const Geometry& g) -> std::string {
         const RadKernelInfo* ki = r.info;
+        // A stock writer would race the publishing rank, even if it matches all shape constraints.
+        if (shared_writer && (!ki || !(ki->capabilities & RAD_KERNEL_CAP_SHARED_KV_WRITER) ||
+                              ki->domain != RAD_DOMAIN_DEVICE))
+            return "shared KV requires a device store that honors mirror_rank";
         for (size_t wi = 0; wi < oi.weights.size(); ++wi) {
             const rad_weight h = oi.weights[wi];
             if (h == 0 || h >= prog_.weights.size()) continue;
@@ -687,7 +694,7 @@ void Builder::resolve_bands(OpInfo& oi) {
         return std::string();
     };
     oi.bands = reg_.build_bands(oi.op, oi.ranged_key, oi.range_lo, oi.range_hi, oi.base,
-                                oi.weights.empty() ? nullptr : &accept);
+                                oi.weights.empty() && !shared_writer ? nullptr : &accept);
 
     if (oi.bands.empty()) {
         /* No rows for this op at all; add one band so the miss report names it. */

@@ -988,6 +988,18 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
              (long long)m.hccfg.hc, (long long)g.n_embd, (long long)HN,
              (long long)m.hccfg.lowrank, (long long)(2 * g.n_layer));
 
+    /* Pairwise sharing applies only to the two replicated Flash-Next KV heads.
+     * All four ranks must execute the same writer barriers, including MTP. */
+    const char* share = std::getenv("RADIANCE_TP4_SHARED_KV");
+    const bool shared_mirror = share && std::strcmp(share, "1") == 0;
+    if (shared_mirror && (g.world != 4 || g.attn_world != 4 || g.attn_rank != g.rank ||
+                          g.n_head_kv_all != 2 || g.n_head_kv != 1 || g.head_dim != 256 ||
+                          !g.kv_resident || ctx->kv_dtype != RAD_I8)) {
+        fprintf(stderr, "radiance: shared Flash-Next KV requires TP4, two KV heads, "
+                        "i8 KV and KV streaming\n");
+        return RAD_E_UNSUPPORTED;
+    }
+
     /* ---- the KV groups: the same three as qwen35_fp8. */
     {
         RadKVGroupDecl fd{};
@@ -1593,6 +1605,7 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
              * declare the same 4 or nothing resolves. Page size only affects the block-table walk:
              * pages of 4 and 16 cost the same at long context and give identical text. */
             lay.attn.kv_block = 4;
+            lay.attn.shared_mirror = shared_mirror;
             /* The selection must be set before the attention is declared: `attn_paged` declares
              * `sel` and `seqused` as reads, and a read declared after the op does not count
              * (rad_block_attn_gated_q.h). The indexer itself is declared after the attention
@@ -2048,6 +2061,7 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
         /* Set before declare(), as for the trunk: `attn_paged` declares `sel` and `seqused` as
          * reads, which must precede the op. */
         m.mtp.attn.kv_block = 4;
+        m.mtp.attn.shared_mirror = shared_mirror;
         /* The head's layer takes the trunk's issue order at decode heights (declare, above). */
         m.mtp.attn.kv_first_rows = kPrefetchRows;
         m.mtp.mlp.sh_down_first_lo = kVerifyRows;

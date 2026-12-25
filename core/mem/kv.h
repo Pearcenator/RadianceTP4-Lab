@@ -287,6 +287,9 @@ public:
     const RadKVStream* stream_view(int32_t group) const {
         return stream_.view(plan(group), group);
     }
+    void share_stream_host(int32_t group, const KVManager& leader) {
+        stream_.share_host(group, leader.stream_);
+    }
     StreamCost  stream_cost() const { return stream_.cost(plans_, max_ctx_, max_seqs_); }
     int  alloc_stream(MemAllocator& host_alloc, Pool& kv_pool) {
         return stream_.alloc(plans_, max_ctx_, max_seqs_, host_alloc, kv_pool);

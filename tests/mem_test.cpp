@@ -1894,6 +1894,110 @@ static int read_stream_maps(const KVManager::StreamMap& m, const KVGroupPlan& p,
     return rc;
 }
 
+TEST(streamed_replicas_charge_one_host_mapping_per_owner_with_private_maps) {
+    for (bool sdsa : {false, true}) {
+        Fixture f[4];
+        KVStreamHostUse use;
+        for (int i = 0; i < 4; ++i) {
+            auto& a = f[i];
+            a.cfg.checkpoint_slots = 0;
+            a.cfg.max_ctx = 1024;
+            CHECK_OK(configure_pools(a.pools, a.cfg));
+            a.kv.cap_resident_tokens(G_FULL, 64);
+            CHECK_OK(a.kv.plan_groups(hybrid_groups(), a.cfg));
+            const int leader = sdsa ? 0 : (i / 2) * 2;
+            if (i != leader) a.kv.share_stream_host(G_FULL, f[leader].kv);
+            kvstream_host_add(&use, a.kv);
+            CHECK_OK(a.kv.alloc_stream(rad_malloc_allocator(), a.pools.kv()));
+            const auto* mine = a.kv.stream_map(G_FULL);
+            const auto* src = f[leader].kv.stream_map(G_FULL);
+            REQUIRE(mine && src && src->host);
+            CHECK(mine->host == src->host);
+            if (i == leader) mine->host[0] = (uint8_t)(leader + 8);
+            CHECK_EQ((int)mine->host[0], leader + 8);  // borrowing cannot zero the leader
+            if (i != leader) {
+                CHECK(mine->res != src->res);
+                CHECK(mine->slot_block != src->slot_block);
+                CHECK(mine->slot_state != src->slot_state);
+                CHECK(mine->ctl != src->ctl);
+            } else if (i != 0) CHECK(mine->host != f[0].kv.stream_map(G_FULL)->host);
+            CHECK_OK(a.kv.carve(a.pools.kv()));
+        }
+        const auto cost = f[0].kv.stream_cost();
+        CHECK_EQ(use.sum.groups, 4);
+        CHECK_EQ(use.sum.map_bytes, cost.map_bytes * 4);
+        CHECK_EQ(use.sum.host_bytes, cost.host_bytes * (sdsa ? 1 : 2));
+        CHECK_EQ(use.max_rank_bytes, cost.host_bytes);
+        f[0].kv.free_stream(rad_malloc_allocator());
+        CHECK_EQ((int)f[1].kv.stream_map(G_FULL)->host[0], 8);
+        for (auto& a : f) a.kv.free_stream(rad_malloc_allocator());
+    }
+}
+
+TEST(streamed_replica_borrowing_fails_closed_on_missing_or_mismatched_leader) {
+    Fixture a, b;
+    for (auto* f : {&a, &b}) {
+        f->cfg.checkpoint_slots = 0;
+        f->cfg.max_ctx = 1024;
+        CHECK_OK(configure_pools(f->pools, f->cfg));
+        f->kv.cap_resident_tokens(G_FULL, f == &a ? 64 : 128);
+        CHECK_OK(f->kv.plan_groups(hybrid_groups(), f->cfg));
+    }
+    b.kv.share_stream_host(G_FULL, a.kv);
+    CHECK_EQ(b.kv.alloc_stream(rad_malloc_allocator(), b.pools.kv()), RAD_E_INVAL);
+    CHECK_OK(a.kv.alloc_stream(rad_malloc_allocator(), a.pools.kv()));
+    b.kv.share_stream_host(G_FULL, a.kv);
+    CHECK_EQ(b.kv.alloc_stream(rad_malloc_allocator(), b.pools.kv()), RAD_E_INVAL);
+}
+
+TEST(tp4_mirror_requires_explicit_replica_metadata_and_a_capable_writer_on_every_rank) {
+    RadKernelInfo info{};
+    info.capabilities = RAD_KERNEL_CAP_SHARED_KV_WRITER;
+    KernelRow row{};
+    row.info = &info;
+    for (bool sdsa : {false, true}) {
+        Program programs[4];
+        std::vector<const Program*> ranks;
+        for (int r = 0; r < 4; ++r) {
+            auto& p = programs[r];
+            p.kv_groups = hybrid_groups(false);
+            auto& g = p.kv_groups[G_FULL];
+            g.name = sdsa ? "kv_sdsa_core" : "kv_attn";
+            g.decl.dtype = sdsa ? RAD_U8 : RAD_I8;
+            g.decl.head_dim = sdsa ? 264 : 256;
+            g.decl.n_head_kv = 1;
+            g.block_size = sdsa ? 1 : 4;
+            g.bytes_per_block = (int64_t)g.layers.size() * (sdsa ? 528 : 2064);
+            g.replicated = sdsa;
+            g.head_off = r / 2;
+            g.n_head_all = 2;
+            p.ops = stream_program(g, 513).ops;
+            p.ops.back().bands.front().dom[RAD_DOMAIN_DEVICE].row = &row;
+            ranks.push_back(&p);
+        }
+        std::vector<int> owners;
+        CHECK_OK(kvstream_replica_owners(ranks, G_FULL, true, &owners));
+        CHECK(owners.empty());
+        for (int r = 0; r < 4; ++r)
+            programs[r].ops.back().base.set_i("mirror_rank", r);
+        CHECK_OK(kvstream_replica_owners(ranks, G_FULL, true, &owners));
+        const std::vector<int> expected = sdsa ? std::vector<int>{0,0,0,0} : std::vector<int>{0,0,2,2};
+        CHECK(owners == expected);
+        CHECK_EQ(kvstream_replica_owners(ranks, G_FULL, false, &owners), RAD_E_INVAL);
+        info.capabilities = 0;
+        CHECK_EQ(kvstream_replica_owners(ranks, G_FULL, true, &owners), RAD_E_UNSUPPORTED);
+        info.capabilities = RAD_KERNEL_CAP_SHARED_KV_WRITER;
+        auto& last = programs[3].kv_groups[G_FULL];
+        if (sdsa) last.replicated = false;
+        else last.head_off = 0;
+        CHECK_EQ(kvstream_replica_owners(ranks, G_FULL, true, &owners), RAD_E_INVAL);
+        last.replicated = sdsa;
+        last.head_off = 1;
+        programs[3].ops.back().base.set_i("mirror_rank", 2);
+        CHECK_EQ(kvstream_replica_owners(ranks, G_FULL, true, &owners), RAD_E_INVAL);
+    }
+}
+
 TEST(a_streamed_plan_allocates_reports_and_frees_its_mirror) {
     /* The host mirror and the ring's maps, end to end: what stream_cost() promises is what
      * alloc_stream() takes, the mirror is zeroed (a block nothing wrote yet must read as zeros, not

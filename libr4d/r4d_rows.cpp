@@ -3753,7 +3753,7 @@ ROW_DEV_NOTUNE("kv_store_streamed_fp8ds", "kv_store_streamed", "attn",
     "the host mirror and ring of the reference's per-128-group FP8 row, one workgroup a token",
     "cache exactly [slots, 1, block_size, 2*head_dim + 8*head_dim/128], mirror [blocks, the same row pitch]; head_dim a multiple of 128; a negative or out-of-range slot stores nothing",
     "bf16, f16 or f32 k and v, u8 mirror and ring (kv_store_fp8ds's bytes), i32 slot mapping and residency map",
-    R4D_PRIO_ONLY, cKvStoreStreamedFp8ds, r4d_rad_kv_store_streamed_fp8ds, nullptr, nullptr, nullptr, nullptr),
+    R4D_PRIO_ONLY, cKvStoreStreamedFp8ds, r4d_rad_kv_store_streamed_fp8ds, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, RAD_KERNEL_CAP_SHARED_KV_WRITER),
 
 /* The same store into a bf16 cache: the mirror and the ring hold the values themselves, as
  * kv_store_bf16 writes them. */

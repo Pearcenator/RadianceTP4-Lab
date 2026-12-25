@@ -606,6 +606,9 @@ typedef struct RadKernelInfo {
  * itself). Positive `on` keeps the projection contract above. The core refuses additive vectors
  * over a row without this flag, which would index `v` at a negative offset. */
 #define RAD_KERNEL_CAP_CVEC_ADD (1ull << 2)
+/* A streamed KV writer that honors mirror_rank. Leaders fence their host writes
+ * system-wide. Followers update only their own ring. */
+#define RAD_KERNEL_CAP_SHARED_KV_WRITER (1ull << 3)
 
 /* ================================================================== kernel plugin exports */
 /* Every kernel plugin exports the whole set. The first plugin in hierarchy order to declare an op

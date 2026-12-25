@@ -2151,7 +2151,7 @@ ROW_DEV_NOTUNE("kv_store_streamed_i8", "kv_store_streamed", "attn",
     "scatter k and v into the host mirror always and into the ring slot the residency map names",
     "cache exactly [slots, kv_heads, block_size, 2*head_dim+4], mirror [blocks, the same row pitch]; head_dim a multiple of 4, at most 1024; a negative slot stores nothing",
     "bf16 k / v, int8 mirror and ring (kv_store_i8's bytes), i32 slot mapping and residency map",
-    GEN_PRIO_ONLY, cKvStoreStreamedI8, gen_rad_kv_store_streamed, nullptr, nullptr, nullptr, nullptr),
+    GEN_PRIO_ONLY, cKvStoreStreamedI8, gen_rad_kv_store_streamed, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, RAD_KERNEL_CAP_SHARED_KV_WRITER),
 
 ROW_DEV_NOTUNE("kv_store_streamed_bf16", "kv_store_streamed", "attn",
     "scatter k and v into the host mirror always and into the ring slot the residency map names",
