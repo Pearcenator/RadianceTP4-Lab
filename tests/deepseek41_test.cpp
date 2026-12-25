@@ -1322,7 +1322,7 @@ TEST(ds41_tested_speed_settings_are_defaults_at_tp1_tp2_tp4) {
             REQUIRE(r.has_couple);
             CHECK(std::fabs(r.op_qtemp - 0.95) < 1e-12);
             CHECK_EQ(notes_matching(r, "DS41 speed settings:"), 1);
-            CHECK(note_has(r, "DS41 speed settings: chain off"));
+            CHECK(note_has(r, "DS41 speed settings: chain on"));
             CHECK(note_has(r, "step_trim 7"));
             CHECK(note_has(r, "ar_pcn4 on"));
             CHECK(note_has(r, "dedup_q on"));
@@ -2248,10 +2248,10 @@ TEST(ds41_iq8r_head_declares_the_i8a8h_gemm_and_other_heads_declare_as_before) {
         CHECK_EQ(h->issued_cast, 0);
         CHECK_EQ(h->issued_logits_gemm, 1);   /* a decode step issues the trunk's head */
     }
-    /* Golden hashes updated for v2.12.0 rebase (d.tokens read on dflash_couple_propose +
-     * optional fused ops): a bf16 or int8 head's graph is unaffected by the IQ8R head path. */
-    CHECK_EQ(plain->graph, (uint64_t)0x5cac012bdca6d0feULL);
-    CHECK_EQ(i8->graph, (uint64_t)0xfb807c919b41db98ULL);
+    /* Golden hashes updated for Wave 3 M<=64 multi-GEMM buffers (b6e3d4b1):
+     * a bf16 or int8 head's graph is unaffected by the IQ8R head path. */
+    CHECK_EQ(plain->graph, (uint64_t)0x7a4178b129afd5deULL);
+    CHECK_EQ(i8->graph, (uint64_t)0x7991652f6702d8f8ULL);
     std::fprintf(stderr, "ds41 head graph hash: bf16 %016llx i8 %016llx iq8r %016llx\n",
                  (unsigned long long)plain->graph, (unsigned long long)i8->graph,
                  (unsigned long long)q->graph);

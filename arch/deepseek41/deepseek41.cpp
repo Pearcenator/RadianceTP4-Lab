@@ -3868,11 +3868,11 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
              c.idx_src.size(), (long long)c.n_expert, (long long)c.top_k, c.ple.size());
     {
         const char* chain = std::getenv("RADIANCE_DS41_CHAIN");
-        const bool chain_on = chain && !std::strcmp(chain, "1");
+        const bool chain_on = !(chain && !std::strcmp(chain, "0"));
         rad_note(b, "DS41 speed settings: chain %s, step_trim %d, ar_pcn4 %s, dedup_q %s, "
                     "qkv_multi %s, couple_qtemp %g, dspark_cand %d, fuse_conn %s, fuse_qb %s, "
                     "gather_ahead %s, split_index %s, ced_compact %s",
-                 chain_on ? "on" : "off (RADIANCE_DS41_CHAIN=1 turns it on)", m.trim,
+                 chain_on ? "on (RADIANCE_DS41_CHAIN=0 turns it off)" : "off", m.trim,
                  m.ar_pcn4 ? "on" : "off",
                  m.dedup_q ? "on" : "off", m.qkv_multi ? "on" : "off", m.couple_qtemp, m.dsp_cand,
                  m.fuse_conn ? "on" : "off", m.fuse_qb ? "on" : "off",
