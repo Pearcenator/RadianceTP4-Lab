@@ -2903,7 +2903,7 @@ static const RadTunable tAr[] = {
   { "nthreads", kArNthreads, NELEM(kArNthreads), 1024, "threads per block; the fused fp8 row overrides this for bit-exactness" },
   { "drain",    kArDrain,    NELEM(kArDrain),    3, "store-drain wait before the flag: 3 = s_wait_storecnt, 1 = vmcnt" },
   { "acq",      kArAcq,      NELEM(kArAcq),      0, "acquire fence after the flag read" },
-  { "ts_min",   kArTsMin,    NELEM(kArTsMin),    32768, "elements from which the four-rank one-shot takes the exact two-shot; 0 = never" },
+  { "ts_min",   kArTsMin,    NELEM(kArTsMin),    131072, "elements from which the four-rank one-shot takes the exact two-shot; 0 = never" },
 };
 /* The four-rank fused junction (ar_rmsnorm_quant_i8_4rank): tAr's axes with its own block counts,
  * and `tail`. A one-shot junction is bound by its handshakes, not its bytes (on 4x R9700 over PCIe
@@ -7292,7 +7292,7 @@ extern "C" int rad_kernel_chain(int i) {
                 "add_rmsnorm_bf16",
                 "dflash_conv_had_quant_i8g_bf16", "dflash_conv_add_rmsnorm_bf16",
         /* several int8 linears in one K-parallel launch (gemm_nt_q_multi) */
-        "gemm_i8a8_multi_m16", "gemm_i8a8_gated", "gemm_i8a8_quant_fp8", "gemm_iq8r_quant_fp8",
+        "gemm_i8a8_multi_m16", "gemm_i8a8_gated", "gemm_iq8r_gated", "gemm_i8a8_quant_fp8", "gemm_iq8r_quant_fp8",
         "gemm_i8a8_relu2_had_i8g", "gemm_iq8r_relu2_had_i8g",
         /* IQ8R's decode chain: the narrow GEMM, the activation quantiser and the fused norm,
          * gated and gate producers. Of their 128-group twins the gated and gate producers are
@@ -7337,6 +7337,7 @@ extern "C" int rad_kernel_chain(int i) {
          * quantisers (the gated one for E4M3 codes too, which the w4 experts read) */
         "hc_write_bf16", "hc_read_bf16", "hc_write_read_bf16",
         "hc_read_e4m3", "hc_write_read_e4m3", "router_gemm_topk_scatter_bf16", "moe_gemm_iqr", "moe_gemm_iqr_mod4",
+        "moe_mxfp4_swiglu_fp8",
         "gemm_iqr_nt_m64", "gemm_iqr_gated", "gemm_i8a8_gated", "gated_had_quant_i8g", "gate_had_quant_i8g", "gated_quant_fp8_g32",
         "swiglu_clamped_quant_fp8", "swiglu_clamped_quant_fp8_g32",
         "swiglu_clamped_had_quant_i8g", "swiglu_clamped_had_quant_iq8r",

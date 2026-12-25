@@ -87,6 +87,7 @@ void Ctx::shutdown() {
     if (quiesce() < 0)
         fatal("refusing to free a runtime context whose compute streams did not drain");
     gather_ahead_shutdown();   /* join the gather-ahead helper before weights or arenas are freed */
+    async_shutdown();          /* stop persistent async host-op worker threads before teardown */
     oracle_close();
     xp_close();
     ct_close();

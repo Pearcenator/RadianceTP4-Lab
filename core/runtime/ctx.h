@@ -984,19 +984,35 @@ private:
      * between. async_drain() joins anything still in flight; every exit from play_pass goes through
      * it, so no gather outlives the pass that started it. */
     struct HostAsync {
-        std::thread th;
-        bool        started = false;
-        bool        had_rp = false;
-        int         rc = RAD_OK;
-        int64_t     pages = 0;
+        std::thread              th;
+        std::mutex               mu;
+        std::condition_variable  cv;
+        bool                     stop = false;
+        bool                     busy = false;
+        bool                     started = false;
+        bool                     had_rp = false;
+        int                      rc = RAD_OK;
+        int64_t                  pages = 0;
+        RowPrefetchScratch       sc;
+        /* Job parameters copied on submit; executed on the persistent worker thread. */
+        const RadTensor*         tp = nullptr;
+        RowPrefetch              rp{};
+        int64_t                  n = 0;
+        RadLaunchFn              lf = nullptr;
+        RadArgs                  args{};
+        RadEvent                 e0 = nullptr;
+        RadEvent                 e1 = nullptr;
+        RadStream                ls = nullptr;
     };
     std::vector<std::unique_ptr<HostAsync>> async_;
+    size_t    async_used_ = 0;
     RadEvent  async_ev_[2] = { nullptr, nullptr };   /* the ids of this pass, as submitted */
     bool      async_ev_on_[2] = { false, false };
     int       async_record_events(RadStream s0, RadStream s1, bool lane1);
     int       async_start(const TapeHost& th, RadStream launch, bool lane1);
     int       async_join(int slot);
     void      async_drain();
+    void      async_shutdown();
     /* Read ahead a host gather's rows on the mapped tier (runtime/rowprefetch.h): which tables
      * this issue reads there, then the madvise over the rows `t[0]` names -- in front of the
      * kernel, or beside it on rowpf_worker_ when longer than kRowAheadInline and its sampled rows

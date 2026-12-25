@@ -1608,59 +1608,86 @@ int Ctx::async_record_events(RadStream s0, RadStream s1, bool lane1) {
 }
 
 int Ctx::async_start(const TapeHost& th, RadStream ls, bool lane1) {
-    auto slot = std::make_unique<HostAsync>();
-    HostAsync* A = slot.get();
-    async_.push_back(std::move(slot));
-    const int idx = (int)async_.size() - 1;
-    const RadTensor*  tp = th.t;
-    const RowPrefetch rp = th.rp;
-    const int64_t     n  = th.n;
-    const RadLaunchFn lf = th.launch;
-    RadArgs           args = th.args;
-    RadEvent          e0 = async_ev_on_[0] ? async_ev_[0] : nullptr;
-    RadEvent          e1 = async_ev_on_[1] && lane1 ? async_ev_[1] : nullptr;
-    A->started = true;
-    A->had_rp = rp.n > 0 && tp[0].data != nullptr;
-    A->th = std::thread([this, A, tp, rp, n, lf, args, e0, e1, ls]() mutable {
-        /* Bind this rank's GPU ordinal on the worker thread so HIP event waits and any device
-         * queries target device_ rather than HIP's default device 0 on TP2/TP4. */
-        (void)rad_dev_set(device_);
-        int rc = RAD_OK;
-        if (e0) rc = rad_event_sync(e0);
-        if (rc >= 0 && e1) rc = rad_event_sync(e1);
-        if (rc >= 0 && rp.n > 0 && tp[0].data) {
-            /* The same walk the synchronous path runs, on this thread's own scratch: the mapped
-             * tier's rows for the step, read ahead before the gather asks for them. */
-            const int64_t have = rad_tensor_numel(&tp[0]);
-            const int64_t m = have > 0 && have < n ? have : n;
-            RowPrefetchScratch sc;
-            sc.reserve(4096);
-            const int64_t pages = row_prefetch(rp, tp[0], m, tp, &sc);
-            if (pages > 0) A->pages += pages;
-        }
-        if (rc >= 0 && rp.ahead_buf >= 0) {
-            /* The next chunk's rows, on their own helper: this thread's gather is the one that
-             * issues them, and the helper is started and stopped under its own lock, so the
-             * pass-end drain can stop it after this thread has joined. */
-            ahead_run(rp, tp);
-        }
-        if (rc >= 0) {
-            args.t = tp;                     /* bound as a play binds it */
-            rc = lf(&args, ls);
-        }
-        A->rc = rc;
-    });
+    const int idx = (int)async_used_++;
+    if (async_used_ > async_.size()) {
+        auto slot = std::make_unique<HostAsync>();
+        HostAsync* A = slot.get();
+        A->sc.reserve(4096);
+        A->th = std::thread([this, A]() {
+            /* Bind this rank's GPU ordinal once on the persistent worker thread so HIP event
+             * waits and any device queries target device_ rather than HIP's default device 0. */
+            (void)rad_dev_set(device_);
+            std::unique_lock<std::mutex> lk(A->mu);
+            for (;;) {
+                A->cv.wait(lk, [&] { return A->busy || A->stop; });
+                if (A->stop && !A->busy) break;
+                const RadTensor*  tp = A->tp;
+                const RowPrefetch rp = A->rp;
+                const int64_t     n  = A->n;
+                const RadLaunchFn lf = A->lf;
+                RadArgs           args = A->args;
+                RadEvent          e0 = A->e0;
+                RadEvent          e1 = A->e1;
+                RadStream         lst = A->ls;
+                lk.unlock();
+
+                int rc = RAD_OK;
+                int64_t pages = 0;
+                if (e0) rc = rad_event_sync(e0);
+                if (rc >= 0 && e1) rc = rad_event_sync(e1);
+                if (rc >= 0 && rp.n > 0 && tp[0].data) {
+                    const int64_t have = rad_tensor_numel(&tp[0]);
+                    const int64_t m = have > 0 && have < n ? have : n;
+                    const int64_t pg = row_prefetch(rp, tp[0], m, tp, &A->sc);
+                    if (pg > 0) pages += pg;
+                }
+                if (rc >= 0 && rp.ahead_buf >= 0) ahead_run(rp, tp);
+                if (rc >= 0) {
+                    args.t = tp;
+                    rc = lf(&args, lst);
+                }
+
+                lk.lock();
+                A->rc = rc;
+                A->pages = pages;
+                A->busy = false;
+                A->cv.notify_one();
+            }
+        });
+        async_.push_back(std::move(slot));
+    }
+    HostAsync* A = async_[(size_t)idx].get();
+    {
+        std::lock_guard<std::mutex> lk(A->mu);
+        A->tp = th.t;
+        A->rp = th.rp;
+        A->n = th.n;
+        A->lf = th.launch;
+        A->args = th.args;
+        A->e0 = async_ev_on_[0] ? async_ev_[0] : nullptr;
+        A->e1 = async_ev_on_[1] && lane1 ? async_ev_[1] : nullptr;
+        A->ls = ls;
+        A->had_rp = th.rp.n > 0 && th.t[0].data != nullptr;
+        A->rc = RAD_OK;
+        A->pages = 0;
+        A->started = true;
+        A->busy = true;
+    }
+    A->cv.notify_one();
     return idx;
 }
 
 /* The play has reached the step that recorded the asynchronous host op: wait for it and fold in
  * what it did. Called once; a second call is a no-op. */
 int Ctx::async_join(int slot) {
-    if (slot < 0 || (size_t)slot >= async_.size()) return RAD_OK;
-    HostAsync& a = *async_[slot];
+    if (slot < 0 || (size_t)slot >= async_used_) return RAD_OK;
+    HostAsync& a = *async_[(size_t)slot];
     if (!a.started) return RAD_OK;
     a.started = false;
-    if (a.th.joinable()) a.th.join();
+    {
+        std::unique_lock<std::mutex> lk(a.mu);
+        a.cv.wait(lk, [&] { return !a.busy; });
+    }
     if (a.rc >= 0) rad_dev_host_wrote();
     ++n_host_syncs_;
     if (a.had_rp) ++rowpf_calls_;
@@ -1670,12 +1697,15 @@ int Ctx::async_join(int slot) {
 
 /* Every way out of a play: nothing started here may outlive the pass. */
 void Ctx::async_drain() {
-    for (auto& a : async_)
+    for (size_t i = 0; i < async_used_; ++i) {
+        HostAsync* a = async_[i].get();
         if (a && a->started) {
             a->started = false;
-            if (a->th.joinable()) a->th.join();
+            std::unique_lock<std::mutex> lk(a->mu);
+            a->cv.wait(lk, [&] { return !a->busy; });
         }
-    async_.clear();
+    }
+    async_used_ = 0;
     async_ev_on_[0] = async_ev_on_[1] = false;
     /* The next chunk's ids were walked on their own helper; stop it here, before the next pass's
      * ngram_ids may write that buffer again. A hint only, so its page count is all it leaves. */
@@ -1684,6 +1714,20 @@ void Ctx::async_drain() {
         if (ahead_worker_ && ahead_worker_->busy()) ahead_pages_ += ahead_worker_->finish();
     }
     ahead_ids_ = 0;   /* the next chunk's ids are the next pass's business */
+}
+
+void Ctx::async_shutdown() {
+    async_drain();
+    for (auto& a : async_) {
+        if (!a) continue;
+        {
+            std::lock_guard<std::mutex> lk(a->mu);
+            a->stop = true;
+        }
+        a->cv.notify_one();
+        if (a->th.joinable()) a->th.join();
+    }
+    async_.clear();
 }
 
 /* ------------------------------------------------------------------ Engram gather-ahead */
