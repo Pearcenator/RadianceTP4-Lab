@@ -1761,6 +1761,8 @@ __global__ __launch_bounds__(128) void ds41_attn_sparse_sink_wm_kernel(DsAttnArg
                  * LDS rows into K^T as global_load_tr gives it: lane L column 16 j + L%16, keys
                  * 8 (L/16) + e */
                 ds_dual_cvt8(kn, kr, ks, t * 16 + kq >= a.win);
+            }
+            {
                 unsigned char* tb = r4d_ds41_sparse_dyn + ds_wm_sbuf_off(nkt) + kWmSbufBytes + wave * kWmTrBytes;
 #pragma unroll
                 for (int i = 0; i < 8; ++i) *(uint4*)(tb + kq * kWmTrPitch + hf * 128 + i * 16) = kn[i];
@@ -1777,10 +1779,6 @@ __global__ __launch_bounds__(128) void ds41_attn_sparse_sink_wm_kernel(DsAttnArg
                     }
                     kt[j] = make_uint4(w[0], w[1], w[2], w[3]);
                 }
-            } else {
-                const uint16_t* pt = kp[t * 16 + ktr] + dtr;
-#pragma unroll
-                for (int j = 0; j < 8; ++j) kt[j] = ds_load_tr(pt + 16 * j);
             }
             ds_v8f sp = (ds_v8f)(0.0f);
 #pragma unroll
@@ -1896,19 +1894,126 @@ constexpr int kIwEB = 128;                           /* entries a workgroup */
 template <int HT, bool KF8>
 __global__ __launch_bounds__(256) void ds41_index_score_wm_kernel(DsScoreArgs a) {
     constexpr int DM = 128;
-    const int lane = threadIdx.x & 31, hf = lane >> 4;
-    const int wave = __builtin_amdgcn_readfirstlane((int)(threadIdx.x >> 5));
+    __shared__ int s_seq[8];
+    __shared__ long s_reach[8];
+    __shared__ __align__(16) uint4 s_kb[2][8][16];
+    __shared__ uint8_t s_valid[16];
+    const int tid = (int)threadIdx.x;
+    const int lane = tid & 31, hf = lane >> 4;
+    const int wave = __builtin_amdgcn_readfirstlane(tid >> 5);
     const long m = (long)blockIdx.y * 8 + wave;
-    if (m >= a.M) return;
+    const bool m_ok = m < a.M;
     const long jb = (long)blockIdx.x * kIwEB;
     const long jend = jb + kIwEB < (long)a.C ? jb + kIwEB : (long)a.C;
-    float* srow = a.sc + m * a.sr;
-    const long reach = m < a.Mv ? ((long)a.pos[m * a.ps] + 1) / a.ratio : 0;
+    float* srow = m_ok ? (a.sc + m * a.sr) : nullptr;
+    const long reach = (m_ok && m < a.Mv) ? ((long)a.pos[m * a.ps] + 1) / a.ratio : 0;
+    const int s = (m_ok && jb < reach) ? ds_seq_of_row(a.cu, a.cs, a.S, a.row0 + m) : -1;
+    if (lane == 0) {
+        s_seq[wave] = s;
+        s_reach[wave] = reach;
+    }
+    __syncthreads();
+    int s0 = -1;
+    long max_reach = 0;
+    bool all_same = true;
+#pragma unroll
+    for (int w = 0; w < 8; ++w) {
+        if (s_reach[w] > max_reach) max_reach = s_reach[w];
+        if (s_seq[w] >= 0) {
+            if (s0 < 0) s0 = s_seq[w];
+            else if (s_seq[w] != s0) all_same = false;
+        }
+    }
+    if (s0 < 0 || max_reach <= jb) all_same = false;
+
+    if (all_same) {
+        uint4 qf[HT][8];
+        float wh[HT][8];
+        if (m_ok && jb < reach) {
+#pragma unroll
+            for (int t = 0; t < HT; ++t) {
+                const int h = t * 16 + (lane & 15);
+                const uint16_t* qp = a.q + m * a.qr + (long)(h < a.H ? h : 0) * DM + 64 * hf;
+#pragma unroll
+                for (int i = 0; i < 8; ++i) {
+                    qf[t][i] = *(const uint4*)(qp + 8 * i);
+                    if (h >= a.H) qf[t][i] = make_uint4(0u, 0u, 0u, 0u);
+                }
+#pragma unroll
+                for (int e = 0; e < 8; ++e) {
+                    const int hh = t * 16 + 8 * hf + e;
+                    wh[t][e] = hh < a.H ? ds_round_bf16(ds_bf(a.w[m * a.wr + (long)hh * a.wc]) * a.wscale) : 0.0f;
+                }
+            }
+        }
+        const int key = tid & 15, ci = (tid >> 4) & 7, khf = (tid >> 7) & 1;
+        const long loop_end = jend < max_reach ? jend : max_reach;
+        for (long j0 = jb; j0 < loop_end; j0 += 16) {
+            const long kj = j0 + key;
+            const uint16_t* kp = nullptr;
+            if (kj < jend && kj < max_reach) {
+                const long col = (kj * a.ratio) / a.cbs;
+                if (col < a.nbt) {
+                    const long blk = a.bt[(long)s0 * a.btr + col * a.btc];
+                    if (blk >= 0 && blk < a.nblk) kp = ds_iptr<KF8>(a, blk, kj);
+                }
+            }
+            if (tid < 16) s_valid[key] = (kp != nullptr) ? 1u : 0u;
+            uint4 val;
+            if constexpr (KF8) {
+                const unsigned char* b = (const unsigned char*)(kp ? kp : kDsZeroKey);
+                const uint4 w = ds_cache16(b, 64 * khf + 16 * (ci >> 1), a.slot * a.ratio == 80);
+                const uint32_t s4 = *(const uint32_t*)(b + (a.slot * a.ratio == 80 ? 64 : kDsIdxScales)) >> (16 * khf);
+                val = ds_f8x8((ci & 1) ? w.z : w.x, (ci & 1) ? w.w : w.y, ds_ue8m0s(s4 >> (8 * (ci >> 2))));
+            } else {
+                const uint16_t* pk = (kp ? kp : kDsZeroKey) + 64 * khf;
+                val = *(const uint4*)(pk + 8 * ci);
+            }
+            s_kb[khf][ci][key] = val;
+            __syncthreads();
+            if (m_ok && j0 < reach) {
+                uint4 kb[8];
+#pragma unroll
+                for (int i = 0; i < 8; ++i) kb[i] = s_kb[hf][i][lane & 15];
+                ds_v8f d[HT];
+#pragma unroll
+                for (int t = 0; t < HT; ++t) {
+                    d[t] = (ds_v8f)(0.0f);
+#pragma unroll
+                    for (int i = 0; i < 8; ++i) d[t] = ds_wmma(qf[t][i], kb[i], d[t]);
+                }
+                float acc = 0.0f;
+#pragma unroll
+                for (int t = 0; t < HT; ++t) {
+#pragma unroll
+                    for (int half = 0; half < 2; ++half) {
+                        if (t + half > 0) acc = ds_xor16(acc);
+#pragma unroll
+                        for (int e = 0; e < 8; ++e) {
+                            const float dot = ds_round_bf16(d[t][e]);
+                            acc = acc + ds_round_bf16((dot < 0.0f ? 0.0f : dot) * wh[t][e]);
+                        }
+                    }
+                }
+                const long j = j0 + (lane & 15);
+                if (hf == 1 && j < jend)
+                    srow[j * a.scs] = (j < reach && s_valid[lane & 15]) ? ds_round_bf16(acc) : -kDsInf;
+            }
+            __syncthreads();
+        }
+        if (m_ok) {
+            const long r_ceil = (reach + 15) & ~15L;
+            const long tail_start = jb > r_ceil ? jb : r_ceil;
+            for (long j = tail_start + lane; j < jend; j += 32) srow[j * a.scs] = -kDsInf;
+        }
+        return;
+    }
+
+    if (!m_ok) return;
     if (jb >= reach) {
         for (long j = jb + lane; j < jend; j += 32) srow[j * a.scs] = -kDsInf;
         return;
     }
-    const int s = ds_seq_of_row(a.cu, a.cs, a.S, a.row0 + m);
     uint4 qf[HT][8];
     float wh[HT][8];
 #pragma unroll
@@ -3101,7 +3206,7 @@ int attn_body(const RadArgs* a, RadStream stream) {
      * below (libref's bits). */
     {
         const int nkt = (s.nk + 15) / 16;
-        const long lds = ds_wm_sbuf_off(nkt) + kWmSbufBytes + (lf8 ? kWmWaves * kWmTrBytes : 0);
+        const long lds = ds_wm_sbuf_off(nkt) + kWmSbufBytes + kWmWaves * kWmTrBytes;
         if (s.M > kWmRows && s.qr % 8 == 0 && s.outr % 8 == 0 && aligned(q.data, 16) &&
             aligned(out.data, 16) && lds <= 65536 && (H + 15) / 16 <= 65535) {
             const unsigned gy = (unsigned)(s.M < 65535 ? s.M : 65535);

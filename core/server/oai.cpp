@@ -1161,8 +1161,9 @@ static void apply_optin_effort_tiers(const OaiLimits& lim, std::string* effort) 
     if (!effort || effort->empty() || lim.probe || !lim.template_accepts_int_effort ||
         !ds41_effort_tiers_on())
         return;
-    if (*effort == "low")         *effort = "25";
-    else if (*effort == "medium") *effort = "50";
+    if (*effort == "minimal")     *effort = "20";
+    else if (*effort == "low")    *effort = "35";
+    else if (*effort == "medium") *effort = "55";
     else if (*effort == "high")   *effort = "75";
     else if (*effort == "xhigh")  *effort = "100";
     else if (*effort == "max")    *effort = "100";

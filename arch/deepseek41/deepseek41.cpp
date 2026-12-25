@@ -1712,8 +1712,8 @@ static int buffers(RadBuilder* b, Model& m) {
     m.iqr_q8 = db(nm.f("iqr_q8"), RAD_I8, { QR, QK });
     m.iqr_s8 = db(nm.f("iqr_s8"), RAD_F32, { QR, scale_groups(QK) });
     if (m.qkv_multi && !m.zero) {
-        const int64_t qmr = std::max<int64_t>(1, std::min<int64_t>(QR, 16));
-        const int64_t qmt = std::max<int64_t>(1, std::min<int64_t>(T, 16));
+        const int64_t qmr = std::max<int64_t>(1, std::min<int64_t>(QR, 64));
+        const int64_t qmt = std::max<int64_t>(1, std::min<int64_t>(T, 64));
         m.qm_q8_d = db(nm.f("qm_q8_d"), RAD_I8, { qmr, D });
         m.qm_s8_d = db(nm.f("qm_s8_d"), RAD_F32, { qmr, scale_groups(D) });
         m.qm_q8_ql = db(nm.f("qm_q8_ql"), RAD_I8, { qmt, c.q_lora });
@@ -2355,7 +2355,7 @@ static int layer(RadBuilder* b, Model& m, Layer& L, int l) {
                        (nn % 16) == 0 && (kk % RAD_SCALE_GROUP) == 0 &&
                        weight_enc(b, wn, &enc) && rotated_plain_i8_enc(enc);
             };
-            const int64_t m_hi = std::min<int64_t>(T, 16);
+            const int64_t m_hi = std::min<int64_t>(T, 64);
             if (m_hi >= 1 &&
                 plain_i8h(nm.f("blk.%d.attn_q_a.weight", l), L.wq_a, c.q_lora, D) &&
                 plain_i8h(nm.f("blk.%d.attn_kv.weight", l), L.wkv, hd, D)) {
@@ -2451,7 +2451,7 @@ static int layer(RadBuilder* b, Model& m, Layer& L, int l) {
         if (m.qkv_multi && m.oa_multi_on && m.qm_q8_oa && m.qm_s8_oa && m.gr > 1 && m.gr <= 3 &&
             rad_op_declared(b, "gemm_nt_q_multi") && (c.o_rank % 16) == 0 &&
             (gd % RAD_SCALE_GROUP) == 0) {
-            const int64_t m_hi = std::min<int64_t>(T, 16);
+            const int64_t m_hi = std::min<int64_t>(T, 64);
             bool all_ok = m_hi >= 1;
             std::vector<RadParam> mp = { RAD_RANGE("M", 1, m_hi), RAD_INT("K", gd),
                                          RAD_INT("group", RAD_SCALE_GROUP),
@@ -2806,7 +2806,7 @@ static int dsp_stage_ops(RadBuilder* b, Model& m, Layer& L, int st_idx) {
         L.kv_g = linear(b, m, Q, L.wkv, hd, D, d.xn, d.kv_);
         if (m.qkv_multi && rad_op_declared(b, "gemm_nt_q_multi")) {
             RadEncoding eq{}, ek{};
-            const int64_t m_hi = std::min<int64_t>(Q, 16);
+            const int64_t m_hi = std::min<int64_t>(Q, 64);
             if (m_hi >= 1 && m.wsc.count(L.wq_a) && m.wsc.count(L.wkv) &&
                 std::strcmp(m.wdt.at(L.wq_a), "i8a8h") == 0 &&
                 std::strcmp(m.wdt.at(L.wkv), "i8a8h") == 0 &&
@@ -2868,7 +2868,7 @@ static int dsp_stage_ops(RadBuilder* b, Model& m, Layer& L, int st_idx) {
         if (m.qkv_multi && m.oa_multi_on && m.qm_q8_oa && m.qm_s8_oa && m.gr > 1 && m.gr <= 3 &&
             rad_op_declared(b, "gemm_nt_q_multi") && (c.o_rank % 16) == 0 &&
             (gd % RAD_SCALE_GROUP) == 0) {
-            const int64_t m_hi = std::min<int64_t>(Q, 16);
+            const int64_t m_hi = std::min<int64_t>(Q, 64);
             bool all_ok = m_hi >= 1;
             std::vector<RadParam> mp = { RAD_RANGE("M", 1, m_hi), RAD_INT("K", gd),
                                          RAD_INT("group", RAD_SCALE_GROUP),
@@ -4200,7 +4200,7 @@ static void dsp_query(RadCtx* x, Model& m, const RadBatch* batch) {
                     lin_issue(x, m, L.q_b, T, brows(d.qrn, T), L.wq_b, brows(d.q, T));
                 }
             };
-            if (L.qkv_multi && L.qkv_multi_q && T <= 16) {
+            if (L.qkv_multi && L.qkv_multi_q && T <= 64) {
                 const RadOperand aq = brows(m.qm_q8_d, T);
                 const RadOperand as = brows(m.qm_s8_d, T);
                 if (!fed_q) RAD_ISSUE_N(x, L.qkv_multi_q, T, brows(d.xn, T), aq, as);
@@ -4247,7 +4247,7 @@ static void dsp_query(RadCtx* x, Model& m, const RadBatch* batch) {
                 if (L.o_q) RAD_ISSUE_N(x, L.o_q, T, brows(d.o, T));
             }
             const int64_t gd = HD / m.gr;
-            if (L.oa_multi && L.oa_multi_q && T <= 16) {
+            if (L.oa_multi && L.oa_multi_q && T <= 64) {
                 const int64_t sg = gd / RAD_SCALE_GROUP;
                 RAD_ISSUE_N(x, L.oa_multi_q, T, brows(d.o, T), brows(m.qm_q8_oa, T),
                             brows(m.qm_s8_oa, T));
@@ -4758,8 +4758,8 @@ static void step(RadCtx* x, const RadBatch* batch) {
                 const bool rot1 = std::strcmp(m.wdt.at(w1), "i8a8") != 0;
                 return rot0 == rot1 && m.wgroup.at(w0) == m.wgroup.at(w1);
             };
-            const bool use_qkv_m = L.qkv_multi && L.qkv_multi_q && T <= 16;
-            const bool use_qb_m = L.qb_multi && L.qb_multi_q && T <= 16 && !i_short;
+            const bool use_qkv_m = L.qkv_multi && L.qkv_multi_q && T <= 64;
+            const bool use_qb_m = L.qb_multi && L.qb_multi_q && T <= 64 && !i_short;
             const bool use_qb_f = !use_qb_m && L.qb_f != 0 &&
                                   (!L.i_score || i_short || !m.qops.count(L.i_q) ||
                                    same_q(L.q_b, L.wq_b, L.iq_w));
@@ -5051,7 +5051,7 @@ static void step(RadCtx* x, const RadBatch* batch) {
                                !batch->lora_slot && !batch->control_vector;
         if (!m.zero && !pipe_step) {
             const int64_t gd = HD / m.gr;
-            if (L.oa_multi && L.oa_multi_q && N <= 16) {
+            if (L.oa_multi && L.oa_multi_q && N <= 64) {
                 const int64_t sg = gd / RAD_SCALE_GROUP;
                 RAD_ISSUE_N(x, L.oa_multi_q, N, rw(part, m.o), brows(m.qm_q8_oa, N),
                             brows(m.qm_s8_oa, N));

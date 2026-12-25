@@ -1789,7 +1789,7 @@ static int ar_mhc_post_wide_impl(const long* ps, const long* pf, long my_scratch
     if (!my_scratch || !my_flags || !seq_ctrs) return -1;
     if (gate && !gate_ctr) return -1;
     if (rank < 0 || rank >= WS) return -1;
-    if (M <= 0 || M > 32 || n <= 0 || n > 16384 || (n % 16) != 0 || hc < 2 || hc > 8) return -2;
+    if (M <= 0 || M > 96 || n <= 0 || n > 16384 || (n % 16) != 0 || hc < 2 || hc > 8) return -2;
     if ((long)M * n / 8 > slot_stride16) return -7;
 
     R4DArWidePeers<int4, NPEERS> peers{};
@@ -1824,7 +1824,7 @@ static int ar_mhc_post_wide_impl(const long* ps, const long* pf, long my_scratch
     const bool chain_ok = chain != 0 && r4d_chain_rows_ok(M);
     const long words16 = ((long)M * n) >> 3;
     const long sh_max = words16 / WS + (words16 % WS ? 1L : 0L);
-    if (tail_nbt > 0 && tail_ctr && M >= 5 && M <= 32 && tail_nbt < R4D_AR_WIDE_MAX_BLOCKS &&
+    if (tail_nbt > 0 && tail_ctr && M >= 5 && M <= 96 && tail_nbt < R4D_AR_WIDE_MAX_BLOCKS &&
         2L * sh_max <= slot_stride16) {
         const int ep = (tail_nbt + M <= R4D_AR_WIDE_MAX_BLOCKS) ? M
                                                                  : (R4D_AR_WIDE_MAX_BLOCKS - tail_nbt);

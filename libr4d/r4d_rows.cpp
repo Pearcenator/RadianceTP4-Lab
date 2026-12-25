@@ -2580,12 +2580,12 @@ static const RadConstraint cArMhcPcn4Ti8[] = {
     C_EQ("wire", 6), C_DIV("n", 32), C_GE("n", 128),
 };
 static const RadConstraint cArMhcPost3Exact[] = {
-    C_GE("M", 1),  C_LE("M", 32), C_DIV("n", 16), C_GE("n", 16), C_LE("n", 16384),
+    C_GE("M", 1),  C_LE("M", 96), C_DIV("n", 16), C_GE("n", 16), C_LE("n", 16384),
     C_GE("hc", 2), C_LE("hc", 8), C_IN("dtype", "bf16"), C_EQ("world_size", 3), C_P2P,
     C_EQ("wire", 0),
 };
 static const RadConstraint cArMhcPost4Exact[] = {
-    C_GE("M", 1),  C_LE("M", 32), C_DIV("n", 16), C_GE("n", 16), C_LE("n", 16384),
+    C_GE("M", 1),  C_LE("M", 96), C_DIV("n", 16), C_GE("n", 16), C_LE("n", 16384),
     C_GE("hc", 2), C_LE("hc", 8), C_IN("dtype", "bf16"), C_EQ("world_size", 4), C_P2P,
     C_EQ("wire", 0),
 };
@@ -6293,15 +6293,15 @@ ROW_DEV("ar_mhc_post_collapse_rmsnorm_had_quant_i8g_3rank", "ar_mhc_post_collaps
 
 ROW_DEV("ar_mhc_post_3rank", "ar_mhc_post", "norm",
     "the three-rank exact all-reduce of x and mhc_post after it, in one kernel",
-    "exactly 3 ranks, all peer-accessible; wire 0 (exact); M 1..32, n a multiple of 16 "
+    "exactly 3 ranks, all peer-accessible; wire 0 (exact); M 1..96, n a multiple of 16 "
     "(16..16384) and x unpitched 16-byte aligned; hc 2..8; one-shot wide by default, with two-shot "
-    "tail (`tail`) for 5..32 rows; cudagraph-safe",
+    "tail (`tail`) for 5..96 rows; cudagraph-safe",
     "bf16 in and out; exact ascending-rank fp32 fold into x, then mhc_post into out",
     R4D_PRIO_ONLY, cArMhcPost3Exact, ROW(tArQ84), nullptr, r4d_rad_ar_mhc_wide_init, r4d_rad_ar_fini, r4d_rad_ar_mhc_post_3rank, nullptr, nullptr, nullptr, r4d_shape_mhc_post),
 
 ROW_DEV("ar_mhc_post_4rank", "ar_mhc_post", "norm",
     "the four-rank exact all-reduce of x and mhc_post after it, in one kernel",
-    "exactly 4 ranks, all peer-accessible; wire 0 (exact); M 1..32, n a multiple of 16 (16..16384) and x unpitched 16-byte aligned; hc 2..8; one-shot wide by default, with two-shot tail (`tail`) for 5..32 rows; cudagraph-safe",
+    "exactly 4 ranks, all peer-accessible; wire 0 (exact); M 1..96, n a multiple of 16 (16..16384) and x unpitched 16-byte aligned; hc 2..8; one-shot wide by default, with two-shot tail (`tail`) for 5..96 rows; cudagraph-safe",
     "bf16 in and out; exact ascending-rank fp32 fold into x, then mhc_post into out",
     R4D_PRIO_ONLY, cArMhcPost4Exact, ROW(tArQ84), nullptr, r4d_rad_ar_mhc_wide_init, r4d_rad_ar_fini, r4d_rad_ar_mhc_post_4rank, nullptr, nullptr, nullptr, r4d_shape_mhc_post),
 
@@ -7489,15 +7489,13 @@ extern "C" int rad_kernel_chain(int i) {
     for (const char* p : kChainedHostTwins)
         if (std::strcmp(k->name, p) == 0) return 2;
     /* DeepSeek V4.1's decode pass (deepseek41.cpp chains its steps). The rows only deepseek41 issues
-     * always chain. The ones it shares with other plugins that chain always or under speculation
-     * (the GGML-coded linears, lm_head and routed experts, the MoE scatter, the scored router, the
-     * indexer's score and top-k) chain only at RADIANCE_DS41_CHAIN=1: those plugins' steps have not
-     * been measured with them chained. mhc_contract and swiglu_clamped are libgeneric's, opted in
-     * there (gen_rows.cpp).
-     * shortcut: an environment gate, move a shared row into kChained once every plugin issuing it is measured. */
+     * always chain. The shared rows (the GGML-coded linears, lm_head and routed experts, the MoE
+     * scatter, the scored router, the indexer's score and top-k) are verified r4dchain-compliant and
+     * default ON (opt-out via RADIANCE_DS41_CHAIN=0). mhc_contract and swiglu_clamped are
+     * libgeneric's, mirrored there (gen_rows.cpp). */
     static const bool ds41_shared = [] {
         const char* s = std::getenv("RADIANCE_DS41_CHAIN");
-        return s && !std::strcmp(s, "1");
+        return !(s && !std::strcmp(s, "0"));
     }();
     static const char* const kChainedDs41Own[] = {
         "kv_store_ds41_ue8m0_32",
