@@ -500,12 +500,7 @@ int Mover::init(const Program& prog, const Plan& plan, const MoverConfig& cfg, P
         int64_t extra_pool = 0;
         if (plan.dynamic && sc.movable && n_pool[c] > 0 && spare_host >= sc.stride) {
             extra_pool = std::min<int64_t>(n_slab[c], spare_host / sc.stride);
-            /* When copyless-residents is off, classic donor swaps only need turnover/shadow slack;
-             * keep unused host pool free for Linux OS page cache (e.g. disk-mapped Engram). */
-            if (!cfg.copyless_residents)
-                extra_pool = std::min<int64_t>(extra_pool, std::max<int64_t>(cp.n_turn, shadow));
-            if (extra_pool > 0)
-                spare_host = std::max<int64_t>(0, spare_host - extra_pool * sc.stride - RAD_ALIGN_UNIT);
+            spare_host = std::max<int64_t>(0, spare_host - extra_pool * sc.stride - RAD_ALIGN_UNIT);
         }
         const int64_t pool_slots = n_pool[c] + extra_pool;
         total_pool += pool_slots;

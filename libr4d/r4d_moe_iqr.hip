@@ -439,7 +439,7 @@ __device__ __forceinline__ void moe_iqr_body(R4D_MOEIQR_PARAMS, uint32_t bx, uin
      * Token tile j is the run's rows 16 j .. 16 j + 15, and a lane's token in it is its fragment
      * column's sorted row, the run's last row past the run (those columns are not stored).
      * gate_up gathers the token's row, down reads the sorted row. */
-    constexpr uint32_t kDR = (F::B <= 3 ? 4u : 2u);
+    constexpr uint32_t kDR = 2u;
     const bool allow_dot = (mode & 64u) != 0u;
     const bool dot = (!MAP || allow_dot) && nrows <= kDR;
     const uint32_t col = frag_c(lane);

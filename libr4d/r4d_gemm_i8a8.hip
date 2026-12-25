@@ -2646,10 +2646,8 @@ static int gemm_i8a8_nt_m16_emit(long a, long ascale, long wq, long ws, long c,
         const uint32_t ngrp = (uint32_t)(K / grp);
         const uint32_t knt = ((uint32_t)M + 15u) / 16u;
         const uint32_t nblk = (uint32_t)N / 16u;
-        if (knt <= 2u && N >= 2048 && (N % 512) == 0 &&
-            (wide ? (ngrp >= 4u)
-                  : (ngrp >= 8u &&
-                     ((N > 2048 && ngrp >= 12u && (ngrp % 12u) == 0u) || (ngrp % 8u) == 0u)))) {
+        if (!wide && knt <= 2u && N >= 2048 && (N % 512) == 0 && ngrp >= 8u &&
+            ((N > 2048 && ngrp >= 12u && (ngrp % 12u) == 0u) || (ngrp % 8u) == 0u)) {
             /* Wide decode shapes (N >= 2048, multiple of 32 WGPs at 32 rows/block, M <= 32): pair
              * two 16-row weight tiles per wave (halving activation L1/L2 traffic). Keep KW=12 on
              * !wide N > 2048 so N == 2048 stays on KW=8 matching gemm_i8a8_gated in r4d_selftest.
