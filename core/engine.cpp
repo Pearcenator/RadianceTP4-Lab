@@ -1789,7 +1789,10 @@ int Engine::issue_ahead(const RadBatch** out) {
     RAD_TRY(advance_all(ADV_TRUNK, 0, false));
     RAD_TRY(prepare_release(nb));
     /* Zero-sync EarlyTiering: trigger kIssueEarlyModel only when at least one in-flight
-     * Promote/Admit DMA copy has already landed (never block issue_ahead on step_end_). */
+     * Promote/Admit DMA copy has already landed (never block issue_ahead on step_end_). Firing
+     * while other promotes are still Copying is safe: tiering_dispatch -> retire() retires only
+     * landed DMAs (rad_event_query == 1); still-Copying records keep their events and retire
+     * on a later tick, and any_promote_ready() only gates on the landed one. */
     const bool early = cfg_.expert_early_promote && !embedding_ &&
         EarlyTiering::eligible(*nb, cfg_.tp) &&
         std::all_of(ranks_.begin(), ranks_.end(), [](const auto& rank) {

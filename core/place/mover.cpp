@@ -1342,6 +1342,13 @@ int Mover::stage_file_units(const std::vector<int32_t>& units, char* dst, int64_
                 UnitState& us = unit_[(size_t)u];
                 ClassPools& cp = pools_[(size_t)us.klass];
                 if (copying_[(size_t)u] > 0) --copying_[(size_t)u];
+                /* An Admit/Promote that entered Copying counted in active_promotes_;
+                 * rollback tears the record down without retire(), so undo it here or
+                 * any_promote_ready()'s fast path stays poisoned after a failed enqueue. */
+                if (m.state == Move::State::Copying &&
+                    (m.kind == Move::Kind::Promote || m.kind == Move::Kind::Admit) &&
+                    active_promotes_ > 0)
+                    --active_promotes_;
                 if (m.kind == Move::Kind::Admit) {
                     if (m.slab_slot >= 0) slab_give(cp, m.slab_slot);
                     us.slab_slot = -1;
