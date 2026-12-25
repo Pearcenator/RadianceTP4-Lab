@@ -2841,7 +2841,7 @@ inline int MoeQ::declare(RadBuilder* b, Names& nm, const Geom& geom, int l,
         xp.layer = layer;
         xp.router = w_router;
         xp.sigmoid = xp_sig ? 1 : 0;
-        xp.router_f32 = xp_sig ? 1 : 0;
+        xp.router_f32 = xp_sig && !glm_router.w_bf16 ? 1 : 0;
         xp.score_bias = xp_sig ? glm_router.correction : 0;
         xp.n_expert = na;
         xp.top_k = c.top_k;

@@ -672,14 +672,12 @@ __device__ __forceinline__ void mla_sink_rows_body(
                 __hip_atomic_store(&ctr[cidx], 0u, __ATOMIC_RELEASE, __HIP_MEMORY_SCOPE_AGENT);
             }
             __builtin_amdgcn_fence(__ATOMIC_ACQUIRE, "agent");
-#if defined(__HIP__)
 #if defined(__GFX12__)
             asm volatile("s_dcache_inv\n\ts_wait_kmcnt 0x0" ::: "memory");
 #elif defined(__GFX10__) || defined(__GFX11__)
             asm volatile("s_gl1_inv\n\ts_dcache_inv\n\ts_waitcnt lgkmcnt(0)" ::: "memory");
 #else
             asm volatile("s_dcache_inv\n\ts_waitcnt lgkmcnt(0)" ::: "memory");
-#endif
 #endif
             const int t = tid & 127;
             for (int hh = 0; hh < 16; ++hh) {

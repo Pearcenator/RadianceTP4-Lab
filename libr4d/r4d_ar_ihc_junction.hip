@@ -247,7 +247,7 @@ __global__ __launch_bounds__(kThreads) void ar_ihc_junction_4rank_kernel(
     unsigned int* __restrict__ my_flags, unsigned int* __restrict__ seq_ctrs, int slot_stride16,
     int rank, int drain, int acq, int pub, long long* gate, unsigned int* gate_ctr, int lds_rows) {
     constexpr int WS = 4, NPEERS = WS - 1;
-    if (CH::on) r4d_chain_wait();
+    if (CH::on) r4d_chain_flush_scalar();
     R4DArWidePeers<int4, NPEERS> peers;
 #pragma unroll
     for (int p = 0; p < NPEERS; ++p) {
@@ -255,6 +255,8 @@ __global__ __launch_bounds__(kThreads) void ar_ihc_junction_4rank_kernel(
         peers.flags[p] = pa.flags[p];
         peers.rank[p] = pa.rank[p];
     }
+    r4d_ar_wide_link_wake<WS>(peers);
+    if (CH::on) r4d_chain_wait();
     R4D_DYN_LDS(uint4, jbuf);
     __shared__ JuncLds<HC, POST> L;
     __shared__ unsigned int s_seq, s_slot;
@@ -282,7 +284,7 @@ __global__ __launch_bounds__(kThreads) void ar_ihc_junction_4rank_kernel(
 #pragma unroll
         for (int p = 0; p < NPEERS; ++p) ps[p][k] = v;
     }
-    r4d_ar_handshake<WS>(peers, my_flags, bk, rank, 2u * s, drain, acq, pub);
+    r4d_ar_handshake_lds<WS>(peers, my_flags, bk, rank, 2u * s, drain, acq, pub);
     r4d_ar_link_landed(gate, gate_word, gate_ctr, (unsigned int)nb, (unsigned int)tid);
 
     const int4* src4[WS];
@@ -337,6 +339,8 @@ extern "C" int r4d_ar_ihc_junction_4rank(long peer_scratch0, long peer_scratch1,
     try {
         const long slot_bytes = 2L * WS * slot_stride16 * 16;
         const long flag_bytes = (long)nb * WS * (long)sizeof(unsigned int);
+        const long wake_bytes =
+            ((long)(WS + 2) * R4D_AR_WIDE_MAX_BLOCKS + 1) * (long)sizeof(unsigned int);
         r4d_ar_check_extent(my_scratch, slot_bytes, "ar_rmsnorm_ihc_junction", "my_scratch");
         r4d_ar_check_extent(my_flags, flag_bytes, "ar_rmsnorm_ihc_junction", "my_flags");
         r4d_ar_check_extent(seq_ctrs, 2L * R4D_AR_WIDE_MAX_BLOCKS * (long)sizeof(unsigned int),
@@ -344,6 +348,7 @@ extern "C" int r4d_ar_ihc_junction_4rank(long peer_scratch0, long peer_scratch1,
         for (int i = 0; i < NPEERS; ++i) {
             r4d_ar_check_extent(ps[i], slot_bytes, "ar_rmsnorm_ihc_junction", "peer scratch");
             r4d_ar_check_extent(pf[i], flag_bytes, "ar_rmsnorm_ihc_junction", "peer flags");
+            r4d_ar_check_extent(pf[i], wake_bytes, "ar_rmsnorm_ihc_junction", "peer flags (wake word)");
         }
     } catch (...) {
         return -8;

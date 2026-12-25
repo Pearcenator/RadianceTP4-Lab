@@ -285,7 +285,7 @@ void HeatEngine::observe(int32_t layer, const int32_t* counts, int32_t n_expert,
     /* A rank sees about four selections per verification step. A large histogram is
      * stronger evidence of a new prompt. Retain its ranking and discount the old history.
      * On small histograms prefer repeat routes to experts the profile also found hot. */
-    const bool burst = !profile_bonus_.empty() && (float)total >= cap;
+    const bool burst = prefill && !profile_bonus_.empty() && (float)total >= cap;
     const float d = burst ? 0.30f : params_.decay;
     const float w = cap > 0.0f && (float)total > cap ? weight * cap / (float)total : weight;
 

@@ -1172,7 +1172,7 @@ int moe_iqr_launch(const RadArgs* a, RadStream stream, int ncls) {
             /* A tile of r rows holds at most r runs, so T slots serve every tile: slot x is run
              * x % 16 of tile x / 16, and the last tile's slots end with its rows. */
             g.gx = (uint32_t)T;
-            if (T <= 64 && ds41_projection(N, K, parts, n_expert, top_k)) {
+            if (T <= 64 && (ds41_projection(N, K, parts, n_expert, top_k) || top_k == 10)) {
                 g.mode |= kShortRuns | kCompactRuns;
                 g.gx = ((g.T + kRows - 1) / kRows) * kRunStride;
             }

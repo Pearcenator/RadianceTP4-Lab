@@ -141,7 +141,7 @@ __device__ __forceinline__ void gemm_8a8_prefill_body(
     const uint32_t m_blks = (M + kBM - 1u) / kBM;
     const uint32_t n_blks = N / kPBN;
     const uint32_t total_blks = m_blks * n_blks;
-    const uint32_t lin = blockIdx.x;
+    const uint32_t lin = __builtin_amdgcn_readfirstlane(blockIdx.x);
     if (lin >= total_blks) return;
 
     const uint32_t tid = threadIdx.x, lane = tid % kWave;
@@ -167,7 +167,8 @@ __device__ __forceinline__ void gemm_8a8_prefill_body(
     // Staging: two threads a row, 32 bytes each. Rows past M re-read row M-1, keeping per-block
     // and per-wave base pointers uniform in SGPRs with 32-bit per-lane VGPR offsets so K-loop
     // pointer increments stay on SALU (SADDR global loads) instead of serial VALU.
-    const uint32_t sr = tid / 2u, sc = (tid % 2u) * 32u;
+    const uint32_t sr = wave * 16u + ((lane >> 1) & 3u) + ((lane >> 3) & 1u) * 8u + (lane >> 4) * 4u;
+    const uint32_t sc = (lane & 1u) * 32u;
     const uint8_t* const a_blk = A + (size_t)m0 * a_ld;
     const uint32_t a_off = (min(m0 + sr, M - 1u) - m0) * a_ld + sc;
     // Thread t loads the scale of block row t % kBM; both threads of a row write the same value.
@@ -231,7 +232,7 @@ __device__ __forceinline__ void gemm_8a8_prefill_body(
      * starting the int32 accumulator at kRbBias (0x4B400000, 12582912.0f) makes the slot read as
      * f32 equal 12582912.0f + sum with zero rounding, and subtracting kRbBiasF is bit-exact to
      * (float)sum while using VOPD-eligible v_add_f32 instead of v_cvt_f32_i32. */
-    constexpr bool kBiasAcc = (RB != 0) || (SB == kBlock);
+    constexpr bool kBiasAcc = (RB != 0) || (SB == kBlock) || (SB == 256u);
     constexpr uint32_t kCI = RB == 8 ? kPTW : 1u;   // corr's tiles: one per tile, or the wave's
     f8v raw[kPTW][kPTA], out[kPTW][kPTA];
     float corr[kCI][kPTA];

@@ -323,6 +323,7 @@ __global__ __launch_bounds__(512) void ar_wres_write_read_i8g_4rank_kernel(
     R4dArWresI8gArgs A, R4DArWidePeers<int4, 3> peers, const int4* __restrict__ my_base,
     unsigned int* __restrict__ my_flags, unsigned int* __restrict__ seq_ctrs, int slot_stride16,
     int rank, int drain, int acq, int pub, long long* gate, unsigned int* gate_ctr) {
+    if constexpr (CH::on) r4d_chain_flush_scalar();
     r4d_ar_wide_link_wake<4>(peers);
     if constexpr (CH::on) r4d_chain_wait();
 

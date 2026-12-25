@@ -128,17 +128,23 @@ int Engine::step_state_init() {
         couple_planes_ = sd.shape[0];
         /* One entry per card slot, indexed by StepEntry::card as slots_host_ is. */
         couple_by_card_.assign((size_t)n_slot, RadMtpCoupleDraw{});
-        couple_draw_stage_ = static_cast<RadMtpCoupleDraw*>(
-            rad_dev_alloc(n_slot * (int64_t)sizeof(RadMtpCoupleDraw), RAD_MEM_HOST_PINNED));
+        for (int s = 0; s < 2; ++s) {
+            couple_draw_stage_[s] = static_cast<RadMtpCoupleDraw*>(
+                rad_dev_alloc(n_slot * (int64_t)sizeof(RadMtpCoupleDraw), RAD_MEM_HOST_PINNED));
+        }
+        couple_stage_slot_ = 0;
         couple_readback_ = static_cast<RadMtpCoupleState*>(rad_dev_alloc(
             (int64_t)drafter_.depth * couple_rows_ * (int64_t)sizeof(RadMtpCoupleState),
             RAD_MEM_HOST_PINNED));
-        if (!couple_draw_stage_ || !couple_readback_) return RAD_E_NOMEM;
-        couple_copy_ev_.assign(ranks_.size(), nullptr);
-        couple_copy_armed_.assign(ranks_.size(), 0);
-        for (size_t r = 0; r < ranks_.size(); ++r) {
-            RAD_TRY(rad_dev_set(ranks_[r]->device));
-            RAD_TRY(rad_event_create_as(&couple_copy_ev_[r], RAD_EVENT_LOCAL | RAD_EVENT_HOST_WAIT));
+        if (!couple_draw_stage_[0] || !couple_draw_stage_[1] || !couple_readback_) return RAD_E_NOMEM;
+        for (int s = 0; s < 2; ++s) {
+            couple_copy_ev_[s].assign(ranks_.size(), nullptr);
+            couple_copy_armed_[s].assign(ranks_.size(), 0);
+            for (size_t r = 0; r < ranks_.size(); ++r) {
+                RAD_TRY(rad_dev_set(ranks_[r]->device));
+                RAD_TRY(rad_event_create_as(&couple_copy_ev_[s][r],
+                                            RAD_EVENT_LOCAL | RAD_EVENT_HOST_WAIT));
+            }
         }
         RAD_TRY(rad_dev_set(ranks_[0]->device));
         if (drafter_.kind == RAD_DRAFT_BLOCK)
@@ -415,13 +421,16 @@ void Engine::step_state_fini() {
     }
     if (slots_host_) rad_dev_free(slots_host_, RAD_MEM_HOST_PINNED);
     slots_host_ = nullptr;
-    if (couple_draw_stage_) rad_dev_free(couple_draw_stage_, RAD_MEM_HOST_PINNED);
+    for (int s = 0; s < 2; ++s) {
+        if (couple_draw_stage_[s]) rad_dev_free(couple_draw_stage_[s], RAD_MEM_HOST_PINNED);
+        couple_draw_stage_[s] = nullptr;
+        for (RadEvent& e : couple_copy_ev_[s]) { if (e) rad_event_destroy(e); e = nullptr; }
+        couple_copy_ev_[s].clear();
+        couple_copy_armed_[s].clear();
+    }
+    couple_stage_slot_ = 0;
     if (couple_readback_) rad_dev_free(couple_readback_, RAD_MEM_HOST_PINNED);
-    couple_draw_stage_ = nullptr;
     couple_readback_ = nullptr;
-    for (RadEvent& e : couple_copy_ev_) { if (e) rad_event_destroy(e); e = nullptr; }
-    couple_copy_ev_.clear();
-    couple_copy_armed_.clear();
     if (depth_rb_) rad_dev_free(depth_rb_, RAD_MEM_HOST_PINNED);
     depth_rb_ = nullptr;
     for (RadEvent& e : depth_ev_) { if (e) rad_event_destroy(e); e = nullptr; }
@@ -691,7 +700,7 @@ int Engine::depth_observe_upto(int round, int n, const StepOut& so) {
             if (have && !row.lawless) {
                 const RadMtpCoupleState& cs = depth_rb_[(int64_t)(r - 1) * couple_rows_ + i];
                 /* this step's draw for this row, or a stale plane: no law */
-                if (!std::memcmp(&cs.draw, &couple_draw_stage_[(size_t)i], sizeof cs.draw))
+                if (!std::memcmp(&cs.draw, &couple_draw_stage_[couple_stage_slot_][(size_t)i], sizeof cs.draw))
                     st = draft_depth_stat(cs, r, depth_cfg_.stat);
             }
             draft_depth_observe(&row, r, st);
@@ -882,7 +891,7 @@ int Engine::issue_serial_drafter(int step, StepOut& so) {
         depth_seen_ = 0;
         for (bool& b : depth_issued_) b = false;
         for (int i = 0; i < n; ++i) {
-            const uint32_t dm = couple_draw_stage_[(size_t)i].mode & 0xFFu;
+            const uint32_t dm = couple_draw_stage_[couple_stage_slot_][(size_t)i].mode & 0xFFu;
             draft_depth_begin(depth_cfg_, &depth_row_[(size_t)i], dm != 0u && dm != 1u);
             depth_of_[(size_t)i] = 0;
         }
@@ -1137,7 +1146,7 @@ int Engine::finish_serial_drafter(const StepOut& so) {
                 const int ran = std::min(done, (int)std::min<int64_t>(RAD_MTP_COUPLE_MAX_ROUNDS, couple_planes_));
                 for (int r = 1; r <= ran; ++r) {
                     const RadMtpCoupleState& cs = couple_readback_[(int64_t)(r - 1) * couple_rows_ + i];
-                    if (std::memcmp(&cs.draw, &couple_draw_stage_[(size_t)i], sizeof cs.draw)) break;
+                    if (std::memcmp(&cs.draw, &couple_draw_stage_[couple_stage_slot_][(size_t)i], sizeof cs.draw)) break;
                     const double st = draft_depth_stat(cs, r, DRAFT_DEPTH_TOP);
                     if (st < 0.0) break;
                     pd.s[r - 1] = (float)st;
@@ -1170,7 +1179,7 @@ int Engine::bind_couple(uint64_t seq, int i, int done, bool drafted, int32_t car
                  "coupling", (unsigned long long)seq);
     int n_bound = 0, n_malformed = 0;
     std::string why;
-    const int bs = mtp_couple_bind_rounds(bp, couple_draw_stage_[(size_t)i],
+    const int bs = mtp_couple_bind_rounds(bp, couple_draw_stage_[couple_stage_slot_][(size_t)i],
                                           &couple_readback_[(size_t)i], (int)couple_rows_, done,
                                           slots_host_[card], meta_.n_vocab, couple_bound_,
                                           &n_bound, &why, &n_malformed);
@@ -1223,21 +1232,24 @@ void Engine::couple_verify_evidence(int step) {
  * rule is sched/mtp_couple_plan.h. */
 template <class Row>
 int Engine::stage_couple_draws(const Row* rows, int n) {
-    /* Wait for any previous step's per-rank H2D copy out of couple_draw_stage_ before overwriting
-     * the single pinned staging buffer (TP>=2 pipelined steps do not sync non-rank-0 streams). */
-    for (size_t r = 0; r < couple_copy_ev_.size(); ++r) {
-        if (!couple_copy_armed_[r] || !couple_copy_ev_[r]) continue;
-        const int sr = rad_event_sync(couple_copy_ev_[r]);
+    /* Double-buffer pinned draw staging across alternating slots so pipelined TP>=2 steps only
+     * wait on the 2-steps-old slot (already drained) instead of stalling on the prior step. */
+    couple_stage_slot_ ^= 1;
+    const int slot = couple_stage_slot_;
+    for (size_t r = 0; r < couple_copy_ev_[slot].size(); ++r) {
+        if (!couple_copy_armed_[slot][r] || !couple_copy_ev_[slot][r]) continue;
+        const int sr = rad_event_sync(couple_copy_ev_[slot][r]);
         if (sr < 0)
             fatal("MTP coupled: prior draw upload on rank %zu did not drain (%s); refusing to "
                   "overwrite staging buffer", r, rad_strerror(sr));
-        couple_copy_armed_[r] = 0;
+        couple_copy_armed_[slot][r] = 0;
     }
+    RadMtpCoupleDraw* const stage_buf = couple_draw_stage_[slot];
     std::string why;
     const int stg = mtp_couple_plan_stage(sched_.plan(),
                                           (int)(cfg_.max_seqs > 0 ? cfg_.max_seqs : 1),
-                                          rows, n, &couple_by_card_, couple_draw_stage_, &why,
-                                          drafter_.kind == RAD_DRAFT_BLOCK);
+                                          rows, n, &couple_by_card_, stage_buf, &why,
+                                          /*pack_temp=*/true);
     if (stg < 0) {
         RAD_ERR("MTP coupled: %s", why.c_str());
         return stg;
@@ -1246,11 +1258,11 @@ int Engine::stage_couple_draws(const Row* rows, int n) {
         const size_t ri = (size_t)rk->index;
         void* dst = rk->ctx.buf_ptr(couple_draws_rank_[ri]);
         if (!dst) return RAD_E_STATE;
-        RAD_TRY(rad_memcpy_async(dst, couple_draw_stage_,
+        RAD_TRY(rad_memcpy_async(dst, stage_buf,
                                  n * (int64_t)sizeof(RadMtpCoupleDraw), rk->ctx.stream()));
-        if (ri < couple_copy_ev_.size() && couple_copy_ev_[ri]) {
-            RAD_TRY(rad_event_record(couple_copy_ev_[ri], rk->ctx.stream()));
-            couple_copy_armed_[ri] = 1;
+        if (ri < couple_copy_ev_[slot].size() && couple_copy_ev_[slot][ri]) {
+            RAD_TRY(rad_event_record(couple_copy_ev_[slot][ri], rk->ctx.stream()));
+            couple_copy_armed_[slot][ri] = 1;
         }
     }
     return RAD_OK;
@@ -1488,7 +1500,7 @@ int Engine::issue_block_drafter(int step, StepOut& so) {
         }
         bool any_coupled = false;
         for (int i = 0; i < n; ++i) {
-            if ((couple_draw_stage_[(size_t)i].mode & 0xFFu) == 1u) {
+            if ((couple_draw_stage_[couple_stage_slot_][(size_t)i].mode & 0xFFu) == 1u) {
                 any_coupled = true;
                 break;
             }

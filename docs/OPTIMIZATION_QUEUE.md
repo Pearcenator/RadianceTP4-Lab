@@ -1,8 +1,51 @@
 # Radiance TP4 Lab — Optimization Queue (`docs/OPTIMIZATION_QUEUE.md`)
 
-As of **2026-12-23 7:29 p.m. CST**. Base repo: `Pearcenator/RadianceTP4-Lab` (upstream **Radiance `v2.13.0`**, `fdf733d9`, ABI `53`; 19 carried PRs + PR #56 `#1646` + PR #58 `meeow`/Profundus + PR #59 TP3 Engram fix). Hardware: **4× AMD Radeon AI PRO R9700 (`gfx1201`, 128 GiB VRAM, 256 GiB RAM, 210 W / -70 mV, stock 1258/1259 MHz MCLK, `tp-wire: exact`, PCIe 4.0 x16 root ports)**.
+As of **2026-12-25 12:40 a.m. CST**. Base repo: `Pearcenator/RadianceTP4-Lab` (`main` @ `ae0f79e9`, upstream **Radiance `v2.13.0`**, `fdf733d9`, ABI `53`; 19 carried PRs + PRs #56–#74). Hardware: **4× AMD Radeon AI PRO R9700 (`gfx1201`, 128 GiB VRAM, 256 GiB RAM, 210 W / -70 mV, stock 1258/1259 MHz MCLK, `tp-wire: exact`, PCIe 4.0 x16 root ports)**.
 
 Spine playbook: [`docs/PEARCE_MODEL_OPTIMIZATION_RUNBOOK.md`](PEARCE_MODEL_OPTIMIZATION_RUNBOOK.md).
+
+---
+
+## Active Queue — Carbon-Verified 6-Wave Fleet Speedup Lineup (Waves A–F, Dec 25)
+Verified against `main` (`ae0f79e9`) by 21-agent 3-wave Helium swarm + Carbon adversarial audit. Shared primitives land first in **Wave A** so each of the 8 models is loaded and 20-pass locked in once (`210 W`, `tp-wire: exact`, overall mean KLD + Top-1, 64K cold prefill headline). Already merged in PRs #70–#74 (`ae0f79e9`): Rank-0 `kXpMaxPools=16`, effort parity CI, ML5 `fc2` row-shard + `#1715` SDSA, `#1702` MXFP4 `dot4` (`T<=64`), DS4.1 8-wave LDS indexer + `M<=64` multi-GEMMs + `256K` ctx (`51200 MiB` host pool).
+
+### Wave A — Shared Fleet Primitives (`55–75 min`, unit/selftest/audit gates only)
+- **Fleet `q_temp` fix (ABI-53 safe):** Pass `pack_temp=true` for all drafters in `core/engine_draft.cpp:1240`; make `rad_mtp_couple_eff_temp` (`abi/rad_spechub.h:94-97`) apply floored `sp.temp * q_temp` (keep serial MTP `q_temp=1.0`, clamp block multiplier below `sp.temp=0.5`); update `tests/mtp_couple_plan_test.cpp:398-400`.
+- **`libr4d/r4d_gemm_8a8_prefill.h` 3-line bit-exact win:** `readfirstlane(blockIdx.x)` (`:145`), conflict-free `sr` bijection (`:169`, `512 -> 0` `st_a` bank conflicts/block), bit-exact `kBiasAcc` for `SB=256` (`:235`).
+- **`libr4d/r4d_gemm_i8a8.hip` decode wins:** `N>=2048` `kpar2`, `KW=3/5/6/12 SINGLE=true`, `SB=256` `step_ug1` ping-pong + `rb_first<1>()` + `kpar2` (`<=8` waves/SIMD) + `gemm_i8a8_gated` `g=256`, and chain `gemm_i8_kpar2_relu2_had_i8g_kernel` **replacing `if (!smem.last) return;` with `if (smem.last) { ... }` + unpadded `dim3(nblk2)`** to prevent 4-GPU deadlock. Keep `KW` matched with `r4d_rad_gemm_i8a8_gated` for `r4d_selftest`.
+- **TP4 exact AR safety & speed (keep `drain=1` on `world==4`):** Move `r4d_ar_wide_link_wake<4>` **after** `r4d_chain_flush_scalar()` in `r4d_ar_oneshot_Nrank_exact.hip`, `r4d_ar_ihc_junction.hip`, and `r4d_fused_quant.hip`; switch `ihc_junction` and `fused_quant` to `r4d_ar_handshake_lds<4>` (with `wake_bytes` extent checks); add `R4D_AR_4RANK_ONESHOT_MAX_ELEMS = 131071` (`256 KiB` BF16) on `cArTsExact4{,Lane}` and fix `r4d_ar_twoshot_coded_ok` (`r4d_ar_twoshot_Nrank_exact.hip:620`) to accept `coded_u4_fits_slot` (`n % 64 == 0`).
+- **MoE safety + safe IQR wins:** Fix `r4d_moe_mxfp4.hip` stale scalar-cache hazard behind `r4d_chain_wait_vec()` using vector `vload()` on `offset[]`/`sorted[]`; apply safe `r4d_moe_iqr.hip` wins (`kShortRuns | kCompactRuns` for `top_k==10`, `D::fetch` `rt % c.run_tiles` hoist, `kDotRows=4`, 1D grids); fix `arch/common/rad_block_moe_q.h:2844` `xp.router_f32 = xp_sig && !glm_router.w_bf16 ? 1 : 0`.
+- **Core placement fixes:** Gate `heat.cpp:287` `burst` wipe on `prefill` only (stops `c>=2` PCIe expert thrashing); gate `EarlyTiering` (`engine.cpp:1795`) on `mover.in_flight() > 0` (fixes 100% `c=1` `issue_ahead` stall under `expert-early-promote: true`); double-buffer `couple_draw_stage_[2]` with per-slot `couple_copy_ev_[2][r]`.
+- **Gates:** `ctest -L unit`, `r4d_selftest`, `tests/chain_scalar_audit.py --check`, `libr4d/isa/res.sh` (0 VGPR spills).
+
+### Wave B — Hy4.1 Flash Lock-In & `:11437` Prod Cutover (`55–75 min`)
+- Wire `decl_gated_fold_i8` in `arch/hyv4flash/hyv4flash_moe.h:106` & `hyv4flash_dfly.h`; adapt `SharedSide` to single-queue lane-0 `MoeQ::Beside` (`rad_block_moe_q.h:799`); enable `arij_row_split` (`r4d_ar_ihc_junction.hip:210`) for `M <= 8`.
+- Wire already-scaffolded `overlap=1` dense-output prefill AR (`ar_twoshot_4rank_exact_lane`) + chunk-0 `attn_kv_sink_nonabs_bq4` / trailing sliding compaction; A/B `RADIANCE_MLA_LAST_REDUCE=1`, `spec=5`, `place-shadow-slots: 4`, `checkpoint-policy: tip-only`, and `RADIANCE_HY4_INDEXER=fp8` (strict `< 0.003` mean KLD delta gate).
+- Full 20-pass BetterBench + 64K PF + `c=1..16` + KLD check, push `main` + update `history.json`/`summary.svg`, cut over `:11437` prod.
+
+### Wave C — Mistral 5 Nano 95B & Mistral 5 Flash 422B (`75–95 min`)
+- Fanout-guarded `moe_mxfp4_dot4` widening (`T <= 256..320` for `KPL==1`/`RM==4`, `T <= 128` for `KPL==2`, keep `T <= 64` for `KPL==4`, add `R4D_WAVES(8)`).
+- Fix `arch/mistrallarge5/mistrallarge5.cpp:1206` `expert-split: experts` validation; port `radiance-ktq` drop-in `r4d_mqa_sparse_pair_h256.hip` (`BQ=4`/`BQ=2`, zero-barrier `global_load_tr_b128`, audited for 0 `"+s"`); flatten 2D grids & chain `dsa_token_score8_kernel` / `dsa_token_select_1pass_kernel` in `r4d_ernie_dsa.hip`.
+- **Flash 422B config:** Set `max-num-batched-tokens: 8192` **with `host-pool-mib: 73728`** (prevents `+2.0 GiB` arena eviction OOM at `65536`), `prefill-staging: "off"`, `place-shadow-slots: 4`; **reject** `MOE_PASS_ROWS=2048`; sweep `dual_lane` threshold (`T > 64/128/256`).
+- Full 20-pass BetterBench + 64K PF + `c=1..16` on **Mistral Nano 95B** and **Mistral Flash 422B**.
+
+### Wave D — DeepSeek V4.1 Flash 1214 V2 (`70–90 min`)
+- Persistent worker thread + scratch in `Ctx::async_start()` (`core/runtime/issue.cpp:1610`); widen Engram `e_gemm1` from `T == 1` to `T <= 16` **with matching `m.ekv_part`, `L.e_gemm1`, and `L.e_gath` `numel` resizing**.
+- Unlock DSpark MXFP4 `r4dchain` (`CT=2` in `body_swiglu_fp8`, `no_zero_tail=1` on `op_dn`, add `moe_gemm_q_swiglu_fp8` to `kChained`) + outer-K-tiled `dot4` (`K=2304`, `swiglu_fp8` `K=5120`, `< 128` VGPRs / 0 spills).
+- Tier-1 GPU `dspark_conf_dots` (`983,040 B -> 384 B` D2H at `c=16`) + `CONF_NOSYNC` + gated `--draft-suffix` with `dspark-conf.bin` (skip `conf_.step_time`/`observe_step` on suffix steps) + coupled `conf_resolve` calibration; restore Dec 21 env flags (`INDEX_SHORT=1`, `U1_PACK10=1`, `PREFILL_PIPE=1`, A/B `PREFETCH_KB=0` & `expert-early-promote: false`).
+- Full 20-pass BetterBench + 64K PF + `c=1..16` on **DeepSeek V4.1 Flash 1214 V2**.
+
+### Wave E — Muse Glimmer 1.5 30B (`45–60 min`)
+- Lift `op_qgkv_multi` & DFlash2 `kMultiMaxM` (`16 -> 64`) and `MuseJunction::sp_hi`/`max_rows` (`32 -> 64`).
+- Optimize `ar_rmsnorm_post_had_quant_i8g_sp_kernel`: vectorized `uint4` HBM residual loads/stores + drop `sp=2` HBM re-read (**MUST keep `kR4dSumLanes = 256`** for `r4d_selftest` bit-identity!).
+- Wire 72 trunk-junction `prefetch_beside` calls (`blocks=32`, after `ro`/`rdown` and before `j_am`/`j_ma`, A/B gated); implement zero-sync 3-tier adaptive depth (`15/7/3`, ABI-53 safe); add `vision-tower-placement: ram`, `checkpoint-interval: 8192`, `checkpoint-policy: tip-only`; A/B `dc.q_temp` `0.6` vs `0.75`.
+- Full 20-pass BetterBench + 64K PF + `c=1..16` on **Muse Glimmer 1.5 30B**.
+
+### Wave F — Qwen 4 35B, Qwen 3.8 Flash Next & ERNIE 5.5 Flash (`105–135 min`) + Final GHCR Container
+- **Qwen 4 35B & Qwen 3.8 Flash Next:** `kDecodeGqMax` (`8 -> 16`), QSA `op_attn_gq` (`q_len <= 16`) + 2-way `k+v` multi-GEMM, re-enable wide TP4 `ar_hc_write_4rank` (safe post-Wave A `link_wake` fix; drop `RADIANCE_HC_QUANT_E4M3=1`), `MtpHcBlock` `declare_wread` + `weight-prefetch: "on"`, `16 -> 64` row caps, fix `configs/tp4-qwen38-flash-next.yaml` (`high: medium` bug, `prefill-span: 1`, `ngram-placement: ram`, `checkpoint-interval: 4096`), `opencast.so` ABI-53 `rad_kernel_chain=1`.
+- **ERNIE 5.5 Flash:** Remove `prefill-span-pass: step` (`+5.76 GiB` VRAM), set `prefill-span: 1`, `copyless-residents: true`, `host-mib: 233472`, `place-shadow-slots: 4`; enable `ar_mhc_post` for `(g.world == 3 || g.world == 4)` (`fuse_max = 64`); 16-row tiled 1D `dsa_token_score` (`H=64`) + `#1715` row-shard + `mla_row_norm_rope_store`; A/B multi-row `topk_scatter_rows = 16`.
+- Full 20-pass BetterBench + 64K PF + `c=1..8` on **Qwen 4 35B**, **Qwen 3.8 Flash Next**, and **ERNIE 5.5 Flash**, then rebuild/push final `ghcr.io/pearcenator/radiance-tp4-lab:latest` and ensure `:11437` prod is healthy at `210 W`.
+- **Deferred / Rejected by Carbon:** `r4d_gfx12_occupancy.h` global header (24-VGPR granules already give 8w/SIMD), replacing `kR4dSumLanes=256` (breaks bit-identity for 16 ns), `drain=3` on `world==4` (PCIe slot-reuse race), `MOE_PASS_ROWS=2048` on Flash 422B (halves PCIe PF), `radiance-ktq` superseded plugins (`libr4d_museglimmer`, `r4d_qsa_select_bf16`, `r4d_ds41_ggml_pair`). Run `microBenchmark` (64-task suite) after Wave F (or split after Wave B if hard-pinned to 3:00 a.m. CST).
 
 ---
 

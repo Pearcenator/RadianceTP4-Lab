@@ -482,13 +482,22 @@ __device__ __forceinline__ float4 mx_ldg_f4(const float* p) {
 __device__ __forceinline__ uint32_t mx_ldg4(const uint8_t* p) {
     return *(const __attribute__((address_space(1))) mx_g4*)p;
 }
+/* Vector-cache int32 load with an opaque VGPR zero offset so LLVM emits global_load_b32
+ * rather than a scalar load behind r4d_chain_wait_vec() (avoids stale L1 scalar cache). */
+__device__ __forceinline__ int mx_vload_i32(const int* p) {
+    uint32_t zv = 0u;
+#if defined(__HIP_DEVICE_COMPILE__)
+    asm("" : "+v"(zv));
+#endif
+    return *(const __attribute__((address_space(1))) int*)((const uint8_t*)p + zv);
+}
 /* Resolve the `want`-th non-empty expert directly in wave registers from L0/L1, avoiding
  * LDS offset staging and two workgroup barriers per block. Every scan load is lane-indexed
  * so chained launches with r4d_chain_wait_vec() remain free of non-kernarg scalar loads. */
 __device__ __forceinline__ bool mx_find_live_expert(const int* offset, int experts, int want,
                                                     int lane, int& e_out, int& lo_out,
                                                     int& hi_out) {
-    const int total_rows = offset[experts];
+    const int total_rows = mx_vload_i32(offset + experts);
     if (want >= total_rows) return false;
     auto check32 = [&](int base_c, int v0, int next_head) __attribute__((always_inline)) {
         int v1 = __builtin_amdgcn_update_dpp(0, v0, 0x101, 0xf, 0xf, true);
@@ -1681,7 +1690,7 @@ __device__ __forceinline__ void moe_mxfp4_expert_body(
     const int colb = bx * (BN * ColTiles);
     if (!m.no_zero_tail &&
         (COMPACT ? by == m.gy - 1 : by == m.experts)) {
-        const int r0 = offset[m.experts];
+        const int r0 = mx_vload_i32(offset + m.experts);
         if constexpr (FUSED_RELU2_FP8) {
             mx_zero_tail_fp8<Threads, BN * ColTiles>(r0, m.T - r0, colb,
                                                      reinterpret_cast<uint8_t*>(y_out), qs, m);
@@ -1698,8 +1707,8 @@ __device__ __forceinline__ void moe_mxfp4_expert_body(
     if constexpr (COMPACT) {
         if (!mx_find_live_expert(offset, m.experts, by, lane, e, lo, hi)) return;
     } else {
-        lo = offset[e];
-        hi = offset[e + 1];
+        lo = mx_vload_i32(offset + e);
+        hi = mx_vload_i32(offset + e + 1);
         if (lo >= hi) return;
     }
     e = __builtin_amdgcn_readfirstlane(e);
@@ -1956,7 +1965,7 @@ __device__ __forceinline__ void moe_mxfp4_small_body(
     const int exp_rows = min(m.experts, m.T);
     if (by >= exp_rows) {
         if (m.no_zero_tail || by > exp_rows) return;
-        const int r0 = offset[m.experts];
+        const int r0 = mx_vload_i32(offset + m.experts);
         if (r0 < m.T) {
             if constexpr (FUSED_RELU2_FP8 || FUSED_SWIGLU_FP8) {
                 mx_zero_tail_fp8<Threads, BN * ColTiles>(r0, m.T - r0, colb,
@@ -1989,8 +1998,8 @@ __device__ __forceinline__ void moe_mxfp4_small_body(
     if (m.T >= m.experts) {
         /* One block row per expert when the grid already covers every expert; skip ballot scan. */
         e = by;
-        lo = offset[e];
-        hi = offset[e + 1];
+        lo = mx_vload_i32(offset + e);
+        hi = mx_vload_i32(offset + e + 1);
         if (lo >= hi) return;
     } else {
         if (!mx_find_live_expert(offset, m.experts, by, lane, e, lo, hi)) return;
@@ -2574,7 +2583,7 @@ __device__ __forceinline__ void moe_mxfp4_small_kpar_body(
     const int exp_rows = min(m.experts, m.T);
     if (by >= exp_rows) {
         if (m.no_zero_tail || by > exp_rows) return;
-        const int r0 = offset[m.experts];
+        const int r0 = mx_vload_i32(offset + m.experts);
         if (r0 < m.T) {
             if (m.out16) {
                 constexpr int kCols8 = BN / 8;
@@ -2602,8 +2611,8 @@ __device__ __forceinline__ void moe_mxfp4_small_kpar_body(
     int e, lo, hi;
     if (m.T >= m.experts) {
         e = by;
-        lo = offset[e];
-        hi = offset[e + 1];
+        lo = mx_vload_i32(offset + e);
+        hi = mx_vload_i32(offset + e + 1);
         if (lo >= hi) return;
     } else {
         if (!mx_find_live_expert(offset, m.experts, by, lane, e, lo, hi)) return;
@@ -2914,7 +2923,7 @@ __global__ __launch_bounds__(128) void moe_mxfp4_dot4_down_kernel(
     const int exp_rows = min(m.experts, m.T);
     if (by >= exp_rows) {
         if (!m.no_zero_tail && by == exp_rows) {
-            const int r0 = offset[m.experts];
+            const int r0 = mx_vload_i32(offset + m.experts);
             if (r0 < m.T) {
                 if (m.out16) {
                     constexpr int kCols8 = BN / 8;
@@ -2944,8 +2953,8 @@ __global__ __launch_bounds__(128) void moe_mxfp4_dot4_down_kernel(
     int e, lo, hi;
     if (m.T >= m.experts) {
         e = by;
-        lo = offset[e];
-        hi = offset[e + 1];
+        lo = mx_vload_i32(offset + e);
+        hi = mx_vload_i32(offset + e + 1);
         if (lo >= hi) {
             if constexpr (CH::on) r4d_chain_done();
             return;
@@ -2977,7 +2986,7 @@ __global__ __launch_bounds__(128) void moe_mxfp4_dot4_down_kernel(
 #pragma unroll
         for (int r = 0; r < RM; ++r) {
             if (r < cnt) {
-                const int flat = sorted[r0 + r];
+                const int flat = mx_vload_i32(sorted + r0 + r);
                 const int ar = flat < 0 ? -1 : (m.sorted_a ? (r0 + r) : flat / m.topk);
                 a_src[r] = (ar >= 0 && ar < m.Arows) ? ar : -1;
                 any_live |= (a_src[r] >= 0);
@@ -3203,7 +3212,7 @@ __global__ __launch_bounds__(128) void moe_mxfp4_dot4_up_relu2_fp8_kernel(
     const int exp_rows = min(m.experts, m.T);
     if (by >= exp_rows) {
         if (!m.no_zero_tail && by == exp_rows) {
-            const int r0 = offset[m.experts];
+            const int r0 = mx_vload_i32(offset + m.experts);
             if (r0 < m.T) {
                 constexpr int kCols8 = BN / 8;
                 const long total = (long)(m.T - r0) * kCols8;
@@ -3236,8 +3245,8 @@ __global__ __launch_bounds__(128) void moe_mxfp4_dot4_up_relu2_fp8_kernel(
     int e, lo, hi;
     if (m.T >= m.experts) {
         e = by;
-        lo = offset[e];
-        hi = offset[e + 1];
+        lo = mx_vload_i32(offset + e);
+        hi = mx_vload_i32(offset + e + 1);
         if (lo >= hi) {
             if constexpr (CH::on) r4d_chain_done();
             return;
@@ -3265,7 +3274,7 @@ __global__ __launch_bounds__(128) void moe_mxfp4_dot4_up_relu2_fp8_kernel(
 #pragma unroll
         for (int r = 0; r < RM; ++r) {
             if (r < cnt) {
-                const int flat = sorted[r0 + r];
+                const int flat = mx_vload_i32(sorted + r0 + r);
                 const int ar = flat < 0 ? -1 : (m.sorted_a ? (r0 + r) : flat / m.topk);
                 a_src[r] = (ar >= 0 && ar < m.Arows) ? ar : -1;
                 any_live |= (a_src[r] >= 0);

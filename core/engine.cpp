@@ -1797,6 +1797,9 @@ int Engine::issue_ahead(const RadBatch** out) {
         std::all_of(ranks_.begin(), ranks_.end(), [](const auto& rank) {
             return EarlyTiering::ready((int)rank->program.meta.n_layers, rank->ctx.n_route_layers(),
                                        rank->heat.enabled(), rank->mover.dma_active());
+        }) &&
+        std::any_of(ranks_.begin(), ranks_.end(), [](const auto& rank) {
+            return rank->mover.in_flight() > 0;
         });
     if (early) RAD_TRY(rad_event_sync(step_end_));
     issue_what_.store(early ? kIssueEarlyModel : kIssueModel, std::memory_order_release);
