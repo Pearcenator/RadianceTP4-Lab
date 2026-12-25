@@ -315,13 +315,19 @@ int Scheduler::init(Program& prog, const Config& cfg, IKVManager* kv, IPrefixCac
         cfg.max_tok >= 1280 && (cfg.busy_prefill_chunk <= 0 || cfg.busy_prefill_chunk >= cfg.max_tok);
     if (ds41_isolate_prefill_)
         RAD_INFO("scheduler: isolating long DeepSeek 4.1 prompt chunks for CED, with a decode turn between chunks");
-    const char* shared = std::getenv("RADIANCE_DS41_SHARED_HEADS");
-    ds41_shared_heads_ = shared && !std::strcmp(shared, "1") && prog.meta.arch_id &&
-        std::string_view(prog.meta.arch_id) == "deepseek41" && cfg.prefix_cache &&
-        geo_.checkpoints() && !geo_.exact && cfg.prefill_span == 1;
-    pc_->set_shared_head_checkpoints(ds41_shared_heads_);
-    if (ds41_shared_heads_)
-        RAD_INFO("scheduler: DeepSeek 4.1 shared tool and first-divergence checkpoints enabled");
+    /* The shared-prefix policy only proposes checkpoint positions. Real prefix
+     * equality and state compatibility are still checked by the existing cache.
+     * The old switch stays architecture-specific for mixed-model installations. */
+    const char* shared = std::getenv("RADIANCE_SHARED_HEADS");
+    const char* ds41 = std::getenv("RADIANCE_DS41_SHARED_HEADS");
+    const bool shared_opt_in = shared ? !std::strcmp(shared, "1")
+        : (ds41 && !std::strcmp(ds41, "1") && prog.meta.arch_id &&
+           std::string_view(prog.meta.arch_id) == "deepseek41");
+    shared_heads_ = shared_opt_in && cfg.prefix_cache && geo_.checkpoints() &&
+                    !geo_.exact && cfg.prefill_span == 1;
+    pc_->set_shared_head_checkpoints(shared_heads_);
+    if (shared_heads_)
+        RAD_INFO("scheduler: shared system/tool and first-divergence checkpoints enabled");
     prefix_runs_.clear();
     if (const char* v = std::getenv("RADIANCE_PREFIX_TRACE");
         v && !std::strcmp(v, "1") && cfg.prefix_cache) {
@@ -2951,7 +2957,7 @@ int Scheduler::admit_one(SchedReq& s, int64_t budget, int64_t reserve,
          * of a different text, as TranslateGemma's chunks are. The interval and tail snapshots
          * miss it: the head is shorter than an interval, and each prompt's tail is its own. */
         int64_t head = h.branch_at;
-        if (ds41_shared_heads_ && geo_.quantum > 0) {
+        if (shared_heads_ && geo_.quantum > 0) {
             /* A real fork can fall inside the tools (e.g. the list was widened).
              * Prefer it to a speculative split at the end of the system section. */
             head -= head % geo_.quantum;
@@ -3384,7 +3390,7 @@ int32_t Scheduler::reserve_ds41_prefill(int64_t budget) {
         if (r.n_computed >= (int64_t)r.prompt.size() && left <= 1) continue;  /* decoding */
         /* A shared-head split only constrains chunks up to the saved head. */
         if (left < budget + margin || r.n_cached || !r.output.empty() ||
-            r.checkpoint_at > (ds41_shared_heads_ ? r.n_computed : 0) ||
+            r.checkpoint_at > (shared_heads_ ? r.n_computed : 0) ||
             kv_->has_runtime_window(r.id)) return -1;
         if (left < shortest) { shortest = left; slot = i; }
     }
@@ -3660,7 +3666,7 @@ const RadBatch* Scheduler::step(int* status) {
                 r.n_cached || end < 8192 || left <= 0 || r.n_computed <= 0 ||
                 r.n_computed % geo_.quantum || end != (int64_t)r.prompt.size() ||
                 r.media || r.embed || r.score || r.token_scores || r.parcel_out ||
-                !r.output.empty() || r.checkpoint_at > (ds41_shared_heads_ ? r.n_computed : 0) ||
+                !r.output.empty() || r.checkpoint_at > (shared_heads_ ? r.n_computed : 0) ||
                 kv_->has_runtime_window(r.id)) {
                 candidate = -1;
                 break;

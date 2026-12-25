@@ -934,6 +934,28 @@ TEST(ds41_tools_checkpoint_obeys_resume_policy_and_prefers_a_deeper_fork) {
     }
 }
 
+TEST(shared_checkpoint_hints_apply_across_architectures_only_on_opt_in) {
+    for (bool enabled : {false, true}) {
+        PrefixTestEnv generic("RADIANCE_SHARED_HEADS", enabled);
+        PrefixTestEnv legacy("RADIANCE_DS41_SHARED_HEADS", true);
+        server::Sink sink;
+        sink.shared_head = 2631;
+        TailFixture f;
+        f.prog.meta.arch_id = "qwen4exp_fp8";
+        f.cfg.prefill_tail_64 = false;
+        REQUIRE_EQ(f.start(), RAD_OK);
+        auto r = f.request(8000, 1);
+        r->history_end = 7992;
+        r->sink = &sink;
+        const uint64_t id = f.add(std::move(r));
+        REQUIRE(id);
+        REQUIRE(f.sch.step() != nullptr);
+        CHECK_EQ(f.sch.find(id)->checkpoint_at, enabled ? 2624 : 0);
+        f.commit_plain();
+        for (int i = 0; i < 10 && f.sch.step(); ++i) f.commit_plain();
+    }
+}
+
 TEST(prefix_trace_compares_only_previous_admitted_prompt_of_same_run) {
     for (bool enabled : {false, true}) {
         PrefixTestEnv env("RADIANCE_PREFIX_TRACE", enabled);

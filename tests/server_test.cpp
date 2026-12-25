@@ -6522,6 +6522,41 @@ TEST(chat_prefix_hints_are_private_opt_in_and_use_rendered_token_positions) {
     }
 }
 
+TEST(shared_checkpoint_chatml_hints_skip_the_system_role_and_honor_bos) {
+    struct ChatML : FakeTokenizer {
+        int32_t find(std::string_view s) const override {
+            return s == "<|im_start|>" ? '<' : -1;
+        }
+        std::vector<int32_t> encode(const std::string& s, bool bos, bool special) const override {
+            // FakeTemplate represents each role as <role>.
+            return FakeTokenizer::encode(s == "<|im_start|>user\n" ? "<user>" : s, bos, special);
+        }
+    } tok;
+    struct Capture : FakeScheduler {
+        int32_t pos = -1;
+        uint64_t submit(Request&& r) override {
+            pos = static_cast<const Sink*>(r.sink)->shared_head;
+            return FakeScheduler::submit(std::move(r));
+        }
+    } sched;
+    tok.add_bos = true;
+    const char* key = "RADIANCE_SHARED_HEADS";
+    const char* old = std::getenv(key);
+    const std::string saved = old ? old : "";
+    setenv(key, "1", 1);
+    Fixture f(Fixture::Tweak{[&](ServerOptions&, Deps& deps) {
+        deps.tok = &tok;
+        deps.sched = &sched;
+    }});
+    if (old) setenv(key, saved.c_str(), 1);
+    else unsetenv(key);
+    auto answer = chat_post(f, R"({"messages":[{"role":"system","content":"abc"},{"role":"user","content":"hi"}]})");
+    CHECK_EQ(answer.status, 200);
+    CHECK_EQ(sched.pos, 12);   // BOS + <system>abc
+    sched.join_all();
+    sched.check_reaped();
+}
+
 /* A chat prompt names where its rendered history ends (Request::history_end): before the
  * template's generation prompt, the point the next turn of the conversation parts from it. The
  * BOS in front counts; a prompt whose render has no generation prompt (a continued assistant

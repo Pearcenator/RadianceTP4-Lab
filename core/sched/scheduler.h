@@ -834,7 +834,7 @@ private:
     /* Minimum reusable rows past the last interval (or prompt start) to justify a
      * nearest-resume tail cut. Zero leaves the ordinary interval policy in charge. */
     int64_t       ds41_tail_min_ = 0;
-    bool          ds41_shared_heads_ = false;
+    bool          shared_heads_ = false;
 
     /* Diagnostic only. No raw prompts, no cache lookups by run ID and no allocation
      * during admission. One digest per 16 tokens, at most 4 MiB per scheduler. */

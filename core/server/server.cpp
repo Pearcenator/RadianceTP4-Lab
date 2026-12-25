@@ -39,9 +39,25 @@ Server::Server(const Deps& d, const ServerOptions& o)
     if (!opt_.kv_cache_dtype.empty())
         metrics_.set_cache_config(opt_.kv_cache_dtype, opt_.kv_block_size, opt_.prefix_cache,
                                   opt_.prefix_cache_mib);
-    if (const char* v = std::getenv("RADIANCE_DS41_SHARED_HEADS");
-        deps_.tok && v && std::string_view(v) == "1")
-        ds41_user_token_ = deps_.tok->find("<｜User｜>");
+    const char* shared = std::getenv("RADIANCE_SHARED_HEADS");
+    const char* legacy = std::getenv("RADIANCE_DS41_SHARED_HEADS");
+    if (deps_.tok && (shared ? std::string_view(shared) == "1"
+                            : legacy && std::string_view(legacy) == "1")) {
+        const auto ds = deps_.tok->find("<｜User｜>");
+        if (ds >= 0) user_markers_.push_back({ds});
+        if (shared) {
+            const auto inst = deps_.tok->find("[INST]");
+            if (inst >= 0) user_markers_.push_back({inst});
+            /* Match the whole ChatML role. im_start alone would select the
+             * system message. Require a real control ID at the beginning. */
+            const auto im = deps_.tok->find("<|im_start|>");
+            if (im >= 0) {
+                auto user = deps_.tok->encode("<|im_start|>user\n", false, true);
+                if (user.size() > 1 && user.front() == im)
+                    user_markers_.push_back(std::move(user));
+            }
+        }
+    }
     if (const char* v = std::getenv("RADIANCE_PREFIX_TRACE"))
         trace_prefix_ = std::string_view(v) == "1";
     if (const char* v = std::getenv("RADIANCE_PREFIX_TRACE_HEADER"); trace_prefix_ && v && *v)
@@ -707,13 +723,16 @@ int Server::submit_all(const OaiRequest& r, std::vector<Generation>* gens, ApiEr
             g.sink = std::make_shared<Sink>();
             if (r.endpoint == Endpoint::Chat && n_choices == 1 && !r.prompts[p].media) {
                 g.sink->prefix_trace = r.prefix_trace;
-                /* DeepSeek 4.1 renders the tools in the leading system section. Use
-                 * the actual control token after tokenization, including any BOS.
-                 * Unknown templates and media have no hint. The scheduler gates
-                 * whether this is worth a split and never trusts it as a hit. */
-                if (ds41_user_token_ >= 0) {
+                /* An optional split hint only. Use positions in the actual token
+                 * stream, including BOS. Unrecognized templates can still learn
+                 * a fork from the second request through CacheHit::branch_at. */
+                if (!user_markers_.empty()) {
                     const auto& ids = r.prompts[p].tokens;
-                    const auto first = std::find(ids.begin(), ids.end(), ds41_user_token_);
+                    auto first = ids.end();
+                    for (const auto& marker : user_markers_) {
+                        auto hit = std::search(ids.begin(), first, marker.begin(), marker.end());
+                        if (hit != first) first = hit;
+                    }
                     if (first != ids.end())
                         g.sink->shared_head = (int32_t)(first - ids.begin());
                 }
