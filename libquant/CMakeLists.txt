@@ -28,7 +28,7 @@ if(RAD_HIP_FOUND)
 endif()
 
 rad_add_plugin(libquant quantizers SOURCES ${LQ_SRC} HIP_SOURCES ${LQ_HIP_SRC}
-               INCLUDES ${CMAKE_CURRENT_SOURCE_DIR})
+               INCLUDES ${CMAKE_CURRENT_SOURCE_DIR} ${CMAKE_CURRENT_SOURCE_DIR}/../kernelcommon)
 if(LQ_HIP_SRC)
   target_compile_definitions(libquant PRIVATE LQ_CARD=1)
 endif()

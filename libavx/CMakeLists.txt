@@ -139,9 +139,10 @@ endif()
 # ============================ the plugin ============================
 # Baseline sources. avx_ngram.cpp is also here because it holds the embedding gather's row cache
 # and reader thread, which must exist once per process, not once per level.
-set(AVX_BASELINE_SRC avx_dispatch.cpp avx_registry.cpp avx_ngram.cpp ${AVX_GGML_SRC})
+set(AVX_BASELINE_SRC avx_dispatch.cpp avx_registry.cpp avx_ngram.cpp avx_eblock.cpp ${AVX_GGML_SRC})
 
-rad_add_plugin(libavx kernels SOURCES ${AVX_BASELINE_SRC} INCLUDES ${CMAKE_CURRENT_SOURCE_DIR})
+rad_add_plugin(libavx kernels SOURCES ${AVX_BASELINE_SRC}
+               INCLUDES ${CMAKE_CURRENT_SOURCE_DIR} ${CMAKE_CURRENT_SOURCE_DIR}/../kernelcommon)
 
 if(AVX_GGML_SRC)
   target_compile_definitions(libavx PRIVATE AVX_HAVE_GGML=1)

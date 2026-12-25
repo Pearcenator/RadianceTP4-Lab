@@ -103,5 +103,6 @@ const RadQuantizerInfo& autoround_info();
 const RadQuantizerInfo& paroquant_info();
 const RadQuantizerInfo& m2xfp_info();
 const RadQuantizerInfo& bf16x12_info();
+const RadQuantizerInfo& eblock_info();
 
 }  /* namespace lq */

@@ -16,6 +16,7 @@
  * against a fixed L2 byte target (avx_gemm.cpp), with no occupancy interaction to search over.
  */
 #include "avx_isa.h"
+#include "avx_eblock.h"
 #include "rad_op_schemas.h"
 #include "avx_planes.h"
 #include "avx_rows.h"
@@ -882,6 +883,15 @@ ROWL("avx_embed_lookup", "embed_lookup", "vocab", "embedding gather",
   /* init, fini, launch, scratch, layout, relayout, opd_shape, unrelayout, replaces */
   avx_init_ngram, avx_fini_ngram, L(embed_lookup_q), nullptr, avx_layout_ngram, nullptr, nullptr, nullptr,
   nullptr },
+{ "avx_embed_lookup_eblock", EMBED_EBLOCK_OP, "vocab",
+  "lossless block-packed BF16 host lookup (ktq_eblock), read in place, every block checked",
+  "n_embd a multiple of 16 in 48..1024; negative id writes zero row, id >= n_vocab fails",
+  "i32/i64 tokens, u11 codes, u8 header, u8 exc, bf16/f32 x, optional i32 ahead",
+  RAD_DOMAIN_HOST, 50,
+  nullptr, 0, nullptr, 0, nullptr,
+  /* init, fini, launch, scratch, layout, relayout, opd_shape, unrelayout, replaces */
+  embed_eblock_init, embed_eblock_fini, embed_eblock_host_launch, nullptr, embed_eblock_layout,
+  nullptr, embed_eblock_shape, nullptr, nullptr },
 ROWL("avx_logits_gemm", "logits_gemm", "vocab", "the lm_head projection",
      DT_FLOAT ", or a head of E4M3 / int8 codes with a scale plane, joined", L(logits_gemm),
      host_layout_head),
@@ -1015,10 +1025,11 @@ static const RadKernelSchemaSubset& plugin_schemas(void) {
     return sub;
 }
 extern "C" int rad_kernel_schema_count(void) {
-    return plugin_schemas().count;
+    return plugin_schemas().count + 1;
 }
 extern "C" const RadOpSchema* rad_kernel_schema_at(int i) {
     const RadKernelSchemaSubset& sub = plugin_schemas();
+    if (i == sub.count) return embed_eblock_schema();
     if (i < 0 || i >= sub.count) return nullptr;
     return sub.items[i];
 }

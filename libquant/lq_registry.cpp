@@ -383,6 +383,7 @@ const std::vector<const RadQuantizerInfo*>& table() {
         v.push_back(&ggml_quantizer);
         v.push_back(&m2xfp_info());
         v.push_back(&bf16x12_info());
+        v.push_back(&eblock_info());
         return v;
     }();
     return t;
