@@ -529,13 +529,7 @@ __global__ __launch_bounds__(512) void ar_wres_write_read_i8g_4rank_kernel(
 
 static bool fill_peers4(const long* peer_scratch, const long* peer_flags, int rank,
                         R4DArWidePeers<int4, 3>& peers) {
-    for (int i = 0; i < 3; ++i) {
-        if (!peer_scratch[i] || !peer_flags[i]) return false;
-        peers.scratch[i] = reinterpret_cast<int4*>(peer_scratch[i]);
-        peers.flags[i] = reinterpret_cast<unsigned int*>(peer_flags[i]);
-        peers.rank[i] = (i < rank) ? i : i + 1;
-    }
-    return true;
+    return r4d_ar_fill_peers_staggered<4>(peer_scratch, peer_flags, rank, peers);
 }
 
 }  // namespace

@@ -7323,6 +7323,7 @@ extern "C" int rad_kernel_chain(int i) {
         /* the decode tail: the embedding, the sampled rows' gather, the lm_head's WMMA pass (the
          * matvec below three rows stays plain) and the soft-cap */
         "embed_lookup_bf16", "gather_rows_bf16", "logits_gemm_i8", "logits_gemm_i8h",
+        "logits_gemm_iqr",
         "logit_softcap_bf16", "logit_softcap_f32",
         /* the vocab-parallel sampler's candidate chain (temperature, top-k, the gathered sets'
          * merge, the pick) and its all-gather, and DFlash2's draft head, row top-k, merge and
@@ -7337,7 +7338,7 @@ extern "C" int rad_kernel_chain(int i) {
          * quantisers (the gated one for E4M3 codes too, which the w4 experts read) */
         "hc_write_bf16", "hc_read_bf16", "hc_write_read_bf16",
         "hc_read_e4m3", "hc_write_read_e4m3", "router_gemm_topk_scatter_bf16", "moe_gemm_iqr", "moe_gemm_iqr_mod4",
-        "gemm_iqr_nt_m64", "gemm_iqr_gated", "gemm_i8a8_gated", "gated_had_quant_i8g", "gate_had_quant_i8g", "gated_quant_fp8_g32",
+        "gemm_iqr_nt_m64", "gemm_iqr_gated", "gemm_iq8r_gated", "gated_had_quant_i8g", "gate_had_quant_i8g", "gated_quant_fp8_g32",
         "swiglu_clamped_quant_fp8", "swiglu_clamped_quant_fp8_g32",
         "swiglu_clamped_had_quant_i8g", "swiglu_clamped_had_quant_iq8r",
                 "gdn_conv_recurrent_update_k128_v128_bf16", "gdn_conv_recurrent_update_had_k128_v128_bf16",
@@ -7431,6 +7432,7 @@ extern "C" int rad_kernel_chain(int i) {
         "attn_window_h128_gqa16_bf16kv", "attn_window_h128_gqa16_i8kv",
         "attn_decode_h128_gqa16_bf16kv", "attn_decode_h128_gqa16_i8",
         /* ...and the sliding layers' decode and verify at the same geometry (Muse Glimmer) */
+        "attn_decode_h128_gqa8w_bf16kv", "attn_decode_h128_gqa8w_i8",
         "attn_decode_h128_gqa16w_bf16kv", "attn_decode_h128_gqa16w_i8",
         "attn_qrow_h128_gqa1_bf16kv", "attn_qrow_h128_gqa1_i8kv",
         /* the routed experts' rows summed back to token order, where that is one launch. The gated

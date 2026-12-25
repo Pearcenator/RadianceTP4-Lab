@@ -122,12 +122,11 @@ __device__ __forceinline__ T* uniform(T* p) {
  * less 126 times the lane's activation sum, so read as an f32 it is 12582912 plus the lane's sum
  * and one fma folds it; 12582912 times the factors leaves at the end. Returns lane l's share: row
  * m's sum over the wave of tile row red16_row(l), in v[m]. */
-constexpr uint32_t kDotRows = 2;
-template <class F, uint32_t KW, uint32_t NR>
+template <class F, uint32_t KW, uint32_t DR, uint32_t NR>
 __device__ __forceinline__ void dot_run(const Ctx& c, uint32_t rt, uint32_t kph, uint32_t lane,
-                                        const int8_t* const (&xrow)[kDotRows],
-                                        const float* const (&xsr)[kDotRows], uint32_t ash,
-                                        float (&v)[kDotRows]) {
+                                        const int8_t* const (&xrow)[DR],
+                                        const float* const (&xsr)[DR], uint32_t ash,
+                                        float (&v)[DR]) {
     using D = Dec<F>;
     constexpr Form ff{ F::KIND, F::B, F::LV, F::L, F::LRB, F::SC, 0 };
     const r4d_iqr_gu32 ab = (r4d_iqr_gu32)(c.W + aux_off(ff, c.N, (int64_t)c.nkb * 128));
@@ -175,7 +174,7 @@ __device__ __forceinline__ void dot_run(const Ctx& c, uint32_t rt, uint32_t kph,
 #pragma unroll
             for (uint32_t m = 0; m < NR; ++m) v[m] = red16(acc1[m], lane);
 #pragma unroll
-            for (uint32_t m = NR; m < kDotRows; ++m) v[m] = 0.0f;
+            for (uint32_t m = NR; m < DR; ++m) v[m] = 0.0f;
             return;
         }
     }
@@ -262,7 +261,7 @@ __device__ __forceinline__ void dot_run(const Ctx& c, uint32_t rt, uint32_t kph,
         v[m] = red16(acc[m], lane);
     }
 #pragma unroll
-    for (uint32_t m = NR; m < kDotRows; ++m) v[m] = 0.0f;
+    for (uint32_t m = NR; m < DR; ++m) v[m] = 0.0f;
 }
 
 /* One wave of a decode block finds run `jrun` inside [r0, rN) over `NPT` consecutive experts
@@ -440,12 +439,13 @@ __device__ __forceinline__ void moe_iqr_body(R4D_MOEIQR_PARAMS, uint32_t bx, uin
      * Token tile j is the run's rows 16 j .. 16 j + 15, and a lane's token in it is its fragment
      * column's sorted row, the run's last row past the run (those columns are not stored).
      * gate_up gathers the token's row, down reads the sorted row. */
+    constexpr uint32_t kDR = (F::B <= 3 ? 4u : 2u);
     const bool allow_dot = (mode & 64u) != 0u;
-    const bool dot = (!MAP || allow_dot) && nrows <= kDotRows;
+    const bool dot = (!MAP || allow_dot) && nrows <= kDR;
     const uint32_t col = frag_c(lane);
-    const int8_t* drow[kDotRows];
-    const float* dsr[kDotRows];
-    bool dok[kDotRows];
+    const int8_t* drow[kDR];
+    const float* dsr[kDR];
+    bool dok[kDR];
     /* Past four token tiles a block the rows' token indices fit in one 32-bit VGPR per tile
      * instead of two separate byte/scale offsets (`-NT` VGPRs), keeping NT=8/10 spill-free. */
     constexpr bool XO = NT > 4u;
@@ -456,7 +456,7 @@ __device__ __forceinline__ void moe_iqr_body(R4D_MOEIQR_PARAMS, uint32_t bx, uin
     const uint32_t fk0 = frag_k0(lane);
     if (dot) {
 #pragma unroll
-        for (uint32_t m = 0; m < kDotRows; ++m) {
+        for (uint32_t m = 0; m < kDR; ++m) {
             const uint32_t sr = rs + (m < nrows ? m : nrows - 1u);
             const int32_t fr = a_sorted ? 0 : (int32_t)__builtin_amdgcn_readfirstlane((uint32_t)sorted[sr]);
             const uint32_t tk = a_sorted ? sr : (fr < 0 ? 0u : slot_token((uint32_t)fr, inv_k));
@@ -492,13 +492,13 @@ __device__ __forceinline__ void moe_iqr_body(R4D_MOEIQR_PARAMS, uint32_t bx, uin
      * partials do not meet); a leftover row is its one-row form. The cross-wave sum is the dot
      * path's: each wave's red16, then wave 0 adds those partials in wave order. */
     if constexpr (PAIRS) {
-        for (uint32_t base = 0; base < nrows; base += kDotRows) {
-            const uint32_t nr = nrows - base > kDotRows ? kDotRows : nrows - base;
-            const int8_t* prow[kDotRows];
-            const float* psr[kDotRows];
-            bool pok[kDotRows];
+        for (uint32_t base = 0; base < nrows; base += kDR) {
+            const uint32_t nr = nrows - base > kDR ? kDR : nrows - base;
+            const int8_t* prow[kDR];
+            const float* psr[kDR];
+            bool pok[kDR];
 #pragma unroll
-            for (uint32_t m = 0; m < kDotRows; ++m) {
+            for (uint32_t m = 0; m < kDR; ++m) {
                 const uint32_t sr = rs + base + (m < nr ? m : 0u);
                 const int32_t fr = (int32_t)__builtin_amdgcn_readfirstlane((uint32_t)sorted[sr]);
                 const uint32_t tk = a_sorted ? sr : (fr < 0 ? 0u : slot_token((uint32_t)fr, inv_k));
@@ -506,14 +506,60 @@ __device__ __forceinline__ void moe_iqr_body(R4D_MOEIQR_PARAMS, uint32_t bx, uin
                 prow[m] = X + (size_t)tk * x_ld;
                 psr[m] = XS + (size_t)tk * xs_ld;
             }
-            float v[kDotRows];
+            float v[kDR];
 #pragma unroll
-            for (uint32_t m = 0; m < kDotRows; ++m) v[m] = 0.0f;
+            for (uint32_t m = 0; m < kDR; ++m) v[m] = 0.0f;
             if (!pad) {
-                if (nr == 1u) dot_run<F, KW, 1u>(c, rt, kph, lane, prow, psr, ash, v);
-                else          dot_run<F, KW, 2u>(c, rt, kph, lane, prow, psr, ash, v);
+                if (nr == 1u)      dot_run<F, KW, kDR, 1u>(c, rt, kph, lane, prow, psr, ash, v);
+                else if (nr == 2u) dot_run<F, KW, kDR, 2u>(c, rt, kph, lane, prow, psr, ash, v);
+                else if constexpr (kDR > 2u) {
+                    if (nr == 3u)  dot_run<F, KW, kDR, 3u>(c, rt, kph, lane, prow, psr, ash, v);
+                    else           dot_run<F, KW, kDR, 4u>(c, rt, kph, lane, prow, psr, ash, v);
+                }
             }
-            float o = r4d_pick(lane < 16u, v[0], v[1]);
+#pragma unroll
+            for (uint32_t pb = 0u; pb < kDR; pb += 2u) {
+                if (pb >= nr) break;
+                float o = r4d_pick(lane < 16u, v[pb], v[pb + 1u]);
+                if constexpr (KW > 1u) {
+                    red(wave)[lane] = o;
+                    __syncthreads();
+                    if (kph == 0u) {
+                        o = 0.0f;
+#pragma unroll
+                        for (uint32_t w = 0; w < KW; ++w) o += red(rtb * KW + w)[lane];
+                    }
+                    __syncthreads();
+                }
+                if (KW == 1u || kph == 0u) {
+                    const uint32_t m = pb + (lane >> 4), q = red16_row(lane);
+                    if (m < nr)
+                        Y[(size_t)(rs + base + m) * y_ld + part * fy + tin * 16u + q] =
+                            f32_to_bf16(!pad && pok[m] ? o * row_scale<F>(c, row0 + q) : 0.0f);
+                }
+            }
+        }
+        return;
+    }
+
+    /* ---- a run of up to kDR rows: the dot path, no tile. */
+    if (dot) {
+        float v[kDR];
+#pragma unroll
+        for (uint32_t m = 0; m < kDR; ++m) v[m] = 0.0f;
+        if (!pad) {
+            if (nrows == 1u)      dot_run<F, KW, kDR, 1u>(c, rt, kph, lane, drow, dsr, ash, v);
+            else if (nrows == 2u) dot_run<F, KW, kDR, 2u>(c, rt, kph, lane, drow, dsr, ash, v);
+            else if constexpr (kDR > 2u) {
+                if (nrows == 3u)  dot_run<F, KW, kDR, 3u>(c, rt, kph, lane, drow, dsr, ash, v);
+                else              dot_run<F, KW, kDR, 4u>(c, rt, kph, lane, drow, dsr, ash, v);
+            }
+        }
+        /* Lanes 0-15 hold row pb's sums and 16-31 hold row pb+1's. */
+#pragma unroll
+        for (uint32_t pb = 0u; pb < kDR; pb += 2u) {
+            if (pb >= nrows) break;
+            float o = r4d_pick(lane < 16u, v[pb], v[pb + 1u]);
             if constexpr (KW > 1u) {
                 red(wave)[lane] = o;
                 __syncthreads();
@@ -522,41 +568,15 @@ __device__ __forceinline__ void moe_iqr_body(R4D_MOEIQR_PARAMS, uint32_t bx, uin
 #pragma unroll
                     for (uint32_t w = 0; w < KW; ++w) o += red(rtb * KW + w)[lane];
                 }
-                __syncthreads();
+                if (pb + 2u < nrows) __syncthreads();
             }
             if (KW == 1u || kph == 0u) {
-                const uint32_t m = lane >> 4, q = red16_row(lane);
-                if (m < nr)
-                    Y[(size_t)(rs + base + m) * y_ld + part * fy + tin * 16u + q] =
-                        f32_to_bf16(!pad && pok[m] ? o * row_scale<F>(c, row0 + q) : 0.0f);
+                const uint32_t m = pb + (lane >> 4), q = red16_row(lane);
+                if (m < nrows)
+                    Y[(size_t)(rs + m) * y_ld + part * fy + tin * 16u + q] =
+                        f32_to_bf16(!pad && dok[m] ? o * row_scale<F>(c, row0 + q) : 0.0f);
             }
         }
-        return;
-    }
-
-    /* ---- a run of one or two rows: the dot path, no tile. */
-    if (dot) {
-        float v[kDotRows];
-#pragma unroll
-        for (uint32_t m = 0; m < kDotRows; ++m) v[m] = 0.0f;
-        if (!pad) {
-            if (nrows == 1u) dot_run<F, KW, 1u>(c, rt, kph, lane, drow, dsr, ash, v);
-            else             dot_run<F, KW, 2u>(c, rt, kph, lane, drow, dsr, ash, v);
-        }
-        /* Lanes 0-15 hold row 0's sums and 16-31 the same; the upper half takes row 1's. */
-        float o = r4d_pick(lane < 16u, v[0], v[1]);
-        if constexpr (KW > 1u) {
-            red(wave)[lane] = o;
-            __syncthreads();
-            if (kph != 0u) return;
-            o = 0.0f;
-#pragma unroll
-            for (uint32_t w = 0; w < KW; ++w) o += red(rtb * KW + w)[lane];
-        }
-        const uint32_t m = lane >> 4, q = red16_row(lane);
-        if (m < nrows)
-            Y[(size_t)(rs + m) * y_ld + part * fy + tin * 16u + q] =
-                f32_to_bf16(!pad && dok[m] ? o * row_scale<F>(c, row0 + q) : 0.0f);
         return;
     }
 
@@ -1165,7 +1185,8 @@ int moe_iqr_launch(const RadArgs* a, RadStream stream, int ncls) {
                                                  (uint32_t)dcap, g.map, skip_tail, g.chain);
             if (rc != RAD_OK) return rc;
             g.dec_map = true;
-            g.gx = (uint32_t)dcap;
+            const long long dmax = skip_tail ? T : (T + (T + kRows - 1) / kRows);
+            g.gx = (uint32_t)std::min<long long>(dcap, dmax);
             g.mode |= 64u;
         } else {
             g.map = nullptr;
@@ -1195,7 +1216,7 @@ int moe_iqr_launch(const RadArgs* a, RadStream stream, int ncls) {
         const long long capp = split_on ? pack_cap_split(T, n_expert) : pack_cap(T, n_expert);
         static const bool u1_pack10 = []() {
             const char* e = getenv("RADIANCE_DS41_U1_PACK10");
-            return e && e[0] == '1';
+            return !e || e[0] != '0';
         }();
         const bool low = low_pack_form(fm.bits, fm.L);
         const bool low_ok = u1_pack10

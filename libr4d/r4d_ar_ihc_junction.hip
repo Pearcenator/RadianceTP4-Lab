@@ -326,12 +326,7 @@ extern "C" int r4d_ar_ihc_junction_4rank(long peer_scratch0, long peer_scratch1,
     const int M = (int)j.M;
     ArijPeers peers;
     std::memset(&peers, 0, sizeof peers);
-    for (int i = 0; i < NPEERS; ++i) {
-        if (!ps[i] || !pf[i]) return -1;
-        peers.scratch[i] = (int4*)ps[i];
-        peers.flags[i] = (unsigned int*)pf[i];
-        peers.rank[i] = i < rank ? i : i + 1;
-    }
+    if (!r4d_ar_fill_peers_staggered<WS>(ps, pf, rank, peers)) return -1;
     int nb = nblocks < 1 ? 1 : nblocks;
     if (nb > M) nb = M;
     if (nb > R4D_AR_WIDE_MAX_BLOCKS) nb = R4D_AR_WIDE_MAX_BLOCKS;

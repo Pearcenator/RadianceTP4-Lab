@@ -5903,12 +5903,7 @@ extern "C" int r4d_ar_rmsnorm_had_quant_i8g_4rank(
     if (!s_ld) s_ld = nkb;
 
     R4DArWidePeers<int4, NPEERS> peers{};
-    for (int i = 0; i < NPEERS; ++i) {
-        if (!ps[i] || !pf[i]) return -1;
-        peers.scratch[i] = (int4*)ps[i];
-        peers.flags[i] = (unsigned int*)pf[i];
-        peers.rank[i] = i < rank ? i : i + 1;
-    }
+    if (!r4d_ar_fill_peers_staggered<WS>(ps, pf, rank, peers)) return -1;
     int nb = nblocks < 1 ? 1 : nblocks;
     if (nb > M) nb = M;
     if (nb > R4D_AR_WIDE_MAX_BLOCKS) nb = R4D_AR_WIDE_MAX_BLOCKS;
@@ -6067,12 +6062,7 @@ extern "C" int r4d_ar_rmsnorm_post_had_quant_i8g_4rank(
     if (!s_ld) s_ld = nkb;
 
     R4DArWidePeers<int4, NPEERS> peers{};
-    for (int i = 0; i < NPEERS; ++i) {
-        if (!ps[i] || !pf[i]) return -1;
-        peers.scratch[i] = (int4*)ps[i];
-        peers.flags[i] = (unsigned int*)pf[i];
-        peers.rank[i] = i < rank ? i : i + 1;
-    }
+    if (!r4d_ar_fill_peers_staggered<WS>(ps, pf, rank, peers)) return -1;
     int nb = nblocks < 1 ? 1 : nblocks;
     if (nb > M) nb = M;
     if (nb > R4D_AR_WIDE_MAX_BLOCKS) nb = R4D_AR_WIDE_MAX_BLOCKS;

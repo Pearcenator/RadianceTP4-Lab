@@ -1342,6 +1342,7 @@ void gemm_i8_kpar_pack_kernel(R4D_I8KPAR_PARAMS) {
 template <uint32_t KW, uint32_t NT, bool SINGLE = false, class CH = R4dUnchained, uint32_t SB = kBlock>
 __global__ __launch_bounds__(KW * kWave) R4D_WAVES(kpar2_waves(KW, NT, SB))
 void gemm_i8_kpar2_kernel(R4D_I8KPAR_PARAMS) {
+    static_assert(KW >= 4u, "gemm_i8_kpar2_kernel requires KW >= 4u for 2-tile reduction");
     const uint32_t bx = blockIdx.x;
     if constexpr (!CH::on) {
         if (bx >= (rows >> 5)) return;
@@ -2645,36 +2646,46 @@ static int gemm_i8a8_nt_m16_emit(long a, long ascale, long wq, long ws, long c,
         const uint32_t ngrp = (uint32_t)(K / grp);
         const uint32_t knt = ((uint32_t)M + 15u) / 16u;
         const uint32_t nblk = (uint32_t)N / 16u;
-        if (!wide && knt <= 2u && N >= 2048 && (N % 512) == 0 && ngrp >= 8u &&
-            ((N > 2048 && ngrp >= 12u && (ngrp % 12u) == 0u) || (ngrp % 8u) == 0u)) {
+        if (knt <= 2u && N >= 2048 && (N % 512) == 0 &&
+            (wide ? (ngrp >= 4u)
+                  : (ngrp >= 8u &&
+                     ((N > 2048 && ngrp >= 12u && (ngrp % 12u) == 0u) || (ngrp % 8u) == 0u)))) {
             /* Wide decode shapes (N >= 2048, multiple of 32 WGPs at 32 rows/block, M <= 32): pair
              * two 16-row weight tiles per wave (halving activation L1/L2 traffic). Keep KW=12 on
-             * N > 2048 so N == 2048 stays on KW=8 matching gemm_i8a8_gated in r4d_selftest. */
+             * !wide N > 2048 so N == 2048 stays on KW=8 matching gemm_i8a8_gated in r4d_selftest.
+             * For wide (SB=256), dispatch KW in {4, 6, 8} (always >= 4u for reduction safety). */
             const uint32_t nblk2 = (uint32_t)N / 32u;
-#define R4D_I8K2_C(kw_, nt_, sg_, ch_, gr_)                                                    \
-            emit_rc = R4D_EMIT(stream, (gemm_i8_kpar2_kernel<kw_, nt_, sg_, ch_>),             \
+#define R4D_I8K2_C(kw_, nt_, sg_, ch_, sb_, gr_)                                               \
+            emit_rc = R4D_EMIT(stream, (gemm_i8_kpar2_kernel<kw_, nt_, sg_, ch_, sb_>),        \
                                gr_, dim3((kw_) * kWave), 0,                                    \
                                (const uint8_t*)wq, (const uint16_t*)ws,                        \
                                (const int8_t*)a, (const float*)ascale, (uint16_t*)c,           \
                                (uint32_t)N, (uint32_t)K, (uint32_t)M,                          \
                                (uint32_t)a_ld, (uint32_t)sa_ld)
-#define R4D_I8K2_E(kw_, nt_, sg_) do {                                                         \
+#define R4D_I8K2_E(kw_, nt_, sg_, sb_) do {                                                    \
             if (i8_kpar_chain_ok(chain, M, nblk2, kw_))                                        \
-                R4D_I8K2_C(kw_, nt_, sg_, r4dchain, dim3(nblk2));                              \
+                R4D_I8K2_C(kw_, nt_, sg_, r4dchain, sb_, dim3(nblk2));                         \
             else                                                                               \
-                R4D_I8K2_C(kw_, nt_, sg_, R4dUnchained, dim3(r4d_cliff_rows(nblk2, 1u, kw_))); \
+                R4D_I8K2_C(kw_, nt_, sg_, R4dUnchained, sb_, dim3(r4d_cliff_rows(nblk2, 1u, kw_))); \
 } while (0)
-#define R4D_I8K2_NT(kw_, sg_)                                                                  \
-            do { if (knt == 1u)      R4D_I8K2_E(kw_, 1u, sg_);                                 \
-                 else                R4D_I8K2_E(kw_, 2u, sg_); } while (0)
-            if (N > 2048 && ngrp == 12u) {
-                R4D_I8K2_NT(12u, true);
+#define R4D_I8K2_NT(kw_, sg_, sb_)                                                             \
+            do { if (knt == 1u)      R4D_I8K2_E(kw_, 1u, sg_, sb_);                            \
+                 else                R4D_I8K2_E(kw_, 2u, sg_, sb_); } while (0)
+            if (wide) {
+                if (ngrp == 8u)                        R4D_I8K2_NT(8u, true, R4D_I8_GROUP_WIDE);
+                else if (ngrp > 8u && (ngrp % 8u) == 0u) R4D_I8K2_NT(8u, false, R4D_I8_GROUP_WIDE);
+                else if (ngrp == 6u)                   R4D_I8K2_NT(6u, true, R4D_I8_GROUP_WIDE);
+                else if (ngrp > 6u && (ngrp % 6u) == 0u) R4D_I8K2_NT(6u, false, R4D_I8_GROUP_WIDE);
+                else if (ngrp == 4u)                   R4D_I8K2_NT(4u, true, R4D_I8_GROUP_WIDE);
+                else                                   R4D_I8K2_NT(4u, false, R4D_I8_GROUP_WIDE);
+            } else if (N > 2048 && ngrp == 12u) {
+                R4D_I8K2_NT(12u, true, kBlock);
             } else if (N > 2048 && ngrp >= 12u && (ngrp % 12u) == 0u) {
-                R4D_I8K2_NT(12u, false);
+                R4D_I8K2_NT(12u, false, kBlock);
             } else if (ngrp == 8u) {
-                R4D_I8K2_NT(8u, true);
+                R4D_I8K2_NT(8u, true, kBlock);
             } else {
-                R4D_I8K2_NT(8u, false);
+                R4D_I8K2_NT(8u, false, kBlock);
             }
 #undef R4D_I8K2_NT
 #undef R4D_I8K2_E

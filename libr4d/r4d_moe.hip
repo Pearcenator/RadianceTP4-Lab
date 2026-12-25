@@ -76,10 +76,14 @@ using r4d_moegather::kGatherSlots;
 using r4d_moegather::kGatherSelfT;
 using r4d_moegather::kGatherCols;
 using r4d_moegather::gather_kernel;
+using r4d_moegather::gather_kernel3;
+using r4d_moegather::gather_kernel6;
 using r4d_moegather::gather_kernel8;
 using r4d_moegather::gather_kernel10;
 using r4d_moegather::gather_kernel16;
 using r4d_moegather::r4dchain_moe_gather;
+using r4d_moegather::r4dchain_moe_gather3;
+using r4d_moegather::r4dchain_moe_gather6;
 using r4d_moegather::r4dchain_moe_gather8;
 using r4d_moegather::r4dchain_moe_gather10;
 using r4d_moegather::r4dchain_moe_gather16;
@@ -3304,8 +3308,12 @@ __device__ __forceinline__ void gather_wide_body(
     uint32_t sh_ld, uint32_t sg_ld, int sig) {
     const uint32_t lane = threadIdx.x % kWave;
     const uint32_t wave = (uint32_t)__builtin_amdgcn_readfirstlane((int)(threadIdx.x / kWave));
-    const uint32_t t = blockIdx.x * NW + wave;
-    const uint32_t c = (blockIdx.y * kWave + lane) * kGatherWideCols;
+    const uint32_t gw = (n + kWave * kGatherWideCols - 1u) / (kWave * kGatherWideCols);
+    const uint32_t bid = __builtin_amdgcn_readfirstlane(blockIdx.x);
+    const uint32_t bx = bid / gw;
+    const uint32_t by = bid - bx * gw;
+    const uint32_t t = bx * NW + wave;
+    const uint32_t c = (by * kWave + lane) * kGatherWideCols;
     if (t >= M) return;
 
     const uint32_t k = (SLOTS == kGatherWideSlots) ? top_k : SLOTS;
@@ -4770,7 +4778,7 @@ static int moe_gather_body(const RadArgs* a, RadStream s, bool given) {
         const bool wchain = r4d_geti_or(a, "chain", 0) != 0 && given && M <= 64 && !sh;
 #define R4D_MGW(F32_, SL_, SH_, CH_)                                                               \
         R4D_EMIT(s, (gather_wide_kernel<NW, F32_, SL_, SH_, CH_>),                                 \
-                 dim3(gx, gw), dim3(NW * kWave), 0,                                                \
+                 dim3(gx * gw), dim3(NW * kWave), 0,                                               \
                  (const uint16_t*)ye->data, (const void*)ew->data, inv,                            \
                  (uint16_t*)Y->data, (uint32_t)M, (uint32_t)n, (uint32_t)top_k,                    \
                  (uint32_t)ye_ld, (uint32_t)ew_ld, (uint32_t)y_ld,                                 \
@@ -4780,12 +4788,18 @@ static int moe_gather_body(const RadArgs* a, RadStream s, bool given) {
 #define R4D_MGW_DISPATCH(F32_)                                                                     \
         (sh ? (top_k == 10 ? R4D_MGW(F32_, 10u, true, R4dUnchained)                                \
                : top_k == 8 ? R4D_MGW(F32_, 8u, true, R4dUnchained)                                \
+               : top_k == 6 ? R4D_MGW(F32_, 6u, true, R4dUnchained)                                \
+               : top_k == 3 ? R4D_MGW(F32_, 3u, true, R4dUnchained)                                \
                             : R4D_MGW(F32_, kGatherWideSlots, true, R4dUnchained))                 \
             : wchain ? (top_k == 10 ? R4D_MGW(F32_, 10u, false, r4dchain)                          \
                         : top_k == 8 ? R4D_MGW(F32_, 8u, false, r4dchain)                          \
+                        : top_k == 6 ? R4D_MGW(F32_, 6u, false, r4dchain)                          \
+                        : top_k == 3 ? R4D_MGW(F32_, 3u, false, r4dchain)                          \
                                      : R4D_MGW(F32_, kGatherWideSlots, false, r4dchain))           \
                      : (top_k == 10 ? R4D_MGW(F32_, 10u, false, R4dUnchained)                      \
                         : top_k == 8 ? R4D_MGW(F32_, 8u, false, R4dUnchained)                      \
+                        : top_k == 6 ? R4D_MGW(F32_, 6u, false, R4dUnchained)                      \
+                        : top_k == 3 ? R4D_MGW(F32_, 3u, false, R4dUnchained)                      \
                                      : R4D_MGW(F32_, kGatherWideSlots, false, R4dUnchained)))
         const int rc_gw = ew->dtype == RAD_F32 ? R4D_MGW_DISPATCH(true) : R4D_MGW_DISPATCH(false);
 #undef R4D_MGW_DISPATCH
@@ -4798,7 +4812,9 @@ static int moe_gather_body(const RadArgs* a, RadStream s, bool given) {
     const bool form16  = vec_ok && top_k == 16;
     const bool form10  = vec_ok && top_k == 10;
     const bool form_k8 = vec_ok && top_k == 8;
-    const bool form_v  = form16 || form10 || form_k8;
+    const bool form_k6 = vec_ok && top_k == 6;
+    const bool form_k3 = vec_ok && top_k == 3;
+    const bool form_v  = form16 || form10 || form_k8 || form_k6 || form_k3;
     const bool narrow  = form_v && n <= 128 * (long long)kGatherCols;
     const uint32_t nthr = narrow ? 128u : 256u;
     const unsigned gy  = form_v ? (unsigned)((n + nthr * kGatherCols - 1) / (nthr * kGatherCols))
@@ -4809,7 +4825,7 @@ static int moe_gather_body(const RadArgs* a, RadStream s, bool given) {
     const unsigned gm = r4d_cliff_rows((uint32_t)M, gy, nthr / kWave);
     int rc_g = RAD_OK;
 #define R4D_MG(NT_, ...)                                                                         \
-    R4D_EMIT(s, (__VA_ARGS__), dim3(gm, gy), dim3(NT_), 0,                                       \
+    R4D_EMIT(s, (__VA_ARGS__), dim3(gm * gy), dim3(NT_), 0,                                      \
              (const uint16_t*)ye->data, (const void*)ew->data, inv,                              \
              (uint16_t*)Y->data, (uint32_t)M, (uint32_t)n, (uint32_t)top_k,                      \
              (uint32_t)ye_ld, (uint32_t)ew_ld, (uint32_t)y_ld,                                   \
@@ -4822,21 +4838,29 @@ static int moe_gather_body(const RadArgs* a, RadStream s, bool given) {
             if (chain) {
                 if (form16)       rc_g = R4D_MG(128, r4dchain_moe_gather16<128, true>);
                 else if (form10)  rc_g = R4D_MG(128, r4dchain_moe_gather10<128, true>);
-                else              rc_g = R4D_MG(128, r4dchain_moe_gather8<128, true>);
+                else if (form_k8) rc_g = R4D_MG(128, r4dchain_moe_gather8<128, true>);
+                else if (form_k6) rc_g = R4D_MG(128, r4dchain_moe_gather6<128, true>);
+                else              rc_g = R4D_MG(128, r4dchain_moe_gather3<128, true>);
             } else {
                 if (form16)       rc_g = R4D_MG(128, gather_kernel16<128, true>);
                 else if (form10)  rc_g = R4D_MG(128, gather_kernel10<128, true>);
-                else              rc_g = R4D_MG(128, gather_kernel8<128, true>);
+                else if (form_k8) rc_g = R4D_MG(128, gather_kernel8<128, true>);
+                else if (form_k6) rc_g = R4D_MG(128, gather_kernel6<128, true>);
+                else              rc_g = R4D_MG(128, gather_kernel3<128, true>);
             }
         } else {
             if (chain) {
                 if (form16)       rc_g = R4D_MG(128, r4dchain_moe_gather16<128>);
                 else if (form10)  rc_g = R4D_MG(128, r4dchain_moe_gather10<128>);
-                else              rc_g = R4D_MG(128, r4dchain_moe_gather8<128>);
+                else if (form_k8) rc_g = R4D_MG(128, r4dchain_moe_gather8<128>);
+                else if (form_k6) rc_g = R4D_MG(128, r4dchain_moe_gather6<128>);
+                else              rc_g = R4D_MG(128, r4dchain_moe_gather3<128>);
             } else {
                 if (form16)       rc_g = R4D_MG(128, gather_kernel16<128>);
                 else if (form10)  rc_g = R4D_MG(128, gather_kernel10<128>);
-                else              rc_g = R4D_MG(128, gather_kernel8<128>);
+                else if (form_k8) rc_g = R4D_MG(128, gather_kernel8<128>);
+                else if (form_k6) rc_g = R4D_MG(128, gather_kernel6<128>);
+                else              rc_g = R4D_MG(128, gather_kernel3<128>);
             }
         }
     } else if (ew->dtype == RAD_F32) {
@@ -4844,11 +4868,15 @@ static int moe_gather_body(const RadArgs* a, RadStream s, bool given) {
             if (form16)       rc_g = R4D_MG(256, r4dchain_moe_gather16<256, true>);
             else if (form10)  rc_g = R4D_MG(256, r4dchain_moe_gather10<256, true>);
             else if (form_k8) rc_g = R4D_MG(256, r4dchain_moe_gather8<256, true>);
+            else if (form_k6) rc_g = R4D_MG(256, r4dchain_moe_gather6<256, true>);
+            else if (form_k3) rc_g = R4D_MG(256, r4dchain_moe_gather3<256, true>);
             else              rc_g = R4D_MG(256, r4dchain_moe_gather<256, true>);
         } else {
             if (form16)       rc_g = R4D_MG(256, gather_kernel16<256, true>);
             else if (form10)  rc_g = R4D_MG(256, gather_kernel10<256, true>);
             else if (form_k8) rc_g = R4D_MG(256, gather_kernel8<256, true>);
+            else if (form_k6) rc_g = R4D_MG(256, gather_kernel6<256, true>);
+            else if (form_k3) rc_g = R4D_MG(256, gather_kernel3<256, true>);
             else              rc_g = R4D_MG(256, gather_kernel<256, true>);
         }
     } else {
@@ -4856,11 +4884,15 @@ static int moe_gather_body(const RadArgs* a, RadStream s, bool given) {
             if (form16)       rc_g = R4D_MG(256, r4dchain_moe_gather16<256>);
             else if (form10)  rc_g = R4D_MG(256, r4dchain_moe_gather10<256>);
             else if (form_k8) rc_g = R4D_MG(256, r4dchain_moe_gather8<256>);
+            else if (form_k6) rc_g = R4D_MG(256, r4dchain_moe_gather6<256>);
+            else if (form_k3) rc_g = R4D_MG(256, r4dchain_moe_gather3<256>);
             else              rc_g = R4D_MG(256, r4dchain_moe_gather<256>);
         } else {
             if (form16)       rc_g = R4D_MG(256, gather_kernel16<256>);
             else if (form10)  rc_g = R4D_MG(256, gather_kernel10<256>);
             else if (form_k8) rc_g = R4D_MG(256, gather_kernel8<256>);
+            else if (form_k6) rc_g = R4D_MG(256, gather_kernel6<256>);
+            else if (form_k3) rc_g = R4D_MG(256, gather_kernel3<256>);
             else              rc_g = R4D_MG(256, gather_kernel<256>);
         }
     }
