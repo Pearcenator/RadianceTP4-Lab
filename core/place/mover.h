@@ -707,46 +707,65 @@ public:
      * either side is an exact multiple of `stride` above its own `lo`. A side with used == 0 still
      * emits an empty range [x, x) with its stride so xprefetch sizes its ring for the widest side. */
     int pool_ranges(uint64_t* lo, uint64_t* hi, uint64_t* stride, int max) const {
-        int n = 0;
-        for (int pass = 0; pass < 2; ++pass)
-            for (const ClassPools& cp : pools_) {
-                if ((cp.slab_base != nullptr) != (pass == 0) || n >= max) continue;
-                if (cp.host_arena && cp.host_arena->dev && cp.host_arena->own_bytes > 0 && cp.stride > 0) {
-                    const uint64_t base = (uint64_t)(uintptr_t)cp.host_arena->dev;
-                    if (cp.arena_side == 0) {
-                        lo[n] = base;
-                        hi[n] = base + (uint64_t)cp.host_arena->used[0];
-                    } else {
-                        hi[n] = base + (uint64_t)cp.host_arena->own_bytes;
-                        lo[n] = hi[n] - (uint64_t)cp.host_arena->used[1];
-                    }
-                    stride[n] = (uint64_t)cp.stride;
-                    ++n;
-                } else if (cp.pool_dev && cp.stride > 0 && cp.pool.size() > 0) {
-                    lo[n] = (uint64_t)(uintptr_t)cp.pool_dev;
-                    hi[n] = lo[n] + (uint64_t)cp.pool.size() * (uint64_t)cp.stride;
-                    stride[n] = (uint64_t)cp.stride;
-                    ++n;
+        struct Rec { uint64_t lo, hi, stride; bool movable; };
+        std::vector<Rec> recs;
+        recs.reserve(pools_.size());
+        for (const ClassPools& cp : pools_) {
+            const bool movable = cp.slab_base != nullptr;
+            if (cp.host_arena && cp.host_arena->dev && cp.host_arena->own_bytes > 0 && cp.stride > 0) {
+                const uint64_t base = (uint64_t)(uintptr_t)cp.host_arena->dev;
+                uint64_t rlo, rhi;
+                if (cp.arena_side == 0) {
+                    rlo = base;
+                    rhi = base + (uint64_t)cp.host_arena->used[0];
+                } else {
+                    rhi = base + (uint64_t)cp.host_arena->own_bytes;
+                    rlo = rhi - (uint64_t)cp.host_arena->used[1];
                 }
+                recs.push_back({ rlo, rhi, (uint64_t)cp.stride, movable });
+            } else if (cp.pool_dev && cp.stride > 0 && cp.pool.size() > 0) {
+                const uint64_t rlo = (uint64_t)(uintptr_t)cp.pool_dev;
+                const uint64_t rhi = rlo + (uint64_t)cp.pool.size() * (uint64_t)cp.stride;
+                recs.push_back({ rlo, rhi, (uint64_t)cp.stride, movable });
             }
+        }
+        std::stable_sort(recs.begin(), recs.end(), [](const Rec& a, const Rec& b) {
+            if (a.movable != b.movable) return a.movable > b.movable;
+            return (a.hi - a.lo) > (b.hi - b.lo);
+        });
+        const int n = std::min<int>((int)recs.size(), max);
+        for (int i = 0; i < n; ++i) {
+            lo[i] = recs[(size_t)i].lo;
+            hi[i] = recs[(size_t)i].hi;
+            stride[i] = recs[(size_t)i].stride;
+        }
         return n;
     }
     /* Full device-addressable pinned pool extents [lo, hi) for membership-only consumers (cputail).
-     * Each HostArena is emitted once covering [dev, dev + own_bytes) so moving frontiers stay inside. */
+     * Each HostArena is emitted once covering [dev, dev + own_bytes) so moving frontiers stay inside.
+     * Sorted largest-first so large routed-expert pools are never dropped behind small rank-0 RAM slabs. */
     int pool_extents(uint64_t* lo, uint64_t* hi, int max) const {
-        int n = 0;
+        struct Ext { uint64_t lo, hi; };
+        std::vector<Ext> exts;
+        exts.reserve(host_arenas().size() + pools_.size());
         for (const HostArena* har : host_arenas())
-            if (har->dev && har->own_bytes > 0 && n < max) {
-                lo[n] = (uint64_t)(uintptr_t)har->dev;
-                hi[n] = lo[n] + (uint64_t)har->own_bytes;
-                ++n;
+            if (har->dev && har->own_bytes > 0) {
+                const uint64_t rlo = (uint64_t)(uintptr_t)har->dev;
+                exts.push_back({ rlo, rlo + (uint64_t)har->own_bytes });
             }
         for (const ClassPools& cp : pools_)
-            if (!cp.host_arena && cp.pool_dev && cp.stride > 0 && cp.pool.size() > 0 && n < max) {
-                lo[n] = (uint64_t)(uintptr_t)cp.pool_dev;
-                hi[n] = lo[n] + (uint64_t)cp.pool.size() * (uint64_t)cp.stride;
-                ++n;
+            if (!cp.host_arena && cp.pool_dev && cp.stride > 0 && cp.pool.size() > 0) {
+                const uint64_t rlo = (uint64_t)(uintptr_t)cp.pool_dev;
+                exts.push_back({ rlo, rlo + (uint64_t)cp.pool.size() * (uint64_t)cp.stride });
             }
+        std::stable_sort(exts.begin(), exts.end(), [](const Ext& a, const Ext& b) {
+            return (a.hi - a.lo) > (b.hi - b.lo);
+        });
+        const int n = std::min<int>((int)exts.size(), max);
+        for (int i = 0; i < n; ++i) {
+            lo[i] = exts[(size_t)i].lo;
+            hi[i] = exts[(size_t)i].hi;
+        }
         return n;
     }
     /* Monotonic epoch bumped whenever a HostArena frontier moves (pool_ranges() changed). */
