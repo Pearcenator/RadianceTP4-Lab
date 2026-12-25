@@ -101,11 +101,14 @@ __device__ __forceinline__ void gather_body(R4D_MG_PARAMS, int32_t* s_i, float* 
                 acc = gather_mac<F32>(wj, bf16_to_f32(ye[(size_t)i * ye_ld + c]), acc);
             }
             const uint16_t g = f32_to_bf16(acc);
-            if (!sh) { y[(size_t)t * y_ld + c] = g; continue; }
-            /* The shared arm, folded with the unfused pair's two narrows: `scale_rows` reads the
-             * gather as bf16 and narrows its own product before adding. */
-            const uint16_t p = f32_to_bf16(bf16_to_f32(sh[(size_t)t * sh_ld + c]) * gate);
-            y[(size_t)t * y_ld + c] = f32_to_bf16(bf16_to_f32(p) + bf16_to_f32(g));
+            if (!sh) {
+                y[(size_t)t * y_ld + c] = g;
+            } else {
+                /* The shared arm, folded with the unfused pair's two narrows: `scale_rows` reads the
+                 * gather as bf16 and narrows its own product before adding. */
+                const uint16_t p = f32_to_bf16(bf16_to_f32(sh[(size_t)t * sh_ld + c]) * gate);
+                y[(size_t)t * y_ld + c] = f32_to_bf16(bf16_to_f32(p) + bf16_to_f32(g));
+            }
         }
     } else {
         static_assert(COLS == kGatherCols && COLS == 8, "the eight-column form is a uint4");
