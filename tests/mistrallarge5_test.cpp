@@ -1239,8 +1239,8 @@ TEST(mistrallarge5_reads_flash_schedule_and_declares_sequential_mtp) {
             auto v   = run_passes(b, mistrallarge5::step, { ver.get(), his.get(), r2.get() },
                                   rank, world);
             CHECK_PASSES(b, v);
-            /* Sequential MTP gathers hidden + r1 only (2 gather_rows, no x0 select). */
-            CHECK_EQ(count_issued(issued_ops(b, *v[1]), "gather_rows"), 2);
+            /* Sequential MTP gathers hidden + r1 (no x0 select), plus 1 SDSA op_sel_q prune. */
+            CHECK_EQ(count_issued(issued_ops(b, *v[1]), "gather_rows"), 3);
         }
 }
 

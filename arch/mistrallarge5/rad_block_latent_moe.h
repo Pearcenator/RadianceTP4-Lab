@@ -767,7 +767,7 @@ struct NemoChonkMoe {
         RAD_ARCH_TRY(lat_q.declare(b, gl, w.lat, s.latent));
         op_fc1_qfp8 = 0;
         fc1_qfp8_rows = 0;
-        if (!g.w_bf16 && fc1.i8 && fc1.i8_rot && !fc1.iqr && !fc1.op_q &&
+        if (!cfg.calib && !g.w_bf16 && fc1.i8 && fc1.i8_rot && !fc1.iqr && !fc1.op_q &&
             fc1.w_dtype == RAD_I8 &&
             (fc1.ws_dtype == RAD_BF16 || fc1.ws_dtype == RAD_U8) &&
             (fc1.w_group == RAD_SCALE_GROUP || fc1.w_group == RAD_I8_GROUP_WIDE) &&

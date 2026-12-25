@@ -1022,15 +1022,14 @@ extern "C" const RadPluginInfo* rad_plugin_info(void) { return &kInfo; }
 
 static const RadKernelSchemaSubset& plugin_schemas(void) {
     static const RadKernelSchemaSubset sub =
-        rad_build_kernel_schema_subset(kKernels, (int)(sizeof(kKernels) / sizeof(kKernels[0])) - 1);
+        rad_build_kernel_schema_subset(kKernels, (int)(sizeof(kKernels) / sizeof(kKernels[0])));
     return sub;
 }
 extern "C" int rad_kernel_schema_count(void) {
-    return plugin_schemas().count + 1;
+    return plugin_schemas().count;
 }
 extern "C" const RadOpSchema* rad_kernel_schema_at(int i) {
     const RadKernelSchemaSubset& sub = plugin_schemas();
-    if (i == sub.count) return embed_eblock_schema();
     if (i < 0 || i >= sub.count) return nullptr;
     return sub.items[i];
 }

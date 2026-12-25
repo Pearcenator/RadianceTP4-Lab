@@ -19860,7 +19860,8 @@ TEST(dflash2_fuses_i8a8h_multi_gemm_up_to_16_rows_and_falls_back) {
         RadBuilder b;
         b.encs = { { "dflash.fc.", r8 }, { "dflash.blk.", r8 } };
         RadBuildCtx ctx = spec_ctx(0, 1, 7);
-        ctx.max_seqs = 4;
+        ctx.max_seqs = 12;
+        ctx.max_tok = 96;
         REQUIRE_EQ(qwen35_fp8::declare(&b, df.meta(), &ctx), RAD_OK);
         CHECK_EQ(count_op(b, "gemm_nt_q_multi"), 2 * L);
 
@@ -19880,11 +19881,11 @@ TEST(dflash2_fuses_i8a8h_multi_gemm_up_to_16_rows_and_falls_back) {
             CHECK_EQ(count_issued(qops, "gemm_nt_q"), 2 * L + 1);  /* o, down + draft_head */
         }
 
-        /* M = 24 (three 8-row sequences): exceeds kMultiMaxM (16), falls back on both passes. */
+        /* M = 72 (nine 8-row sequences): exceeds kMultiMaxM (64), falls back on both passes. */
         {
-            const auto ver = kit(b, { 8, 8, 8 }, {});
+            const auto ver = kit(b, std::vector<int>(9, 8), {});
             const auto ctxp = context_pass(b, *ver);
-            const auto qry = query_pass(b, 3, 8, 7);
+            const auto qry = query_pass(b, 9, 8, 7);
             const auto v = run_passes(b, qwen35_fp8::step, { ver.get(), ctxp.get(), qry.get() });
             CHECK_PASSES(b, v);
             const std::vector<std::string> cops = issued_ops(b, *v[1]);
@@ -19892,8 +19893,8 @@ TEST(dflash2_fuses_i8a8h_multi_gemm_up_to_16_rows_and_falls_back) {
             CHECK_EQ(count_issued(cops, "gemm_nt_q_multi"), 0);
             CHECK_EQ(count_issued(cops, "gemm_nt_q"), 1 + 2 * L);
             CHECK_EQ(count_issued(qops, "gemm_nt_q_multi"), 0);
-            CHECK_EQ(count_issued(qops, "gemm_nt_q_gated"), L);
-            CHECK_EQ(count_issued(qops, "gemm_nt_q"), 5 * L + 1);
+            CHECK_EQ(count_issued(qops, "gemm_nt_q_gated"), 0);
+            CHECK_EQ(count_issued(qops, "gemm_nt_q"), 6 * L + 1);
         }
     }
 

@@ -34,8 +34,8 @@ MODEL_RULES: list[dict[str, object]] = [
     },
     {
         "match": r"hy4\.?1",
-        "must_map": {"off": "no_think"},
-        "accepted": {"no_think", "none", "low", "medium", "high", "xhigh", "max"},
+        "must_map": {"off": "no_think", "xhigh": "high", "max": "high"},
+        "accepted": {"no_think", "none", "minimal", "high"},
     },
     {
         "match": r"glimmer|nemochonk|mistral",
@@ -48,9 +48,14 @@ MODEL_RULES: list[dict[str, object]] = [
         "accepted": {"none", "off", "low", "medium", "high"},
     },
     {
-        "match": r"qwen[-_.]?3\.?8|qwen[-_.]?4",
+        "match": r"qwen[-_.]?3\.?8|qwen-flash-iq4",
         "must_map": {"xhigh": "xhigh"},
-        "accepted": {"none", "off", "low", "medium", "high", "xhigh"},
+        "accepted": {"none", "off", "low", "medium", "xhigh"},
+    },
+    {
+        "match": r"qwen[-_.]?4",
+        "must_map": {"xhigh": "xhigh", "max": "xhigh"},
+        "accepted": {"none", "off", "low", "high", "xhigh"},
     },
 ]
 

@@ -1,6 +1,9 @@
 #include "rad_unipc_math.h"
 #include "rad_wan_dit.h"
 #include "rad_wan_vae.h"
+#ifdef REF_HAVE_EBLOCK
+#include "ktq_eblock.h"
+#endif
 /* ref_shapes.cpp -- how big is operand i of this op at this geometry, and what may legally be in
  * it. libref's implementation of `RadKernelInfo::opd_shape` (rad_abi.h), for every op this
  * plugin registers.
@@ -2900,6 +2903,21 @@ SHAPE_FN(embed_lookup_planes) {
     return Opd().idx({ M }, vo + nv).i8({ nv, ne }).t(D, { nv, ne / G })
         .skip().t(D, { M, ne }).finish("embed_lookup_planes", operand, out);
 }
+
+#ifdef REF_HAVE_EBLOCK
+SHAPE_FN(embed_lookup_eblock) {
+    const int64_t M  = G("M"), ne = G("n_embd"), nv = G("n_vocab"), vo = G("vocab_offset");
+    if (M <= 0 || !ktq_eblock_width_ok(ne) || nv <= 0 || vo < 0) return RAD_E_UNSUPPORTED;
+    const char* dt = rad_param_gets(p, n_p, "dtype", "bf16");
+    const uint32_t D = (!dt || std::strcmp(dt, "bf16") == 0) ? RAD_BF16
+                     : std::strcmp(dt, "f32") == 0           ? RAD_F32
+                                                             : 0;
+    if (!D) return RAD_E_UNSUPPORTED;
+    return Opd().idx({ M }, vo + nv).t(RAD_U11, { nv, ne })
+        .t(RAD_U8, { 1, KTQ_EBLOCK_HEADER_BYTES }).t(RAD_U8, { 1, ne + 4 })
+        .t(D, { M, ne }).skip().finish("embed_lookup_eblock", operand, out);
+}
+#endif
 
 SHAPE_FN(logits_gemm) {
     const int64_t M  = G("M"), nv = G("n_vocab"), ne = G("n_embd");

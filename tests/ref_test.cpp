@@ -3395,7 +3395,7 @@ TEST(op_vocabulary) {
         "hc_cast_route", "hc_cast_add", "hc_token_gate_eval", "hc_token_gate_pid",
         "hc_token_gate_add", "hc_cast_tgate_add",
         "mtp_enter",
-        "mhc_mix", "mhc_collapse", "router_scored_topk", "ds41_rope_rows", "quant_roundtrip", "softmax_pool", "attn_sparse_sink", "index_score", "index_candidates", "index_topk", "entry_store", "token_map", "stream_gate_add", "embed_lookup_planes",
+        "mhc_mix", "mhc_collapse", "router_scored_topk", "ds41_rope_rows", "quant_roundtrip", "softmax_pool", "attn_sparse_sink", "index_score", "index_candidates", "index_topk", "entry_store", "token_map", "stream_gate_add", "embed_lookup_planes", "embed_lookup_eblock",
         "mhc_pre", "mhc_pre_partial", "mhc_pre_finish", "mhc_post", "mhc_contract", "mhc_head",
         "swiglu_clamped", "relu2_clamped", "router_sigmoid_topk", "router_ernie_topk", "dsa_pool", "dsa_query", "dsa_score", "mla_attn", "mla_project", "gemm_nt_f32",
         "swiglu_step", "router_sigmoid_group_topk", "mla_attn_paged",
@@ -16249,6 +16249,7 @@ std::vector<Geo> geometries() {
         G("logits_gemm", "M", 3, a.i("M", R).i("n_vocab", 20).i("n_embd", 8).s("dtype", "f32")),
         G("logits_gemm_ggml", "M", 3, a.i("M", R).i("n_vocab", 20).i("n_embd", 64).s("type", "q8_0").s("dtype", "f32")),
         G("embed_lookup_planes", "M", 3, a.i("M", R).i("n_embd", 64).i("n_vocab", 20).i("group", 32).s("dtype", "f32")),
+        G("embed_lookup_eblock", "M", 3, a.i("M", R).i("n_embd", 64).i("n_vocab", 16).s("dtype", "bf16")),
         G("embed_lookup_ggml", "M", 3, a.i("M", R).i("n_embd", 64).i("n_vocab", 20).s("type", "q8_0").s("dtype", "f32")),
         G("sample_penalties", "M", 2, a.i("M", R).i("n_vocab", 64)),
         G("sample_dry", "M", 2, a.i("M", R).i("n_vocab", 64)),
@@ -16560,7 +16561,10 @@ bool undrawable(const char* op) {
             * euler_ancestral parity cases build its operands. The exclusion is not free: it
             * leaves the op's shape and geometry checks to those same hand-built cases plus the
             * one fixed entry in geometries(). */
-           !std::strcmp(op, "flow_sampler");
+           !std::strcmp(op, "flow_sampler") ||
+           /* embed_lookup_eblock validates a structured CRC header and block directory rather
+            * than accepting arbitrary random bytes. */
+           !std::strcmp(op, "embed_lookup_eblock");
 }
 
 uint32_t lcg(uint32_t* s) { *s = *s * 1664525u + 1013904223u; return *s >> 8; }

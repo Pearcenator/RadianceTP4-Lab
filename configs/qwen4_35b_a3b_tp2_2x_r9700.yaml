@@ -9,6 +9,7 @@ models:
     # Built via `rad-convert --replace-draft` (or use `qwen4-35b-a3b-iq4r-v4-df2.rad`).
     model: /path/to/qwen4-35b-a3b-iq4r-v4-incoai-df2.rad
     tp: 2
+    tp-wire: exact
     max-model-len: 73728          # 32768..131072+ fits easily on 2x 32 GiB with i8 KV
     max-num-seqs: 8               # 1 for dedicated solo stream; 8 for concurrent serving
     mm-max-patches: 0
@@ -22,3 +23,9 @@ models:
     weight-prefetch: off
     draft-depth: adaptive
     draft-depth-stop: 0.55
+    reasoning-effort-map:
+      "off": "off"
+      none: "off"
+      minimal: "off"
+      medium: high
+      max: xhigh

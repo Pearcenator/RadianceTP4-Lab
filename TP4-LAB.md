@@ -13,19 +13,7 @@
 
 ## Active Production Models (`v2.13.0` + TP4-Lab Build, ABI 53)
 
-All 7 active TP4 production models were verified on `v2.13.0` (`BetterBench v26.12.2.2`, `--decode --passes 5 --warmup 2 --seed 42` plus `--prefill` 2K–64K sweep, 210 W / -70 mV per card, PCIe 4.0 x16). Hy4 CAST v3 is retained from `v2.12.0` and Hemmingway 1.5 from `v2.11.0`:
-
-| Model | Role / Quant | Weighted Decode | Code / Reasoning | Update p99 | TTFT p50 | Prefill 16K | Prefill 64K | Primary Config |
-| --- | --- | ---: | ---: | ---: | ---: | ---: | ---: | --- |
-| **Qwen 4 35B OpenCast** *(default live)* | 35B-A3B MoE (`IQ6R`, MTP-11, OpenCast `4.1.0` ABI 53, `4K` chunk) | **451.8 tok/s** | 482.0 / 399.0 | 12.0 ms | 29 ms | 11,355 tok/s | 11,220 tok/s | [`configs/tp4-qwen4-35b-opencast.yaml`](configs/tp4-qwen4-35b-opencast.yaml) |
-| **Mistral Nano 95B** | 95B-A7B latent MoE (`IQ8R`, `all_vram`, MTP-4) | **321.4 tok/s** | 328.3 / 287.6 | 8.7 ms | 36 ms | 13,452 tok/s | 13,195 tok/s | [`configs/tp4-nemochonk-nano-allvram.yaml`](configs/tp4-nemochonk-nano-allvram.yaml) |
-| **Qwen 3.8 Flash Next** | MoE (`IQR-V4`, 114 GiB, `all_vram`, i8 KV, `4K/n9/tip-only`) | **346.1 tok/s** | 366.6 / 280.7 | 15.1 ms | 50 ms | 8,513 tok/s | 8,508 tok/s | [`configs/tp4-qwen38-flash-next.yaml`](configs/tp4-qwen38-flash-next.yaml) |
-| **Muse Glimmer 1.5 30B** | 30B multimodal (`IQ8R`, `all_vram`, DFlash2-15 + coupling, `bf16` KV) | **263.9 tok/s** | 252.7 / 245.9 | 21.5 ms | 81 ms | 5,539 tok/s | 5,180 tok/s | [`configs/tp4-muse-glimmer-1.5.yaml`](configs/tp4-muse-glimmer-1.5.yaml) |
-| **Hy4 Flash Auto Router** | 220B MoE (`IQR-V4`, 141 GiB, CAST v3 `hy4:auto`) | **201.0 tok/s** | 205.0 / 185.3 | 16.8 ms | 51 ms | 5,256 tok/s | 4,955 tok/s | [`configs/tp4-hy4-flash-ar.yaml`](configs/tp4-hy4-flash-ar.yaml) |
-| **ERNIE 5.5 Flash Preview** | MoE (`IQ8R` + `IQR-V4`, 121 GiB, DSpark-7, `staging: off`) | **152.5 tok/s** | 165.5 / 126.1 | 32.4 ms | 79 ms | 2,619 tok/s | 2,262 tok/s | [`configs/tp4-ernie55-flash.yaml`](configs/tp4-ernie55-flash.yaml) |
-| **Mistral Flash 422B (`pearce-165g`)** | 422B-A24B latent MoE (`IQ3R-Pruned`, 165.60 GiB, MTP-3 + Suffix, `staging: off`) | **143.4 tok/s** | 144.3 / 135.1 | 25.7 ms | 105 ms | 4,558 tok/s | 4,563 tok/s | [`configs/tp4-nemochonk-flash-256gib.yaml`](configs/tp4-nemochonk-flash-256gib.yaml) / [`TP2 192G`](configs/tp2-nemochonk-flash-192gib.yaml) |
-| **Hemmingway 1.5** *(v2.11.0)* | 27B fine-tune (`IQ4R-S`, 14 GiB, TP2 `all_vram`) | **133.1 tok/s** | 127.4 / 110.6 | 26.3 ms | 87 ms | 3,870 tok/s | 3,078 tok/s | [`configs/tp4-hemmingway-1.5.yaml`](configs/tp4-hemmingway-1.5.yaml) |
-| **DeepSeek V4.1 Flash 1214 V2** | MoE + MLA + RAM Engram + MXFP4 DSpark (`1.83 bpw` IQR-V4, 236.1 GiB, `staging: off`) | **118.9 tok/s** | 120.5 / 105.0 | 26.7 ms | 96 ms | 6,517 tok/s | 7,444 tok/s | [`configs/tp4-ds41-256gib.yaml`](configs/tp4-ds41-256gib.yaml) |
+The live canonical benchmark table, SVG chart, and per-model production configs are maintained automatically from `docs/benchmarks/history.json` in [`README.md`](README.md#active-production-models--verified-configs) and the interactive dashboard at [pearcenator.github.io/RadianceTP4-Lab](https://pearcenator.github.io/RadianceTP4-Lab/). Default live model on `aibuild:11437`: **Hy4.1 Flash** ([`configs/tp4-hy41-flash.yaml`](configs/tp4-hy41-flash.yaml), `RADIANCE_HY4_INDEXER=fp8`). Hy4 Flash Auto Router (`tp4-hy4-flash-ar.yaml`) has been retired.
 
 ### Wave 5 Results (`v2.12.1`, `210 W / -70 mV`, `tp-wire: exact`)
 

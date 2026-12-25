@@ -1,7 +1,5 @@
 # 4 x 32 GiB Radeon AI PRO R9700 (128 GiB VRAM, gfx1201, 210 W); 128+ GiB host RAM.
 # ERNIE-5.5-Flash-Preview (`ernie55-u21.rad`, 121.4 GiB: IQ8R trunk + IQR-V4 experts + DSpark block-7 drafter).
-# Uses stock v2.11.0 DSpark drafting (the earlier PR #1236 coupled DSpark + RDNA4 HCA/DSA/mHC
-# branch on v2.10.1 is not yet ported onto v2.11.0).
 # Edit `model:` and `override-chat-template:` paths before starting.
 server:
   host: 127.0.0.1
@@ -45,3 +43,6 @@ models:
     temp: 1.0
     top-p: 0.95
     top-k: 64
+    reasoning-effort-map:
+      xhigh: high
+      max: high

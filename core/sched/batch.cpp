@@ -276,6 +276,8 @@ int BatchBuilder::alloc_set(Set& s, const std::vector<KVGroupInfo>& groups) {
         o.seqs.reserve((size_t)max_seqs_);   /* a build fills it without allocating */
         o.seq_ctx.clear();
         o.seq_ctx.reserve((size_t)max_seqs_);
+        o.derived_host.clear();
+        o.derived_host.reserve(derived_.size());
         o.has_seqs = false;
     }
     pitch_.assign(s.groups.size(), 1);
@@ -313,7 +315,7 @@ void BatchBuilder::free_set(Set& s) {
     ring_.first = 0;
     ring_.live = 0;
     s.groups.clear();
-    for (Out& o : out_) { o.kv.clear(); o.batch.clear(); }
+    for (Out& o : out_) { o.kv.clear(); o.batch.clear(); o.derived_host.clear(); }
 }
 
 /* A contiguous span of `need` bytes, wrapping to zero if it would run past the end. Every flight

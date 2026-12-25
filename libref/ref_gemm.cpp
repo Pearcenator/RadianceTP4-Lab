@@ -19,6 +19,9 @@
 #include "ref_gemm.h"
 #include "ref_ops.h"
 #include "rad_host_planes.h"
+#ifdef REF_HAVE_EBLOCK
+#include "ktq_eblock_codec.h"
+#endif
 
 using namespace ref;
 using namespace rad_host_planes;
@@ -765,6 +768,63 @@ int ref_embed_lookup_planes(const RadArgs* a, RadStream) {
     }
     return RAD_OK;
 }
+
+#ifdef REF_HAVE_EBLOCK
+/* Scalar reference for `embed_lookup_eblock`: bit-exact lossless block-packed BF16 gather. */
+int ref_embed_lookup_eblock(const RadArgs* a, RadStream) {
+    if (!a || a->n_t < 5 || !rad_arg_in(a, 0) || !rad_arg_in(a, 1) || !rad_arg_in(a, 2) ||
+        !rad_arg_in(a, 3) || !rad_arg_in(a, 4))
+        return RAD_E_INVAL;
+    const RadTensor &tok = a->t[0], &cd = a->t[1], &hd = a->t[2], &ex = a->t[3], &x = a->t[4];
+    const int64_t E = p_int(a, "n_embd", 0), V = p_int(a, "n_vocab", 0);
+    const int64_t voff = p_int(a, "vocab_offset", 0);
+    if (!ktq_eblock_width_ok(E) || V <= 0 || voff < 0) return RAD_E_SHAPE;
+    if ((tok.dtype != RAD_I32 && tok.dtype != RAD_I64) || cd.dtype != RAD_U11 ||
+        hd.dtype != RAD_U8 || ex.dtype != RAD_U8 || (x.dtype != RAD_BF16 && x.dtype != RAD_F32))
+        return RAD_E_DTYPE;
+    if (!rad_tensor_is_contiguous(&tok) || !rad_tensor_is_contiguous(&cd) ||
+        !rad_tensor_is_contiguous(&hd) || !rad_tensor_is_contiguous(&ex))
+        return RAD_E_STRIDE;
+    const int64_t xn = numel(&x);
+    if (numel(&cd) != V * E || numel(&hd) != KTQ_EBLOCK_HEADER_BYTES || xn <= 0 || xn % E)
+        return RAD_E_SHAPE;
+    const int64_t M = xn / E;
+    if (numel(&tok) < M) return RAD_E_SHAPE;
+    const int64_t pitch = x.rank == 2 && x.shape[1] == E && x.stride[1] == 1 ? x.stride[0]
+                        : rad_tensor_is_contiguous(&x)                       ? E
+                                                                             : -1;
+    if (pitch < E) return RAD_E_STRIDE;
+    ktq_eblock::Header h;
+    const int hrc = ktq_eblock::header_read((const uint8_t*)hd.data, &h);
+    if (hrc != RAD_OK) return hrc;
+    if ((int64_t)h.width != E || h.rows != (uint64_t)V ||
+        numel(&ex) != (int64_t)h.exc_cap * (E + 4))
+        return RAD_E_SHAPE;
+    if (h.rows_done != h.rows) return RAD_E_FORMAT;
+    if (voff == 0 && a->world_size <= 1)
+        for (int64_t m = 0; m < M; ++m)
+            if (ld_int(tok.dtype, tok.data, offlin(&tok, m)) >= V) return RAD_E_INVAL;
+    const ktq_eblock::Table t(h, cd.data, ex.data, h.rows);
+    const bool f32 = x.dtype == RAD_F32;
+    uint16_t row[KTQ_EBLOCK_MAX_WIDTH];
+    for (int64_t m = 0; m < M; ++m) {
+        const int64_t id = ld_int(tok.dtype, tok.data, offlin(&tok, m)) - voff;
+        uint8_t* dst = (uint8_t*)x.data + m * pitch * (f32 ? 4 : 2);
+        if (id < 0 || id >= V) {
+            std::memset(dst, 0, (size_t)(E * (f32 ? 4 : 2)));
+            continue;
+        }
+        if (!t.block_ok((uint64_t)id / KTQ_EBLOCK_ROWS) || !t.row((uint64_t)id, f32 ? row : (uint16_t*)dst))
+            return RAD_E_FORMAT;
+        if (f32)
+            for (int64_t j = 0; j < E; ++j) {
+                const uint32_t u = (uint32_t)row[j] << 16;
+                std::memcpy(dst + 4 * j, &u, 4);
+            }
+    }
+    return RAD_OK;
+}
+#endif
 
 /* A gather from a quantised table with one scale for the whole table.
  *
