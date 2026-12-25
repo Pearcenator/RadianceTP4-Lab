@@ -62,6 +62,11 @@ public:
      * tokens from the middle of the stream. */
     explicit Sink(size_t capacity = 8192);
 
+    /* Written before submission, read only by the scheduler. No change to Request's
+     * layout or cache identity. Never echo the per-run diagnostic key. */
+    int32_t shared_head = 0;
+    std::string prefix_trace;
+
     /* Waits until the producer has stopped touching this object.
      *
      * Observing `done()` is not enough: the producer publishes the terminal state and only then

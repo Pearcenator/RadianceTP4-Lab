@@ -720,6 +720,76 @@ TEST(an_uneven_world_with_host_pool_room_still_sizes_the_prefill_ring_per_rank) 
     CHECK_EQ(b.experts, b.expert_floor);
 }
 
+/* Return all ring bytes to the pool which would have paid for them. The placement trial and
+ * the final allocation must agree even in an uneven TP world. */
+TEST(expert_prefill_stage_off_skips_common_and_per_rank_rings) {
+    const char* key = "RADIANCE_EXPERT_PREFILL_STAGE";
+    const char* prior = std::getenv(key);
+    const std::string saved = prior ? prior : "";
+    const bool had_value = prior != nullptr;
+
+    VramFacts f = big_moe_facts();
+    f.lends = true;
+    f.expert_floor = 16LL << 30;
+    f.expert_layer_max = 2LL << 30;
+    f.staging = 131LL << 20;
+    f.prefetch = 8LL << 20;
+    VramFacts g = f;
+    g.arena -= 2LL << 20;
+    Config c = derive_config();
+    c.placement = "expert_tiered";
+    c.host_pool_mib = 24 * 1024;
+    VramBudget baseline, automatic, trial;
+    unsetenv(key);
+    CHECK_OK(vram_budget_trial(c, { f, g }, &baseline));
+    setenv(key, "auto", 1);
+    CHECK_OK(vram_budget_trial(c, { f, g }, &automatic));
+    CHECK(automatic.report == baseline.report);
+    CHECK(automatic.stage > 0);
+
+    setenv(key, "off", 1);
+    CHECK_OK(vram_budget_trial(c, { f, g }, &trial));
+    Config live = c;
+    VramBudget direct = resolve_budget(live, { f, g });
+    CHECK(trial.report == direct.report);
+    CHECK(direct.report.find("RADIANCE_EXPERT_PREFILL_STAGE=off") != std::string::npos);
+    CHECK(!direct.stage_per_rank);
+    CHECK_EQ(direct.stage, 0ll);
+    CHECK_EQ(direct.kv, automatic.kv + automatic.stage);
+    CHECK_EQ(direct.experts, automatic.experts);
+    CHECK_EQ(direct.staging, f.staging);
+    CHECK_EQ(direct.prefetch, f.prefetch);
+
+    /* With more host room the default uses per-rank rings. The mixed split must not
+     * re-enable them after the common decision when staging is off. */
+    c.host_pool_mib = 27 * 1024;
+    setenv(key, "auto", 1);
+    CHECK_OK(vram_budget_trial(c, { f, g }, &automatic));
+    CHECK(automatic.stage_per_rank);
+    setenv(key, "off", 1);
+    CHECK_OK(vram_budget_trial(c, { f, g }, &direct));
+    CHECK(!direct.stage_per_rank);
+    CHECK_EQ(direct.stage, 0ll);
+    CHECK_EQ(direct.kv, automatic.kv);
+
+    /* With the cache pinned at one sequence, the experts get the ring's bytes. */
+    f.kv_one = f.kv_ceiling = (64LL << 20) + 1;
+    setenv(key, "auto", 1);
+    CHECK_OK(vram_budget_trial(c, { f }, &automatic));
+    CHECK(automatic.stage > 0);
+    setenv(key, "off", 1);
+    direct = resolve_budget(c, { f });
+    CHECK_EQ(direct.experts, automatic.experts + automatic.stage);
+    CHECK_EQ(direct.kv, f.kv_one);
+    CHECK_EQ(c.vram_kv_mib, 65ll);
+
+    setenv(key, "typo", 1);
+    CHECK_EQ(vram_budget_trial(c, { f }, &trial), RAD_E_INVAL);
+    CHECK(trial.report.find(key) != std::string::npos);
+    if (had_value) setenv(key, saved.c_str(), 1);
+    else unsetenv(key);
+}
+
 /* A 32 GiB + 16 GiB pair under an uneven --expert-split: the larger card (rank 0) holds more of the
  * routed experts than the smaller one on one program otherwise, so the common split, sized against
  * the 16 GiB card, leaves the larger half idle. Both caches lend and the larger card's plane is far
@@ -3045,6 +3115,44 @@ TEST(a_hit_reports_the_head_two_cached_prompts_left_differently) {
     CHECK_EQ(f.pc.lookup(d, {}).branch_at, 0);
 }
 
+TEST(shared_head_checkpoint_on_first_divergence_but_not_append_or_eviction) {
+    Fixture f(/*with_linear=*/true, /*ckpt_slots=*/4);
+    PCBinding<PrefixCache> b(&f.pc);
+    b.set_shared_head_checkpoints(true);
+    const auto a = tok_run(100, 96);
+    publish(f, 1, a, 96);
+    f.kv.free_sequence(1);
+    auto other = a;
+    other[83] += 1000;  /* diverges in the last block */
+    CHECK_EQ(f.pc.probe_hit(other, {}).branch_at, 80);
+    CHECK_EQ(f.pc.lookup(other, {}).branch_at, 80);
+    CHECK_EQ(f.pc.lookup(a, {}).branch_at, 0);
+    CHECK_EQ(f.pc.lookup(tok_run(100, 112), {}).branch_at, 0);
+
+    /* A previously evicted continuation is not evidence for a new branch, even on republish. */
+    for (uint64_t id : { 2, 3 }) {
+        REQUIRE_EQ(f.pc.evict_lru(1), 1ll);
+        CHECK_EQ(f.pc.probe_hit(a, {}).branch_at, 0);
+        CHECK_EQ(f.pc.lookup(a, {}).branch_at, 0);
+        CHECK_EQ(f.pc.lookup(other, {}).branch_at, 80);
+        publish(f, id, a, 96);
+        f.kv.free_sequence(id);
+    }
+
+    /* Simulate a scheduler saving at the reported position. A third distinct continuation
+     * resumes there. An edit within the head itself cannot use the same snapshot. */
+    const auto h = f.pc.lookup(other, {});
+    REQUIRE_EQ(h.branch_at, 80);
+    REQUIRE_EQ(h.n_linear_tokens, 0);
+    ckpt_at(f, 4, chain_of(other), h.branch_at);
+    publish(f, 4, other, 96);
+    auto third = a;
+    third[85] += 2000;
+    CHECK_EQ(f.pc.lookup(third, {}).n_linear_tokens, 80);
+    third[79] += 1000;
+    CHECK_EQ(f.pc.lookup(third, {}).n_linear_tokens, 0);
+}
+
 TEST(prefix_cache_lru_eviction_order) {
     Fixture f(/*with_linear=*/false);
 
@@ -3728,6 +3836,67 @@ TEST(a_snapshot_a_lookup_resumed_from_outlives_retention_until_a_newer_tip) {
     CHECK_EQ(held.back(), 576ll);
 }
 
+TEST(shared_head_preference_survives_geometric_retention_only_while_recent) {
+    Fixture f(/*with_linear=*/true, /*ckpt_slots=*/16);
+    f.pc.set_shared_head_checkpoints(true);
+    const auto a = tok_run(1234, 640);
+    publish(f, 1, a, 640);
+    const auto hs = chain_of(a);
+    for (int i = 1; i <= 8; ++i) ckpt_at(f, 1, hs, i * 64);
+    auto b = a;
+    b[200] += 1234;
+    for (int i = 0; i < 2; ++i) {
+        f.pc.begin_step();
+        REQUIRE_EQ(f.pc.lookup(b, {}).n_linear_tokens, 192);
+    }
+    f.pc.begin_step();
+    ckpt_at(f, 1, hs, 576);   /* newer tip: the geometric ladder alone drops 192 */
+    f.pc.retain(1);
+    REQUIRE_EQ(f.pc.probe_hit(b, {}).n_linear_tokens, 192);
+    /* Repeatedly visiting another position ages out the 192-token anchor. */
+    for (int i = 0; i < 33; ++i) {
+        f.pc.begin_step();
+        REQUIRE_EQ(f.pc.lookup(a, {}).n_linear_tokens, 576);
+    }
+    f.pc.begin_step();
+    f.pc.retain(1);
+    CHECK_EQ(f.pc.probe_hit(b, {}).n_linear_tokens, 64);
+}
+
+TEST(shared_head_preference_requires_distinct_requests_and_never_exhausts_the_store) {
+    for (bool distinct : {false, true}) {
+        Fixture f(/*with_linear=*/true, /*ckpt_slots=*/2);
+        f.pc.set_shared_head_checkpoints(true);
+        const auto a = tok_run(10, 96);
+        publish(f, 1, a, 96);
+        ckpt_at(f, 1, chain_of(a), 64);
+        for (uint64_t id : {2, 3}) {
+            f.pc.begin_step();
+            REQUIRE_EQ(f.pc.lookup(a, {}, nullptr, nullptr, distinct ? id : 2).n_linear_tokens, 64);
+            REQUIRE_EQ(f.pc.probe_hit(a, {}).n_linear_tokens, 64);
+        }
+        f.pc.begin_step();
+        ckpt_at(f, 4, chain_of(tok_run(1000, 96)), 64);
+        ckpt_at(f, 5, chain_of(tok_run(2000, 96)), 64);
+        CHECK_EQ(f.pc.probe_hit(a, {}).n_linear_tokens, distinct ? 64 : 0);
+        CHECK_EQ(f.pc.stats().ckpt_lru, 1ll);
+    }
+    /* If every slot is hot, the oldest one can still be reclaimed. */
+    Fixture f(/*with_linear=*/true, /*ckpt_slots=*/1);
+    f.pc.set_shared_head_checkpoints(true);
+    const auto a = tok_run(10, 96);
+    publish(f, 1, a, 96);
+    ckpt_at(f, 1, chain_of(a), 64);
+    for (int i = 0; i < 2; ++i) {
+        f.pc.begin_step();
+        REQUIRE_EQ(f.pc.lookup(a, {}).n_linear_tokens, 64);
+    }
+    f.pc.begin_step();
+    ckpt_at(f, 2, chain_of(tok_run(1000, 96)), 64);
+    CHECK_EQ(f.pc.stats().ckpt_lru, 1ll);
+    CHECK_EQ(f.pc.stats().ckpt_refused, 0ll);
+}
+
 /* The store full of tips and one snapshot every turn resumes from: the tips go first, oldest
  * first, since a hand-out is a use and a tip has no other protection. */
 TEST(a_full_store_evicts_the_least_recently_used_snapshot_tip_or_not) {
@@ -3987,6 +4156,34 @@ TEST(queued_checkpoint_preference_is_lazy_soft_and_scoped_to_one_reservation) {
         CHECK_OK(f.pc.reserve_checkpoint(4, 128, hb[7], &next));
         CHECK_EQ(next, mode == 1 ? first : second);
         CHECK_EQ(calls, 1);
+    }
+}
+
+TEST(queued_checkpoint_hit_takes_priority_over_a_hot_shared_head) {
+    for (bool both_wanted : { false, true }) {
+        Fixture f(/*with_linear=*/true, /*ckpt_slots=*/2);
+        f.pc.set_shared_head_checkpoints(true);
+        const auto a = tok_run(710, 144), b = tok_run(711, 144);
+        publish(f, 1, a, 128);
+        publish(f, 2, b, 128);
+        const auto ha = chain_of(a);
+        const int32_t hot = ckpt_at(f, 1, ha, 64);
+        for (int i = 0; i < 2; ++i) {
+            f.pc.begin_step();
+            REQUIRE_EQ(f.pc.lookup(a, {}).checkpoint_slot, hot);
+        }
+        f.pc.begin_step();
+        const int32_t cold = ckpt_at(f, 2, chain_of(b), 64);
+        int32_t next = -1;
+        CHECK_OK(f.pc.reserve_checkpoint(3, 128, ha[7], &next,
+            [&](std::unordered_set<int32_t>& slots) {
+                slots.insert(f.pc.probe_hit(b, {}).checkpoint_slot);
+                if (both_wanted) slots.insert(f.pc.probe_hit(a, {}).checkpoint_slot);
+            }));
+        /* Only b queued: keep it. Both queued: keep the older hot snapshot over cold b. */
+        CHECK_EQ(next, both_wanted ? cold : hot);
+        CHECK_EQ(f.pc.stats().ckpt_lru, 1ll);
+        f.pc.commit_checkpoint(ha[7]);
     }
 }
 

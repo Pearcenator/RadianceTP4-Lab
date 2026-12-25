@@ -103,6 +103,17 @@ static int resolve(Config& cfg, const std::vector<VramFacts>& per_rank, VramBudg
     VramBudget b;
     if (per_rank.empty()) { if (out) *out = b; return RAD_OK; }
 
+    /* Apply the same policy to trial and final plans. Opting out leaves the pinned experts
+     * directly readable and the ring's bytes in KV or in the expert slab. */
+    const char* mode = std::getenv("RADIANCE_EXPERT_PREFILL_STAGE");
+    const bool stage_off = mode && std::strcmp(mode, "off") == 0;
+    if (mode && *mode && !stage_off && std::strcmp(mode, "auto") != 0) {
+        b.report = "RADIANCE_EXPERT_PREFILL_STAGE must be auto or off";
+        if (log) RAD_ERR("%s", b.report.c_str());
+        if (out) *out = b;
+        return RAD_E_INVAL;
+    }
+
     /* The smallest card and the largest program, since one split serves every rank. Normally a
      * no-op; a mixed pair degrades to the card that binds. An uneven world's cheaper ranks are
      * re-split afterwards (vram_budget_rank_split, from Engine::plan). */
@@ -368,7 +379,9 @@ static int resolve(Config& cfg, const std::vector<VramFacts>& per_rank, VramBudg
      * every expert resident) still sizes its rings per rank. */
     bool stage_from_experts = false;
     const char* stager_env = std::getenv("RADIANCE_PREFILL_STAGER");
-    const bool stager_off = !cfg.prefill_staging || (stager_env && std::strcmp(stager_env, "0") == 0);
+    // An explicit opt-out overrides auto planning for both common and per-rank rings.
+    const bool stager_off = stage_off || !cfg.prefill_staging ||
+                            (stager_env && std::strcmp(stager_env, "0") == 0);
     /* When >2/3 of routed experts live in host RAM even with idle-KV lending on a single-pass
      * prefill (max_tok <= 2048), SDMA staging is link-bound below zero-copy shader read bandwidth
      * and steals ring VRAM from resident experts. Skipping the ring keeps its VRAM in b.experts
@@ -683,7 +696,9 @@ static int resolve(Config& cfg, const std::vector<VramFacts>& per_rank, VramBudg
             ? fmt("    unusable         %10s   neither side could take it: both are at their "
                   "ceiling\n", humanb(b.unusable).c_str()).c_str()
             : "",
-        b.stage > 0
+        stage_off && layer_max > 0
+            ? "    prefill staging         off   RADIANCE_EXPERT_PREFILL_STAGE=off\n"
+            : b.stage > 0
             ? fmt("    prefill staging  %10s   out of the %s: two buffers of one layer's "
                   "non-resident experts,\n"
                   "                                  at the arena's top and lent back to the "

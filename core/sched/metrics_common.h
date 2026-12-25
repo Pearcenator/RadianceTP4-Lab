@@ -91,7 +91,16 @@ struct SchedMetricsCommon {
 
     /* Prefix caching (§7.3). */
     int64_t attn_cached_tokens = 0;
+    int64_t prefix_checkpoint_tokens = 0; /* checkpoint depth at lookup, before admission cuts */
     int64_t linear_cached_tokens = 0;
+    /* A pair is a traced prompt and its previous prompt. Each stage counts only the part
+     * inside that pair's common token prefix, even when the cache matches farther. */
+    int64_t prefix_trace_pairs = 0;
+    int64_t prefix_trace_prompt_tokens = 0;
+    int64_t prefix_trace_common_tokens = 0;
+    int64_t prefix_trace_attn_tokens = 0;
+    int64_t prefix_trace_checkpoint_tokens = 0;
+    int64_t prefix_trace_covered_tokens = 0;
     int64_t prefix_evictions = 0;
     int64_t prefix_ckpt_evictions = 0;
     int64_t prefix_ckpt_retired = 0, prefix_ckpt_lru = 0, prefix_ckpt_refused = 0;

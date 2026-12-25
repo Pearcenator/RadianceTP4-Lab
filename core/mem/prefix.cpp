@@ -6,6 +6,7 @@
 #include <algorithm>
 #include <cstring>
 #include <numeric>
+#include <tuple>
 #include <unordered_map>
 #include <unordered_set>
 
@@ -208,6 +209,7 @@ int PrefixCache::configure(const Config& cfg, KVManager* kv, int64_t checkpoint_
     kv_ = kv;
     enabled_ = false;
     has_linear_ = false;
+    shared_heads_ = false;
     block_size_ = 0;
     interval_ = 0;
     groups_.clear();
@@ -378,6 +380,21 @@ void PrefixCache::touch(const BlockHash& h, uint64_t now_ns) const {
     if (it != map_.end()) touch(it->second, now_ns);
 }
 
+static uint32_t child_tag(const BlockHash& h) { return (uint32_t)h.lo | 1u; }
+
+void PrefixCache::note_child(Entry& parent, const BlockHash& child) const {
+    if (shared_heads_) {
+        if (parent.n_children == 0) parent.first_child = child_tag(child);
+        else if (parent.n_children == 1 && parent.first_child == child_tag(child)) return;
+    }
+    if (parent.n_children < 255) ++parent.n_children;
+}
+
+bool PrefixCache::branches(const Entry& parent, const BlockHash& next) const {
+    return parent.n_children >= 2 ||
+           (shared_heads_ && parent.first_child && parent.first_child != child_tag(next));
+}
+
 CacheHit PrefixCache::lookup(const std::vector<int32_t>& tokens,
                              const std::vector<MMContentKey>& mm,
                              std::vector<std::vector<int32_t>>* blocks_out,
@@ -407,7 +424,7 @@ CacheHit PrefixCache::lookup(const std::vector<int32_t>& tokens,
         matched_entries.push_back(&it->second);
     }
 
-    if (departed && matched > 0 && matched_entries[(size_t)matched - 1]->n_children >= 2)
+    if (departed && matched > 0 && branches(*matched_entries.back(), hs[(size_t)matched]))
         hit.branch_at = (int32_t)(matched * block_size_);
 
     /* Back a full hit off by one entry so one token remains to compute a logit from. */
@@ -465,6 +482,10 @@ CacheHit PrefixCache::lookup(const std::vector<int32_t>& tokens,
     }
     hit.n_linear_tokens = (int32_t)best->second.pos;
     hit.checkpoint_slot = best->second.slot;
+    /* take_over records the request id. Retrying an admission should not earn a second
+     * hand-out for retention. Anonymous callers count at most once in the same step. */
+    if (shared_heads_ && (session ? session != best->second.session : !handed(best->first)))
+        best->second.prev_resume = best->second.resumed;
     best->second.used = best->second.resumed = ++clock_;
     best->second.used_ns = now;
     handed_.push_back(best->first);
@@ -500,7 +521,7 @@ CacheHit PrefixCache::probe_hit(const std::vector<int32_t>& tokens,
         last_entry = &it->second;
     }
 
-    if (departed && matched > 0 && last_entry && last_entry->n_children >= 2)
+    if (departed && last_entry && branches(*last_entry, hs[(size_t)matched]))
         hit.branch_at = (int32_t)(matched * block_size_);
 
     if (matched * block_size_ >= (int64_t)tokens.size() && matched > 0) --matched;
@@ -612,10 +633,7 @@ int PrefixCache::insert(uint64_t session,
         e.in_lru = true;
         auto ins = map_.emplace(h, std::move(e));
         entries.push_back(&ins.first->second);
-        if (b > 0) {
-            Entry* p = entries[(size_t)b - 1];
-            if (p->n_children < 255) ++p->n_children;
-        }
+        if (b > 0) note_child(*entries[(size_t)b - 1], h);
     }
     /* Deepest first, as in lookup: the first block ends most recent. */
     for (int64_t b = n_full - 1; b >= 0; --b) touch(*entries[(size_t)b], now);
@@ -705,7 +723,7 @@ int64_t PrefixCache::import_entries(const std::vector<int32_t>& tokens,
         made.push_back(&ins.first->second);
         if (b > 0) {
             auto p = map_.find(hs[(size_t)b - 1]);
-            if (p != map_.end() && p->second.n_children < 255) ++p->second.n_children;
+            if (p != map_.end()) note_child(p->second, hs[(size_t)b]);
         }
         ++took;
     }
@@ -1483,6 +1501,14 @@ std::vector<int64_t> PrefixCache::checkpoints(uint64_t session) const {
     return out;
 }
 
+/* Two hand-outs within two store turnovers. Reservations and lookups advance the clock,
+ * probes do not. This protects a shared head through a burst of one-off tails without
+ * permanently pinning old snapshots. An actual queue hit has higher priority. */
+bool PrefixCache::hot(const Ckpt& c) const {
+    if (!shared_heads_ || !c.prev_resume) return false;
+    return clock_ - c.prev_resume <= 2 * (uint64_t)kv_->checkpoint_slots() && map_.count(c.prefix);
+}
+
 int64_t PrefixCache::retain(uint64_t session) {
     auto it = ck_by_session_.find(session);
     if (it == ck_by_session_.end()) return 0;
@@ -1520,7 +1546,7 @@ int64_t PrefixCache::retain(uint64_t session) {
          * its ladder from the tip, but a later turn that resumed below the tip has left this
          * chain there (a rewritten last message), and its next turn most likely resumes there
          * again. */
-        if (e->second.resumed > tip_made) { kept.push_back(a.second); continue; }
+        if (e->second.resumed > tip_made || hot(e->second)) { kept.push_back(a.second); continue; }
         RAD_DEBUG("prefix cache: snapshot at %lld of session %llu released by retention '%s' "
                   "(unused for %.1f s)", (long long)e->second.pos,
                   (unsigned long long)e->second.session, policy_->name(),
@@ -1579,28 +1605,24 @@ int PrefixCache::reserve_checkpoint(uint64_t session, int64_t pos, const BlockHa
         for (const auto& s : ck_by_session_) sessions.push_back(s.first);
         for (uint64_t s : sessions) retain(s);
         if (kv_->alloc_checkpoint(&slot) < 0) {
-            /* Evict the least recently used snapshot, where a use is its reservation or a lookup
-             * resuming from it, and never one handed out or reserved this step (its admission
-             * restores from the slot ahead of the step; the save lands in it after). Session
-             * tips alone do not imply future reuse. If requested, prefer preserving actual
-             * queue hits, recomputed after retention since it may have removed a deeper hit. */
+            /* Probe after retention, which may have removed a deeper queue hit.
+             * Prefer a snapshot no waiting request needs, then a cold one within
+             * that class, then the least recently used. Both preferences are soft
+             * so even a fully wanted or hot store can make progress. */
             std::unordered_set<int32_t> wanted;
             if (queued) queued(wanted);
             const Ckpt* victim = nullptr;
-            const Ckpt* fallback = nullptr;
+            std::tuple<bool, bool, uint64_t> victim_key{};
             for (const auto& kvp : ck_by_prefix_) {
-                if (handed(kvp.first) || reserved(kvp.first) ||
-                    kv_->checkpoint_pinned(kvp.second.slot))
-                    continue;
                 const auto& c = kvp.second;
-                if (wanted.count(c.slot)) {
-                    if (!fallback || c.used < fallback->used) fallback = &c;
-                } else if (!victim || c.used < victim->used) {
+                if (handed(kvp.first) || reserved(kvp.first) || kv_->checkpoint_pinned(c.slot))
+                    continue;
+                const auto key = std::make_tuple(wanted.count(c.slot) != 0, hot(c), c.used);
+                if (!victim || key < victim_key) {
                     victim = &c;
+                    victim_key = key;
                 }
             }
-            /* A preference, never a pin. Even a fully wanted pool must make progress. */
-            if (!victim) victim = fallback;
             if (!victim) {
                 ++stats_.ckpt_refused;
                 RAD_DEBUG("prefix cache: no snapshot at %lld for session %llu: every one of the "
@@ -1609,7 +1631,7 @@ int PrefixCache::reserve_checkpoint(uint64_t session, int64_t pos, const BlockHa
                 return RAD_E_FULL;
             }
             RAD_DEBUG("prefix cache: store full, snapshot at %lld of session %llu (%s) evicted "
-                      "as the least recently used, unused for %.1f s", (long long)victim->pos,
+                      "by recency, unused for %.1f s", (long long)victim->pos,
                       (unsigned long long)victim->session,
                       is_tip(*victim) ? "its tip" : "below its tip", idle_s(victim->used_ns));
             const BlockHash vh = victim->prefix;

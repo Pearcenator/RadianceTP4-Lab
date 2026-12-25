@@ -308,6 +308,45 @@ int Scheduler::init(Program& prog, const Config& cfg, IKVManager* kv, IPrefixCac
                  "prompt unfinished while other sequences decode, decode-only steps follow for up "
                  "to %.2f of the chunk step's measured time (at most %lld steps)",
                  cfg.prefill_interleave_share, (long long)kInterleaveAutoMax);
+    const char* isolate = std::getenv("RADIANCE_DS41_ISOLATE_PREFILL");
+    ds41_isolate_prefill_ = isolate && !std::strcmp(isolate, "1") && prog.meta.arch_id &&
+        std::string_view(prog.meta.arch_id) == "deepseek41" && cfg.prefill_span == 1 &&
+        cfg.mixed_step_target_ms == 0 && cfg.long_prefill_token_threshold == 0 &&
+        cfg.max_tok >= 1280 && (cfg.busy_prefill_chunk <= 0 || cfg.busy_prefill_chunk >= cfg.max_tok);
+    if (ds41_isolate_prefill_)
+        RAD_INFO("scheduler: isolating long DeepSeek 4.1 prompt chunks for CED, with a decode turn between chunks");
+    const char* shared = std::getenv("RADIANCE_DS41_SHARED_HEADS");
+    ds41_shared_heads_ = shared && !std::strcmp(shared, "1") && prog.meta.arch_id &&
+        std::string_view(prog.meta.arch_id) == "deepseek41" && cfg.prefix_cache &&
+        geo_.checkpoints() && !geo_.exact && cfg.prefill_span == 1;
+    pc_->set_shared_head_checkpoints(ds41_shared_heads_);
+    if (ds41_shared_heads_)
+        RAD_INFO("scheduler: DeepSeek 4.1 shared tool and first-divergence checkpoints enabled");
+    prefix_runs_.clear();
+    if (const char* v = std::getenv("RADIANCE_PREFIX_TRACE");
+        v && !std::strcmp(v, "1") && cfg.prefix_cache) {
+        prefix_runs_.resize(32);
+        for (auto& run : prefix_runs_) {
+            run.key.reserve(36);
+            run.blocks.reserve(kTraceLimit / kTraceBlock);
+        }
+        RAD_INFO("scheduler: aggregate prefix tracing enabled (32 runs, 16-token precision)");
+    }
+    ds41_tail_min_ = 0;
+    if (const char* v = std::getenv("RADIANCE_DS41_TAIL_MIN");
+        v && *v && prog.meta.arch_id && std::string_view(prog.meta.arch_id) == "deepseek41" &&
+        cfg.prefix_cache && cfg.prefill_tail_snapshot && !cfg.prefill_tail_64 &&
+        geo_.checkpoints() && !geo_.exact && !geo_.window_ckpt && cfg.prefill_span == 1) {
+        char* end = nullptr;
+        const long rows = std::strtol(v, &end, 10);
+        if (end == v || *end || rows < 0 || rows >= geo_.checkpoint_interval) {
+            RAD_ERR("RADIANCE_DS41_TAIL_MIN must be zero or a positive token count below the checkpoint interval");
+            return RAD_E_INVAL;
+        }
+        ds41_tail_min_ = rows;
+        if (rows)
+            RAD_INFO("scheduler: DeepSeek 4.1 tail checkpoints from %ld reusable tokens past each boundary", rows);
+    }
     mixed_target_.reset();
     m_.mixed_step_target_prefill_cap = 0;
     if (cfg.mixed_step_target_ms > 0) {
@@ -685,6 +724,7 @@ int Scheduler::init(Program& prog, const Config& cfg, IKVManager* kv, IPrefixCac
 }
 
 void Scheduler::fini() {
+    prefix_runs_.clear();
     clear_tps_pending();
     for (auto& s : reqs_)
         if (s && s->req && (s->running || s->pending_free)) kv_->free_sequence(s->req->id);
@@ -882,6 +922,7 @@ int Scheduler::add_locked(std::unique_ptr<Request> r) {
     s.reap_pending = false;
     s.ckpt_src = -1;
     s.hit_attn = 0;
+    s.hit_checkpoint = 0;
     s.hit_owed = false;
     /* Slots are reused: a request that inherited `restore_waited` would never wait for a deferred
      * release and its restore would be cut. */
@@ -1104,6 +1145,7 @@ int64_t Scheduler::reset_prefix_cache() {
      * that epoch before resetting so its checkpoint slots are freed immediately. */
     if (!step_open_ && !next_open_) pc_->begin_step();
     const int64_t dropped = pc_->reset();
+    clear_prefix_runs();
     RAD_INFO("prefix cache: reset, %lld entries dropped", (long long)dropped);
     return dropped;
 }
@@ -1135,6 +1177,7 @@ int64_t Scheduler::evict_prefix_until(const std::function<bool()>& enough) {
     if (!enough()) {
         if (!step_open_ && !next_open_) pc_->begin_step();
         const int64_t dropped = pc_->reset();
+        clear_prefix_runs();
         RAD_INFO("prefix cache: reset for room, %lld entries dropped", (long long)dropped);
         total += dropped;
     }
@@ -2029,7 +2072,7 @@ int64_t Scheduler::plan_chunk(int64_t n_computed, int64_t n_target, int64_t budg
          * history, inside the template's generation prompt, where only an identical prompt reaches
          * it, and as the session's deepest it would be the tip its retention keeps instead of this
          * one. It is taken where the tail would be (tail_checkpoint, at the history's end in place
-         * of the prompt's): past the first interval and at least a quarter interval past the
+         * of the prompt's): normally past the first interval and at least a quarter interval past the
          * interval snapshot below, or the snapshot slot a short prompt (a title or summary
          * request) takes evicts a long conversation's from the store, and a cut that gains little
          * costs a step. Either way no tail snapshot is taken past it. With the prefix cache on
@@ -2377,6 +2420,10 @@ int64_t Scheduler::tail_checkpoint(int64_t target, bool in_step) const {
         const int64_t t = (target - std::max<int64_t>(Q, 16)) / Q * Q;
         return t >= std::min<int64_t>(I, kWindowSnapshotMin) ? t : -1;
     }
+    /* Let a long interval save CED prefill work without losing shorter repeated turns.
+     * Only eligibility changes: keep the same quantum-aligned history or prompt positions
+     * already accounted for by BatchBuilder's ckpt_next, even inside the first interval. */
+    if (ds41_tail_min_ > 0) return tail % I >= ds41_tail_min_ ? tail : -1;
     if (in_step) return tail > I && tail % I != 0 ? tail : -1;
     return tail > I && tail - tail / I * I >= std::max<int64_t>(Q, I / 4) ? tail : -1;
 }
@@ -2599,6 +2646,62 @@ Scheduler::PreemptResult Scheduler::preempt_back() {
     return published ? PreemptResult::PreemptedPublished : PreemptResult::Preempted;
 }
 
+/* The last admitted prompt of this run, independent of the cache and its evictions.
+ * Compare only complete 16-token spans. First observations, expired keys and media
+ * have unknown overlap (-1), distinct from a measured change in the first span. */
+void Scheduler::clear_prefix_runs() {
+    for (auto& run : prefix_runs_) {
+        run.key.clear();
+        run.blocks.clear();
+        run.last_us = 0;
+    }
+}
+
+void Scheduler::observe_prefix(const SchedReq& s) {
+    const Request& r = *s.req;
+    const auto* sink = static_cast<const server::Sink*>(r.sink);
+    int32_t common = -1;
+    if (sink && !sink->prefix_trace.empty() && sink->prefix_trace.size() <= 36 &&
+        !r.media && r.lora_slot < 0 && !r.sp.use_control_vector && r.prompt.size() <= kTraceLimit) {
+        const int64_t now = mono_us();
+        PrefixRun* slot = &prefix_runs_.front();
+        for (auto& run : prefix_runs_) {
+            if (run.key == sink->prefix_trace) {
+                slot = &run;
+                if (now - run.last_us < 600000000LL) common = 0;
+                break;
+            }
+            if (run.last_us < slot->last_us) slot = &run;
+        }
+        slot->key = sink->prefix_trace;
+        slot->last_us = now;
+        const size_t n = r.prompt.size() / kTraceBlock;
+        const size_t previous = slot->blocks.size();
+        slot->blocks.resize(n);
+        /* Independent from KV identity. A telemetry collision can only affect the
+         * estimate. Seed by run to keep these in-memory digests local to the pair. */
+        uint64_t parent = fnv1a64(std::string_view(slot->key));
+        for (size_t i = 0; i < n; ++i) {
+            const int32_t pos = (int32_t)i * kTraceBlock;
+            parent = fnv1a64(r.prompt.data() + pos, kTraceBlock * sizeof(int32_t), parent);
+            if (common == pos && i < previous && slot->blocks[i] == parent) common += kTraceBlock;
+            slot->blocks[i] = parent;
+        }
+        if (common >= 0) {
+            ++m_.prefix_trace_pairs;
+            m_.prefix_trace_prompt_tokens += (int64_t)r.prompt.size();
+            m_.prefix_trace_common_tokens += common;
+            m_.prefix_trace_attn_tokens += std::min(common, s.hit_attn);
+            m_.prefix_trace_checkpoint_tokens += std::min(common, s.hit_checkpoint);
+            m_.prefix_trace_covered_tokens += std::min(common, r.n_cached);
+        }
+    }
+    if (sink && !sink->prefix_trace.empty())
+        RAD_INFO("prefix prompt=%zu common=%d attention=%d checkpoint=%d reused=%d head=%lld "
+                 "restore_cut=%d", r.prompt.size(), common, s.hit_attn, s.hit_checkpoint,
+                 r.n_cached, (long long)r.checkpoint_at, (int)s.restore_cut);
+}
+
 /* ------------------------------------------------------------------ admission */
 /* Admission checks the KV budget before a request enters running; a request admitted without the
  * blocks to run would be preempted on its first step, a full recompute for nothing. */
@@ -2667,6 +2770,7 @@ int Scheduler::admit_one(SchedReq& s, int64_t budget, int64_t reserve,
     if (r.n_computed == 0) {
         s.ckpt_src = -1;
         s.hit_attn = 0;
+        s.hit_checkpoint = 0;
         s.hit_owed = true;
         s.hit_cut = SchedReq::HitCut::None;
     }
@@ -2846,10 +2950,22 @@ int Scheduler::admit_one(SchedReq& s, int64_t budget, int64_t reserve,
          * request with the same head skips it -- the same system prompt or instructions in front
          * of a different text, as TranslateGemma's chunks are. The interval and tail snapshots
          * miss it: the head is shorter than an interval, and each prompt's tail is its own. */
-        if (geo_.checkpoints() && r.checkpoint_at == 0 && h.branch_at - reuse >= kSharedHeadMin) {
-            r.checkpoint_at = h.branch_at;
+        int64_t head = h.branch_at;
+        if (ds41_shared_heads_ && geo_.quantum > 0) {
+            /* A real fork can fall inside the tools (e.g. the list was widened).
+             * Prefer it to a speculative split at the end of the system section. */
+            head -= head % geo_.quantum;
+            if (head - reuse < kSharedHeadMin && r.sink && !r.media && r.output.empty()) {
+                const int32_t tools = static_cast<const server::Sink*>(r.sink)->shared_head;
+                if (tools > 0 && tools < (int64_t)r.prompt.size() &&
+                    (!r.history_end || tools <= r.history_end))
+                    head = tools - tools % geo_.quantum;
+            }
+        }
+        if (geo_.checkpoints() && r.checkpoint_at == 0 && head - reuse >= kSharedHeadMin) {
+            r.checkpoint_at = head;
             RAD_DEBUG("admit %llu: a head other prompts share ends at %lld; a snapshot there",
-                      (unsigned long long)r.id, (long long)h.branch_at);
+                      (unsigned long long)r.id, (long long)head);
         }
 
         r.n_computed = reuse;
@@ -2857,6 +2973,7 @@ int Scheduler::admit_one(SchedReq& s, int64_t budget, int64_t reserve,
         s.ckpt_src = (reuse > 0 && reuse == h.n_linear_tokens &&
                       (has_linear_state_ || win_hit)) ? h.checkpoint_slot : -1;
         s.hit_attn = h.n_attn_tokens;
+        s.hit_checkpoint = h.checkpoint_slot >= 0 ? h.n_linear_tokens : 0;
     }
 
     /* A fresh prefill is admitted only when its WHOLE prompt plus one decode position fits
@@ -3017,6 +3134,8 @@ int Scheduler::admit_one(SchedReq& s, int64_t budget, int64_t reserve,
         m_.prompt_tokens += (int64_t)r.prompt.size();
         if (cfg_.prefix_cache) {
             m_.attn_cached_tokens += s.hit_attn;
+            m_.prefix_checkpoint_tokens += s.hit_checkpoint;
+            if (!s.admitted_us && !prefix_runs_.empty()) observe_prefix(s);
             m_.linear_cached_tokens += r.n_cached;
             if (s.hit_attn > r.n_cached) m_.hit_cut_tokens += s.hit_attn - r.n_cached;
             if (s.restore_cut) ++m_.prefix_restore_cuts;
@@ -3055,6 +3174,7 @@ void Scheduler::undo_hit(SchedReq& s) {
     r.n_cached = 0;
     s.ckpt_src = -1;
     s.hit_attn = 0;
+    s.hit_checkpoint = 0;
 }
 
 /* The cap a drafter refill puts on a prefix hit (draft_refill_): the hit ends one window before the
@@ -3246,6 +3366,40 @@ bool Scheduler::preempt_wait_overdue(const SchedReq& s) const {
     return waited_ms >= wait_ms;
 }
 
+/* CED requires a single prefill row without logits and enough lookahead. Give the shortest
+ * competing cold prompt one whole step. Keep admission, prompt tails, priority and KV
+ * pressure on the normal walk. The plugin still decides whether it can exit early, including
+ * its more restrictive checks at history and checkpoint boundaries. */
+int32_t Scheduler::reserve_ds41_prefill(int64_t budget) {
+    constexpr int64_t margin = 2560;   /* ced_skip_after_layer, conservative window chain */
+    int32_t slot = -1;
+    int64_t shortest = INT64_MAX;
+    for (int32_t i : running_) {
+        const SchedReq& s = *reqs_[(size_t)i];
+        if (!s.req || !s.running || s.exporting || s.export_busy()) return -1;
+        const Request& r = *s.req;
+        if (r.priority != reqs_[(size_t)running_.front()]->req->priority ||
+            r.media || r.embed || r.score || r.token_scores || r.parcel_out) return -1;
+        const int64_t left = s.seq_len() - r.n_computed;
+        if (r.n_computed >= (int64_t)r.prompt.size() && left <= 1) continue;  /* decoding */
+        /* A shared-head split only constrains chunks up to the saved head. */
+        if (left < budget + margin || r.n_cached || !r.output.empty() ||
+            r.checkpoint_at > (ds41_shared_heads_ ? r.n_computed : 0) ||
+            kv_->has_runtime_window(r.id)) return -1;
+        if (left < shortest) { shortest = left; slot = i; }
+    }
+    if (slot < 0) return -1;
+    const Request& r = *reqs_[(size_t)slot]->req;
+    const int64_t end = r.n_computed + budget;
+    int64_t ckpt = -1;
+    if (plan_chunk(r.n_computed, (int64_t)r.prompt.size(), budget, &ckpt, 0, &r) != budget ||
+        ckpt >= 0 || (geo_.checkpoints() && geo_.checkpoint_interval - end % geo_.checkpoint_interval < margin))
+        return -1;
+    /* Reserve before skipping any decoder. Even a failed allocation must leave the ordinary
+     * scheduler a chance to run those rows instead of returning an empty step. */
+    return kv_->can_grow(r.id, end) && kv_->ensure_from(r.id, end, r.n_computed) == RAD_OK ? slot : -1;
+}
+
 /* ------------------------------------------------------------------ the step */
 const RadBatch* Scheduler::step(int* status) {
     if (status) *status = RAD_OK;
@@ -3406,7 +3560,7 @@ const RadBatch* Scheduler::step(int* status) {
     held_prefill_ = 0;
     held_decode_ = 0;
     if (!any_decoding) interleave_left_ = 0;
-    if (cfg_.prefill_interleave != 0)
+    if (cfg_.prefill_interleave != 0 || ds41_isolate_prefill_)
         hold_prefill = interleave_left_ > 0;
     if (stream_uncovered && !hold_prefill)
         hold_decode = true;
@@ -3506,7 +3660,8 @@ const RadBatch* Scheduler::step(int* status) {
                 r.n_cached || end < 8192 || left <= 0 || r.n_computed <= 0 ||
                 r.n_computed % geo_.quantum || end != (int64_t)r.prompt.size() ||
                 r.media || r.embed || r.score || r.token_scores || r.parcel_out ||
-                !r.output.empty() || r.checkpoint_at > 0 || kv_->has_runtime_window(r.id)) {
+                !r.output.empty() || r.checkpoint_at > (ds41_shared_heads_ ? r.n_computed : 0) ||
+                kv_->has_runtime_window(r.id)) {
                 candidate = -1;
                 break;
             }
@@ -3523,6 +3678,11 @@ const RadBatch* Scheduler::step(int* status) {
                 span_slot = candidate;
         }
     }
+
+    const bool isolated = ds41_isolate_prefill_ && !hold_prefill && !tree_ && !overdue &&
+        running_.size() >= 2 && enc_want_.empty() &&
+        (waiting_.empty() || free_cards_.empty() || (int64_t)running_.size() >= admit_cap) &&
+        (span_slot = reserve_ds41_prefill(budget)) >= 0;
 
     /* A mixed step takes drafts like any other: the linear blocks run the recurrent path over its
      * decode rows and the chunked path over its prefill rows, so a verifying row rolls back as in
@@ -3607,7 +3767,9 @@ const RadBatch* Scheduler::step(int* status) {
         int64_t want;
         if (prefill && hold_prefill) { ++held_prefill_; ++i; continue; }
         if (!prefill && hold_decode) { ++held_decode_; ++i; continue; }
-        if (prefill) {
+        if (isolated) {
+            want = budget;  /* full chunk, no checkpoint, KV already reserved */
+        } else if (prefill) {
             const int64_t shares = share_step ? behind_pf + (admit_waits ? 1 : 0) : 0;
             const int64_t mixed_target_shares = mixed_target_active_ ? behind_pf + mixed_target_waits : 0;
             const int64_t reserve = share_step ? behind_dec + share_tok * shares : 0;
@@ -3723,7 +3885,7 @@ const RadBatch* Scheduler::step(int* status) {
          * only kEvictRounds times; past that the shortfall is preemption's to fix. */
         int evict_rounds = 0;
         bool failed = false, yielded = false, wait_export = false;
-        while (kv_->ensure_from(r.id, r.n_computed + want, r.n_computed) < 0) {
+        while (!isolated && kv_->ensure_from(r.id, r.n_computed + want, r.n_computed) < 0) {
             /* The cache gives blocks back before a running request does: a cached prefix saves
              * work done once, a running request is work in flight. Nothing else releases the
              * cache's references, so this also keeps publishing from leaking. */
@@ -4212,7 +4374,7 @@ const RadBatch* Scheduler::step(int* status) {
         case RAD_PHASE_MIXED:   ++m_.steps_mixed;   break;
         default:                ++m_.steps_decode;  break;
     }
-    if (cfg_.prefill_interleave != 0) {
+    if (cfg_.prefill_interleave != 0 || ds41_isolate_prefill_) {
         /* Armed only while a prompt continues past this step: after a last chunk nothing is left
          * to interleave, and holding would only keep the next request out. Nor after a chunk cut
          * at a chat prompt's history end (plan_chunk): what is left is the generation prompt and
@@ -4227,6 +4389,7 @@ const RadBatch* Scheduler::step(int* status) {
         }
         if (any_pf) interleave_left_ = any_decoding && (continues || !enc_want_.empty()) ? interleave_steps() : 0;
         else if (interleave_left_ > 0) --interleave_left_;
+        if (isolated && any_decoding) interleave_left_ = std::max<int64_t>(1, interleave_left_);
         if (held_prefill_ > 0) ++m_.steps_held;
     }
     for (const StepEntry& e : plan_.e)

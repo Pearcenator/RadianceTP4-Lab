@@ -24,6 +24,7 @@
 
 #include <algorithm>
 #include <cmath>
+#include <cstdlib>
 #include <chrono>
 #include <thread>
 
@@ -38,6 +39,13 @@ Server::Server(const Deps& d, const ServerOptions& o)
     if (!opt_.kv_cache_dtype.empty())
         metrics_.set_cache_config(opt_.kv_cache_dtype, opt_.kv_block_size, opt_.prefix_cache,
                                   opt_.prefix_cache_mib);
+    if (const char* v = std::getenv("RADIANCE_DS41_SHARED_HEADS");
+        deps_.tok && v && std::string_view(v) == "1")
+        ds41_user_token_ = deps_.tok->find("<｜User｜>");
+    if (const char* v = std::getenv("RADIANCE_PREFIX_TRACE"))
+        trace_prefix_ = std::string_view(v) == "1";
+    if (const char* v = std::getenv("RADIANCE_PREFIX_TRACE_HEADER"); trace_prefix_ && v && *v)
+        prefix_trace_header_ = v;
     lim_.model_id = opt_.model_id;
     lim_.version = opt_.version;
     lim_.max_ctx = opt_.max_ctx;
@@ -697,6 +705,19 @@ int Server::submit_all(const OaiRequest& r, std::vector<Generation>* gens, ApiEr
             g.index = idx;
             g.prompt_index = (int)p;
             g.sink = std::make_shared<Sink>();
+            if (r.endpoint == Endpoint::Chat && n_choices == 1 && !r.prompts[p].media) {
+                g.sink->prefix_trace = r.prefix_trace;
+                /* DeepSeek 4.1 renders the tools in the leading system section. Use
+                 * the actual control token after tokenization, including any BOS.
+                 * Unknown templates and media have no hint. The scheduler gates
+                 * whether this is worth a split and never trusts it as a hit. */
+                if (ds41_user_token_ >= 0) {
+                    const auto& ids = r.prompts[p].tokens;
+                    const auto first = std::find(ids.begin(), ids.end(), ds41_user_token_);
+                    if (first != ids.end())
+                        g.sink->shared_head = (int32_t)(first - ids.begin());
+                }
+            }
             if (r.want_logprobs) g.sink->enable_logprobs(r.n_logprobs);
             g.think.start(r.sp.reasoning);
             g.detok = deps_.tok->detokenizer(r.stop, r.preserved_tokens);
@@ -1869,6 +1890,19 @@ HttpResponse Server::handle_chat(const HttpRequest& req) {
     ApiError err;
     if (parse_chat_request(req.body, odeps_, lim_, &r, &err) < 0)
         return error_response(err, req.peer);
+    if (trace_prefix_ && r.n_choices() == 1 && !r.prompts[0].media) {
+        /* Only the client's ephemeral UUIDv4. Ignore missing or malformed
+         * headers, never fall back to the peer, account or session name. */
+        const auto key = req.header(prefix_trace_header_);
+        bool valid = key.size() == 36 && key[14] == '4' &&
+                     std::string_view("89ab").find(key[19]) != std::string_view::npos;
+        for (size_t i = 0; valid && i < key.size(); ++i) {
+            const char c = key[i];
+            valid = (i == 8 || i == 13 || i == 18 || i == 23) ? c == '-'
+                    : (c >= '0' && c <= '9') || (c >= 'a' && c <= 'f');
+        }
+        if (valid) r.prefix_trace = key;
+    }
     return serve(req, r);
 }
 

@@ -581,6 +581,14 @@ HttpResponse Server::handle_stats(const HttpRequest& req) {
          * the two hit at different granularities. Zero on a model with no recurrent state. */
         o["linear_hit_rate"] = m.linear_hit_rate;
         o["linear_cached_tokens"] = (double)m.linear_cached_tokens;
+        o["attn_cached_tokens"] = m.attn_cached_tokens;
+        o["prefix_checkpoint_tokens"] = m.prefix_checkpoint_tokens;
+        o["prefix_trace_pairs"] = m.prefix_trace_pairs;
+        o["prefix_trace_prompt_tokens"] = m.prefix_trace_prompt_tokens;
+        o["prefix_trace_common_tokens"] = m.prefix_trace_common_tokens;
+        o["prefix_trace_attn_tokens"] = m.prefix_trace_attn_tokens;
+        o["prefix_trace_checkpoint_tokens"] = m.prefix_trace_checkpoint_tokens;
+        o["prefix_trace_covered_tokens"] = m.prefix_trace_covered_tokens;
         o["checkpoints_written"] = (double)m.checkpoints_written;
         /* Why snapshots went and why hits reused nothing: on a hybrid model these say why a
          * long prompt was prefilled again. `hit_cut_tokens` is the checkpoint shortfall,

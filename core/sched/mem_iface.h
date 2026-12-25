@@ -248,6 +248,7 @@ struct IPrefixCache {
     /* The drafter's refill window (Scheduler::init): retention keeps a snapshot that deep below a
      * session's tip, so a refill-capped hit has one to end on (PrefixCache::set_drafter_floor). */
     virtual void set_drafter_floor(int64_t) {}
+    virtual void set_shared_head_checkpoints(bool) {}
 
     /* Publish what this sequence computed so a later request sharing the prefix can adopt it.
      * `blocks[i]` is the block table of cached_groups()[i]; `n_tokens` is how many tokens are
@@ -701,6 +702,7 @@ struct PCBinding final : IPrefixCache {
     void release(const Request& r) override { m->release(r.id); }
     const std::vector<int32_t>& cached_groups() const override { return m->cached_groups(); }
     void set_drafter_floor(int64_t tokens) override { m->set_drafter_floor(tokens); }
+    void set_shared_head_checkpoints(bool on) override { m->set_shared_head_checkpoints(on); }
 
     /* Indexes prompt ++ output: the next turn sends the reply back in its prompt, so indexing the
      * prompt alone would stop hitting at the first assistant token. */

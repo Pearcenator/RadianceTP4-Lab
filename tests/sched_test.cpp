@@ -874,6 +874,179 @@ struct TailFixture : Fixture {
         cfg.prefill_tail_64 = true;
     }
 };
+
+struct Ds41TailEnv {
+    static constexpr const char* key = "RADIANCE_DS41_TAIL_MIN";
+    bool present = std::getenv(key) != nullptr;
+    std::string saved = present ? std::getenv(key) : "";
+    explicit Ds41TailEnv(const char* value) { setenv(key, value, 1); }
+    ~Ds41TailEnv() {
+        if (present) setenv(key, saved.c_str(), 1);
+        else unsetenv(key);
+    }
+};
+}
+
+namespace {
+struct PrefixTestEnv {
+    const char* key;
+    bool present;
+    std::string saved;
+    PrefixTestEnv(const char* k, bool on) : key(k), present(std::getenv(k) != nullptr),
+        saved(present ? std::getenv(k) : "") { setenv(k, on ? "1" : "0", 1); }
+    ~PrefixTestEnv() {
+        if (present) setenv(key, saved.c_str(), 1);
+        else unsetenv(key);
+    }
+};
+}
+
+TEST(ds41_tools_checkpoint_obeys_resume_policy_and_prefers_a_deeper_fork) {
+    for (int mode = 0; mode < 8; ++mode) {
+        PrefixTestEnv env("RADIANCE_DS41_SHARED_HEADS", mode != 1);
+        server::Sink sink;
+        sink.shared_head = 2631;
+        TailFixture f;
+        if (mode != 2) f.prog.meta.arch_id = "deepseek41";
+        f.cfg.prefix_exact = mode == 3;
+        f.cfg.prefill_tail_64 = false;
+        REQUIRE_EQ(f.start(), RAD_OK);
+        if (mode == 4 || mode == 7) {
+            const int fork = mode == 4 ? 4096 : 1024;
+            f.seed_pc(fork);
+            f.pc.branch_at = fork;
+        }
+        if (mode == 5) f.seed_pc(2624, 2624, 3);
+        auto r = f.request(8000, 1);
+        r->history_end = 7992;
+        r->sink = &sink;
+        if (mode == 6) r->checkpoint_at = 1024;
+        const uint64_t id = f.add(std::move(r));
+        REQUIRE(id);
+        REQUIRE(f.sch.step() != nullptr);
+        const int64_t want = mode == 0 ? 2624 : mode == 4 ? 4096 : mode >= 6 ? 1024 : 0;
+        CHECK_EQ(f.sch.find(id)->checkpoint_at, want);
+        if (mode == 5) CHECK_EQ(f.sch.find(id)->n_cached, 2624);
+        f.commit_plain();
+        for (int i = 0; i < 10 && f.sch.step(); ++i) f.commit_plain();
+        if (want) CHECK(std::find(f.pc.committed.begin(), f.pc.committed.end(), want)
+                        != f.pc.committed.end());
+    }
+}
+
+TEST(prefix_trace_compares_only_previous_admitted_prompt_of_same_run) {
+    for (bool enabled : {false, true}) {
+        PrefixTestEnv env("RADIANCE_PREFIX_TRACE", enabled);
+        server::Sink sinks[7];
+        Fixture f;
+        REQUIRE_EQ(f.start(), RAD_OK);
+        auto send = [&](int i, const char* run, int changed) {
+            sinks[i].prefix_trace = run;
+            auto r = f.request(700, 1);
+            r->sink = &sinks[i];
+            if (changed >= 0) r->prompt[changed] = 77;
+            REQUIRE(f.add(std::move(r)));
+            for (int k = 0; k < 10 && f.sch.step(); ++k) f.commit_plain();
+        };
+        send(0, "a", -1);
+        send(1, "b", 0);
+        send(2, "", 0);
+        f.seed_pc(304, 256, 3);
+        send(3, "a", 519);
+        auto m = f.sch.metrics();
+        CHECK_EQ(m.prefix_checkpoint_tokens, 256);
+        CHECK_EQ(m.prefix_trace_pairs, enabled ? 1 : 0);
+        CHECK_EQ(m.prefix_trace_common_tokens, enabled ? 512 : 0);
+        CHECK_EQ(m.prefix_trace_attn_tokens, enabled ? 304 : 0);
+        CHECK_EQ(m.prefix_trace_checkpoint_tokens, enabled ? 256 : 0);
+        CHECK_EQ(m.prefix_trace_covered_tokens, enabled ? 256 : 0);
+        /* A hit via another run may be longer than the shared part. */
+        send(4, "a", 65);
+        send(5, "a", 0);
+        m = f.sch.metrics();
+        CHECK_EQ(m.prefix_trace_pairs, enabled ? 3 : 0);
+        CHECK_EQ(m.prefix_trace_prompt_tokens, enabled ? 2100 : 0);
+        CHECK_EQ(m.prefix_trace_common_tokens, enabled ? 576 : 0);
+        CHECK_EQ(m.prefix_trace_covered_tokens, enabled ? 320 : 0);
+        f.sch.reset_prefix_cache();
+        send(6, "a", 0);
+        CHECK_EQ(f.sch.metrics().prefix_trace_pairs, m.prefix_trace_pairs);
+    }
+}
+
+TEST(ds41_tail_min_keeps_short_turns_without_extra_periodic_checkpoints) {
+    Ds41TailEnv env("2048");
+    for (int interval : {16384, 32768}) {
+        TailFixture f;
+        f.prog.meta.arch_id = "deepseek41";
+        f.cfg.prefill_tail_64 = false;
+        f.cfg.checkpoint_interval = f.pc.interval = interval;
+        REQUIRE_EQ(f.start(), RAD_OK);
+        CHECK_EQ(f.sch.tail_checkpoint(2047), -1);
+        CHECK_EQ(f.sch.tail_checkpoint(2048), 2048);
+        CHECK_EQ(f.sch.tail_checkpoint(interval + 2047), -1);
+        CHECK_EQ(f.sch.tail_checkpoint(interval + 2051), interval + 2048);
+        int64_t ck = -1;
+        auto chat = f.request(16000, 1);
+        chat->history_end = 15991;
+        CHECK_EQ(f.sch.plan_chunk(4096, 16000, 4096, &ck, 0, chat.get()), 4096);
+        CHECK_EQ(ck, -1);
+        CHECK_EQ(f.sch.plan_chunk(12288, 16000, 4096, &ck, 0, chat.get()), 3696);
+        CHECK_EQ(ck, 15984);
+        CHECK_EQ(f.sch.plan_chunk(15984, 16000, 4096, &ck, 0, chat.get()), 16);
+        CHECK_EQ(ck, -1);
+        CHECK_EQ(f.sch.plan_chunk(4096, 8191, 4096, &ck), 4080);
+        CHECK_EQ(ck, 8176);
+        CHECK_EQ(f.sch.plan_chunk(interval - 4096, interval + 32, 4096, &ck), 4096);
+        CHECK_EQ(ck, interval);
+    }
+}
+
+TEST(ds41_tail_min_is_opt_in_and_respects_the_resume_policy) {
+    for (int mode = 0; mode < 6; ++mode) {
+        Ds41TailEnv env(mode == 0 ? "0" : mode == 5 ? "bad" : "2048");
+        TailFixture f;
+        if (mode != 1) f.prog.meta.arch_id = "deepseek41";
+        f.cfg.prefill_tail_64 = false;
+        f.cfg.prefix_cache = mode != 2;
+        f.cfg.prefill_tail_snapshot = mode != 3;
+        f.cfg.prefix_exact = mode == 4;
+        if (mode == 5) {
+            CHECK_EQ(f.start(), RAD_E_INVAL);
+            continue;
+        }
+        REQUIRE_EQ(f.start(), RAD_OK);
+        CHECK_EQ(f.sch.tail_checkpoint(7999), -1);
+    }
+}
+
+TEST(ds41_ced_sees_the_actual_tail_cut_before_the_first_interval) {
+    Ds41TailEnv env("2048");
+    /* A history snapshot 2544 tokens after the first chunk is inside the 2560-token
+     * CED margin. With an editable suffix the history itself is outside that margin. */
+    for (bool editable : {false, true}) {
+        TailFixture f;
+        f.prog.meta.arch_id = "deepseek41";
+        f.cfg.prefill_tail_64 = editable;
+        f.cfg.checkpoint_interval = f.pc.interval = 16384;
+        REQUIRE_EQ(f.start(), RAD_OK);
+        const int history = 8192 + 2544 + (editable ? 64 : 0);
+        auto chat = f.request(history + 32, 1);
+        chat->history_end = history;
+        REQUIRE(f.add(std::move(chat)) != 0);
+        const auto* first = f.step_req();
+        REQUIRE(first);
+        CHECK_EQ(first->n_tok, 8192);
+        CHECK_EQ(first->n_checkpoints, 0);
+        CHECK_EQ(first->ckpt_next, 2544);
+        f.commit_plain();
+        const auto* second = f.step_req();
+        REQUIRE(second);
+        CHECK_EQ(second->n_tok, 2544);
+        REQUIRE_EQ(second->n_checkpoints, 1);
+        CHECK_EQ(second->checkpoint_tok[0], 2543);
+        f.commit_plain();
+    }
 }
 
 TEST(linear_tail_margin_checkpoints_before_the_edited_suffix) {
@@ -5569,6 +5742,103 @@ static void share_fixture(Fixture& f, int64_t mode) {
     f.build(/*blocks=*/4096, /*states=*/64, /*max_tok=*/512, /*max_ctx=*/4096);
     f.cfg.checkpoint_interval = 512;
     f.cfg.busy_prefill_chunk = mode;
+}
+
+struct Ds41IsolateEnv {
+    static constexpr const char* key = "RADIANCE_DS41_ISOLATE_PREFILL";
+    bool present = std::getenv(key) != nullptr;
+    std::string saved = present ? std::getenv(key) : "";
+    explicit Ds41IsolateEnv(bool on = true) { setenv(key, on ? "1" : "0", 1); }
+    ~Ds41IsolateEnv() {
+        if (present) setenv(key, saved.c_str(), 1);
+        else unsetenv(key);
+    }
+};
+
+TEST(ds41_isolate_prefill_preserves_decode_drafts_and_services_arrivals) {
+    Ds41IsolateEnv env;
+    Fixture f(8192, 64, 2048, 32768);
+    f.prog.meta.arch_id = "deepseek41";
+    f.cfg.checkpoint_interval = 16384;
+    f.cfg.busy_prefill_chunk = 2048;
+    f.start_spec(3);
+    const auto d = f.submit(32, 256);
+    f.step_commit();
+    const auto p = f.submit(24000, 32);
+    REQUIRE(f.sch.step());
+    CHECK_EQ(f.sch.plan().phase, RAD_PHASE_MIXED);   /* admission still shares */
+    f.commit_plain();
+    CHECK_OK(f.set_draft(d, {21, 22, 23}));
+    const auto* batch = f.sch.step();
+    REQUIRE(batch != nullptr);
+    CHECK_EQ(batch->phase, RAD_PHASE_PREFILL);
+    REQUIRE_EQ(f.sch.plan().e.size(), 1u);
+    CHECK_EQ(f.sch.plan().e.front().seq, p);
+    CHECK_EQ(batch->n_tok, 2048);
+    CHECK(batch->n_ahead >= 2560);
+    CHECK_EQ(batch->n_checkpoints, 0);
+    f.commit_plain();
+    const auto q = f.submit(32, 8);
+    REQUIRE(f.sch.step());
+    REQUIRE_EQ(f.sch.plan().e.size(), 1u);
+    CHECK_EQ(f.sch.plan().e.front().seq, d);
+    CHECK_EQ(f.sch.plan().e.front().n_spec, 3);
+    CHECK(f.sch.step_next() == nullptr);   /* held prefill gets a turn */
+    f.commit_plain();
+    REQUIRE(f.sch.step());
+    CHECK_EQ(f.sch.plan().phase, RAD_PHASE_MIXED);
+    CHECK(std::any_of(f.sch.plan().e.begin(), f.sch.plan().e.end(),
+                      [q](const StepEntry& e) { return e.seq == q; }));
+    f.commit_plain();
+}
+
+TEST(ds41_isolated_prefill_resumes_after_the_system_checkpoint) {
+    Ds41IsolateEnv env;
+    PrefixTestEnv heads("RADIANCE_DS41_SHARED_HEADS", true);
+    server::Sink sink;
+    sink.shared_head = 1344;
+    Fixture f(8192, 64, 2048, 32768);
+    f.prog.meta.arch_id = "deepseek41";
+    f.cfg.checkpoint_interval = 16384;
+    f.cfg.busy_prefill_chunk = 2048;
+    REQUIRE_OK(f.start());
+    f.submit(32, 256);
+    f.step_commit();
+    const auto p = f.submit_to(&sink, 24000, 32);
+    REQUIRE(f.sch.step());
+    CHECK_EQ(f.sch.find(p)->checkpoint_at, 1344);
+    f.commit_plain();
+    CHECK_EQ(f.sch.find(p)->n_computed, 1344);
+    const auto* batch = f.sch.step();
+    REQUIRE(batch != nullptr);
+    CHECK_EQ(batch->phase, RAD_PHASE_PREFILL);
+    CHECK_EQ(batch->n_tok, 2048);
+    CHECK(batch->n_ahead >= 2560);
+    f.commit_plain();
+}
+
+TEST(ds41_isolate_prefill_falls_back_when_ordinary_scheduling_is_required) {
+    for (int mode : {0, 1, 2, 3, 4, 5}) {
+        Ds41IsolateEnv env(mode != 0);
+        Fixture f(8192, 64, 2048, 32768);
+        f.prog.meta.arch_id = mode == 1 ? "other" : "deepseek41";
+        f.cfg.checkpoint_interval = mode == 2 ? 4096 : 16384;
+        f.cfg.busy_prefill_chunk = 2048;
+        REQUIRE_OK(f.start());
+        const auto d = f.submit(32, 256, mode == 3 ? 1 : 0);
+        f.step_commit();
+        const auto p = f.submit(mode == 4 ? 3500 : 24000, 32);
+        f.step_commit();
+        if (mode == 5) {   /* an allocator can refuse even after the capacity check */
+            f.kv.ensure_fail_id = p;
+            f.kv.ensure_error = RAD_E_FULL;
+        }
+        REQUIRE(f.sch.step());
+        REQUIRE(!f.sch.plan().e.empty());
+        CHECK_EQ(f.sch.plan().e.front().seq, d);
+        CHECK(!f.sch.plan().e.front().is_prefill);
+        f.commit_plain();
+    }
 }
 
 /* With `off`, once the long prefill owns the step a newly arriving request is not even admitted

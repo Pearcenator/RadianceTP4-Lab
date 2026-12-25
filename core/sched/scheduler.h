@@ -166,6 +166,7 @@ struct SchedReq {
      * owed. Counted once, when admission succeeds; counting each retry of a request that does not
      * fit would inflate the prompt and hit totals. */
     int32_t  hit_attn = 0;
+    int32_t  hit_checkpoint = 0;   /* deepest snapshot at lookup, before restore cuts */
     bool     hit_owed = false;
     /* Why that hit was cut, for the counters (SchedMetrics::hit_cut_*): to nothing, or to a
      * snapshot more than an interval below it. */
@@ -826,6 +827,27 @@ private:
      * plans, true only for a prefill alone in its step, and read by plan_chunk. True outside a
      * step, so plan_chunk called directly answers for a span. */
     bool          span_now_ = true;
+    /* A full, prompt-only step can use DeepSeek's early exit. A decoder which sits the
+     * chunk out gets at least one decode-only step immediately afterwards. */
+    bool          ds41_isolate_prefill_ = false;
+    int32_t       reserve_ds41_prefill(int64_t budget);
+    /* Minimum reusable rows past the last interval (or prompt start) to justify a
+     * nearest-resume tail cut. Zero leaves the ordinary interval policy in charge. */
+    int64_t       ds41_tail_min_ = 0;
+    bool          ds41_shared_heads_ = false;
+
+    /* Diagnostic only. No raw prompts, no cache lookups by run ID and no allocation
+     * during admission. One digest per 16 tokens, at most 4 MiB per scheduler. */
+    static constexpr int32_t kTraceBlock = 16;
+    static constexpr int32_t kTraceLimit = 262144;
+    struct PrefixRun {
+        std::string key;
+        int64_t last_us = 0;
+        std::vector<uint64_t> blocks;
+    };
+    std::vector<PrefixRun> prefix_runs_;
+    void observe_prefix(const SchedReq& s);
+    void clear_prefix_runs();
     /* A request finished while others still run: the next step is planned at the shared budget,
      * not a span (step()), so that the finished conversation's next turn, which a client sends at
      * once, waits for a shared step rather than a spanned one. Consumed by that step. */
