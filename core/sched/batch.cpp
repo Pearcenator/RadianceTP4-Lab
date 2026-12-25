@@ -769,8 +769,9 @@ void BatchBuilder::fini() {
 }
 
 /* ------------------------------------------------------------------ derivations */
-int BatchBuilder::run_derivations(const StepPlan& plan, Set& s, int32_t step, int64_t n_out,
+int BatchBuilder::run_derivations(const StepPlan& plan, Set& s, Out& o, int32_t step, int64_t n_out,
                                   const int32_t* cuts, int n_cut) {
+    o.derived_host.clear();
     if (derived_.empty()) return RAD_OK;
 
     DeriveInput in;
@@ -821,6 +822,7 @@ int BatchBuilder::run_derivations(const StepPlan& plan, Set& s, int32_t step, in
             last = &d;
         }
 
+        if (d.produced > 0) o.derived_host.push_back({ d.handle, host });
         if (!std::strcmp(d.name, "prefill_tail") || !std::strcmp(d.name, "prefill_tail_anchors")) {
             if (d.produced <= 1) continue;  /* empty/full decision is host-only */
         }
@@ -1630,7 +1632,7 @@ const RadBatch* BatchBuilder::build(const StepPlan& plan, const IKVManager& kv, 
     }
 
     /* Derivations read the host staging: after the fills, before the event. */
-    if (const int st = run_derivations(plan, s, step, n_out, ck_rows, n_cut); st < 0) {
+    if (const int st = run_derivations(plan, s, o, step, n_out, ck_rows, n_cut); st < 0) {
         drain_staged_ranks(ranks_.size());
         RAD_ERR("step batch: run_derivations -> %s", rad_strerror(st));
         return fail(st, 0, "step derivations failed");
@@ -1821,6 +1823,15 @@ const std::vector<int32_t>* BatchBuilder::step_seq_ctx(const RadBatch* b) const 
     return nullptr;
 }
 
+const std::vector<std::pair<rad_buf, const void*>>*
+BatchBuilder::step_derived_host(const RadBatch* b) const {
+    if (!b) return nullptr;
+    for (const Out& o : out_)
+        for (const RadBatch& rb : o.batch)
+            if (&rb == b) return &o.derived_host;
+    return nullptr;
+}
+
 const RadBatch* BatchBuilder::batch_for(int rank) const {
     if (out_last_ < 0) return nullptr;
     const Out& o = out_[out_last_];
@@ -1967,6 +1978,7 @@ const RadBatch* BatchBuilder::build_encoder(const std::vector<EncoderPart>& part
     /* An encoder pass runs no sequence's KV. */
     o.has_seqs = false;
     o.seqs.clear();
+    o.derived_host.clear();
     for (size_t r = 0; r < ranks_.size(); ++r) {
         RadBatch& B = o.batch[r];
         B = RadBatch{};

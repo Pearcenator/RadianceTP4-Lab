@@ -1717,7 +1717,7 @@ extern "C" int RAD_SHAPES_FN(shape_ar_rmsnorm_post_had_quant_i8g)(const RadParam
     const int64_t M = pi(p, n_p, "M");
     const int64_t n = pi(p, n_p, "n");
     const int64_t g = pi(p, n_p, "group", RAD_SHAPES_SYM(I8_GROUP_WIDE));
-    if (g != RAD_SHAPES_SYM(I8_GROUP_WIDE)) return RAD_E_UNSUPPORTED;
+    if (g != RAD_SHAPES_SYM(I8_GROUP) && g != RAD_SHAPES_SYM(I8_GROUP_WIDE)) return RAD_E_UNSUPPORTED;
     const RadOpdDesc l[] = {
         opd((uint32_t)RAD_BF16, M, n),              /* 0: x inout */
         opd((uint32_t)RAD_BF16, M, n),              /* 1: residual inout */

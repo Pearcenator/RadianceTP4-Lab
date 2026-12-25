@@ -368,6 +368,16 @@ public:
     int ckpt_snap_at(rad_kvgroup g, int layer, int k);
     /* The armed step's cuts (rad_ckpt_cuts): their count, the rows into *rows; 0 unarmed. */
     int ckpt_cuts(const int32_t** rows) const;
+    /* Host staging mirrors of derived buffers for the current step (rad_buf_host_ptr). */
+    void set_derived_host(const std::vector<std::pair<rad_buf, const void*>>* dh) {
+        derived_host_ = dh;
+    }
+    const void* buf_host_ptr(rad_buf b) const {
+        if (!derived_host_ || b == RAD_NULL_HANDLE) return nullptr;
+        for (const auto& kv : *derived_host_)
+            if (kv.first == b) return kv.second;
+        return nullptr;
+    }
     /* Whether the armed step snapshotted group `g`'s pool layer `li` (a group-local index, as the
      * stage lays it out) into snapshot `k`; a layer the step left alone holds the snapshot's state
      * at the step's end and the engine copies it in (Engine::save_checkpoints). */
@@ -583,6 +593,7 @@ private:
     int  check_domain_layout(rad_op h, int domain, std::string* why) const;
     void profile_collect();
     uint64_t route_dropped_ = 0;
+    const std::vector<std::pair<rad_buf, const void*>>* derived_host_ = nullptr;
 
     /* Handle-to-pointer resolution for the issue path and rad_weight_ptr. Waits on a pending mover
      * event on the stream, never on the host. */

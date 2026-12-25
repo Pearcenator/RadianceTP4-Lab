@@ -220,6 +220,8 @@ public:
     const std::vector<uint64_t>* step_seqs(const RadBatch* b) const;
     /* Pre-step context lengths (tokens already in KV cache before this step) matching step_seqs. */
     const std::vector<int32_t>*  step_seq_ctx(const RadBatch* b) const;
+    /* Host mirrors of derived buffers produced for `b`, as (handle, host_ptr) pairs. */
+    const std::vector<std::pair<rad_buf, const void*>>* step_derived_host(const RadBatch* b) const;
 
     /* Longest sequence a batch can describe, in tokens, as sized into the block-table rows at
      * init. A position at or past it cannot be addressed. */
@@ -362,6 +364,7 @@ private:
         /* The build's sequences and pre-step ctx_len in row order; none for an encoder pass. */
         std::vector<uint64_t>                     seqs;
         std::vector<int32_t>                      seq_ctx;
+        std::vector<std::pair<rad_buf, const void*>> derived_host;
         bool                                      has_seqs = false;
     };
 
@@ -499,7 +502,7 @@ private:
     void carve(Set& s, char* base);
     /* Reserve `need` bytes of the ring, waiting for old uploads when it is full. */
     int  reserve(int64_t need, int64_t* off);
-    int  run_derivations(const StepPlan& plan, Set& s, int32_t step, int64_t n_out,
+    int  run_derivations(const StepPlan& plan, Set& s, Out& o, int32_t step, int64_t n_out,
                          const int32_t* cuts, int n_cut);
     int  build_groups(const StepPlan& plan, const IKVManager& kv, Set& s, Out& o, int step,
                       uint64_t* bad_seq = nullptr);

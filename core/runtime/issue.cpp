@@ -2244,4 +2244,8 @@ void* rad_buf_ptr(RadCtx* c, rad_buf b) {
     return c ? static_cast<rad::Ctx*>(c)->buf_ptr(b) : nullptr;
 }
 
+const void* rad_buf_host_ptr(RadCtx* c, rad_buf b) {
+    return c ? static_cast<rad::Ctx*>(c)->buf_host_ptr(b) : nullptr;
+}
+
 }  /* extern "C" */

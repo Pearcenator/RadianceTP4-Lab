@@ -251,9 +251,12 @@ public:
 
     /* The batch the last build produced for one rank; see BatchBuilder::batch_for. */
     const RadBatch* batch_for(int rank) const { return builder_.batch_for(rank); }
-    /* See BatchBuilder::step_seqs / step_seq_ctx. */
+    /* See BatchBuilder::step_seqs / step_seq_ctx / step_derived_host. */
     const std::vector<uint64_t>* step_seqs(const RadBatch* b) const { return builder_.step_seqs(b); }
     const std::vector<int32_t>*  step_seq_ctx(const RadBatch* b) const { return builder_.step_seq_ctx(b); }
+    const std::vector<std::pair<rad_buf, const void*>>* step_derived_host(const RadBatch* b) const {
+        return builder_.step_derived_host(b);
+    }
     /* The advance's view of that build on one rank; see BatchBuilder::advance_args. Also carries
      * the serial head's shape, which only the draft passes' modes read. */
     AdvanceArgs advance_args(int rank) const {
