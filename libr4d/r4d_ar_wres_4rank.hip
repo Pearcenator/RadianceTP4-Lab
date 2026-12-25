@@ -596,6 +596,8 @@ extern "C" int r4d_ar_wres_write_read_had_quant_i8g_4rank(
 
     const long slot_bytes = 2L * 4L * slot_stride16 * 16L;
     const long flag_bytes = (long)nb * 4L * (long)sizeof(unsigned int);
+    const long wake_bytes =
+        ((long)(4 + 2) * R4D_AR_WIDE_MAX_BLOCKS + 1) * (long)sizeof(unsigned int);
     r4d_ar_check_extent(my_scratch, slot_bytes, "ar_wres_write_read_had_quant_i8g_4rank", "my_scratch");
     r4d_ar_check_extent(my_flags, flag_bytes, "ar_wres_write_read_had_quant_i8g_4rank", "my_flags");
     r4d_ar_check_extent(seq_ctrs, 2L * R4D_AR_WIDE_MAX_BLOCKS * (long)sizeof(unsigned int),
@@ -603,6 +605,8 @@ extern "C" int r4d_ar_wres_write_read_had_quant_i8g_4rank(
     for (int i = 0; i < 3; ++i) {
         r4d_ar_check_extent(peer_scratch[i], slot_bytes, "ar_wres_write_read_had_quant_i8g_4rank", "peer scratch");
         r4d_ar_check_extent(peer_flags[i], flag_bytes, "ar_wres_write_read_had_quant_i8g_4rank", "peer flags");
+        r4d_ar_check_extent(peer_flags[i], wake_bytes, "ar_wres_write_read_had_quant_i8g_4rank",
+                            "peer flags (wake word)");
     }
 
     const bool g256 = group == 256;

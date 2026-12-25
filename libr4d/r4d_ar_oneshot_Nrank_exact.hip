@@ -747,13 +747,13 @@ static void ar_hc_write_wide_launch(const long* peer_scratch, const long* peer_f
     r4d_ar_check_extent(peer_flags[i], flag_bytes, "ar_hc_write", "peer flags");
   }
 
-  /* The register form's wake word, behind the flags and the check words (r4d_ar_entry.hip). */
+  /* The wake word behind the flags and check words (r4d_ar_entry.hip). */
   const long wake_bytes = ((long)(WS + 2) * R4D_AR_WIDE_MAX_BLOCKS + 1) * (long)sizeof(unsigned int);
+  for (int i = 0; i < NPEERS; ++i)
+    r4d_ar_check_extent(peer_flags[i], wake_bytes, "ar_hc_write", "peer flags (wake word)");
 
   hipStream_t st = (hipStream_t)stream_i;
   if (ar4_reg_fits(reg, n16, nb, nt, hc)) {
-    for (int i = 0; i < NPEERS; ++i)
-      r4d_ar_check_extent(peer_flags[i], wake_bytes, "ar_hc_write", "peer flags (wake word)");
 #define R4D_ARHW4R(CH_)                                                                         \
     r4d_ar_hc_write_wide_reg_kernel<WS, CH_><<<nb, nt, 0, st>>>(                                \
         (int4*)y, peers, (const int4*)my_scratch, (unsigned int*)my_flags,                     \
@@ -890,6 +890,12 @@ static void ar_gather_hc_write_wide_launch(
   G.ye_ld = ye_ld; G.ew_ld = ew_ld; G.sh_ld = sh_ld; G.sg_ld = sg_ld;
   G.top_k = (int)top_k; G.T = (int)(M * top_k); G.sig = (int)sig;
 
+  const long wake_bytes =
+      ((long)(WS + 2) * R4D_AR_WIDE_MAX_BLOCKS + 1) * (long)sizeof(unsigned int);
+  for (int i = 0; i < NPEERS; ++i)
+    r4d_ar_check_extent(peer_flags[i], wake_bytes, "ar_gather_hc_write",
+                        "peer flags (wake word)");
+
   hipStream_t st = (hipStream_t)stream_i;
   /* The inverse table's two launches stay plain; the table form has a chained form and, at one
    * word a thread, a register form. */
@@ -906,11 +912,6 @@ static void ar_gather_hc_write_wide_launch(
     return;
   }
   if (ar4_reg_fits(reg, n16, nb, nt, hc)) {
-    const long wake_bytes =
-        ((long)(WS + 2) * R4D_AR_WIDE_MAX_BLOCKS + 1) * (long)sizeof(unsigned int);
-    for (int i = 0; i < NPEERS; ++i)
-      r4d_ar_check_extent(peer_flags[i], wake_bytes, "ar_gather_hc_write",
-                          "peer flags (wake word)");
 #define R4D_ARGHW4R(CH_)                                                                        \
     r4d_ar_gather_hc_write_wide_reg_kernel<WS, CH_><<<nb, nt, 0, st>>>(                         \
         (int4*)y, peers, (const int4*)my_scratch, (unsigned int*)my_flags,                     \

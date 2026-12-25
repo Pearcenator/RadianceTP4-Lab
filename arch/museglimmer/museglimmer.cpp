@@ -77,7 +77,7 @@ struct MuseJunction {
     rad_op     op = 0;
     rad_op     op_sp = 0;
     int64_t    hi = 0;
-    int64_t    sp_lo = 4, sp_hi = 16;
+    int64_t    sp_lo = 4, sp_hi = 64;
     rad_buf    x = 0, res = 0, q8 = 0, s8 = 0;
     rad_weight w = 0, wp = 0;
 
@@ -980,7 +980,7 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
         (g.world == 2 || g.world == 4) && g.wire_exact && !m.calib.on &&
         g.n_embd % 256 == 0 && g.n_embd <= 28672 &&
         rad_op_declared(b, "ar_rmsnorm_post_had_quant_i8g")) {
-        const int64_t max_rows = g.world == 4 ? std::min<int64_t>(g.max_tok, 32) : g.max_tok;
+        const int64_t max_rows = g.world == 4 ? std::min<int64_t>(g.max_tok, 64) : g.max_tok;
         const bool allow_sp = (g.world == 4);
         bool ok = true, any = false;
         for (size_t li = 0; li < m.layers.size(); ++li) {

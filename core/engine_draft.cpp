@@ -1457,7 +1457,14 @@ int Engine::issue_block_drafter(int step, StepOut& so) {
         return RAD_OK;
     }
     /* --draft-coupling: stage draws only once a query batch will actually run. */
-    if (mtp_couple_) RAD_TRY(stage_couple_draws(block_row_.data(), n));
+    if (mtp_couple_) {
+        RAD_TRY(stage_couple_draws(block_row_.data(), n));
+        for (int i = 0; i < n; ++i)
+            block_row_[(size_t)i].coupled =
+                ((couple_draw_stage_[couple_stage_slot_][(size_t)i].mode & 0xFFu) == 1u);
+    } else {
+        for (int i = 0; i < n; ++i) block_row_[(size_t)i].coupled = false;
+    }
     RAD_TRY(advance_all(ADV_BLOCK, 0, false));
     RAD_TRY(block_pass(qb, "query", step));
     RAD_TRY(advance_all(ADV_BTAKE, steps, true, n));
@@ -1649,7 +1656,8 @@ int Engine::finish_block_drafter(const StepOut& so) {
          * emits next whatever window the step took from it (Scheduler::conf_note). */
         if (k_conf >= 0 && conf_got_[(size_t)i] > 0)
             sched_.conf_note(seq, d, &conf_z_[(size_t)i * DraftConfSeq::kPos],
-                             std::min(steps, (int)conf_got_[(size_t)i]));
+                             std::min(steps, (int)conf_got_[(size_t)i]),
+                             k_use, block_row_[(size_t)i].coupled);
         const int rc = sched_.set_draft(seq, d, k_use, tree_ ? S.par : nullptr);
         if (mtp_couple_)
             RAD_TRY(bind_couple(seq, i, k_use, rc == RAD_OK, block_row_[(size_t)i].card));

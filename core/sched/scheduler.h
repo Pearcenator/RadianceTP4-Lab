@@ -439,7 +439,8 @@ public:
     };
     bool     draft_conf_on() const { return conf_on_; }
     void     conf_choose(const ConfRow* rows, int n, int* k_out);
-    void     conf_note(uint64_t id, const int32_t* tokens, const float* z, int np);
+    void     conf_note(uint64_t id, const int32_t* tokens, const float* z, int np,
+                       int k_verified = -1, bool coupled = false);
     /* Drafts scored so far, and the steps whose window was chosen at K (for tests and the log). */
     int64_t  draft_conf_scored() const { std::lock_guard<std::mutex> lk(mu_); return conf_.scored(); }
     int64_t  draft_conf_chosen(int k) const { std::lock_guard<std::mutex> lk(mu_); return conf_.chosen(k); }
@@ -622,6 +623,7 @@ public:
         uint64_t seq = 0;
         int32_t  slot = -1;
         int32_t  card = -1;
+        bool     coupled = false;
     };
     /* `block` is the drafter's trained block in rows, `depth` how many tokens it proposes (the
      * last `depth` rows), `window` its attention window (0 for none) and `mask` the token id its

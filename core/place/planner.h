@@ -227,6 +227,7 @@ public:
 
     /* Nonzero only for --expert-fast-adapt. Separates the trunk and drafter's profile priors. */
     int32_t  adapt_trunk_layers = 0;
+    float    adapt_top_k_local = 0.0f;
 
     std::vector<Placement> weight;         /* by rad_weight; index 0 is the sentinel */
     std::vector<MoveUnit>  units;
