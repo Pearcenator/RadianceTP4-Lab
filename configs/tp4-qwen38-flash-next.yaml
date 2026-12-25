@@ -36,7 +36,9 @@ models:
     draft-depth-stop: 0.88
     draft-depth-lag: 1
     draft-depth-load: "on"
-    prefill-span: 1
+    prefill-span: 4
+    prefill-span-min: 0
+    prefill-span-first: "on"
     busy-prefill-chunk: 1088
     prefix-resume: nearest
     reasoning-effort-map:

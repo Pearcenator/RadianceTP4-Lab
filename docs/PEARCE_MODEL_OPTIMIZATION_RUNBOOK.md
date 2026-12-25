@@ -69,7 +69,7 @@ End-to-end playbook for onboarding, quantizing, accelerating, verifying, and rel
 2. Full host unit suite (`ctest -L unit -LE gpu`) passing 100%.
 3. `--passes 20` BetterBench `26.12.2.2` on TP4 (`256 GiB`) and live-verified TP2 (`128 GiB`) preset.
 4. Rendered visual sanity checks (GIFs for animated SVGs — Discord renders `.svg` as code).
-5. Generate TP1–TP4 presets (`tools/ds41_presets.py` pattern), ingest JSONs via `scripts/record_benchmark.py`, update `README.md`, `TP4-LAB.md`, `docs/benchmarks/history.json`, `docs/benchmarks/summary.svg`, and sync the live Codeberg PR table.
+5. Generate TP1–TP4 presets (`tools/ds41_presets.py` pattern), ingest JSONs via `scripts/record_benchmark.py` (which updates `docs/benchmarks/history.json`, `docs/benchmarks/summary.svg`, and the `README.md` table in one command; verified by `python3 scripts/record_benchmark.py --check`), update `TP4-LAB.md`, and sync the live Codeberg PR table.
 6. Push clean, isolated upstream PRs to `StillDeadcode/radiance` (including `libquant/lq_registry.cpp:209` `|| g.tcq_colf` guard).
 7. Upload to a **PRIVATE** Hugging Face repo first with a crisp, human-written card; flip public **only** after operator approval.
 8. Merge to `origin` (Gitea PR) and push `main` to `github` (`Pearcenator/RadianceTP4-Lab`). Verify `HEAD == origin/main == github/main`.
