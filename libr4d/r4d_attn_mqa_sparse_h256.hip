@@ -1436,6 +1436,8 @@ extern "C" int64_t r4d_rad_mqa_attn_sparse_h256_scratch(const RadArgs* a) {
     return (int64_t)parts * heads * kPart * 4;
 }
 
+extern "C" int r4d_rad_nemo_mqa_sparse_pair_h256(const RadArgs*, RadStream);
+
 extern "C" int r4d_rad_mqa_attn_sparse_h256(const RadArgs* a, RadStream s) {
     const RadTensor* q     = r4d_opt(a, 0);
     const RadTensor* kv    = r4d_opt(a, 1);
@@ -1467,6 +1469,16 @@ extern "C" int r4d_rad_mqa_attn_sparse_h256(const RadArgs* a, RadStream s) {
         return R4D_NO(RAD_E_DTYPE);
     if (M < 1 || M > 65535 || heads < 1 || heads > 64 || D != kD || bs < 1) return R4D_NO(RAD_E_SHAPE);
     if (!std::isfinite(scale) || scale <= 0.0f) return R4D_NO(RAD_E_INVAL);
+
+    static const bool pair_on = [] {
+        const char* e = std::getenv("RADIANCE_MQA_SPARSE_PAIR");
+        return !e || e[0] != '0';
+    }();
+    if (pair_on && fp8 && M >= 65 && bs == 16 &&
+        (heads == 4 || heads == 8 || heads == 16 || heads == 32)) {
+        const int prc = r4d_rad_nemo_mqa_sparse_pair_h256(a, s);
+        if (prc == RAD_OK) return RAD_OK;
+    }
 
     long q_r = 0, q_h = 0, o_r = 0, o_h = 0, oq_r = 0, os_r = 0;
     int oq_g = 0;

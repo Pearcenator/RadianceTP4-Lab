@@ -147,6 +147,7 @@ set(R4D_UNITS
   # NemoChonk's sparse attention: the head_dim-256 MQA core over per-row slots (bf16 and the
   # 528-byte FP8 row) and its power-of-two E4M3 quantisers.
   "r4d_attn_mqa_sparse_h256|"
+  "r4d_mqa_sparse_pair_h256|"
   "r4d_quant_pow2_e4m3|"
   # Mamba-2's selective state update (Nemotron-H), the KDA kernel's register layout.
   # The all-reduce kernels share one instance (peer scratch, IPC-equivalent pointers, per-block

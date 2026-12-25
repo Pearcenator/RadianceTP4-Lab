@@ -2904,7 +2904,7 @@ __device__ __forceinline__ float mx_e8m0_to_f32(uint32_t exp) {
  * wave32 (512 contiguous weight bytes per load), keeping activations in registers over CW columns
  * and emitting coalesced bf16 stores per wave. */
 template <int KPL, int CW, class CH = R4dUnchained>
-__global__ __launch_bounds__(128) void moe_mxfp4_dot4_down_kernel(
+__global__ __launch_bounds__(128) R4D_WAVES(8) void moe_mxfp4_dot4_down_kernel(
     const uint8_t* __restrict__ a, const float* __restrict__ as, const void* w0, const void* s0,
     const void* w1, const void* s1, const int* __restrict__ sorted, const int* __restrict__ offset,
     uint16_t* __restrict__ y, MxMeta m) {
@@ -3193,7 +3193,7 @@ __global__ __launch_bounds__(128) void moe_mxfp4_dot4_down_kernel(
  * groups (128 cols/block); activations for up to 4 rows stage once into LDS per chunk with zero
  * K-loop or epilogue barriers, and each wave quantizes its 32 columns straight out of registers. */
 template <int K_GROUPS, class CH = R4dUnchained>
-__global__ __launch_bounds__(128) void moe_mxfp4_dot4_up_relu2_fp8_kernel(
+__global__ __launch_bounds__(128) R4D_WAVES(8) void moe_mxfp4_dot4_up_relu2_fp8_kernel(
     const uint8_t* __restrict__ a, const float* __restrict__ as, const void* w0, const void* s0,
     const void* w1, const void* s1, const int* __restrict__ sorted, const int* __restrict__ offset,
     uint8_t* __restrict__ q_out, float* __restrict__ qs, MxMeta m) {
@@ -3627,7 +3627,8 @@ int body(const RadArgs* a, RadStream stream) {
             ((m.wstep[1] == 0) || (((reinterpret_cast<uintptr_t>(w[1]->data) & 15u) == 0) &&
                                    ((m.wstep[1] & 15) == 0))) &&
             ((m.wrow[0] & 15) == 0);
-        if (mx_dot4_enabled() && dot4_aligned && m.parts == 1 && m.T <= 64 &&
+        const long dot4_max_T = (kk[0] == 1024) ? 320 : (kk[0] == 2048) ? 128 : 64;
+        if (mx_dot4_enabled() && dot4_aligned && m.parts == 1 && m.T <= dot4_max_T &&
             (kk[0] == 1024 || kk[0] == 2048 || kk[0] == 4096)) {
 #define MX_DOT4_DOWN(KPL, CW)                                                                      \
     [&]() {                                                                                        \
@@ -3930,7 +3931,7 @@ int body_relu2_fp8(const RadArgs* a, RadStream stream) {
             ((m.wstep[1] == 0) || (((reinterpret_cast<uintptr_t>(w[1]->data) & 15u) == 0) &&
                                    ((m.wstep[1] & 15) == 0))) &&
             ((m.wrow[0] & 15) == 0);
-        if (mx_dot4_enabled() && dot4_aligned && m.T <= 64 &&
+        if (mx_dot4_enabled() && dot4_aligned && m.T <= 320 &&
             (kk[0] == 512 || kk[0] == 768 || kk[0] == 1024)) {
 #define MX_DOT4_UP_R2(KG)                                                                          \
     [&]() {                                                                                        \
