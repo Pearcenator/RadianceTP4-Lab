@@ -137,6 +137,7 @@ struct ErnieDspark {
     bool       expand_hc = false;
     rad_op     op_gather = 0, op_logits = 0, op_head_q = 0, op_head_cast = 0, op_attn_ar = 0,
                op_attn_ar_post = 0, op_ffn_ar_post = 0, op_zero_y = 0;
+    int64_t    ar_post_max = 0;
 
     /* ---- the walk */
     rad_buf    memb = 0, e = 0, bias = 0, lg = 0, lgb = 0, tidx = 0, tval = 0, pairs = 0,
@@ -442,8 +443,9 @@ inline int ErnieDspark::declare(RadBuilder* b, Names& nm, const Geom& geom, cons
     if (ErnieHca::split_of(g).out) {
         op_attn_ar = GlmTp::reduce(b, g, t.y, true);
         if (!op_attn_ar) return RAD_E_INVAL;
-        if (g.world == 3 && rad_op_declared(b, "ar_mhc_post") != 0) {
-            const int64_t fuse_max = g.max_tok < 32 ? g.max_tok : 32;
+        if ((g.world == 3 || g.world == 4) && rad_op_declared(b, "ar_mhc_post") != 0) {
+            const int64_t fuse_cap = g.world == 4 ? 64 : 32;
+            const int64_t fuse_max = g.max_tok < fuse_cap ? g.max_tok : fuse_cap;
             auto decl_ar_post = [&](rad_buf h, rad_buf out) {
                 return rw(b,
                           RAD_OP(b, "ar_mhc_post",
@@ -456,6 +458,7 @@ inline int ErnieDspark::declare(RadBuilder* b, Names& nm, const Geom& geom, cons
             op_attn_ar_post = decl_ar_post(t.h0, t.h1);
             op_ffn_ar_post = decl_ar_post(t.h1, t.h0);
             if (!op_attn_ar_post || !op_ffn_ar_post) return RAD_E_INVAL;
+            ar_post_max = fuse_max;
         }
         if (g.attn_zero) {
             op_zero_y = rw(b, RAD_OP(b, "fill",
@@ -651,7 +654,7 @@ inline void ErnieDspark::run_stages(RadCtx* c, const RadBatch* batch, int64_t T)
             }
             s.hca.step(c, batch);
         }
-        if (op_attn_ar_post && T <= 32) {
+        if (op_attn_ar_post && T <= ar_post_max) {
             RAD_ISSUE_N(c, op_attn_ar_post, T, brows(t.y, T), brows(t.h0, T), brows(t.post, T),
                         brows(t.comb, T), brows(t.h1, T));
         } else {
@@ -664,7 +667,7 @@ inline void ErnieDspark::run_stages(RadCtx* c, const RadBatch* batch, int64_t T)
             s.ffn_hc.read(c, T);
             s.ffn_nq.step(c, T, s.ffn_gain, t.x, t.act);
         }
-        const bool ffn_take_ar = op_ffn_ar_post && s.moe.op_trunk_ar && T <= 32;
+        const bool ffn_take_ar = op_ffn_ar_post && s.moe.op_trunk_ar && T <= ar_post_max;
         s.moe.step(c, batch, ffn_take_ar);
         if (ffn_take_ar)
             RAD_ISSUE_N(c, op_ffn_ar_post, T, brows(t.y, T), brows(t.h1, T), brows(t.post, T),

@@ -1,7 +1,7 @@
 # 4 x 32 GiB Radeon AI PRO R9700 (128 GiB VRAM, gfx1201, 210 W); 256 GiB host RAM.
-# Qwen 4 35B A3B + OpenCast v5.8b control vector (ABI 52 Release `opencast.so`).
+# Qwen 4 35B A3B + OpenCast v5.8b control vector (ABI 53 Release `opencast.so`).
 # Launch with:
-#   OPENCAST_BUNDLE=/models/ocast-v58b/control-vector.ocast RADIANCE_HC_QUANT_E4M3=1
+#   OPENCAST_BUNDLE=/models/ocast-v58b/control-vector.ocast
 # Edit `model:` and `control-vector-file:` paths before starting.
 server:
   host: 127.0.0.1
