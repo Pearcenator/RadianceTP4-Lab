@@ -98,7 +98,7 @@ MODEL_CATALOG: dict[str, dict[str, Any]] = {
         "color": "#a78bfa",
         "role": "MoE (`IQ8R` + `IQR-V4`, 121 GiB, DSpark-7)",
         "weights_md": "Local `ernie55-u21.rad` (or [gostar77 IQ8R + DSpark](https://huggingface.co/gostar77/ernie-5.5-flash-iq8r-dspark-radiance))",
-        "readme_notes": "5p (`prefill-span: 4`, `p99 32.5 ms`, `16K PF 2,607`, `3.78 GiB` KV); Wave F config uses `prefill-span: 1` for `+5.76 GiB/card` VRAM (`2,113` 64K PF)",
+        "readme_notes": "5p (`prefill-span: 4`, `copyless-residents`, `shadow=4`, TP4 `ar_mhc_post`), `p99 32.5 ms`, `16K PF 2,607`, `3.78 GiB/card` KV",
     },
     "mistral-flash-422b": {
         "name": "Mistral Flash 422B",

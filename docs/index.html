@@ -806,7 +806,7 @@
     function renderFilters() {
       const box = document.getElementById("modelFilters");
       const activeKeys = Object.keys(state.data.models).filter(k =>
-        state.data.runs.some(r => r.model_key === k)
+        !state.data.models[k]?.retired && state.data.runs.some(r => r.model_key === k)
       );
       const allOn = activeKeys.every(k => state.selectedModels.has(k));
 
@@ -1342,7 +1342,9 @@
         const resp = await fetch("benchmarks/history.json", { cache: "no-store" });
         if (!resp.ok) throw new Error(`HTTP ${resp.status}`);
         state.data = await resp.json();
-        for (const r of state.data.runs) state.selectedModels.add(r.model_key);
+        for (const r of state.data.runs) {
+          if (!state.data.models[r.model_key]?.retired) state.selectedModels.add(r.model_key);
+        }
         document.getElementById("subtitle").textContent =
           `BetterBench 26.12.2.2 · ROCm 7.2 · Last updated ${state.data.updated_cst || ""}`;
         renderAll();

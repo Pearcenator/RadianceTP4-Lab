@@ -29,9 +29,12 @@ models:
     max-num-seqs: 8
     max-num-batched-tokens: 8192
     checkpoint-interval: 2048
-    prefill-span: 1
+    prefill-span: 4
     prefill-staging: "off"
+    prefill-span-min: 0
+    prefill-span-first: "on"
     busy-prefill-chunk: 1088
+    prefill-span-pass: step
     kv-cache-dtype: bf16
     prefix-cache-mib: 0
     prefix-cache-ttl: 0
