@@ -26,8 +26,10 @@
  * A weight stored in a retired format (block fp8, MXFP4) is refused by name, the drafter's
  * included; `num-speculative-tokens: 0` serves the model without the drafter. */
 #include <arch/rad_block_hc.h>
+#include "../../kernelcommon/ktq_eblock.h"
 #include <arch/rad_block_moe_q.h>
 #include <arch/rad_block_hc.h>
+#include "../../kernelcommon/ktq_eblock.h"
 #include "rad_deepseek41_chat.h"
 #include <rad_expert_split.h>
 #include <rad_kv_fp8.h>
@@ -549,8 +551,9 @@ struct Model {
     /* The Engram table stored as affine planes (a GGUF's IQ4_NL, the 1214 release's E4M3): views
      * gathered in place by embed_lookup_planes, `ple_group` values a scale; 0 for a plain bf16
      * table. */
-    rad_weight ple_codes = 0, ple_scale = 0, ple_tab = 0;
+    rad_weight ple_codes = 0, ple_scale = 0, ple_tab = 0, ple_header = 0, ple_exc = 0;
     int64_t ple_group = 0;
+    bool ple_eblock = false;
     rad_op embed = 0, expand = 0, pre0 = 0, pre1 = 0, rope_a = 0, rope_b_step = 0, tok_map = 0;
     /* The encoder rows overwrite the token lookup before its reduction (MediaRows). */
     MediaRows mrows{};
@@ -2005,7 +2008,12 @@ static int layer(RadBuilder* b, Model& m, Layer& L, int l) {
             L.emb = decl_b(b, nm.f("blk.%d.engram_rows", l), RAD_BF16, { T, H * c.ple_dim },
                            RAD_BUF_PERSIST, RAD_DOMAIN_HOST);
         const rad_buf rows = L.emb ? L.emb : m.emb;
-        if (m.ple_group > 0 && m.ple_tab) {
+        if (m.ple_eblock) {
+            std::vector<RadParam> p = emb_base;
+            p.push_back(RAD_STR("dtype", "bf16"));
+            L.e_emb = op(b, "embed_lookup_eblock", p, { m.ple_codes, m.ple_header, m.ple_exc },
+                         { L.ids }, { rows });
+        } else if (m.ple_group > 0 && m.ple_tab) {
             std::vector<RadParam> p = emb_base;
             p.push_back(RAD_INT("group", m.ple_group));
             p.push_back(RAD_STR("dtype", "bf16"));
@@ -3719,7 +3727,27 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
         }
         RadEncoding te{};
         const bool known = weight_enc(b, tn, &te);
-        if (!known || (rad_enc_is(&te, "plain") && te.n_planes == 1)) {
+        if (known && ktq_eblock_encoding_is(&te)) {
+            int64_t enc_cols = 0, exc_cap = 0;
+            if (ktq_eblock_encoding_read(&te, &enc_cols, &exc_cap) != RAD_OK ||
+                enc_cols != c.ple_dim) {
+                char en[256];
+                rad_enc_format(&te, en, sizeof en);
+                fprintf(stderr, "radiance: deepseek41: invalid ktq_eblock Engram table %s (expected cols=%lld)\n",
+                        en, (long long)c.ple_dim);
+                return RAD_E_DTYPE;
+            }
+            m.ple_eblock = true;
+            m.ple_codes = decl_view(b, tn, nullptr, "codes", RAD_U11, { c.ple_rows, c.ple_dim },
+                                    RAD_ACCESS_VOCAB, RAD_SHARD_NONE, grp_model());
+            m.ple_header = decl_view(b, nm.f("per_layer_token_embd.header"), tn, "header", RAD_U8,
+                                     { 1, KTQ_EBLOCK_HEADER_BYTES }, RAD_ACCESS_PER_TOKEN,
+                                     RAD_SHARD_NONE, grp_model());
+            m.ple_exc = decl_view(b, nm.f("per_layer_token_embd.exc"), tn, "exc", RAD_U8,
+                                  { exc_cap, c.ple_dim + 4 }, RAD_ACCESS_VOCAB, RAD_SHARD_NONE,
+                                  grp_model());
+            if (!m.ple_codes || !m.ple_header || !m.ple_exc) return RAD_E_INVAL;
+        } else if (!known || (rad_enc_is(&te, "plain") && te.n_planes == 1)) {
             m.ple_table = decl_w(b, tn, RAD_BF16, { c.ple_rows, c.ple_dim }, RAD_ACCESS_VOCAB,
                                  RAD_SHARD_NONE, grp_model());
             if (!m.ple_table) return RAD_E_INVAL;
@@ -4625,7 +4653,10 @@ static void step(RadCtx* x, const RadBatch* batch) {
             const rad_buf rows = L.emb ? L.emb : m.emb;   /* see Layer::emb */
             /* T rows of operands; the gather's band is T * H, one table row per head per token,
              * read through the ids and rows as flat (rad_block_ple.h does the same). */
-            if (m.ple_group > 0)
+            if (m.ple_eblock)
+                RAD_ISSUE_N(x, L.e_emb, T * H, brows(L.ids, T), RAD_W(m.ple_codes),
+                            RAD_W(m.ple_header), RAD_W(m.ple_exc), brows(rows, T), RAD_NONE);
+            else if (m.ple_group > 0)
                 RAD_ISSUE_N(x, L.e_emb, T * H, brows(L.ids, T), RAD_W(m.ple_codes), RAD_W(m.ple_scale),
                             m.ple_tab ? RAD_W(m.ple_tab) : RAD_NONE, brows(rows, T));
             else

@@ -14,6 +14,7 @@
 #define HYV4FLASH_ENGRAM_H
 
 #include "hyv4flash_common.h"
+#include "../../kernelcommon/ktq_eblock.h"
 
 namespace hyv4flash {
 
@@ -174,9 +175,10 @@ struct Engram {
      * step hashes is the one the step opened with. */
     int hist_layer = 0;
     bool hist_advance = true;
-    bool table_bf16 = true, roundtrip = false;
+    bool table_bf16 = true, table_eblock = false, roundtrip = false;
     bool hashless = false;   /* the container lacks the hash constants (an optional --add) */
-    rad_weight table = 0, table_scale = 0, map = 0, mult = 0, vsz = 0, off = 0, head_gain = 0;
+    rad_weight table = 0, table_scale = 0, table_header = 0, table_exc = 0, map = 0, mult = 0,
+               vsz = 0, off = 0, head_gain = 0;
     rad_weight key_w = 0, key_b = 0, key_g = 0, query_g = 0, val_w = 0, val_b = 0, val_g = 0,
                branch = 0;
     rad_op op_ids = 0, op_ids_dec = 0, op_ids_multi = 0, op_ids_multi_dec = 0;
@@ -250,9 +252,27 @@ struct Engram {
         RAD_ARCH_TRY(map_copy(b, tn, nm.ckpt("%s.multi_head_embedding.embedding.weight", ep)));
         RadEncoding te{};
         const bool known = weight_enc(b, tn, &te);
-        table_bf16 = !known || (rad_enc_is(&te, "plain") && te.n_planes == 1 &&
-                                te.plane[0].dtype == RAD_BF16);
-        if (table_bf16) {
+        table_eblock = known && ktq_eblock_encoding_is(&te);
+        table_bf16 = !known || table_eblock ||
+                     (rad_enc_is(&te, "plain") && te.n_planes == 1 && te.plane[0].dtype == RAD_BF16);
+        if (table_eblock) {
+            int64_t enc_cols = 0, exc_cap = 0;
+            if (ktq_eblock_encoding_read(&te, &enc_cols, &exc_cap) != RAD_OK || enc_cols != HD) {
+                char en[256];
+                rad_enc_format(&te, en, sizeof en);
+                fprintf(stderr, "radiance: hyv4flash: '%s' is invalid ktq_eblock %s (expected cols=%lld)\n",
+                        tn, en, (long long)HD);
+                return RAD_E_UNSUPPORTED;
+            }
+            table = decl_view(b, tn, nullptr, "codes", RAD_U11, { rows, HD }, RAD_ACCESS_VOCAB,
+                              RAD_SHARD_NONE, grp_model());
+            table_header = decl_view(b, nm.f("blk.%d.engram_table.header", l), tn, "header", RAD_U8,
+                                     { 1, KTQ_EBLOCK_HEADER_BYTES }, RAD_ACCESS_PER_TOKEN,
+                                     RAD_SHARD_NONE, grp_model());
+            table_exc = decl_view(b, nm.f("blk.%d.engram_table.exc", l), tn, "exc", RAD_U8,
+                                  { exc_cap, HD + 4 }, RAD_ACCESS_VOCAB, RAD_SHARD_NONE, grp_model());
+            if (!table_header || !table_exc) return RAD_E_INVAL;
+        } else if (table_bf16) {
             table = decl_w(b, tn, RAD_BF16, { rows, HD }, RAD_ACCESS_VOCAB, RAD_SHARD_NONE, grp_model());
         } else {
             const RadEncPlane* sc = rad_enc_plane(&te, "scale");
@@ -381,7 +401,14 @@ struct Engram {
                 HY4_NEED(op, "engram_ids");
             }
         }
-        {
+        if (table_eblock) {
+            const rad_weight ws[3] = { table, table_header, table_exc };
+            const RadParam ps[] = { RAD_RANGE("M", 1, T * H), RAD_INT("n_embd", HD),
+                                    RAD_INT("n_vocab", rows), RAD_STR("dtype", "bf16") };
+            op_gather = rw(b, rad_decl_op(b, "embed_lookup_eblock", ps, 4, ws, 3),
+                           { w.ids, w.ahead }, { w.raw });
+            HY4_NEED(op_gather, "embed_lookup_eblock");
+        } else {
             const rad_weight ws[2] = { table, table_scale };
             const RadParam ps[] = { RAD_RANGE("M", 1, T * H), RAD_INT("n_embd", HD),
                                     RAD_INT("n_vocab", rows), RAD_STR("dtype", "bf16") };
@@ -592,8 +619,13 @@ struct Engram {
             want_ah ? (w.multi ? brow_slice(w.ahead, (int64_t)idx * A, A, H) : brows(w.ahead, A))
                     : RAD_NONE;
         t_ids.step(c, ids_k, T);
-        RAD_ISSUE_N(c, op_gather, T * H, ids_k, RAD_W(table),
-                    table_bf16 ? RAD_NONE : RAD_W(table_scale), brows(w.raw, T), ah_k);
+        if (table_eblock) {
+            RAD_ISSUE_N(c, op_gather, T * H, ids_k, RAD_W(table), RAD_W(table_header),
+                        RAD_W(table_exc), brows(w.raw, T), ah_k);
+        } else {
+            RAD_ISSUE_N(c, op_gather, T * H, ids_k, RAD_W(table),
+                        table_bf16 ? RAD_NONE : RAD_W(table_scale), brows(w.raw, T), ah_k);
+        }
         if (roundtrip) {
             RadOperand raw = brows(w.raw, T);
             RAD_ISSUE_N(c, op_quant, T * H, raw, brows(w.q, T * H), brows(w.qs, T * H));
