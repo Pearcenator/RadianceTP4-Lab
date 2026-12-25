@@ -1226,6 +1226,9 @@ int rad_cpu_tail_merge(RadCtx* c, rad_buf edn, int64_t n_embd);
  * on the mover. The weight may move afterwards, so the pointer is valid only within one issue. */
 void* rad_weight_ptr(RadCtx* c, rad_weight w);
 void* rad_buf_ptr(RadCtx* c, rad_buf b);
+/* Host staging mirror of a RAD_BUF_DERIVED buffer for the current step, or null when the buffer
+ * is not derived or produced nothing this step. Additive export; RAD_ABI_VERSION does not move. */
+const void* rad_buf_host_ptr(RadCtx* c, rad_buf b);
 
 #ifdef __cplusplus
 }   /* extern "C" */

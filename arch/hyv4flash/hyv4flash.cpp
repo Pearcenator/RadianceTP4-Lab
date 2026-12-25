@@ -1007,14 +1007,17 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
                       "without a recipe rule");
     /* The head is bf16 or what a recipe made of it: declared over all its planes at the codes'
      * dtype, read by the `logits_gemm` whose layout takes that encoding (int8 codes with a bf16
-     * scale per [1 x 128], qwen4exp_fp8's head). */
+     * scale per [1 x 128], unrotated or /fwht128). */
     {
         RadEncoding e{};
-        if (weight_enc(b, headn, &e) && !is_plain_bf16(b, headn) && !linear_is_w8(e)) {
+        const bool i8_head = weight_enc(b, headn, &e) &&
+                             (linear_is_w8(e) ||
+                              (linear_is_w8h(e) && linear_w8h_form(e) == W8hForm::I8));
+        if (weight_enc(b, headn, &e) && !is_plain_bf16(b, headn) && !i8_head) {
             char en[256];
             rad_enc_format(&e, en, sizeof en);
             fprintf(stderr, "radiance: hyv4flash: the lm_head is %s; it is served bf16 or int8 "
-                            "(i8*bf16[1x128], unrotated)\n", en);
+                            "(i8*bf16[1x128], optionally /fwht128)\n", en);
             return RAD_E_DTYPE;
         }
     }
@@ -1123,6 +1126,10 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
     m.layers.resize((size_t)s.n_layer);
     for (int l = 0; l < (int)s.n_layer; ++l)
         RAD_ARCH_TRY(trunk_layer(b, m, l, &msrc[(size_t)l], ctx->cvec));
+    /* Each routed layer predicts the next routed layer's experts at its router input (MoeQ::xp_next). */
+    for (int l = 0; l + 1 < (int)s.n_layer; ++l)
+        if (m.layers[(size_t)l].ffn.moe_layer && m.layers[(size_t)(l + 1)].ffn.moe_layer)
+            m.layers[(size_t)l].ffn.moe.xp_next = &m.layers[(size_t)(l + 1)].ffn.moe;
 
     /* The head: the streams' collapse, the final norm, the lm_head over the sampled rows. */
     RAD_ARCH_TRY(m.hc_head.declare(b, nm, s, T, nm.f("hc_head"), "model.hc_head.hc_head_fn",
@@ -1374,7 +1381,9 @@ static void step(RadCtx* c, const RadBatch* batch) {
         if (!entered_layer)
             RAD_ISSUE_N(c, l.op_attn_norm, T, brows(m.tr.x, T), RAD_W(l.attn_gain), brows(m.tr.xn, T));
         StepPlan lp = p;
-        const int32_t* meta = nullptr;
+        const int32_t* meta = (i + 1 == m.layers.size() && m.tail_meta && p.P)
+                                  ? static_cast<const int32_t*>(rad_buf_host_ptr(c, m.tail_meta))
+                                  : nullptr;
         const TailLayout tl(p.S, p.P, meta ? meta[0] : 0, batch->rope_pos != nullptr);
         if (i + 1 == m.layers.size() && m.tail_meta && meta && p.P && meta[0] < T &&
             tail_keeps_decode(meta, tl, p.DT)) {

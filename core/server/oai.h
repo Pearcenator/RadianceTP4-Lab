@@ -331,10 +331,11 @@ void map_reasoning_effort(const OaiLimits& lim, ChatRenderOptions* opt);
  * answers. */
 std::vector<std::string> probe_off_efforts(const IChatTemplate& chat);
 
-/* True for the effort words that mean "no thinking": "none", "minimal", and the client alias
- * "off" (sent by llama.cpp and OpenAI-compatible harnesses as an alias of "none"). */
+/* True for the effort words that mean "no thinking": "none", "minimal", the client alias
+ * "off" (sent by llama.cpp and OpenAI-compatible harnesses as an alias of "none"), and
+ * "no_think" (Hy4/Hy4.1's effort level for turning thinking off). */
 inline bool is_off_effort(const std::string& word) {
-    return word == "none" || word == "minimal" || word == "off";
+    return word == "none" || word == "minimal" || word == "off" || word == "no_think";
 }
 
 /* An off word ("none", "minimal", or "off") onto a render: the template's own level when it takes

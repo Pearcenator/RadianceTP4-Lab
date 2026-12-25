@@ -2413,12 +2413,12 @@ static const RadConstraint cArRmsNormHadQuantIq8r4[] = {
     C_P2P,
 };
 static const RadConstraint cArRmsNormPostHadQuantIq8r2[] = {
-    C_DIV("n", R4D_I8_GROUP_WIDE), C_EQ("group", R4D_I8_GROUP_WIDE), C_LE("n", 28672),
+    C_DIV("n", R4D_I8_GROUP), C_IN("group", "128 256"), C_LE("n", 28672),
     C_IN("dtype", "bf16"), C_EQ("world_size", 2), C_EQ("wire", 0),
     C_P2P,
 };
 static const RadConstraint cArRmsNormPostHadQuantIq8r4[] = {
-    C_DIV("n", R4D_I8_GROUP_WIDE), C_EQ("group", R4D_I8_GROUP_WIDE), C_LE("n", 28672),
+    C_DIV("n", R4D_I8_GROUP), C_IN("group", "128 256"), C_LE("n", 28672),
     C_IN("dtype", "bf16"), C_EQ("world_size", 4), C_EQ("wire", 0),
     C_P2P,
 };
@@ -3723,6 +3723,12 @@ ROW_DEV_NOTUNE("logits_gemm_i8", "logits_gemm", "vocab",
     "any M, n_embd a multiple of 128",
     "bf16 x, i8 head with a bf16 scale per ROW per 128 columns stored in the row's tail, F32 LOGITS OUT, fp32 accumulate",
     R4D_PRIO_LOGITS_8BIT, cLogitsGemmFp8, r4d_rad_logits_gemm_i8, nullptr, r4d_rad_layout_i8_logits, r4d_rad_relayout_i8_logits, nullptr, r4d_rad_unrelayout_i8_logits),
+
+ROW_DEV_NOTUNE("logits_gemm_i8h", "logits_gemm", "vocab",
+    "the lm_head over a Hadamard-rotated (fwht128) int8 head: rotates bf16 x in scratch via width-128 FWHT and runs logits_gemm_i8",
+    "any M, n_embd a multiple of 128",
+    "bf16 x, fwht128-rotated i8 head with a bf16 scale per ROW per 128 columns stored in the row's tail, F32 LOGITS OUT, fp32 accumulate",
+    R4D_PRIO_LOGITS_8BIT, cLogitsGemmFp8, r4d_rad_logits_gemm_i8h, r4d_rad_logits_gemm_i8h_scratch, r4d_rad_layout_i8h_logits, r4d_rad_relayout_i8h_logits, nullptr, r4d_rad_unrelayout_i8h_logits),
 
 ROW_DEV_NOTUNE("logits_gemm_vocab_iqr", "logits_gemm_vocab", "vocab",
     "the vocabulary-weighted IQR head in one launch over every class: each block decodes its class's computed-trellis codes (the class's width) into int8 fragments through LDS and runs two int8 WMMA passes against the rotated activation's sixteen bits (hi and lo planes); up to 32 tokens into a staging plane in row order gathered through vrow, above that at each row's id",
@@ -7281,7 +7287,7 @@ extern "C" int rad_kernel_chain(int i) {
         "ar_oneshot_2rank_exact", "ar_oneshot_2rank_wht6",
         /* the decode tail: the embedding, the sampled rows' gather, the lm_head's WMMA pass (the
          * matvec below three rows stays plain) and the soft-cap */
-        "embed_lookup_bf16", "gather_rows_bf16", "logits_gemm_i8",
+        "embed_lookup_bf16", "gather_rows_bf16", "logits_gemm_i8", "logits_gemm_i8h",
         "logit_softcap_bf16", "logit_softcap_f32",
         /* the vocab-parallel sampler's candidate chain (temperature, top-k, the gathered sets'
          * merge, the pick) and its all-gather, and DFlash2's draft head, row top-k, merge and

@@ -1757,6 +1757,9 @@ int Engine::prepare_release(const RadBatch* b) {
             kvstream_bound_live(&ranks_[i]->ctx, scaled_runs, &scaled_copy);
         }
     }
+    /* Host mirrors of derived buffers (e.g. prefill_tail_anchors) for every rank. */
+    const auto* dh = sched_.step_derived_host(b);
+    for (auto& rk : ranks_) rk->ctx.set_derived_host(dh);
     /* A checkpoint inside the step: every rank's Ctx copies into its stage (Ctx::set_ckpt_snap). */
     return ckpt_stage_arm(b);
 }

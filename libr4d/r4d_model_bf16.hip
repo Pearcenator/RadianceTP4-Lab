@@ -1168,6 +1168,9 @@ __device__ __forceinline__ uint32_t lg_tk_max_u32(uint32_t a, uint32_t b) { retu
 __device__ __forceinline__ uint32_t lg_tk_min_u32(uint32_t a, uint32_t b) { return a < b ? a : b; }
 
 __device__ __forceinline__ uint32_t lg_tk_ord16(uint16_t bf) {
+    /* Map NaN to -inf (0xFF80) so an all-NaN or 0xFFFF input never collapses to 0 and leaves a
+     * valid candidate indistinguishable from the empty 0 sentinel. */
+    if ((bf & 0x7FFFu) > 0x7F80u) bf = 0xFF80u;
     return (bf & 0x8000u) ? ((uint32_t)bf ^ 0xFFFFu) : ((uint32_t)bf | 0x8000u);
 }
 

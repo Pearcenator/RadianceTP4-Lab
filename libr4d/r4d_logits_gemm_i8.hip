@@ -25,6 +25,7 @@
 #include "r4d_fp8_wmma.h"
 #include "r4d_chain.h"
 #include "r4d_emit.h"
+#include "r4d_fwht.h"
 #include "r4d_iqr.h"
 
 #include <algorithm>
@@ -289,11 +290,13 @@ template <class OT> __device__ __forceinline__ OT mvm_store(float v);
 template <> __device__ __forceinline__ uint16_t mvm_store<uint16_t>(float v) { return f32_to_bf16(v); }
 template <> __device__ __forceinline__ float mvm_store<float>(float v) { return v; }
 
-template <uint32_t MT, bool SROW, class OT, uint32_t RB = 1, uint32_t TB = 0>
+template <uint32_t MT, bool SROW, class OT, uint32_t RB = 1, uint32_t TB = 0,
+          class CH = R4dUnchained>
 __global__ __launch_bounds__(kDenseThreads) void mvm_kernel(
     const uint8_t* __restrict__ W, const uint16_t* __restrict__ S,
     const uint16_t* __restrict__ X, uint32_t a_ld, OT* __restrict__ out, uint32_t c_ld,
     uint32_t rows, uint32_t cols, uint32_t w_ld, uint32_t sc_cols, uint32_t m_real) {
+    if constexpr (CH::on) r4d_chain_wait();
     const int tid = threadIdx.x;
     const int lane = tid & (kWave - 1);
     const int wave = tid / kWave;
@@ -315,6 +318,41 @@ __global__ __launch_bounds__(kDenseThreads) void mvm_kernel(
             }
         }
     }
+    if constexpr (CH::on) r4d_chain_done();
+}
+
+/* Unnormalised width-128 Hadamard transform of bf16 activations [M, K] -> [M, K] bf16, matching
+ * libquant's `transform=fwht128` weight scaling (where 1/128 is folded into the weight scale).
+ * One wave per 128-element group (4 values per lane, in-register butterfly via r4d_fwht_wave<128>). */
+template <class CH = R4dUnchained>
+__global__ __launch_bounds__(128) void lm_fwht128_bf16_kernel(
+    const uint16_t* __restrict__ src, uint32_t s_ld, uint16_t* __restrict__ dst,
+    uint32_t M, uint32_t K) {
+    if constexpr (CH::on) r4d_chain_wait();
+    const uint32_t lane = threadIdx.x & 31u;
+    const uint32_t wave = threadIdx.x >> 5;
+    const uint32_t g = blockIdx.x * 4u + wave;
+    const uint32_t ng = K >> 7;
+    const uint32_t m = blockIdx.y;
+    if (m < M && g < ng) {
+        const uint32_t c0 = g * 128u + lane * 4u;
+        const uint2 raw = *(const uint2*)(src + (size_t)m * s_ld + c0);
+        float v[4];
+        v[0] = __uint_as_float((raw.x & 0xFFFFu) << 16);
+        v[1] = __uint_as_float(raw.x & 0xFFFF0000u);
+        v[2] = __uint_as_float((raw.y & 0xFFFFu) << 16);
+        v[3] = __uint_as_float(raw.y & 0xFFFF0000u);
+        r4d_fwht_wave<128>(v, (int)lane);
+        auto f2b = [](float f) -> uint32_t {
+            const uint32_t u = __float_as_uint(f);
+            return (u + 0x7fffu + ((u >> 16) & 1u)) >> 16;
+        };
+        uint2 outv;
+        outv.x = f2b(v[0]) | (f2b(v[1]) << 16);
+        outv.y = f2b(v[2]) | (f2b(v[3]) << 16);
+        *(uint2*)(dst + (size_t)m * K + c0) = outv;
+    }
+    if constexpr (CH::on) r4d_chain_done();
 }
 
 // ---------------------------------------------------------------------------- the lm head, on WMMA
@@ -734,11 +772,14 @@ static int logits_gemm_8(long a, long wq, long c, int M, int K, int N, int a_ld,
     }
 
     const RadStream st = (RadStream)(uintptr_t)stream;
+    const bool ch_run = chain && r4d_chain_rows_ok(M);
     const uint32_t raw_b = std::min<uint32_t>(2048u, (rows + kDenseWaves - 1) / kDenseWaves);
-    const uint32_t blocks = r4d_cliff_rows(raw_b, 1u, (uint32_t)kDenseWaves);
+    const uint32_t blocks = ch_run ? raw_b : r4d_cliff_rows(raw_b, 1u, (uint32_t)kDenseWaves);
     int rc = RAD_OK;
 #define R4D_LGF8(NM)                                                                            \
-    rc = R4D_EMIT(st, (mvm_kernel<NM, true, float, 1, TB>), dim3(blocks), dim3(kDenseThreads),  \
+    rc = R4D_EMIT(st, (ch_run ? mvm_kernel<NM, true, float, 1, TB, r4dchain>                    \
+                              : mvm_kernel<NM, true, float, 1, TB, R4dUnchained>),              \
+                  dim3(blocks), dim3(kDenseThreads),                                            \
                   0, (const uint8_t*)wq, (const uint16_t*)nullptr, (const uint16_t*)a,          \
                   (uint32_t)a_ld, (float*)c, (uint32_t)c_ld, rows, cols, (uint32_t)w_ld, 0u,    \
                   (uint32_t)M)
@@ -790,6 +831,78 @@ extern "C" int r4d_rad_logits_gemm_i8(const RadArgs* a, RadStream s) {
     return logits_gemm_8<>(
                r4d_addr(x), r4d_addr(w), r4d_addr(y), (int)M, (int)n_embd, (int)n_vocab,
                (int)x_ld, (int)y_ld, (int)stride, (long)(uintptr_t)s, ch) == 0 ? RAD_OK : RAD_E_DEVICE;
+}
+
+/* Scratch for Hadamard-rotated int8 lm_head: up to 128 rows of rotated bf16 activations. */
+extern "C" int64_t r4d_rad_logits_gemm_i8h_scratch(const RadArgs* a) {
+    const RadTensor* x = r4d_opt(a, LG_X);
+    const long long n_embd = r4d_geti_or(a, "n_embd", 0);
+    if (n_embd <= 0 || n_embd % 128) return 0;
+    long long M = 0;
+    if (x) {
+        if (r4d_rows_pitch(x, n_embd, &M) < 0) return 0;
+    } else {
+        M = r4d_geti_or(a, "M", 0);
+    }
+    if (M <= 0) return 0;
+    const int64_t rows = M < 128 ? M : 128;
+    return rows * n_embd * (int64_t)sizeof(uint16_t);
+}
+
+/* Hadamard-rotated int8 lm_head (`i8 * bf16[1x128] / fwht128`): applies unnormalised width-128
+ * FWHT to the bf16 activations into scratch (128-row chunks) and delegates to logits_gemm_8. */
+extern "C" int r4d_rad_logits_gemm_i8h(const RadArgs* a, RadStream s) {
+    const RadTensor* x = r4d_opt(a, LG_X);
+    const RadTensor* w = r4d_opt(a, LG_W);
+    const RadTensor* y = r4d_opt(a, LG_Y);
+    if (!x || !w || !y) return R4D_NO(RAD_E_INVAL);
+    if (x->dtype != RAD_BF16) return R4D_NO(RAD_E_DTYPE);
+    if (w->dtype != RAD_I8) return R4D_NO(RAD_E_DTYPE);
+    if (y->dtype != RAD_F32) return R4D_NO(RAD_E_DTYPE);
+    if (!r4d_contig(w)) return R4D_NO(RAD_E_STRIDE);
+
+    const long long n_vocab = r4d_geti_or(a, "n_vocab", r4d_dim(w, 0));
+    const long long n_embd  = r4d_geti_or(a, "n_embd", 0);
+    if (n_vocab <= 0 || n_embd <= 0 || n_embd % 128) return R4D_NO(RAD_E_SHAPE);
+    const long long stride = r4d_lm::lm_row_bytes(n_embd);
+    if (w->rank != 2 || w->shape[0] != n_vocab || w->shape[1] != n_embd)
+        return R4D_NO(RAD_E_SHAPE);
+
+    long long M = 0, My = 0;
+    const long long x_ld = r4d_rows_pitch(x, n_embd, &M);
+    const long long y_ld = r4d_rows_pitch(y, n_vocab, &My);
+    if (x_ld < 0 || y_ld < 0) return R4D_NO(RAD_E_STRIDE);
+    if (M <= 0 || My < M) return R4D_NO(RAD_E_SHAPE);
+    if (!r4d_aligned(x->data, 16) || !r4d_aligned(w->data, 16) || (x_ld & 3))
+        return R4D_NO(RAD_E_ALIGN);
+
+    const int64_t chunk_cap = M < 128 ? M : 128;
+    const int64_t need = chunk_cap * n_embd * (int64_t)sizeof(uint16_t);
+    if (!a->scratch || a->scratch_bytes < need || !r4d_aligned(a->scratch, 16))
+        return R4D_NO(RAD_E_SCRATCH);
+
+    const bool ch = r4d_geti_or(a, "chain", 0) != 0 && M <= 64;
+    const uint32_t ng = (uint32_t)(n_embd >> 7);
+    const uint32_t gx = (ng + 3u) >> 2;
+    const auto* x_base = (const uint16_t*)x->data;
+    auto* scr = (uint16_t*)a->scratch;
+    auto* y_base = (float*)y->data;
+    for (int64_t m0 = 0; m0 < M; m0 += 128) {
+        const int64_t mc = (M - m0) < 128 ? (M - m0) : 128;
+        const bool ch_run = ch && r4d_chain_rows_ok((int)mc);
+        const int rc_h = R4D_EMIT(s, (ch_run ? lm_fwht128_bf16_kernel<r4dchain>
+                                             : lm_fwht128_bf16_kernel<R4dUnchained>),
+                                  dim3(gx, (unsigned)mc), dim3(128), 0,
+                                  x_base + m0 * x_ld, (uint32_t)x_ld, scr,
+                                  (uint32_t)mc, (uint32_t)n_embd);
+        if (rc_h != RAD_OK) return rc_h;
+        if (logits_gemm_8<>(
+                (long)(uintptr_t)scr, r4d_addr(w), (long)(uintptr_t)(y_base + m0 * y_ld),
+                (int)mc, (int)n_embd, (int)n_vocab, (int)n_embd, (int)y_ld,
+                (int)stride, (long)(uintptr_t)s, ch_run) != 0)
+            return RAD_E_DEVICE;
+    }
+    return RAD_OK;
 }
 
 /* An IQR head (r4d_iqr.h's lm form): the int8 head's kernels with each sixteen codes read at their

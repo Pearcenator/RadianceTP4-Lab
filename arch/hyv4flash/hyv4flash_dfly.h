@@ -1022,16 +1022,28 @@ struct Dfly {
                 d.p_gu.lin.g8 == RAD_SCALE_GROUP && E % d.p_gu.lin.g8 == 0)
                 d.op_ffn_norm_q = decl_norm_codes(b, Md, E, dfly_eps, d.ffn_norm, x, xn,
                                                   d.p_gu.lin.q8, d.p_gu.lin.s8, d.p_gu.lin.g8);
-            if (!d.post && (s.world == 2 || s.world == 4) && E <= 28672 && !taps_on() &&
-                calib_dir() == nullptr && d.op_ffn_norm_q &&
-                rad_op_declared(b, "ar_rmsnorm_had_quant_i8g")) {
-                d.op_ar_ffn_norm_q = mk_opt(b, "ar_rmsnorm_had_quant_i8g",
-                                            { RAD_RANGE("M", 1, Md), RAD_INT("n", E),
-                                              RAD_F64("eps", dfly_eps), RAD_INT("group", d.p_gu.lin.g8),
-                                              RAD_INT("world_size", s.world), RAD_STR("dtype", "bf16"),
-                                              RAD_INT("wire", 0) },
-                                            { d.ffn_norm }, { o, x },
-                                            { o, x, d.p_gu.lin.q8, d.p_gu.lin.s8, xn });
+            if ((s.world == 2 || s.world == 4) && E <= 28672 && !taps_on() &&
+                calib_dir() == nullptr && d.op_ffn_norm_q) {
+                if (!d.post && rad_op_declared(b, "ar_rmsnorm_had_quant_i8g")) {
+                    d.op_ar_ffn_norm_q = mk_opt(b, "ar_rmsnorm_had_quant_i8g",
+                                                { RAD_RANGE("M", 1, Md), RAD_INT("n", E),
+                                                  RAD_F64("eps", dfly_eps),
+                                                  RAD_INT("group", d.p_gu.lin.g8),
+                                                  RAD_INT("world_size", s.world),
+                                                  RAD_STR("dtype", "bf16"), RAD_INT("wire", 0) },
+                                                { d.ffn_norm }, { o, x },
+                                                { o, x, d.p_gu.lin.q8, d.p_gu.lin.s8, xn });
+                } else if (d.post && rad_op_declared(b, "ar_rmsnorm_post_had_quant_i8g")) {
+                    d.op_ar_ffn_norm_q = mk_opt(b, "ar_rmsnorm_post_had_quant_i8g",
+                                                { RAD_RANGE("M", 1, Md), RAD_INT("n", E),
+                                                  RAD_F64("eps", dfly_eps),
+                                                  RAD_F64("post_eps", dfly_eps),
+                                                  RAD_INT("group", d.p_gu.lin.g8),
+                                                  RAD_INT("world_size", s.world),
+                                                  RAD_STR("dtype", "bf16"), RAD_INT("wire", 0) },
+                                                { d.ffn_norm, d.post_norm }, { o, x },
+                                                { o, x, d.p_gu.lin.q8, d.p_gu.lin.s8, xn });
+                }
             }
             d.op_silu = mk(b, "silu_mul", { RAD_RANGE("M", 1, Md), RAD_INT("n", F), RAD_STR("dtype", "bf16") },
                            {}, { ffgu }, { ffo });
@@ -1362,7 +1374,7 @@ struct Dfly {
     }
 
     /* the rows mla_expand_gate_had_quant_i8g takes at most (the trunk's kFuseRows). */
-    static constexpr int64_t kFuseRows = 64;
+    static constexpr int64_t kFuseRows = 128;
 
     /* rmsnorm_had_quant_i8g: fused RMSNorm + rotated int8 activation quantisation. */
     static rad_op decl_norm_codes(RadBuilder* b, int64_t rows, int64_t n, double eps,
@@ -1559,8 +1571,14 @@ struct Dfly {
             }
             run(c, d.p_out, ag, o, M, xq);
             if (d.op_ar_ffn_norm_q) {
-                RAD_ISSUE_N(c, d.op_ar_ffn_norm_q, M, brows(o, M), brows(x, M), RAD_W(d.ffn_norm),
-                            brows(d.p_gu.lin.q8, M), brows(d.p_gu.lin.s8, M), brows(xn, M));
+                if (d.post)
+                    RAD_ISSUE_N(c, d.op_ar_ffn_norm_q, M, brows(o, M), brows(x, M),
+                                RAD_W(d.ffn_norm), brows(d.p_gu.lin.q8, M),
+                                brows(d.p_gu.lin.s8, M), brows(xn, M), RAD_W(d.post_norm));
+                else
+                    RAD_ISSUE_N(c, d.op_ar_ffn_norm_q, M, brows(o, M), brows(x, M),
+                                RAD_W(d.ffn_norm), brows(d.p_gu.lin.q8, M),
+                                brows(d.p_gu.lin.s8, M), brows(xn, M));
                 if (kb->stream) kv_stage_next(c, kvg, d.kvl);
             } else {
                 issue_all_reduce(c, op_ar_o, o, M, E);

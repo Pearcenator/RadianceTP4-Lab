@@ -757,6 +757,8 @@ int64_t r4d_rad_gemm_i8a8_m16_scratch(const RadArgs*);
 int r4d_rad_gemm_i8a8_gated(const RadArgs*, RadStream);
 int64_t r4d_rad_gemm_i8a8_gated_scratch(const RadArgs*);
 int r4d_rad_logits_gemm_i8(const RadArgs*, RadStream);
+int r4d_rad_logits_gemm_i8h(const RadArgs*, RadStream);
+int64_t r4d_rad_logits_gemm_i8h_scratch(const RadArgs*);
 int r4d_rad_logits_gemm_iqr(const RadArgs*, RadStream);
 /* `logits_gemm_vocab`: the head as width classes of the vocabulary's rows (r4d_logits_vocab.hip). */
 int r4d_rad_logits_gemm_vocab(const RadArgs*, RadStream);
@@ -822,6 +824,7 @@ R4D_HOOKS(iqr_vocab)
 R4D_HOOKS(moe_iqr)
 R4D_HOOKS(moe_iqr_mod4)
 R4D_HOOKS(i8_logits)
+R4D_HOOKS(i8h_logits)
 R4D_HOOKS(hc_e4m3)
 R4D_HOOKS(mtp_e4m3)
 R4D_HOOKS(w4)

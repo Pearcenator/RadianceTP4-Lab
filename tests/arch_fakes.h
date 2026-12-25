@@ -796,6 +796,11 @@ extern "C" void* rad_buf_ptr(RadCtx* c, rad_buf b) {
     (void)c;
     return (void*)(kFakeBufTag | (uintptr_t)b << kFakePtrShift);
 }
+extern "C" const void* rad_buf_host_ptr(RadCtx* c, rad_buf b) {
+    (void)c;
+    (void)b;
+    return nullptr;
+}
 /* The buffer a raw operand points into, if it came from rad_buf_ptr; 0 otherwise. */
 static rad_buf fake_buf_of(const void* p, size_t n_bufs) {
     const uintptr_t u = (uintptr_t)p;

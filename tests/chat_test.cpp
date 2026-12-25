@@ -880,6 +880,84 @@ TEST(no_shipped_template_takes_none_as_a_level) {
     }
 }
 
+TEST(hyv4flash_template_maps_off_efforts_to_no_think_and_preserved_thinking) {
+    const std::string src =
+        read_file(std::string(RAD_CHAT_FIXTURES) + "/hyv4flash/chat_template.jinja");
+    if (src.empty()) {
+        ::radtest::artifact_missing(__FILE__, __LINE__, "hyv4flash/chat_template.jinja");
+        return;
+    }
+    ChatTemplate t;
+    REQUIRE(t.load(src, "", "") >= 0);
+    const ProbedTemplate pt(&t);
+    const std::vector<std::string> off = server::probe_off_efforts(pt);
+    REQUIRE_EQ(off.size(), 1u);
+    CHECK_EQ(off[0], std::string("no_think"));
+
+    server::OaiLimits lim;
+    lim.template_off_efforts = off;
+    const json msgs = json::array({ { { "role", "user" }, { "content", "Hello" } } });
+
+    auto render_body = [&](const json& body) -> std::string {
+        server::ChatRenderOptions opt;
+        std::string eff;
+        server::ApiError err;
+        CHECK_EQ(server::parse_thinking(body, lim, &opt, &eff, &err), RAD_OK);
+        server::ChatRender r;
+        std::string why;
+        CHECK_OK(pt.apply(msgs, json::array(), opt, &r, &why));
+        return r.prompt;
+    };
+
+    const std::string p_high = render_body(json{ { "reasoning_effort", "high" } });
+    CHECK(p_high.find("reasoning_effort:high") != std::string::npos);
+    for (const char* w : { "none", "minimal", "off", "no_think" }) {
+        const std::string p_top = render_body(json{ { "reasoning_effort", w } });
+        CHECK(p_top.find("reasoning_effort:no_think") != std::string::npos);
+        const std::string p_kw =
+            render_body(json{ { "chat_template_kwargs", { { "reasoning_effort", w } } } });
+        CHECK(p_kw.find("reasoning_effort:no_think") != std::string::npos);
+    }
+
+    server::ChatRenderOptions opt_pt;
+    std::string eff_pt;
+    server::ApiError err_pt;
+    REQUIRE_EQ(server::parse_thinking(json{ { "preserve_thinking", true } }, lim, &opt_pt, &eff_pt,
+                                      &err_pt),
+               RAD_OK);
+    CHECK_EQ(opt_pt.template_kwargs.at("preserve_thinking"), std::string("true"));
+    CHECK_EQ(opt_pt.template_kwargs.at("preserved_thinking"), std::string("true"));
+
+    /* Sibling check 1: when template_off_efforts is empty (enable_thinking templates),
+     * chat_template_kwargs.reasoning_effort off-words disable thinking instead of leaking through. */
+    {
+        server::OaiLimits empty_lim;
+        server::ChatRenderOptions opt_off;
+        std::string eff_off;
+        server::ApiError err_off;
+        REQUIRE_EQ(server::parse_thinking(
+                       json{ { "chat_template_kwargs", { { "reasoning_effort", "none" } } } },
+                       empty_lim, &opt_off, &eff_off, &err_off),
+                   RAD_OK);
+        CHECK(!opt_off.enable_thinking);
+        CHECK(!opt_off.template_kwargs.count("reasoning_effort"));
+    }
+
+    /* Sibling check 2: non-off default_reasoning_effort is not injected when enable_thinking=false. */
+    {
+        server::OaiLimits def_lim;
+        def_lim.default_reasoning_effort = "high";
+        server::ChatRenderOptions opt_no;
+        std::string eff_no;
+        server::ApiError err_no;
+        REQUIRE_EQ(server::parse_thinking(json{ { "enable_thinking", false } }, def_lim, &opt_no,
+                                          &eff_no, &err_no),
+                   RAD_OK);
+        CHECK(!opt_no.enable_thinking);
+        CHECK(!opt_no.template_kwargs.count("reasoning_effort"));
+    }
+}
+
 /* ================================================================== MiniCPM5: the tagged format
  *
  * A second template on a different path. Qwen's calls are `<tool_call><function=f><parameter=p>`;

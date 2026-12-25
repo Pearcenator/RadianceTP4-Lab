@@ -579,10 +579,11 @@ extern "C" int RAD_FP8L_FN(rad_unrelayout_i8_block)(const RadParam* p, int n_p, 
 namespace {
 /* The int8 head (logits_gemm_i8): i8 codes with a bf16 scale per row per 128 columns, each row's
  * tail holding its own scales. */
-int lm_enc_layout(const RadParam* p, int n_p, int operand, const RadEncoding* enc, const int* sel,
 #if RAD_FP8L_IS_R4D
-                  const RadTensor* pl, int n, RadLayout* out, FGeom* gout) {
+int lm_enc_layout(const RadParam* p, int n_p, int operand, const RadEncoding* enc, const int* sel,
+                  const RadTensor* pl, int n, RadLayout* out, FGeom* gout, bool rot = false) {
 #else
+int lm_enc_layout(const RadParam* p, int n_p, int operand, const RadEncoding* enc, const int* sel,
                   const RadTensor* pl, int n, RadLayout* out, FGeom* gout, bool i8 = false) {
 #endif
     if (!out || !pl) return RAD_E_INVAL;
@@ -591,7 +592,7 @@ int lm_enc_layout(const RadParam* p, int n_p, int operand, const RadEncoding* en
     const int rc = lgeom(p, n_p, &g);
     if (rc != RAD_OK) return rc;
 #if RAD_FP8L_IS_R4D
-    if (!i8_codes(enc, "")) return RAD_E_DTYPE;
+    if (!i8_codes(enc, rot ? "fwht128" : "")) return RAD_E_DTYPE;
 #else
     if (i8 ? !RAD_FP8L_FN(enc)::affine(enc, RAD_I8, RAD_BF16, 1, RAD_FP8L_SYM(FP8_BLOCK)) : !fp8_block_enc(enc))
         return RAD_E_DTYPE;
@@ -600,7 +601,7 @@ int lm_enc_layout(const RadParam* p, int n_p, int operand, const RadEncoding* en
 #if RAD_FP8L_IS_R4D
     if (!RAD_FP8L_FN(enc)::dims(pl[0], g.N, g.K) || !RAD_FP8L_FN(enc)::dims(pl[1], g.N, g.sk)) return RAD_E_SHAPE;
     const long long stride = RAD_FP8L_FN(lm)::lm_row_bytes(g.K);
-    ffill(out, "r4d.i8lm.r128", RAD_I8, g.N, stride, g.N * stride);
+    ffill(out, rot ? "r4d.i8hlm.r128" : "r4d.i8lm.r128", RAD_I8, g.N, stride, g.N * stride);
 #else
     if (!RAD_FP8L_FN(enc)::dims(pl[0], g.N, g.K) || !RAD_FP8L_FN(enc)::dims(pl[1], i8 ? g.N : g.sn, g.sk))
         return RAD_E_SHAPE;
@@ -742,6 +743,57 @@ extern "C" int RAD_FP8L_FN(rad_unrelayout_i8_logits)(const RadParam* p, int n_p,
     }
     return RAD_OK;
 }
+#if RAD_FP8L_IS_R4D
+extern "C" int RAD_FP8L_FN(rad_layout_i8h_logits)(const RadParam* p, int n_p, int operand,
+                                         const RadEncoding* enc, const int* sel,
+                                         const RadTensor* pl, int n, RadLayout* out) {
+    return lm_enc_layout(p, n_p, operand, enc, sel, pl, n, out, nullptr, true);
+}
+
+extern "C" int RAD_FP8L_FN(rad_relayout_i8h_logits)(const RadParam* p, int n_p, int operand,
+                                           const RadEncoding* enc, const int* sel,
+                                           const RadTensor* pl, int n, void* dst,
+                                           int64_t dst_bytes) {
+    RadLayout L;
+    FGeom g;
+    const int rc = lm_enc_layout(p, n_p, operand, enc, sel, pl, n, &L, &g, true);
+    if (rc != RAD_OK) return rc;
+    if (dst_bytes != L.bytes || !pl[0].data || !pl[1].data) return RAD_E_SHAPE;
+    const long long stride = RAD_FP8L_FN(lm)::lm_row_bytes(g.K);
+    const uint8_t* codes = (const uint8_t*)pl[0].data;
+    const uint16_t* sc = (const uint16_t*)pl[1].data;
+    uint8_t* d = (uint8_t*)dst;
+    const long long used = g.K + 2 * g.sk;
+    for (long long r = 0; r < g.N; ++r) {
+        uint8_t* row = d + r * stride;
+        std::memcpy(row, codes + r * g.K, (size_t)g.K);
+        std::memcpy(row + g.K, sc + r * g.sk, (size_t)(2 * g.sk));
+        if (stride > used) std::memset(row + used, 0, (size_t)(stride - used));
+    }
+    if (dst_bytes > g.N * stride) std::memset(d + g.N * stride, 0, (size_t)(dst_bytes - g.N * stride));
+    return RAD_OK;
+}
+
+extern "C" int RAD_FP8L_FN(rad_unrelayout_i8h_logits)(const RadParam* p, int n_p, int operand,
+                                             const RadEncoding* enc, const int* sel,
+                                             const void* src, int64_t src_bytes,
+                                             const RadTensor* pl, int n) {
+    RadLayout L;
+    FGeom g;
+    const int rc = lm_enc_layout(p, n_p, operand, enc, sel, pl, n, &L, &g, true);
+    if (rc != RAD_OK) return rc;
+    if (src_bytes != L.bytes || !pl[0].data || !pl[1].data) return RAD_E_SHAPE;
+    const long long stride = RAD_FP8L_FN(lm)::lm_row_bytes(g.K);
+    const uint8_t* s = (const uint8_t*)src;
+    uint8_t* codes = (uint8_t*)pl[0].data;
+    uint16_t* sc = (uint16_t*)pl[1].data;
+    for (long long r = 0; r < g.N; ++r) {
+        std::memcpy(codes + r * g.K, s + r * stride, (size_t)g.K);
+        std::memcpy(sc + r * g.sk, s + r * stride + g.K, (size_t)(2 * g.sk));
+    }
+    return RAD_OK;
+}
+#endif
 
 /* ---- hc_read's mixing matrices and mtp_enter's fc: e4m3 codes with an f32 scale per group of
  * the row, the scales in the row's tail and the row padded to 16 bytes. */

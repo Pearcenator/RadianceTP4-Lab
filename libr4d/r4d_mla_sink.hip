@@ -1119,6 +1119,9 @@ template <bool WIDE, bool KV8, class CH>
 __global__ __launch_bounds__(512) void mla_sink_bq4(
     const uint16_t* q, const uint16_t* qrot, const uint16_t* kv, const int* bt, const int* used,
     const int* cu, const float* sinks, uint16_t* out, SinkMeta m) {
+    /* Wait + scalar L0 invalidate before reading `cu`, which `op_rebase` (sub_i32) writes on
+     * device earlier in the same step for `op_paged_pf`. */
+    if (CH::on) r4d_chain_wait();
     __shared__ int span_pages[kSpanPages];
     __shared__ int grp_lo[4], grp_hi[4], grp_trow[4];
     __shared__ int s_same_seq, s_min_lo, s_max_hi, s_first_block, s_span, s_spanned;
@@ -1188,7 +1191,6 @@ __global__ __launch_bounds__(512) void mla_sink_bq4(
             span_pages[i] = table[(long)(s_first_block + i) * m.bc];
     }
     __syncthreads();
-    if (CH::on) r4d_chain_wait_vec();
     mla_sink_bq4_body<WIDE, KV8>(q, qrot, kv, bt, sinks, out, m, r0, htile, grp_lo, grp_hi,
                                  grp_trow, s_same_seq, s_min_lo, s_max_hi, s_first_block,
                                  s_spanned, span_pages);
@@ -1197,28 +1199,25 @@ __global__ __launch_bounds__(512) void mla_sink_bq4(
 
 /* CH `r4dchain`: the chained forms (r4d_chain.h) of both kernels of the launch. The bodies keep
  * their early returns (!mine lanes, empty slots); the wrappers bracket them so every block counts
- * once. The sink's own reads -- the keys, the scratch, the rotary'd query, and the selection form's
- * tables -- stay behind the acquire, and every load it does behind it is a vector load
- * (tests/chain_scalar_audit.py: "scalar loads behind the acquire: 0" for every form), so the wait
- * is the vector-cache one; the paged form's range and table slice are read in front of it.
- * The int8 row's scales are read as the one 16-byte piece they are, from the address the row's
- * thread holds, and dequantised at the LDS stash; the audit's zero holds for that form too. */
+ * once. For `!SEL`, `cu` may be `m.cu_prefill` written on device earlier in the step by `sub_i32`,
+ * so the paged form takes a full `r4d_chain_wait()` (with scalar L0 invalidation) before `sink_pro`
+ * reads `cu`; the selection form keeps `r4d_chain_wait_vec()` because every load behind its acquire
+ * is a vector load (tests/chain_scalar_audit.py: "scalar loads behind the acquire: 0"). */
 template <int HG, bool WIDE, bool KV8, bool SEL, bool FUSED, class CH, int KB = 2, bool LAST_REDUCE = false>
 __global__ __launch_bounds__(HG * 128) void mla_sink_rows(
     const uint16_t* q, const uint16_t* qrot, const uint16_t* kv, const int* bt, const int* used,
     const int* cu, const int* len, const float* sinks, uint16_t* out, float* scratch,
     unsigned* ctr, SinkMeta m) {
     __shared__ int span_pages[kSpanPages];
-    /* the paged form's prologue (the visible range, the table row, the slice's pages) in front
-     * of the wait, which then covers its round trips; the selection form's stays behind it, because
-     * its `len` is qsa_select's, a kernel of this pass. */
     SinkPro pro{};
     if constexpr (!SEL) {
+        if (CH::on) r4d_chain_wait();
         pro = sink_pro<SEL>(bt, used, cu, len, m, blockIdx.x);
         sink_spans(pro, m, threadIdx.x, HG * 128, span_pages);
         __syncthreads();
+    } else {
+        if (CH::on) r4d_chain_wait_vec();
     }
-    if (CH::on) r4d_chain_wait_vec();
     mla_sink_rows_body<HG, WIDE, KV8, SEL, FUSED, KB, LAST_REDUCE>(q, qrot, kv, bt, used, cu, len,
                                                                    sinks, out, scratch, ctr, m, pro,
                                                                    span_pages);

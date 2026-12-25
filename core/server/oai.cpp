@@ -1190,6 +1190,13 @@ void map_reasoning_effort(const OaiLimits& lim, ChatRenderOptions* opt) {
         }
         return;
     }
+    if (is_off_effort(cur) &&
+        std::find(lim.template_off_efforts.begin(), lim.template_off_efforts.end(), cur) ==
+            lim.template_off_efforts.end()) {
+        opt->template_kwargs.erase(it);
+        apply_off_effort(lim.template_off_efforts, cur, /*replace=*/true, opt);
+        return;
+    }
     if (tiers) {
         std::string mapped = cur;
         apply_optin_effort_tiers(lim, &mapped);
@@ -1220,7 +1227,7 @@ std::vector<std::string> probe_off_efforts(const IChatTemplate& chat) {
     if (!render(true, nullptr, &plain) || !render(false, nullptr, &off) || !same(plain, off))
         return {};
     std::vector<std::string> out;
-    for (const char* w : { "none", "minimal" }) {
+    for (const char* w : { "none", "minimal", "no_think" }) {
         ChatRender r;
         /* A word that renders as no word does is not shown to mean anything to the template. */
         if (render(true, w, &r) && r.prompt != plain.prompt) out.push_back(w);
@@ -1231,11 +1238,17 @@ std::vector<std::string> probe_off_efforts(const IChatTemplate& chat) {
 void apply_off_effort(const std::vector<std::string>& template_off, const std::string& word,
                       bool replace, ChatRenderOptions* opt) {
     /* "off" is a client alias of "none", so it follows "none" on templates whose own ladder names
-     * "none" rather than reading enable_thinking. */
-    const std::string eff = word == "off" ? std::string("none") : word;
+     * "none" rather than reading enable_thinking. Templates whose off level is "no_think" (such as
+     * Hy4.1-flash) receive "no_think" for any off word ("none", "minimal", "off", "no_think"). */
+    std::string eff = word == "off" ? std::string("none") : word;
     if (std::find(template_off.begin(), template_off.end(), eff) == template_off.end()) {
-        opt->enable_thinking = false;
-        return;
+        if (std::find(template_off.begin(), template_off.end(), std::string("no_think")) !=
+            template_off.end()) {
+            eff = "no_think";
+        } else {
+            opt->enable_thinking = false;
+            return;
+        }
     }
     /* enable_thinking is left alone: the template does not read it, and a level such as
      * "minimal" may still reason, which the reply parser must go on expecting. */
@@ -1247,8 +1260,10 @@ std::string off_efforts_note(const std::vector<std::string>& template_off) {
     auto has = [&](const char* w) {
         return std::find(template_off.begin(), template_off.end(), w) != template_off.end();
     };
-    const bool none = has("none"), minimal = has("minimal");
+    const bool none = has("none"), minimal = has("minimal"), no_think = has("no_think");
     if (none && minimal) return "'none' and 'minimal' are passed to it as levels of its own";
+    if (!none && !minimal && no_think)
+        return "'none', 'minimal' and 'no_think' turn thinking off (passed as 'no_think')";
     if (!none && !minimal) return "'none' and 'minimal' turn thinking off";
     /* One word on the template's ladder and one not: the other can only set enable_thinking,
      * which this template was probed not to read. Say so instead of promising it turns thinking
@@ -1398,6 +1413,7 @@ int parse_thinking(const json& b, const OaiLimits& lim, ChatRenderOptions* opt,
             return RAD_E_INVAL;
         }
         opt->template_kwargs["preserve_thinking"] = pt->dump();
+        opt->template_kwargs["preserved_thinking"] = pt->dump();
     }
 
     /* Reasoning effort is the template's vocabulary, so there is no allow-list: OpenAI's ladder is
@@ -1428,7 +1444,8 @@ int parse_thinking(const json& b, const OaiLimits& lim, ChatRenderOptions* opt,
         std::string def = lim.default_reasoning_effort;
         map_effort(&def);
         const bool off = is_off_effort(def);
-        if (off ? !says.thinking : !says.effort) effort = std::move(def);
+        if (off ? !says.thinking : (!says.effort && opt->enable_thinking))
+            effort = std::move(def);
     }
     if (!effort.empty()) {
         if (is_off_effort(effort))

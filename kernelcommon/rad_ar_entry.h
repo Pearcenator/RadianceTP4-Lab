@@ -2569,7 +2569,8 @@ extern "C" int RAD_AR_FN(rad_ar_rmsnorm_post_had_quant_i8g_2rank)(const RadArgs*
     const long long M = x->shape[0], K = x->shape[1];
     if (M < 1 || K < 1 || M * K > in->max_numel) return RAD_E_SHAPE;
     const long long grp = RAD_AR_FN(geti_or)(a, "group", RAD_AR_SYM(I8_GROUP_WIDE));
-    if (grp != RAD_AR_SYM(I8_GROUP_WIDE) || K % grp || K > 28672) return RAD_E_SHAPE;
+    if ((grp != RAD_AR_SYM(I8_GROUP) && grp != RAD_AR_SYM(I8_GROUP_WIDE)) ||
+        K % grp || K > 28672) return RAD_E_SHAPE;
     const long long nkb = K / grp;
     if (RAD_AR_FN(numel)(w) != K || RAD_AR_FN(numel)(wpo) != K) return RAD_E_SHAPE;
     if (rs->shape[0] != M || rs->shape[1] != K) return RAD_E_SHAPE;
@@ -2651,7 +2652,8 @@ extern "C" int RAD_AR_FN(rad_ar_rmsnorm_post_had_quant_i8g_4rank)(const RadArgs*
     const long long M = x->shape[0], K = x->shape[1];
     if (M < 1 || K < 1 || M * K > in->max_numel) return RAD_E_SHAPE;
     const long long grp = RAD_AR_FN(geti_or)(a, "group", RAD_AR_SYM(I8_GROUP_WIDE));
-    if (grp != RAD_AR_SYM(I8_GROUP_WIDE) || K % grp || K > 28672) return RAD_E_SHAPE;
+    if ((grp != RAD_AR_SYM(I8_GROUP) && grp != RAD_AR_SYM(I8_GROUP_WIDE)) ||
+        K % grp || K > 28672) return RAD_E_SHAPE;
     const long long nkb = K / grp;
     if (RAD_AR_FN(numel)(w) != K || RAD_AR_FN(numel)(wpo) != K) return RAD_E_SHAPE;
     if (rs->shape[0] != M || rs->shape[1] != K) return RAD_E_SHAPE;
