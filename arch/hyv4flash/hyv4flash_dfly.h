@@ -397,7 +397,8 @@ struct Dfly {
          * quantiser (gated_had_quant_i8g), the cache row's norm, key rotary and store
          * (mla_row_norm_rope_store), and the residual add with the norm after it (add_rmsnorm). */
         rad_op op_attn_norm_q = 0, op_qa_norm_q = 0, op_ffn_norm_q = 0, op_row_q = 0,
-               op_expand_q = 0, op_gated = 0, op_final_add = 0;
+               op_expand_q = 0, op_gated = 0, op_gu_gated = 0, op_final_add = 0;
+        int64_t gu_gated_rows = 0;
         /* fused exact AR + residual add + next rmsnorm_had_quant_i8g (world == 2 or 4). */
         rad_op op_ar_ffn_norm_q = 0, op_ar_next_norm_q = 0;
         bool ra = false;   /* whether q_a writes `qa_raw` (the fused q residual norm reads it) */
@@ -1056,6 +1057,14 @@ struct Dfly {
                                       RAD_INT("group", d.p_down.lin.g8), RAD_STR("dtype", "bf16"),
                                       RAD_STR("act", "silu") },
                                     {}, { ffgu }, { d.p_down.lin.q8, d.p_down.lin.s8 });
+                if (d.op_gated && qplans(d.p_gu) && d.p_gu.lin.i8 && d.p_gu.lin.i8_rot &&
+                    !d.p_gu.lin.iqr && d.p_gu.lin.g8 == RAD_SCALE_GROUP &&
+                    rad_op_declared(b, "gemm_nt_q_gated")) {
+                    d.op_gu_gated = decl_gated_fold_i8(
+                        b, Md, d.p_gu.lin.N, d.p_gu.lin.K, d.p_gu.lin.w, d.p_gu.lin.ws,
+                        { d.p_gu.lin.q8, d.p_gu.lin.s8 }, { d.p_down.lin.q8, d.p_down.lin.s8 },
+                        &d.gu_gated_rows);
+                }
             }
             RAD_ARCH_TRY(d.t_mlp.declare(b, nm, Md, "dfly.mlp_out", li, RAD_BF16, E, y));
             d.op_add2 = add(Md, x, y, x);
@@ -1596,13 +1605,25 @@ struct Dfly {
                     RAD_ISSUE_N(c, d.op_ffn_norm, M, brows(x, M), RAD_W(d.ffn_norm), brows(xn, M));
             }
             d.t_ffn_in.step(c, brows(xn, M), M);
-            run(c, d.p_gu, xn, ffgu, M, d.op_ffn_norm_q != 0);
-            if (d.op_gated)
-                RAD_ISSUE_N(c, d.op_gated, M, brows(ffgu, M), brows(d.p_down.lin.q8, M),
-                            brows(d.p_down.lin.s8, M));
-            else
-                RAD_ISSUE_N(c, d.op_silu, M, brows(ffgu, M), brows(ffo, M));
-            run(c, d.p_down, ffo, y, M, d.op_gated != 0);
+            const bool gu_fold = d.op_gu_gated && M > 0 && M <= d.gu_gated_rows;
+            if (gu_fold) {
+                if (!d.op_ffn_norm_q) {
+                    ActQ a{};
+                    a.x = xn;
+                    d.p_gu.lin.quantise(c, d.p_gu.lin.with_codes(a), M, 0, M);
+                }
+                RAD_ISSUE_N(c, d.op_gu_gated, M, brows(d.p_gu.lin.q8, M), brows(d.p_gu.lin.s8, M),
+                            RAD_W(d.p_gu.lin.w), RAD_W(d.p_gu.lin.ws),
+                            brows(d.p_down.lin.q8, M), brows(d.p_down.lin.s8, M));
+            } else {
+                run(c, d.p_gu, xn, ffgu, M, d.op_ffn_norm_q != 0);
+                if (d.op_gated)
+                    RAD_ISSUE_N(c, d.op_gated, M, brows(ffgu, M), brows(d.p_down.lin.q8, M),
+                                brows(d.p_down.lin.s8, M));
+                else
+                    RAD_ISSUE_N(c, d.op_silu, M, brows(ffgu, M), brows(ffo, M));
+            }
+            run(c, d.p_down, ffo, y, M, gu_fold || d.op_gated != 0);
             if (d.op_ar_next_norm_q && li + 1 < lay.size()) {
                 const Layer& nxt = lay[li + 1];
                 RAD_ISSUE_N(c, d.op_ar_next_norm_q, M, brows(y, M), brows(x, M),
