@@ -5440,4 +5440,149 @@ TEST(engine_refuses_truncated_and_corrupted_rad_containers_cleanly) {
     CHECK(r2.status > 0 && r2.status < 128);
 }
 
+/* ================================================================== the shared prefix cache */
+
+/* Two servers of one container, each a process of its own, with --prefix-cache-shared naming one
+ * directory. The first computes a prompt; the second is asked for the next turn and takes the
+ * prompt's KV and recurrent state from the file instead of computing them, and answers as a
+ * server that computed everything itself does. Then the roles swap for a third turn, so both
+ * directions and an import on top of a local hit are covered. */
+TEST(a_prompt_one_server_computed_is_a_hit_on_another_through_the_shared_cache) {
+    REQUIRE(world().ok);
+    /* `ckpt` is converted here (a shared cache needs a container to tell the model by); `rad`
+     * is one the world already made. */
+    struct Case { const std::string* ckpt; const std::string* have; const char* what; };
+    const Case cases[] = { { &world().qwen35, nullptr, "hybrid, recurrent state" },
+                           { nullptr, &world().llama_rad, "attention only" } };
+    for (const Case& c : cases) {
+        tiny::TempDir d("shared");
+        REQUIRE(d.ok());
+        const std::string rad = c.have ? *c.have : d / "model.rad", shm = d / "shm";
+        REQUIRE_EQ(mkdir(shm.c_str(), 0700), 0);
+        std::string clog;
+        if (c.ckpt)
+            REQUIRE_EQ(tiny::run({ RAD_E2E_CONVERT, *c.ckpt, "-o", rad }, engine_env(), &clog), 0);
+        auto said = [](Server& s, const char* what) {
+            return s.output().find(what) != std::string::npos;
+        };
+
+        /* A 64-token chunk: under exact resume only whole prefill chunks are published, and the
+         * prompts here are a few hundred tokens. */
+        const std::vector<std::string> base = { "--max-num-seqs", "2", "--prefix-cache-mib", "32",
+                                                "--checkpoint-interval", "64",
+                                                "--max-num-batched-tokens", "64" };
+        std::vector<std::string> shared = base;
+        for (const char* a : { "--prefix-cache-shared", shm.c_str(), "--prefix-cache-shared-mib",
+                               "64" })
+            shared.push_back(a);
+
+        /* Three turns of one conversation, each the last plus its reply plus more. */
+        const std::vector<int32_t> t1 = prompt_ids(81, 300);
+        auto cold = [&](const std::vector<int32_t>& p) {
+            Server s;
+            if (!s.start(rad, base)) return json();
+            const json r = post(s.port, "/completion", completion(p, 24, 0.0, 0, 3));
+            (void)s.stop();
+            return r;
+        };
+        auto next_turn = [&](const std::vector<int32_t>& p, const json& reply, uint64_t seed) {
+            std::vector<int32_t> q = p;
+            const std::vector<int32_t> out = tokens_of(reply), more = prompt_ids(seed, 30);
+            q.insert(q.end(), out.begin(), out.end());
+            q.insert(q.end(), more.begin(), more.end());
+            return q;
+        };
+        auto same = [&](const json& got, const json& want, const char* which) {
+            const bool ok = !tokens_of(want).empty() && tokens_of(got) == tokens_of(want) &&
+                            got.value("completion_probabilities", json()) ==
+                                want.value("completion_probabilities", json());
+            if (!ok)
+                fprintf(stderr, "    %s, %s:\n    got  %s\n    want %s\n", c.what, which,
+                        show(tokens_of(got)).c_str(), show(tokens_of(want)).c_str());
+            return ok;
+        };
+        /* The export follows the publish by a few ticks. */
+        auto exported = [&](int port, double more_than) {
+            for (int i = 0; i < 200; ++i) {
+                if (metric(port, "radiance:prefix_shared_exported_total") > more_than) return true;
+                usleep(50 * 1000);
+            }
+            return false;
+        };
+
+        const json cold1 = cold(t1);
+        REQUIRE_EQ(tokens_of(cold1).size(), (size_t)24);
+        const std::vector<int32_t> t2 = next_turn(t1, cold1, 82);
+        const json cold2 = cold(t2);
+        const std::vector<int32_t> t3 = next_turn(t2, cold2, 83);
+        const json cold3 = cold(t3);
+
+        Server a, b;
+        REQUIRE(a.start(rad, shared));
+        REQUIRE(b.start(rad, shared));
+        CHECK(said(a, "shared prefix cache: made"));
+        CHECK(said(b, "shared prefix cache: joined"));
+
+        const json a1 = post(a.port, "/completion", completion(t1, 24, 0.0, 0, 3));
+        CHECK(same(a1, cold1, "the first turn, where it was computed"));
+        CHECK_EQ(timing(a1, "cache_n"), (int64_t)0);
+        if (!exported(a.port, 0)) {
+            const std::string log = a.output();
+            for (size_t at = 0, nl; (nl = log.find('\n', at)) != std::string::npos; at = nl + 1) {
+                const std::string line = log.substr(at, nl - at);
+                if (line.find("shared prefix") != std::string::npos ||
+                    line.find("kv tiers") != std::string::npos)
+                    fprintf(stderr, "    %s: %s\n", c.what, line.c_str());
+            }
+            fprintf(stderr, "    %s: nothing was published:\n%s\n", c.what, tail(log, 30).c_str());
+            Call mc;
+            std::string m;
+            if (mc.send(a.port, "GET", "/metrics", "") && mc.read(&m) == 200)
+                for (size_t at = 0, nl; (nl = m.find('\n', at)) != std::string::npos; at = nl + 1) {
+                    const std::string line = m.substr(at, nl - at);
+                    if (line[0] != '#' && (line.find("prefix") != std::string::npos ||
+                                           line.find("tier") != std::string::npos))
+                        fprintf(stderr, "      %s\n", line.c_str());
+                }
+        }
+        REQUIRE(metric(a.port, "radiance:prefix_shared_exported_total") > 0);
+        usleep(300 * 1000);     /* the snapshot and the reply's blocks follow the first entry */
+
+        /* The second turn, on the server that has never seen the conversation. */
+        const json b2 = post(b.port, "/completion", completion(t2, 24, 0.0, 0, 3));
+        CHECK(same(b2, cold2, "the second turn, on the other server"));
+        const int64_t hit2 = timing(b2, "cache_n");
+        if (hit2 < 256)
+            fprintf(stderr, "    %s: %lld of %zu prompt tokens cached on the other server\n",
+                    c.what, (long long)hit2, t2.size());
+        CHECK(hit2 >= 256);
+        CHECK_EQ(metric(b.port, "radiance:prefix_shared_imports_total"), 1.0);
+        CHECK(metric(b.port, "radiance:prefix_shared_imported_total") >= 16.0);
+        const double b_exp = metric(b.port, "radiance:prefix_shared_exported_total");
+        REQUIRE(exported(b.port, b_exp));
+        usleep(300 * 1000);
+
+        /* The third, back on the first: it holds turn one itself and takes turn two's growth. */
+        const json a3 = post(a.port, "/completion", completion(t3, 24, 0.0, 0, 3));
+        CHECK(same(a3, cold3, "the third turn, back on the first server"));
+        const int64_t hit3 = timing(a3, "cache_n");
+        if (hit3 <= hit2)
+            fprintf(stderr, "    %s: %lld of %zu prompt tokens cached on the third turn\n",
+                    c.what, (long long)hit3, t3.size());
+        CHECK(hit3 > hit2);
+        CHECK_EQ(metric(a.port, "radiance:prefix_shared_imports_total"), 1.0);
+
+        /* A server started later joins the file its neighbours left and is warm at once. */
+        CHECK_EQ(a.stop(), 0);
+        CHECK_EQ(b.stop(), 0);
+        Server late;
+        REQUIRE(late.start(rad, shared));
+        CHECK(said(late, "shared prefix cache: joined"));
+        const json l3 = post(late.port, "/completion", completion(t3, 24, 0.0, 0, 3));
+        CHECK(same(l3, cold3, "the third turn, on a server started afterwards"));
+        CHECK(timing(l3, "cache_n") >= 256);
+        CHECK_EQ(late.stop(), 0);
+    }
+}
+
 RAD_TEST_MAIN()

@@ -8197,6 +8197,214 @@ TEST(stats_requests_echo_session_id_only_when_set) {
     CHECK(!stats["requests"][1].contains("session_id"));
 }
 
+/* GET /admin/prefix-cache/shared and POST /admin/prefix-cache/shared/sticky: the shared prefix
+ * cache as prompts, the cost of a hit by where it comes from, and the switch that keeps one. */
+TEST(admin_prefix_cache_shared_lists_prompts_and_sets_sticky) {
+    {
+        Fixture f;
+        CHECK_EQ(f.get("/admin/prefix-cache/shared").status, 501);
+        CHECK_EQ(f.post("/admin/prefix-cache/shared/sticky", R"({"id":"x"})").status, 501);
+    }
+    int64_t got_limit = -1, got_preview = -1;
+    bool got_incomplete = false;
+    std::string got_id;
+    std::vector<int32_t> got_tokens;
+    bool got_on = false;
+    int next_rc = RAD_OK;
+    Fixture f(Fixture::Tweak{ [&](ServerOptions&, Deps& d) {
+        d.shared_prefix_list = [&](int64_t limit, int64_t preview, bool incomplete,
+                                   Deps::SharedPrefixList* out) -> int {
+            got_limit = limit; got_preview = preview; got_incomplete = incomplete;
+            out->path = "/dev/shm/x.shm";
+            out->block_tokens = 16;
+            out->entry_bytes = 1000;
+            out->ckpt_bytes = 20000;
+            out->entries = 200; out->entry_slots = 400;
+            out->sticky_entries = 100;
+            out->ttl_s = 60;
+            out->n_prompts = 2; out->n_incomplete = 1; out->incomplete_entries = 7;
+            Deps::SharedPrefixPrompt p;
+            p.id = "00000000000000010000000000000002";
+            p.tokens = 1616; p.resume_tokens = 1600; p.entries = 101; p.snapshots = 1;
+            p.complete = true; p.sticky = true; p.sticky_entries = 100;
+            p.head = { 'h', 'i' }; p.tail = { 'y', 'o' };
+            out->prompts.push_back(p);
+            Deps::SharedPrefixPrompt q;
+            q.id = "00000000000000030000000000000004";
+            q.tokens = 320; q.entries = 3;
+            out->prompts.push_back(q);
+            return RAD_OK;
+        };
+        d.shared_prefix_sticky = [&](const std::string& id, const std::vector<int32_t>& tokens,
+                                     bool on, bool pending, Deps::SharedPrefixSticky* out,
+                                     std::string* why) -> int {
+            got_id = id; got_tokens = tokens; got_on = on; (void)pending;
+            if (next_rc != RAD_OK) { if (why) *why = "no"; return next_rc; }
+            out->id = id.empty() ? "00000000000000050000000000000006" : id;
+            out->tokens = 1616; out->resume_tokens = 1600; out->entries = 101; out->snapshots = 1;
+            out->sticky_entries = on ? 101 : 0;
+            return RAD_OK;
+        };
+    } });
+    /* This engine's measured rates: 1,000 tokens a second back from its host tier, 100,000
+     * bytes a second out of the file, 100 tokens a second of prefill. */
+    f.sched.m.shared_restore_tokens_per_s = 1000;
+    f.sched.m.shared_import_bytes_per_s = 100000;
+    f.sched.m.shared_prefill_tokens_per_s = 100;
+
+    json j = get_json(f, "/admin/prefix-cache/shared?limit=5&preview=2&incomplete=1");
+    CHECK_EQ(got_limit, 5);
+    CHECK_EQ(got_preview, 2);
+    CHECK(got_incomplete);
+    CHECK_EQ(j["file"]["path"].get<std::string>(), "/dev/shm/x.shm");
+    CHECK_EQ(j["file"]["sticky_entries"].get<int64_t>(), 100);
+    CHECK_EQ(j["file"]["policy"]["ttl_s"].get<int64_t>(), 60);
+    CHECK_EQ(j["prompts_total"].get<int64_t>(), 2);
+    CHECK_EQ(j["incomplete"]["entries"].get<int64_t>(), 7);
+    CHECK_EQ(j["timing"]["restore_tokens_per_s"].get<double>(), 1000.0);
+    REQUIRE_EQ(j["prompts"].size(), (size_t)2);
+    const json& p = j["prompts"][0];
+    CHECK_EQ(p["id"].get<std::string>(), "00000000000000010000000000000002");
+    CHECK(p["sticky"].get<bool>());
+    CHECK_EQ(p["resume_tokens"].get<int64_t>(), 1600);
+    CHECK_EQ(p["preview"]["head"].get<std::string>(), "hi");
+    CHECK_EQ(p["preview"]["tail"].get<std::string>(), "yo");
+    /* 1,600 tokens: 1.6 s from the host tier; the file adds 100 entries and a snapshot,
+     * 120,000 bytes, 1.2 s; prefilling them is 16 s. */
+    CHECK_NEAR(p["est_ms"]["host"].get<double>(), 1600.0, 1e-6);
+    CHECK_NEAR(p["est_ms"]["shared"].get<double>(), 2800.0, 1e-6);
+    CHECK_NEAR(p["est_ms"]["prefill"].get<double>(), 16000.0, 1e-6);
+    CHECK(!j["prompts"][1].contains("est_ms"));          /* nothing of it can be hit */
+    /* Defaults, and what is not a number. */
+    (void)get_json(f, "/admin/prefix-cache/shared");
+    CHECK_EQ(got_limit, 200);
+    CHECK_EQ(got_preview, 0);
+    CHECK(!got_incomplete);
+    CHECK_EQ(f.get("/admin/prefix-cache/shared?limit=many").status, 400);
+    CHECK_EQ(f.get("/admin/prefix-cache/shared?preview=-1").status, 400);
+
+    /* Sticky by id, by text and by tokens; on unless told otherwise. */
+    j = post_json(f, "/admin/prefix-cache/shared/sticky",
+                  R"({"id":"00000000000000010000000000000002"})");
+    CHECK_EQ(got_id, "00000000000000010000000000000002");
+    CHECK(got_on);
+    CHECK(j["sticky"].get<bool>());
+    CHECK_EQ(j["tokens"].get<int64_t>(), 1616);
+    CHECK_EQ(j["file"]["sticky_entries"].get<int64_t>(), 101);
+    j = post_json(f, "/admin/prefix-cache/shared/sticky", R"({"prompt":"abc","sticky":false})");
+    CHECK_EQ(got_id, "");
+    CHECK(!got_on);
+    CHECK(got_tokens == (std::vector<int32_t>{ 'a', 'b', 'c' }));
+    CHECK_EQ(j["id"].get<std::string>(), "00000000000000050000000000000006");
+    (void)post_json(f, "/admin/prefix-cache/shared/sticky", R"({"tokens":[5,6,7]})");
+    CHECK(got_tokens == (std::vector<int32_t>{ 5, 6, 7 }));
+    CHECK_EQ(f.post("/admin/prefix-cache/shared/sticky", R"({})").status, 400);
+    CHECK_EQ(f.post("/admin/prefix-cache/shared/sticky", R"({"id":"a","prompt":"b"})").status, 400);
+    CHECK_EQ(f.post("/admin/prefix-cache/shared/sticky", R"({"id":"a","sticky":1})").status, 400);
+    CHECK_EQ(f.post("/admin/prefix-cache/shared/sticky", R"({"tokens":["a"]})").status, 400);
+    next_rc = RAD_E_INVAL;
+    CHECK_EQ(f.post("/admin/prefix-cache/shared/sticky", R"({"id":"zz"})").status, 400);
+    next_rc = RAD_E_STATE;
+    CHECK_EQ(f.post("/admin/prefix-cache/shared/sticky", R"({"id":"zz"})").status, 404);
+    next_rc = RAD_E_NOMEM;
+    CHECK_EQ(f.post("/admin/prefix-cache/shared/sticky", R"({"id":"zz"})").status, 400);
+}
+
+TEST(admin_prefix_cache_shared_pins_evicts_clears_and_saves) {
+    {
+        Fixture f;
+        for (const char* op : { "evict", "clear", "policy", "save", "load" })
+            CHECK_EQ(f.post((std::string("/admin/prefix-cache/shared/") + op).c_str(), "{}").status, 501);
+    }
+    Deps::SharedPrefixOp got;
+    bool got_pending = false;
+    int next_rc = RAD_OK;
+    Fixture f(Fixture::Tweak{ [&](ServerOptions&, Deps& d) {
+        d.shared_prefix_list = [&](int64_t, int64_t, bool, Deps::SharedPrefixList* out) -> int {
+            Deps::SharedPrefixList::Pin a, b;
+            a.id = "00000000000000010000000000000002"; a.tokens = 1616; a.kept = true;
+            a.kept_tokens = 1600; a.resume_tokens = 1536; a.entries = 100; a.snapshots = 2;
+            b.id = "00000000000000030000000000000004"; b.tokens = 800;
+            out->pins = { a, b };
+            out->save_path = "/var/cache/pins.save";
+            return RAD_OK;
+        };
+        d.shared_prefix_sticky = [&](const std::string& id, const std::vector<int32_t>&, bool,
+                                     bool pending, Deps::SharedPrefixSticky* out,
+                                     std::string*) -> int {
+            got_pending = pending;
+            out->id = id;
+            out->pending = pending;
+            return RAD_OK;
+        };
+        d.shared_prefix_op = [&](const Deps::SharedPrefixOp& q, Deps::SharedPrefixOpResult* out,
+                                 std::string* why) -> int {
+            got = q;
+            if (next_rc != RAD_OK) { *why = "no"; return next_rc; }
+            out->entries = 7; out->ckpts = 2; out->pins = 3; out->bytes = 4096;
+            out->path = "/var/cache/pins.save";
+            return RAD_OK;
+        };
+    } });
+    json j = get_json(f, "/admin/prefix-cache/shared");
+    REQUIRE_EQ(j["pins"].size(), (size_t)2);
+    CHECK_EQ(j["pins"][0]["state"].get<std::string>(), "kept");
+    CHECK_EQ(j["pins"][0]["kept_tokens"].get<int64_t>(), 1600);
+    CHECK_EQ(j["pins"][1]["state"].get<std::string>(), "pending");
+    CHECK_EQ(j["save_path"].get<std::string>(), "/var/cache/pins.save");
+
+    /* A prompt not held yet is pinned unless the caller says otherwise. */
+    j = post_json(f, "/admin/prefix-cache/shared/sticky", R"({"prompt":"abc"})");
+    CHECK(got_pending);
+    CHECK_EQ(j["state"].get<std::string>(), "pending");
+    j = post_json(f, "/admin/prefix-cache/shared/sticky", R"({"prompt":"abc","pending":false})");
+    CHECK(!got_pending);
+    CHECK_EQ(j["state"].get<std::string>(), "kept");
+    j = post_json(f, "/admin/prefix-cache/shared/sticky", R"({"prompt":"abc","sticky":false})");
+    CHECK_EQ(j["state"].get<std::string>(), "unpinned");
+
+    j = post_json(f, "/admin/prefix-cache/shared/evict", R"({"id":"00000000000000010000000000000002"})");
+    CHECK_EQ(got.op, "evict");
+    CHECK_EQ(got.id, "00000000000000010000000000000002");
+    CHECK_EQ(j["entries"].get<int64_t>(), 7);
+    CHECK_EQ(j["snapshots"].get<int64_t>(), 2);
+    (void)post_json(f, "/admin/prefix-cache/shared/evict", R"({"prompt":"abc"})");
+    CHECK(got.tokens == (std::vector<int32_t>{ 'a', 'b', 'c' }));
+    CHECK_EQ(f.post("/admin/prefix-cache/shared/evict", "{}").status, 400);
+
+    (void)post_json(f, "/admin/prefix-cache/shared/clear", "");
+    CHECK_EQ(got.op, "clear");
+    CHECK(!got.flag);
+    (void)post_json(f, "/admin/prefix-cache/shared/clear", R"({"pins":true})");
+    CHECK(got.flag);
+
+    j = post_json(f, "/admin/prefix-cache/shared/policy", R"({"ttl_s":3600,"evict_sample":128})");
+    CHECK_EQ(got.ttl_s, 3600);
+    CHECK_EQ(got.fresh_ms, -1);
+    CHECK_EQ(got.evict_sample, 128);
+    CHECK(j.contains("policy"));
+    CHECK_EQ(f.post("/admin/prefix-cache/shared/policy", "{}").status, 400);
+    CHECK_EQ(f.post("/admin/prefix-cache/shared/policy", R"({"ttl_s":-5})").status, 400);
+    CHECK_EQ(f.post("/admin/prefix-cache/shared/policy", R"({"evict_sample":0})").status, 400);
+
+    j = post_json(f, "/admin/prefix-cache/shared/save", R"({"all":true})");
+    CHECK_EQ(got.op, "save");
+    CHECK(got.flag);
+    CHECK_EQ(j["pins"].get<int64_t>(), 3);
+    CHECK_EQ(j["path"].get<std::string>(), "/var/cache/pins.save");
+    (void)post_json(f, "/admin/prefix-cache/shared/load", "{}");
+    CHECK_EQ(got.op, "load");
+
+    next_rc = RAD_E_STATE;
+    CHECK_EQ(f.post("/admin/prefix-cache/shared/evict", R"({"id":"zz"})").status, 404);
+    next_rc = RAD_E_INVAL;
+    CHECK_EQ(f.post("/admin/prefix-cache/shared/evict", R"({"id":"zz"})").status, 400);
+    next_rc = RAD_E_UNSUPPORTED;
+    CHECK_EQ(f.post("/admin/prefix-cache/shared/save", "{}").status, 501);
+    next_rc = RAD_E_IO;
+    CHECK_EQ(f.post("/admin/prefix-cache/shared/load", "{}").status, 400);
+}
+
 /* POST /admin/prefix-cache/save: on-demand prefix-cache dump (#655). */
 TEST(admin_prefix_cache_save) {
     /* Without a callback wired, the route answers 501. */

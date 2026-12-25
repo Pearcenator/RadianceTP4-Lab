@@ -721,6 +721,348 @@ HttpResponse Server::handle_max_in_flight(const HttpRequest& req) {
     return HttpResponse::json_body(200, json_dump(o));
 }
 
+/* ================================================================== /admin/prefix-cache/shared */
+/* The shared prefix cache as prompts, with what a hit on each would cost by where it comes from.
+ * Prompt text is in the answer (`preview`), so it is the operator's as /sessions' labels are.
+ *
+ *   GET /admin/prefix-cache/shared?limit=200&preview=0&incomplete=0
+ *
+ * `timing` is this engine's own measurements; `est_ms` applies them to each prompt:
+ *   host     bringing the reusable tokens from this engine's host tier to the card
+ *   shared   the same after reading them out of the file first (what a hit costs an engine
+ *            that holds no host copy)
+ *   prefill  computing them again
+ * shared minus host is the price of not keeping a host copy of a prompt the file keeps. */
+HttpResponse Server::handle_prefix_cache_shared(const HttpRequest& req) {
+    if (!deps_.shared_prefix_list)
+        return error_response(
+            err_not_implemented("this engine shares no prefix cache (--prefix-cache-shared)"),
+            req.peer);
+    if (opt_.api_key.empty() && !local_operator(req))
+        return error_response(
+            err_forbidden("without --api-key, /admin/prefix-cache/shared answers only a loopback "
+                          "client naming this machine; start the server with --api-key to read "
+                          "it from elsewhere"),
+            req.peer);
+    auto num = [&](const char* k, int64_t def, int64_t lo, int64_t hi, int64_t* out) {
+        *out = def;
+        auto it = req.query.find(k);
+        if (it == req.query.end() || it->second.empty()) return true;
+        char* end = nullptr;
+        const long long v = std::strtoll(it->second.c_str(), &end, 10);
+        if (!end || *end || v < lo || v > hi) return false;
+        *out = v;
+        return true;
+    };
+    int64_t limit = 0, preview = 0, incomplete = 0;
+    if (!num("limit", 200, 0, 100000, &limit))
+        return error_response(err_bad("limit", "must be an integer from 0 to 100000"), req.peer);
+    if (!num("preview", 0, 0, 4096, &preview))
+        return error_response(err_bad("preview", "must be a number of tokens from 0 to 4096"),
+                              req.peer);
+    if (!num("incomplete", 0, 0, 1, &incomplete))
+        return error_response(err_bad("incomplete", "must be 0 or 1"), req.peer);
+
+    Deps::SharedPrefixList L;
+    if (deps_.shared_prefix_list(limit, preview, incomplete != 0, &L) != RAD_OK)
+        return error_response(
+            err_not_implemented("this engine shares no prefix cache (--prefix-cache-shared)"),
+            req.peer);
+
+    json o;
+    json f;
+    f["path"] = L.path;
+    f["model"] = L.model;
+    f["bytes"] = L.file_bytes;
+    f["block_tokens"] = L.block_tokens;
+    f["entry_bytes"] = L.entry_bytes;
+    f["snapshot_bytes"] = L.ckpt_bytes;
+    f["entries"] = L.entries;
+    f["entry_slots"] = L.entry_slots;
+    f["snapshots"] = L.ckpts;
+    f["snapshot_slots"] = L.ckpt_slots;
+    f["sticky_entries"] = L.sticky_entries;
+    f["sticky_snapshots"] = L.sticky_ckpts;
+    f["evictions"] = L.evictions;
+    f["snapshot_evictions"] = L.ckpt_evictions;
+    f["policy"] = { { "ttl_s", L.ttl_s }, { "fresh_ms", L.fresh_ms },
+                    { "evict_sample", L.evict_sample } };
+    o["file"] = std::move(f);
+
+    const SchedMetrics sm = deps_.sched ? deps_.sched->metrics() : SchedMetrics{};
+    const double imp_bps = sm.shared_import_bytes_per_s;
+    const double pre_tps = sm.shared_prefill_tokens_per_s;
+    const double res_tps = sm.shared_restore_tokens_per_s;
+    json t;
+    t["import_bytes_per_s"] = imp_bps;
+    t["restore_tokens_per_s"] = res_tps;
+    t["prefill_tokens_per_s"] = pre_tps;
+    t["import_seconds_total"] = (double)sm.shared_import_ns * 1e-9;
+    t["imported_entries_total"] = sm.shared_imported;
+    t["imported_snapshots_total"] = sm.shared_ckpt_imported;
+    t["restore_seconds_total"] = (double)sm.shared_restore_ns * 1e-9;
+    t["restored_entries_total"] = sm.shared_restored;
+    t["min_tokens"] = sm.shared_floor_tokens;
+    o["timing"] = std::move(t);
+
+    o["prompts_total"] = L.n_prompts;
+    o["incomplete"] = { { "chains", L.n_incomplete }, { "entries", L.incomplete_entries } };
+    json arr = json::array();
+    for (const Deps::SharedPrefixPrompt& p : L.prompts) {
+        json e;
+        e["id"] = p.id;
+        e["tokens"] = p.tokens;
+        e["resume_tokens"] = p.resume_tokens;
+        e["shared_tokens"] = p.shared_tokens;
+        e["entries"] = p.entries;
+        e["snapshots"] = p.snapshots;
+        e["bytes"] = p.bytes;
+        e["complete"] = p.complete;
+        e["sticky"] = p.sticky;
+        e["sticky_entries"] = p.sticky_entries;
+        e["idle_s"] = p.idle_s;
+        e["age_s"] = p.age_s;
+        if (p.complete && p.resume_tokens > 0 && L.block_tokens > 0) {
+            /* What an import of the reusable part reads: its entries, and the snapshot it
+             * resumes from (two when the store keeps the one before as well; one is counted). */
+            const double rd_bytes = (double)(p.resume_tokens / L.block_tokens) * (double)L.entry_bytes +
+                                    (double)L.ckpt_bytes;
+            json ms;
+            if (res_tps > 0) ms["host"] = (double)p.resume_tokens / res_tps * 1e3;
+            else ms["host"] = nullptr;
+            if (res_tps > 0 && imp_bps > 0)
+                ms["shared"] = ((double)p.resume_tokens / res_tps + rd_bytes / imp_bps) * 1e3;
+            else ms["shared"] = nullptr;
+            if (pre_tps > 0) ms["prefill"] = (double)p.resume_tokens / pre_tps * 1e3;
+            else ms["prefill"] = nullptr;
+            e["est_ms"] = std::move(ms);
+        }
+        if (preview > 0 && deps_.tok) {
+            json pv;
+            pv["head"] = utf8_sanitize(deps_.tok->decode(p.head));
+            pv["tail"] = utf8_sanitize(deps_.tok->decode(p.tail));
+            e["preview"] = std::move(pv);
+        }
+        arr.push_back(std::move(e));
+    }
+    o["prompts"] = std::move(arr);
+    json pins = json::array();
+    for (const Deps::SharedPrefixList::Pin& p : L.pins) {
+        json e;
+        e["id"] = p.id;
+        e["state"] = p.kept ? "kept" : "pending";
+        e["tokens"] = p.tokens;
+        e["kept_tokens"] = p.kept_tokens;
+        e["resume_tokens"] = p.resume_tokens;
+        e["entries"] = p.entries;
+        e["snapshots"] = p.snapshots;
+        e["age_s"] = p.age_s;
+        pins.push_back(std::move(e));
+    }
+    o["pins"] = std::move(pins);
+    if (!L.save_path.empty()) o["save_path"] = L.save_path;
+    metrics_.observe_http(200);
+    return HttpResponse::json_body(200, json_dump(o));
+}
+
+/* POST /admin/prefix-cache/shared/sticky
+ *   {"id": "<a listed prompt's id>", "sticky": true}
+ *   {"prompt": "<text, tokenised as /v1/completions would>", "sticky": true}
+ *   {"tokens": [1, 2, ...], "sticky": false}
+ * A sticky prompt's blocks and snapshots are not given up for room and do not expire, in the
+ * file every engine shares, until it is unset or the file is cleared. Named by text or tokens,
+ * what is kept is as much of the prompt as the file holds from its start: `tokens` in the
+ * answer says how much. Chat clients name a prompt by the tokens /tokenize gives for it. */
+HttpResponse Server::handle_prefix_cache_sticky(const HttpRequest& req) {
+    if (!deps_.shared_prefix_sticky)
+        return error_response(
+            err_not_implemented("this engine shares no prefix cache (--prefix-cache-shared)"),
+            req.peer);
+    if (opt_.api_key.empty() && !local_operator(req))
+        return error_response(
+            err_forbidden("without --api-key, /admin/prefix-cache/shared/sticky runs only from "
+                          "a loopback client naming this machine; start the server with "
+                          "--api-key to run it from elsewhere"),
+            req.peer);
+    json b;
+    ApiError err;
+    if (!parse_object(req.body, lim_, &b, &err)) return error_response(err, req.peer);
+    auto idv = b.find("id");
+    auto prom = b.find("prompt");
+    auto tokv = b.find("tokens");
+    if ((idv != b.end()) + (prom != b.end()) + (tokv != b.end()) != 1)
+        return error_response(err_bad("id", "send one of `id`, `prompt` or `tokens`"), req.peer);
+    auto st = b.find("sticky");
+    if (st != b.end() && !st->is_boolean())
+        return error_response(err_bad("sticky", "must be true or false"), req.peer);
+    const bool on = st == b.end() ? true : st->get<bool>();
+    /* A prompt the file does not hold yet is pinned all the same, unless the caller only wants
+     * what is there. */
+    const bool pending = get_bool_or(b, "pending", true);
+
+    std::string id;
+    std::vector<int32_t> toks;
+    if (idv != b.end()) {
+        if (!idv->is_string() || idv->get<std::string>().empty())
+            return error_response(err_bad("id", "must be a prompt id from "
+                                                "GET /admin/prefix-cache/shared"), req.peer);
+        id = idv->get<std::string>();
+    } else if (prom != b.end()) {
+        if (!deps_.tok)
+            return error_response(err_not_implemented("the server has no tokenizer attached"),
+                                  req.peer);
+        if (!prom->is_string())
+            return error_response(err_bad("prompt", "must be a string"), req.peer);
+        toks = deps_.tok->encode(prom->get<std::string>(),
+                                 get_bool_or(b, "add_special_tokens", true),
+                                 /*parse_special=*/true);
+    } else {
+        bool ok = tokv->is_array();
+        if (ok) {
+            toks.reserve(tokv->size());
+            for (const json& v : *tokv) {
+                int32_t t = 0;
+                if (!v.is_number_integer() || !token_id(v, &t)) { ok = false; break; }
+                toks.push_back(t);
+            }
+        }
+        if (!ok)
+            return error_response(err_bad("tokens", "must be an array of token ids"), req.peer);
+    }
+
+    Deps::SharedPrefixSticky r;
+    std::string why;
+    const int rc = deps_.shared_prefix_sticky(id, toks, on, pending, &r, &why);
+    if (rc == RAD_E_UNSUPPORTED)
+        return error_response(
+            err_not_implemented("this engine shares no prefix cache (--prefix-cache-shared)"),
+            req.peer);
+    if (rc == RAD_E_INVAL)
+        return error_response(err_bad("id", why.empty() ? "not a prompt id" : why), req.peer);
+    if (rc == RAD_E_NOMEM)
+        return error_response(err_bad("sticky", why), req.peer);
+    if (rc < 0)
+        return error_response(
+            err_not_found(id.empty() ? "prompt" : "id",
+                          why.empty() ? "the shared prefix cache holds no such prompt" : why),
+            req.peer);
+    json o;
+    o["id"] = r.id;
+    o["sticky"] = on;
+    o["state"] = !on ? "unpinned" : r.pending ? "pending" : "kept";
+    o["tokens"] = r.tokens;
+    o["resume_tokens"] = r.resume_tokens;
+    o["entries"] = r.entries;
+    o["snapshots"] = r.snapshots;
+    o["file"] = { { "sticky_entries", r.sticky_entries }, { "sticky_snapshots", r.sticky_ckpts } };
+    metrics_.observe_http(200);
+    return HttpResponse::json_body(200, json_dump(o));
+}
+
+/* POST /admin/prefix-cache/shared/evict   {"id"} | {"prompt"} | {"tokens"}
+ * POST /admin/prefix-cache/shared/clear   {"pins": false}
+ * POST /admin/prefix-cache/shared/policy  {"ttl_s", "fresh_ms", "evict_sample"}: any of them
+ * POST /admin/prefix-cache/shared/save    {"all": false}    to --prefix-cache-shared-save
+ * POST /admin/prefix-cache/shared/load    {}                from it
+ * All act on the file, so on every engine that shares it. */
+HttpResponse Server::handle_prefix_cache_shared_op(const HttpRequest& req, const char* op) {
+    if (!deps_.shared_prefix_op)
+        return error_response(
+            err_not_implemented("this engine shares no prefix cache (--prefix-cache-shared)"),
+            req.peer);
+    if (opt_.api_key.empty() && !local_operator(req))
+        return error_response(
+            err_forbidden("without --api-key, /admin/prefix-cache/shared runs only from a "
+                          "loopback client naming this machine; start the server with "
+                          "--api-key to run it from elsewhere"),
+            req.peer);
+    json b = json::object();
+    ApiError err;
+    if (!req.body.empty() && !parse_object(req.body, lim_, &b, &err))
+        return error_response(err, req.peer);
+    Deps::SharedPrefixOp q;
+    q.op = op;
+    if (q.op == "evict") {
+        auto idv = b.find("id");
+        auto prom = b.find("prompt");
+        auto tokv = b.find("tokens");
+        if ((idv != b.end()) + (prom != b.end()) + (tokv != b.end()) != 1)
+            return error_response(err_bad("id", "send one of `id`, `prompt` or `tokens`"), req.peer);
+        if (idv != b.end()) {
+            if (!idv->is_string() || idv->get<std::string>().empty())
+                return error_response(err_bad("id", "must be a prompt id from "
+                                                    "GET /admin/prefix-cache/shared"), req.peer);
+            q.id = idv->get<std::string>();
+        } else if (prom != b.end()) {
+            if (!deps_.tok || !prom->is_string())
+                return error_response(err_bad("prompt", "must be a string"), req.peer);
+            q.tokens = deps_.tok->encode(prom->get<std::string>(),
+                                         get_bool_or(b, "add_special_tokens", true),
+                                         /*parse_special=*/true);
+        } else {
+            bool ok = tokv->is_array();
+            for (auto it = tokv->begin(); ok && it != tokv->end(); ++it) {
+                int32_t t = 0;
+                ok = it->is_number_integer() && token_id(*it, &t);
+                if (ok) q.tokens.push_back(t);
+            }
+            if (!ok)
+                return error_response(err_bad("tokens", "must be an array of token ids"), req.peer);
+        }
+    } else if (q.op == "clear") {
+        q.flag = get_bool_or(b, "pins", false);
+    } else if (q.op == "save") {
+        q.flag = get_bool_or(b, "all", false);
+    } else if (q.op == "policy") {
+        int seen = 0;
+        for (auto [k, dst, hi] : { std::tuple<const char*, int64_t*, int64_t>
+                                   { "ttl_s", &q.ttl_s, (int64_t)1 << 31 },
+                                   { "fresh_ms", &q.fresh_ms, (int64_t)86400000 },
+                                   { "evict_sample", &q.evict_sample, (int64_t)4096 } }) {
+            auto it = b.find(k);
+            if (it == b.end()) continue;
+            if (!it->is_number_integer() || it->get<int64_t>() < 0 || it->get<int64_t>() > hi)
+                return error_response(err_bad(k, "must be a whole number, 0 or more"), req.peer);
+            *dst = it->get<int64_t>();
+            ++seen;
+        }
+        if (q.evict_sample == 0)
+            return error_response(err_bad("evict_sample", "must be 1 to 4096"), req.peer);
+        if (!seen)
+            return error_response(err_bad("ttl_s", "send any of `ttl_s`, `fresh_ms`, "
+                                                   "`evict_sample`"), req.peer);
+    }
+    Deps::SharedPrefixOpResult r;
+    std::string why;
+    const int rc = deps_.shared_prefix_op(q, &r, &why);
+    if (rc == RAD_E_UNSUPPORTED)
+        return error_response(err_not_implemented(why.empty() ? "not available here" : why),
+                              req.peer);
+    if (rc == RAD_E_INVAL) return error_response(err_bad("id", why), req.peer);
+    if (rc == RAD_E_STATE) return error_response(err_not_found("id", why), req.peer);
+    if (rc < 0) return error_response(err_bad(op, why.empty() ? "failed" : why), req.peer);
+    json o;
+    o["op"] = q.op;
+    if (q.op == "policy") {
+        o["policy"] = { { "ttl_s", r.entries }, { "fresh_ms", r.ckpts }, { "evict_sample", r.pins } };
+    } else if (q.op == "clear") {
+        o["forgotten"] = r.entries;          /* entries and snapshots together */
+        o["pins_cleared"] = q.flag;
+    } else {
+        o["entries"] = r.entries;
+        o["snapshots"] = r.ckpts;
+        if (q.op == "save" || q.op == "load") {
+            o["pins"] = r.pins;
+            o["bytes"] = r.bytes;
+            o["skipped"] = r.skipped;
+            o["path"] = r.path;
+            o["seconds"] = r.seconds;
+        }
+    }
+    metrics_.observe_http(200);
+    return HttpResponse::json_body(200, json_dump(o));
+}
+
 HttpResponse Server::handle_prefix_cache_save(const HttpRequest& req) {
     if (!deps_.save_prefix_cache)
         return error_response(

@@ -634,6 +634,9 @@ int PrefixCache::insert(uint64_t session,
     if (tiers_) tiers_->note_session(session, hs, n_tokens, now, label, lora_slot);
 
     take_over(session, hs, n_full * block_size_);
+    /* Other engines of this model can use the chain once its host copies land. One keyed by an
+     * adapter or a control vector stays here: the key names this process's load of it. */
+    if (shared_ && demotable_ && !whole_sequence_salt(mm)) sh_enqueue(hs, now);
     return RAD_OK;
 }
 
@@ -1652,6 +1655,7 @@ void PrefixCache::commit_checkpoint(const BlockHash& prefix) {
     /* One that lost its slot since the reservation holds nothing to serve. */
     if (it->second.slot < 0) return;
     it->second.valid = true;
+    if (shared_) sh_ck_dirty_ = true;
     /* Tell the tiers (for the session view) only now that the slot holds this state. */
     if (tiers_) tiers_->note_snapshot(prefix, it->second.slot, it->second.pos);
 }

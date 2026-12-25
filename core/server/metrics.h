@@ -204,6 +204,12 @@ private:
     Counter c_prefix_ckpt_dead_;
     Counter c_kv_dropped_[kDropFroms][kDropWhys], c_preempted_tokens_;
     Counter c_ckpt_retired_, c_ckpt_lru_, c_ckpt_refused_;
+    Counter c_sh_exported_, c_sh_ckpt_exported_, c_sh_differs_, c_sh_refused_;
+    Counter c_sh_imports_, c_sh_imported_, c_sh_ckpt_imported_, c_sh_lineage_, c_sh_cost_, c_sh_no_room_;
+    Counter c_sh_import_ns_, c_sh_export_ns_, c_sh_released_;
+    Counter c_sh_restore_ns_, c_sh_restored_, c_sh_refetched_;
+    Gauge   g_sh_floor_, g_sh_import_bps_, g_sh_prefill_tps_, g_sh_restore_tps_;
+    Gauge   g_sh_file_[9];
     Counter c_cut_no_snapshot_, c_cut_window_, c_cut_adopt_, c_cut_resumed_below_, c_cut_tokens_;
     Counter c_restore_cuts_;
     Gauge   g_linear_hit_;

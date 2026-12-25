@@ -110,7 +110,7 @@ void IdleTiers::relist(const BlockHash& key, Rec& r) {
 }
 
 bool IdleTiers::wants_copy(const Rec& r) const {
-    if (r.pending || r.doomed || r.wb_fails >= 3) return false;
+    if (r.pending || r.doomed || r.wb_fails >= 3 || r.sh_released) return false;
     return host_on() && r.tier == KVTier::Device && r.host_slot < 0 && !r.blocks.empty();
 }
 
@@ -135,6 +135,8 @@ void IdleTiers::give_slot(int32_t slot) {
 void IdleTiers::free_host(Rec& r) {
     give_slot(r.host_slot);
     r.host_slot = -1;
+    r.sh_sum = r.sh_lin = 0;
+    r.sh_done = false;
 }
 
 void IdleTiers::queue_clean(const BlockHash& key, Rec& r) {
@@ -206,6 +208,8 @@ void IdleTiers::rebound(const BlockHash& key, const std::vector<int32_t>& blocks
     if (r.pending) return;
     unlist(r);
     free_host(r);
+    r.sh_released = false;   /* other bytes now: the file's are not these */
+    r.sh_lin = r.sh_sum = 0;
     r.tier = KVTier::Device;
     r.wb_fails = 0;
     r.blocks = blocks;
@@ -561,6 +565,8 @@ void IdleTiers::report(const TierJob& job, bool ok, uint64_t now_ns) {
             if (job.host_slot >= 0) {
                 if (ok && r.tier == KVTier::Device && r.host_slot < 0) {
                     r.host_slot = job.host_slot;
+                    r.sh_sum = r.sh_lin = 0;     /* new bytes: not yet summed or shared */
+                    r.sh_done = false;
                     r.wb_fails = 0;
                     ++stats_.to_host;
                 } else {

@@ -5196,6 +5196,10 @@ void Scheduler::step_finished(RadEvent done_ev, bool synced) {
         std::chrono::duration_cast<std::chrono::nanoseconds>(step_end - step_start_).count();
     m_.step_ns += ns;
     mixed_target_observe_locked(ns);
+    /* What a token of prefill costs here, for the shared prefix cache's choice between reading
+     * a prompt's KV from the file and computing it. Steps that also decoded are left out. */
+    if (pc_ && step_prefill_tok_ > 0 && step_decode_tok_ == 0)
+        pc_->note_prefill(step_prefill_tok_, ns);
     (this->*record_step_)(ns, std::chrono::duration_cast<std::chrono::nanoseconds>(
                                   step_end.time_since_epoch()).count());
     if (plan_.phase == RAD_PHASE_DECODE) {
@@ -6155,6 +6159,28 @@ SchedMetrics Scheduler::metrics_locked() const {
                m.prefix_ckpt_retired = cc.retired;
                m.prefix_ckpt_lru = cc.lru;
                m.prefix_ckpt_refused = cc.refused;
+               const IPrefixCache::SharedCounts sc = pc_->shared_counts();
+               m.shared_exported = sc.exported;
+               m.shared_ckpt_exported = sc.ckpt_exported;
+               m.shared_export_differs = sc.export_differs;
+               m.shared_export_refused = sc.export_refused;
+               m.shared_imports = sc.imports;
+               m.shared_imported = sc.imported;
+               m.shared_ckpt_imported = sc.ckpt_imported;
+               m.shared_lineage_rejects = sc.lineage_rejects;
+               m.shared_no_room = sc.no_room;
+               m.shared_import_ns = sc.import_ns;
+               m.shared_export_ns = sc.export_ns;
+               m.shared_cost_skips = sc.cost_skips;
+               m.shared_host_released = sc.host_released;
+               m.shared_floor_tokens = sc.floor_tokens;
+               m.shared_import_bytes_per_s = sc.import_bytes_per_s;
+               m.shared_prefill_tokens_per_s = sc.prefill_tokens_per_s;
+               for (int i = 0; i < 9; ++i) m.shared_file[i] = sc.file[i];
+               m.shared_restored = sc.restored;
+               m.shared_restore_ns = sc.restore_ns;
+               m.shared_restore_tokens_per_s = sc.restore_tokens_per_s;
+               m.shared_ckpt_refetched = sc.ckpt_refetched;
                m.prefix_expired = pc_->expired();
                m.prefix_ckpt_expired = pc_->ckpt_expired();
                m.prefix_released = pc_->released();

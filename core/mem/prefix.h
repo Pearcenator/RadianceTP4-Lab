@@ -45,7 +45,9 @@
 #include "rad_core.h"
 
 #include <algorithm>
+#include <climits>
 #include <cstdint>
+#include <deque>
 #include <functional>
 #include <list>
 #include <map>
@@ -58,6 +60,8 @@
 namespace rad {
 
 class IdleTiers;
+class HostArena;
+class SharedPrefixStore;
 
 /* ------------------------------------------------------------------ block identity */
 /* 128 bits, chained: identical spans under different prefixes are different blocks. The width
@@ -84,6 +88,15 @@ struct MMContentKey {
     int32_t  tok_end = 0;
     uint64_t hash = 0;
 };
+
+/* A key over the whole sequence (media_keys in core/sched/mem_iface.h: a LoRA adapter's load uid,
+ * a control vector's identity). Every block of such a chain is keyed by something this process
+ * loaded, so the chain means nothing to another process. */
+inline bool whole_sequence_salt(const std::vector<MMContentKey>& mm) {
+    for (const MMContentKey& k : mm)
+        if (k.tok_begin == 0 && k.tok_end == INT32_MAX) return true;
+    return false;
+}
 
 /* The chained hash of one block. `parent` is the previous block's hash (a zeroed BlockHash for
  * block 0), `block_begin` is the block's first token position. */
@@ -572,6 +585,84 @@ public:
     int load(const std::string& path, const std::string& identity, HostArena* ck_store,
              FileStats* out);
 
+    /* ---------------- shared with other engines (core/mem/prefix_shared.h) ----------------
+     *
+     * Several engines of one model keep one more tier in common: a mapped file every one of them
+     * exports its landed host copies and snapshots to and imports from. Nothing is served from
+     * the file. An import copies what an admission's chain lacks into this cache's own host tier
+     * and snapshot store, where the ordinary restore finds it.
+     *
+     * `strict` is the lineage rule for snapshots (prefix_shared.h): a snapshot is imported only
+     * for a chain whose bytes are the ones it was computed over. Off, any snapshot on the chain
+     * is taken, which mixes two engines' roundings of one prompt as a recompute beside a restore
+     * can. Call after configure() and set_tiers(). */
+    void set_shared(SharedPrefixStore* s, bool strict);
+    /* When an import is worth making. `min_tokens` > 0 is a fixed floor: fewer tokens than that
+     * are neither imported nor offered. 0 decides from timings taken here: what the file's bytes
+     * cost to read (probed at start, then every import) against what this engine's prefill has
+     * cost a token (shared_note_prefill), an import being made when its predicted time is at most
+     * `max_cost_pct` percent of the prefill it saves. Above 100 an import somewhat slower than
+     * the prefill is still made: the card idles for it. Until a prefill has been timed, every
+     * import is made. */
+    void set_shared_policy(int64_t min_tokens, int64_t max_cost_pct);
+    /* A step that only prefilled: `tokens` in `ns`. */
+    void shared_note_prefill(int64_t tokens, int64_t ns);
+    /* An admission's restore from the host tier: `entries` came back to the card in `ns`. */
+    void shared_note_restore(int64_t entries, int64_t ns);
+    /* The floor in force: the fixed one, or under timings the fewest tokens an import pays for
+     * (0: any; -1: none, reading the file costs more than computing). */
+    int64_t shared_floor_tokens() const;
+    bool shared_on() const { return shared_ != nullptr; }
+    /* Before an admission's restore: what the shared file holds of this prompt's chain past what
+     * the cache holds comes into the host tier, and with recurrent state the deepest snapshot it
+     * can resume from into the snapshot store (`ck_store`). Chains keyed by a LoRA adapter or a
+     * control vector are not shared: their keys name this process's load of the adapter. Returns
+     * the entries brought in. */
+    int64_t shared_import(const std::vector<int32_t>& tokens, const std::vector<MMContentKey>& mm,
+                          HostArena* ck_store);
+    /* Offer the shared file what has landed in the host tier since the last call, oldest publish
+     * first, up to about `budget_bytes` of copying. A chain is exported in order from its first
+     * block, so every entry's lineage is known when it is written; one whose host copy has not
+     * landed yet waits for it. Returns the bytes copied. */
+    int64_t shared_export_step(int64_t budget_bytes, HostArena* ck_store);
+    bool    shared_export_waiting() const {
+        return !sh_q_.empty() || sh_ck_dirty_;
+    }
+    struct SharedStats {
+        int64_t exported = 0, ckpt_exported = 0;   /* written to the file by this engine */
+        int64_t export_differs = 0;                /* the file held other bytes under the key */
+        int64_t export_refused = 0;                /* the file had no slot to give */
+        int64_t imports = 0;                       /* admissions that brought something in */
+        int64_t imported = 0, ckpt_imported = 0;
+        /* Of ckpt_imported: fetched for a chain whose entries this engine still held. */
+        int64_t ckpt_refetched = 0;
+        int64_t lineage_rejects = 0;               /* chains whose snapshots were not this lineage */
+        int64_t no_room = 0;                       /* imports the host tier or store had no room for */
+        int64_t import_ns = 0, export_ns = 0;      /* step-thread time */
+        int64_t host_released = 0;                 /* host copies given back: the file holds them */
+        int64_t cost_skips = 0;                    /* imports not worth their time or under the floor */
+        /* Entries brought from the host tier back to the card at admission, imported ones
+         * among them, and the step thread's time on it: what an import's time is on top of. */
+        int64_t restored = 0, restore_ns = 0;
+        double  restore_tokens_per_s = 0;          /* smoothed; 0 unknown */
+        int64_t floor_tokens = 0;                  /* shared_floor_tokens() */
+        double  import_bytes_per_s = 0;            /* the estimates the floor comes from; 0 unknown */
+        double  prefill_tokens_per_s = 0;
+        /* The file's own, every engine's together (SharedPrefixStore::Stats). */
+        int64_t file_entries = 0, file_ckpts = 0, file_entry_slots = 0, file_ckpt_slots = 0;
+        int64_t file_evictions = 0, file_bad_reads = 0, file_rebuilds = 0;
+        int64_t file_sticky_entries = 0, file_sticky_ckpts = 0;
+    };
+    SharedStats shared_stats() const {
+        SharedStats s = sh_stats_;
+        s.floor_tokens = shared_floor_tokens();
+        s.import_bytes_per_s = sh_import_ns_byte_ > 0 ? 1e9 / sh_import_ns_byte_ : 0;
+        s.prefill_tokens_per_s = sh_prefill_ns_tok_ > 0 ? 1e9 / sh_prefill_ns_tok_ : 0;
+        s.restore_tokens_per_s = sh_restore_ns_tok_ > 0 ? 1e9 / sh_restore_ns_tok_ : 0;
+        shared_file_stats(&s);
+        return s;
+    }
+
     /* ---------------- linear checkpoints ---------------- */
     /* The next position strictly after `pos` at which the scheduler must split a chunk so that a
      * checkpoint lands on a boundary (spec §7.1, §7.3). */
@@ -662,6 +753,8 @@ private:
         /* Marked for retirement by clear() / drop_vram() while pinned in handed_ or reserved_:
          * invisible to lookups and retired as soon as the pin clears (commit/abort or begin_step). */
         bool      doomed = false;
+        /* The shared file was offered this snapshot, or it came from there. */
+        bool      shared = false;
     };
 
     std::vector<BlockHash> chain_all(const std::vector<int32_t>& tokens,
@@ -775,6 +868,57 @@ private:
     int64_t drafter_floor_ = 0;
     mutable Stats stats_;
     std::string report_;
+
+    /* ---- the shared cache (prefix_share.cpp) ---- */
+    struct ShExport {
+        std::vector<BlockHash> hs;     /* a published chain */
+        size_t   cursor = 0;           /* the next block to offer */
+        uint64_t lin = 0;              /* the lineage below the cursor */
+        uint64_t queued_ns = 0;
+    };
+    /* A host-tier slot for an import: a free one, or the least valuable host-only entry's, never
+     * one on `spare` (the chain being imported into). Under the tiers' lock. */
+    int32_t sh_host_slot(const std::unordered_set<BlockHash, BlockHashHash>& spare);
+    int64_t sh_host_room(int64_t want, const std::unordered_set<BlockHash, BlockHashHash>& spare) const;
+    /* A snapshot slot for an import, by retention and then least recent use, as
+     * reserve_checkpoint makes room. -1 when nothing can be given up. */
+    int32_t sh_ckpt_slot();
+    /* The lineage of this cache's own copy of hs[0..n): known where every block has a landed
+     * host copy, 0 otherwise. Sums what was not summed yet. */
+    uint64_t sh_local_lineage(const std::vector<BlockHash>& hs, int64_t n);
+    /* This cache holds hs[0..n_have) and no snapshot of its own as deep as the file's: fetch the
+     * file's, so the blocks it still holds are resumed from and not computed again. */
+    void     sh_import_ckpt(const std::vector<BlockHash>& hs, const std::vector<int32_t>& tokens,
+                            int64_t n_have, HostArena* ck_store);
+    void     sh_adopt_ckpt(const BlockHash& prefix, int64_t pos, int32_t slot, uint64_t sid,
+                           uint64_t now);
+    void     sh_enqueue(const std::vector<BlockHash>& hs, uint64_t now_ns);
+    void     shared_file_stats(SharedStats* s) const;
+    /* Exported entries still on the card, oldest export first: when the host tier runs short
+     * their host copies go, since the file is the copy now (sh_release_locked). */
+    std::deque<BlockHash> sh_rel_q_;
+    void     sh_release_locked(int64_t need);           /* caller holds the tiers' lock */
+    int64_t  sh_export_ckpts(int64_t budget_bytes, HostArena* ck_store);
+    /* A snapshot landed, or an entry one may stand on was offered: sh_export_ckpts looks again. */
+    bool     sh_ck_dirty_ = false;
+    SharedPrefixStore* shared_ = nullptr;
+    bool        sh_strict_ = true;
+    int64_t     sh_min_tokens_ = 0;       /* 0: from timings */
+    double      sh_max_cost_ = 1.0;
+    double      sh_import_ns_byte_ = 0;   /* smoothed; 0 unknown */
+    double      sh_prefill_ns_tok_ = 0;
+    double      sh_restore_ns_tok_ = 0;   /* host tier to card */
+    uint64_t    sh_probe_ns_ = 0;         /* when the file was last probed */
+    int64_t     sh_entry_bytes_ = 0, sh_ckpt_bytes_ = 0;
+    /* Whether `tokens` more of a chain, read as `bytes`, are worth importing. */
+    bool        sh_worth(int64_t tokens, int64_t bytes);
+    std::deque<ShExport> sh_q_;
+    int64_t     sh_q_hashes_ = 0;
+    /* Chains the file did not hold a moment ago, by the first block asked for: a request waiting
+     * for room is admitted again every step. */
+    std::unordered_map<BlockHash, uint64_t, BlockHashHash> sh_miss_;
+    uint64_t    sh_seq_ = 0;
+    SharedStats sh_stats_;
 };
 
 }  /* namespace rad */

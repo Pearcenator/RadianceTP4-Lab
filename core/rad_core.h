@@ -1431,6 +1431,26 @@ struct Config {
      * from (then unlinked) at the next start, so a restart keeps the cache. Empty is off. Nothing
      * touches it while the server runs (PrefixCache::save). */
     std::string prefix_cache_save;
+    /* A directory (a tmpfs) holding a prefix cache every engine of this model shares: each
+     * exports the host tier's landed copies and its snapshots to a file there and imports from it
+     * what an admission's chain lacks (core/mem/prefix_shared.h). Empty is off. Needs the host
+     * tier, which the imports land in. `_mib` is the file's size when this process makes it;
+     * `_ckpt_pct` the share of it given to linear-state snapshots on a model that has them.
+     * `_strict` (the default) imports a snapshot only for a chain of the exact bytes it was
+     * computed over; off, engines' roundings of one prompt may mix. */
+    std::string prefix_cache_shared;
+    int64_t prefix_cache_shared_mib = 0;
+    int64_t prefix_cache_shared_ckpt_pct = 25;
+    bool    prefix_cache_shared_strict = true;
+    int64_t prefix_cache_shared_min_tokens = 0;      /* 0: from timings */
+    int64_t prefix_cache_shared_max_cost_pct = 100;
+    int64_t prefix_cache_shared_ttl = -1;            /* seconds; -1: prefix_cache_ttl */
+    int64_t prefix_cache_shared_fresh_ms = 2000;
+    int64_t prefix_cache_shared_evict_sample = 64;
+    int64_t prefix_cache_shared_export_mib = 32;     /* a tick */
+    /* Where the pinned prompts (sticky) of the shared file are kept on disk: written when they
+     * change, put back by the engine that makes the file anew (after a boot). */
+    std::string prefix_cache_shared_save;
 
     /* Disaggregated prefill (docs/DISAGG.md): two engines of one model on disjoint cards, one
      * computing prompts and one generating, the computed prefix crossing in pinned host memory.
