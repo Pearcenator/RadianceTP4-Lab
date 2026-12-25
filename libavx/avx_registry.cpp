@@ -883,15 +883,6 @@ ROWL("avx_embed_lookup", "embed_lookup", "vocab", "embedding gather",
   /* init, fini, launch, scratch, layout, relayout, opd_shape, unrelayout, replaces */
   avx_init_ngram, avx_fini_ngram, L(embed_lookup_q), nullptr, avx_layout_ngram, nullptr, nullptr, nullptr,
   nullptr },
-{ "avx_embed_lookup_eblock", EMBED_EBLOCK_OP, "vocab",
-  "lossless block-packed BF16 host lookup (ktq_eblock), read in place, every block checked",
-  "n_embd a multiple of 16 in 48..1024; negative id writes zero row, id >= n_vocab fails",
-  "i32/i64 tokens, u11 codes, u8 header, u8 exc, bf16/f32 x, optional i32 ahead",
-  RAD_DOMAIN_HOST, 50,
-  nullptr, 0, nullptr, 0, nullptr,
-  /* init, fini, launch, scratch, layout, relayout, opd_shape, unrelayout, replaces */
-  embed_eblock_init, embed_eblock_fini, embed_eblock_host_launch, nullptr, embed_eblock_layout,
-  nullptr, embed_eblock_shape, nullptr, nullptr },
 ROWL("avx_logits_gemm", "logits_gemm", "vocab", "the lm_head projection",
      DT_FLOAT ", or a head of E4M3 / int8 codes with a scale plane, joined", L(logits_gemm),
      host_layout_head),
@@ -1001,6 +992,16 @@ SIMPLE("avx_rope_rows", "rope_rows", "attn", "rope under its row-form name", DT_
     SIMPLE("avx_swiglu_clamped_had_quant_i8g", "swiglu_clamped_had_quant_i8g", "quant",
        "swiglu_clamped, then the rotated int8 quantiser, the pair itself",
        "float in, i8 out, f32 scale, bf16 out_bf16", L(swiglu_clamped_had_quant_i8g)),
+    /* Custom op (schema exported directly by embed_eblock_schema() below, outside rad_op_schemas.h). */
+    { "avx_embed_lookup_eblock", EMBED_EBLOCK_OP, "vocab",
+      "lossless block-packed BF16 host lookup (ktq_eblock), read in place, every block checked",
+      "n_embd a multiple of 16 in 48..1024; negative id writes zero row, id >= n_vocab fails",
+      "i32/i64 tokens, u11 codes, u8 header, u8 exc, bf16/f32 x, optional i32 ahead",
+      RAD_DOMAIN_HOST, 50,
+      nullptr, 0, nullptr, 0, nullptr,
+      /* init, fini, launch, scratch, layout, relayout, opd_shape, unrelayout, replaces */
+      embed_eblock_init, embed_eblock_fini, embed_eblock_host_launch, nullptr, embed_eblock_layout,
+      nullptr, embed_eblock_shape, nullptr, nullptr },
 };
 
 /* ================================================================== plugin exports */
@@ -1021,7 +1022,7 @@ extern "C" const RadPluginInfo* rad_plugin_info(void) { return &kInfo; }
 
 static const RadKernelSchemaSubset& plugin_schemas(void) {
     static const RadKernelSchemaSubset sub =
-        rad_build_kernel_schema_subset(kKernels, (int)(sizeof(kKernels) / sizeof(kKernels[0])));
+        rad_build_kernel_schema_subset(kKernels, (int)(sizeof(kKernels) / sizeof(kKernels[0])) - 1);
     return sub;
 }
 extern "C" int rad_kernel_schema_count(void) {
