@@ -1706,6 +1706,14 @@ static const RadConstraint cMlaProject[] = { C_GE("M", 1),
 static const RadConstraint cVhaPostmixSplit[] = {
     C_GE("M", 1), C_LE("M", 65535), C_GE("heads", 1), C_LE("heads", 64),
     C_GE("head_dim", 1), C_GE("rank", 1), C_LE("rank", 64), C_IN("dtype", "bf16") };
+static const RadConstraint cNemoTp4Store[] = { C_GE("M", 1), C_EQ("n", 128), C_EQ("block_size", 16),
+                                                C_GE("stripe", 0), C_LE("stripe", 3) };
+static const RadConstraint cNemoTp4Candidates[] = { C_GE("M", 1), C_LE("M", 256),
+                                                     C_GE("stripe", 0), C_LE("stripe", 3) };
+static const RadConstraint cNemoTp4Keys[] = { C_GE("M", 1), C_LE("M", 16),
+                                               C_GE("stripe", 0), C_LE("stripe", 3) };
+static const RadConstraint cNemoTp4KeyMerge[] = { C_GE("M", 1), C_LE("M", 16) };
+static const RadConstraint cNemoTp4Merge[] = { C_GE("M", 1), C_LE("M", 256) };
 static const RadConstraint cDsaIndexStore[] = { C_GE("M", 1), C_EQ("n", 128), C_GE("block_size", 1) };
 static const RadConstraint cDsaTokenScore[] = { C_GE("M", 1),
                                                 C_LE("M", 65535),
@@ -3608,6 +3616,21 @@ ROW_DEV_NOTUNE("mla_project_bf16", "mla_project", "attn",
     "head_dim 128, 192 or 256, latent_dim=512; pitched tensors",
     "bf16 input, weights and output; fp32 arithmetic",
     R4D_PRIO_ONLY, cMlaProject, r4d_rad_mla_project, nullptr, nullptr, nullptr, r4d_shape_mla_project),
+ROW_DEV_NOTUNE("nemo_tp4_index_store", "nemo_tp4_index_store", "attn",
+    "cyclic four-rank index storage", "logical page 16, four local keys", "BF16 keys, FP8 storage",
+    R4D_PRIO_ONLY, cNemoTp4Store, r4d_rad_nemo_tp4_index_store, nullptr, nullptr, nullptr, nullptr),
+ROW_DEV_NOTUNE("nemo_tp4_candidates", "nemo_tp4_candidates", "attn",
+    "local top 2048", "four index heads, four ranks", "FP8 keys, FP32 scores",
+    R4D_PRIO_ONLY, cNemoTp4Candidates, r4d_rad_nemo_tp4_candidates, nullptr, nullptr, nullptr, nullptr),
+ROW_DEV_NOTUNE("nemo_tp4_key_candidates", "nemo_tp4_key_candidates", "attn",
+    "local top 2048 over a contiguous key shard", "four replicated indexes", "FP8 keys, FP32 scores",
+    R4D_PRIO_ONLY, cNemoTp4Keys, r4d_rad_nemo_tp4_key_candidates, r4d_rad_dsa_token_select_nemo_scratch, nullptr, nullptr, nullptr),
+ROW_DEV_NOTUNE("nemo_tp4_key_merge", "nemo_tp4_key_merge", "attn",
+    "merge local top 2048 lists", "four contiguous key shards", "FP32 pairs, I32 slots",
+    R4D_PRIO_ONLY, cNemoTp4KeyMerge, r4d_rad_nemo_tp4_key_merge, nullptr, nullptr, nullptr, nullptr),
+ROW_DEV_NOTUNE("nemo_tp4_merge_plane", "nemo_tp4_merge_plane", "attn",
+    "restore logical token order", "2048 candidates per rank", "I32 ids, FP32 scores",
+    R4D_PRIO_ONLY, cNemoTp4Merge, r4d_rad_nemo_tp4_merge_plane, nullptr, nullptr, nullptr, nullptr),
 ROW_DEV_NOTUNE("dsa_index_store_fp8", "dsa_index_store", "attn",
     "scatter indexer keys and scales",
     "n=128, block_size>=1; paged U8 cache >=132B/slot",
