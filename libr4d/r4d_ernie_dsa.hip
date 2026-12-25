@@ -4965,7 +4965,7 @@ extern "C" int r4d_rad_dsa_index_store(const RadArgs* a, RadStream s) {
 }
 
 namespace tscore {
-constexpr int kWaves = 4, kRT = 2, kRows = kWaves * kRT * 16, kNK = 64, kCT = kNK / 16;
+constexpr int kRT = 2, kNK = 64, kCT = kNK / 16;
 }
 
 /* Eight-head decode/verify indexer scoring (Mistral-Large 5 Flash, idx_heads == 8):
@@ -5058,6 +5058,16 @@ __device__ __forceinline__ void dsa_token_score8_body(
         int remmax = 0;
         for (int t = 0; t < kNr; ++t) if (row_seq[t] == sq) remmax = max(remmax, row_rem[t]);
         if (remmax == 0) continue;
+        /* An rt accumulator covers two token rows. It is redundant only when neither row belongs
+         * to this sequence; the store below still selects the row within a mixed pair. row_seq is
+         * shared and uniform here, so readfirstlane keeps the mask in a scalar register. */
+        unsigned live = 0;
+#pragma unroll
+        for (int rt = 0; rt < RG; ++rt) {
+            const int t = rt * kRpt;
+            live |= (unsigned)(row_seq[t] == sq || row_seq[t + 1] == sq) << rt;
+        }
+        live = (unsigned)__builtin_amdgcn_readfirstlane((int)live);
 
         for (int t0 = kb0; t0 < kend; t0 += kKeys) {
             if (t0 >= remmax) {
@@ -5085,31 +5095,29 @@ __device__ __forceinline__ void dsa_token_score8_body(
             }
             __syncthreads();
 
-            r4d_fp8::f8v acc[RG];
+            /* Share B across row pairs, but keep only one accumulator live: the RG=4 K-outer
+             * form with sequence-dependent branches spills on Clang 24. */
+            r4d_fp8::i2v b[8];
 #pragma unroll
-            for (int rt = 0; rt < RG; ++rt) acc[rt] = r4d_fp8::acc_zero();
-#pragma unroll
-            for (int ks = 0; ks < 8; ++ks) {
-                const auto b = r4d_fp8::frag<128>(kb, wave * 16, ks * 16, lane);
-#pragma unroll
-                for (int rt = 0; rt < RG; ++rt)
-                    acc[rt] = r4d_fp8::mma(af[rt][ks], b, acc[rt]);
-            }
-#pragma unroll
-            for (int rt = 0; rt < RG; ++rt) asm volatile("" : "+v"(acc[rt]));
-
+            for (int ks = 0; ks < 8; ++ks)
+                b[ks] = r4d_fp8::frag<128>(kb, wave * 16, ks * 16, lane);
             const int col = t0 + kc;
-            if (col < kend) {
-                const int p_ok = pages[kc];
-                const float sc = scales[kc];
+            const int p_ok = col < kend ? pages[kc] : -1;
+            const float sc = col < kend ? scales[kc] : 0.0f;
 #pragma unroll
-                for (int rt = 0; rt < RG; ++rt) {
+            for (int rt = 0; rt < RG; ++rt) {
+                if (live & (1u << rt)) {
+                    r4d_fp8::f8v acc = r4d_fp8::acc_zero();
+#pragma unroll
+                    for (int ks = 0; ks < 8; ++ks)
+                        acc = r4d_fp8::mma(af[rt][ks], b[ks], acc);
+                    asm volatile("" : "+v"(acc));
                     const int t = rt * kRpt + g;
-                    if (row_seq[t] == sq) {
+                    if (col < kend && row_seq[t] == sq) {
                         float val = 0.0f;
 #pragma unroll
                         for (int hh = 0; hh < kH; ++hh)
-                            val += fmaxf(acc[rt][hh], 0.0f) * cf[rt][hh];
+                            val += fmaxf(acc[hh], 0.0f) * cf[rt][hh];
                         out[(long)(r0 + t) * m.op + col] =
                             (p_ok >= 0 && col < row_rem[t]) ? val * sc * m.norm : -INFINITY;
                     }
@@ -5131,20 +5139,22 @@ __global__ __launch_bounds__(128) void dsa_token_score8_kernel(
     if constexpr (CH::on) r4d_chain_done();
 }
 
-template <int H>
-__global__ __launch_bounds__(tscore::kWaves * 32) void dsa_token_score_tiled_kernel(
+template <int H, int KWaves = 4>
+__global__ __launch_bounds__(KWaves * 32) void dsa_token_score_tiled_kernel(
     const uint8_t* __restrict__ q, const float* __restrict__ qs,
     const float* __restrict__ gate, const uint8_t* __restrict__ cache,
     const int32_t* __restrict__ bt, const int32_t* __restrict__ pos,
     const int32_t* __restrict__ cu, float* __restrict__ out, TokenScoreMeta m, int gx) {
     using namespace tscore;
     static_assert(H == 4 || H == 8 || H == 16, "tiled indexer score: 4, 8 or 16 heads");
+    constexpr int kRows = KWaves * kRT * 16;
     constexpr int TOK = kRows / H;
-    constexpr int kThreads = kWaves * 32;
+    constexpr int kThreads = KWaves * 32;
+    constexpr int kBufs = (KWaves == 8) ? 2 : 1;
 
-    __shared__ __align__(16) uint8_t kb[kNK * 136];
-    __shared__ int   row_seq[TOK], row_rem[TOK], pages[kNK];
-    __shared__ float scales[kNK], coeffs[kRows];
+    __shared__ __align__(16) uint8_t kb[kBufs][kNK * 136];
+    __shared__ int   row_seq[TOK], row_rem[TOK], pages[kBufs][kNK];
+    __shared__ float scales[kBufs][kNK], coeffs[kRows];
     __shared__ int   sh_lo, sh_hi;
 
     const int tid = (int)threadIdx.x, lane = tid & 31, wave = tid >> 5;
@@ -5215,93 +5225,229 @@ __global__ __launch_bounds__(tscore::kWaves * 32) void dsa_token_score_tiled_ker
         for (int t = 0; t < TOK; ++t) if (row_seq[t] == sq) remmax = max(remmax, row_rem[t]);
         if (remmax == 0) continue;          /* a sequence between two of the block's, absent */
 
-        for (int t0 = kb0; t0 < kend; t0 += kNK) {
-            if (t0 >= remmax) {
-                for (int i = tid; i < TOK * (kend - t0); i += kThreads) {
-                    const int t = i / (kend - t0), col = t0 + i % (kend - t0);
+        if constexpr (KWaves == 8) {
+            constexpr int kLpt = (kNK * 32) / kThreads;
+            if (kb0 >= remmax) {
+                for (int i = tid; i < TOK * (kend - kb0); i += kThreads) {
+                    const int t = i / (kend - kb0), col = kb0 + i % (kend - kb0);
                     if (row_seq[t] == sq) out[(long)(r0 + t) * m.op + col] = -INFINITY;
                 }
-                break;
+                continue;
             }
-            for (int i = tid; i < kNK; i += kThreads) {
-                const int tok = t0 + i;
+            int buf = 0;
+            if (tid < kNK) {
+                const int tok = kb0 + tid;
                 int p = (tok < remmax && tok < m.cols)
                     ? bt[(long)sq * m.btr + (long)(tok / m.bs) * m.btc] : -1;
                 if (p < 0 || p >= m.pages) p = -1;
-                pages[i]  = p;
-                scales[i] = p >= 0
+                pages[0][tid]  = p;
+                scales[0][tid] = p >= 0
                     ? *(const float*)(cache + (long)p * m.kp + (long)(tok % m.bs) * m.kt + 128)
                     : 0.0f;
             }
             __syncthreads();
-            for (int j = tid; j < kNK * 32; j += kThreads) {
-                const int b = j >> 5, d = (j & 31) * 4, p = pages[b], tok = t0 + b;
-                *(uint32_t*)(kb + b * 136 + d) = p >= 0
+#pragma unroll
+            for (int it = 0; it < kLpt; ++it) {
+                const int j = tid + it * kThreads;
+                const int b = j >> 5, d = (j & 31) * 4, p = pages[0][b], tok = kb0 + b;
+                *(uint32_t*)(kb[0] + b * 136 + d) = p >= 0
                     ? bytes4(cache + (long)p * m.kp + (long)(tok % m.bs) * m.kt + d) : 0u;
             }
             __syncthreads();
 
-            r4d_fp8::f8v acc[kRT][kCT];
+            int t_end = kb0;
+            for (int t0 = kb0; t0 < kend && t0 < remmax; t0 += kNK) {
+                const int next_t0 = t0 + kNK;
+                const bool has_next = (next_t0 < kend && next_t0 < remmax);
+                const int nbuf = buf ^ 1;
+                t_end = next_t0;
+
+                /* Prefetch next 64-key tile into registers while WMMA runs on kb[buf]. */
+                uint32_t k_next[kLpt];
+                if (has_next) {
+                    if (tid < kNK) {
+                        const int tok = next_t0 + tid;
+                        int p = (tok < remmax && tok < m.cols)
+                            ? bt[(long)sq * m.btr + (long)(tok / m.bs) * m.btc] : -1;
+                        if (p < 0 || p >= m.pages) p = -1;
+                        pages[nbuf][tid]  = p;
+                        scales[nbuf][tid] = p >= 0
+                            ? *(const float*)(cache + (long)p * m.kp + (long)(tok % m.bs) * m.kt + 128)
+                            : 0.0f;
+                    }
 #pragma unroll
-            for (int rt = 0; rt < kRT; ++rt)
-#pragma unroll
-                for (int ct = 0; ct < kCT; ++ct) acc[rt][ct] = r4d_fp8::acc_zero();
-#pragma unroll
-            for (int ks = 0; ks < 8; ++ks) {
-#pragma unroll
-                for (int ct = 0; ct < kCT; ++ct) {
-                    const auto b = r4d_fp8::frag<128>(kb, ct * 16, ks * 16, lane);
-#pragma unroll
-                    for (int rt = 0; rt < kRT; ++rt)
-                        acc[rt][ct] = r4d_fp8::mma(af[rt][ks], b, acc[rt][ct]);
+                    for (int it = 0; it < kLpt; ++it) {
+                        const int j = tid + it * kThreads;
+                        const int b = j >> 5, d = (j & 31) * 4, tok = next_t0 + b;
+                        int p = (tok < remmax && tok < m.cols)
+                            ? bt[(long)sq * m.btr + (long)(tok / m.bs) * m.btc] : -1;
+                        if (p < 0 || p >= m.pages) p = -1;
+                        k_next[it] = p >= 0
+                            ? bytes4(cache + (long)p * m.kp + (long)(tok % m.bs) * m.kt + d) : 0u;
+                    }
                 }
-            }
-            /* Keep every wave-wide WMMA above the divergent causal-mask epilogue: at H == 8 each
-             * acc[rt][ct] has one consumer, and ROCm 7.2 LLVM otherwise sinks v_wmma inside
-             * `col < row_rem[t]`, clobbering masked lanes' -inf register and zeroing fragments. */
+
+                r4d_fp8::f8v acc[kRT][kCT];
 #pragma unroll
-            for (int rt = 0; rt < kRT; ++rt)
+                for (int rt = 0; rt < kRT; ++rt)
 #pragma unroll
-                for (int ct = 0; ct < kCT; ++ct)
-                    asm volatile("" : "+v"(acc[rt][ct]));
+                    for (int ct = 0; ct < kCT; ++ct) acc[rt][ct] = r4d_fp8::acc_zero();
+#pragma unroll
+                for (int ks = 0; ks < 8; ++ks) {
+#pragma unroll
+                    for (int ct = 0; ct < kCT; ++ct) {
+                        const auto b = r4d_fp8::frag<128>(kb[buf], ct * 16, ks * 16, lane);
+#pragma unroll
+                        for (int rt = 0; rt < kRT; ++rt)
+                            acc[rt][ct] = r4d_fp8::mma(af[rt][ks], b, acc[rt][ct]);
+                    }
+                }
+#pragma unroll
+                for (int rt = 0; rt < kRT; ++rt)
+#pragma unroll
+                    for (int ct = 0; ct < kCT; ++ct)
+                        asm volatile("" : "+v"(acc[rt][ct]));
+
+                if (has_next) {
+#pragma unroll
+                    for (int it = 0; it < kLpt; ++it) {
+                        const int j = tid + it * kThreads;
+                        const int b = j >> 5, d = (j & 31) * 4;
+                        *(uint32_t*)(kb[nbuf] + b * 136 + d) = k_next[it];
+                    }
+                }
 
 #pragma unroll
-            for (int rt = 0; rt < kRT; ++rt) {
+                for (int rt = 0; rt < kRT; ++rt) {
 #pragma unroll
-                for (int ct = 0; ct < kCT; ++ct) {
-                    const int kc = ct * 16 + (lane & 15), col = t0 + kc;
-                    const int abase = (wave * kRT + rt) * 16 + (lane >> 4) * 8;
-                    if constexpr (H == 16) {
-                        float val = 0.0f;
-#pragma unroll
-                        for (int j = 0; j < 8; ++j) val += fmaxf(acc[rt][ct][j], 0.0f) * cf[rt][j];
-                        val += __shfl_xor(val, 16, 32);
-                        const int t = abase / H;
-                        if (lane < 16 && col < kend && row_seq[t] == sq) {
-                            const float total = 0.0f + val;
-                            out[(long)(r0 + t) * m.op + col] =
-                                (pages[kc] >= 0 && col < row_rem[t])
-                                    ? total * scales[kc] * m.norm : -INFINITY;
-                        }
-                    } else {
-#pragma unroll
-                        for (int g = 0; g < 8 / H; ++g) {
+                    for (int ct = 0; ct < kCT; ++ct) {
+                        const int kc = ct * 16 + (lane & 15), col = t0 + kc;
+                        const int abase = (wave * kRT + rt) * 16 + (lane >> 4) * 8;
+                        if constexpr (H == 16) {
                             float val = 0.0f;
 #pragma unroll
-                            for (int hh = 0; hh < H; ++hh)
-                                val += fmaxf(acc[rt][ct][g * H + hh], 0.0f) * cf[rt][g * H + hh];
-                            const int t = (abase + g * H) / H;
-                            if (col < kend && row_seq[t] == sq) {
+                            for (int j = 0; j < 8; ++j) val += fmaxf(acc[rt][ct][j], 0.0f) * cf[rt][j];
+                            val += __shfl_xor(val, 16, 32);
+                            const int t = abase / H;
+                            if (lane < 16 && col < kend && row_seq[t] == sq) {
                                 const float total = 0.0f + val;
                                 out[(long)(r0 + t) * m.op + col] =
-                                    (pages[kc] >= 0 && col < row_rem[t])
-                                        ? total * scales[kc] * m.norm : -INFINITY;
+                                    (pages[buf][kc] >= 0 && col < row_rem[t])
+                                        ? total * scales[buf][kc] * m.norm : -INFINITY;
+                            }
+                        } else {
+#pragma unroll
+                            for (int g = 0; g < 8 / H; ++g) {
+                                float val = 0.0f;
+#pragma unroll
+                                for (int hh = 0; hh < H; ++hh)
+                                    val += fmaxf(acc[rt][ct][g * H + hh], 0.0f) * cf[rt][g * H + hh];
+                                const int t = (abase + g * H) / H;
+                                if (col < kend && row_seq[t] == sq) {
+                                    const float total = 0.0f + val;
+                                    out[(long)(r0 + t) * m.op + col] =
+                                        (pages[buf][kc] >= 0 && col < row_rem[t])
+                                            ? total * scales[buf][kc] * m.norm : -INFINITY;
+                                }
                             }
                         }
                     }
                 }
+                __syncthreads();
+                buf = nbuf;
             }
-            __syncthreads();                /* the tile is consumed */
+            if (t_end < kend) {
+                for (int i = tid; i < TOK * (kend - t_end); i += kThreads) {
+                    const int t = i / (kend - t_end), col = t_end + i % (kend - t_end);
+                    if (row_seq[t] == sq) out[(long)(r0 + t) * m.op + col] = -INFINITY;
+                }
+            }
+        } else {
+            for (int t0 = kb0; t0 < kend; t0 += kNK) {
+                if (t0 >= remmax) {
+                    for (int i = tid; i < TOK * (kend - t0); i += kThreads) {
+                        const int t = i / (kend - t0), col = t0 + i % (kend - t0);
+                        if (row_seq[t] == sq) out[(long)(r0 + t) * m.op + col] = -INFINITY;
+                    }
+                    break;
+                }
+                for (int i = tid; i < kNK; i += kThreads) {
+                    const int tok = t0 + i;
+                    int p = (tok < remmax && tok < m.cols)
+                        ? bt[(long)sq * m.btr + (long)(tok / m.bs) * m.btc] : -1;
+                    if (p < 0 || p >= m.pages) p = -1;
+                    pages[0][i]  = p;
+                    scales[0][i] = p >= 0
+                        ? *(const float*)(cache + (long)p * m.kp + (long)(tok % m.bs) * m.kt + 128)
+                        : 0.0f;
+                }
+                __syncthreads();
+                for (int j = tid; j < kNK * 32; j += kThreads) {
+                    const int b = j >> 5, d = (j & 31) * 4, p = pages[0][b], tok = t0 + b;
+                    *(uint32_t*)(kb[0] + b * 136 + d) = p >= 0
+                        ? bytes4(cache + (long)p * m.kp + (long)(tok % m.bs) * m.kt + d) : 0u;
+                }
+                __syncthreads();
+
+                r4d_fp8::f8v acc[kRT][kCT];
+#pragma unroll
+                for (int rt = 0; rt < kRT; ++rt)
+#pragma unroll
+                    for (int ct = 0; ct < kCT; ++ct) acc[rt][ct] = r4d_fp8::acc_zero();
+#pragma unroll
+                for (int ks = 0; ks < 8; ++ks) {
+#pragma unroll
+                    for (int ct = 0; ct < kCT; ++ct) {
+                        const auto b = r4d_fp8::frag<128>(kb[0], ct * 16, ks * 16, lane);
+#pragma unroll
+                        for (int rt = 0; rt < kRT; ++rt)
+                            acc[rt][ct] = r4d_fp8::mma(af[rt][ks], b, acc[rt][ct]);
+                    }
+                }
+#pragma unroll
+                for (int rt = 0; rt < kRT; ++rt)
+#pragma unroll
+                    for (int ct = 0; ct < kCT; ++ct)
+                        asm volatile("" : "+v"(acc[rt][ct]));
+
+#pragma unroll
+                for (int rt = 0; rt < kRT; ++rt) {
+#pragma unroll
+                    for (int ct = 0; ct < kCT; ++ct) {
+                        const int kc = ct * 16 + (lane & 15), col = t0 + kc;
+                        const int abase = (wave * kRT + rt) * 16 + (lane >> 4) * 8;
+                        if constexpr (H == 16) {
+                            float val = 0.0f;
+#pragma unroll
+                            for (int j = 0; j < 8; ++j) val += fmaxf(acc[rt][ct][j], 0.0f) * cf[rt][j];
+                            val += __shfl_xor(val, 16, 32);
+                            const int t = abase / H;
+                            if (lane < 16 && col < kend && row_seq[t] == sq) {
+                                const float total = 0.0f + val;
+                                out[(long)(r0 + t) * m.op + col] =
+                                    (pages[0][kc] >= 0 && col < row_rem[t])
+                                        ? total * scales[0][kc] * m.norm : -INFINITY;
+                            }
+                        } else {
+#pragma unroll
+                            for (int g = 0; g < 8 / H; ++g) {
+                                float val = 0.0f;
+#pragma unroll
+                                for (int hh = 0; hh < H; ++hh)
+                                    val += fmaxf(acc[rt][ct][g * H + hh], 0.0f) * cf[rt][g * H + hh];
+                                const int t = (abase + g * H) / H;
+                                if (col < kend && row_seq[t] == sq) {
+                                    const float total = 0.0f + val;
+                                    out[(long)(r0 + t) * m.op + col] =
+                                        (pages[0][kc] >= 0 && col < row_rem[t])
+                                            ? total * scales[0][kc] * m.norm : -INFINITY;
+                                }
+                            }
+                        }
+                    }
+                }
+                __syncthreads();
+            }
         }
     }
 }
@@ -5377,6 +5523,10 @@ static int token_score_impl(const RadArgs* a, RadStream s, bool packed) {
     } else {
         return R4D_NO(RAD_E_SHAPE);
     }
+    /* Score8's int tile indices round up by at most 16 * 64 keys. */
+    if (!packed && h == 8 && rows < 64 &&
+        out_cols > INT_MAX - (16 * 64 - 1))
+        return R4D_NO(RAD_E_SHAPE);
     if (q.rank != 3 || q.shape[0] < row0 + rows || q.shape[1] != h || q.shape[2] != n ||
         q.stride[2] != 1 || q.stride[1] < n || q.stride[0] < h * q.stride[1])
         return R4D_NO(RAD_E_SHAPE);
@@ -5480,13 +5630,14 @@ static int token_score_impl(const RadArgs* a, RadStream s, bool packed) {
     if (!packed && h == 8 && rows < 64) {
         const long tiles = (rows + 1) / 2;
         const int rg = tiles >= 4 ? 4 : tiles >= 2 ? 2 : 1;
-        const long nt = (m.cols + 63) / 64;
+        const long nt = (m.cols + 63L) / 64;
         const long gy = (rows + rg * 2 - 1) / (rg * 2);
         const long want = std::max(1L, 512L / gy);
         m.kiter = (int)std::min<long>(16L, std::max(1L, (nt + want - 1) / want));
         const unsigned gx = (unsigned)((nt + m.kiter - 1) / m.kiter);
         const unsigned nb = gx * (unsigned)gy;
         const bool chain8 = r4d_geti_or(a, "chain", 0) != 0 && nb <= 96u;
+        const unsigned nb_launch = chain8 ? nb : r4d_cliff_rows(nb, 1u, 4u);
 #define SCORE8_EMIT(RR)                                                                          \
     (chain8                                                                                      \
          ? R4D_EMIT(s, (dsa_token_score8_kernel<RR, r4dchain>), dim3(nb), dim3(128), 0,          \
@@ -5494,8 +5645,8 @@ static int token_score_impl(const RadArgs* a, RadStream s, bool packed) {
                     (const uint8_t*)cache.data, (const int32_t*)bt.data,                         \
                     (const int32_t*)pos.data, (const int32_t*)cu.data, (float*)out.data, m,      \
                     (int)gx)                                                                     \
-         : R4D_EMIT(s, (dsa_token_score8_kernel<RR, R4dUnchained>), dim3(nb), dim3(128), 0,      \
-                    (const uint8_t*)q.data, (const float*)qs.data, (const float*)gate.data,      \
+         : R4D_EMIT(s, (dsa_token_score8_kernel<RR, R4dUnchained>), dim3(nb_launch), dim3(128),  \
+                    0, (const uint8_t*)q.data, (const float*)qs.data, (const float*)gate.data,   \
                     (const uint8_t*)cache.data, (const int32_t*)bt.data,                         \
                     (const int32_t*)pos.data, (const int32_t*)cu.data, (float*)out.data, m,      \
                     (int)gx))
@@ -5505,9 +5656,15 @@ static int token_score_impl(const RadArgs* a, RadStream s, bool packed) {
 #undef SCORE8_EMIT
     }
 
-    /* Flash (h == 8) prefill fast path: register-resident double-buffered bs == 16 key staging
-     * with coalesced float4 epilogue stores and 1D grid (no gfx1201 TTMP7). */
-    if (!packed && rows >= 64 && h == 8) {
+    /* Flash (h == 8) prefill: use KWaves=8 wide double-buffered tiled path at long contexts
+     * (rows >= 128 && cols >= 4096) unless RADIANCE_DSA_SCORE8_REG=1 forces the reg kernel;
+     * use the register-resident bs == 16 kernel for smaller prefill chunks (64 <= rows < 128). */
+    const bool wide_tiled = rows >= 128 && m.cols >= 4096;
+    static const bool force_score8_reg = []() {
+        const char* e = std::getenv("RADIANCE_DSA_SCORE8_REG");
+        return e && e[0] == '1';
+    }();
+    if (!packed && rows >= 64 && h == 8 && (!wide_tiled || force_score8_reg)) {
         const int kiter = 16;
         const unsigned gx = (unsigned)((m.cols + kP4Keys * kiter - 1) / (kP4Keys * kiter));
         const unsigned gy = (unsigned)((rows + 15) / 16);
@@ -5522,27 +5679,35 @@ static int token_score_impl(const RadArgs* a, RadStream s, bool packed) {
         return R4D_EMIT(s, dsa_token_score8_reg_kernel, dim3(blocks), dim3(kP4Threads), 0, a8);
     }
 
-    /* A prefill chunk at 4, 8 or 16 heads: the tiled form, 1024 keys a block (1D grid). */
+    /* A prefill chunk at 4, 8 or 16 heads: the tiled form, 1024 keys a block (1D grid).
+     * At longer contexts/chunks, widen KWaves 4 -> 8 (TOK 16 -> 32 at H == 8) to halve
+     * FP8 index K cache MALL/VRAM reads with double-buffered LDS staging. */
     if (!packed && rows >= 64 && (h == 4 || h == 8 || h == 16)) {
         m.kiter = 16;
-        const int tok = tscore::kRows / (int)h;
+        const int kw = wide_tiled ? 8 : 4;
+        const int tok = (kw * tscore::kRT * 16) / (int)h;
         const unsigned gx = (unsigned)((m.cols + tscore::kNK * m.kiter - 1) / (tscore::kNK * m.kiter));
         const unsigned gy = (unsigned)((rows + tok - 1) / tok);
         const unsigned nb = gx * gy;
-#define TILED_EMIT(HH)                                                                           \
-    R4D_EMIT(s, dsa_token_score_tiled_kernel<HH>, dim3(nb), dim3(tscore::kWaves * 32), 0,        \
+#define TILED_EMIT(HH, KW)                                                                       \
+    R4D_EMIT(s, (dsa_token_score_tiled_kernel<HH, KW>), dim3(nb), dim3((KW) * 32), 0,            \
              (const uint8_t*)q.data, (const float*)qs.data, (const float*)gate.data,             \
              (const uint8_t*)cache.data, (const int32_t*)bt.data, (const int32_t*)pos.data,      \
              (const int32_t*)cu.data, (float*)out.data, m, (int)gx)
-        if (h == 4) return TILED_EMIT(4);
-        if (h == 8) return TILED_EMIT(8);
-        return TILED_EMIT(16);
+        if (wide_tiled) {
+            if (h == 4) return TILED_EMIT(4, 8);
+            if (h == 8) return TILED_EMIT(8, 8);
+            return TILED_EMIT(16, 8);
+        }
+        if (h == 4) return TILED_EMIT(4, 4);
+        if (h == 8) return TILED_EMIT(8, 4);
+        return TILED_EMIT(16, 4);
 #undef TILED_EMIT
     }
 #define TOKEN_SCORE_LAUNCH(HH, TT)                                                               \
     ([&]() -> int {                                                                              \
         const unsigned tgx =                                                                     \
-            (unsigned)((m.cols + 16 * TT * m.kiter - 1) / (16 * TT * m.kiter));                  \
+            (unsigned)(((long)m.cols + 16 * TT * m.kiter - 1) / (16 * TT * m.kiter));            \
         const unsigned tgy = r4d_cliff_rows((uint32_t)m.rows, tgx, (uint32_t)(HH / 16));         \
         return R4D_EMIT(s, (dsa_token_score_kernel<HH, TT>), dim3(tgx, tgy),                     \
                         dim3((unsigned)(HH * 2)), 0, (const uint8_t*)q.data,                     \

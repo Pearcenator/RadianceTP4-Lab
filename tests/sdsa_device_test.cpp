@@ -835,14 +835,15 @@ void selection_case(const KernelPlugin& r4d, const char* op, const char* want,
  * bit for bit: the same rows scored in bands of 32 (row_part), which the per-row kernel takes.
  * Three sequences, the boundaries inside the tiled form's token blocks, and rows past the last
  * sequence (-inf throughout). */
-void tiled_score_case(const KernelPlugin& r4d, int64_t H, int64_t window, bool perf) {
+void tiled_score_case(const KernelPlugin& r4d, int64_t H, int64_t window, bool perf,
+                      int64_t context = 3000) {
     const RadKernelInfo* gs = (H < 16 && r4d.row("dsa_token_score_lanes_fp8"))
                                   ? r4d.row("dsa_token_score_lanes_fp8")
                                   : r4d.row("dsa_token_score_fp8");
     if (!gs) { report("tiled score", false, "row missing"); return; }
     constexpr int64_t T = 224, band = 32, crow = IDX_D + 4;
-    const std::vector<int64_t> len = { 70, 80, 41 }, ctx = { 1500, 80, 3000 };  /* 191 live rows */
-    const int64_t seqs = (int64_t)len.size(), blocks = (3000 + BS - 1) / BS, cols = blocks * BS;
+    const std::vector<int64_t> len = { 70, 80, 41 }, ctx = { 1500, 80, context };  /* 191 live rows */
+    const int64_t seqs = (int64_t)len.size(), blocks = (context + BS - 1) / BS, cols = blocks * BS;
     const int64_t pages = seqs * blocks + 1;
     std::vector<uint8_t> cache((size_t)(pages * BS * crow), 0);
     for (int64_t sl = 0; sl < pages * BS; ++sl) {
@@ -902,8 +903,8 @@ void tiled_score_case(const KernelPlugin& r4d, int64_t H, int64_t window, bool p
         const auto ps = params(T, -1);
         extra = fmt("  %.1f us", tm.us([&] { run(gs, t, ps); }, 20));
     }
-    report(fmt("dsa_token_score tiled == per-row, heads=%lld window=%lld, 3 seqs + 33 idle rows",
-               (long long)H, (long long)window),
+    report(fmt("dsa_token_score tiled == per-row, heads=%lld window=%lld cols=%lld, 3 seqs + 33 idle rows",
+               (long long)H, (long long)window, (long long)cols),
            rc == RAD_OK && diff == 0 && nans == 0,
            fmt("rc=%d differing words %zu unwritten %zu%s", rc, diff, nans, extra.c_str()));
 }
@@ -1012,6 +1013,9 @@ int main(int argc, char** argv) {
     indexer_case(r4d, ref, 300, 2600, false, true);
     for (int64_t H : { 4, 8, 16 })
         for (int64_t w : { 0, 7 }) tiled_score_case(r4d, H, w, perf && H == 4 && w == 0);
+    /* KW=8 is libr4d's double-buffered path; do not label libr3d's generic launch as KW=8. */
+    if (std::strstr(argv[1], "libr4d"))
+        for (int64_t H : { 8, 16 }) tiled_score_case(r4d, H, 0, false, 4672);
 
     std::printf("sdsa on the card: %d failure(s)\n", g_fails);
     return g_fails ? 1 : 0;

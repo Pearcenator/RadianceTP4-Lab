@@ -39083,12 +39083,23 @@ static void dsa_token_score_case(const Plugin& pl) {
     const RadKernelInfo* r = find(pl, "dsa_token_score_fp8");
     const RadKernelInfo* oracle = find_libref_row("dsa_token_score");
     if (!r || !oracle) { ok("dsa_token_score_fp8", false, "kernel or oracle missing"); return; }
+    /* This file also runs as halo_selftest; only libr4d has the score8 path. */
+    const bool score8_target = !g_halo && !g_cdna;
     struct Case {
         int64_t M, total_M, H, win, bs, seqs, cols, part;
         std::vector<int32_t> cu, pos;
         bool flat_q;
     };
     const std::vector<Case> cases = {
+        /* Score8 RG=1/2/4. The 56-row case is a 73 x 7 grid (2044 waves),
+         * so cliff padding adds one idle y row. */
+        { 2, 2, 8, 0, 16, 1, 96,   -1, { 0, 2 },  {}, false },
+        { 4, 4, 8, 0, 16, 1, 96,   -1, { 0, 4 },  {}, false },
+        { 8, 8, 8, 0, 16, 1, 96,   -1, { 0, 8 },  {}, false },
+        { 56, 56, 8, 0, 16, 1, 4672, -1, { 0, 56 }, {}, false },
+        { 2, 2, 8, 0, 16, 2, 96,   -1, { 0, 1, 2 }, { 90, 80 }, false },
+        { 4, 4, 8, 0, 16, 2, 96,   -1, { 0, 2, 4 }, { 90, 10, 80, 20 }, false },
+        { 8, 8, 8, 0, 16, 3, 96,   -1, { 0, 3, 5, 8 }, { 90, 10, 80, 20, 70, 30, 60, 40 }, false },
         { 4, 4, 16, 4,   4,  2, 48,  -1, { 0, 3, 4 }, { 2, 10, 41, 15 }, false },
         { 3, 3, 32, 128, 64, 1, 192, -1, { 0, 3 },    { 185, 130, 127 }, false },
         { 2, 2, 48, 2,   4,  2, 80,  -1, { 0, 1, 2 }, { 67, 50 },         true  },
@@ -39102,7 +39113,15 @@ static void dsa_token_score_case(const Plugin& pl) {
         { 70, 70, 64, 128, 16, 1, 1904, -1, { 0, 70 }, { 0, 97, 194, 291, 388, 485, 582, 679, 776, 873, 970, 1067, 1164, 1261, 1358, 1455, 1552, 1649, 1746, 1843, 40, 137, 234, 331, 428, 525, 622, 719, 816, 913, 1010, 1107, 1204, 1301, 1398, 1495, 1592, 1689, 1786, 1883, 80, 177, 274, 371, 468, 565, 662, 759, 856, 953, 1050, 1147, 1244, 1341, 1438, 1535, 1632, 1729, 1826, 23, 120, 217, 314, 411, 508, 605, 702, 799, 896, 993 }, false },
     };
     const int64_t n = 128;
+    /* The same RG template must be selected for single- and multi-sequence score8 launches. */
+    const void* score8_single[3] = {};
+    const void* score8_multi[3] = {};
+    int score8_multi_seqs[3] = {};
+    /* H=16 with cols>32 is the generic <16,2> fallback for these H=8 cases. */
+    const void* generic_score_fn = nullptr;
     for (const auto& c : cases) {
+        const bool score8_case = c.H == 8 && c.M < 64 && c.part < 0;
+        if (score8_case && !score8_target) continue;
         const int64_t blocks = (c.cols + c.bs - 1) / c.bs;
         const int64_t pages  = c.seqs * blocks + 1;
         const int64_t q_hs = n + (c.flat_q ? 0 : 8), q_rs = c.H * q_hs + 16;
@@ -39148,7 +39167,8 @@ static void dsa_token_score_case(const Plugin& pl) {
                 const float gv = ((r0 + h) % 3 == 0 ? -0.5f : 1.0f) * (0.4f + 0.02f * (float)h);
                 ((float*)tg.data)[r0 * g_rs + h] = gv;
             }
-            ((int32_t*)tp.data)[r0 * 2] = c.pos[(size_t)r0];
+            ((int32_t*)tp.data)[r0 * 2] = c.pos.empty()
+                ? (int32_t)(c.cols - c.M + r0) : c.pos[(size_t)r0];
         }
         for (int64_t p = 0; p < pages; ++p)
             for (int64_t t = 0; t < c.bs; ++t) {
@@ -39189,8 +39209,45 @@ static void dsa_token_score_case(const Plugin& pl) {
         RadArgs oa{ ha.data(), 9, ps.data(), (int)ps.size(), nullptr, 0, nullptr };
         RadArgs ga{ da.data(), 9, ps.data(), (int)ps.size(), nullptr, 0, nullptr };
         const int orc = oracle->launch(&oa, nullptr);
-        const int drc = r->launch(&ga, nullptr);
+        int drc = RAD_OK;
+        const bool record_score8 = score8_target && score8_case && pl.record;
+        const bool record_generic = score8_target && pl.record && !score8_case &&
+                                    c.H == 16 && c.M < 64 && c.part < 0 && c.cols > 32;
+        const bool record_dispatch = record_score8 || record_generic;
+        const void* dispatched_fn = nullptr;
+        int dispatch_nd = -1;
+        if (record_dispatch) {
+            const void* fns[4] = {};
+            pl.record(fns, 4);
+            drc = r->launch(&ga, nullptr);
+            dispatch_nd = pl.record(nullptr, 0);
+            if (dispatch_nd == 1) dispatched_fn = fns[0];
+        } else {
+            drc = r->launch(&ga, nullptr);
+        }
         const int sy  = st_stream_sync(nullptr);
+
+        if (record_score8) {
+            const int tiles = (int)((c.M + 1) / 2);
+            const int rg = tiles >= 4 ? 4 : tiles >= 2 ? 2 : 1;
+            const int slot = rg == 4 ? 2 : rg == 2 ? 1 : 0;
+            const bool one = dispatch_nd == 1 && dispatched_fn;
+            if (c.seqs == 1) {
+                const void* ref = score8_single[slot];
+                ok(fmt("dsa_token_score_fp8 single-sequence score8 RG=%d dispatch", rg).c_str(),
+                   one && (!ref || ref == dispatched_fn),
+                   fmt("dispatches=%d fn=%p reference=%p", dispatch_nd, dispatched_fn, ref));
+                if (!ref) score8_single[slot] = dispatched_fn;
+            } else {
+                score8_multi[slot] = dispatched_fn;
+                score8_multi_seqs[slot] = (int)c.seqs;
+            }
+        } else if (record_generic) {
+            if (!generic_score_fn) generic_score_fn = dispatched_fn;
+            ok("dsa_token_score_fp8 generic dispatch reference",
+               dispatch_nd == 1 && dispatched_fn,
+               fmt("dispatches=%d fn=%p", dispatch_nd, dispatched_fn));
+        }
 
         auto got = dget<uint8_t>(d_o, ho.size());
         std::vector<bool> written(got.size(), false);
@@ -39224,8 +39281,9 @@ static void dsa_token_score_case(const Plugin& pl) {
             for (size_t j = 0; j < gcp.size(); ++j)
                 if (!cp_w[j]) guards = guards && gcp[j] == 0xa5;
         }
-        ok(fmt("dsa_token_score_fp8 H=%lld M=%lld part=%lld flat=%d max_err=%.4g",
-               (long long)c.H, (long long)c.M, (long long)c.part, (int)c.flat_q, max_err).c_str(),
+        ok(fmt("dsa_token_score_fp8 H=%lld M=%lld seqs=%lld part=%lld flat=%d max_err=%.4g",
+               (long long)c.H, (long long)c.M, (long long)c.seqs, (long long)c.part,
+               (int)c.flat_q, max_err).c_str(),
            match && guards, fmt("orc=%d drc=%d sy=%d guards=%d", orc, drc, sy, (int)guards));
 
         if (c.M >= 64 && c.seqs == 1 && c.part < 0) {
@@ -39256,6 +39314,21 @@ static void dsa_token_score_case(const Plugin& pl) {
                fmt("%lld f32 diffs", (long long)bit_diff));
         }
 
+        if (score8_target && score8_case) {
+            for (int64_t cols : { (int64_t)INT_MAX - (16 * 64 - 1) + 1,
+                                  (int64_t)INT_MAX - 63, (int64_t)INT_MAX - 31 }) {
+                std::vector<RadTensor> huge = da;
+                huge[4].shape[1] = (cols + c.bs - 1) / c.bs;
+                huge[4].stride[0] = huge[4].shape[1];
+                huge[7].shape[1] = cols;
+                huge[7].stride[0] = cols;
+                RadArgs ba{ huge.data(), 9, ps.data(), (int)ps.size(), nullptr, 0, nullptr };
+                ok(fmt("dsa_token_score_fp8 rejects score8 cols=%lld seqs=%lld",
+                       (long long)cols, (long long)c.seqs).c_str(),
+                   r->launch(&ba, nullptr) == RAD_E_SHAPE);
+            }
+        }
+
         if (c.part < 0 && c.H == 16) {
             std::vector<RadParam> bps = ps;
             bps[2] = PI("heads", 8);
@@ -39268,6 +39341,24 @@ static void dsa_token_score_case(const Plugin& pl) {
                r->launch(&ba2, nullptr) == RAD_E_INVAL);
         }
         dfree_all();
+    }
+    if (score8_target && pl.record) {
+        ok("dsa_token_score_fp8 generic dispatch reference is available", generic_score_fn != nullptr);
+        for (int slot = 0; slot < 3; ++slot) {
+            const int rg = slot == 0 ? 1 : slot == 1 ? 2 : 4;
+            const void* multi = score8_multi[slot];
+            const void* single = score8_single[slot];
+            bool distinct = true;
+            for (int prev = 0; prev < slot; ++prev)
+                distinct = distinct && score8_single[prev] && single != score8_single[prev];
+            ok(fmt("dsa_token_score_fp8 seqs=%d keeps score8 RG=%d",
+                   score8_multi_seqs[slot], rg).c_str(),
+               multi && single && distinct && multi == single &&
+                   generic_score_fn && multi != generic_score_fn,
+               fmt("multi=%p single=%p generic=%p", multi, single, generic_score_fn));
+        }
+    } else if (score8_target) {
+        skip("dsa_token_score_fp8 score8 dispatch checks", "recording hook unavailable");
     }
 }
 
