@@ -4951,7 +4951,7 @@ __device__ __forceinline__ void ar_rmsnorm_post_had_quant_i8g_sp_body(
         for (uint32_t i = tid; i < nkb; i += THR) sr[i] = sbuf[i];
         if (gres) {
             for (int k = (int)tid; k < n16; k += (int)THR) {
-                const int4 rv = ((const int4*)rr)[k];
+                const int4 rv = ((const int4*)rowbuf)[k];
 #pragma unroll
                 for (int p = 0; p < NPEERS; ++p)
                     peers.scratch[p][my_slot + offB + (size_t)b * rowB + c16 + sc16 + k] = rv;

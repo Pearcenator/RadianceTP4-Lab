@@ -302,7 +302,7 @@ struct Dflash2 {
     rad_op op_ck[MAX_LAYERS] = {}, op_cv[MAX_LAYERS] = {}, op_cknorm[MAX_LAYERS] = {};
     /* Plain rotated int8 (i8a8h, group 128) projections in one K-parallel launch at M <= 16. */
     rad_op op_ckv_multi[MAX_LAYERS] = {};
-    static constexpr int64_t kMultiMaxM = 16;
+    static constexpr int64_t kMultiMaxM = 64;
     /* The k norm, the k rotary and the cache store as one launch a layer (qkv_norm_rope_kv_store
      * with n_head 0 and v_norm 0), issued in place of those three where it resolves. */
     rad_op op_cqkr[MAX_LAYERS] = {};
@@ -1905,6 +1905,11 @@ inline int declare_dflash2_from_meta(RadBuilder* b, Names& nm, const RadModelMet
             return RAD_E_UNSUPPORTED;
         }
         dc.q_temp = 0.6;
+        if (const char* qt = std::getenv("RADIANCE_DFLASH2_QTEMP")) {
+            char* end = nullptr;
+            const double v = std::strtod(qt, &end);
+            if (end && end != qt && v > 0.0) dc.q_temp = v;
+        }
         dw.couple_draws = decl_b(b, nm.f("mtp_couple_draws"), RAD_U32,
                                  {dg.max_seqs, RAD_MTP_COUPLE_DRAW_WORDS}, RAD_BUF_PERSIST);
         dw.couple_state = decl_b(b, nm.f("mtp_couple_state"), RAD_U32,

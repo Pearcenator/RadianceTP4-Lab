@@ -7257,6 +7257,7 @@ extern "C" int rad_kernel_chain(int i) {
          * plain, and the backend chains only the kernels named r4dchain* */
         "attn_decode_h256_gqa2_i8", "attn_decode_h256_gqa2_bf16kv",
         "attn_decode_h128_gqa3_i8", "attn_decode_h128_gqa3_bf16kv",
+        "attn_decode_h128_gqa8w_i8", "attn_decode_h128_gqa8w_bf16kv",
         "attn_qrow_decode_h256_gqa2_i8", "attn_qrow_decode_h256_gqa2_bf16kv",
         /* ...and their tree verify forms (O_TREE instances, the same launch) */
         "attn_qrow_tree_decode_h256_gqa2_i8", "attn_qrow_tree_decode_h256_gqa2_bf16kv",
