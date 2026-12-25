@@ -690,6 +690,7 @@ public:
      * issued: what the kept-free turnover follows under MoverConfig::turnover_adaptive, as a
      * running mean over about kTurnMean steps. */
     void swap_demand(int64_t proposed);
+    void swap_demand(const std::vector<Swap>& proposed);
     /* Re-invalidate every range written by async mover copies since the last quiet drain, so a
      * concurrent dev_page_promote() that snapshotted gen mid-copy sees the post-drain write. */
     void flush_invalidations();
@@ -1169,10 +1170,12 @@ private:
     std::vector<uint16_t>   copying_;
     /* balance()'s drop candidates, (heat, unit), kept between calls so a step allocates nothing. */
     std::vector<std::pair<float, int32_t>> drop_cand_;
-    /* The running mean of swaps proposed a step (swap_demand), and the steps left for which a
-     * promotion that found no free slab slot keeps every turnover slot free. */
-    float   demand_mean_ = 0.0f;
-    int64_t turn_boost_ = 0;
+    /* Running means of swaps proposed a step (swap_demand), globally for shared arenas and per
+     * class for ordinary slabs, and the steps left for which a promotion that found no free slab
+     * slot keeps every turnover slot free. */
+    float              demand_mean_ = 0.0f;
+    std::vector<float> demand_mean_by_class_;
+    int64_t            turn_boost_ = 0;
     static constexpr float   kTurnMean = 64.0f;
     static constexpr int64_t kTurnBoost = 512;
     /* The most slots a class's kept-free count falls by in one balance(): each slot given up is

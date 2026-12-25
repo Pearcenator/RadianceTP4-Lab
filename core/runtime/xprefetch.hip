@@ -89,7 +89,7 @@ __global__ __launch_bounds__(256) void xp_logits(const uint16_t* __restrict__ h,
 }
 #pragma clang diagnostic pop
 
-/* logits[r, e] = h[r, :] . w[e, :] for an f32 router (the sigmoid routers declare theirs f32): one
+/* logits[r, e] = h[r, :] . w[e, :] for an f32 router (a sigmoid router not stored in bf16): one
  * 32-lane group an expert, eight experts a block, the weight row read once as float4 and every row
  * of h (bf16, at most kXpMaxRows, cached) against it. */
 __global__ __launch_bounds__(256) void xp_logits_f32(const uint16_t* __restrict__ h,

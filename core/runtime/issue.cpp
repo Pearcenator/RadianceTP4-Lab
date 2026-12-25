@@ -1211,6 +1211,11 @@ int Ctx::issue_body(rad_op h, const RadOperand* opd, int n_opd, int64_t n) {
         scratch_open_[lane_] = true;
         scratch_kernel_[lane_] = ip.row && ip.row->info ? ip.row->info->name : nullptr;
         scratch_n_[lane_] = n;
+    } else if (ip.args.scratch_bytes > 0 && dom == RAD_DOMAIN_HOST) {
+        ip.args.scratch = ensure_host_scratch(ip.args.scratch_bytes);
+        if (!ip.args.scratch)
+            return abort_step_msg(h, RAD_E_NOMEM,
+                fmt("host scratch allocation of %s failed", humanb(ip.args.scratch_bytes).c_str()));
     }
 
     /* A host-site op while recording: cut the tape and keep the op, to be joined and rerun on

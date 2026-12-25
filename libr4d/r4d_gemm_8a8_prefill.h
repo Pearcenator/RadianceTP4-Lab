@@ -431,9 +431,25 @@ __device__ __forceinline__ void gemm_8a8_prefill_body(
                         wsc[2 * t + 1] = __uint_as_float(d[t] & 0xFFFF0000u);
                     }
                 }
+                /* -bias * scale is exact (a bf16 scale has 8 significant bits, the bias is 3 * 2^22), so
+                 * fma(raw, wsc, wbias) is sum * wsc rounded once: a slot folds in two instructions, not
+                 * three. The activation's scale is a full f32; its product with the bias would round. */
+                float wbias[8];
+#pragma unroll
+                for (uint32_t t = 0; t < 8u; ++t) wbias[t] = -kRbBiasF * wsc[t];
 #pragma unroll
                 for (uint32_t j = 0; j < kPTA; ++j) {
                     const float as = asv[j];
+                    if constexpr (kBiasAcc) {
+                        float rw[8];
+#pragma unroll
+                        for (uint32_t t = 0; t < 8u; ++t)
+                            rw[t] = __builtin_fmaf(raw[i][j][t], wsc[t], wbias[t]);
+#pragma unroll
+                        for (uint32_t t = 0; t < 8u; ++t)
+                            out[i][j][t] = __builtin_fmaf(rw[t], as, out[i][j][t]);
+                        continue;
+                    }
                     float s[8], rf[8];
 #pragma unroll
                     for (uint32_t t = 0; t < 8u; ++t) s[t] = as * wsc[t];

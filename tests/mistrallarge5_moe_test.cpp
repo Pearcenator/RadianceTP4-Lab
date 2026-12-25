@@ -576,6 +576,22 @@ TEST(mistrallarge5_moe_fuses_bf16_router_gemm_at_decode_heights) {
     CHECK_EQ(count_issued(got_big, "moe_scatter_inv"), 1);
 }
 
+TEST(mistrallarge5_moe_prefetch_reads_the_router_in_its_stored_type) {
+    for (const uint32_t dtype : { RAD_BF16, RAD_F32 }) {
+        RadBuilder b;
+        nc_encs(b);
+        b.encs.push_back({ "glm_router.weight", rad_enc_plain(dtype) });
+        MoeRig r;
+        REQUIRE_EQ(r.declare(&b, nc_geom()), RAD_OK);
+        const RadPrefetchNext& next = r.layers[0].moe.xp;
+        const RecWeight* router = find_w(b, "blk.1.glm_router.weight");
+        REQUIRE(router != nullptr);
+        CHECK_EQ(router->d.dtype, dtype);
+        CHECK_EQ(next.sigmoid, 1);
+        CHECK_EQ(next.router_f32, dtype == RAD_F32 ? 1 : 0);
+    }
+}
+
 TEST(mistrallarge5_iq8r_fuses_fc1_quant_fp8_and_up_relu2_at_decode_heights) {
     RadEncoding i8h = rad_enc_affine(RAD_I8, RAD_BF16, 1, 128);
     rad_enc_copy_str(i8h.transform, "fwht128");

@@ -2822,8 +2822,8 @@ inline int MoeQ::declare(RadBuilder* b, Names& nm, const Geom& geom, int l,
     /* The layer as the prefetch sees it, indexed by what the router ranks: the router's label. That
      * is the model's expert number, unless the layer relabels its experts by rate (declare()), in
      * which case the router's rows are read in that order and label == place + expert_base. */
-    /* A plain sigmoid router (no named score, no groups, GlmRouter's f32 projection and
-     * correction) is ranked by the prefetch as it selects: sigmoid + correction. */
+    /* A plain sigmoid router (no named score, no groups, GlmRouter's projection in bf16 or f32 and
+     * its correction) is ranked by the prefetch as it selects: sigmoid + correction. */
     const bool xp_sig = c.sigmoid_router && !c.router_score && c.n_group <= 1 && glm_router.projection &&
                         !glm_router.correction_vl_w;
     if ((!c.sigmoid_router || xp_sig) && !c.ext_router && !act_bf16() && c.n_expert_all > 0 && n_reg > 0) {

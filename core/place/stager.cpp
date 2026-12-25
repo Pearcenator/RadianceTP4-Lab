@@ -70,11 +70,9 @@ int PrefillStager::init(const Program& prog, const Plan& plan, Mover* mover, cha
     if (layers_.empty()) return RAD_OK;
 
     first_of_.assign(prog.ops.size(), -1);
-    last_of_.assign(prog.ops.size(), -1);
     span_of_.assign(prog.ops.size(), -1);
     for (size_t i = 0; i < layers_.size(); ++i) {
         if ((size_t)layers_[i].first_op < first_of_.size()) first_of_[(size_t)layers_[i].first_op] = (int32_t)i;
-        if ((size_t)layers_[i].last_op < last_of_.size()) last_of_[(size_t)layers_[i].last_op] = (int32_t)i;
         /* Spans do not interleave (checked above), so an op is in at most one. */
         for (int32_t op = std::max<int32_t>(layers_[i].first_op, 0);
              op <= layers_[i].last_op && (size_t)op < span_of_.size(); ++op)
@@ -348,9 +346,8 @@ int PrefillStager::before_op(rad_op h, RadStream s, bool* resync) {
         Place& p = place_[i];
         if (!p.retired && p.li == li) RAD_TRY(rad_event_wait(s, p.done));
     }
-    /* Earlier layers are done: every pass of rows issued their last op and recorded `free`, and
-     * layers do not interleave. They are retired here, not at their last op, which may repeat for
-     * another pass of rows. */
+    /* The next layer cannot interleave with previous ones. Only now is the last
+     * recorded read final, including any repeated passes over rows. */
     for (int32_t i : ring_order_) {
         Place& p = place_[i];
         if (!p.retired && p.li < li && p.read) retire(p);
@@ -363,12 +360,12 @@ int PrefillStager::before_op(rad_op h, RadStream s, bool* resync) {
     return RAD_OK;
 }
 
-/* A layer's last op: record `free` behind it so a lapping copy can start as early as possible.
- * The op may repeat for another pass of rows, moving `free` again, which is why the copies are
- * retired only when the next layer starts. */
+/* Alternative projections may skip the last declared reader. Move the free
+ * event behind each issued op in the span, on its own stream. The place stays
+ * published until the next layer starts, even across repeated row tiles. */
 int PrefillStager::after_op(rad_op h, RadStream s) {
-    if ((size_t)h >= last_of_.size()) return RAD_OK;
-    const int32_t li = last_of_[(size_t)h];
+    if ((size_t)h >= span_of_.size()) return RAD_OK;
+    const int32_t li = span_of_[(size_t)h];
     if (li < 0) return RAD_OK;
     for (int32_t i : ring_order_) {
         Place& p = place_[i];

@@ -13,6 +13,7 @@
 #include <algorithm>
 #include <cstring>
 #include <cstdlib>
+#include <new>
 #include <string>
 
 namespace rad {
@@ -128,6 +129,11 @@ void Ctx::shutdown() {
 
     arena_.release();
     host_arena_.release();
+    if (host_scratch_) {
+        ::operator delete(host_scratch_, std::align_val_t{4096});
+        host_scratch_       = nullptr;
+        host_scratch_bytes_ = 0;
+    }
 
     for (int i = 0; i < 2; ++i) {
         if (lane_ev_[i]) { rad_event_destroy(lane_ev_[i]); lane_ev_[i] = nullptr; }
@@ -148,6 +154,17 @@ void Ctx::shutdown() {
 }
 
 int Ctx::bind_thread() { return rad_dev_set(device_); }
+
+void* Ctx::ensure_host_scratch(int64_t bytes) {
+    if (bytes <= 0) return nullptr;
+    if (host_scratch_ && bytes <= host_scratch_bytes_) return host_scratch_;
+    void* p = ::operator new((size_t)bytes, std::align_val_t{4096}, std::nothrow);
+    if (!p) return nullptr;
+    if (host_scratch_) ::operator delete(host_scratch_, std::align_val_t{4096});
+    host_scratch_       = p;
+    host_scratch_bytes_ = bytes;
+    return host_scratch_;
+}
 
 /* ================================================================== prepare */
 
@@ -423,7 +440,7 @@ int Ctx::bind_ops() {
                     ip.args.n_t           = 0;
                     ip.args.p             = r.geom.params();
                     ip.args.n_p           = r.geom.n_params();
-                    ip.args.scratch       = arena_.scratch();
+                    ip.args.scratch       = (d == RAD_DOMAIN_HOST) ? nullptr : arena_.scratch();
                     ip.args.scratch_bytes = r.scratch_bytes;
                     ip.args.instance      = r.instance;
                     ip.args.rank          = rank_;
@@ -444,7 +461,7 @@ int Ctx::bind_ops() {
                             ip.gate_n_p = (int)v.size();
                         }
 
-                    if (r.scratch_bytes > arena_.scratch_bytes()) {
+                    if (d != RAD_DOMAIN_HOST && r.scratch_bytes > arena_.scratch_bytes()) {
                         RAD_ERR("op '%s' band %lld kernel %s wants %s of scratch but the plan "
                                 "reserved %s -- the arena was sized before this kernel was "
                                 "resolved",

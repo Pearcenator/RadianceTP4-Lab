@@ -45,7 +45,7 @@
  *                           as far as the pace and the ring allow
  *   a layer's first op      wait on its copies; publish the host addresses of earlier layers
  *                           again; stage further layers into the freed room
- *   a layer's last op       record "free" behind it on the op's stream
+ *   each op in a layer      record "free" behind it on the op's stream
  *   the pass's end          the same for anything still staged; and, when the next step continues
  *                           a prompt, stage the first layers of its trunk pass
  *
@@ -148,7 +148,6 @@ private:
     using Layer = StagedLayer;
     std::vector<Layer>   layers_;      /* the routed layers, in first-op order */
     std::vector<int32_t> first_of_;    /* by op: the layer whose first op it is, or -1 */
-    std::vector<int32_t> last_of_;     /* by op: the layer whose last op it is, or -1 */
     std::vector<int32_t> span_of_;     /* by op: the layer whose [first op, last op] holds it, or -1 */
 
     /* One layer's place in the ring. [beg, end) is in bytes handed out since bring-up; the region
@@ -159,10 +158,8 @@ private:
         RadEvent done = nullptr;               /* completed behind its copies */
         RadEvent free = nullptr;               /* behind its last reader */
         bool     free_rec = false;
-        /* Its last op has been issued at least once and `free` is recorded behind it. A step
-         * longer than the MoE block's pass of rows issues a layer's ops once per pass, so the last
-         * op can repeat: each repeat moves `free` behind itself, and the copies are published away
-         * only at the next layer's first op. */
+        /* At least one op in the span ran. The last issued op, not necessarily
+         * the last declared one, determines when DMA may reuse this place. */
         bool     read = false;
         bool     retired = false;              /* its units are published at their pool slots */
         std::vector<int32_t> staged;
