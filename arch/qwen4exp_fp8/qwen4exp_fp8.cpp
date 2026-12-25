@@ -1021,7 +1021,10 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
 
         RadKVGroupDecl sd{};
         sd.kind         = RAD_KV_LINEAR;
-        sd.dtype        = RAD_F32;   /* f16 trades draft acceptance for a sliver of step time */
+        /* Like qwen35_fp8, use the cache operand dtype to select the state
+         * width. Computation stays FP32. FP16 storage can change draft acceptance. */
+        sd.dtype        = ctx->state_dtype == RAD_F16 ? RAD_F16 : RAD_F32;
+        if (sd.dtype == RAD_F16) rad_note(b, "GDN state cache f16 (--state-cache-dtype f16)");
         sd.n_head_kv    = m.gcfg.n_head_v;
         sd.state_dim[0] = m.gcfg.head_v;
         sd.state_dim[1] = m.gcfg.head_k;
@@ -2640,6 +2643,7 @@ static int probe(const RadModelMeta* meta, RadArchProbe* out) {
     /* The gated attention block declares the streamed store and the resolve
      * (rad_block_attn_gated_q.h). */
     out->kv_stream_ok = 1;
+    out->state_f16_ok = 1;
     out->draft_depth = 0;
     /* A DFlash2 drafter in the container, found by its declared `draft.architectures`: its
      * trained block size, as in qwen35_fp8. declare() also serves other power-of-two blocks.

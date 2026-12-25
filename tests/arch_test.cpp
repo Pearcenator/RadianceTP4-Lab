@@ -15449,6 +15449,37 @@ TEST(with_every_op_declared_each_architecture_declares_its_unchanged_graph) {
     }
 }
 
+/* Flash-Next can halve its recurrent state independently of the paged
+ * attention precision. The GDN kernels dispatch on the operand dtype. */
+TEST(flashnext_state_precision_changes_only_the_gdn_cache) {
+    auto meta = qwen4exp_meta();
+    RadArchProbe probe{};
+    REQUIRE_EQ(qwen4exp_fp8::probe(&meta, &probe), RAD_OK);
+    CHECK_EQ(probe.state_f16_ok, 1);
+    for (int world : {1, 2, 4}) {
+        for (int rank = 0; rank < world; ++rank) {
+            uint64_t baseline = 0;
+            for (const bool half : {false, true}) {
+                auto c = qwen4exp_ctx(rank, world);
+                c.kv_dtype = RAD_I8;
+                if (half) c.state_dtype = RAD_F16;
+                RadBuilder b;
+                REQUIRE_EQ(qwen4exp_fp8::declare(&b, &meta, &c), RAD_OK);
+                int seen = 0;
+                for (auto& g : b.kv_groups) {
+                    if (g.name != "kv_gdn_state") continue;
+                    CHECK_EQ(g.d.dtype, (uint32_t)(half ? RAD_F16 : RAD_F32));
+                    g.d.dtype = RAD_F32;
+                    ++seen;
+                }
+                CHECK_EQ(seen, 1);
+                if (half) CHECK_EQ(graph_hash(b), baseline);
+                else baseline = graph_hash(b);
+            }
+        }
+    }
+}
+
 /* What the bf16 KV pin above is worth: a fingerprint that moves says nothing about which ops it
  * covered. The full-attention group must be bf16, and every layer that declares its cache store
  * must have both forms at that dtype -- the streamed store and the prologue that folds it in, which
