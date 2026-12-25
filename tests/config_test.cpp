@@ -711,6 +711,17 @@ const std::map<std::string, std::vector<std::string>>& legal_values() {
         { "--prefix-cache-mib", { "256" } }, { "--prefix-cache-ttl", { "60" } },
         { "--prefix-cache-ttl-stop", { "true", "--prefix-cache-save", "/c.pcs" } },
         { "--prefix-cache-save", { "/c.pcs" } },
+        { "--prefix-cache-shared", { "/dev/shm/rad", "--prefix-cache-shared-mib", "1024", "--prefix-cache-mib", "64" } },
+        { "--prefix-cache-shared-mib", { "1024", "--prefix-cache-shared", "/dev/shm/rad", "--prefix-cache-mib", "64" } },
+        { "--prefix-cache-shared-ckpt-pct", { "40" } },
+        { "--prefix-cache-shared-lineage", { "relaxed" } },
+        { "--prefix-cache-shared-min-tokens", { "2048" } },
+        { "--prefix-cache-shared-max-cost-pct", { "300" } },
+        { "--prefix-cache-shared-ttl", { "7200" } },
+        { "--prefix-cache-shared-fresh-ms", { "500" } },
+        { "--prefix-cache-shared-evict-sample", { "256" } },
+        { "--prefix-cache-shared-export-mib", { "128" } },
+        { "--prefix-cache-shared-save", { "/var/tmp/pins.save" } },
         { "--handoff-pool-mib", { "512" } }, { "--handoff-p2p-mib", { "512" } },
         { "--handoff-min-tokens", { "2048" } },
         { "--handoff-mixed-quant", {} },
@@ -831,6 +842,32 @@ const std::map<std::string, std::vector<std::string>>& legal_values() {
 /* Every option the table lists parses with a legal value (a switch with none) and is reported as
  * given on the command line. --draft-model is listed to be refused by name, and --help is not a
  * setting. */
+/* The shared prefix cache: a directory needs a size and a host tier to copy from, and the lineage
+ * rule takes its two names. */
+TEST(prefix_cache_shared_needs_a_size_and_the_host_tier) {
+    LogGuard lg;
+    Config c;
+    CHECK_EQ(parse({ "--prefix-cache-mib", "2048", "--prefix-cache-shared", "/dev/shm/rad",
+                     "--prefix-cache-shared-mib", "4096" }, &c), RAD_OK);
+    CHECK_EQ(c.prefix_cache_shared, std::string("/dev/shm/rad"));
+    CHECK_EQ(c.prefix_cache_shared_mib, (int64_t)4096);
+    CHECK_EQ(c.prefix_cache_shared_ckpt_pct, (int64_t)25);
+    CHECK(c.prefix_cache_shared_strict);
+    Config r;
+    CHECK_EQ(parse({ "--prefix-cache-mib", "2048", "--prefix-cache-shared", "/dev/shm/rad",
+                     "--prefix-cache-shared-mib", "4096", "--prefix-cache-shared-lineage", "relaxed", "--prefix-cache-shared-ckpt-pct",
+                     "60" }, &r), RAD_OK);
+    CHECK(!r.prefix_cache_shared_strict);
+    CHECK_EQ(r.prefix_cache_shared_ckpt_pct, (int64_t)60);
+    Config bad;
+    CHECK(parse({ "--prefix-cache-mib", "2048", "--prefix-cache-shared", "/dev/shm/rad" },
+                &bad) < 0);                                                             /* no size */
+    CHECK(parse({ "--prefix-cache-shared", "/dev/shm/rad", "--prefix-cache-shared-mib", "64",
+                  "--prefix-cache-mib", "0" }, &bad) < 0);                              /* no tier */
+    CHECK(parse({ "--prefix-cache-shared-ckpt-pct", "95" }, &bad) < 0);
+    CHECK(parse({ "--prefix-cache-shared-lineage", "loose" }, &bad) < 0);
+}
+
 TEST(every_listed_option_parses_and_is_reported_as_given) {
     LogGuard lg;
     /* --api-key-env resolves at parse time and fails closed on an unset name, so the inventory

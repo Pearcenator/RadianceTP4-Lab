@@ -42,6 +42,28 @@
 
 namespace rad {
 
+bool Engine::shared_prefix_key(const std::string& id, BlockHash* out) {
+    if (id.size() != 32 || id.find_first_not_of("0123456789abcdefABCDEF") != std::string::npos)
+        return false;
+    out->hi = std::strtoull(id.substr(0, 16).c_str(), nullptr, 16);
+    out->lo = std::strtoull(id.substr(16).c_str(), nullptr, 16);
+    return true;
+}
+
+std::vector<BlockHash> Engine::shared_prefix_chain(const std::vector<int32_t>& tokens) const {
+    std::vector<BlockHash> hs;
+    const int64_t bs = ranks_.empty() ? 0 : ranks_[0]->prefix.block_size();
+    const int64_t n = bs > 0 ? (int64_t)tokens.size() / bs : 0;
+    hs.reserve((size_t)std::max<int64_t>(n, 0));
+    BlockHash parent;
+    for (int64_t b = 0; b < n; ++b) {
+        parent = chain_block_hash(parent, tokens.data() + b * bs, (int32_t)bs, nullptr, 0, b * bs);
+        hs.push_back(parent);
+    }
+    return hs;
+}
+
+
 
 /* The template loader warns on its own about a missing or broken template; this only decides
  * whether the chat endpoint exists. The reply format is the architecture plugin's when it declares
@@ -447,6 +469,189 @@ int Engine::run_server() {
         }
         return rc;
     };
+    /* The shared prefix cache's listing and its sticky switch. The store is opened once, before
+     * the server answers, and takes its own lock: HTTP threads read it without the scheduler's,
+     * so a long listing does not hold a step. */
+    if (shared_prefix_.enabled()) {
+        d.shared_prefix_list = [this](int64_t limit, int64_t preview, bool incomplete,
+                                      server::Deps::SharedPrefixList* out) -> int {
+            if (!shared_prefix_.enabled()) return RAD_E_UNSUPPORTED;
+            const SharedPrefixStore::Info i = shared_prefix_.info();
+            out->path = shared_prefix_.path();
+            out->model = i.identity;
+            out->file_bytes = i.file_bytes; out->entry_bytes = i.entry_bytes;
+            out->ckpt_bytes = i.ckpt_bytes; out->block_tokens = i.block_tokens;
+            out->entry_slots = i.entry_slots; out->ckpt_slots = i.ckpt_slots;
+            out->entries = i.stats.entries; out->ckpts = i.stats.ckpts;
+            out->sticky_entries = i.stats.sticky_entries; out->sticky_ckpts = i.stats.sticky_ckpts;
+            out->ttl_s = (int64_t)(i.ttl_ns / 1000000000ull);
+            out->fresh_ms = (int64_t)(i.fresh_ns / 1000000ull);
+            out->evict_sample = i.evict_sample;
+            out->evictions = i.stats.evictions; out->ckpt_evictions = i.stats.ckpt_evictions;
+            SharedPrefixStore::ListOptions lo;
+            lo.limit = limit; lo.preview_tokens = preview; lo.incomplete = incomplete;
+            SharedPrefixStore::Listing L = shared_prefix_.list(lo);
+            out->n_prompts = L.n_prompts; out->n_incomplete = L.n_incomplete;
+            out->incomplete_entries = L.incomplete_entries;
+            for (const SharedPrefixStore::PinInfo& p : shared_prefix_.pins()) {
+                server::Deps::SharedPrefixList::Pin q;
+                q.id = p.id.str(); q.tokens = p.tokens; q.kept = p.kept;
+                q.kept_tokens = p.kept_tokens; q.resume_tokens = p.resume_tokens;
+                q.entries = p.entries; q.snapshots = p.snapshots; q.age_s = p.age_s;
+                out->pins.push_back(std::move(q));
+            }
+            out->save_path = cfg_.prefix_cache_shared_save;
+            out->prompts.reserve(L.prompts.size());
+            for (SharedPrefixStore::Prompt& p : L.prompts) {
+                server::Deps::SharedPrefixPrompt q;
+                q.id = p.id.str();
+                q.tokens = p.tokens; q.entries = p.entries; q.snapshots = p.snapshots;
+                q.resume_tokens = p.resume_tokens; q.shared_tokens = p.shared_tokens;
+                q.bytes = p.bytes; q.sticky_entries = p.sticky_entries;
+                q.complete = p.complete; q.sticky = p.sticky;
+                q.idle_s = p.idle_s; q.age_s = p.age_s;
+                q.head = std::move(p.head); q.tail = std::move(p.tail);
+                out->prompts.push_back(std::move(q));
+            }
+            return RAD_OK;
+        };
+        d.shared_prefix_sticky = [this](const std::string& id, const std::vector<int32_t>& tokens,
+                                        bool on, bool pending,
+                                        server::Deps::SharedPrefixSticky* out,
+                                        std::string* why) -> int {
+            if (!shared_prefix_.enabled()) return RAD_E_UNSUPPORTED;
+            SharedPrefixStore::PinSpec spec;
+            if (!id.empty()) {
+                if (!shared_prefix_key(id, &spec.key[0])) {
+                    if (why) *why = "a prompt id is 32 hex digits, as GET /admin/prefix-cache/shared lists them";
+                    return RAD_E_INVAL;
+                }
+                spec.n = 1;
+            } else {
+                /* The chain as an admission keys it, with nothing that salts it (media, an
+                 * adapter, a control vector): such chains are never in the file. The ends an
+                 * engine may stop the stored chain at: the text's last whole block, and the
+                 * snapshot positions at or before it. */
+                const int64_t bs = ranks_[0]->prefix.block_size();
+                const std::vector<BlockHash> hs = shared_prefix_chain(tokens);
+                const int64_t n = (int64_t)hs.size();
+                if (n < 1) {
+                    if (why) *why = "the prompt is shorter than one cache block";
+                    return RAD_E_STATE;
+                }
+                for (const int64_t step : { bs, (int64_t)geo_.checkpoint_interval, (int64_t)geo_.grid }) {
+                    if (step <= 0 || step % bs != 0) continue;
+                    const int64_t blocks = n * bs / step * step / bs;
+                    if (blocks < 1) continue;
+                    bool dup = false;
+                    for (int k = 0; k < spec.n; ++k) dup = dup || spec.tokens[k] == blocks * bs;
+                    if (dup) continue;
+                    spec.key[spec.n] = hs[(size_t)blocks - 1];
+                    spec.tokens[spec.n] = blocks * bs;
+                    ++spec.n;
+                }
+            }
+            SharedPrefixStore::StickyResult r;
+            switch (shared_prefix_.set_sticky(spec, on, pending, &r)) {
+                case SharedPrefixStore::Sticky::Done: break;
+                case SharedPrefixStore::Sticky::Pending: out->pending = true; break;
+                case SharedPrefixStore::Sticky::NotFound:
+                    if (why) *why = on ? "the shared prefix cache holds no such prompt"
+                                       : "no such prompt is pinned";
+                    return RAD_E_STATE;
+                case SharedPrefixStore::Sticky::Incomplete:
+                    if (why) *why = "the file no longer holds every block of that prompt, so "
+                                    "keeping it would keep nothing a request could hit";
+                    return RAD_E_STATE;
+                case SharedPrefixStore::Sticky::TooMany:
+                    if (why) *why = "sticky prompts would hold more than three quarters of the "
+                                    "shared prefix cache; unset one or make the file larger";
+                    return RAD_E_NOMEM;
+                case SharedPrefixStore::Sticky::Full:
+                    if (why) *why = "the file's pin table is full; unpin a prompt first";
+                    return RAD_E_NOMEM;
+            }
+            out->id = r.id.str();
+            out->tokens = r.tokens; out->entries = r.entries; out->snapshots = r.snapshots;
+            out->resume_tokens = r.resume_tokens;
+            out->sticky_entries = r.sticky_entries; out->sticky_ckpts = r.sticky_ckpts;
+            return RAD_OK;
+        };
+        d.shared_prefix_op = [this](const server::Deps::SharedPrefixOp& q,
+                                    server::Deps::SharedPrefixOpResult* out,
+                                    std::string* why) -> int {
+            if (!shared_prefix_.enabled()) return RAD_E_UNSUPPORTED;
+            const uint64_t t0 = rad_mono_ns();
+            if (q.op == "evict") {
+                BlockHash key;
+                if (!q.id.empty()) {
+                    if (!shared_prefix_key(q.id, &key)) {
+                        *why = "a prompt id is 32 hex digits, as GET /admin/prefix-cache/shared lists them";
+                        return RAD_E_INVAL;
+                    }
+                } else {
+                    const std::vector<BlockHash> hs = shared_prefix_chain(q.tokens);
+                    const int64_t last = hs.empty() ? -1
+                        : shared_prefix_.held_run(hs.data(), (int64_t)hs.size(), q.tokens.data());
+                    if (last < 0) { *why = "the shared prefix cache holds nothing of that prompt"; return RAD_E_STATE; }
+                    key = hs[(size_t)last];
+                }
+                switch (shared_prefix_.drop(key, &out->entries, &out->ckpts)) {
+                    case SharedPrefixStore::Drop::Done: return RAD_OK;
+                    case SharedPrefixStore::Drop::NotFound:
+                        *why = "the shared prefix cache holds no prompt of that id";
+                        return RAD_E_STATE;
+                    case SharedPrefixStore::Drop::Kept:
+                        *why = "that prompt is pinned; unpin it first "
+                               "(POST /admin/prefix-cache/shared/sticky with \"sticky\": false)";
+                        return RAD_E_INVAL;
+                    case SharedPrefixStore::Drop::HasChildren:
+                        *why = "other cached prompts continue from that point; evict them by "
+                               "their own ids";
+                        return RAD_E_INVAL;
+                }
+                return RAD_E_STATE;
+            }
+            if (q.op == "clear") {
+                out->entries = shared_prefix_.clear(q.flag);
+                return RAD_OK;
+            }
+            if (q.op == "policy") {
+                shared_prefix_.set_policy(q.ttl_s < 0 ? -1 : q.ttl_s * 1000000000ll,
+                                          q.fresh_ms < 0 ? -1 : q.fresh_ms * 1000000ll,
+                                          q.evict_sample);
+                const SharedPrefixStore::Info i = shared_prefix_.info();
+                out->entries = (int64_t)(i.ttl_ns / 1000000000ull);
+                out->ckpts = (int64_t)(i.fresh_ns / 1000000ull);
+                out->pins = i.evict_sample;
+                return RAD_OK;
+            }
+            if (q.op == "save" || q.op == "load") {
+                if (cfg_.prefix_cache_shared_save.empty()) {
+                    *why = "start the engine with --prefix-cache-shared-save FILE to name where "
+                           "the shared prefix cache is saved";
+                    return RAD_E_UNSUPPORTED;
+                }
+                SharedPrefixStore::SaveStats st;
+                const int rc = q.op == "save"
+                    ? shared_prefix_.save(cfg_.prefix_cache_shared_save, !q.flag, &st)
+                    : shared_prefix_.load(cfg_.prefix_cache_shared_save, &st);
+                out->entries = st.entries; out->ckpts = st.ckpts; out->pins = st.pins;
+                out->bytes = st.bytes; out->skipped = st.skipped;
+                out->path = cfg_.prefix_cache_shared_save;
+                out->seconds = (double)(rad_mono_ns() - t0) * 1e-9;
+                if (rc != RAD_OK) {
+                    *why = q.op == "save"
+                        ? std::string("could not write ") + cfg_.prefix_cache_shared_save + ": " + std::strerror(errno)
+                        : std::string(cfg_.prefix_cache_shared_save) + " is missing, cut short, or "
+                          "was saved for another model or KV layout";
+                    return RAD_E_IO;
+                }
+                return RAD_OK;
+            }
+            return RAD_E_INVAL;
+        };
+    }
     /* The control vector, when one was found. The admin endpoint flips the
      * default through this; nothing rebuilds a graph, so a toggle takes effect on the next request
      * and leaves the running ones alone. */

@@ -296,6 +296,24 @@ struct IPrefixCache {
      * (PrefixCache::Stats). */
     struct CkptCounts { int64_t retired = 0, lru = 0, refused = 0; };
     virtual CkptCounts ckpt_counts() const { return {}; }
+    /* The cache shared with other engines (--prefix-cache-shared): what this engine wrote to it
+     * and took from it. All zero where there is none. */
+    struct SharedCounts {
+        int64_t exported = 0, ckpt_exported = 0, export_differs = 0, export_refused = 0;
+        int64_t imports = 0, imported = 0, ckpt_imported = 0, lineage_rejects = 0, no_room = 0;
+        int64_t import_ns = 0, export_ns = 0;
+        int64_t cost_skips = 0, floor_tokens = 0, host_released = 0;
+        double  import_bytes_per_s = 0, prefill_tokens_per_s = 0;
+        /* entries, snapshots, their slots, evictions, bad reads, rebuilds, kept entries, kept
+         * snapshots */
+        int64_t file[9] = {};
+        int64_t restored = 0, restore_ns = 0;
+        double  restore_tokens_per_s = 0;
+        int64_t ckpt_refetched = 0;
+    };
+    virtual SharedCounts shared_counts() const { return {}; }
+    /* A step that only prefilled, for the shared cache's cost estimate. */
+    virtual void note_prefill(int64_t /*tokens*/, int64_t /*ns*/) {}
     /* Entries expired by --prefix-cache-ttl; not counted as evictions. */
     virtual int64_t expired() const { return 0; }
     virtual int64_t ckpt_expired() const { return 0; }
@@ -751,6 +769,25 @@ struct PCBinding final : IPrefixCache {
     CkptCounts ckpt_counts() const override {
         const auto& st = m->stats();
         return { st.ckpt_retired, st.ckpt_lru, st.ckpt_refused };
+    }
+    SharedCounts shared_counts() const override {
+        const auto& s = m->shared_stats();
+        return { s.exported, s.ckpt_exported, s.export_differs, s.export_refused, s.imports,
+                 s.imported, s.ckpt_imported, s.lineage_rejects, s.no_room, s.import_ns,
+                 s.export_ns, s.cost_skips, s.floor_tokens, s.host_released, s.import_bytes_per_s,
+                 s.prefill_tokens_per_s,
+                 { s.file_entries, s.file_ckpts, s.file_entry_slots, s.file_ckpt_slots,
+                   s.file_evictions, s.file_bad_reads, s.file_rebuilds, s.file_sticky_entries,
+                   s.file_sticky_ckpts },
+                 s.restored, s.restore_ns, s.restore_tokens_per_s, s.ckpt_refetched };
+    }
+    void note_prefill(int64_t tokens, int64_t ns) override { m->shared_note_prefill(tokens, ns); }
+    /* What the shared file holds of this prompt's chain past the cache's own hold comes into the
+     * host tier (PrefixCache::shared_import), keyed as restore_plan keys the chain. */
+    template <class Arena>
+    int64_t shared_import(const Request& r, uint64_t salt, Arena* ck_store) {
+        media_keys(r, &mm_, salt);
+        return m->shared_import(r.prompt, mm_, ck_store);
     }
     int64_t expired() const override { return m->stats().expired; }
     int64_t ckpt_expired() const override { return m->stats().ckpt_expired; }

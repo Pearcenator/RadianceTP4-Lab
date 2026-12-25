@@ -39,6 +39,7 @@ function(rad_add_tool name src)
 endfunction()
 
 rad_add_tool(rad-info     rad_info.cpp)
+rad_add_tool(rad-pshare   rad_pshare.cpp)
 
 # The tokeniser's independent reference encoder (tokref.h), which core/text's pre-tokeniser is
 # checked against. A library because tests/tokenizer_test uses it too; core/ does not link it.
@@ -113,7 +114,7 @@ endif()
 
 # rad-schemas matters most in an installed prefix: it needs only the four exports every kernel
 # plugin has, so it can debug an out-of-tree plugin the engine cannot load.
-install(TARGETS rad-info rad-convert rad-sidecar rad-kbench rad-tune rad-schemas rad-tokcheck rad-yaml
+install(TARGETS rad-info rad-pshare rad-convert rad-sidecar rad-kbench rad-tune rad-schemas rad-tokcheck rad-yaml
         RUNTIME DESTINATION ${CMAKE_INSTALL_BINDIR})
 
 # rad-chatparse: the reply parser's acceptance run against a checkpoint's real tokenizer and chat

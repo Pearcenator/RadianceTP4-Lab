@@ -910,6 +910,71 @@ const std::vector<ConfigOpt>& config_opts() {
                 "                                    layout match, then delete it. Nothing is written while\n"
                 "                                    serving. Needs --prefix-cache-mib",
                 &Config::prefix_cache_save, "off"),
+        opt_str("--prefix-cache-shared", "DIR",
+                "share the prefix cache with the other engines of this model\n"
+                "                                    on the machine: each copies what its host tier holds to\n"
+                "                                    one file in DIR (a tmpfs, /dev/shm), and takes from it\n"
+                "                                    what a prompt's cache hit lacks instead of prefilling it.\n"
+                "                                    The file is keyed by model, build and KV layout and\n"
+                "                                    stays when the engines stop. Needs --prefix-cache-mib\n"
+                "                                    and --prefix-cache-shared-mib",
+                &Config::prefix_cache_shared, "off"),
+        opt_int_z("--prefix-cache-shared-mib", "N",
+                "the shared file's size in MiB when this engine makes it; one\n"
+                "                                    that exists keeps its size. Its pages are reserved at\n"
+                "                                    once, in DIR's memory",
+                &Config::prefix_cache_shared_mib, 0, INT32_MAX, "0"),
+        opt_int("--prefix-cache-shared-ckpt-pct", "N",
+                "percent of the shared file kept for linear-state snapshots\n"
+                "                                    on a model that has them, 1 to 90 (default 25)",
+                &Config::prefix_cache_shared_ckpt_pct, 1, 90),
+        opt_bool("--prefix-cache-shared-lineage", "MODE",
+                "strict (default): a snapshot is taken from the shared file\n"
+                "                                    only with the exact KV bytes it was computed over;\n"
+                "                                    relaxed: with any engine's KV for the same tokens, which\n"
+                "                                    differs at rounding level",
+                &Config::prefix_cache_shared_strict, "strict", "relaxed"),
+        opt_int_z("--prefix-cache-shared-min-tokens", "N",
+                "fewest tokens worth taking from the shared file, or offering\n"
+                "                                    to it. 0 (default) decides from timings taken while\n"
+                "                                    serving: the file's read rate against this engine's\n"
+                "                                    prefill rate, so a slow model shares short prompts and a\n"
+                "                                    fast one with large KV may share none",
+                &Config::prefix_cache_shared_min_tokens, 0, INT32_MAX, "0"),
+        opt_int("--prefix-cache-shared-max-cost-pct", "N",
+                "with --prefix-cache-shared-min-tokens 0: import when the\n"
+                "                                    read is predicted to take at most N percent of the\n"
+                "                                    prefill it saves (default 100). Above 100 trades latency\n"
+                "                                    for an idle card",
+                &Config::prefix_cache_shared_max_cost_pct, 1, 100000),
+        opt_int_z("--prefix-cache-shared-ttl", "SECONDS",
+                "the shared file's entries and snapshots expire this long\n"
+                "                                    after their last use, 0 never. This and the two below\n"
+                "                                    are written to the file by the engine that makes it and\n"
+                "                                    followed by every engine that joins; rad-pshare policy\n"
+                "                                    changes them while engines run",
+                &Config::prefix_cache_shared_ttl, 0, INT32_MAX, "--prefix-cache-ttl"),
+        opt_int_z("--prefix-cache-shared-fresh-ms", "N",
+                "an entry used in the last N ms is not given up to make room\n"
+                "                                    (default 2000), so a prompt larger than the file does not\n"
+                "                                    replace its own start",
+                &Config::prefix_cache_shared_fresh_ms, 0, INT32_MAX, "2000"),
+        opt_int("--prefix-cache-shared-evict-sample", "N",
+                "slots weighed for the one to give up when the file is full,\n"
+                "                                    1 to 4096 (default 64); the least recently used of them\n"
+                "                                    goes",
+                &Config::prefix_cache_shared_evict_sample, 1, 4096),
+        opt_int("--prefix-cache-shared-export-mib", "N",
+                "MiB this engine copies to the shared file a scheduler tick\n"
+                "                                    (default 32): more publishes a long prompt sooner and\n"
+                "                                    holds the step thread longer",
+                &Config::prefix_cache_shared_export_mib, 1, 65536),
+        opt_str("--prefix-cache-shared-save", "FILE",
+                "keep the shared cache's pinned (sticky) prompts in FILE: saved\n"
+                "                                    when they change, put back when the shared file is\n"
+                "                                    made anew, as after a boot. The same FILE on every\n"
+                "                                    engine sharing the cache",
+                &Config::prefix_cache_shared_save, "off"),
         opt_str("--prefill-model", "NAME",
                 "disaggregated prefill: prompts of this model are computed by\n"
                 "                                    the model NAME (the same container on other cards) and\n"
@@ -1997,6 +2062,16 @@ int config_parse(int argc, char** argv, Config* c, bool dry_run) {
     if (c->prefix_cache_ttl_stop && c->prefix_cache_ttl <= 0) {
         RAD_ERR("--prefix-cache-ttl-stop needs a --prefix-cache-ttl above 0: with 0 the cache "
                 "never expires, so there is no last conversation to unload at");
+        return RAD_E_INVAL;
+    }
+    if (!c->prefix_cache_shared.empty() && c->prefix_cache_shared_mib <= 0) {
+        RAD_ERR("--prefix-cache-shared needs --prefix-cache-shared-mib, the size of the file the "
+                "engines share");
+        return RAD_E_INVAL;
+    }
+    if (!c->prefix_cache_shared.empty() && c->prefix_cache_mib <= 0) {
+        RAD_ERR("--prefix-cache-shared needs --prefix-cache-mib: what comes out of the shared "
+                "file lands in the host tier, and what goes into it comes from there");
         return RAD_E_INVAL;
     }
     if (c->prefix_cache_ttl_stop && c->prefix_cache_save.empty()) {

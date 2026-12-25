@@ -103,6 +103,66 @@ struct Deps {
     std::function<int(const std::string& path, PrefixCacheSaveResult* out, std::string* why)>
         save_prefix_cache;
 
+    /* The prefix cache this engine shares with the model's others (--prefix-cache-shared), read
+     * back as prompts, and the switch that keeps one (GET /admin/prefix-cache/shared, POST
+     * /admin/prefix-cache/shared/sticky). Null members: this engine shares no cache. Both take
+     * the file's own lock and never the scheduler's. */
+    struct SharedPrefixPrompt {
+        std::string id;                 /* the key of the chain's last block, in hex */
+        int64_t tokens = 0, entries = 0, snapshots = 0, resume_tokens = 0, shared_tokens = 0;
+        int64_t bytes = 0, sticky_entries = 0;
+        bool    complete = false, sticky = false;
+        double  idle_s = 0, age_s = 0;
+        std::vector<int32_t> head, tail;
+    };
+    struct SharedPrefixList {
+        std::string path, model;
+        int64_t file_bytes = 0, entry_bytes = 0, ckpt_bytes = 0, block_tokens = 0;
+        int64_t entry_slots = 0, ckpt_slots = 0, entries = 0, ckpts = 0;
+        int64_t sticky_entries = 0, sticky_ckpts = 0;
+        int64_t ttl_s = 0, fresh_ms = 0, evict_sample = 0;
+        int64_t evictions = 0, ckpt_evictions = 0;
+        int64_t n_prompts = 0, n_incomplete = 0, incomplete_entries = 0;
+        std::vector<SharedPrefixPrompt> prompts;
+        struct Pin {
+            std::string id;
+            int64_t tokens = 0, kept_tokens = 0, resume_tokens = 0, entries = 0, snapshots = 0;
+            bool    kept = false;
+            double  age_s = 0;
+        };
+        std::vector<Pin> pins;
+        std::string save_path;          /* --prefix-cache-shared-save, or empty */
+    };
+    std::function<int(int64_t limit, int64_t preview_tokens, bool incomplete,
+                      SharedPrefixList* out)> shared_prefix_list;
+    struct SharedPrefixSticky {
+        std::string id;
+        int64_t tokens = 0, entries = 0, snapshots = 0, resume_tokens = 0;
+        int64_t sticky_entries = 0, sticky_ckpts = 0;
+        bool    pending = false;        /* pinned, and kept once an engine stores it */
+    };
+    /* By `id`, or when it is empty by the prompt's `tokens`. With `pending`, a prompt the file
+     * does not hold is pinned all the same. RAD_OK; RAD_E_INVAL for an id that is not one;
+     * RAD_E_STATE with `why` when nothing is held under it or the chain is not whole (and
+     * pending was not asked for); RAD_E_NOMEM when too much of the file is kept already. */
+    std::function<int(const std::string& id, const std::vector<int32_t>& tokens, bool on,
+                      bool pending, SharedPrefixSticky* out, std::string* why)> shared_prefix_sticky;
+    /* The file's other switches (POST /admin/prefix-cache/shared/{evict,clear,policy,save,load}). */
+    struct SharedPrefixOp {
+        std::string op;                 /* evict | clear | policy | save | load */
+        std::string id;                 /* evict */
+        std::vector<int32_t> tokens;    /* evict, when id is empty */
+        bool    flag = false;           /* clear: the pins too; save: everything, not just kept */
+        int64_t ttl_s = -1, fresh_ms = -1, evict_sample = -1;   /* policy; negative keeps */
+    };
+    struct SharedPrefixOpResult {
+        int64_t entries = 0, ckpts = 0, pins = 0, bytes = 0, skipped = 0;
+        std::string path;
+        double  seconds = 0;
+    };
+    std::function<int(const SharedPrefixOp& op, SharedPrefixOpResult* out, std::string* why)>
+        shared_prefix_op;
+
     /* The control vector (core/cvec.h), as the server sees it: whether the engine found one for
      * this container, the runtime default for requests that name no choice, and the switch the
      * admin endpoint flips. Absent (the function members null) means the feature does not exist on
@@ -575,6 +635,9 @@ private:
     HttpResponse handle_reset_prefix_cache(const HttpRequest& req);
     HttpResponse handle_max_in_flight(const HttpRequest& req);
     HttpResponse handle_prefix_cache_save(const HttpRequest& req);
+    HttpResponse handle_prefix_cache_shared(const HttpRequest& req);
+    HttpResponse handle_prefix_cache_sticky(const HttpRequest& req);
+    HttpResponse handle_prefix_cache_shared_op(const HttpRequest& req, const char* op);
 
     /* ------------------------------------------------------------------ dashboard.cpp */
     HttpResponse handle_dashboard(const HttpRequest& req);

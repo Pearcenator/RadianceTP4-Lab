@@ -259,6 +259,11 @@ void Server::register_routes() {
     router_.post_guarded("/reset_prefix_cache",      [this](const HttpRequest& q) { return handle_reset_prefix_cache(q); });
     router_.post_guarded("/admin/max-in-flight",     [this](const HttpRequest& q) { return handle_max_in_flight(q); });
     router_.post_guarded("/admin/prefix-cache/save", [this](const HttpRequest& q) { return handle_prefix_cache_save(q); });
+    router_.get_guarded ("/admin/prefix-cache/shared", [this](const HttpRequest& q) { return handle_prefix_cache_shared(q); });
+    router_.post_guarded("/admin/prefix-cache/shared/sticky", [this](const HttpRequest& q) { return handle_prefix_cache_sticky(q); });
+    for (const char* op : { "evict", "clear", "policy", "save", "load" })
+        router_.post_guarded(std::string("/admin/prefix-cache/shared/") + op,
+                             [this, op](const HttpRequest& q) { return handle_prefix_cache_shared_op(q, op); });
 
     /* The dashboard, also at `/`, since that is what a person with the host and port types. */
     router_.get ("/",                    [this](const HttpRequest& q) { return handle_dashboard(q); });

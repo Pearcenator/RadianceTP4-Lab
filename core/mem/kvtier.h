@@ -352,6 +352,15 @@ private:
          * records: one block in (interval / block_size) is a checkpoint position. */
         int32_t  ck_slot = -1;
         int64_t  ck_pos = 0;
+        /* ---- the shared cache (core/mem/prefix_shared.h) ----
+         * The host copy's checksum and the lineage of the chain down to it, 0 while not known;
+         * `sh_done` once the shared file was offered the copy or the copy came from it. They
+         * describe the bytes in `host_slot` and go when it does (free_host). */
+        uint64_t sh_sum = 0, sh_lin = 0;
+        /* The host copy was given back because the shared file holds these bytes and VRAM still
+         * does too (PrefixCache::sh_release_locked): no new copy is made, and sh_lin stays. */
+        bool     sh_released = false;
+        bool     sh_done = false;
         HostLru::iterator it;
     };
 
