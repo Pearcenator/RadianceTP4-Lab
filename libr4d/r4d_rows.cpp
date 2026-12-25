@@ -2253,9 +2253,17 @@ static const RadConstraint cGemmNtQQuantFp8I8[] = {
     C_LE("M", 64), C_DIV("K", R4D_I8_GROUP), C_DIV("N", 32), C_EQ("group", R4D_I8_GROUP),
     C_EQ("out_group", 32), C_IN("dtype", "i8a8h"),
 };
+static const RadConstraint cGemmNtQQuantFp8Iq8r[] = {
+    C_LE("M", 64), C_DIV("K", R4D_I8_GROUP_WIDE), C_DIV("N", 32), C_EQ("group", R4D_I8_GROUP_WIDE),
+    C_EQ("out_group", 32), C_IN("dtype", "i8a8h"),
+};
 static const RadConstraint cGemmNtQRelu2HadI8g[] = {
     C_LE("M", 64), C_DIV("K", R4D_I8_GROUP), C_DIV("N", R4D_I8_GROUP), C_EQ("group", R4D_I8_GROUP),
     C_IN("dtype", "i8a8h"),
+};
+static const RadConstraint cGemmNtQRelu2HadIq8r[] = {
+    C_LE("M", 64), C_DIV("K", R4D_I8_GROUP_WIDE), C_DIV("N", R4D_I8_GROUP_WIDE),
+    C_EQ("group", R4D_I8_GROUP_WIDE), C_IN("dtype", "i8a8h"),
 };
 static const RadConstraint cGemmNtIqrTiled[] = {
     C_DIV("K", 256), C_DIV("N", R4D_I8_GROUP), C_EQ("group", R4D_I8_GROUP),
@@ -5638,11 +5646,23 @@ ROW_DEV_NOTUNE("gemm_i8a8_quant_fp8", "gemm_nt_q_quant_fp8", "gemm",
     "i8 A with f32 scale per (row, 128 K), fragment-order i8 W with bf16 scale per (row, 128 K), E4M3 codes and f32 scales out (plus optional bf16 y); byte-identical to K-parallel gemm_i8a8 + quant_act_fp8",
     R4D_PRIO_ONLY, cGemmNtQQuantFp8I8, r4d_rad_gemm_i8a8_quant_fp8, nullptr, r4d_rad_layout_i8_block, r4d_rad_relayout_i8_block, nullptr, r4d_rad_unrelayout_i8_block),
 
+ROW_DEV_NOTUNE("gemm_iq8r_quant_fp8", "gemm_nt_q_quant_fp8", "gemm",
+    "gemm_i8a8_quant_fp8 at IQ8R's group 256: one scale per 256 of K on both sides with fused per-32 E4M3 activation quantisation",
+    "M <= 64; K a multiple of 256; N a multiple of 32; group 256; out_group 32; dtype i8a8h",
+    "i8 A with f32 scale per (row, 256 K), fragment-order rotated i8 W with bf16 scale per (row, 256 K), E4M3 codes and f32 scales out (plus optional bf16 y); byte-identical to K-parallel gemm_iq8r + quant_act_fp8",
+    R4D_PRIO_ONLY, cGemmNtQQuantFp8Iq8r, r4d_rad_gemm_i8a8_quant_fp8, nullptr, r4d_rad_layout_i8_block, r4d_rad_relayout_i8_block, nullptr, r4d_rad_unrelayout_i8_block),
+
 ROW_DEV_NOTUNE("gemm_i8a8_relu2_had_i8g", "gemm_nt_q_relu2_had_i8g", "gemm",
     "K-parallel int8 GEMM with fused clamped relu^2 + FWHT-128 + int8 group-128 quantisation: a block per 16-column tile stages bf16(relu2_clamped(bf16(x))) to scratch and the 8th block of each 128-column group rotates and quantises into (q, scale)",
     "M <= 64; K a multiple of 128; N a multiple of 128; group 128; dtype i8a8h",
     "i8 A with f32 scale per (row, 128 K), fragment-order i8 W with bf16 scale per (row, 128 K), rotated int8 codes and f32 scales out (plus optional bf16 y); byte-identical to K-parallel gemm_i8a8 + relu2_clamped_had_quant_i8g",
     R4D_PRIO_ONLY, cGemmNtQRelu2HadI8g, r4d_rad_gemm_i8a8_relu2_had_i8g, r4d_rad_gemm_i8a8_relu2_had_i8g_scratch, r4d_rad_layout_i8_block, r4d_rad_relayout_i8_block, nullptr, r4d_rad_unrelayout_i8_block),
+
+ROW_DEV_NOTUNE("gemm_iq8r_relu2_had_i8g", "gemm_nt_q_relu2_had_i8g", "gemm",
+    "gemm_i8a8_relu2_had_i8g at IQ8R's group 256: a block per 16-column tile stages bf16(relu2_clamped(bf16(x))) to scratch and the 16th block of each 256-column group rotates each 128-wide half and quantises under one shared scale into (q, scale)",
+    "M <= 64; K a multiple of 256; N a multiple of 256; group 256; dtype i8a8h",
+    "i8 A with f32 scale per (row, 256 K), fragment-order rotated i8 W with bf16 scale per (row, 256 K), rotated int8 codes and f32 scales per (row, 256) out (plus optional bf16 y); byte-identical to K-parallel gemm_iq8r + relu2_clamped_had_quant_iq8r",
+    R4D_PRIO_ONLY, cGemmNtQRelu2HadIq8r, r4d_rad_gemm_i8a8_relu2_had_i8g, r4d_rad_gemm_i8a8_relu2_had_i8g_scratch, r4d_rad_layout_i8_block, r4d_rad_relayout_i8_block, nullptr, r4d_rad_unrelayout_i8_block),
 
 ROW_DEV_NOTUNE("gemm_i8a8_tiled", "gemm_nt_q", "gemm",
     "the int8 prefill GEMM: a 128x128 tile with the iu8 WMMA and the weight's scale per row, eight a lane a tile in the fold",
@@ -7258,7 +7278,8 @@ extern "C" int rad_kernel_chain(int i) {
                 "add_rmsnorm_bf16",
                 "dflash_conv_had_quant_i8g_bf16", "dflash_conv_add_rmsnorm_bf16",
         /* several int8 linears in one K-parallel launch (gemm_nt_q_multi) */
-        "gemm_i8a8_multi_m16", "gemm_i8a8_gated", "gemm_i8a8_quant_fp8", "gemm_i8a8_relu2_had_i8g",
+        "gemm_i8a8_multi_m16", "gemm_i8a8_gated", "gemm_i8a8_quant_fp8", "gemm_iq8r_quant_fp8",
+        "gemm_i8a8_relu2_had_i8g", "gemm_iq8r_relu2_had_i8g",
         /* IQ8R's decode chain: the narrow GEMM, the activation quantiser and the fused norm,
          * gated and gate producers. Of their 128-group twins the gated and gate producers are
          * in (below, beside the trellis GEMMs they feed); the other two stay out: a quantiser

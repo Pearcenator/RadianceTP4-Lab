@@ -941,9 +941,9 @@ extern "C" int r4d_rad_ar_wres_write_read_had_quant_i8g_4rank(const RadArgs* a, 
     if (rows_w < 1) return RAD_E_SHAPE;
     static const int kNbCapOv = [] {
         const char* e = std::getenv("RADIANCE_AR4_NB_CAP_OV");
-        if (!e || !*e) return 4;
+        if (!e || !*e) return 8;
         const int v = std::atoi(e);
-        return (v >= 1 && v <= 32) ? v : 4;
+        return (v >= 1 && v <= 32) ? v : 8;
     }();
     const int nb_cap_ov = (overlap && M > 64) ? kNbCapOv : 0;
     for (long r0 = 0; r0 < M; r0 += rows_w) {

@@ -190,11 +190,13 @@ struct NemoChonkRelu2Mlp {
         act.relu2_round = false;
         RAD_ARCH_TRY(act.declare(b, g, hup, ff, n_ff, "relu2", 0, down_needs_x, false, clamp));
         if (!down_needs_x && up.i8 && up.i8_rot && !up.iqr && !up.op_q &&
-            up.w_dtype == RAD_I8 && up.ws_dtype == RAD_BF16 &&
-            up.w_group == RAD_SCALE_GROUP && std::strcmp(up.qdt_name, "i8a8h") == 0 &&
-            in.q8_fed && in.q8_rot && ff.q8_fed && ff.q8_rot &&
-            ff.cg() == RAD_SCALE_GROUP && (n_ff % RAD_SCALE_GROUP) == 0 &&
-            (g.n_embd % RAD_SCALE_GROUP) == 0 &&
+            up.w_dtype == RAD_I8 &&
+            (up.ws_dtype == RAD_BF16 || up.ws_dtype == RAD_U8) &&
+            (up.w_group == RAD_SCALE_GROUP || up.w_group == RAD_I8_GROUP_WIDE) &&
+            std::strcmp(up.qdt_name, "i8a8h") == 0 &&
+            in.q8_fed && in.q8_rot && in.cg() == up.w_group &&
+            ff.q8_fed && ff.q8_rot && ff.cg() == up.w_group &&
+            (n_ff % up.w_group) == 0 && (g.n_embd % up.w_group) == 0 &&
             rad_op_declared(b, "gemm_nt_q_relu2_had_i8g")) {
             const int64_t hi = std::min<int64_t>(g.max_tok, 64);
             if (hi >= 1) {
@@ -202,7 +204,7 @@ struct NemoChonkRelu2Mlp {
                                         RAD_PARAMS(RAD_RANGE("M", 1, hi),
                                                    RAD_INT("N", n_ff),
                                                    RAD_INT("K", g.n_embd),
-                                                   RAD_INT("group", RAD_SCALE_GROUP),
+                                                   RAD_INT("group", up.w_group),
                                                    RAD_F64("limit", clamp),
                                                    RAD_INT("round", act.relu2_round ? 1 : 0),
                                                    RAD_STR("dtype", "i8a8h")),
@@ -345,6 +347,7 @@ struct NemoChonkMoe {
         ActQ    in{};          /* [max_tok, embd]   ffn_norm's output; caller's */
         rad_buf out = 0;       /* [max_tok, embd]   the routed update (+ shared); caller's */
         rad_buf sout = 0;      /* [max_tok, embd]   the shared expert's output */
+        rad_buf fc2_part = 0;  /* [max_tok, embd/world] row-sharded fc2 slice when col-shard N/A */
         rad_buf sup = 0;       /* [max_tok, shared_ff] */
         ActQ    sff{};         /* [max_tok, shared_ff] */
         /* routed_expert_down_proj's output with its MXFP8 pair (32/ue8m0); then MoeQ's gather,
@@ -372,11 +375,12 @@ struct NemoChonkMoe {
     int64_t           ar_ln_rows = 0;
     NemoChonkRelu2Mlp shared{};
     MoeQ              moe{};
-    rad_op            op_add = 0, op_shared_ar = 0, op_trunk_ar = 0;
+    rad_op            op_add = 0, op_add_slice = 0, op_shared_ar = 0, op_trunk_ar = 0;
+    int64_t           fc2_row_n_ = 0, fc2_row_off_ = 0;
     bool              needs_reduce_ = false;
     bool              fc2_write_x_ = true;
 
-    bool combined_out() const { return op_add != 0; }
+    bool combined_out() const { return op_add != 0 || op_add_slice != 0; }
     bool needs_reduce() const { return needs_reduce_; }
     /* True when routed compute and shared expert have no collectives of their own, while the
      * latent reduction runs as a standalone op (op_ar_gather_ln / op_ar_ln) that can execute on
@@ -654,6 +658,16 @@ struct NemoChonkMoe {
                                     : (int64_t)RAD_SCALE_GROUP;
         RAD_ARCH_TRY(w->ln.declare_pair(b, nm, g, "mistrallarge5_moe.latent_norm", s.latent, 0,
                                         ln_i8, ln_g8, "rmsnorm_had_quant_i8g"));
+        w->fc2_part = 0;
+        const bool can_fc2_row = mistrallarge5_shard_mlp(g, s.shared_ff) &&
+                                 !mistrallarge5_shard_fc2(g, s, w->ln) &&
+                                 g.world > 1 && (s.embd % g.world) == 0 &&
+                                 ((s.embd / g.world) % RAD_SCALE_GROUP) == 0;
+        if (can_fc2_row) {
+            w->fc2_part = decl_b(b, nm.f("mistrallarge5_moe.fc2_part"), RAD_BF16,
+                                 { T, s.embd / g.world });
+            if (!w->fc2_part) return RAD_E_INVAL;
+        }
         /* Activations for the routed experts: per-32 E4M3 under E8M0 scales for MXFP4 experts, or
          * rotated int8 at group 128 for IQR trellis / rotated int8 experts. */
         auto decl_exp_act = [&](ActQ& a, const char* name, int64_t width, int64_t rows) {
@@ -754,11 +768,13 @@ struct NemoChonkMoe {
         op_fc1_qfp8 = 0;
         fc1_qfp8_rows = 0;
         if (!g.w_bf16 && fc1.i8 && fc1.i8_rot && !fc1.iqr && !fc1.op_q &&
-            fc1.w_dtype == RAD_I8 && fc1.ws_dtype == RAD_BF16 &&
-            fc1.w_group == RAD_SCALE_GROUP && std::strcmp(fc1.qdt_name, "i8a8h") == 0 &&
-            w.shortcut.q8_fed && w.shortcut.q8_rot &&
+            fc1.w_dtype == RAD_I8 &&
+            (fc1.ws_dtype == RAD_BF16 || fc1.ws_dtype == RAD_U8) &&
+            (fc1.w_group == RAD_SCALE_GROUP || fc1.w_group == RAD_I8_GROUP_WIDE) &&
+            std::strcmp(fc1.qdt_name, "i8a8h") == 0 &&
+            w.shortcut.q8_fed && w.shortcut.q8_rot && w.shortcut.cg() == fc1.w_group &&
             w.lat.group == RAD_MX_GROUP && w.lat.ue8m0 && !w.lat.q8_fed &&
-            (s.latent % RAD_MX_GROUP) == 0 && (s.embd % RAD_SCALE_GROUP) == 0 &&
+            (s.latent % RAD_MX_GROUP) == 0 && (s.embd % fc1.w_group) == 0 &&
             rad_op_declared(b, "gemm_nt_q_quant_fp8")) {
             const int64_t hi = std::min<int64_t>(g.max_tok, 64);
             if (hi >= 1) {
@@ -766,7 +782,7 @@ struct NemoChonkMoe {
                                     RAD_PARAMS(RAD_RANGE("M", 1, hi),
                                                RAD_INT("N", s.latent),
                                                RAD_INT("K", s.embd),
-                                               RAD_INT("group", RAD_SCALE_GROUP),
+                                               RAD_INT("group", fc1.w_group),
                                                RAD_INT("out_group", RAD_MX_GROUP),
                                                RAD_INT("ue8m0", 1),
                                                RAD_STR("dtype", "i8a8h")),
@@ -893,6 +909,42 @@ struct NemoChonkMoe {
         }
         const bool sh_sh = mistrallarge5_shard_mlp(g, s.shared_ff);
         const bool sh_fc2 = sh_sh && !fc2_needs_x && mistrallarge5_shard_fc2(g, s, w.ln);
+        /* When column-sharding fc2 cannot split `s.latent` on a quantisation group (e.g. Nano TP4
+         * latent=768 -> 192), row-shard fc2 across ranks instead: each rank computes its
+         * [T, embd/world] slice with full K = latent and adds it into columns
+         * [rank * embd/world, (rank+1) * embd/world) of the shared TP partial in `w.out`.
+         * The single subsequent all-reduce sums `shared_partial + slice_r(fc2) == shared + fc2`,
+         * eliminating standalone `op_shared_ar` and unlocking `dual_lane` with zero re-quant. */
+        const bool sh_fc2_row = sh_sh && !sh_fc2 && w.fc2_part != 0 && g.world > 1 &&
+                                (s.embd % g.world) == 0 &&
+                                ((s.embd / g.world) % RAD_SCALE_GROUP) == 0;
+        op_add = op_add_slice = op_shared_ar = op_trunk_ar = 0;
+        fc2_row_n_ = fc2_row_off_ = 0;
+        needs_reduce_ = false;
+        if (sh_fc2_row) {
+            fc2_row_n_ = s.embd / g.world;
+            fc2_row_off_ = (int64_t)g.rank * fc2_row_n_;
+            RAD_ARCH_TRY(shared.declare(b, nm, g, l, sh_up, sh_dn,
+                                        nm.ckpt("%s.shared_experts.w1.weight", pre),
+                                        nm.ckpt("%s.shared_experts.w2.weight", pre), s.shared_ff,
+                                        s.clamp, w.in, w.sup, w.sff, w.out, sh_sh));
+            RAD_ARCH_TRY(fc2.declare(b, nm, g, lat_out, fc2_row_n_, s.latent, RAD_SHARD_ROW, grp,
+                                     { fc2_src }, w.ln, w.fc2_part));
+            op_add_slice = rw(b, RAD_OP(b, "add",
+                                        RAD_PARAMS(RAD_RANGE("M", 1, g.max_tok),
+                                                   RAD_INT("n", fc2_row_n_),
+                                                   RAD_STR("dtype", "bf16")),
+                                        RAD_NOWEIGHTS),
+                              { w.out, w.fc2_part }, { w.out });
+            if (!op_add_slice) return RAD_E_INVAL;
+            if (cfg.own_reduce) {
+                op_trunk_ar = decl_all_reduce(b, g, w.out);
+                if (!op_trunk_ar) return RAD_E_INVAL;
+            } else {
+                needs_reduce_ = true;
+            }
+            return RAD_OK;
+        }
         if (sh_fc2) {
             const int64_t lk = s.latent / g.world;
             fc2.a_full_k = s.latent;
@@ -910,8 +962,6 @@ struct NemoChonkMoe {
                                     nm.ckpt("%s.shared_experts.w1.weight", pre),
                                     nm.ckpt("%s.shared_experts.w2.weight", pre), s.shared_ff,
                                     s.clamp, w.in, w.sup, w.sff, w.sout, sh_sh));
-        op_add = op_shared_ar = op_trunk_ar = 0;
-        needs_reduce_ = false;
         if (sh_fc2 && sh_sh) {
             if (cfg.own_reduce || cfg.combine_before_reduce) {
                 /* Both branch outputs are TP partials: combine locally before the reduction. */
@@ -1001,6 +1051,14 @@ struct NemoChonkMoe {
     }
 
     void step_routed_finish(RadCtx* c, int64_t T) const {
+        if (op_add_slice) {
+            fc2.step(c, w.ln, w.fc2_part, T);
+            RAD_ISSUE_N(c, op_add_slice, T,
+                        bcol(w.out, fc2_row_off_, fc2_row_n_, T),
+                        brows(w.fc2_part, T),
+                        bcol(w.out, fc2_row_off_, fc2_row_n_, T));
+            return;
+        }
         fc2.step(c, w.ln, w.out, T);
     }
 
@@ -1018,8 +1076,13 @@ struct NemoChonkMoe {
     }
     void step_finish_rows(RadCtx* c, int64_t T) const {
         step_routed_ar_norm(c, T);
-        step_routed_finish(c, T);
-        step_shared(c, T);
+        if (op_add_slice) {
+            step_shared(c, T);
+            step_routed_finish(c, T);
+        } else {
+            step_routed_finish(c, T);
+            step_shared(c, T);
+        }
         if (op_shared_ar) RAD_ISSUE_N(c, op_shared_ar, T * s.embd, brows(w.sout, T), RAD_NONE);
         if (op_add)
             RAD_ISSUE_N(c, op_add, T, brow_slice(w.out, 0, T, s.embd),
@@ -1030,8 +1093,13 @@ private:
     void step_impl(RadCtx* c, const RadBatch* batch, int64_t T) const {
         step_routed_compute(c, batch, T);
         step_routed_ar_norm(c, T);
-        step_routed_finish(c, T);
-        step_shared(c, T);
+        if (op_add_slice) {
+            step_shared(c, T);
+            step_routed_finish(c, T);
+        } else {
+            step_routed_finish(c, T);
+            step_shared(c, T);
+        }
         if (op_shared_ar) RAD_ISSUE_N(c, op_shared_ar, T * s.embd, brows(w.sout, T), RAD_NONE);
         if (op_add)
             RAD_ISSUE_N(c, op_add, T, brow_slice(w.out, 0, T, s.embd),
