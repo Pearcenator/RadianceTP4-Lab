@@ -104,11 +104,17 @@ struct GatedMlp {
          * are fed (the shared expert behind the latent linear, Lin::feed) declares no quantiser, so
          * the fold reads the producer's pair; the others quantise their input in front of it. */
         const ActQ in_fold = gate_up.with_codes(in);
-        if (gfuse && !act.want_x && gated_fold_iqr_ok(gate_up, in_fold, ff, in_fold.q8_fed) &&
-            rad_op_declared(b, "gemm_nt_q_gated"))
-            op_gated = decl_gated_fold_iqr(b, g.max_tok, gate_up.N, gate_up.K, gate_up.w,
-                                           gate_up.ws, { in_fold.q8, in_fold.s8 },
-                                           { ff.q8, ff.s8 }, &gated_rows);
+        if (gfuse && !act.want_x && rad_op_declared(b, "gemm_nt_q_gated")) {
+            if (gated_fold_iqr_ok(gate_up, in_fold, ff, in_fold.q8_fed))
+                op_gated = decl_gated_fold_iqr(b, g.max_tok, gate_up.N, gate_up.K, gate_up.w,
+                                               gate_up.ws, { in_fold.q8, in_fold.s8 },
+                                               { ff.q8, ff.s8 }, &gated_rows);
+            else if (gate_up.g8 == RAD_SCALE_GROUP &&
+                     gated_fold_i8_ok(gate_up, in_fold, ff, in_fold.q8_fed))
+                op_gated = decl_gated_fold_i8(b, g.max_tok, gate_up.N, gate_up.K, gate_up.w,
+                                              gate_up.ws, { in_fold.q8, in_fold.s8 },
+                                              { ff.q8, ff.s8 }, &gated_rows);
+        }
         down.fed_codes = gfuse ? &ff : nullptr;
         RAD_ARCH_TRY(down.declare(b, nm, g, dn_name, s.n_embd, ff_w, RAD_SHARD_COL, grp,
                                   { nm.ckpt("%s.down_proj.weight", mp) }, ff, y));
@@ -560,9 +566,21 @@ struct Ffn {
             lat_in.step(c, act(xf), w.lat.x, T);
             t_routed_in.step(c, brows(w.lat.x, T), T);
             if (shared_side) {
-                /* The shared arm behind the router's and the routed GEMMs' launches. */
-                moe.step(c, batch);
-                shared.step(c, xf, w.sout, T);
+                /* The shared arm runs inside MoeQ's pass behind the routed gate_up so the
+                 * recorded pass overlaps it with the routed GEMM on lane 0 (Ctx::haz_mark). */
+                struct SideArg {
+                    const GatedMlp* m;
+                    rad_buf x, y;
+                    int64_t T;
+                } sa{ &shared, xf, w.sout, T };
+                MoeQ::Beside beside{
+                    [](RadCtx* cc, void* arg) {
+                        const auto* s = static_cast<const SideArg*>(arg);
+                        s->m->step(cc, s->x, s->y, s->T);
+                    },
+                    &sa
+                };
+                moe.step(c, batch, beside);
             } else {
                 moe.step(c, batch);
             }

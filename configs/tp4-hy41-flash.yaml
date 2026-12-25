@@ -13,6 +13,7 @@ models:
     tp-wire: exact
     placement: expert_tiered
     host-pool-mib: 24576
+    place-shadow-slots: 4
     vision-tower-placement: ram
     ngram-placement: ram
     kv-cache-dtype: i8
@@ -21,9 +22,10 @@ models:
     max-num-seqs: 16
     max-num-batched-tokens: 8192
     prefill-staging: "off"
-    num-speculative-tokens: 4
+    num-speculative-tokens: 5
     draft-window: fixed
     draft-coupling: "on"
     draft-verify: traversal
     draft-suffix: "on"
     checkpoint-interval: 8192
+    checkpoint-policy: tip-only

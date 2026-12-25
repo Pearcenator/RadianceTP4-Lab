@@ -323,6 +323,13 @@ inline bool gated_fold_iqr_ok(const LinearQ& gu, const ActQ& in, const ActQ& out
     return in_fed ? (in.q8_fed && in.q8_rot) : true;
 }
 
+inline bool gated_fold_i8_ok(const LinearQ& gu, const ActQ& in, const ActQ& out, bool in_fed) {
+    if (!gu.i8 || !gu.i8_rot || gu.iqr) return false;
+    if (!out.q8 || !out.s8 || !out.q8_fed || !out.q8_rot || out.g8 != RAD_SCALE_GROUP) return false;
+    if (!in.q8 || !in.s8 || in.g8 != out.g8) return false;
+    return in_fed ? (in.q8_fed && in.q8_rot) : true;
+}
+
 /* The int8 codes a stored linear reads: none for a plain bf16 (or unknown) weight, else its K-wise
  * scale group and whether they are in the rotated (Hadamard) domain. */
 struct CodeForm {
