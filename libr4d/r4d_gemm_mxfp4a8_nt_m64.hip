@@ -99,6 +99,11 @@ __global__ void r4d_gemm_mxfp4a8_nt_m64_kernel(
   // phantom second column (j0+1 >= NPW), stashing into the next wave's LDS slot and
   // past the WV*NPW*SK*256-float allocation. JC=1 for NPW<2 and for ABLK (register cap).
   constexpr int JC = (NPW < 2 || ABLK) ? 1 : 2;
+  // ABLK with MT=4 held acc (4*8) + scur (4*8) = 64 VGPR live across the K loop and
+  // spilled 3x at every NPW. Chunk MT in halves: acc+scur halve, the K loop / rescaling
+  // are recomputed per half (bit-exact, same order and final-scale multiply), and each
+  // half is stashed to its distinct LDS slot as soon as it finishes.
+  constexpr int MC = (ABLK && MT > 1) ? 2 : MT;
 
   // Column tiles this wave owns, clamped to the last real tile: grid.x rounds N/16 up to a multiple
   // of WV*NPW, and the weight is indexed by tile, so an unclamped index would fault. The epilogue
@@ -119,53 +124,59 @@ __global__ void r4d_gemm_mxfp4a8_nt_m64_kernel(
       wrow[jj] = wtile[jj] * 16 + nlane;
       wref[jj] = Wref[wrow[jj]];
     }
+#pragma unroll 1
+    for (int i0 = 0; i0 < MT; i0 += MC) {
+    // Real rows this chunk: MT=1 (single chunk) and MT=3 (tail chunk i0=2) must NEVER
+    // compute/stash a phantom ii, which would overwrite the same LDS slot as the real
+    // partial (slot has no i dependence). nci = min(MC, MT-i0) guards every inner loop.
+    const int nci = MT - i0 < MC ? MT - i0 : MC;
     // ABLK: the scale each accumulator row of this lane is carried in (row (mt0+i)*16 + mhalf + e).
-    float scur[ABLK ? MT : 1][8];
+    float scur[ABLK ? MC : 1][8];
     if constexpr (ABLK) {
 #pragma unroll
-      for (int i = 0; i < MT; i++)
+      for (int ii = 0; ii < nci; ii++)
 #pragma unroll
         for (int e = 0; e < 8; e++) {
-          int r = (mt0 + i) * 16 + mhalf + e;
+          int r = (mt0 + i0 + ii) * 16 + mhalf + e;
           r = r < M - 1 ? r : M - 1;
           const float sv = As[(size_t)r * as_rs + (kbase >> 7)];
-          scur[i][e] = sv > 0.f ? sv : 1.f;
+          scur[ii][e] = sv > 0.f ? sv : 1.f;
         }
     }
-    v8f acc[JC][MT];
+    v8f acc[JC][MC];
 #pragma unroll
     for (int jj = 0; jj < JC; jj++)
 #pragma unroll
-      for (int i = 0; i < MT; i++) acc[jj][i] = (v8f)(0.f);
+      for (int ii = 0; ii < nci; ii++) acc[jj][ii] = (v8f)(0.f);
     for (int k = 0; k < Ks; k += 16) {
       const int kg = kbase + k;                       // fragment base, both lane halves
       if constexpr (ABLK) {
         if (k && (kg & 127) == 0) {                   // a new 128-wide activation block
 #pragma unroll
-          for (int i = 0; i < MT; i++)
+          for (int ii = 0; ii < nci; ii++)
 #pragma unroll
             for (int e = 0; e < 8; e++) {
-              int r = (mt0 + i) * 16 + mhalf + e;
+              int r = (mt0 + i0 + ii) * 16 + mhalf + e;
               r = r < M - 1 ? r : M - 1;
               float sn = As[(size_t)r * as_rs + (kg >> 7)];
-              sn = sn > 0.f ? sn : scur[i][e];
-              const float q = scur[i][e] / sn;
-              scur[i][e] = sn;
+              sn = sn > 0.f ? sn : scur[ii][e];
+              const float q = scur[ii][e] / sn;
+              scur[ii][e] = sn;
 #pragma unroll
-              for (int jj = 0; jj < JC; jj++) acc[jj][i][e] *= q;
+              for (int jj = 0; jj < JC; jj++) acc[jj][ii][e] *= q;
             }
         }
       }
       const int kstep = kg / 16;
       const int blk = kg / R4D_GEMM_MXFP4_GROUP;      // one E8M0 block covers this whole step
-      v2i af[MT];
+      v2i af[MC];
 #pragma unroll
-      for (int i = 0; i < MT; i++) {
-        int r = (mt0 + i) * 16 + nlane;
+      for (int ii = 0; ii < nci; ii++) {
+        int r = (mt0 + i0 + ii) * 16 + nlane;
         r = r < M - 1 ? r : M - 1;
         const unsigned int* pa = (const unsigned int*)(A + (size_t)r * lda + kg + mhalf);
-        af[i][0] = (int)pa[0];
-        af[i][1] = (int)pa[1];
+        af[ii][0] = (int)pa[0];
+        af[ii][1] = (int)pa[1];
       }
 #pragma unroll
       for (int jj = 0; jj < JC; jj++) {
@@ -174,21 +185,22 @@ __global__ void r4d_gemm_mxfp4a8_nt_m64_kernel(
         const unsigned int wv = Wp[((size_t)wtile[jj] * ksteps + kstep) * WAVE32 + lane];
         const v2i wf = r4d_mxfp4_frag8(wv, r4d_mxfp4_fold_d(wref[jj], Ws[(size_t)blk * ldws + n]));
 #pragma unroll
-        for (int i = 0; i < MT; i++)
-          acc[jj][i] = __builtin_amdgcn_wmma_f32_16x16x16_fp8_fp8_w32_gfx12(af[i], wf, acc[jj][i]);
+        for (int ii = 0; ii < nci; ii++)
+          acc[jj][ii] = __builtin_amdgcn_wmma_f32_16x16x16_fp8_fp8_w32_gfx12(af[ii], wf, acc[jj][ii]);
       }
     }
     // Stash this chunk's partials (final scur applied, as in the old reduction write).
     // Distinct (col, ksplit) slots per wave, so no synchronisation is needed between chunks.
 #pragma unroll
-    for (int i = 0; i < MT; i++)
+    for (int ii = 0; ii < nci; ii++)
 #pragma unroll
       for (int jj = 0; jj < JC; jj++) {
         const int slot = ((col_local * NPW + (j0 + jj)) * SK + ksplit) * 256;
 #pragma unroll
         for (int e = 0; e < 8; e++)
-          red[slot + lane * 8 + e] = ABLK ? acc[jj][i][e] * scur[i][e] : acc[jj][i][e];
+          red[slot + lane * 8 + e] = ABLK ? acc[jj][ii][e] * scur[ii][e] : acc[jj][ii][e];
       }
+    }  // i0 chunk
   }
   __syncthreads();
 
