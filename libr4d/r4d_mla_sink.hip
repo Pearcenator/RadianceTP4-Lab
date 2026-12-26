@@ -796,20 +796,22 @@ __device__ __forceinline__ void merge_sink_body(const float* scratch, const floa
     o[3] = f32_to_bf16(value.w * inv);
 }
 
-/* Wave-group tiled sliding/paged MLA prefill (BQ=4 query rows x 16 heads per 512-thread workgroup).
- * Repurposes HG=4 wave-groups so group = wave >> 2 owns query row r = r0 + group while all four
- * groups share the single staged key tile keys[16 * kPitch] in LDS (KB=1, ~36 KiB LDS total).
+/* Wave-group tiled sliding/paged MLA prefill (BQ query rows x 16 heads per BQ*128-thread
+ * workgroup). Repurposes HG=BQ wave-groups so group = wave >> 2 owns query row r = r0 + group
+ * while all groups share the single staged key tile keys[16 * kPitch] in LDS (KB=1).
+ * BQ=4: ~36.5 KiB LDS (1 WG/CU). BQ=2 (RADIANCE_MLA_BQ4=2): partial halves, ~26.8 KiB LDS
+ * (< 32 KiB, 2 WG/CU); same chunk/partial order as BQ=4, so bit-identical.
  * Uses a 1D flattened grid (n_rtiles * n_htiles) to avoid blockIdx.y (TTMP7) on gfx12.
  * Active rows sharing one sequence share span_pages and walk [min_lo, max_hi) with per-group
  * visibility masks; tiles crossing a sequence boundary fall back to cooperative bq=1 per group. */
-template <bool WIDE, bool KV8>
+template <int BQ, bool WIDE, bool KV8>
 __device__ __forceinline__ void mla_sink_bq4_body(
     const uint16_t* q, const uint16_t* qrot, const uint16_t* kv, const int* bt,
     const float* sinks, uint16_t* out, SinkMeta m, int r0, int htile,
     const int* grp_lo, const int* grp_hi, const int* grp_trow,
     int same_seq, int min_lo, int max_hi, int first_block_shared, int spanned_shared,
     int* span_pages) {
-    constexpr int HG = 4;
+    constexpr int HG = BQ;
     constexpr int NT = HG * 128;
     constexpr int kCodePieces = D / 16;
     constexpr int kRowPieces = KV8 ? (D + RD * 2) / 16 : W / 8;
@@ -828,7 +830,7 @@ __device__ __forceinline__ void mla_sink_bq4_body(
     __shared__ long rows_at[2][16];
     static_assert(sizeof(keys) + sizeof(row_scale) + sizeof(partial) + sizeof(visible) +
                       sizeof(rows_at) + kSpanPages * sizeof(int) + 18 * sizeof(int) <= 65536,
-                  "BQ4 LDS must fit gfx1201 64 KiB per workgroup");
+                  "BQ LDS must fit gfx1201 64 KiB per workgroup");
 
     const int tid = threadIdx.x, lane = tid & 31, wave = tid >> 5, quarter = wave & 3,
               group = wave >> 2;
@@ -1079,7 +1081,7 @@ __device__ __forceinline__ void mla_sink_bq4_body(
         }
     } else {
         /* Tile crosses a sequence boundary: run bq=1 sequentially per live group with keys. */
-        for (int g = 0; g < 4; ++g) {
+        for (int g = 0; g < BQ; ++g) {
             const int lo_g = grp_lo[g], hi_g = grp_hi[g], trow_g = grp_trow[g];
             if (r0 + g >= m.rows || lo_g >= hi_g) continue;
             const int* const table_g = bt + (long)trow_g * m.bp;
@@ -1113,28 +1115,28 @@ __device__ __forceinline__ void mla_sink_bq4_body(
     }
 }
 
-template <bool WIDE, bool KV8, class CH>
-__global__ __launch_bounds__(512) void mla_sink_bq4(
+template <int BQ, bool WIDE, bool KV8, class CH>
+__global__ __launch_bounds__(BQ * 128) void mla_sink_bq4(
     const uint16_t* q, const uint16_t* qrot, const uint16_t* kv, const int* bt, const int* used,
     const int* cu, const float* sinks, uint16_t* out, SinkMeta m) {
     /* Wait + scalar L0 invalidate before reading `cu`, which `op_rebase` (sub_i32) writes on
      * device earlier in the same step for `op_paged_pf`. */
     if (CH::on) r4d_chain_wait();
     __shared__ int span_pages[kSpanPages];
-    __shared__ int grp_lo[4], grp_hi[4], grp_trow[4];
+    __shared__ int grp_lo[BQ], grp_hi[BQ], grp_trow[BQ];
     __shared__ int s_same_seq, s_min_lo, s_max_hi, s_first_block, s_span, s_spanned;
     const int tid = threadIdx.x;
     const int n_htiles = (m.heads + 15) >> 4;
     const int bid = (int)blockIdx.x;
     const int rtile = bid / n_htiles;
     const int htile = bid - rtile * n_htiles;
-    const int r0 = rtile * 4;
+    const int r0 = rtile * BQ;
     if (tid == 0) {
         const int cap = m.blocks * m.bs;
         int s = sink_seq(cu, m.seqs, r0);
         int same = 1, first_trow = -1;
         int has_any = 0, min_lo = cap, max_hi = 0;
-        for (int g = 0; g < 4; ++g) {
+        for (int g = 0; g < BQ; ++g) {
             const int rr = r0 + g;
             if (rr >= m.rows) {
                 grp_lo[g] = 0;
@@ -1185,11 +1187,11 @@ __global__ __launch_bounds__(512) void mla_sink_bq4(
     __syncthreads();
     if (s_same_seq && s_min_lo < s_max_hi && s_spanned) {
         const int* const table = bt + (long)grp_trow[0] * m.bp;
-        for (int i = tid; i < s_span; i += 512)
+        for (int i = tid; i < s_span; i += BQ * 128)
             span_pages[i] = table[(long)(s_first_block + i) * m.bc];
     }
     __syncthreads();
-    mla_sink_bq4_body<WIDE, KV8>(q, qrot, kv, bt, sinks, out, m, r0, htile, grp_lo, grp_hi,
+    mla_sink_bq4_body<BQ, WIDE, KV8>(q, qrot, kv, bt, sinks, out, m, r0, htile, grp_lo, grp_hi,
                                  grp_trow, s_same_seq, s_min_lo, s_max_hi, s_first_block,
                                  s_spanned, span_pages);
     if (CH::on) r4d_chain_done();
@@ -1288,7 +1290,7 @@ int sink_body(const RadArgs* a, RadStream stream) {
     const long heads = r4d_geti_or(a, "heads", 0), bs = r4d_geti_or(a, "block_size", 0),
                window = SEL ? 0 : r4d_geti_or(a, "window", 0);
     const float scale = (float)r4d_getf(a, "scale", 0);
-    const long stable = r4d_geti_or(a, "stable", 0), kb = r4d_geti_or(a, "kb", 2);
+    const long stable = r4d_geti_or(a, "stable", 0), kb_in = r4d_geti_or(a, "kb", 0);
     heads_view(q, heads, D);
     heads_view(qr, heads, RD);
     heads_view(o, heads, D);
@@ -1321,7 +1323,7 @@ int sink_body(const RadArgs* a, RadStream stream) {
     if (kv8 && kvw <= 0) return RAD_E_SHAPE;
     long min_kvs0 = 0, min_bts0 = 0;
     if (r4d_geti_or(a, "latent_dim", 0) != D || r4d_geti_or(a, "rope_dim", 0) != RD ||
-        stable < 0 || stable > 1 || (kb != 1 && kb != 2) || heads < 8 || heads > 64 || heads % 8 || bs < 1 || bs > 256 || (bs & (bs - 1)) || window < 0 ||
+        stable < 0 || stable > 1 || (kb_in < 0 || kb_in > 2) || heads < 8 || heads > 64 || heads % 8 || bs < 1 || bs > 256 || (bs & (bs - 1)) || window < 0 ||
         window > INT_MAX || !std::isfinite(scale) || scale <= 0 || q.rank != 3 || rows < 1 ||
         rows > 65535 || !row_tensor_ok(q, rows, heads, D) || !row_tensor_ok(qr, rows, heads, RD) ||
         !row_tensor_ok(o, rows, heads, D) || kv.rank != 4 || kv.shape[0] < 1 ||
@@ -1451,6 +1453,17 @@ int sink_body(const RadArgs* a, RadStream stream) {
             hg = (int)hgb;
         }
     }
+    /* `kb`: an explicit op `kb` wins; else RADIANCE_MLA_KB=1|2; else KB=1 for the stable
+     * decode band at HG<=2 (LDS 23-27 KiB < 32 KiB -> 2 WG/CU; KB is schedule-only, so the
+     * sink law is unchanged), KB=2 elsewhere. */
+    long kb = kb_in;
+    if (!kb) {
+        static const int s_kb_env = []() {
+            const char* e = std::getenv("RADIANCE_MLA_KB");
+            return e && (e[0] == '1' || e[0] == '2') ? e[0] - '0' : 0;
+        }();
+        kb = s_kb_env ? s_kb_env : (stable && hg <= 2 ? 1 : 2);
+    }
     const SinkMeta m{ q.stride[0],
                       q.stride[1],
                       qr.stride[0],
@@ -1513,24 +1526,28 @@ int sink_body(const RadArgs* a, RadStream stream) {
     }
     const bool chain = r4d_geti_or(a, "chain", 0) != 0 && rows <= 64;   /* decode heights */
     if constexpr (!SEL) {
-        static const bool s_bq4_env = []() {
+        static const int s_bq4_env = []() {
             const char* e = std::getenv("RADIANCE_MLA_BQ4");
-            return !e || e[0] != '0';
+            return !e || e[0] == '1' ? 4 : e && e[0] == '2' ? 2 : 0;
         }();
-        const bool use_bq4 = s_bq4_env && !form && !r4d_geti_or(a, "hg", 0) &&
+        const bool use_bq4 = s_bq4_env != 0 && !form && !r4d_geti_or(a, "hg", 0) &&
                              splits == 1 && !fused && !stable && rows >= 16;
         if (use_bq4) {
-            const unsigned n_rtiles = (unsigned)((rows + 3) / 4);
+            const unsigned n_rtiles = (unsigned)((rows + s_bq4_env - 1) / s_bq4_env);
             const unsigned n_htiles = (unsigned)((heads + 15) / 16);
             const dim3 bq4_grid(n_rtiles * n_htiles);
-            const dim3 bq4_block(512);
-#define BQ4_EMIT2(WD, K8, CH)                                                                      \
-    R4D_EMIT(stream, (mla_sink_bq4<WD, K8, CH>), bq4_grid, bq4_block, 0,                           \
+            const dim3 bq4_block((unsigned)(s_bq4_env * 128));
+#define BQ4_EMIT2(BQ, WD, K8, CH)                                                                   \
+    R4D_EMIT(stream, (mla_sink_bq4<BQ, WD, K8, CH>), bq4_grid, bq4_block, 0,                        \
              qp, rp, kp, bp, up, cp, sp, op, m)
-#define BQ4_EMIT(WD, K8)                                                                           \
-    (chain ? BQ4_EMIT2(WD, K8, r4dchain) : BQ4_EMIT2(WD, K8, R4dUnchained))
-            if (kv8) return BQ4_EMIT(true, true);
-            return wide ? BQ4_EMIT(true, false) : BQ4_EMIT(false, false);
+#define BQ4_EMIT(BQ, WD, K8)                                                                       \
+    (chain ? BQ4_EMIT2(BQ, WD, K8, r4dchain) : BQ4_EMIT2(BQ, WD, K8, R4dUnchained))
+            if (s_bq4_env == 2) {
+                if (kv8) return BQ4_EMIT(2, true, true);
+                return wide ? BQ4_EMIT(2, true, false) : BQ4_EMIT(2, false, false);
+            }
+            if (kv8) return BQ4_EMIT(4, true, true);
+            return wide ? BQ4_EMIT(4, true, false) : BQ4_EMIT(4, false, false);
 #undef BQ4_EMIT
 #undef BQ4_EMIT2
         }

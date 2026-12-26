@@ -11,10 +11,11 @@
 // libref/ref_dfly.cpp is the oracle (byte for byte), kernels/dfly2.md §4 the design; written for
 // this repository.
 //
-// One workgroup of 64 threads a (row, 64-column chunk): every thread recomputes the row's scalars
-// (a, g0, k, n, nrec, e) from pos, cu, src and nsel, finds the row's sequence by a binary search of
-// cu and writes its own column. No LDS, no scratch, no barrier. len and count are written by the
-// thread of column 0. Columns of `out` at and past `blocks` are not touched.
+// One workgroup of 64 threads a (row, 64-column chunk): thread 0 computes the row's scalars
+// (a, g0, k, n, nrec, e) once -- binary search of cu included -- into LDS, all 64 threads then
+// write their own column from the shared scalars (bit-identical to the per-thread recompute).
+// No scratch. len and count are written by the thread of column 0. Columns of `out` at and past
+// `blocks` are not touched.
 #include <hip/hip_runtime.h>
 #include "r4d_args.h"
 #include "r4d_chain.h"
@@ -57,24 +58,36 @@ __device__ __forceinline__ void dfly_sel_body(DflySel p) {
     const int32_t r = (int32_t)blockIdx.x;
     const int32_t c = (int32_t)(blockIdx.y * kDfThreads + threadIdx.x);
     if (r >= p.M) return;
-    const int32_t s = df_seq_of(p.cu, p.n_seq, r);
-    bool row = false;
-    int64_t nrec = 0, e = 0, g0 = 0, k = -1, n = 0, ps = 0;
-    if (s >= 0) {
-        const int32_t r0 = p.cu[s] < 0 ? 0 : p.cu[s];
-        const int64_t anc = p.pos[r0];
-        g0 = anc > 0 ? (anc - 1) / p.ratio : 0;
-        k = p.src[s];
-        bool ok = k >= 0 && k < p.R && anc >= 0;
-        n = ok ? (int64_t)p.nsel[k] : 0;
-        nrec = n > 0 ? n - 1 : g0;
-        if (ok && n > 0 && nrec > p.blocks_in) ok = false;
-        ps = p.pos[r];
-        e = ps / p.ratio - g0;
-        row = ok && ps >= anc && e >= 0;
-        if (row && (nrec + e + 1 > p.blocks || g0 + e >= p.pitch || (n <= 0 && nrec > p.pitch)))
-            row = false;
+    /* Warp-per-row: only thread 0 runs the cu binary search and row scalars; the rest
+     * broadcast through LDS. Values are exactly the former per-thread recompute. */
+    __shared__ int32_t s_s, s_g0, s_k, s_ps, s_row;
+    __shared__ int64_t s_nrec, s_e, s_n;
+    if (threadIdx.x == 0) {
+        const int32_t s = df_seq_of(p.cu, p.n_seq, r);
+        bool row = false;
+        int64_t nrec = 0, e = 0, g0 = 0, k = -1, n = 0, ps = 0;
+        if (s >= 0) {
+            const int32_t r0 = p.cu[s] < 0 ? 0 : p.cu[s];
+            const int64_t anc = p.pos[r0];
+            g0 = anc > 0 ? (anc - 1) / p.ratio : 0;
+            k = p.src[s];
+            bool ok = k >= 0 && k < p.R && anc >= 0;
+            n = ok ? (int64_t)p.nsel[k] : 0;
+            nrec = n > 0 ? n - 1 : g0;
+            if (ok && n > 0 && nrec > p.blocks_in) ok = false;
+            ps = p.pos[r];
+            e = ps / p.ratio - g0;
+            row = ok && ps >= anc && e >= 0;
+            if (row && (nrec + e + 1 > p.blocks || g0 + e >= p.pitch || (n <= 0 && nrec > p.pitch)))
+                row = false;
+        }
+        s_s = s; s_g0 = (int32_t)g0; s_k = (int32_t)k; s_ps = (int32_t)ps;
+        s_nrec = nrec; s_e = e; s_n = n; s_row = row ? 1 : 0;
     }
+    __syncthreads();
+    const bool row = s_row != 0;
+    const int64_t nrec = s_nrec, e = s_e, g0 = s_g0, k = s_k, n = s_n, ps = s_ps;
+    const int32_t s = s_s;
     if (c < p.blocks) {
         int32_t v = -1;
         if (row) {
