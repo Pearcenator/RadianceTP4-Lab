@@ -86,7 +86,13 @@ __device__ __forceinline__ void r4d_gemm_wa8_nt_m64_body(
   constexpr int NPWC = NPW < (8 / MT) ? NPW : (8 / MT);
   const int ncols = WV * NPW;
   const int nthreads = WV * SK * WAVE32;
-  if (n0 >= N) return;
+  // NO early return on n0 >= N: n0 is wave-dependent (col_local), so an
+  // early return would be wave-divergent and deadlock against the SK
+  // reduction __syncthreads() on partial last blocks. Out-of-range waves
+  // instead compute with the existing clamped pointers (row -> M-1,
+  // tile -> ntlast, rb -> Mpad-8) and every store is guarded by n < N
+  // (direct SK==1 path) or n < N && m < M (reduction path), so their
+  // results are discarded while all waves reach __syncthreads() together.
 
   r4d_ga2 pa[MT];
 #pragma unroll
