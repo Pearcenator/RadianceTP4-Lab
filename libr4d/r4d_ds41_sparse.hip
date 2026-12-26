@@ -3283,12 +3283,13 @@ int attn_body(const RadArgs* a, RadStream stream) {
         return ds_chain(a, s.M) ? verify_issue<1, true, r4dchain>(stream, s, stage)
                                 : verify_issue<1, true, R4dUnchained>(stream, s, stage);
     }
-    if(wf8 && !lf8) {
+    if(wf8 && lf8) {
         /* Native FP8 window entries are read inline by the LF8 decode / WMMA /
-         * scalar kernels (ds_win_8 / ds_win_ld64 / ds_tile_ld wf8 paths), so
-         * the BF16 widen is redundant there: skip it and read the packed
-         * window directly (wslot=264). Only BF16-latent passes keep the
-         * widen fallback, whose kernels read the window as BF16. */
+         * scalar kernels (ds_win_8 / ds_win_ld64 / ds_tile_ld wf8 paths, all
+         * behind LF8), so the BF16 widen is redundant there: skip it and read
+         * the packed window directly (wslot=264). BF16-latent passes keep
+         * the widen fallback: ds_wm_load_kn / ds_tile_ld read the window as
+         * BF16 when !LF8, so they must see the widened view. */
         s.wf8 = 1;
     }
     if(wf8 && !s.wf8) {
