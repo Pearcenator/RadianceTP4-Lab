@@ -6970,10 +6970,13 @@ TEST(an_asymmetric_slice_restore_lands_head_sub_slices_byte_identical) {
     rad_stream_destroy(compute);
 }
 
-/* Grouped P2P push: the staging entry is sliced per (group, layer) into a decode rank's VRAM
- * slab. Every byte the decode slab receives must be the pool byte the gather staged, with the
- * groups kept apart by their pre/dec offsets. */
-TEST(a_grouped_p2p_push_lands_each_group_layer_byte_identical) {
+/* Grouped P2P push into a decode rank's VRAM slab. `dec_rank` 0 is this rank's own slab
+ * (the batched rad_memcpy_list_async path); 1 is a peer slab (the rad_memcpy_2d_async path,
+ * one blit kernel per (group, layer) -- on the host backend both go through host copies, so
+ * this pins the byte layout and the untouched-bytes guard, not the launch shape). With
+ * `partial`, only the middle of each fragment crosses; the slab is pre-filled 0xEE so a
+ * pitch/slice error writing outside the slice is caught. */
+static void p2p_push_case(int dec_rank, bool partial) {
     if (!device_is_host()) SKIP("the tier transfer needs the host backend (%s here)", device_backend_name());
     Registry reg;
     REQUIRE_EQ(reg.load_plugin(rows_plugin(), 0), RAD_OK);
@@ -6998,12 +7001,15 @@ TEST(a_grouped_p2p_push_lands_each_group_layer_byte_identical) {
     REQUIRE_EQ(hit[0].size(), 4u);
     fill(f, 0);
     P2PParcelArena arena;
-    REQUIRE_EQ(arena.open({0}, {entry}, entry * 4), RAD_OK);
+    REQUIRE_EQ(arena.open({0, 0}, {entry, entry}, entry * 4), RAD_OK);
     REQUIRE(arena.enabled());
+    for (int i = 0; i < 4; ++i)
+        std::memset(arena.rank_at(dec_rank, i), 0xEE, (size_t)entry);
+    const int64_t skip = partial ? 3 : 0;
     TierExec::P2PPush push;
     TierExec::P2PPush::Target tgt;
     tgt.arena = &arena;
-    tgt.dec_rank = 0;
+    tgt.dec_rank = dec_rank;
     tgt.dec_entry_bytes = entry;
     int64_t off = 0;
     for (int32_t g : cg) {
@@ -7011,9 +7017,11 @@ TEST(a_grouped_p2p_push_lands_each_group_layer_byte_identical) {
         TierExec::P2PPush::Group pg;
         pg.pre_group_off = off;
         pg.pre_layer_bytes = p->layer_bytes_per_block();
+        pg.pre_slice_off = skip;
         pg.dec_group_off = off;
         pg.dec_layer_bytes = p->layer_bytes_per_block();
-        pg.slice_bytes = p->layer_bytes_per_block();
+        pg.dec_slice_off = skip;
+        pg.slice_bytes = p->layer_bytes_per_block() - 2 * skip;
         pg.n_layers = p->n_layers;
         tgt.groups.push_back(pg);
         off += p->n_layers * p->layer_bytes_per_block();
@@ -7037,14 +7045,77 @@ TEST(a_grouped_p2p_push_lands_each_group_layer_byte_identical) {
     for (int gi = 0; gi < 2; ++gi) {
         const KVGroupPlan* p = f.kv.plan(cg[(size_t)gi]);
         for (int i = 0; i < 4; ++i) {
-            const unsigned char* dst = (const unsigned char*)arena.rank_at(0, i);
+            const unsigned char* dst = (const unsigned char*)arena.rank_at(dec_rank, i);
             REQUIRE(dst != nullptr);
             for (int64_t l = 0; l < p->n_layers; ++l)
-                for (int64_t k = 0; k < p->layer_bytes_per_block(); ++k)
-                    CHECK_EQ(dst[off + l * p->layer_bytes_per_block() + k],
-                             pat(0, cg[(size_t)gi] * 16 + l, hit[(size_t)gi][(size_t)i], k));
+                for (int64_t k = 0; k < p->layer_bytes_per_block(); ++k) {
+                    const int64_t at = off + l * p->layer_bytes_per_block() + k;
+                    if (k < skip || k >= p->layer_bytes_per_block() - skip)
+                        CHECK_EQ(dst[at], (unsigned char)0xEE);
+                    else
+                        CHECK_EQ(dst[at], pat(0, cg[(size_t)gi] * 16 + l, hit[(size_t)gi][(size_t)i], k));
+                }
         }
         off += p->n_layers * p->layer_bytes_per_block();
+    }
+    x.close();
+    rad_stream_destroy(compute);
+}
+TEST(a_grouped_p2p_push_to_a_local_slab_lands_partial_slices_byte_identical) {
+    p2p_push_case(0, /*partial=*/true);
+}
+TEST(a_grouped_p2p_push_to_a_peer_slab_lands_byte_identical) {
+    p2p_push_case(1, /*partial=*/true);
+}
+/* An asymmetric piece wider than the producer slot pitch is refused before any copy: the
+ * restore fails and the pool rows keep their 0xEE fill (no scatter ran). */
+TEST(an_asymmetric_restore_with_a_pitch_shorter_than_its_piece_is_refused) {
+    if (!device_is_host()) SKIP("the tier transfer needs the host backend (%s here)", device_backend_name());
+    Registry reg;
+    REQUIRE_EQ(reg.load_plugin(rows_plugin(), 0), RAD_OK);
+    Fixture f;
+    f.cfg.checkpoint_slots = 0;
+    REQUIRE_EQ(f.build_groups(two_paged_groups()), RAD_OK);
+    const std::vector<int32_t>& cg = f.pc.entry_groups();
+    IdleTiers t;
+    CHECK_OK(t.configure(tier_config(1 << 20, 1024)));
+    TierExec x;
+    REQUIRE_EQ(x.configure(&reg, &f.kv, &t, cg, 2, 64, 64, /*leader=*/true, /*device=*/0,
+                           /*slot_off=*/0, /*shared=*/nullptr), RAD_OK);
+    const int64_t pre_slot = 64;   /* narrower than any fragment: pitch < piece width */
+    HostArena from;
+    REQUIRE_EQ(from.open(pre_slot, pre_slot * 2), RAD_OK);
+    const int32_t s0 = from.alloc();
+    REQUIRE(s0 >= 0);
+    TierExec::SliceMap sm;
+    sm.pre_slot_bytes = pre_slot;
+    for (int32_t g : cg) {
+        TierExec::SliceMap::Group grp;
+        TierExec::SliceMap::Piece pc;
+        pc.bytes = f.kv.plan(g)->layer_bytes_per_block();
+        grp.pieces.push_back(pc);
+        sm.groups.push_back(grp);
+    }
+    for (int32_t g : cg) {
+        const KVGroupPlan* p = f.kv.plan(g);
+        for (int64_t l = 0; l < p->n_layers; ++l)
+            std::memset((char*)p->base + l * p->layer_stride(), 0xEE, (size_t)p->layer_stride());
+    }
+    std::vector<TierJob> jobs(1);
+    jobs[0].kind = TierJob::Kind::ToDevice;
+    jobs[0].host_slot = s0;
+    RadStream compute = nullptr;
+    REQUIRE_EQ(rad_stream_create(&compute, 0), RAD_OK);
+    std::vector<char> ok;
+    CHECK(x.issue_restore(jobs, compute, &ok, &from, /*reserved=*/false, &sm) != RAD_OK);
+    CHECK(ok.empty() || ok[0] == 0);
+    CHECK_OK(rad_stream_sync(compute));
+    for (int32_t g : cg) {
+        const KVGroupPlan* p = f.kv.plan(g);
+        for (int64_t l = 0; l < p->n_layers; ++l) {
+            const unsigned char* row = (const unsigned char*)p->base + l * p->layer_stride();
+            for (int64_t k = 0; k < p->layer_stride(); ++k) CHECK_EQ(row[k], (unsigned char)0xEE);
+        }
     }
     x.close();
     rad_stream_destroy(compute);

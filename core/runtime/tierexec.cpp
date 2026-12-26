@@ -536,12 +536,32 @@ int TierExec::copy_runs(const std::vector<TierJob*>& order, size_t first, int64_
                 if (t.groups.empty()) {
                     if (entry_bytes_ > 0)
                         st = rad_memcpy_async(dst, dev, run * entry_bytes_, stream_);
+                } else if (t.dec_rank != device_) {
+                    /* Cross-card peer target: keep rad_memcpy_2d_async, one blit kernel per
+                     * (group, layer) for the whole run. A peer slab locates as kDevPeer, so a
+                     * segment list would fall back to one a_memcpy_async launch per row -- up
+                     * to `run` times more launches than the 2-D form. Decode ranks are 1:1 with
+                     * devices (engine_disagg), so dec_rank != device_ is exactly the peer case. */
+                    for (const P2PPush::Group& g : t.groups) {
+                        const int64_t width = g.slice_bytes > 0 ? g.slice_bytes : g.dec_layer_bytes;
+                        if (width <= 0 || g.n_layers <= 0) continue;
+                        for (int64_t l = 0; l < g.n_layers && st == RAD_OK; ++l) {
+                            const int64_t src_off = g.pre_group_off + l * g.pre_layer_bytes +
+                                                    g.pre_slice_off;
+                            const int64_t dst_off = g.dec_group_off + l * g.dec_layer_bytes +
+                                                    g.dec_slice_off;
+                            st = rad_memcpy_2d_async(dst + dst_off, t.dec_entry_bytes,
+                                                     dev + src_off, entry_bytes_,
+                                                     width, run, stream_);
+                        }
+                        if (st != RAD_OK) break;
+                    }
                 } else {
-                    /* One list per target, not one 2-D copy per (group, layer): every row of
-                     * every group becomes a segment of a single rad_memcpy_list_async on this
-                     * rank's stream (peer destinations fall back per segment inside the list, in
-                     * order, so a target never shares a list with another card). The whole
-                     * target is expanded and validated before anything is issued. */
+                    /* Local target (this card's slab): one list per target, not one 2-D copy
+                     * per (group, layer) -- every row becomes a segment of a single
+                     * rad_memcpy_list_async on this rank's stream, DMA-eligible on both ends.
+                     * The whole target is expanded and validated before anything is issued
+                     * for it; earlier targets may already have been issued. */
                     copy_segs_.clear();
                     bool shape_ok = true;
                     for (const P2PPush::Group& g : t.groups) {
@@ -558,7 +578,7 @@ int TierExec::copy_runs(const std::vector<TierJob*>& order, size_t first, int64_
                         }
                         if (!shape_ok) break;
                     }
-                    if (!shape_ok) st = RAD_E_INVAL;
+                    if (!shape_ok || copy_segs_.size() > 0x7fffffff) st = RAD_E_INVAL;
                     else if (!copy_segs_.empty())
                         st = rad_memcpy_list_async(copy_segs_.data(), (int)copy_segs_.size(),
                                                    RAD_COPY_YIELD, stream_);
@@ -597,7 +617,7 @@ int TierExec::copy_runs(const std::vector<TierJob*>& order, size_t first, int64_
                     }
                 }
             }
-            if (!shape_ok) st = RAD_E_INVAL;
+            if (!shape_ok || copy_segs_.size() > 0x7fffffff) st = RAD_E_INVAL;
             else if (!copy_segs_.empty())
                 st = rad_memcpy_list_async(copy_segs_.data(), (int)copy_segs_.size(),
                                            RAD_COPY_YIELD, stream_);
