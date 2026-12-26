@@ -131,151 +131,165 @@ __global__ __launch_bounds__(1024) void r4d_gemm_wa16_nt_m64_kernel(
   const int tid = threadIdx.x, wave = tid / WAVE32, lane = tid % WAVE32;
   const int col_local = wave / SK, ksplit = wave % SK;
   const int nt0 = (blockIdx.x * WV + col_local) * NPW;
-  const int n0 = nt0 * 16;
   const int mt0 = blockIdx.y * MT;
   const int Ks = K / SK;
   const int groups = Ks / WPolicy::kGroup;
   const int kbase = ksplit * Ks;
 
-  v8f acc[NPW][MT];
-#pragma unroll
-  for (int j = 0; j < NPW; j++)
-#pragma unroll
-    for (int i = 0; i < MT; i++) acc[j][i] = (v8f)(0.f);
+  // Zero-spill restructure (wa8 pattern): keep at most 4 NPW*MT tiles live
+  // (acc + g_acc = 16 VGPR/tile). Chunk NPW so MT*CNP <= 4; each chunk runs
+  // the full K loop and its own epilogue. Per-element accumulation order
+  // (group ascending, step order, single fmaf fold per group) is unchanged,
+  // so results are bit-exact; A fragments are re-read per chunk (L2 skinny-M).
+  // No wave-divergent early return: all pointers are already clamped
+  // (rowGo -> M-1, tile -> ntlast), out-of-range waves compute discarded
+  // values and every store is guarded, so all waves reach __syncthreads().
+  // W5 (bf16 A + hi bits) costs extra live registers, so it gets a
+  // 2-tile budget and MT is chunked too; W4/W8 keep 4 tiles, MT whole.
+  constexpr int BUDGET = WPolicy::kAllowBf ? 2 : 4;
+  constexpr int CI = MT < BUDGET ? MT : BUDGET;
+  constexpr int CNP = NPW < (BUDGET / CI) ? NPW : (BUDGET / CI);
+  const int ncols = WV * NPW;
+  const int nthreads = WV * SK * WAVE32;
 
-  if (n0 < N) {
-    unsigned aoff[MT];
+  const int kpb = K / WPolicy::kKpb;
+  const int nsz = K / WPolicy::kGroup;
+  r4d_gw4 pw[NPW];
+  r4d_gu1 ph[NPW];
+  r4d_gu1 ps[NPW];
+  const int ntlast = N / 16 - 1;
 #pragma unroll
-    for (int i = 0; i < MT; i++)
-      aoff[i] = rowGo((unsigned)lda, (mt0 + i) * 16, M - 1, lane) + (unsigned)kbase;
-    r4d_gu2 pa[MT];
-#pragma unroll
-    for (int i = 0; i < MT; i++) pa[i] = (r4d_gu2)(const unsigned long long*)(A + aoff[i]);
-
-    const int kpb = K / WPolicy::kKpb;
-    const int nsz = K / WPolicy::kGroup;
-    r4d_gw4 pw[NPW];
-    r4d_gu1 ph[NPW];
-    r4d_gu1 ps[NPW];
-    const int ntlast = N / 16 - 1;
-#pragma unroll
-    for (int j = 0; j < NPW; j++) {
-      const int t = (nt0 + j) < ntlast ? (nt0 + j) : ntlast;
-      pw[j] = (r4d_gw4)(const uint4v*)(Wq) +
+  for (int j = 0; j < NPW; j++) {
+    const int t = (nt0 + j) < ntlast ? (nt0 + j) : ntlast;
+    pw[j] = (r4d_gw4)(const uint4v*)(Wq) +
+            (size_t)(t * kpb + kbase / WPolicy::kKpb) * WAVE32 + lane;
+    if constexpr (WPolicy::kHasHi) {
+      ph[j] = (r4d_gu1)(const unsigned*)(Whi) +
               (size_t)(t * kpb + kbase / WPolicy::kKpb) * WAVE32 + lane;
-      if constexpr (WPolicy::kHasHi) {
-        ph[j] = (r4d_gu1)(const unsigned*)(Whi) +
-                (size_t)(t * kpb + kbase / WPolicy::kKpb) * WAVE32 + lane;
-      }
-      ps[j] = (r4d_gu1)(const unsigned*)(Wsz) +
-              (size_t)(t * nsz + kbase / WPolicy::kGroup) * 16 + (lane & 15);
     }
+    ps[j] = (r4d_gu1)(const unsigned*)(Wsz) +
+            (size_t)(t * nsz + kbase / WPolicy::kGroup) * 16 + (lane & 15);
+  }
+  constexpr int bpg = WPolicy::kGroup / WPolicy::kKpb;
 
-    constexpr int bpg = WPolicy::kGroup / WPolicy::kKpb;
+  for (int i0 = 0; i0 < MT; i0 += CI) {
+   for (int c0 = 0; c0 < NPW; c0 += CNP) {
+    v8f acc[CNP][CI];
+#pragma unroll
+    for (int j = 0; j < CNP; j++)
+#pragma unroll
+      for (int i = 0; i < CI; i++) acc[j][i] = (v8f)(0.f);
+
+    r4d_gu2 pa[CI];
+#pragma unroll
+    for (int i = 0; i < CI; i++)
+      pa[i] = (r4d_gu2)(const unsigned long long*)(
+          A + rowGo((unsigned)lda, (mt0 + i0 + i) * 16, M - 1, lane) + (unsigned)kbase);
 
     for (int g = 0; g < groups; g++) {
-      float sc[NPW];
-      __half2 nz[NPW];
+      float sc[CNP];
+      __half2 nz[CNP];
 #pragma unroll
-      for (int j = 0; j < NPW; j++) {
-        const unsigned sz = ps[j][(size_t)g * 16];
+      for (int j = 0; j < CNP; j++) {
+        const unsigned sz = ps[c0 + j][(size_t)g * 16];
         sc[j] = __half2float(__ushort_as_half((unsigned short)(sz & 0xFFFFu)));
         nz[j] = __half2half2(__ushort_as_half((unsigned short)(sz >> 16)));
       }
 
-      v8f g_acc[NPW][MT];
+      v8f g_acc[CNP][CI];
 #pragma unroll
       for (int b = 0; b < bpg; b++) {
-        uint4v wv[NPW];
-        unsigned hv[NPW];
+        uint4v wv[CNP];
+        unsigned hv[CNP];
 #pragma unroll
-        for (int j = 0; j < NPW; j++) {
+        for (int j = 0; j < CNP; j++) {
           const size_t o = (size_t)(g * bpg + b) * WAVE32;
-          wv[j] = NT ? __builtin_nontemporal_load(&pw[j][o]) : pw[j][o];
+          wv[j] = NT ? __builtin_nontemporal_load(&pw[c0 + j][o]) : pw[c0 + j][o];
           if constexpr (WPolicy::kHasHi)
-            hv[j] = NT ? __builtin_nontemporal_load(&ph[j][o]) : ph[j][o];
+            hv[j] = NT ? __builtin_nontemporal_load(&ph[c0 + j][o]) : ph[c0 + j][o];
           else
             hv[j] = 0u;
         }
 #pragma unroll
         for (int s = 0; s < WPolicy::kStepsPerBlk; s++) {
           const int u = b * WPolicy::kStepsPerBlk + s;
-          v8h afrag[MT];
+          v8h afrag[CI];
 #pragma unroll
-          for (int i = 0; i < MT; i++) {
+          for (int i = 0; i < CI; i++) {
             if constexpr (WPolicy::kAllowBf) afrag[i] = fragA_maybe_bf(pa[i], u, bf);
             else                             afrag[i] = fragA_f16(pa[i], u);
           }
 #pragma unroll
-          for (int j = 0; j < NPW; j++) {
+          for (int j = 0; j < CNP; j++) {
             const v8h bfrag = WPolicy::dequant(wv[j], hv[j], s, nz[j]);
 #pragma unroll
-            for (int i = 0; i < MT; i++)
+            for (int i = 0; i < CI; i++)
               g_acc[j][i] = u == 0 ? mmah(afrag[i], bfrag, (v8f)(0.f))
                                    : mmah(afrag[i], bfrag, g_acc[j][i]);
           }
         }
       }
 #pragma unroll
-      for (int j = 0; j < NPW; j++)
+      for (int j = 0; j < CNP; j++)
 #pragma unroll
-        for (int i = 0; i < MT; i++)
+        for (int i = 0; i < CI; i++)
 #pragma unroll
           for (int e = 0; e < (ONE ? 1 : 8); e++)
             acc[j][i][e] = fmaf(g_acc[j][i][e], sc[j], acc[j][i][e]);
 #pragma unroll
-      for (int i = 0; i < MT; i++) pa[i] += (WPolicy::kGroup / 16) * 4;
+      for (int i = 0; i < CI; i++) pa[i] += (WPolicy::kGroup / 16) * 4;
     }
-  }
 
-  const int ncols = WV * NPW;
-  const int nthreads = WV * SK * WAVE32;
-  if constexpr (ONE) {
-    static_assert(MT == 1, "the one-row epilogue needs one row tile");
-    if (SK == 1) {
+    if constexpr (ONE) {
+      static_assert(MT == 1, "the one-row epilogue needs one row tile");
+      if (SK == 1) {
+        if (lane < 16) {
+#pragma unroll
+          for (int j = 0; j < CNP; j++) {
+            const int n = (nt0 + c0 + j) * 16 + lane;
+            if (n < N) C[n] = (__hip_bfloat16)(0.f + acc[j][0][0]);
+          }
+        }
+        continue;
+      }
       if (lane < 16) {
 #pragma unroll
-        for (int j = 0; j < NPW; j++) {
-          const int n = (nt0 + j) * 16 + lane;
-          if (n < N) C[n] = (__hip_bfloat16)(0.f + acc[j][0][0]);
-        }
+        for (int j = 0; j < CNP; j++)
+          red[((col_local * NPW + c0 + j) * SK + ksplit) * 16 + lane] = acc[j][0][0];
       }
-      return;
+      __syncthreads();
+      for (int idx = tid; idx < CNP * 16; idx += nthreads) {
+        const int col = col_local * NPW + c0 + idx / 16;
+        const int n = (blockIdx.x * ncols + col) * 16 + idx % 16;
+        float v = 0.f;
+        for (int s = 0; s < SK; s++) v += red[(col * SK + s) * 16 + idx % 16];
+        if (n < N) C[n] = (__hip_bfloat16)v;
+      }
+      continue;
     }
-    if (lane < 16) {
-#pragma unroll
-      for (int j = 0; j < NPW; j++)
-        red[((col_local * NPW + j) * SK + ksplit) * 16 + lane] = acc[j][0][0];
-    }
-    __syncthreads();
-    for (int idx = tid; idx < ncols * 16; idx += nthreads) {
-      const int col = idx / 16, n = (blockIdx.x * ncols + col) * 16 + idx % 16;
-      float v = 0.f;
-      for (int s = 0; s < SK; s++) v += red[(col * SK + s) * 16 + idx % 16];
-      if (n < N) C[n] = (__hip_bfloat16)v;
-    }
-    return;
-  }
 
 #pragma unroll
-  for (int i = 0; i < MT; i++) {
-    __syncthreads();
+    for (int ii = 0; ii < CI; ii++) {
+      const int i = i0 + ii;
+      __syncthreads();
 #pragma unroll
-    for (int j = 0; j < NPW; j++) {
-      const int slot = ((col_local * NPW + j) * SK + ksplit) * 256;
+      for (int j = 0; j < CNP; j++) {
+        const int slot = ((col_local * NPW + c0 + j) * SK + ksplit) * 256;
 #pragma unroll
-      for (int e = 0; e < 8; e++) red[slot + e * WAVE32 + lane] = acc[j][i][e];
+        for (int e = 0; e < 8; e++) red[slot + e * WAVE32 + lane] = acc[j][ii][e];
+      }
+      __syncthreads();
+      for (int idx = tid; idx < CNP * 256; idx += nthreads) {
+        const int col = col_local * NPW + c0 + (idx >> 8), off = idx & 255;
+        float v = 0.f;
+        for (int s = 0; s < SK; s++) v += red[(col * SK + s) * 256 + off];
+        const int l = off & 31;
+        const int n = (blockIdx.x * ncols + col) * 16 + (l & 15);
+        const int m = (mt0 + i) * 16 + 8 * (l >> 4) + (off >> 5);
+        if (n < N && m < M) C[(size_t)m * ldc + n] = (__hip_bfloat16)v;
+      }
     }
-    __syncthreads();
-    for (int idx = tid; idx < ncols * 256; idx += nthreads) {
-      const int col = idx >> 8, off = idx & 255;
-      float v = 0.f;
-      for (int s = 0; s < SK; s++) v += red[(col * SK + s) * 256 + off];
-      const int l = off & 31;
-      const int n = (blockIdx.x * ncols + col) * 16 + (l & 15);
-      const int m = (mt0 + i) * 16 + 8 * (l >> 4) + (off >> 5);
-      if (n < N && m < M) C[(size_t)m * ldc + n] = (__hip_bfloat16)v;
-    }
+   }
   }
 }
 
