@@ -7004,6 +7004,13 @@ TEST(dma_unhanded_count_never_leaks_armed_words) {
     CHECK_EQ(Mover::dma_unhanded_count(8, 3), 5);   /* RAD_E_FULL after 3 lists */
     CHECK_EQ(Mover::dma_unhanded_count(2, 5), 0);   /* took > armed is impossible; clamp */
     CHECK_EQ(Mover::dma_unhanded_count(-1, 0), 0);
+    /* Partial-arm failure: rad_event_dma fails at i with only `armed` words armed (k may be
+     * larger); completion must cover exactly [0, armed), never [0, k) -- completing an
+     * unarmed event returns RAD_E_STATE and would fatal() a recoverable refusal. */
+    CHECK_EQ(Mover::dma_unhanded_count(0, 0), 0);   /* failed on first arm: nothing armed */
+    CHECK_EQ(Mover::dma_unhanded_count(1, 0), 1);   /* failed at i=1: only event 0 armed */
+    CHECK_EQ(Mover::dma_unhanded_count(2, 0), 2);   /* failed at i=2 of k=8: events 0..1 only */
+    CHECK_EQ(Mover::dma_unhanded_count(3, 1), 2);   /* partial arm + one list handed */
 }
 
 RAD_TEST_MAIN()
