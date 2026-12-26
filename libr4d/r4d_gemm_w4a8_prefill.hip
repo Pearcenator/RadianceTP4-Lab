@@ -104,7 +104,10 @@ __global__ __launch_bounds__(WM * WN * 32, 4) void r4d_gemm_w4a8_prefill_kernel(
 #define PF_APOS(r, h, u) ((r) * 16 + ((((h) * 8 + (u) * 2)) ^ ((((r) >> 1) & 3) << 2)))
 
   v8f_t acc[TN][TM];
-  v8i_t g[TN][TM];
+  // TM is processed in chunks of at most 4 so only one chunk's int32 sums (g) are live at a
+  // time; the TM=8 tile otherwise holds 128 accumulator/sum registers and spills. Each chunk
+  // re-reads its LDS fragments and folds into acc in the same k order, so results are identical.
+  constexpr int TMCH = TM <= 4 ? TM : 4;
 #pragma unroll
   for (int j = 0; j < TN; j++)
 #pragma unroll
@@ -160,30 +163,9 @@ __global__ __launch_bounds__(WM * WN * 32, 4) void r4d_gemm_w4a8_prefill_kernel(
       // A group's first WMMA seeds C with 0x4B400000 (the float 1.5 * 2^23), so the int32 sum's
       // bits read as a float are 12582912 + sum while |sum| < 2^22. The fold below multiplies that
       // float by the scale, and the bias 12582912 * sum(scale) is removed after the K loop.
-#pragma unroll
-      for (int u = 0; u < BK / 16; u++) {
-        v2i_t af[TM];
-#pragma unroll
-        for (int i = 0; i < TM; i++) {
-          const int row = (wm * TM + i) * 16 + (lane & 15);
-          af[i] = *(const v2i_t*)(lds_a + PF_APOS(row, half, u));
-        }
-#pragma unroll
-        for (int j = 0; j < TN; j++) {
-          const v2i_t bf =
-              pf_dq8(*(const unsigned*)(lds_w + (size_t)(wn * TN + j) * 128 + lane * 4 + u));
-#pragma unroll
-          for (int i = 0; i < TM; i++)
-            g[j][i] = ((k0 % GRP) == 0 && u == 0)
-                          ? __builtin_amdgcn_wmma_i32_16x16x16_iu8_w32_gfx12(
-                                true, af[i], true, bf, (v8i_t)(0x4B400000), false)
-                          : __builtin_amdgcn_wmma_i32_16x16x16_iu8_w32_gfx12(
-                                true, af[i], true, bf, g[j][i], false);
-        }
-      }
-
-      if ((k0 + BK) % GRP == 0) {                    // fold the closed group into the f32 acc
-        float sc[TN];
+      float sc[TN];
+      const bool fold = ((k0 + BK) % GRP == 0);
+      if (fold) {                    // group scale, decoded once per k block, not per chunk
 #pragma unroll
         for (int j = 0; j < TN; j++) {
           sc[j] = __half2float(__ushort_as_half((unsigned short)(scv[j] & 0xFFFFu)));
@@ -192,13 +174,41 @@ __global__ __launch_bounds__(WM * WN * 32, 4) void r4d_gemm_w4a8_prefill_kernel(
           if (VOPD) asm("" : "+v"(sc[j]));
           csum[j] += sc[j];
         }
+      }
 #pragma unroll
-        for (int j = 0; j < TN; j++)
+      for (int t0 = 0; t0 < TM; t0 += TMCH) {
+        v8i_t g[TN][TMCH];
+#pragma clang loop unroll(disable)
+        for (int u = 0; u < BK / 16; u++) {
+          v2i_t af[TMCH];
 #pragma unroll
-          for (int i = 0; i < TM; i++)
+          for (int ii = 0; ii < TMCH; ii++) {
+            const int row = (wm * TM + t0 + ii) * 16 + (lane & 15);
+            af[ii] = *(const v2i_t*)(lds_a + PF_APOS(row, half, u));
+          }
 #pragma unroll
-            for (int e = 0; e < 8; e++)
-              acc[j][i][e] = fmaf(__uint_as_float((unsigned)g[j][i][e]), sc[j], acc[j][i][e]);
+          for (int j = 0; j < TN; j++) {
+            const v2i_t bf =
+                pf_dq8(*(const unsigned*)(lds_w + (size_t)(wn * TN + j) * 128 + lane * 4 + u));
+#pragma unroll
+            for (int ii = 0; ii < TMCH; ii++)
+              g[j][ii] = ((k0 % GRP) == 0 && u == 0)
+                            ? __builtin_amdgcn_wmma_i32_16x16x16_iu8_w32_gfx12(
+                                  true, af[ii], true, bf, (v8i_t)(0x4B400000), false)
+                            : __builtin_amdgcn_wmma_i32_16x16x16_iu8_w32_gfx12(
+                                  true, af[ii], true, bf, g[j][ii], false);
+          }
+        }
+        if (fold) {
+#pragma unroll
+          for (int j = 0; j < TN; j++)
+#pragma unroll
+            for (int ii = 0; ii < TMCH; ii++)
+#pragma unroll
+              for (int e = 0; e < 8; e++)
+                acc[j][t0 + ii][e] =
+                    fmaf(__uint_as_float((unsigned)g[j][ii][e]), sc[j], acc[j][t0 + ii][e]);
+        }
       }
 
       if (k0 + BK < K) {
