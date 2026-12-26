@@ -1536,10 +1536,29 @@ static uint64_t pass_key(RadCtx* c, const RadBatch* batch, const int32_t*) {
      * dense-or-selecting choice on the card); the context pass issues none. */
     if (batch->draft_pass) return batch->draft_pass > 0 ? 9u : 17u;
     if (batch->phase != RAD_PHASE_DECODE) return 0;
-    const StepPlan p = plan(*models[rad_slot(c)], batch);
+    Model& m = *models[rad_slot(c)];
+    const StepPlan p = plan(m, batch);
+    /* Last-layer tail_meta compaction (rows.n / rows.ids / compact batch) can apply only when
+     * prefill rows are present (p.P > 0). Its host mirror is rank-local, so a recorded key that
+     * ignored it could replay a differently shaped pass on another rank: unrecorded. */
+    if (m.tail_meta && p.P > 0) return 0;
+    /* Per-layer direct / ring_bound flip what the step issues (select promotion, DFly snapshot
+     * direct path, streamed-ring selection). Mix both bits per layer, mirroring step()'s
+     * computation; ring_bound is queried before front() staging, so it may over-approximate
+     * (splitting keys is safe, merging differently shaped passes is not). */
+    uint64_t layer_bits = 0;
+    for (size_t i = 0; i < m.layers.size(); ++i) {
+        const Layer& l = m.layers[i];
+        if (l.sliding) continue;
+        const bool rb = l.attn.ring_bound(c, batch);
+        const bool select_eff = p.select || rb;
+        const auto* kb0 = kv_batch(batch, l.attn.kv);
+        const bool direct = select_eff && !(kb0 && kb0->stream) && m.df.snaps((int)i);
+        layer_bits = layer_bits * 131u + (rb ? 2u : 0u) + (direct ? 1u : 0u);
+    }
     /* The gather-or-direct head choice changes what the step issues; the key separates it. */
     return 1u | (p.select ? 2u : 0u) | (p.nonabs ? 4u : 0u) |
-           (head_reads_all_rows(batch, p) ? 8u : 0u);
+           (head_reads_all_rows(batch, p) ? 8u : 0u) | (layer_bits << 4);
 }
 } // namespace hyv4flash
 
