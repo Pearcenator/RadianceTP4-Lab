@@ -56,6 +56,10 @@
 
 namespace rad {
 
+/* Collective abort latch, implemented in runtime/issue.cpp (Fix #2 asymmetric-skip guard). */
+void collective_abort_set(int step, int st);
+int  collective_abort_get(int step);
+
 /* Fair FIFO per-card step/remap gate: every GPU step (TP=1 and TP>=2) and every TpCardPause
  * acquires its cards' gates exclusively in ascending card order. Serializing per-card GPU steps
  * prevents concurrent HSA compute/copy queues on the same card from triggering MES CWSR wave
@@ -1696,6 +1700,7 @@ void Engine::rank_loop(int index) {
     Rank& r = *ranks_[(size_t)index];
     if (r.ctx.bind_thread() < 0) {
         RAD_ERR("rank %d: could not bind its device", index);
+        collective_abort_set(0, RAD_E_DEVICE);
         step_status_.store(RAD_E_DEVICE, std::memory_order_release);
     }
 
@@ -1710,6 +1715,7 @@ void Engine::rank_loop(int index) {
             const RadBatch* mine = gen_ ? gen_->batch_for(index) : sched_.batch_for(index);
             if (!mine) {
                 RAD_ERR("rank %d: the builder has no batch for this rank", index);
+                collective_abort_set(b->step, RAD_E_STATE);
                 step_status_.store(RAD_E_STATE, std::memory_order_release);
                 barrier_->arrive_and_wait();
                 continue;
@@ -1744,6 +1750,9 @@ void Engine::rank_loop(int index) {
             const bool enc_follower = b->enc != 0 && index > 0;
             int s = (what == kIssueSampler || enc_follower) ? RAD_OK : r.ctx.run_step(b);
             if (s < 0) {
+                /* Publish this rank's abort immediately so peers skip any remaining collectives of
+                 * this step instead of advancing the shared ArInst counters asymmetrically. */
+                collective_abort_set(b->step, s);
                 RAD_ERR("rank %d step %d: %s", index, b->step, r.ctx.step_error());
                 step_status_.store(s, std::memory_order_release);
             } else if (b->n_out > 0 && what != kIssueModel) {
@@ -1764,6 +1773,7 @@ void Engine::rank_loop(int index) {
                         s = issue_think_exit_rows(r);
                     if (s >= 0) s = r.sampler.run(&r.ctx, r.program.logits_buf, r.tok_buf);
                     if (s < 0) {
+                        collective_abort_set(b->step, s);
                         RAD_ERR("rank %d step %d: sampler: %s", index, b->step, rad_strerror(s));
                         step_status_.store(s, std::memory_order_release);
                     }
@@ -1875,6 +1885,7 @@ int Engine::issue_ahead(const RadBatch** out) {
         std::any_of(ranks_.begin(), ranks_.end(), [](const auto& rank) {
             return rank->mover.any_promote_ready();
         });
+    if (collective_abort_get(nb->step) < 0) return collective_abort_get(nb->step);
     issue_what_.store(early ? kIssueEarlyModel : kIssueModel, std::memory_order_release);
     step_batch_.store(nb, std::memory_order_release);
     barrier_->arrive_and_wait();
@@ -2244,6 +2255,7 @@ int Engine::step_loop() {
             }
             if (const int ps = prepare_release(b); ps < 0) return fail_loop(ps);
             /* An embedding program has no sampler to issue behind its pass. */
+            if (collective_abort_get(b->step) < 0) return fail_loop(collective_abort_get(b->step));
             issue_what_.store(embedding_ ? kIssueModel : kIssueAll, std::memory_order_release);
             step_batch_.store(b, std::memory_order_release);
             barrier_->arrive_and_wait();      /* release the ranks */
@@ -2268,6 +2280,7 @@ int Engine::step_loop() {
                 build_ready_  = true;
                 build_status_ = bst;
             }
+            if (collective_abort_get(b->step) < 0) return fail_loop(collective_abort_get(b->step));
             issue_what_.store(kIssueSampler, std::memory_order_release);
             step_batch_.store(b, std::memory_order_release);
             barrier_->arrive_and_wait();

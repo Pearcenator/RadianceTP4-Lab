@@ -26,8 +26,40 @@
 #include "wtab.h"
 
 #include <cstring>
+#include <atomic>
 
 namespace rad {
+
+/* Collective abort latch (Fix #2, Wave 9): one packed atomic per step epoch. A TP step is issued
+ * concurrently on one thread per rank; if any rank refuses or aborts an op mid-step, that rank
+ * stops issuing the rest (step_status_ < 0) while its peers would keep going and launch later
+ * collectives on the shared ArInst, advancing seq_ctrs/my_flags asymmetrically. The latch stops
+ * every peer from launching any further collective in that step. Packed as (epoch << 32) | status
+ * so a new step's epoch makes a previous step's error invisible without a clear barrier, and the
+ * steady-state cost is one relaxed/acquire atomic load per collective launch only. */
+namespace {
+std::atomic<uint64_t> g_collective_abort_{0};
+inline uint64_t abort_pack(int step, int st) {
+    return ((uint64_t)(uint32_t)step << 32) | (uint64_t)(uint32_t)st;
+}
+}  /* namespace */
+
+void collective_abort_set(int step, int st) {
+    if (st >= 0) return;
+    const uint64_t want = abort_pack(step, st);
+    uint64_t cur = g_collective_abort_.load(std::memory_order_acquire);
+    for (;;) {
+        if ((int32_t)(cur >> 32) == step && (int32_t)(uint32_t)cur < 0) return; /* keep the first error */
+        if (g_collective_abort_.compare_exchange_weak(cur, want, std::memory_order_acq_rel,
+                                                      std::memory_order_acquire)) return;
+    }
+}
+
+int collective_abort_get(int step) {
+    const uint64_t v = g_collective_abort_.load(std::memory_order_acquire);
+    if ((int32_t)(v >> 32) != step) return RAD_OK;
+    return (int32_t)(uint32_t)v;
+}
 
 /* Column slice: `cols` narrows the last dimension and leaves every stride alone, so the declared
  * width stays the row pitch. This reads a fused projection without a copy (q and the attention
@@ -1246,6 +1278,22 @@ int Ctx::issue_body(rad_op h, const RadOperand* opd, int n_opd, int64_t n) {
     const bool host_paused = rec_ && dom == RAD_DOMAIN_HOST;
     if (host_paused) tape_pause(true);
     const int rec0 = rec_ && !host_paused ? tape_mark() : 0;
+
+    /* Asymmetric-skip guard: a collective may launch only while every TP rank's step is healthy.
+     * Once any rank aborts this step, every rank skips its remaining collectives, so the shared
+     * ArInst's seq_ctrs/my_flags advance on all ranks or on none. */
+    if (p.collective && dom == RAD_DOMAIN_DEVICE && world_size_ > 1) {
+        const int ab = collective_abort_get(batch_ ? batch_->step : 0);
+        if (ab < 0) {
+            if (step_status_ >= 0) {
+                step_fail_ = fmt("rank %d: collective op '%s' skipped because another rank aborted "
+                                 "step %d (%s)", rank_, p.info->op.c_str(),
+                                 batch_ ? batch_->step : 0, rad_strerror(ab));
+                step_status_ = ab;
+            }
+            return step_status_;
+        }
+    }
 
     /* In a staged pass a collective holds the card's link; the stager's copy lists yield meanwhile
      * (see rad_link_hold). Taken after every wait this op's operands put on the stream, so nothing

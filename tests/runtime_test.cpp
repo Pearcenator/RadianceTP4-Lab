@@ -28,6 +28,12 @@
 #include "runtime/wtab.h"
 
 #include <fcntl.h>
+
+/* Collective abort latch, implemented in core/runtime/issue.cpp (Wave 9 asymmetric-skip guard). */
+namespace rad {
+void collective_abort_set(int step, int st);
+int  collective_abort_get(int step);
+}
 #include <sys/mman.h>
 #include <unistd.h>
 
@@ -505,6 +511,44 @@ TEST(negative_launch_aborts_the_step_by_name) {
     g_rec.clear();
     CHECK_OK(f.run_op(4, 1, good, x, w, y));
     CHECK_EQ(g_rec.size(), (size_t)1);
+}
+
+/* Fix #2 asymmetric-skip guard: when any TP rank aborts a step mid-issue, every peer must skip
+ * that step's remaining collectives rather than advance the shared ArInst seq_ctrs/my_flags
+ * asymmetrically (which seeds a one-launch-behind peer flag and wedges the collective spin). The
+ * latch is keyed by the batch's step epoch, so a new step is unaffected and steady state pays one
+ * atomic load per collective launch only. */
+TEST(asymmetric_skip_guard_blocks_collectives_after_a_rank_aborts) {
+    Fixture f;
+    auto [w, x, y] = f.add_xyw();
+    rad_op ar = f.add_op("all_reduce", "numel", { 4096 }, { k_pre }, { "ar" }, nullptr, {});
+    CHECK_OK(f.start());
+
+    g_rec.clear();
+    int s1 = RAD_OK, s2 = RAD_OK;
+    const int st = f.step(4, 7, [&](Ctx& c) {
+        RadOperand opd[1] = { RAD_B(x) };
+        s1 = c.issue(ar, opd, 1, 1024);
+        /* Simulate a peer rank aborting this step after the first collective. */
+        rad::collective_abort_set(7, RAD_E_DEVICE);
+        s2 = c.issue(ar, opd, 1, 1024);
+    });
+    CHECK_EQ(s1, RAD_OK);
+    CHECK_EQ(s2, RAD_E_DEVICE);
+    CHECK_EQ(st, RAD_E_DEVICE);
+    REQUIRE_EQ(g_rec.size(), (size_t)1);       /* only the collective launched before the abort ran */
+    CHECK_EQ(std::string(g_rec[0].kernel), std::string("prefill"));
+    CHECK(std::strstr(f.ctx.step_error(), "another rank aborted") != nullptr);
+
+    /* A later step has its own epoch: the previous step's latch is invisible, so the collective
+     * launches normally again and steady-state issue is untouched. */
+    g_rec.clear();
+    CHECK_OK(f.step(4, 8, [&](Ctx& c) {
+        RadOperand opd[1] = { RAD_B(x) };
+        CHECK_OK(c.issue(ar, opd, 1, 1024));
+    }));
+    CHECK_EQ(g_rec.size(), (size_t)1);
+    CHECK_EQ(rad::collective_abort_get(8), RAD_OK);
 }
 
 /* A weight the mover has in flight is waited on with a stream wait, once per generation, and the
