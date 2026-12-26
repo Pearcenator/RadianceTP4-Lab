@@ -2524,7 +2524,7 @@ __global__ void splitk_reduce_kernel(const float* __restrict__ ws, uint16_t* __r
 }
 
 template <int RB = 0, uint32_t SB = kBlock>
-__global__ __launch_bounds__(kPWaves * kWave) R4D_WAVES((SB == 256u || RB == 8) ? 5u : 6u)
+__global__ __launch_bounds__(kPWaves * kWave) R4D_WAVES(6)
 void gemm_8a8_prefill_kernel(const uint8_t* __restrict__ A, const float* __restrict__ Sa,
                              const uint8_t* __restrict__ W, const uint16_t* __restrict__ Sw,
                              uint16_t* __restrict__ C, uint32_t M, uint32_t K, uint32_t N,

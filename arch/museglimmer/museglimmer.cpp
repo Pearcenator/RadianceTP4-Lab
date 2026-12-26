@@ -132,9 +132,11 @@ struct MuseJunction {
         rad_op_writes(b, op, wr, 4);
         hi = band;
         if (allow_sp && g.world == 4 && g.max_tok >= sp_lo) {
-            /* Declare op_sp over the full step bound: T <= sp_hi runs one launch, larger T
-             * runs windowed slices of the same op (see step()). */
-            const int64_t top = g.max_tok;
+            /* Declare op_sp only up to one window (win_rows = 256): covers decode and c1..c16
+             * verify in one launch (zero multi-window P2P barrier storms). Large prefill chunks
+             * (T > 256, e.g. 8192) fall back cleanly to single-collective twoshot AR + rmsnorm
+             * (live R9700 bisect showed 32 sequential 256-row windows regressed 21K PP). */
+            const int64_t top = std::min<int64_t>(g.max_tok, win_rows);
             const RadParam ps[] = {
                 RAD_RANGE("M", 1, top), RAD_INT("n", g.n_embd),
                 RAD_F64("eps", g.eps), RAD_F64("post_eps", post_eps),
@@ -148,27 +150,16 @@ struct MuseJunction {
                 rad_op_reads(b, op_sp, rd, 2);
                 rad_op_writes(b, op_sp, wr, 4);
                 sp_hi = top;
-                hi = top; /* fits() admits prefill T; step() windows it */
+                hi = top;
             }
         }
         return RAD_OK;
     }
     bool fits(int64_t T) const { return op && T >= 1 && T <= hi; }
     void step(RadCtx* c, int64_t T) const {
-        if (op_sp && T >= sp_lo && T <= 64) {
+        if (op_sp && T >= sp_lo && T <= sp_hi) {
             RAD_ISSUE_N(c, op_sp, T, brows(x, T), brows(res, T), RAD_W(w), brows(q8, T),
                         brows(s8, T), RAD_NONE, RAD_W(wp));
-            return;
-        }
-        if (op_sp && T > 64) {
-            /* Windowed prefill: fixed win_rows slices, identical for j_am and j_ma. */
-            for (int64_t r0 = 0; r0 < T; r0 += win_rows) {
-                const int64_t rows = std::min<int64_t>(win_rows, T - r0);
-                RAD_ISSUE_N(c, op_sp, rows, brow_slice(x, r0, rows, n_embd),
-                            brow_slice(res, r0, rows, n_embd), RAD_W(w),
-                            brow_slice(q8, r0, rows, n_embd),
-                            brow_slice(s8, r0, rows, n_embd / 256), RAD_NONE, RAD_W(wp));
-            }
             return;
         }
         RAD_ISSUE_N(c, op, T, brows(x, T), brows(res, T), RAD_W(w), brows(q8, T), brows(s8, T),

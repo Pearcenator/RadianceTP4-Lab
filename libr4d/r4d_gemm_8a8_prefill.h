@@ -356,54 +356,6 @@ __device__ __forceinline__ void gemm_8a8_prefill_body(
         }
     };
 
-    /* SB=256 only: run the four kPFK halves in a runtime, non-unrolled loop instead of four
-     * inlined tile() instantiations. Unrolling kept all four tiles' prefetch state live at
-     * once on top of raw+out (128 regs) -> 83 spills at the 240-VGPR 6-wave budget, and the
-     * C-store offset chain spilled with it. Here nxt/pa are loaded only after each half's
-     * WMMAs, and one tile's registers die before the next half. Same loads, same WMMA order,
-     * same fold. kTPB==2 keeps the tuned unrolled tile(). */
-    auto tile_loop = [&](uint32_t kb, bool has_next) {
-#pragma clang loop unroll(disable)
-        for (uint32_t H = 0; H < kTPB; ++H) {
-            lds_barrier();
-            /* Single weight buffer: load this half's tiles here instead of keeping a
-             * prefetched nxt buffer live across the WMMAs (16 regs). */
-            Stage8 cur[kPTW];
-#pragma unroll
-            for (uint32_t i = 0; i < kPTW; ++i)
-                cur[i] = ROWM ? row_stage(i, kb * SB + H * kPFK)
-                              : stage8_load((w_wave[i] + (size_t)((kb * SB + H * kPFK) / kSuperK) *
-                                             kTileBytes) + w_lane_off, true);
-#pragma unroll
-            for (uint32_t ks = 0; ks < kPFK / kK; ++ks) {
-#pragma unroll
-                for (uint32_t j = 0; j < kPTA; ++j) {
-                    const i2v bf = ld_b(s_a[H & 1u], j, ks);
-#pragma unroll
-                    for (uint32_t i = 0; i < kPTW; ++i)
-                        raw[i][j] = mma_i8(frag_of(cur[i], ks), bf,
-                                           (H == 0u && ks == 0u) ? rb_first<kBiasAcc ? 1 : 0>() : raw[i][j]);
-                }
-            }
-            if (H + 1u < kTPB || has_next) {
-                const uint32_t c1 = kb * SB + (H + 1u) * kPFK;
-                pa = stage8_load((a_blk + c1) + a_off, true);
-                if (H + 1u < kTPB) {
-                    st_a(s_a[(H + 1u) & 1u], pa);
-                    if (H == kTPB - 2u && has_next) s_as[(kb + 1u) % 2u][tid % kBM] = scn;
-                }
-                if (H == kTPB - 1u)
-                    scn = *(const float*)((const uint8_t*)(s_blk + min(kb + 2u, nkb - 1u)) + s_off);
-            }
-            sched_barrier();
-        }
-        if constexpr (RB == 0 && !ROWF) {
-#pragma unroll
-            for (uint32_t j = 0; j < kPTA; ++j)
-                asv[j] = s_as[kb % 2u][arow + j * 16u + frag_c(lane)];
-        }
-    };
-
     auto run_block = [&](uint32_t kb, auto has_next_c) {
         constexpr bool kHasNext = decltype(has_next_c)::value;
         // The weight's scales for this block, read ahead of the tiles that hide them: one bf16 for
@@ -427,11 +379,14 @@ __device__ __forceinline__ void gemm_8a8_prefill_body(
             for (uint32_t i = 0; i < kPTW; ++i)
                 w8[i] = *(const uint4*)((const uint8_t*)(sw_wave_t[i] + kb * 16u) + sw_lane_off);
         }
-        if constexpr (kTPB == 2u && RB != 8 && !ROWM) {
+        if constexpr (kTPB == 2u) {
             tile(kb, PrefillHalf<0u>{}, std::true_type{}, has_next_c, w0, w1);
             tile(kb, PrefillHalf<1u>{}, has_next_c, std::false_type{}, w1, w0);
         } else {
-            tile_loop(kb, kHasNext);
+            tile(kb, PrefillHalf<0u>{}, std::true_type{}, std::false_type{}, w0, w1);
+            tile(kb, PrefillHalf<1u>{}, std::true_type{}, std::false_type{}, w1, w0);
+            tile(kb, PrefillHalf<2u>{}, std::true_type{}, has_next_c, w0, w1);
+            tile(kb, PrefillHalf<3u>{}, has_next_c, std::false_type{}, w1, w0);
         }
         if constexpr (RB != 0) {
             if (kb % kRbFlush == 0u && kb) {   // the last kRbFlush blocks' bias, before this fold
@@ -463,38 +418,47 @@ __device__ __forceinline__ void gemm_8a8_prefill_body(
 #pragma unroll
             for (uint32_t i = 0; i < kPTW; ++i) {
                 float wsc[8];
-                const uint32_t d[4] = { ROWM ? 0u : w8[i].x, ROWM ? 0u : w8[i].y,
-                                        ROWM ? 0u : w8[i].z, ROWM ? 0u : w8[i].w };
                 if constexpr (ROWM) {
                     const uint16_t* const sw_base = sw_wave + (size_t)i * 16u * sw_ld + kb;
 #pragma unroll
                     for (uint32_t r = 0u; r < 8u; ++r)
                         wsc[r] = bscale(ldg_u16(sw_base + sw_half_off + r * sw_ld));
+                } else {
+                    const uint32_t d[4] = { w8[i].x, w8[i].y, w8[i].z, w8[i].w };
+#pragma unroll
+                    for (uint32_t t = 0; t < 4u; ++t) {
+                        wsc[2 * t]     = __uint_as_float(d[t] << 16);
+                        wsc[2 * t + 1] = __uint_as_float(d[t] & 0xFFFF0000u);
+                    }
                 }
                 /* -bias * scale is exact (a bf16 scale has 8 significant bits, the bias is 3 * 2^22), so
                  * fma(raw, wsc, wbias) is sum * wsc rounded once: a slot folds in two instructions, not
-                 * three. The activation's scale is a full f32; its product with the bias would round.
-                 * Fold one slot at a time instead of materialising wsc/wbias/rw arrays: at SB=256
-                 * the three 8-float arrays held live across the j loop pushed the fold past the
-                 * 240-VGPR budget. Same per-slot fma order, bit-identical. */
+                 * three. The activation's scale is a full f32; its product with the bias would round. */
+                float wbias[8];
+#pragma unroll
+                for (uint32_t t = 0; t < 8u; ++t) wbias[t] = -kRbBiasF * wsc[t];
 #pragma unroll
                 for (uint32_t j = 0; j < kPTA; ++j) {
                     const float as = asv[j];
                     if constexpr (kBiasAcc) {
+                        float rw[8];
 #pragma unroll
-                        for (uint32_t t = 0; t < 8u; ++t) {
-                            float w;
-                            if constexpr (ROWM) w = wsc[t];
-                            else w = (t & 1u) ? __uint_as_float(d[t >> 1] & 0xFFFF0000u)
-                                              : __uint_as_float(d[t >> 1] << 16);
-                            out[i][j][t] = __builtin_fmaf(
-                                __builtin_fmaf(raw[i][j][t], w, -kRbBiasF * w), as, out[i][j][t]);
-                        }
+                        for (uint32_t t = 0; t < 8u; ++t)
+                            rw[t] = __builtin_fmaf(raw[i][j][t], wsc[t], wbias[t]);
+#pragma unroll
+                        for (uint32_t t = 0; t < 8u; ++t)
+                            out[i][j][t] = __builtin_fmaf(rw[t], as, out[i][j][t]);
                         continue;
                     }
+                    float s[8], rf[8];
+#pragma unroll
+                    for (uint32_t t = 0; t < 8u; ++t) s[t] = as * wsc[t];
 #pragma unroll
                     for (uint32_t t = 0; t < 8u; ++t)
-                        out[i][j][t] = __builtin_fmaf(acc_i32(raw[i][j][t]), as * wsc[t], out[i][j][t]);
+                        rf[t] = kBiasAcc ? (raw[i][j][t] - kRbBiasF) : acc_i32(raw[i][j][t]);
+#pragma unroll
+                    for (uint32_t t = 0; t < 8u; ++t)
+                        out[i][j][t] = __builtin_fmaf(rf[t], s[t], out[i][j][t]);
                 }
                 if constexpr (kHasNext) {
                     if (i == 0u) st_a(s_a[0], pa);
@@ -537,14 +501,11 @@ __device__ __forceinline__ void gemm_8a8_prefill_body(
 
     // D is [weight row][activation row]: eight consecutive columns of one C row a lane a tile.
     const uint32_t nbase = n0 + ww * kPTW * 16u + acc_row(lane, 0);
-    /* Wave-uniform SGPR C base + 32-bit VGPR byte offset, mirroring a_blk/a_off: a per-lane
-     * 64-bit `crow` chain was the register the compiler spilled at SB=256. */
-    const uint16_t* const c_blk = C + (size_t)m0 * N;
 #pragma unroll
     for (uint32_t j = 0; j < kPTA; ++j) {
         const uint32_t m = m0 + arow + j * 16u + frag_c(lane);
         if (m < M) {
-            const uint32_t coff = ((arow + j * 16u + frag_c(lane)) * N + nbase) * 2u;
+            uint16_t* const crow = C + (size_t)m * N + nbase;
 #pragma unroll
             for (uint32_t i = 0; i < kPTW; ++i) {
                 f8v v = out[i][j];
@@ -558,7 +519,7 @@ __device__ __forceinline__ void gemm_8a8_prefill_body(
                     for (uint32_t t = 0; t < 8; ++t) v[t] *= Rs[n + t];
                 }
                 /* Packed in whole registers (bf16x2_rne, f32_to_bf16's bits). */
-                *(uint4*)((const uint8_t*)c_blk + coff + i * 32u) =
+                *(uint4*)(crow + i * 16u) =
                     make_uint4(bf16x2_rne(v[0], v[1]), bf16x2_rne(v[2], v[3]),
                                bf16x2_rne(v[4], v[5]), bf16x2_rne(v[6], v[7]));
             }

@@ -3170,12 +3170,14 @@ inline void MoeQ::pass(RadCtx* c_, int64_t T, int64_t r0, int64_t rows, bool own
         rows * k < std::max<int64_t>(512, 4 * cohorts[0].len) &&
         !(2 * ct_wq[0] <= 1024 && g.n_embd >= 2048);
     const bool use_gu_fused = use_gu_gated || use_gu_relu2_fp8 || use_gu_swiglu_fp8;
-    /* ML5 fused IQR-V4 w1: rows <= 4 bounds every expert run to <= 4, the kernel's fused
-     * epilogue's domain; larger passes keep op[0] + gq_exp (egu + standalone quant). The
-     * fused launch carries a split-slot operand (RAD_NONE when no split) because
-     * moe_iqr_launch reads q/s one and two slots past it. */
+    /* ML5 fused IQR-V4 w1: rows in [2, 4] bounds every expert run to <= 4 while keeping
+     * c1 (rows == 1) on the higher-occupancy KW=4 unfused path (live R9700 A/B: unfused
+     * wins c1 by +30% at 143.9 vs 110.7 tok/s, while fused wins c4 by +16.5% at 428.2 vs
+     * 367.5 tok/s). Larger passes keep op[0] + gq_exp (egu + standalone quant). The fused
+     * launch carries a split-slot operand (RAD_NONE when no split) because moe_iqr_launch
+     * reads q/s one and two slots past it. */
     const bool use_gu_fused_iqr = ml5_fused_w1 && !use_gu_fused && !ct_posted && !split_on &&
-                                  !op_gu_bias && rows <= 4;
+                                  !op_gu_bias && rows >= 2 && rows <= 4;
     if (act_bf16())
         RAD_ISSUE_N(c_, op_gu, rows, brow_slice(w.h.x, r0, rows, g.n_embd),
                     RAD_WTAB(w_gu[0], ne), brows(w.sorted, rows * k), brows(w.eoff, ne + 1),
