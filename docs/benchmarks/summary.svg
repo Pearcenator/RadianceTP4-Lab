@@ -20,7 +20,7 @@
 </defs>
 <rect class="bg" x="0.5" y="0.5" width="1209" height="715" rx="10" />
 <text class="title" x="28" y="34">RadianceTP4-Lab · Production Model Speeds (4x R9700, 210 W)</text>
-<text class="sub" x="28" y="56">Radiance v2.13.0 + TP4-Lab (Waves A-F) · BetterBench 26.12.2.2 weighted decode &amp; 64K cold prefill</text>
+<text class="sub" x="28" y="56">Radiance v2.13.0 + TP4-Lab (Waves A-F + Batch 5) · BetterBench 26.12.2.2 weighted decode &amp; 64K cold prefill</text>
 <rect class="badge" x="986" y="20" width="196" height="24" rx="12" />
 <text class="badge-txt" x="1084" y="35.5" text-anchor="middle">gfx1201 · 128 GiB VRAM</text>
 <line class="grid" x1="28" y1="78" x2="1182" y2="78" />
