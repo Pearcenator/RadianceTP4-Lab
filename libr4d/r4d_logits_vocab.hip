@@ -283,6 +283,9 @@ __device__ __forceinline__ void vocab_tile(const uint8_t* w_ptr, const uint8_t* 
             const float f = alive ? fold_f32<F>(c, wrow0, kb) : 0.0f;
 #pragma unroll
             for (uint32_t j0 = 0; j0 < NT; j0 += kChunk) {
+                /* Tail chunk (NT=3: j0=2) has one phantom jj: guard every use so j never
+                 * reaches NT (no acc[NT] write, no LDS row FN read). j0/jj are unrolled
+                 * constants, so the guard folds away for full chunks. */
                 f8v raw[kChunk];
 #pragma unroll
                 for (uint32_t jj = 0; jj < kChunk; ++jj) raw[jj] = acc_zero();
@@ -293,23 +296,27 @@ __device__ __forceinline__ void vocab_tile(const uint8_t* w_ptr, const uint8_t* 
                     const i2v af = frag_of(a8[kk / 4u], kk % 4u);
 #pragma unroll
                     for (uint32_t jj = 0; jj < kChunk; ++jj)
-                        raw[jj] = mma_i8(af, frag<FK>(s_bh, (j0 + jj) * 16, ks, lane), raw[jj]);
+                        if (j0 + jj < NT)
+                            raw[jj] = mma_i8(af, frag<FK>(s_bh, (j0 + jj) * 16, ks, lane), raw[jj]);
                 }
 #pragma unroll
                 for (uint32_t jj = 0; jj < kChunk; ++jj)
+                    if (j0 + jj < NT)
 #pragma unroll
-                    for (uint32_t t = 0; t < 8; ++t)
-                        raw[jj][t] = __int_as_float(__float_as_int(raw[jj][t]) << 7);
+                        for (uint32_t t = 0; t < 8; ++t)
+                            raw[jj][t] = __int_as_float(__float_as_int(raw[jj][t]) << 7);
 #pragma unroll
                 for (uint32_t kk = 0; kk < kBlock / kK; ++kk) {
                     const uint32_t ks = p * kBlock + kk * kK;
                     const i2v af = frag_of(a8[kk / 4u], kk % 4u);
 #pragma unroll
                     for (uint32_t jj = 0; jj < kChunk; ++jj)
-                        raw[jj] = mma_i8(af, frag<FK>(s_bl, (j0 + jj) * 16, ks, lane), raw[jj]);
+                        if (j0 + jj < NT)
+                            raw[jj] = mma_i8(af, frag<FK>(s_bl, (j0 + jj) * 16, ks, lane), raw[jj]);
                 }
 #pragma unroll
                 for (uint32_t jj = 0; jj < kChunk; ++jj) {
+                    if (j0 + jj >= NT) continue;
                     const uint32_t j = j0 + jj;
                     const uint32_t tok = brow0 + j * 16;
                     const float ws = tok < nb ? f * XS[(size_t)tok * nkb + kb] : 0.0f;
