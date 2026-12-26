@@ -37,10 +37,10 @@
 // token tiles, each token fragment once for its NC column tiles, two chunks of steps in flight.
 //
 // Expand at four token tiles, aligned and unchained (kv_expand_staged; `stage` 1 keeps the
-// form above): a workgroup is sixteen waves, four column tiles by the four quarters. It loads its
-// 64 tokens' block into LDS once (all 64 KiB; the partial sums overlay it after a barrier), so a
-// head's block is read four times a call, not sixteen, and each wave runs the same fragments
-// through the same chain.
+// form above): a workgroup is sixteen waves, four column tiles by the four quarters. It streams
+// the 64 tokens' block through 16 KiB of LDS one 128-column quarter at a time, so a head's
+// block is read four times a call, not sixteen, and each wave runs the same fragments through
+// the same chain.
 //
 // Chained forms (r4d_chain.h): the aligned path at NC 1, chosen at decode heights (M <= 64).
 // `kv_rot`: `wht128` says the KV cache's latent rows are stored in the
@@ -694,7 +694,9 @@ int kvp_pick(RadStream s, unsigned heads, int mb, bool vec, bool chain, bool sta
     /* rotated frame: the absorb's epilogue rotates a 128-column block, which a wave holds
      * at eight column tiles (NC 8). At decode (M <= 16), NW=1 wave/WG spreads the 4 blocks across
      * 4*heads WGs (64/128 WGs instead of 16/32) and chains via r4dchain; at prefill (M > 16),
-     * MB=2 halves kv_b HBM traffic without VGPR spills (208 VGPRs, KC=1). 100% byte-identical. */
+     * MB=1 with NW=4: MB=2's 16 v8f of accumulators plus its double-buffered fragments
+     * exceeded 256 VGPRs and spilled 30-32 VGPRs to scratch, while MB=1 is spill-free. The
+     * bytes are mb-independent (the law above), so this is 100% byte-identical. */
     if constexpr (ABSORB) {
         if (rot) {
             if (!vec) return kvp_emit<true, 1, 8, false, GATE, true, R4dUnchained>(s, heads, x, w, g, y, m);
@@ -702,8 +704,8 @@ int kvp_pick(RadStream s, unsigned heads, int mb, bool vec, bool chain, bool sta
                 return chain ? kvp_emit<true, 1, 8, true, GATE, true, r4dchain, 1>(s, heads, x, w, g, y, m)
                              : kvp_emit<true, 1, 8, true, GATE, true, R4dUnchained, 1>(s, heads, x, w, g, y, m);
             }
-            return chain ? kvp_emit<true, 2, 8, true, GATE, true, r4dchain, 4>(s, heads, x, w, g, y, m)
-                         : kvp_emit<true, 2, 8, true, GATE, true, R4dUnchained, 4>(s, heads, x, w, g, y, m);
+            return chain ? kvp_emit<true, 1, 8, true, GATE, true, r4dchain, 4>(s, heads, x, w, g, y, m)
+                         : kvp_emit<true, 1, 8, true, GATE, true, R4dUnchained, 4>(s, heads, x, w, g, y, m);
         }
     }
     if (!vec) return kvp_emit<ABSORB, 1, 1, false, GATE, false, R4dUnchained>(s, heads, x, w, g, y, m);
