@@ -248,7 +248,7 @@ __device__ __forceinline__ void ar_mhc_pcn_row(
     my_flags, seq_ctrs, M, n, hc, eps, wadd, mult, slot_stride16, rank, drain, acq, pub, gate,     \
     gate_ctr
 
-template <bool WF32, uint32_t THR, int HCM, int WS>
+template <bool WF32, uint32_t THR, int HCM, int WS, bool DoWake = true>
 __device__ __forceinline__ void ar_mhc_pcn_wide_body(R4D_ARMHC_ARGS_DECL) {
     constexpr int NPEERS = WS - 1;
     extern __shared__ __attribute__((aligned(16))) uint16_t x_lds[];
@@ -262,7 +262,7 @@ __device__ __forceinline__ void ar_mhc_pcn_wide_body(R4D_ARMHC_ARGS_DECL) {
     const bool single_word = (r1 - r0 == 1) && (wpr <= (int)THR);
     int4 self_v{};
 
-    pcn_ar_wide_link_wake<WS>(peers);
+    if constexpr (DoWake) pcn_ar_wide_link_wake<WS>(peers);
     if (single_word && (int)tid < wpr) self_v = in4[(size_t)r0 * wpr + tid];
 
     r4d_ar_seq_take(seq_ctrs, R4D_AR_WIDE_MAX_BLOCKS, s_seq, s_slot);
@@ -466,12 +466,14 @@ __global__ __launch_bounds__(THR) void ar_mhc_pcn_wide_kernel(R4D_ARMHC_ARGS_DEC
 
 template <bool WF32, uint32_t THR, int HCM, int WS>
 __global__ __launch_bounds__(THR) void r4dchain_ar_mhc_pcn_wide(R4D_ARMHC_ARGS_DECL) {
+    r4d_chain_flush_scalar();
+    pcn_ar_wide_link_wake<WS>(peers);
     r4d_chain_wait();
-    ar_mhc_pcn_wide_body<WF32, THR, HCM, WS>(R4D_ARMHC_ARGS_PASS);
+    ar_mhc_pcn_wide_body<WF32, THR, HCM, WS, false>(R4D_ARMHC_ARGS_PASS);
     r4d_chain_done();
 }
 
-template <bool WF32, int HCM, int WS>
+template <bool WF32, int HCM, int WS, bool DoWake = true>
 __device__ __forceinline__ void ar_mhc_pcn_tail_body(
     R4D_ARMHC_ARGS_DECL, unsigned int* __restrict__ tail, int nbt) {
     constexpr uint32_t THR = 1024;
@@ -483,7 +485,7 @@ __device__ __forceinline__ void ar_mhc_pcn_tail_body(
     post_seq_take_nbt(seq_ctrs, R4D_AR_WIDE_MAX_BLOCKS, nbt, s_seq, s_slot);
 
     if (b < nbt) {
-        pcn_ar_wide_link_wake<WS>(peers);
+        if constexpr (DoWake) pcn_ar_wide_link_wake<WS>(peers);
         const unsigned int s = s_seq;
         const int parity = (int)s_slot;
         int4* const x4 = (int4*)x;
@@ -580,8 +582,10 @@ __global__ __launch_bounds__(1024) void ar_mhc_pcn_tail_kernel(
 template <bool WF32, int HCM, int WS>
 __global__ __launch_bounds__(1024) void r4dchain_ar_mhc_pcn_tail(
     R4D_ARMHC_ARGS_DECL, unsigned int* __restrict__ tail, int nbt) {
+    r4d_chain_flush_scalar();
+    if ((int)blockIdx.x < nbt) pcn_ar_wide_link_wake<WS>(peers);
     r4d_chain_wait();
-    ar_mhc_pcn_tail_body<WF32, HCM, WS>(R4D_ARMHC_ARGS_PASS, tail, nbt);
+    ar_mhc_pcn_tail_body<WF32, HCM, WS, false>(R4D_ARMHC_ARGS_PASS, tail, nbt);
     r4d_chain_done();
 }
 
@@ -916,7 +920,7 @@ __device__ __forceinline__ void ar_mhc_pcn_hq_row(
     y_ld, peers, my_base, my_flags, seq_ctrs, M, n, hc, eps, wadd, mult, slot_stride16, rank,      \
     drain, acq, pub, gate, gate_ctr
 
-template <bool WF32, uint32_t THR, int HCM, int WS>
+template <bool WF32, uint32_t THR, int HCM, int WS, bool DoWake = true>
 __device__ __forceinline__ void ar_mhc_pcn_hq_wide_body(R4D_ARMHC_HQ_ARGS_DECL) {
     constexpr int NPEERS = WS - 1;
     extern __shared__ __attribute__((aligned(16))) uint16_t x_lds[];
@@ -930,7 +934,7 @@ __device__ __forceinline__ void ar_mhc_pcn_hq_wide_body(R4D_ARMHC_HQ_ARGS_DECL) 
     const bool single_word = (r1 - r0 == 1) && (wpr <= (int)THR);
     int4 self_v{};
 
-    pcn_ar_wide_link_wake<WS>(peers);
+    if constexpr (DoWake) pcn_ar_wide_link_wake<WS>(peers);
     if (single_word && (int)tid < wpr) self_v = in4[(size_t)r0 * wpr + tid];
 
     r4d_ar_seq_take(seq_ctrs, R4D_AR_WIDE_MAX_BLOCKS, s_seq, s_slot);
@@ -998,12 +1002,14 @@ __global__ __launch_bounds__(THR) void ar_mhc_pcn_hq_wide_kernel(R4D_ARMHC_HQ_AR
 
 template <bool WF32, uint32_t THR, int HCM, int WS>
 __global__ __launch_bounds__(THR) void r4dchain_ar_mhc_pcn_hq_wide(R4D_ARMHC_HQ_ARGS_DECL) {
+    r4d_chain_flush_scalar();
+    pcn_ar_wide_link_wake<WS>(peers);
     r4d_chain_wait();
-    ar_mhc_pcn_hq_wide_body<WF32, THR, HCM, WS>(R4D_ARMHC_HQ_ARGS_PASS);
+    ar_mhc_pcn_hq_wide_body<WF32, THR, HCM, WS, false>(R4D_ARMHC_HQ_ARGS_PASS);
     r4d_chain_done();
 }
 
-template <bool WF32, uint32_t THR, int HCM, int WS>
+template <bool WF32, uint32_t THR, int HCM, int WS, bool DoWake = true>
 __device__ __forceinline__ void ar_mhc_pcn_hq_tail_body(
     R4D_ARMHC_HQ_ARGS_DECL, unsigned int* __restrict__ tail, int nbt) {
     constexpr int NPEERS = WS - 1;
@@ -1015,7 +1021,7 @@ __device__ __forceinline__ void ar_mhc_pcn_hq_tail_body(
     post_seq_take_nbt(seq_ctrs, R4D_AR_WIDE_MAX_BLOCKS, nbt, s_seq, s_slot);
 
     if (b < nbt) {
-        pcn_ar_wide_link_wake<WS>(peers);
+        if constexpr (DoWake) pcn_ar_wide_link_wake<WS>(peers);
         const unsigned int s = s_seq;
         const int parity = (int)s_slot;
         int4* const x4 = (int4*)x;
@@ -1114,8 +1120,10 @@ __global__ __launch_bounds__(THR) void ar_mhc_pcn_hq_tail_kernel(
 template <bool WF32, uint32_t THR, int HCM, int WS>
 __global__ __launch_bounds__(THR) void r4dchain_ar_mhc_pcn_hq_tail(
     R4D_ARMHC_HQ_ARGS_DECL, unsigned int* __restrict__ tail, int nbt) {
+    r4d_chain_flush_scalar();
+    if ((int)blockIdx.x < nbt) pcn_ar_wide_link_wake<WS>(peers);
     r4d_chain_wait();
-    ar_mhc_pcn_hq_tail_body<WF32, THR, HCM, WS>(R4D_ARMHC_HQ_ARGS_PASS, tail, nbt);
+    ar_mhc_pcn_hq_tail_body<WF32, THR, HCM, WS, false>(R4D_ARMHC_HQ_ARGS_PASS, tail, nbt);
     r4d_chain_done();
 }
 
@@ -1561,7 +1569,7 @@ __device__ __forceinline__ void post_epilogue_wait_and_write(
     x, h, hp, post, ptp, comb, cbp, out, op, peers, my_base, my_flags, seq_ctrs, M, n, hc,         \
     slot_stride16, rank, drain, acq, pub, gate, gate_ctr
 
-template <uint32_t THR, int HCM, int WS>
+template <uint32_t THR, int HCM, int WS, bool DoWake = true>
 __device__ __forceinline__ void ar_mhc_post_wide_body(R4D_AMP_POST_DECL) {
     constexpr int NPEERS = WS - 1;
     __shared__ unsigned int s_seq, s_slot;
@@ -1573,7 +1581,7 @@ __device__ __forceinline__ void ar_mhc_post_wide_body(R4D_AMP_POST_DECL) {
     const bool single_word = (r1 - r0 == 1) && (wpr <= (int)THR);
     int4 self_v{};
 
-    pcn_ar_wide_link_wake<WS>(peers);
+    if constexpr (DoWake) pcn_ar_wide_link_wake<WS>(peers);
     if (single_word && (int)tid < wpr) self_v = in4[(size_t)r0 * wpr + tid];
 
     r4d_ar_seq_take(seq_ctrs, R4D_AR_WIDE_MAX_BLOCKS, s_seq, s_slot);
@@ -1638,12 +1646,14 @@ __global__ __launch_bounds__(THR) void ar_mhc_post_4rank_kernel(R4D_AMP_POST_DEC
 
 template <uint32_t THR, int HCM, int WS>
 __global__ __launch_bounds__(THR) void r4dchain_ar_mhc_post_4rank_wide(R4D_AMP_POST_DECL) {
+    r4d_chain_flush_scalar();
+    pcn_ar_wide_link_wake<WS>(peers);
     r4d_chain_wait();
-    ar_mhc_post_wide_body<THR, HCM, WS>(R4D_AMP_POST_PASS);
+    ar_mhc_post_wide_body<THR, HCM, WS, false>(R4D_AMP_POST_PASS);
     r4d_chain_done();
 }
 
-template <int HCM, int WS>
+template <int HCM, int WS, bool DoWake = true>
 __device__ __forceinline__ void ar_mhc_post_tail_exact_body(
     R4D_AMP_POST_DECL, unsigned int* __restrict__ tail, int nbt) {
     constexpr uint32_t THR = 1024;
@@ -1655,7 +1665,7 @@ __device__ __forceinline__ void ar_mhc_post_tail_exact_body(
     post_seq_take_nbt(seq_ctrs, R4D_AR_WIDE_MAX_BLOCKS, nbt, s_seq, s_slot);
 
     if (b < nbt) {
-        pcn_ar_wide_link_wake<WS>(peers);
+        if constexpr (DoWake) pcn_ar_wide_link_wake<WS>(peers);
         const unsigned int s = s_seq;
         const int parity = (int)s_slot;
         int4* const x4 = (int4*)x;
@@ -1727,8 +1737,10 @@ __global__ __launch_bounds__(1024) void ar_mhc_post_4rank_tail_kernel(
 template <int HCM, int WS>
 __global__ __launch_bounds__(1024) void r4dchain_ar_mhc_post_4rank_tail(
     R4D_AMP_POST_DECL, unsigned int* __restrict__ tail, int nbt) {
+    r4d_chain_flush_scalar();
+    if ((int)blockIdx.x < nbt) pcn_ar_wide_link_wake<WS>(peers);
     r4d_chain_wait();
-    ar_mhc_post_tail_exact_body<HCM, WS>(R4D_AMP_POST_PASS, tail, nbt);
+    ar_mhc_post_tail_exact_body<HCM, WS, false>(R4D_AMP_POST_PASS, tail, nbt);
     r4d_chain_done();
 }
 

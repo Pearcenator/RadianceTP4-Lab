@@ -66,3 +66,20 @@ __device__ __forceinline__ void r4d_ar_handshake_lds(const R4DArWidePeers<S, NPE
   r4d_lds_barrier();
   r4d_ar_acquire(acq);
 }
+
+// Fill peer scratch/flags/rank in ring-staggered order (d = (rank + 1 + i) % WS) to eliminate
+// 3-to-1 PCIe Gen4 P2P receiver incast on rank 0 while keeping global-rank reduction order exact.
+template <int WS, typename S, int NPEERS = WS - 1>
+static inline bool r4d_ar_fill_peers_staggered(const long* peer_scratch, const long* peer_flags,
+                                               int rank, R4DArWidePeers<S, NPEERS>& peers) {
+  static_assert(NPEERS == WS - 1 && NPEERS <= R4D_AR_WIDE_MAX_PEERS, "invalid peer count");
+  for (int i = 0; i < NPEERS; ++i) {
+    const int d = (rank + 1 + i) % WS;
+    const int idx = d < rank ? d : d - 1;
+    if (!peer_scratch[idx] || !peer_flags[idx]) return false;
+    peers.scratch[i] = reinterpret_cast<S*>(peer_scratch[idx]);
+    peers.flags[i] = reinterpret_cast<unsigned int*>(peer_flags[idx]);
+    peers.rank[i] = d;
+  }
+  return true;
+}

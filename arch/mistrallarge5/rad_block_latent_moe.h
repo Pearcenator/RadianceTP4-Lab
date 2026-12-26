@@ -915,7 +915,7 @@ struct NemoChonkMoe {
          * [rank * embd/world, (rank+1) * embd/world) of the shared TP partial in `w.out`.
          * The single subsequent all-reduce sums `shared_partial + slice_r(fc2) == shared + fc2`,
          * eliminating standalone `op_shared_ar` and unlocking `dual_lane` with zero re-quant. */
-        const bool sh_fc2_row = sh_sh && !sh_fc2 && w.fc2_part != 0 && g.world > 1 &&
+        const bool sh_fc2_row = sh_sh && !sh_fc2 && !fc2_needs_x && w.fc2_part != 0 && g.world > 1 &&
                                 (s.embd % g.world) == 0 &&
                                 ((s.embd / g.world) % RAD_SCALE_GROUP) == 0;
         op_add = op_add_slice = op_shared_ar = op_trunk_ar = 0;

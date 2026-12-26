@@ -361,6 +361,15 @@ __device__ __forceinline__ void mx_zero_tail_fp8(int r0, int rows, int colb, uin
 }
 /* The row-group form: a one-wave block per (16 columns, 16 sorted rows), the rows split at each
  * expert boundary. */
+/* Vector-cache int32 load with an opaque VGPR zero offset so LLVM emits global_load_b32
+ * rather than a scalar load behind r4d_chain_wait_vec() (avoids stale L1 scalar cache). */
+__device__ __forceinline__ int mx_vload_i32(const int* p) {
+    uint32_t zv = 0u;
+#if defined(__HIP_DEVICE_COMPILE__)
+    asm("" : "+v"(zv));
+#endif
+    return *(const __attribute__((address_space(1))) int*)((const uint8_t*)p + zv);
+}
 __device__ __forceinline__ void moe_mxfp4_fp8_body(const uint8_t* a, const float* as,
                                                    const void* w0, const void* s0, const void* w1,
                                                    const void* s1, const int* sorted,
@@ -370,18 +379,20 @@ __device__ __forceinline__ void moe_mxfp4_fp8_body(const uint8_t* a, const float
     if (by >= m.gy) return;
     const int tid = threadIdx.x, lane = tid & 31, col0 = bx * 16;
     const int first = by * 16, group_end = min((by + 1) * 16, m.T);
+    const int off0 = mx_vload_i32(offset);
+    const int off_end = mx_vload_i32(offset + m.experts);
     for (int start = first; start < group_end;) {
-        if (start < offset[0]) {
-            start = min(group_end, offset[0]);
+        if (start < off0) {
+            start = min(group_end, off0);
             continue;
         }
-        if (offset[m.experts] <= start) {
+        if (off_end <= start) {
             if (m.no_zero_tail) break;
             if (tid < 16 && col0 + tid < m.N) y[(long)start * m.yr + col0 + tid] = 0;
             ++start;
             continue;
         }
-        if (sorted[start] < 0) {
+        if (mx_vload_i32(sorted + start) < 0) {
             if (tid < 16 && col0 + tid < m.N) y[(long)start * m.yr + col0 + tid] = 0;
             ++start;
             continue;
@@ -389,12 +400,12 @@ __device__ __forceinline__ void moe_mxfp4_fp8_body(const uint8_t* a, const float
         int lo = 0, hi = m.experts;
         while (lo + 1 < hi) {
             const int mid = (lo + hi) / 2;
-            if (offset[mid] <= start)
+            if (mx_vload_i32(offset + mid) <= start)
                 lo = mid;
             else
                 hi = mid;
         }
-        const int cls = lo & 1, end = min(group_end, offset[lo + 1]);
+        const int cls = lo & 1, end = min(group_end, mx_vload_i32(offset + lo + 1));
         if (end <= start) return;
         const auto* w = entry(cls ? w1 : w0, m.wstep[cls], lo / 2);
         const auto* ws = entry(cls ? s1 : s0, m.sstep[cls], lo / 2);
@@ -402,9 +413,8 @@ __device__ __forceinline__ void moe_mxfp4_fp8_body(const uint8_t* a, const float
         for (int kb = 0; kb < m.k[cls]; kb += 128) {
             for (int j = tid; j < 16 * 16; j += 32) {
                 const int r = j / 16, d = (j % 16) * 8;
-                const int ar = start + r < end && sorted[start + r] >= 0
-                                   ? (m.sorted_a ? start + r : sorted[start + r] / m.topk)
-                                   : -1;
+                const int sr = start + r < end ? mx_vload_i32(sorted + start + r) : -1;
+                const int ar = sr >= 0 ? (m.sorted_a ? start + r : sr / m.topk) : -1;
                 uint2 av{};
                 if (ar >= 0 && ar < m.Arows) __builtin_memcpy(&av, a + (long)ar * m.ar + kb + d, 8);
                 *reinterpret_cast<uint2*>(aa + r * 136 + d) = av;
@@ -440,7 +450,8 @@ __device__ __forceinline__ void moe_mxfp4_fp8_body(const uint8_t* a, const float
                 for (int row = 0; row < 8; ++row) {
                     const int r = start + (lane >> 4) * 8 + row;
                     if (r < end) {
-                        const int ar = sorted[r] < 0 ? -1 : m.sorted_a ? r : sorted[r] / m.topk;
+                        const int sr = mx_vload_i32(sorted + r);
+                        const int ar = sr < 0 ? -1 : m.sorted_a ? r : sr / m.topk;
                         if (ar >= 0 && ar < m.Arows)
                             total[row] += raw[row] * as[(long)ar * m.asr + (m.ag32 ? (kb / 32 + group) : (kb / 128))] * scale;
                     }
@@ -481,15 +492,6 @@ __device__ __forceinline__ float4 mx_ldg_f4(const float* p) {
 }
 __device__ __forceinline__ uint32_t mx_ldg4(const uint8_t* p) {
     return *(const __attribute__((address_space(1))) mx_g4*)p;
-}
-/* Vector-cache int32 load with an opaque VGPR zero offset so LLVM emits global_load_b32
- * rather than a scalar load behind r4d_chain_wait_vec() (avoids stale L1 scalar cache). */
-__device__ __forceinline__ int mx_vload_i32(const int* p) {
-    uint32_t zv = 0u;
-#if defined(__HIP_DEVICE_COMPILE__)
-    asm("" : "+v"(zv));
-#endif
-    return *(const __attribute__((address_space(1))) int*)((const uint8_t*)p + zv);
 }
 /* Resolve the `want`-th non-empty expert directly in wave registers from L0/L1, avoiding
  * LDS offset staging and two workgroup barriers per block. Every scan load is lane-indexed
@@ -577,11 +579,12 @@ __device__ __forceinline__ void moe_mxfp4_prefill_body(const uint8_t* a, const f
     if (by >= m.gy) return;
     const int tid = threadIdx.x, lane = tid & 31, wave = tid >> 5, col0 = bx * BN;
     const int wave_col = wave & 3, wave_row = wave >> 2;
-    const int off0 = offset[0];
-    const int job = by, tail = (offset[m.experts] - off0) / BM + m.experts;
+    const int off0 = mx_vload_i32(offset);
+    const int off_end = mx_vload_i32(offset + m.experts);
+    const int job = by, tail = (off_end - off0) / BM + m.experts;
     if (job >= tail) {
         if (m.no_zero_tail) return;
-        const int r0 = offset[m.experts] + (job - tail) * BM;
+        const int r0 = off_end + (job - tail) * BM;
         if constexpr (FUSED_RELU2_FP8) {
             mx_zero_tail_fp8<Threads, BN>(r0, min(r0 + BM, m.T) - r0, col0,
                                           reinterpret_cast<uint8_t*>(y_out), qs, m);
@@ -595,19 +598,20 @@ __device__ __forceinline__ void moe_mxfp4_prefill_body(const uint8_t* a, const f
     int lo = 0, hi = m.experts;
     while (lo + 1 < hi) {
         const int mid = (lo + hi) / 2;
-        if ((offset[mid] - off0) / BM + mid <= job)
+        if ((mx_vload_i32(offset + mid) - off0) / BM + mid <= job)
             lo = mid;
         else
             hi = mid;
     }
-    const int first = offset[lo] + (job - ((offset[lo] - off0) / BM + lo)) * BM,
-              end = min(first + BM, offset[lo + 1]);
+    const int off_lo = mx_vload_i32(offset + lo);
+    const int first = off_lo + (job - ((off_lo - off0) / BM + lo)) * BM,
+              end = min(first + BM, mx_vload_i32(offset + lo + 1));
     if (first >= end) return;
     const int cls = lo & 1, kc = m.k[cls], pw = m.N / m.parts, cw = m.n[cls] / m.parts;
     const auto* w = entry(cls ? w1 : w0, m.wstep[cls], lo / 2);
     const auto* ws = entry(cls ? s1 : s0, m.sstep[cls], lo / 2);
     if (tid < BM) {
-        const int r = first + tid, flat = r < end ? sorted[r] : -1;
+        const int r = first + tid, flat = r < end ? mx_vload_i32(sorted + r) : -1;
         const int ar = flat < 0 ? -1 : m.sorted_a ? r : flat / m.topk;
         src[tid] = ar >= 0 && ar < m.Arows ? ar : -1;
     }
@@ -837,12 +841,13 @@ __device__ __forceinline__ void moe_mxfp4_p64_body(const uint8_t* a, const float
               wave = __builtin_amdgcn_readfirstlane(tid >> 5), wave_row = wave / WC,
               wave_col = wave % WC;
     constexpr int kBmShift = __builtin_ctz(BM);
-    const int off0 = offset[0];
+    const int off0 = mx_vload_i32(offset);
+    const int off_end = mx_vload_i32(offset + m.experts);
     const int colb = bx * (BN * CT), job = by,
-              tail = (int)((uint32_t)(offset[m.experts] - off0) >> kBmShift) + m.experts;
+              tail = (int)((uint32_t)(off_end - off0) >> kBmShift) + m.experts;
     if (job >= tail) {
         if (m.no_zero_tail) return;
-        const int r0 = offset[m.experts] + (job - tail) * BM, rows = min(r0 + BM, m.T) - r0;
+        const int r0 = off_end + (job - tail) * BM, rows = min(r0 + BM, m.T) - r0;
         if (rows > 0) {
             if constexpr (FUSED_RELU2_FP8) {
                 mx_zero_tail_fp8<Threads, BN * CT>(r0, rows, colb,
@@ -873,22 +878,22 @@ __device__ __forceinline__ void moe_mxfp4_p64_body(const uint8_t* a, const float
     int lo = 0, hi = m.experts;
     while (lo + 1 < hi) {
         const int mid = (lo + hi) >> 1;
-        if ((int)((uint32_t)(offset[mid] - off0) >> kBmShift) + mid <= job)
+        if ((int)((uint32_t)(mx_vload_i32(offset + mid) - off0) >> kBmShift) + mid <= job)
             lo = mid;
         else
             hi = mid;
     }
-    const int off_lo = offset[lo];
+    const int off_lo = mx_vload_i32(offset + lo);
     const int first = __builtin_amdgcn_readfirstlane(
                   off_lo + (job - ((int)((uint32_t)(off_lo - off0) >> kBmShift) + lo)) * BM),
-              end = __builtin_amdgcn_readfirstlane(min(first + BM, offset[lo + 1]));
+              end = __builtin_amdgcn_readfirstlane(min(first + BM, mx_vload_i32(offset + lo + 1)));
     if (first >= end) return;
     lo = __builtin_amdgcn_readfirstlane(lo);
     const int cls = lo & 1, kc = m.k[cls], pw = m.N / m.parts, cw = m.n[cls] / m.parts;
     const auto* w = entry(cls ? w1 : w0, m.wstep[cls], lo / 2);
     const auto* ws = entry(cls ? s1 : s0, m.sstep[cls], lo / 2);
     if (tid < BM) {
-        const int r = first + tid, flat = r < end ? sorted[r] : -1;
+        const int r = first + tid, flat = r < end ? mx_vload_i32(sorted + r) : -1;
         const int ar = flat < 0 ? -1 : m.sorted_a ? r : flat / m.topk;
         src[tid] = ar >= 0 && ar < m.Arows ? ar : -1;
     }

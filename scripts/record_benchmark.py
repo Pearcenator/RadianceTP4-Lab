@@ -77,7 +77,7 @@ MODEL_CATALOG: dict[str, dict[str, Any]] = {
         "default_live": True,
         "role": "220B MoE + Engram + DFly2.1 (`4.66 bpw` IQR-V4 `v2`, 154 GiB, 256K i8 KV)",
         "weights_md": "[`hy41-flash-iqr-v4-4.66bpw.rad`](https://huggingface.co/Pearcenator/Hy4.1-flash-IQR-V4-4.66bpw-RAD)",
-        "readme_notes": "5p Batch 5 (`spec=5`, `mb=8k`, `ckpt=8k`, `hp=24576`, `shadow=4`, `RADIANCE_HY4_INDEXER=fp8`), `p99 16.7 ms`, `c=8 445.5` (20p Wave B: `185.1` dec, `c=16 619.4`), `16K PF 6,175`, `64K PF 5,862`, `mean KLD 0.07703` / `94.35%` top-1",
+        "readme_notes": "5p PR #4/#5/#7 (`spec=5`, `mb=8k`, `ckpt=8k`, `hp=24576`, `shadow=4`, `RADIANCE_HY4_INDEXER=fp8`), `p99 16.6 ms`, `c=4 347.1`, `c=8 442.3`, `16K PF 6,158`, `64K PF 5,862`, `mean KLD 0.07703` / `94.35%` top-1",
     },
     "hy4-flash-ar": {
         "name": "Hy4 Flash Auto Router",
@@ -112,7 +112,7 @@ MODEL_CATALOG: dict[str, dict[str, Any]] = {
         "role": "422B-A24B latent MoE (`IQ3R` `u3`/`u4` GPTQ, 165.6 GiB, MTP-3 + Suffix)",
         "weights_md": "[Pearcenator/NemoChonk-Flash-422B-Pruned-IQ3R-GPTQ-RAD](https://huggingface.co/Pearcenator/NemoChonk-Flash-422B-Pruned-IQ3R-GPTQ-RAD)",
         "extra_config_md": " / [`TP2 192G`](configs/tp2-nemochonk-flash-192gib.yaml)",
-        "readme_notes": "20p Wave C (`4K`, `hp=65536`, `shadow=4`, `mqa_sparse_pair_h256`), `p99 25.8 ms`, `c=8 309.6`, `c=16 331.0`, `16K PF 4,633`",
+        "readme_notes": "5p PR #4/#5/#7 (`4K`, `hp=65536`, `shadow=4`, staggered P2P + EarlyTiering), `p99 22.3 ms` (`-3.5 ms`), `c=4 276.5`, `c=8 316.0`, `16K PF 4,635`, `64K PF 4,749`",
     },
     "hemmingway-1.5": {
         "name": "Hemmingway 1.5",
@@ -137,7 +137,7 @@ MODEL_CATALOG: dict[str, dict[str, Any]] = {
         "role": "MoE + MLA + Engram + MXFP4 DSpark (`1.83 bpw` IQR-V4, 236.1 GiB, 256K fp8 KV)",
         "weights_md": "[Pearcenator/DeepSeek-V4.1-Flash-1214-V2-IQR-V4-1.83bpw-RAD](https://huggingface.co/Pearcenator/DeepSeek-V4.1-Flash-1214-V2-IQR-V4-1.83bpw-RAD)",
         "extra_config_md": " / [21-preset matrix](configs/tp2-ds41-128gib.yaml)",
-        "readme_notes": "20p Batch 5 (`256K fp8 KV`, `draft-suffix: on`, persistent async workers, chained DSpark SwiGLU, `ts_min=131072`), `p99 26.8 ms`, `c=8 240.3`, `16K PF 6,462`, `64K PF 7,451`",
+        "readme_notes": "5p PR #4/#5/#7 (`256K fp8 KV`, `draft-suffix: on`, `conf_resolve` fix, `U1_PACK10`, `INDEX_SHORT`, 1D `moe_gather`), `p99 28.6 ms`, `16K PF 6,620`, `64K PF 7,516` (20p Batch 5: `121.9` dec, `c=8 240.3`)",
     },
     "muse-glimmer-1.5": {
         "name": "Muse Glimmer 1.5 30B",
@@ -149,7 +149,7 @@ MODEL_CATALOG: dict[str, dict[str, Any]] = {
         "color": "#94a3b8",
         "role": "30B multimodal (`IQ8R`, `all_vram`, DFlash2-15 + coupling, `bf16` KV)",
         "weights_md": "[Danielkgr/Muse-Glimmer-1.5-30B-IQ8R-Radiance](https://huggingface.co/Danielkgr/Muse-Glimmer-1.5-30B-IQ8R-Radiance)",
-        "readme_notes": "20p Wave E (`gemm_iq8r_gated`, chained `h128_gqa8w`, RAM vision tower `+3.24 GiB/card` KV), `c=4 586.9`, `c=8 757.1` (`840.7` adaptive); `RADIANCE_DFLASH2_QTEMP=0.75` hits `268.7` decode",
+        "readme_notes": "5p PR #4/#5/#7 (`thr_sp=512`, `int4` sandwich, staggered P2P, RAM vision tower), `p99 22.1 ms`, `c=4 562.4`, `c=8 704.3`, `16K PF 5,605`, `64K PF 5,350`",
     },
 }
 
@@ -482,7 +482,7 @@ def render_summary_svg_text(hist: dict[str, Any]) -> str:
         "</defs>",
         f'<rect class="bg" x="0.5" y="0.5" width="{width-1}" height="{height-1}" rx="10" />',
         f'<text class="title" x="{pad_x}" y="34">RadianceTP4-Lab · Production Model Speeds (4x R9700, 210 W)</text>',
-        f'<text class="sub" x="{pad_x}" y="56">Radiance v2.13.0 + TP4-Lab (Waves A-F + Batch 5) · BetterBench 26.12.2.2 weighted decode &amp; 64K cold prefill</text>',
+        f'<text class="sub" x="{pad_x}" y="56">Radiance v2.13.0 + TP4-Lab (Waves A-F + Batch 5 + PRs #4/#5/#7) · BetterBench 26.12.2.2 weighted decode &amp; 64K cold prefill</text>',
         f'<rect class="badge" x="{width - pad_x - 196}" y="20" width="196" height="24" rx="12" />',
         f'<text class="badge-txt" x="{width - pad_x - 98}" y="35.5" text-anchor="middle">gfx1201 · 128 GiB VRAM</text>',
         f'<line class="grid" x1="{pad_x}" y1="{header_h - 6}" x2="{width - pad_x}" y2="{header_h - 6}" />',
@@ -607,7 +607,7 @@ def render_readme_table(hist: dict[str, Any]) -> str:
     updated_cst = hist.get("updated_cst") or format_central(dt.datetime.now(dt.timezone.utc))
     header = [
         README_START,
-        f"Measured on **Radiance `v2.13.0` + TP4-Lab (Waves A–F + Batch 5)** (`BetterBench v26.12.2.2`, `210 W` per card, `tp-wire: exact`, PCIe 4.0 x16 root ports; auto-synced from [`docs/benchmarks/history.json`](docs/benchmarks/history.json) via [`scripts/record_benchmark.py`](scripts/record_benchmark.py) · updated {updated_cst}):",
+        f"Measured on **Radiance `v2.13.0` + TP4-Lab (Waves A–F + Batch 5 + PRs #4/#5/#7)** (`BetterBench v26.12.2.2`, `210 W` per card, `tp-wire: exact`, PCIe 4.0 x16 root ports; auto-synced from [`docs/benchmarks/history.json`](docs/benchmarks/history.json) via [`scripts/record_benchmark.py`](scripts/record_benchmark.py) · updated {updated_cst}):",
         "",
         "| Model | Role / Quant | Container / Weights | Weighted Decode | Prefill 64K | Code / Reasoning | TTFT p50 | Notes / Required Env | TP4 Config |",
         "| --- | --- | --- | ---: | ---: | ---: | ---: | --- | --- |",

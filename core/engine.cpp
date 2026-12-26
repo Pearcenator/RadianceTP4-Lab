@@ -1864,10 +1864,8 @@ int Engine::issue_ahead(const RadBatch** out) {
      * and drafts. */
     RAD_TRY(advance_all(ADV_TRUNK, 0, false));
     RAD_TRY(prepare_release(nb));
-    /* All ranks are parked, and mark_step_end has enqueued the prior step's
-     * final event. Give in-flight copies time to land before the next model
-     * snapshot. This host wait is a pacing decision. Only Mover::retire can
-     * establish that a particular copy is ready on a particular rank. */
+    /* Zero-sync EarlyTiering: trigger kIssueEarlyModel only when at least one in-flight
+     * Promote/Admit DMA copy has already landed (never block issue_ahead on step_end_). */
     const bool early = cfg_.expert_early_promote && !embedding_ &&
         EarlyTiering::eligible(*nb, cfg_.tp) &&
         std::all_of(ranks_.begin(), ranks_.end(), [](const auto& rank) {
@@ -1875,9 +1873,8 @@ int Engine::issue_ahead(const RadBatch** out) {
                                        rank->heat.enabled(), rank->mover.dma_active());
         }) &&
         std::any_of(ranks_.begin(), ranks_.end(), [](const auto& rank) {
-            return rank->mover.in_flight() > 0;
+            return rank->mover.any_promote_ready();
         });
-    if (early) RAD_TRY(rad_event_sync(step_end_));
     issue_what_.store(early ? kIssueEarlyModel : kIssueModel, std::memory_order_release);
     step_batch_.store(nb, std::memory_order_release);
     barrier_->arrive_and_wait();
@@ -1974,15 +1971,15 @@ int Engine::step_loop() {
     while (!stopping_.load(std::memory_order_acquire)) {
         step_watch.progress();
         phase_t_ = std::chrono::steady_clock::now();
-        /* Release tp_lock before host/fleet boundary operations that acquire their own TpStepLock
-         * (run_encodes) or TpCardPause (flex_service, quiet_service, KV flex grow), or when
-         * another thread is waiting to pause the card for VMem remaps. */
+        /* Decide boundary services once per iteration and release tp_lock before any call that
+         * acquires its own TpStepLock (run_encodes) or TpCardPause (flex_service, quiet_service,
+         * KV flex grow). Deferring late arrivals to the next boundary avoids self-deadlock. */
+        const bool do_encode = !ahead && sched_.encode_due();
+        const bool do_flex = !ahead && flex_pending_.load(std::memory_order_acquire);
+        const bool do_quiet = !ahead && quiet_pending_.load(std::memory_order_acquire);
+        const bool do_flex_room = !ahead && broker_ && !ranks_.empty() && ranks_[0]->kv.flex();
         if (!ahead && tp_lock &&
-            (sched_.encode_due() ||
-             flex_pending_.load(std::memory_order_acquire) ||
-             quiet_pending_.load(std::memory_order_acquire) ||
-             tp_gate_contended(tp_cards) ||
-             (broker_ && !ranks_.empty() && ranks_[0]->kv.flex()))) {
+            (do_encode || do_flex || do_quiet || do_flex_room || tp_gate_contended(tp_cards))) {
             if (gpu_work_pending) {
                 const int drc = drain_streams();
                 if (drc < 0)
@@ -1996,14 +1993,12 @@ int Engine::step_loop() {
         }
         /* Encode at most one pass of media for waiting requests while nothing is in flight and
          * decode interleave is not holding prefill/encode work back. */
-        if (!ahead && sched_.encode_due()) {
+        if (do_encode) {
             if (const int es = run_encodes(); es < 0) return fail_loop(es);
         }
-        if (!ahead) {
-            flex_service();
-            quiet_service();
-            flex_room_tick(rad_mono_ns());
-        }
+        if (do_flex) flex_service();
+        if (do_quiet) quiet_service();
+        if (do_flex_room) flex_room_tick(rad_mono_ns());
         const bool issued = ahead != nullptr;
         const RadBatch* b = ahead;
         ahead = nullptr;

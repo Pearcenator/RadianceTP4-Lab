@@ -923,17 +923,19 @@ void Scheduler::conf_resolve(SchedReq& s, const Request& r) {
     const int64_t have = (int64_t)r.output.size();
     for (DraftConfSeq::Pend& p : s.conf.pend) {
         if (p.base < 0) continue;
-        while (p.next < p.np && p.base + p.next < have) {
+        const int32_t lim = p.coupled ? std::min(p.np, p.k_verified) : p.np;
+        while (p.next < lim && p.base + p.next < have) {
             const bool hit = r.output[(size_t)(p.base + p.next)] == p.tok[p.next];
             conf_.score(p.next, (double)p.z[p.next], hit);
             ++p.next;
-            if (!hit) { p.next = p.np; break; }
+            if (!hit) { p.next = lim; break; }
         }
-        if (p.next >= p.np) p.base = -1;
+        if (p.next >= lim) p.base = -1;
     }
 }
 
-void Scheduler::conf_note(uint64_t id, const int32_t* tokens, const float* z, int np) {
+void Scheduler::conf_note(uint64_t id, const int32_t* tokens, const float* z, int np,
+                          int k_verified, bool coupled) {
     std::lock_guard<std::mutex> lk(mu_);
     if (!conf_on_) return;
     auto it = by_id_.find(id);
@@ -942,7 +944,7 @@ void Scheduler::conf_note(uint64_t id, const int32_t* tokens, const float* z, in
     if (!s.req || s.req->state != ReqState::Running) return;
     /* Draft 0 is the token after the one the output ends in (the anchor the drafter started from;
      * the commit that emitted it ran before this call). */
-    s.conf.note((int64_t)s.req->output.size(), tokens, z, np);
+    s.conf.note((int64_t)s.req->output.size(), tokens, z, np, k_verified, coupled);
 }
 
 void Scheduler::conf_choose(const ConfRow* rows, int n, int* k_out) {
@@ -2918,8 +2920,14 @@ int Scheduler::admit_one(SchedReq& s, int64_t budget, int64_t reserve,
 
     /* Pre-reclaim the KV loan once at admission for a lone multi-chunk prefill so later chunks do
      * not repeatedly drain the in-flight pipeline via mover.reclaim(). */
-    if (running_.empty() && r.n_computed + want < target && kv_->can_ever_fit(target))
-        (void)kv_->prereclaim(r.id, target);
+    if (running_.empty() && waiting_.size() == 1 && plan_.e.empty() && took_.empty() &&
+        r.n_computed + want < target && kv_->can_ever_fit(target)) {
+        /* Best effort: prereclaim reserves nothing, so ensure_from() on each later chunk stays
+         * authoritative and reports an allocator failure through the normal path. */
+        if (const int prc = kv_->prereclaim(r.id, target); prc < 0 && prc != RAD_E_FULL)
+            RAD_WARN("request %llu: KV loan pre-reclaim failed (%d); later chunks reclaim as "
+                     "they go", (unsigned long long)r.id, prc);
+    }
 
     /* Counted once per admission, here, where it is known to have happened. */
     if (s.hit_owed) {
@@ -4151,7 +4159,10 @@ const RadBatch* Scheduler::step(int* status) {
 bool Scheduler::prefill_active_locked() const {
     for (int32_t slot : running_) {
         const SchedReq& s = *reqs_[(size_t)slot];
-        if (s.req && s.req->n_computed < (int64_t)s.req->prompt.size()) return true;
+        /* As step() decides a prefill row: the prompt, or a recomputation after preemption. */
+        if (s.req && (s.req->n_computed < (int64_t)s.req->prompt.size() ||
+                      s.req->n_computed + 1 < s.seq_len()))
+            return true;
     }
     return false;
 }

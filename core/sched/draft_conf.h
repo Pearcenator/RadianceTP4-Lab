@@ -66,6 +66,8 @@ struct DraftConfSeq {
     struct Pend {
         int64_t base = -1;         /* output index draft 0 would occupy; -1 = free */
         int32_t np = 0, next = 0;  /* drafts proposed, the next one to score */
+        int32_t k_verified = 0;    /* drafts actually verified (bounds coupled grading) */
+        bool    coupled = false;   /* true when sampled under maximal coupling */
         int32_t tok[kPos] = {};
         float   z[kPos] = {};
     } pend[kPend];
@@ -75,8 +77,10 @@ struct DraftConfSeq {
         ring = 0;
     }
     /* A proposal of `np` drafts (clipped to kPos) whose draft 0 is the token at output index
-     * `base`. */
-    void note(int64_t base, const int32_t* tok, const float* z, int np) {
+     * `base`. When `coupled` is true, grading stops at `k_verified` so held-back positions do not
+     * poison online acceptance bins. */
+    void note(int64_t base, const int32_t* tok, const float* z, int np,
+              int k_verified = -1, bool coupled = false) {
         if (np > kPos) np = kPos;
         if (np <= 0) return;
         Pend& p = pend[ring];
@@ -84,6 +88,8 @@ struct DraftConfSeq {
         p.base = base;
         p.np = np;
         p.next = 0;
+        p.k_verified = (k_verified < 0) ? np : std::min(k_verified, np);
+        p.coupled = coupled;
         for (int j = 0; j < np; ++j) { p.tok[j] = tok[j]; p.z[j] = z[j]; }
     }
 };
@@ -179,6 +185,7 @@ public:
             for (int b = 0; b < kBins; ++b) raw_hit_[j][b] = raw_n_[j][b] = 0;
         }
         force_n = 0;
+        probe_k0_ = 0;
         scored_ = 0;
         decay_ = std::exp2(-1.0 / kHalfLife);
     }
@@ -320,6 +327,16 @@ public:
                 }
                 if (!moved) break;
             }
+            /* Exploration probe: keep j=0 covered on under-sampled bins so coupled grading
+             * (which stops at k_verified) can recover if K=0 is chosen transiently. */
+            if (!static_policy) {
+                for (int i = 0; i < nr; ++i) {
+                    if (k_out[i] == 0 && cap_[(size_t)i] >= 1 && rows[i].z) {
+                        const int b0 = bin((double)rows[i].z[0]);
+                        if (n_[0][b0] < kPriorWeight && (probe_k0_++ % 8 == 0)) k_out[i] = 1;
+                    }
+                }
+            }
         }
         for (int i = 0; i < nr; ++i) ++chose_[k_out[i]];
     }
@@ -435,6 +452,7 @@ private:
     std::vector<double> e_tab_;
     std::vector<int> cap_;
     int64_t chose_[kPos + 1];
+    int64_t probe_k0_ = 0;
     int64_t scored_ = 0;
     double  decay_ = 1.0;
 };
