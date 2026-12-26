@@ -4591,12 +4591,42 @@ __device__ __forceinline__ void sandwich_iq8r_row_lds(
     const float s1s = lanes_sumsq(rowbuf, n);
     const float s1 = rsqrtf(block_sum<THR / kWave>(s1s, lds) / (float)n + post_eps);
     __syncthreads();   // lds is reused by the second sum
-    for (uint32_t i = tid; i < n; i += THR) {
-        const float g = WF32 ? ((const float*)wp)[i] : bf2f(((const uint16_t*)wp)[i]);
-        const uint16_t pv = f2bf(bf2f(rowbuf[i]) * s1 * (g + wadd));
-        const uint16_t h = f2bf(bf2f(rr[i]) + bf2f(pv));
-        rr[i] = h;
-        rowbuf[i] = h;
+    if ((((uintptr_t)rr | (uintptr_t)rowbuf | (uintptr_t)wp) & 15u) == 0u && (n & 7u) == 0u) {
+        const uint32_t wpr = n >> 3;
+        int4* const rb4 = reinterpret_cast<int4*>(rowbuf);
+        int4* const rr4 = reinterpret_cast<int4*>(rr);
+        for (uint32_t k = tid; k < wpr; k += THR) {
+            union { int4 v4; uint16_t h[8]; } rv, xv, ov;
+            rv.v4 = rr4[k];
+            xv.v4 = rb4[k];
+            float g[8];
+            if constexpr (WF32) {
+                const float4 g0 = reinterpret_cast<const float4*>(wp)[2 * k + 0];
+                const float4 g1 = reinterpret_cast<const float4*>(wp)[2 * k + 1];
+                g[0] = g0.x; g[1] = g0.y; g[2] = g0.z; g[3] = g0.w;
+                g[4] = g1.x; g[5] = g1.y; g[6] = g1.z; g[7] = g1.w;
+            } else {
+                union { int4 v4; uint16_t h[8]; } gv;
+                gv.v4 = reinterpret_cast<const int4*>(wp)[k];
+#pragma unroll
+                for (int j = 0; j < 8; ++j) g[j] = bf2f(gv.h[j]);
+            }
+#pragma unroll
+            for (int j = 0; j < 8; ++j) {
+                const uint16_t pv = f2bf(bf2f(xv.h[j]) * s1 * (g[j] + wadd));
+                ov.h[j] = f2bf(bf2f(rv.h[j]) + bf2f(pv));
+            }
+            rr4[k] = ov.v4;
+            rb4[k] = ov.v4;
+        }
+    } else {
+        for (uint32_t i = tid; i < n; i += THR) {
+            const float g = WF32 ? ((const float*)wp)[i] : bf2f(((const uint16_t*)wp)[i]);
+            const uint16_t pv = f2bf(bf2f(rowbuf[i]) * s1 * (g + wadd));
+            const uint16_t h = f2bf(bf2f(rr[i]) + bf2f(pv));
+            rr[i] = h;
+            rowbuf[i] = h;
+        }
     }
     __syncthreads();
     const float ss = lanes_sumsq(rowbuf, n);
@@ -4862,10 +4892,13 @@ __device__ __forceinline__ void ar_rmsnorm_post_had_quant_i8g_tail_body(
     gate, gate_ctr
 template <bool WF32, int WS, uint32_t SUB = 2>
 __global__ __launch_bounds__(1024) void ar_rmsnorm_post_had_quant_i8g_tail_kernel(R4D_ARPHT_PARAMS) {
+    if ((int)blockIdx.x < nbt) r4d_ar_wide_link_wake<WS>(peers);
     ar_rmsnorm_post_had_quant_i8g_tail_body<WF32, WS, SUB>(R4D_ARPHT_ARGS);
 }
 template <bool WF32, int WS, uint32_t SUB = 2>
 __global__ __launch_bounds__(1024) void r4dchain_ar_rmsnorm_post_had_quant_i8g_tail(R4D_ARPHT_PARAMS) {
+    r4d_chain_flush_scalar();
+    if ((int)blockIdx.x < nbt) r4d_ar_wide_link_wake<WS>(peers);
     r4d_chain_wait();
     ar_rmsnorm_post_had_quant_i8g_tail_body<WF32, WS, SUB>(R4D_ARPHT_ARGS);
     r4d_chain_done();
@@ -5870,18 +5903,15 @@ extern "C" int r4d_ar_rmsnorm_had_quant_i8g_4rank(
     if (!s_ld) s_ld = nkb;
 
     R4DArWidePeers<int4, NPEERS> peers{};
-    for (int i = 0; i < NPEERS; ++i) {
-        if (!ps[i] || !pf[i]) return -1;
-        peers.scratch[i] = (int4*)ps[i];
-        peers.flags[i] = (unsigned int*)pf[i];
-        peers.rank[i] = i < rank ? i : i + 1;
-    }
+    if (!r4d_ar_fill_peers_staggered<WS>(ps, pf, rank, peers)) return -1;
     int nb = nblocks < 1 ? 1 : nblocks;
     if (nb > M) nb = M;
     if (nb > R4D_AR_WIDE_MAX_BLOCKS) nb = R4D_AR_WIDE_MAX_BLOCKS;
     try {
         const long slot_bytes = 2L * WS * slot_stride16 * 16;
         const long flag_bytes = (long)nb * WS * (long)sizeof(unsigned int);
+        const long wake_bytes =
+            ((long)(WS + 2) * R4D_AR_WIDE_MAX_BLOCKS + 1) * (long)sizeof(unsigned int);
         r4d_ar_check_extent(my_scratch, slot_bytes, "ar_rmsnorm_had_quant_i8g_4rank", "my_scratch");
         r4d_ar_check_extent(my_flags, flag_bytes, "ar_rmsnorm_had_quant_i8g_4rank", "my_flags");
         r4d_ar_check_extent(seq_ctrs, 2L * R4D_AR_WIDE_MAX_BLOCKS * (long)sizeof(unsigned int),
@@ -5889,6 +5919,8 @@ extern "C" int r4d_ar_rmsnorm_had_quant_i8g_4rank(
         for (int i = 0; i < NPEERS; ++i) {
             r4d_ar_check_extent(ps[i], slot_bytes, "ar_rmsnorm_had_quant_i8g_4rank", "peer scratch");
             r4d_ar_check_extent(pf[i], flag_bytes, "ar_rmsnorm_had_quant_i8g_4rank", "peer flags");
+            r4d_ar_check_extent(pf[i], wake_bytes, "ar_rmsnorm_had_quant_i8g_4rank",
+                                "peer flags (wake word)");
         }
     } catch (...) {
         return -8;
@@ -6030,12 +6062,7 @@ extern "C" int r4d_ar_rmsnorm_post_had_quant_i8g_4rank(
     if (!s_ld) s_ld = nkb;
 
     R4DArWidePeers<int4, NPEERS> peers{};
-    for (int i = 0; i < NPEERS; ++i) {
-        if (!ps[i] || !pf[i]) return -1;
-        peers.scratch[i] = (int4*)ps[i];
-        peers.flags[i] = (unsigned int*)pf[i];
-        peers.rank[i] = i < rank ? i : i + 1;
-    }
+    if (!r4d_ar_fill_peers_staggered<WS>(ps, pf, rank, peers)) return -1;
     int nb = nblocks < 1 ? 1 : nblocks;
     if (nb > M) nb = M;
     if (nb > R4D_AR_WIDE_MAX_BLOCKS) nb = R4D_AR_WIDE_MAX_BLOCKS;
@@ -6062,7 +6089,9 @@ extern "C" int r4d_ar_rmsnorm_post_had_quant_i8g_4rank(
 
     // Split form (`sp` 1 or 2): reduce-scatter partials, run sandwich on owned rows, all-gather
     // int8 q + f32 scale (+ residual when sp==2). Requires no bf16 output `y`.
-    if (sp > 0 && !y && (thr == 512 || thr == 1024) && q_ld % 16 == 0 &&
+    // For M=17..64, use thr=512 so 2 blocks/WGP fit within 40 KiB LDS.
+    const int thr_sp = (M >= 17 && M <= 64 && thr == 1024) ? 512 : thr;
+    if (sp > 0 && !y && (thr_sp == 512 || thr_sp == 1024) && q_ld % 16 == 0 &&
         (sp != 2 || r_ld % 8 == 0)) {
         const int nbs = (M + WS - 1) / WS;
         const int n16 = n / 8, c16 = n / 16, sc16 = (nkb * 4 + 15) / 16;
@@ -6089,7 +6118,7 @@ extern "C" int r4d_ar_rmsnorm_post_had_quant_i8g_4rank(
                                (int)slot_stride16, rank, drain, acq, pub, (long long*)gate,        \
                                (unsigned int*)gate_ctr)
 #define R4D_ARPHSP_S(WF, SUB)                                                                      \
-            do { if (thr == 1024) R4D_ARPHSP_L(WF, 1024, SUB); else R4D_ARPHSP_L(WF, 512, SUB); } while (0)
+            do { if (thr_sp == 1024) R4D_ARPHSP_L(WF, 1024, SUB); else R4D_ARPHSP_L(WF, 512, SUB); } while (0)
 #define R4D_ARPHSP_W(WF) do { if (wide) R4D_ARPHSP_S(WF, 2u); else R4D_ARPHSP_S(WF, 1u); } while (0)
             if (w_f32) R4D_ARPHSP_W(true);
             else       R4D_ARPHSP_W(false);
@@ -6102,7 +6131,9 @@ extern "C" int r4d_ar_rmsnorm_post_had_quant_i8g_4rank(
 
     const size_t lds_bytes = (size_t)n * sizeof(uint16_t);
     // Two-shot tail form (5..32 rows at 1024 threads): halves cross-card bytes vs one-shot.
-    if (tail_nbt > 0 && tail_ctr && thr == 1024 && M <= 32 && tail_nbt <= R4D_AR_WIDE_MAX_BLOCKS) {
+    // Guard tail_nbt + M <= 32 so cooperative spin-wait never exceeds 32 WGPs (2048 wave slots).
+    if (tail_nbt > 0 && tail_ctr && thr == 1024 && M <= 32 && tail_nbt <= R4D_AR_WIDE_MAX_BLOCKS &&
+        tail_nbt + M <= 32) {
         try {
             const long fb = (long)tail_nbt * WS * (long)sizeof(unsigned int);
             r4d_ar_check_extent(my_flags, fb, "ar_rmsnorm_post_had_quant_i8g_4rank", "my_flags");

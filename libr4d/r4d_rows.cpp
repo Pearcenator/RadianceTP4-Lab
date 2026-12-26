@@ -7323,7 +7323,7 @@ extern "C" int rad_kernel_chain(int i) {
         "ar_oneshot_2rank_exact", "ar_oneshot_2rank_wht6",
         /* the decode tail: the embedding, the sampled rows' gather, the lm_head's WMMA pass (the
          * matvec below three rows stays plain) and the soft-cap */
-        "embed_lookup_bf16", "gather_rows_bf16", "logits_gemm_i8", "logits_gemm_i8h",
+        "embed_lookup_bf16", "gather_rows_bf16", "logits_gemm_i8", "logits_gemm_i8h", "logits_gemm_iqr",
         "logit_softcap_bf16", "logit_softcap_f32",
         /* the vocab-parallel sampler's candidate chain (temperature, top-k, the gathered sets'
          * merge, the pick) and its all-gather, and DFlash2's draft head, row top-k, merge and

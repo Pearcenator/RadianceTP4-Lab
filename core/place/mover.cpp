@@ -182,6 +182,7 @@ int Mover::init(const Program& prog, const Plan& plan, const MoverConfig& cfg, P
     demand_mean_ = 0.0f;
     demand_mean_by_class_.assign(plan.classes.size(), 0.0f);
     turn_boost_ = 0;
+    active_promotes_ = 0;
 
     /* ---- how many slots each class needs, counted before anything is allocated ------------- */
     std::vector<int64_t> n_slab(plan.classes.size(), 0), n_pool(plan.classes.size(), 0);
@@ -214,11 +215,16 @@ int Mover::init(const Program& prog, const Plan& plan, const MoverConfig& cfg, P
             if (mu.shared_tower && cfg_.shared_towers && cfg_.rank > 0 && !mu.weights.empty()) {
                 const std::string& key = prog.weights[mu.weights[0]].name;
                 auto it = cfg_.shared_towers->find(key);
-                if (it != cfg_.shared_towers->end()) {
-                    us.shared_host = it->second.first;
-                    us.shared_dev  = it->second.second;
-                    continue;
+                if (it == cfg_.shared_towers->end()) {
+                    /* engine_load skips loading a shared tower on ranks > 0, so a private slot
+                     * here would be served unloaded. Refuse instead. */
+                    RAD_ERR("mover: rank %d: shared encoder-tower unit '%s' has no copy from "
+                            "rank 0", cfg_.rank, key.c_str());
+                    return RAD_E_STATE;
                 }
+                us.shared_host = it->second.first;
+                us.shared_dev  = it->second.second;
+                continue;
             }
             us.pool_slot = n_pool[(size_t)mu.slab_class]++;
             pool_layer_[(size_t)mu.slab_class].push_back(mu.layer);
@@ -1347,6 +1353,7 @@ int Mover::stage_file_units(const std::vector<int32_t>& units, char* dst, int64_
                 ClassPools& cp = pools_[(size_t)us.klass];
                 if (copying_[(size_t)u] > 0) --copying_[(size_t)u];
                 if (m.kind == Move::Kind::Admit) {
+                    if (active_promotes_ > 0) --active_promotes_;
                     if (m.slab_slot >= 0) slab_give(cp, m.slab_slot);
                     us.slab_slot = -1;
                     us.hot = false;
@@ -1454,6 +1461,7 @@ int Mover::stage_file_units(const std::vector<int32_t>& units, char* dst, int64_
                 m.slab_slot = slot;
                 m.pool_slot = -1;
                 ++copying_[(size_t)u];
+                ++active_promotes_;
                 us.slab_slot = slot;
                 us.hot = true;
                 heat_->set_busy(u, true);
@@ -2401,6 +2409,7 @@ int Mover::promote_to(int32_t unit, int64_t slot) {
     m.state = Move::State::Copying;
     m.unit = unit;
     ++copying_[(size_t)unit];
+    ++active_promotes_;
     stats_.h2d_bytes += (uint64_t)us.bytes;
     return RAD_OK;
 }
@@ -3336,7 +3345,10 @@ int Mover::reclaim(int lender, int64_t amount, HeatEngine* heat) {
         if (m.frees_slab()) slab_give(cp, m.slab_slot);
         if (heat && m.kind != Move::Kind::Stage && m.kind != Move::Kind::Release)
             heat->set_busy(m.unit, false);
-        if (m.state == Move::State::Copying) --copying_[(size_t)m.unit];
+        if (m.state == Move::State::Copying) {
+            --copying_[(size_t)m.unit];
+            if (m.kind == Move::Kind::Promote || m.kind == Move::Kind::Admit) --active_promotes_;
+        }
         m.clear();
     }
     /* Release any pooled lent strip above the loan that is now idle (including ones claimed
@@ -3704,6 +3716,7 @@ int Mover::retire(HeatEngine* heat) {
         landed = m.ev;
 
         --copying_[(size_t)m.unit];
+        if (m.kind == Move::Kind::Promote || m.kind == Move::Kind::Admit) --active_promotes_;
         UnitState& us = unit_[(size_t)m.unit];
         /* The copy has landed: a parked copy of the slot made while it ran is stale too. */
         {

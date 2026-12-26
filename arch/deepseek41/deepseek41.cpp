@@ -588,7 +588,7 @@ struct Model {
     bool qkv_multi = true;
     bool oa_multi_on = true;
     bool swiglu_quant_on = true;
-    bool idx_short = false;
+    bool idx_short = true;
     bool fuse_conn = true;
     bool fuse_qb = true;
     bool gather_ahead = true;
@@ -1775,6 +1775,7 @@ static int buffers(RadBuilder* b, Model& m) {
         mw.ecnt = db(nm.f("expert_counts"), RAD_I32, { c.n_expert }, RAD_BUF_PERSIST);
     }
     mw.sorted = db(nm.f("expert_sorted"), RAD_I32, { T * c.top_k });
+    mw.inv = db(nm.f("expert_inv"), RAD_I32, { T * c.top_k });
     mw.egu = bf("expert_gate_up", { T * c.top_k, 2 * c.n_ff });
     mw.eff.x = bf("expert_ff", { T * c.top_k, c.n_ff });
     if (moe_int8_arm(m.moe_cfg0)) {
@@ -3109,6 +3110,7 @@ static int dsp_declare(RadBuilder* b, Model& m, const RadBuildCtx* ctx) {
         mw.ecnt = decl_b(b, nm.f("dspark_expert_counts"), RAD_I32, { d.n_expert }, RAD_BUF_PERSIST);
     }
     mw.sorted = decl_b(b, nm.f("dspark_expert_sorted"), RAD_I32, { Q * d.top_k });
+    mw.inv = decl_b(b, nm.f("dspark_expert_inv"), RAD_I32, { Q * d.top_k });
     mw.egu = bf("dspark_expert_gate_up", { Q * d.top_k, 2 * c.n_ff });
     mw.eff.x = bf("dspark_expert_ff", { Q * d.top_k, c.n_ff });
     if (moe_int8_arm(d.moe_cfg0)) {
@@ -3542,7 +3544,8 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
         m.oa_multi_on = !*s || std::strcmp(s, "0") != 0;
     if (const char* s = std::getenv("RADIANCE_DS41_SWIGLU_QUANT"))
         m.swiglu_quant_on = !*s || std::strcmp(s, "0") != 0;
-    if (const char* s = std::getenv("RADIANCE_DS41_INDEX_SHORT")) m.idx_short = !std::strcmp(s, "1");
+    if (const char* s = std::getenv("RADIANCE_DS41_INDEX_SHORT"))
+        m.idx_short = !*s || std::strcmp(s, "0") != 0;
     if (const char* s = std::getenv("RADIANCE_DS41_FUSE_CONN"))
         m.fuse_conn = !*s || std::strcmp(s, "0") != 0;
     if (const char* s = std::getenv("RADIANCE_DS41_FUSE_QB"))
@@ -3899,11 +3902,11 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
              c.idx_src.size(), (long long)c.n_expert, (long long)c.top_k, c.ple.size());
     {
         const char* chain = std::getenv("RADIANCE_DS41_CHAIN");
-        const bool chain_on = chain && !std::strcmp(chain, "1");
+        const bool chain_on = !(chain && !std::strcmp(chain, "0"));
         rad_note(b, "DS41 speed settings: chain %s, step_trim %d, ar_pcn4 %s, dedup_q %s, "
                     "qkv_multi %s, couple_qtemp %g, dspark_cand %d, fuse_conn %s, fuse_qb %s, "
                     "gather_ahead %s, split_index %s, ced_compact %s",
-                 chain_on ? "on" : "off (RADIANCE_DS41_CHAIN=1 turns it on)", m.trim,
+                 chain_on ? "on (RADIANCE_DS41_CHAIN=0 turns it off)" : "off", m.trim,
                  m.ar_pcn4 ? "on" : "off",
                  m.dedup_q ? "on" : "off", m.qkv_multi ? "on" : "off", m.couple_qtemp, m.dsp_cand,
                  m.fuse_conn ? "on" : "off", m.fuse_qb ? "on" : "off",
@@ -5210,7 +5213,7 @@ static void step(RadCtx* x, const RadBatch* batch) {
             const bool cut = ck > 0 && ck < T && batch->ckpt_cu;
             L.moe.vl_mask_ = batch->vl_mask;
             L.moe.split_tok = cut ? batch->ckpt_cu + 1 : nullptr;
-            L.moe.pass(x, T, 0, T, /*own_ar=*/false, &bs, false);
+            L.moe.pass(x, T, 0, T, /*own_ar=*/true, &bs, false);
             L.moe.split_tok = nullptr;
             L.moe.route_report(x);
 
@@ -5231,12 +5234,7 @@ static void step(RadCtx* x, const RadBatch* batch) {
                                 sl(m.post, r0_, rn_), sl(m.comb, r0_, rn_), sl(m.h0, r0_, rn_));
                 }
             };
-            on1([&] { RAD_ISSUE_N(x, L.ar_moe_ov, R0 * D, sl(m.act.x, 0, R0), RAD_NONE); });
-            wait1();
-            on1([&] { RAD_ISSUE_N(x, L.ar_moe_ov, R1 * D, sl(m.act.x, R0, R1), RAD_NONE); });
-            run_post_f(0, R0);
-            wait1();
-            run_post_f(R0, R1);
+            run_post_f(0, T);
             continue;
         }
         /* A wider step keeps the separate all-reduce, on every rank alike (ar_pcn_max_rows), and
