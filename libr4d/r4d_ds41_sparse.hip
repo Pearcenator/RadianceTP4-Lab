@@ -195,7 +195,8 @@ __device__ __forceinline__ uint4 ds_cache16(const void* p, unsigned off, bool pa
 /* A latent key's 16-byte piece pc (columns 8 pc .. 8 pc + 7) as bf16 words: the row's own bytes,
  * or (f8, an E4M3 entry at p) widened. With a branch: for the forms that may load under one. */
 template <bool LF8>
-__device__ __forceinline__ uint4 ds_kpiece(const uint16_t* p, int pc, bool f8, bool packed) {
+__device__ __forceinline__ uint4 ds_kpiece(const uint16_t* p, int pc, bool f8, bool packed, bool wf8 = false) {
+    if (wf8 && !f8) return ds_win_8(p, pc);
     if (!LF8 || !f8) return *(const uint4*)(p + pc * 8);
     const unsigned char* b = (const unsigned char*)p;
     const uint2 c = ds_cache8(b,pc*8,packed);
@@ -203,7 +204,13 @@ __device__ __forceinline__ uint4 ds_kpiece(const uint16_t* p, int pc, bool f8, b
 }
 /* A latent key's DPT (1 or 2) columns at dcol (even when 2) as a word, the first in the low half. */
 template <int DPT, bool LF8>
-__device__ __forceinline__ uint32_t ds_kcols(const uint16_t* p, int dcol, bool f8, bool packed) {
+__device__ __forceinline__ uint32_t ds_kcols(const uint16_t* p, int dcol, bool f8, bool packed, bool wf8 = false) {
+    if (wf8 && !f8) {
+        const unsigned char* b = (const unsigned char*)p;
+        const float sc = ds_e4m3s(b[512 + dcol / 32]);
+        const uint32_t c = DPT == 2 ? (uint32_t)*(const uint16_t*)(b + dcol) : (uint32_t)b[dcol];
+        return ds_f8w<false>(c, sc) & (DPT == 2 ? 0xffffffffu : 0xffffu);
+    }
     if (!LF8 || !f8) return DPT == 2 ? *(const uint32_t*)(p + dcol) : (uint32_t)p[dcol];
     const unsigned char* b = (const unsigned char*)p;
     const float sc = ds_e4m3s(b[(packed ? 256 : kDsLatScales) + dcol / 16]);
@@ -222,6 +229,17 @@ __device__ __forceinline__ uint32_t ds_gld32(const void* p, long off) {
 }
 __device__ __forceinline__ uint32_t ds_gld8(const void* p, long off) {
     return *(__attribute__((address_space(1))) const unsigned char*)((const unsigned char*)p + off);
+}
+/* Native FP8 window entry (528B: 512 E4M3 codes + a scale byte per 32 at byte 512):
+ * 8 codes at byte 8*chunk as a bf16 uint4, and 64 codes at byte col as 8 uint4s. */
+__device__ __forceinline__ uint4 ds_win_8(const uint16_t* p, int chunk) {
+    const uint4 w = ds_gld16(p, 8L * chunk);
+    const float sc = ds_e4m3s(ds_gld8(p, 512L + chunk / 4));
+    return ds_f8x8(w.x, w.y, sc);
+}
+__device__ __forceinline__ void ds_win_ld64(uint4 (&kn)[8], const uint16_t* p, int col) {
+#pragma unroll
+    for (int i = 0; i < 8; ++i) kn[i] = ds_win_8(p, (col + 8 * i) / 8);
 }
 
 /* Pure E4M3 8-piece load (4 x 16B code loads + 1 x 4B scale load): half the global load traffic
@@ -803,6 +821,8 @@ struct DsAttnArgs {
     int nwbt, bs, ncbt, cbs, ratio, S, M, H, win, nk, nkp;
     int window_mode;
     int cslot;                                       /* compressed cache elements (LF8: bytes) a slot */
+    int wslot;                                       /* window entry stride in uint16_t units (264 = FP8 528B, 512 = BF16) */
+    int wf8;                                         /* window entries are native E4M3 (528B), not a widened BF16 view */
     float scale;
 };
 
@@ -820,7 +840,7 @@ __device__ __forceinline__ const uint16_t* ds_window_ptr(
         const DsAttnArgs& a,int seq,long row,int k,long blk,long r) {
     if(a.window_mode==2) return a.wc+(row*a.win+k)*512L;
     if(a.window_mode==3) return a.wc+((long)seq*a.nwbt*a.bs+r)*512L;
-    return a.wc+(blk*a.bs+r%a.bs)*512L;
+    return a.wc+(blk*a.bs+r%a.bs)*(long)(a.wslot ? a.wslot : 512);
 }
 
 __device__ __forceinline__ void ds_window_pair(const uint16_t* p,unsigned piece,
@@ -942,7 +962,7 @@ __global__ __launch_bounds__(256) void ds41_attn_sparse_sink_kernel(DsAttnArgs a
                     uint4 v[4];
 #pragma unroll
                     for (int i = 0; i < 4; ++i)
-                        v[i] = lp[i] ? ds_kpiece<LF8>(lp[i], c * 4 + (lane & 3), kb + i * 8 + (lane >> 2) >= a.win, a.cslot*a.ratio==288)
+                        v[i] = lp[i] ? ds_kpiece<LF8>(lp[i], c * 4 + (lane & 3), kb + i * 8 + (lane >> 2) >= a.win, a.cslot*a.ratio==288, a.wf8 != 0)
                                      : make_uint4(0, 0, 0, 0);
 #pragma unroll
                     for (int i = 0; i < 4; ++i)
@@ -1007,7 +1027,7 @@ __global__ __launch_bounds__(256) void ds41_attn_sparse_sink_kernel(DsAttnArgs a
             for (int u = 0; u < 4; ++u) {
                 const uint16_t* ptr = kp[k + u];
                 if constexpr (LF8) {
-                    const uint32_t w = ptr ? ds_kcols<DPT, true>(ptr, dcol, k + u >= a.win, a.cslot*a.ratio==288) : 0u;
+                    const uint32_t w = ptr ? ds_kcols<DPT, true>(ptr, dcol, k + u >= a.win, a.cslot*a.ratio==288, a.wf8 != 0) : 0u;
                     kv[u][0] = bf16w_lo(w);
                     kv[u][DPT - 1] = DPT == 2 ? bf16w_hi(w) : bf16w_lo(w);
                 } else if constexpr (DPT == 2) {
@@ -1305,17 +1325,22 @@ __device__ __forceinline__ void ds_dec_pvsum(float (&acc)[HPT][DPT], float (&den
 /* LF8: a tile piece's raw bytes (a bf16 row's 16 or an E4M3 entry's 16 code bytes and its scale
  * byte), the same loads on every lane; ds_tile_cvt widens the piece at the LDS store. */
 template <bool LF8>
-__device__ __forceinline__ void ds_tile_ld(uint4& r, uint32_t& s, const uint16_t* p, int lc, bool f8, bool packed) {
+__device__ __forceinline__ void ds_tile_ld(uint4& r, uint32_t& s, const uint16_t* p, int lc, bool f8, bool packed, bool wf8 = false) {
     if constexpr (!LF8) {
         r = ds_ldg16(p, lc);
+    } else if (wf8 && !f8) {
+        /* Native FP8 window: piece lc is 8 codes at byte 8*lc, scale per 32 codes. */
+        r = ds_gld16(p, 8L * lc);
+        s = ds_gld8(p, 512L + lc / 4);
     } else {
         r = ds_cache16(p, f8 ? (lc >> 1) * 16 : lc * 16, f8 && packed);
         if (f8) s = ds_gld8(p, (packed ? 256 : kDsLatScales) + (lc >> 1)); else s = 0;
     }
 }
 template <bool LF8>
-__device__ __forceinline__ uint4 ds_tile_cvt(uint4 r, uint32_t s, int lc, bool f8) {
+__device__ __forceinline__ uint4 ds_tile_cvt(uint4 r, uint32_t s, int lc, bool f8, bool wf8 = false) {
     if constexpr (!LF8) return r;
+    if (wf8 && !f8) return ds_f8x8(r.x, r.y, ds_e4m3s(s));
     const uint4 x = ds_f8x8((lc & 1) ? r.z : r.x, (lc & 1) ? r.w : r.y, ds_e4m3s(s));
     return f8 ? x : r;
 }
@@ -1410,16 +1435,16 @@ __global__ __launch_bounds__(NT) void ds41_attn_dec_kernel(DsAttnArgs a) {
             if ((kb + 1) * 32 <= a.win) {
                 uint4 ra[8], rb[8];
 #pragma unroll
-                for (int i = 0; i < 8; ++i) ra[i] = ds_ldg16(kk, i);
+                for (int i = 0; i < 8; ++i) ra[i] = a.wf8 ? ds_win_8(kk, i) : ds_ldg16(kk, i);
 #pragma unroll 1
                 for (int c = 0; c < D / 8; c += 16) {
 #pragma unroll
-                    for (int i = 0; i < 8; ++i) rb[i] = ds_ldg16(kk, c + 8 + i);
+                    for (int i = 0; i < 8; ++i) rb[i] = a.wf8 ? ds_win_8(kk, c + 8 + i) : ds_ldg16(kk, c + 8 + i);
                     if constexpr (QS) ds_dec_dot_s<HS>(acc, ra, qw + c * 4, ho);
                     else ds_dec_dot<HS>(acc, ra, qg + c * 8);
                     const int cn = c + 16 < D / 8 ? c + 16 : c;
 #pragma unroll
-                    for (int i = 0; i < 8; ++i) ra[i] = ds_ldg16(kk, cn + i);
+                    for (int i = 0; i < 8; ++i) ra[i] = a.wf8 ? ds_win_8(kk, cn + i) : ds_ldg16(kk, cn + i);
                     if constexpr (QS) ds_dec_dot_s<HS>(acc, rb, qw + (c + 8) * 4, ho);
                     else ds_dec_dot<HS>(acc, rb, qg + (c + 8) * 8);
                 }
@@ -1460,16 +1485,16 @@ __global__ __launch_bounds__(NT) void ds41_attn_dec_kernel(DsAttnArgs a) {
                 } else {
                     uint4 ra[8], rb[8];
 #pragma unroll
-                    for (int i = 0; i < 8; ++i) ra[i] = ds_ldg16(kk, i);
+                    for (int i = 0; i < 8; ++i) ra[i] = a.wf8 ? ds_win_8(kk, i) : ds_ldg16(kk, i);
 #pragma unroll 1
                     for (int c = 0; c < D / 8; c += 16) {
 #pragma unroll
-                        for (int i = 0; i < 8; ++i) rb[i] = ds_ldg16(kk, c + 8 + i);
+                        for (int i = 0; i < 8; ++i) rb[i] = a.wf8 ? ds_win_8(kk, c + 8 + i) : ds_ldg16(kk, c + 8 + i);
                         if constexpr (QS) ds_dec_dot_s<HS>(acc, ra, qw + c * 4, ho);
                         else ds_dec_dot<HS>(acc, ra, qg + c * 8);
                         const int cn = c + 16 < D / 8 ? c + 16 : c;
 #pragma unroll
-                        for (int i = 0; i < 8; ++i) ra[i] = ds_ldg16(kk, cn + i);
+                        for (int i = 0; i < 8; ++i) ra[i] = a.wf8 ? ds_win_8(kk, cn + i) : ds_ldg16(kk, cn + i);
                         if constexpr (QS) ds_dec_dot_s<HS>(acc, rb, qw + (c + 8) * 4, ho);
                         else ds_dec_dot<HS>(acc, rb, qg + (c + 8) * 8);
                     }
@@ -1514,7 +1539,7 @@ __global__ __launch_bounds__(NT) void ds41_attn_dec_kernel(DsAttnArgs a) {
 #pragma unroll
         for (int s = 0; s < P; ++s) {
             const uint16_t* pp = kp[min(s, ntl - 1) * TK + lk];
-            ds_tile_ld<LF8>(rg[s], rs[s], s < ntl ? pp : zero, lc, s * TK + lk >= a.win, a.cslot*a.ratio==288);
+            ds_tile_ld<LF8>(rg[s], rs[s], s < ntl ? pp : zero, lc, s * TK + lk >= a.win, a.cslot*a.ratio==288, a.wf8 != 0);
         }
     }
     lds_barrier();
@@ -1563,10 +1588,10 @@ __global__ __launch_bounds__(NT) void ds41_attn_dec_kernel(DsAttnArgs a) {
             }
         }
     } else {
-        *(uint4*)(tiles + lk * (D * 2) + lc * 16) = ds_tile_cvt<LF8>(rg[0], rs[0], lc, lk >= a.win);
+        *(uint4*)(tiles + lk * (D * 2) + lc * 16) = ds_tile_cvt<LF8>(rg[0], rs[0], lc, lk >= a.win, a.wf8 != 0);
         {
             const uint16_t* pp = kp[min(P, ntl - 1) * TK + lk];
-            ds_tile_ld<LF8>(rg[0], rs[0], P < ntl ? pp : zero, lc, P * TK + lk >= a.win, a.cslot*a.ratio==288);
+            ds_tile_ld<LF8>(rg[0], rs[0], P < ntl ? pp : zero, lc, P * TK + lk >= a.win, a.cslot*a.ratio==288, a.wf8 != 0);
         }
         lds_barrier();
 #pragma unroll 1
@@ -1592,8 +1617,8 @@ __global__ __launch_bounds__(NT) void ds41_attn_dec_kernel(DsAttnArgs a) {
                 /* tile t+1 into the other buffer (read last before the previous barrier) */
                 const int sn = (s + 1) % P;
                 *(uint4*)(tiles + ((t + 1) & 1) * (TK * D * 2) + lk * (D * 2) + lc * 16) =
-                    ds_tile_cvt<LF8>(rg[sn], rs[sn], lc, (t + 1) * TK + lk >= a.win);
-                ds_tile_ld<LF8>(rg[sn], rs[sn], t + 1 + P < ntl ? pp : zero, lc, (t + 1 + P) * TK + lk >= a.win, a.cslot*a.ratio==288);
+                    ds_tile_cvt<LF8>(rg[sn], rs[sn], lc, (t + 1) * TK + lk >= a.win, a.wf8 != 0);
+                ds_tile_ld<LF8>(rg[sn], rs[sn], t + 1 + P < ntl ? pp : zero, lc, (t + 1 + P) * TK + lk >= a.win, a.cslot*a.ratio==288, a.wf8 != 0);
                 lds_barrier();
             }
         }
@@ -1682,10 +1707,12 @@ __device__ __forceinline__ uint32_t ds_rne_hi(float f) {        /* bf16 of a fin
  * ds_f8_ld4 (4 x 16B + 1 scale, not ds_dual_ld8's 8 redundant loads). */
 template <bool LF8>
 __device__ __forceinline__ void ds_wm_load_kn(uint4 (&kn)[8], const uint16_t* kp, int col,
-                                              bool f8, bool packed) {
+                                              bool f8, bool packed, bool wf8 = false) {
     if constexpr (!LF8) {
 #pragma unroll
         for (int i = 0; i < 8; ++i) kn[i] = *(const uint4*)(kp + col + 8 * i);
+    } else if (wf8 && !f8) {
+        ds_win_ld64(kn, kp, col);
     } else if (f8) {
         uint4 r[4]; uint32_t sc;
         ds_f8_ld4(r, sc, kp, col / 8, packed);
@@ -1764,7 +1791,7 @@ __global__ __launch_bounds__(128) void ds41_attn_sparse_sink_wm_kernel(DsAttnArg
         for (int j = 0; j < 8; ++j) o[j] = (ds_v8f)(0.0f);
         float mrun = -1e30f, den = 0.0f;
         uint4 kn[8];
-        ds_wm_load_kn<LF8>(kn, kp[kq], c0 + 64 * hf, kq >= a.win, a.cslot*a.ratio==288);
+        ds_wm_load_kn<LF8>(kn, kp[kq], c0 + 64 * hf, kq >= a.win, a.cslot*a.ratio==288, a.wf8 != 0);
         for (int t = 0; t < nkt; ++t) {
             if constexpr (LF8) {
                 /* Stage the widened tile through the wave's LDS rows (pitch 272, chunk
@@ -1780,7 +1807,7 @@ __global__ __launch_bounds__(128) void ds41_attn_sparse_sink_wm_kernel(DsAttnArg
             for (int i = 0; i < 8; ++i) sp = ds_wmma(kn[i], qf[i], sp);
             if (t + 1 < nkt)
                 ds_wm_load_kn<LF8>(kn, kp[(t + 1) * 16 + kq], c0 + 64 * hf,
-                                   (t + 1) * 16 + kq >= a.win, a.cslot*a.ratio==288);
+                                   (t + 1) * 16 + kq >= a.win, a.cslot*a.ratio==288, a.wf8 != 0);
             float4* sb = sbuf + (t & 1) * (kWmWaves * 64);
             sb[wave * 64 + lane] = make_float4(sp[0], sp[1], sp[2], sp[3]);
             sb[wave * 64 + 32 + lane] = make_float4(sp[4], sp[5], sp[6], sp[7]);
@@ -2815,14 +2842,35 @@ __device__ __forceinline__ void verify_window(uint4 (&out)[8], const uint16_t* p
         out[2 * i + 1] = ds_f8x8(raw[i].z, raw[i].w, mul);
     }
 }
-__device__ __forceinline__ void verify_latent(uint4 (&out)[8], const uint16_t* p, unsigned w) {
-    const uint4 lo = ds_gld16(p, w * 32u), hi = ds_gld16(p, w * 32u + 16u);
-    const uint32_t sc = ds_gld32(p, 256u + w * 4u);
-    const uint32_t raw[8] = {lo.x, lo.y, lo.z, lo.w, hi.x, hi.y, hi.z, hi.w};
+/* One latent entry's 64-channel wave `w` (0..7) widened to 8 bf16 uint4s, by entry
+ * size: 288B E2M1 (256 code bytes, scales at 256, nibble-packed), 544B E4M3
+ * (512 code bytes, scales at 512), or 1024B BF16 (values as stored). */
+__device__ __forceinline__ void verify_latent(uint4 (&out)[8], const uint16_t* p, unsigned w,
+                                              long entry_bytes) {
+    if (entry_bytes == 288L) {
+        const uint4 lo = ds_gld16(p, w * 32u), hi = ds_gld16(p, w * 32u + 16u);
+        const uint32_t sc = ds_gld32(p, 256u + w * 4u);
+        const uint32_t raw[8] = {lo.x, lo.y, lo.z, lo.w, hi.x, hi.y, hi.z, hi.w};
 #pragma unroll
-    for (unsigned i = 0; i < 8; ++i) {
-        const float mul = ds_e4m3s(sc >> (8u * (i >> 1)));
-        out[i] = ds_f8x8(ds_nibbles(raw[i] & 65535u), ds_nibbles(raw[i] >> 16), mul);
+        for (unsigned i = 0; i < 8; ++i) {
+            const float mul = ds_e4m3s(sc >> (8u * (i >> 1)));
+            out[i] = ds_f8x8(ds_nibbles(raw[i] & 65535u), ds_nibbles(raw[i] >> 16), mul);
+        }
+    } else if (entry_bytes == 544L) {
+        uint4 raw[4];
+#pragma unroll
+        for (unsigned i = 0; i < 4; ++i) raw[i] = ds_gld16(p, w * 64u + 16u * i);
+        const uint32_t sc = ds_gld32(p, 512u + w * 4u);
+#pragma unroll
+        for (unsigned i = 0; i < 4; ++i) {
+            const float mul = ds_e4m3s(sc >> (8u * i));
+            out[2 * i] = ds_f8x8(raw[i].x, raw[i].y, mul);
+            out[2 * i + 1] = ds_f8x8(raw[i].z, raw[i].w, mul);
+        }
+    } else {
+        /* BF16 entry: 64 values = 128 bytes. */
+#pragma unroll
+        for (unsigned i = 0; i < 8; ++i) out[i] = ds_gld16(p, w * 128u + 16u * i);
     }
 }
 
@@ -2877,7 +2925,7 @@ template <class CH> __global__ __launch_bounds__(256) void verify_scores(DsAttnA
         write = !linear || !m || k == 127u;
         if (j >= 0 && r >= 0 && r < 16L * a.nwbt) {
             const long blk = a.wbt[r >> 4];
-            if (blk >= 0 && blk < a.nwblk) ptr = a.wc + (blk * 16L + (r & 15L)) * 264L;
+            if (blk >= 0 && blk < a.nwblk) ptr = a.wc + (blk * 16L + (r & 15L)) * (long)(a.wslot ? a.wslot : 264);
         }
     } else {
         const unsigned col = k - 128u;
@@ -2889,7 +2937,7 @@ template <class CH> __global__ __launch_bounds__(256) void verify_scores(DsAttnA
         if ((unsigned)c < (unsigned)a.ncbt) {
             const long blk = a.cbt[c];
             if (blk >= 0 && blk < a.ncblk)
-                ptr = (const uint16_t*)((const unsigned char*)a.cc + blk * 288L);
+                ptr = (const uint16_t*)((const unsigned char*)a.cc + blk * (long)a.cbs * (long)a.cslot);
         }
     }
     const unsigned mask = __builtin_amdgcn_ballot_w32(ptr != nullptr);
@@ -2904,7 +2952,7 @@ template <class CH> __global__ __launch_bounds__(256) void verify_scores(DsAttnA
         if (g < 4u)
             verify_window(widened, p, wave);
         else
-            verify_latent(widened, p, wave);
+            verify_latent(widened, p, wave, (long)a.cbs * (long)a.cslot);
 #pragma unroll
         for (unsigned i = 0; i < 8; ++i)
             tile[(wave * 8u + i) * 32u + lane] = widened[i];
@@ -3217,19 +3265,32 @@ int attn_body(const RadArgs* a, RadStream stream) {
     s.nk = (int)(win + (comp ? topk : 0));
     s.nkp = (s.nk + 3) / 4 * 4;
     s.cslot = comp ? (int)(cslots / ratio) : 0;
+    s.wslot = wf8 ? 264 : 512;
+    s.wf8 = 0;
     s.scale = scale;
     s.window_mode=0;
     // One seed and five proposals. The grid covers pairs of local heads,
     // including a partially occupied last group. Fall back for odd counts.
-    if (wf8 && lf8 && S == 1 && s.M == 6 && H >= 2 && H <= 96 && !(H % 2) && s.nk == 640 &&
-        s.win == 128 && (ratio == 1 || ratio == 2) && cbs == ratio && cslots == 288 && s.ncbt > 0 &&
+    // UP-02: the staged loader is parameterized on the latent entry size
+    // (288B E2M1, 544B E4M3, 1024B BF16), not hard-coded to packed E2M1.
+    if (wf8 && (lf8 || lf == RAD_KVF_BF16) && S == 1 && s.M == 6 && H >= 2 && H <= 96 && !(H % 2) && s.nk == 640 &&
+        s.win == 128 && (ratio == 1 || ratio == 2) && cbs == ratio &&
+        (cslots == 288 || cslots == 544 || cslots == 1024) && s.ncbt > 0 &&
         s.bs == 16 && cs == 1 && ps == 1 && s.selc == 1 && s.wbtc == 1 && s.cbtc == 1 && a->scratch &&
         aligned(a->scratch, 16) && a->scratch_bytes >= verify_bytes(s.H)) {
         auto* stage = (uint16_t*)a->scratch;
         return ds_chain(a, s.M) ? verify_issue<1, true, r4dchain>(stream, s, stage)
                                 : verify_issue<1, true, R4dUnchained>(stream, s, stage);
     }
-    if(wf8) {
+    if(wf8 && !lf8) {
+        /* Native FP8 window entries are read inline by the LF8 decode / WMMA /
+         * scalar kernels (ds_win_8 / ds_win_ld64 / ds_tile_ld wf8 paths), so
+         * the BF16 widen is redundant there: skip it and read the packed
+         * window directly (wslot=264). Only BF16-latent passes keep the
+         * widen fallback, whose kernels read the window as BF16. */
+        s.wf8 = 1;
+    }
+    if(wf8 && !s.wf8) {
         /* A separate row for each logical occurrence avoids writes through
          * aliased block-table entries. The smaller view wins. Recover exactly
          * the slots referenced by each query in the short-step form. */
