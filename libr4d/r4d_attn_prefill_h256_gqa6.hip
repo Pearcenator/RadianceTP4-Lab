@@ -208,8 +208,8 @@ void r4d_attn_prefill_kernel(const R4DArgs a)
     constexpr int BLOCK_Q = ROWS / GQA;
     constexpr int NKS     = HEAD_DIM / 16;
     constexpr int MT      = TILE / 16;
-    constexpr int KSTR    = HEAD_DIM + (CTG ? (HEAD_DIM == 256 ? 4 : 8) : 4);
-    constexpr int VSTR    = TILE + (CTG ? (HEAD_DIM == 256 ? 4 : 8) : 4);
+    constexpr int KSTR    = HEAD_DIM + (CTG ? 8 : 4);
+    constexpr int VSTR    = TILE + (CTG ? 8 : 4);
     constexpr int NTHR    = NWARPS * 32;
     constexpr int NB      = TILE / BS;                       // block-table entries per tile
     constexpr int KEL     = KWIDE ? 16 : 8;                  // K elements fetched per thread-pass

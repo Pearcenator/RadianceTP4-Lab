@@ -569,4 +569,3 @@ DEF_DEC(r4d_rad_attn_qrow_h128_gqa8_i8, r4d_attn_decode_h128_gqa4_rep_i8kv, fals
 DEF_DEC(r4d_rad_attn_qrow_h128_gqa8_bf16, r4d_attn_decode_h128_gqa4_rep_bf16kv, false, 128, 1, 0, 2, true)
 #undef DEF_DEC
 #undef DEF_SCR
-
