@@ -38,7 +38,7 @@
 #include <stdexcept>
 #include <string>
 
-#define R4D_AR_SPIN_MAX 4000000000ULL
+#define R4D_AR_SPIN_MAX 100000000ULL  /* trap well before the 60 s host stuck-exit; see r4d_ar_wide.h */
 #define R4D_AR_MAX_BLOCKS 512
 #define R4D_ARC_STAGES_MAX 16
 #define HIPOK(e) do { hipError_t _e = (e); if (_e == hipErrorOutOfMemory) throw std::bad_alloc(); \

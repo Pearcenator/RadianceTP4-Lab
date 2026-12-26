@@ -3600,13 +3600,27 @@ int Mover::dma_batch(const RadCopySeg* segs, const int32_t* recs, int k, int* wo
         return 0;
     }
     uint32_t* word[kWtabPatch];
+    /* Invariant: on return, *words == took (only lists handed to the DMA engine still own a
+     * word) and every armed-but-unhanded word has been completed here via
+     * rad_event_dma_complete, so no unowned completion word is ever left at 1. The overflow
+     * path in dma_copy re-records those events directly; it must never be the only thing
+     * standing between an armed word and a permanent hang in dma_wait_on_stream()/retire(). */
+    auto complete_unhanded = [&](int from) {
+        for (int j = from; j < k; ++j)
+            if (rad_event_dma_complete(moves_[(size_t)recs[j]].ev, compute_) < 0)
+                fatal("mover: could not complete an armed DMA completion word on refusal "
+                      "(%s); exiting for restart", rad_dev_last_error());
+    };
+    int armed = 0;
     for (int i = 0; i < k; ++i) {
         if (rad_event_dma(moves_[(size_t)recs[i]].ev, compute_, &word[i]) < 0) {
             rad_ride_release(mark, compute_, 1);
+            complete_unhanded(0);
+            *words = 0;
             refuse("no completion word");
             return 0;
         }
-        *words = i + 1;
+        ++armed;
     }
     /* The engine reads and writes memory past the L2, in both directions: a source on this card
      * may hold a copy kernel's writes in the L2, and a dirty line of a destination on this card
@@ -3614,6 +3628,8 @@ int Mover::dma_batch(const RadCopySeg* segs, const int32_t* recs, int k, int* wo
      * patch the ride completes on writes both back first. */
     if (rad_event_record(wb_, compute_) < 0) {
         rad_ride_release(mark, compute_, 1);
+        complete_unhanded(0);
+        *words = 0;
         refuse("the L2 write-back failed");
         return 0;
     }
@@ -3626,6 +3642,8 @@ int Mover::dma_batch(const RadCopySeg* segs, const int32_t* recs, int k, int* wo
     if (wtab_patch(arm, compute_) < 0) {
         /* The ride is still pending: it completes on the next dispatch, the overflow copy. */
         rad_ride_release(mark, compute_, 1);
+        complete_unhanded(0);
+        *words = 0;
         refuse("the arming patch failed");
         return 0;
     }
@@ -3650,9 +3668,13 @@ int Mover::dma_batch(const RadCopySeg* segs, const int32_t* recs, int k, int* wo
                   rad_dev_last_error());
     }
     /* Handed to a list, the backend holds the mark until the engine is past its poll; never
-     * handed over, it is reusable once the patch it rode on has run. */
+     * handed over, it is reusable once the patch it rode on has run. Complete the armed words
+     * of the moves the ring refused (RAD_E_FULL) here, before returning, so *words reports
+     * only handed lists and no unowned word survives the refusal. */
     if (took > 0) rad_ride_release(mark, nullptr, 0);
     else rad_ride_release(mark, compute_, 0);
+    if (dma_unhanded_count(armed, took) > 0) complete_unhanded(took);
+    *words = took;
     return took;
 }
 

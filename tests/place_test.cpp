@@ -6992,4 +6992,18 @@ TEST(mixed_four_width_pins_hot_classes_and_pools_two_spilled_in_byte_arena) {
     REQUIRE(h.enabled());
 }
 
+/* dma_batch word-ownership invariant (hy41 wedge fix): on every refusal / RAD_E_FULL path,
+ * dma_batch completes armed-but-unhanded words itself and reports *words == took, so
+ * rad_event_dma never leaves an unowned completion word at 1 for dma_wait_on_stream() /
+ * retire() to hang on. The accounting helper is pure; the GPU path is exercised by the
+ * mover's card tests. */
+TEST(dma_unhanded_count_never_leaks_armed_words) {
+    CHECK_EQ(Mover::dma_unhanded_count(0, 0), 0);
+    CHECK_EQ(Mover::dma_unhanded_count(4, 4), 0);   /* all handed: nothing to complete */
+    CHECK_EQ(Mover::dma_unhanded_count(4, 0), 4);   /* refusal before any list: all armed */
+    CHECK_EQ(Mover::dma_unhanded_count(8, 3), 5);   /* RAD_E_FULL after 3 lists */
+    CHECK_EQ(Mover::dma_unhanded_count(2, 5), 0);   /* took > armed is impossible; clamp */
+    CHECK_EQ(Mover::dma_unhanded_count(-1, 0), 0);
+}
+
 RAD_TEST_MAIN()
