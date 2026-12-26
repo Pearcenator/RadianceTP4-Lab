@@ -551,6 +551,7 @@ struct Model {
      * table. */
     rad_weight ple_codes = 0, ple_scale = 0, ple_tab = 0, ple_header = 0, ple_exc = 0;
     int64_t ple_group = 0;
+    uint32_t ple_code_dt = 0, ple_scale_dt = 0;  /* stored plane dtypes (affine planes only) */
     bool ple_eblock = false;
     rad_op embed = 0, expand = 0, pre0 = 0, pre1 = 0, rope_a = 0, rope_b_step = 0, tok_map = 0;
     /* The encoder rows overwrite the token lookup before its reduction (MediaRows). */
@@ -2018,6 +2019,12 @@ static int layer(RadBuilder* b, Model& m, Layer& L, int l) {
             std::vector<RadParam> p = emb_base;
             p.push_back(RAD_INT("group", m.ple_group));
             p.push_back(RAD_STR("dtype", "bf16"));
+            /* Name the stored planes only where they differ from the shape hook's defaults
+             * (i8 codes, bf16 scale), so i8/bf16 declares are byte-identical to before. */
+            if (m.ple_code_dt && m.ple_code_dt != (uint32_t)RAD_I8)
+                p.push_back(RAD_STR("code_dtype", rad_dtype_name(m.ple_code_dt)));
+            if (m.ple_scale_dt && m.ple_scale_dt != (uint32_t)RAD_BF16)
+                p.push_back(RAD_STR("scale_dtype", rad_dtype_name(m.ple_scale_dt)));
             L.e_emb = op(b, "embed_lookup_planes", p, { m.ple_codes, m.ple_scale, m.ple_tab },
                          { L.ids },
                          { rows });
@@ -2025,6 +2032,10 @@ static int layer(RadBuilder* b, Model& m, Layer& L, int l) {
             std::vector<RadParam> p = emb_base;
             p.push_back(RAD_INT("group", m.ple_group));
             p.push_back(RAD_STR("dtype", "bf16"));
+            if (m.ple_code_dt && m.ple_code_dt != (uint32_t)RAD_I8)
+                p.push_back(RAD_STR("code_dtype", rad_dtype_name(m.ple_code_dt)));
+            if (m.ple_scale_dt && m.ple_scale_dt != (uint32_t)RAD_BF16)
+                p.push_back(RAD_STR("scale_dtype", rad_dtype_name(m.ple_scale_dt)));
             L.e_emb = op(b, "embed_lookup_planes", p, { m.ple_codes, m.ple_scale },
                          { L.ids },
                          { rows });
@@ -3782,6 +3793,8 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
                 return RAD_E_DTYPE;
             }
             m.ple_group = G;
+            m.ple_code_dt = cp->dtype;
+            m.ple_scale_dt = sp->dtype;
             m.ple_codes = decl_view(b, tn, nullptr, "codes", cp->dtype, { c.ple_rows, c.ple_dim },
                                     RAD_ACCESS_VOCAB, RAD_SHARD_NONE, grp_model());
             m.ple_scale = decl_view(b, nm.f("per_layer_token_embd.scale"), tn, "scale", sp->dtype,
