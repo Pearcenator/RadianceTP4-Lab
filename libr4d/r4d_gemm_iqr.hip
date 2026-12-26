@@ -575,8 +575,12 @@ __device__ __forceinline__ void iqr_m64_body(R4D_IQR_M64_PARAMS) {
 #pragma unroll
     for (uint32_t j = 0; j < NT; ++j) { raw[j] = acc_zero(); out[j] = acc_zero(); }
 
-    /* The activation's staging: the int8 narrow tile's (kTPR threads a row). */
-    constexpr uint32_t kSeg = 32, kTPR = FK / kSeg, kRPP = (MW * kWave) / kTPR;
+    /* The activation's staging: the int8 narrow tile's (kTPR threads a row), remapped to one
+     * 128-K half: kTPR = kBlock / kSeg = 4, so sk spans 0..96 and each half's stage8_store
+     * writes only [r * lds_pitch<kBlock>, +128) of its row (max byte FN * 136 - 8 < sizeof(s_b)),
+     * loading [koff, koff + 128) with koff = c0k + half * kBlock. kRPP doubles and kBP halves
+     * versus the FK-wide mapping, covering every FN row once per half. */
+    constexpr uint32_t kSeg = 32, kTPR = kBlock / kSeg, kRPP = (MW * kWave) / kTPR;
     constexpr uint32_t kBP = (FN + kRPP - 1) / kRPP;
     const uint32_t sn = tid / kTPR, sk = (tid % kTPR) * kSeg;
     const uint32_t brow0 = n0 + frag_c(lane);
