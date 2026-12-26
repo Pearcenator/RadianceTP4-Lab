@@ -77,7 +77,7 @@ struct MuseJunction {
     rad_op     op = 0;
     rad_op     op_sp = 0;
     int64_t    hi = 0;
-    int64_t    sp_lo = 4, sp_hi = 64;
+    int64_t    sp_lo = 4, sp_hi = 64;  /* sp_lo: RADIANCE_GLIMMER_SP_LO override, default 4 */
     /* Windowed prefill form: rows above sp_hi run as fixed win_rows slices of op_sp. The
      * split kernel launches ceil(win_rows / world) blocks (R4D_AR_WIDE_MAX_BLOCKS = 64
      * caps a window at 256 rows), and every junction partitions T identically, so the
@@ -93,6 +93,25 @@ struct MuseJunction {
                 bool full_res = false, bool allow_sp = false) {
         x = x_; res = res_; w = w_; wp = wp_; q8 = into.q8; s8 = into.s8;
         n_embd = g.n_embd;
+        /* Cached env override for the sp form's low end (default 4, unchanged: sp saves
+         * 3x PCIe). Reparsed only when the env string itself changes, so repeated
+         * declares with the same value are free and an A/B can set it before declare. */
+        {
+            static std::string last_env;
+            static int64_t cached_lo = 4;
+            const char* ev = std::getenv("RADIANCE_GLIMMER_SP_LO");
+            const std::string cur = ev ? ev : "";
+            if (cur != last_env) {
+                last_env = cur;
+                cached_lo = 4;
+                if (!cur.empty()) {
+                    char* end = nullptr;
+                    const long v = std::strtol(cur.c_str(), &end, 10);
+                    if (end && *end == '\0' && v >= 1 && v <= 64) cached_lo = v;
+                }
+            }
+            sp_lo = cached_lo;
+        }
         if (!x || !res || !w || !wp || !q8 || !s8 || max_rows < 1) return RAD_OK;
         const int64_t band = std::min<int64_t>(g.max_tok, max_rows);
         if (!rad_op_declared(b, "ar_rmsnorm_post_had_quant_i8g")) return RAD_OK;
@@ -1289,17 +1308,26 @@ static void step(RadCtx* c, const RadBatch* batch) {
         }
         skip_attn_norm = false;
         if (l.cs_in >= 0) m.calib.tap(c, (size_t)l.cs_in, T);
-        if (l.op_qgkv_multi && T <= 64) {
-            RAD_ISSUE_N(c, l.op_qgkv_multi, T,
-                        brows(m.a_h.q8, T), brows(m.a_h.s8, T),
-                        RAD_NONE, RAD_NONE, RAD_NONE, RAD_NONE,
-                        RAD_W(l.rq.w), RAD_W(l.rq.ws),
-                        RAD_W(l.rgate.w), RAD_W(l.rgate.ws),
-                        RAD_W(l.rk.w), RAD_W(l.rk.ws),
-                        RAD_W(l.rv.w), RAD_W(l.rv.ws),
-                        RAD_NONE, RAD_NONE,
-                        brows(m.b_q, T), brows(m.b_gate, T),
-                        brows(m.b_k, T), brows(m.b_v, T), RAD_NONE);
+        /* Chunked at the kernel's M<=64 cap (r4d_gemm_i8a8.hip:3131,3350): T in (64,256]
+         * (c8-c16 verify) issues <=64-row brow_slice chunks with pitches n_embd,
+         * n_embd/rot_group, q_dim, kv_dim -- bit-identical per slice. Above 256 the
+         * standalone prefill tiles (M>64) are intentionally better, so fall back. */
+        if (l.op_qgkv_multi && T <= 256) {
+            const int64_t qd = m.g.q_dim(), kvd = m.g.kv_dim();
+            for (int64_t off = 0; off < T; off += 64) {
+                const int64_t n = std::min<int64_t>(64, T - off);
+                RAD_ISSUE_N(c, l.op_qgkv_multi, n,
+                            brow_slice(m.a_h.q8, off, n, m.g.n_embd),
+                            brow_slice(m.a_h.s8, off, n, m.g.n_embd / m.rot_group),
+                            RAD_NONE, RAD_NONE, RAD_NONE, RAD_NONE,
+                            RAD_W(l.rq.w), RAD_W(l.rq.ws),
+                            RAD_W(l.rgate.w), RAD_W(l.rgate.ws),
+                            RAD_W(l.rk.w), RAD_W(l.rk.ws),
+                            RAD_W(l.rv.w), RAD_W(l.rv.ws),
+                            RAD_NONE, RAD_NONE,
+                            brow_slice(m.b_q, off, n, qd), brow_slice(m.b_gate, off, n, qd),
+                            brow_slice(m.b_k, off, n, kvd), brow_slice(m.b_v, off, n, kvd), RAD_NONE);
+            }
         } else {
             if (l.rot & kRotQ) l.rq.step(c, m.a_h, m.b_q, T);          else l.lq.step(c, m.b_h, m.b_q, T);
             if (l.rot & kRotGate) l.rgate.step(c, m.a_h, m.b_gate, T); else l.lgate.step(c, m.b_h, m.b_gate, T);
@@ -1377,10 +1405,18 @@ static void step(RadCtx* c, const RadBatch* batch) {
             else RAD_ISSUE(c, l.op_fnorm, brows(m.b_x, T), RAD_W(l.w_fnorm), brows(m.b_h, T));
         }
         if (l.cs_mlp >= 0) m.calib.tap(c, (size_t)l.cs_mlp, T);
-        if (l.op_gu_gated && T <= l.gu_gated_rows) {
-            RAD_ISSUE_N(c, l.op_gu_gated, T, brows(m.a_h.q8, T), brows(m.a_h.s8, T),
-                        RAD_W(l.rgu.w), RAD_W(l.rgu.ws),
-                        brows(m.a_ffn.q8, T), brows(m.a_ffn.s8, T));
+        /* Same M<=64 chunking for the gated gate_up: chunks of gu_gated_rows (<=64)
+         * with pitches n_embd, n_embd/rot_group, n_ff, n_ff/rot_group, T<=256 only. */
+        if (l.op_gu_gated && l.gu_gated_rows > 0 && T <= 256) {
+            for (int64_t off = 0; off < T; off += l.gu_gated_rows) {
+                const int64_t n = std::min<int64_t>(l.gu_gated_rows, T - off);
+                RAD_ISSUE_N(c, l.op_gu_gated, n,
+                            brow_slice(m.a_h.q8, off, n, m.g.n_embd),
+                            brow_slice(m.a_h.s8, off, n, m.g.n_embd / m.rot_group),
+                            RAD_W(l.rgu.w), RAD_W(l.rgu.ws),
+                            brow_slice(m.a_ffn.q8, off, n, m.g.n_ff),
+                            brow_slice(m.a_ffn.s8, off, n, m.g.n_ff / m.rot_group));
+            }
         } else {
             if (l.rot & kRotGU) l.rgu.step(c, m.a_h, m.b_gu, T);
             else                l.lgu.step(c, m.b_h, m.b_gu, T);

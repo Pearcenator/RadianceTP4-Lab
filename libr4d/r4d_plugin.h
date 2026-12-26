@@ -612,6 +612,7 @@ int  r4d_rad_ar_ln_init(const RadParam*, int, int rank, int world, void** out);
 int  r4d_rad_ar_ln_had_quant_i8(const RadArgs*, RadStream);
 int  r4d_rad_ar_rmsnorm_quant_fp8(const RadArgs*, RadStream);
 int  r4d_rad_ar_rmsnorm(const RadArgs*, RadStream);
+int  r4d_rad_ar_rmsnorm_4rank(const RadArgs*, RadStream);
 int  r4d_rad_ar_rmsnorm_had_quant_i8g(const RadArgs*, RadStream);
 int  r4d_rad_ar_rmsnorm_had_quant_i8g_4rank(const RadArgs*, RadStream);
 int  r4d_rad_ar_gather_rmsnorm_had_quant_i8g(const RadArgs*, RadStream);

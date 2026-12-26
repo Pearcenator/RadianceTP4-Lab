@@ -1115,7 +1115,13 @@ TEST(mistrallarge5_mtp_fusions_and_multiseq_pruning) {
                 CHECK(m.mtp_moe.op_ar_ln != 0);
                 CHECK(m.mtp_moe.ar_ln_rows > 0 && m.mtp_moe.ar_ln_rows <= 64);
                 CHECK(m.mtp.fuse_sdsa_ar && m.mtp.op_ar_ffn != 0);
-                CHECK_EQ(m.mtp.op_ar_head, (rad_op)0);
+                /* TP4 exact wire: the head folds the MoE reduction into ar_rmsnorm (the
+                 * four-rank wide one-shot row), like TP2 -- no separate add_rmsnorm. The
+                 * branch2 combine is present only when the MoE did not already combine
+                 * locally (combined_out), so assert the fused head, not the combine. */
+                CHECK(m.mtp_moe.needs_reduce());
+                CHECK(m.mtp.op_ar_head != 0);
+                CHECK(m.mtp.op_moe_combine != 0 || m.mtp_moe.combined_out());
             } else {
                 CHECK_EQ(m.mtp.op_en_ar_q, (rad_op)0);
                 CHECK(m.mtp.op_en_q != 0);
@@ -1135,10 +1141,12 @@ TEST(mistrallarge5_mtp_fusions_and_multiseq_pruning) {
             const auto is_r2 = issued_ops(b, *v1[2]);
             CHECK_EQ(count_issued(is_h4, "iota"), 1);
             CHECK_EQ(count_issued(is_h4, "sub_i32"), 1);
-            if (world == 2) {
+            if (world == 2 || world == 4) {
                 CHECK_EQ(count_issued(is_r2, "all_reduce"), 0);
                 CHECK_EQ(count_issued(is_r2, "ar_rmsnorm"), 1);
-                CHECK_EQ(count_issued(is_r2, "ar_rmsnorm_had_quant_i8g"), 2);
+                /* TP4's round also runs the 4-rank en_ar_q + ar_ffn + hn_q had-quant
+                 * forms; TP2 runs two of them. */
+                CHECK_EQ(count_issued(is_r2, "ar_rmsnorm_had_quant_i8g"), world == 4 ? 3 : 2);
             }
 
             /* 2. Multi-seq pruned history in long-context indexed mode (live_cols=2560 > 2048). */
@@ -1193,6 +1201,51 @@ TEST(mistrallarge5_mtp_fusions_and_multiseq_pruning) {
                                  rank, world);
             CHECK_PASSES(b, v6);
         }
+}
+
+/* TP4 MTP head fallback: on a non-exact (lossy) wire the four-rank ar_rmsnorm row is not
+ * selected, so the MoE keeps its own reduction and the head falls back to the standalone
+ * add_rmsnorm / add+norm path -- no op_ar_head, no needs_reduce. */
+TEST(mistrallarge5_mtp_tp4_head_falls_back_on_lossy_wire) {
+    Chonk f;
+    RadBuilder b;
+    native_encs(b);
+    RadBuildCtx ctx = build_ctx(0, 4);
+    ctx.max_spec = 3;
+    ctx.max_ctx = 4096;
+    ctx.max_seqs = 8;
+    ctx.tp_wire_lossy = 1;
+    REQUIRE_EQ(mistrallarge5::declare(&b, f.meta(), &ctx), RAD_OK);
+    const auto& m = *mistrallarge5::models[0];
+    REQUIRE(m.have_mtp);
+    CHECK_EQ(m.mtp.op_ar_head, (rad_op)0);
+    CHECK(!m.mtp_moe.needs_reduce());
+    CHECK(m.mtp.op_final_norm != 0 || m.mtp.op_final != 0);
+}
+
+/* TP4 bf16 (non-q8) MTP inputs: the embedding reduction folds into the four-rank ar_rmsnorm
+ * (op_en_ar) on the exact wire, replacing op_embed_ar + op_en; on a lossy wire it falls back. */
+TEST(mistrallarge5_mtp_tp4_en_ar_fusion_and_lossy_fallback) {
+    for (int lossy : { 0, 1 }) {
+        Chonk f;
+        RadBuilder b;
+        native_encs(b);
+        RadBuildCtx ctx = build_ctx(0, 4);
+        ctx.max_spec = 3;
+        ctx.max_ctx = 4096;
+        ctx.max_seqs = 8;
+        ctx.tp_wire_lossy = lossy;
+        REQUIRE_EQ(mistrallarge5::declare(&b, f.meta(), &ctx), RAD_OK);
+        const auto& m = *mistrallarge5::models[0];
+        REQUIRE(m.have_mtp);
+        if (lossy) {
+            CHECK_EQ(m.mtp.op_en_ar, (rad_op)0);
+            CHECK(m.mtp.op_embed_ar != 0 && m.mtp.op_en != 0);
+        } else {
+            CHECK(m.mtp.op_en_ar != 0);
+            CHECK_EQ(m.mtp.op_embed_ar, (rad_op)0);
+        }
+    }
 }
 
 /* Mistral 5 Flash 422B: 92 sublayers / 52 blocks (40 GDP, 12 SDSA, 4 dense, 36 shortcut MoE),

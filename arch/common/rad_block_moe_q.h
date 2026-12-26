@@ -534,8 +534,9 @@ struct MoeQ {
     bool   hr_in = false;
     rad_op op_gu = 0, op_gu_gated = 0, op_gu_relu2_fp8 = 0, op_gu_swiglu_fp8 = 0, op_dn = 0,
            op_gather = 0;
-    /* Every cohort declared the ML5 fused IQR-V4 w1 op (env RADIANCE_ML5_FUSED_W1=1): decode
-     * passes of <= 2 rows take it and skip gq_exp; all other passes keep op[0] + gq_exp. */
+    /* Every cohort declared the ML5 fused IQR-V4 w1 op (default on; env RADIANCE_ML5_FUSED_W1=0
+     * opts out): decode passes of <= 4 rows take it and skip gq_exp; all other passes keep
+     * op[0] + gq_exp. */
     bool ml5_fused_w1 = false;
     /* The routed arm's activations are int8: rotated codes with an f32 scale per (row, group),
      * which the grouped GEMMs meet with the iu8 WMMA (the `a8i8` and `i8a8h` dtypes). The
@@ -2155,18 +2156,28 @@ inline int MoeQ::declare(RadBuilder* b, Names& nm, const Geom& geom, int l,
     if (gq_gated_tail && cohorts[0].s[0].f == 8 &&
         (!gq_exp.clamped_fused || gq_exp.clamped_fp8 || !gq_exp.live_ok))
         return RAD_E_STATE;
-    /* ML5 fused IQR-V4 w1 (opt-in, default off): moe_gemm_iqr's `relu2` epilogue writes
-     * eff.q/s directly for decode runs <= 2, so a pass of <= 2 rows skips gq_exp's
-     * relu2_clamped_had_quant_i8g launch. Runs > 2 take the tile path's BF16 `egu` plane
-     * (the kernel writes it, and no q/s), so the fused op is only issued for rows <= 2 --
-     * a run can hold at most one row per token. Declared beside op[0] (same params plus
-     * relu2/limit/round) so the default declaration is byte-identical; `limit` must be a
-     * power of two, as the kernel's exact-inv path requires. */
+    /* ML5 fused IQR-V4 w1 (default on; RADIANCE_ML5_FUSED_W1=0 is the escape hatch):
+     * moe_gemm_iqr's `relu2` epilogue writes eff.q/s directly for decode runs <= 4, so a
+     * pass of <= 4 rows skips gq_exp's relu2_clamped_had_quant_i8g launch. Runs > 4 take
+     * the tile path's BF16 `egu` plane (the kernel writes it, and no q/s), so the fused op
+     * is only issued for rows <= 4. Declared beside op[0] (same params plus
+     * relu2/limit/round); `limit` must be a power of two, as the kernel's exact-inv path
+     * requires. Default-off was conservative opt-in only: the epilogue is bit-identical to
+     * the standalone path (bf16-rounded clamp before relu2/FWHT-128/group-128 i8 quant).
+     * Multi-cohort is strictly safe: cohorts partition the experts and each cohort's fused
+     * launch writes only its own rows' cq/cs (dropped rows zeroed), exactly as the existing
+     * op_gu_gated loop does before skipping gq_exp.step; all_fused requires every cohort to
+     * qualify, else ml5_fused_w1 stays false and the unfused op[0]+gq_exp path runs. */
     ml5_fused_w1 = false;
     {
         const char* fw_env = std::getenv("RADIANCE_ML5_FUSED_W1");
         int fw_exp = 0;
-        const bool fw_on = fw_env && std::strcmp(fw_env, "1") == 0;
+        /* RADIANCE_ML5_FUSED_W1=0 or false disables cleanly (any other value leaves it on). */
+        const bool fw_off = fw_env && (std::strcmp(fw_env, "0") == 0 ||
+                                       std::strcmp(fw_env, "false") == 0 ||
+                                       std::strcmp(fw_env, "False") == 0 ||
+                                       std::strcmp(fw_env, "FALSE") == 0);
+        const bool fw_on = !fw_off;
         const bool fw_ok = fw_on && !cohorts.empty() && ncls == 2 && !c.cyclic6 &&
                            prot.empty() && gu == 1 && !src.experts_gate_up_bias && !c.calib &&
                            !c.calib_exp_hook.fn && !down_codebook_fp8 && a8 && rot &&
@@ -2185,12 +2196,12 @@ inline int MoeQ::declare(RadBuilder* b, Names& nm, const Geom& geom, int l,
                 const int64_t w0 = co.w_local > 0 ? co.w_local : wq[0];
                 const int64_t w1 = co.w_local > 0 ? co.w_local : wq[1];
                 /* Decode-band guard: the kernel only fuses when 2*T <= 3*n_expert
-                 * (T = rows*top_k, n_expert = co.len); at the step guard's rows <= 2
-                 * that is 4*top_k <= 3*co.len. Outside the band the kernel takes the
+                 * (T = rows*top_k, n_expert = co.len); at the step guard's rows <= 4
+                 * that is 8*top_k <= 3*co.len. Outside the band the kernel takes the
                  * prefill path, writing BF16 egu only and leaving cq/cs stale -- so a
                  * small cohort must fall back to op[0] + gq_exp, never skip gq_exp.
                  * Class widths are 128-aligned for the fused 128-group epilogue. */
-                if (4 * c.top_k > 3 * co.len || (w0 & 127) || (w1 & 127)) {
+                if (8 * c.top_k > 3 * co.len || (w0 & 127) || (w1 & 127)) {
                     all_fused = false; break;
                 }
                 const std::vector<rad_weight> tab = tables(co, w_gu, w_gus);
@@ -3159,12 +3170,12 @@ inline void MoeQ::pass(RadCtx* c_, int64_t T, int64_t r0, int64_t rows, bool own
         rows * k < std::max<int64_t>(512, 4 * cohorts[0].len) &&
         !(2 * ct_wq[0] <= 1024 && g.n_embd >= 2048);
     const bool use_gu_fused = use_gu_gated || use_gu_relu2_fp8 || use_gu_swiglu_fp8;
-    /* ML5 fused IQR-V4 w1: rows <= 2 bounds every expert run to <= 2, the kernel's fused
+    /* ML5 fused IQR-V4 w1: rows <= 4 bounds every expert run to <= 4, the kernel's fused
      * epilogue's domain; larger passes keep op[0] + gq_exp (egu + standalone quant). The
      * fused launch carries a split-slot operand (RAD_NONE when no split) because
      * moe_iqr_launch reads q/s one and two slots past it. */
     const bool use_gu_fused_iqr = ml5_fused_w1 && !use_gu_fused && !ct_posted && !split_on &&
-                                  !op_gu_bias && rows <= 2;
+                                  !op_gu_bias && rows <= 4;
     if (act_bf16())
         RAD_ISSUE_N(c_, op_gu, rows, brow_slice(w.h.x, r0, rows, g.n_embd),
                     RAD_WTAB(w_gu[0], ne), brows(w.sorted, rows * k), brows(w.eoff, ne + 1),

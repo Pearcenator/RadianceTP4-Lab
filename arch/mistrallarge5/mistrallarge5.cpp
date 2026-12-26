@@ -1080,11 +1080,16 @@ static int declare_mtp(RadBuilder* b, Model& m, const RadModelMeta* meta, const 
                                     m.mtp.nm.ckpt("%s.attention", Ml5Mtp::kPre), hc,
                                     m.mtp_sdsa_cfg));
     RAD_ARCH_TRY(m.mtp.declare_join(b, fuse_sdsa_ar));
-    /* The head sums routed + shared itself (one stream, no wide write to do it). At TP2 on the
-     * exact wire with ar_rmsnorm available, leave the TP-sharded routed + shared reduction to
-     * Ml5Mtp::step_head so combine + ar_rmsnorm replaces add + all_reduce + add_rmsnorm; when
-     * fc2 is not column-sharded, NemoChonkMoe keeps its own shared reduction and combine. */
-    const bool can_ar_head = g.world == 2 && g.wire_exact && (g.n_embd & 7) == 0 &&
+    /* The head sums routed + shared itself (one stream, no wide write to do it). At TP2 or TP4
+     * on the exact wire with ar_rmsnorm available (the two-rank row, or the four-rank wide
+     * one-shot row at world 4, n <= 16384), leave the TP-sharded routed + shared reduction to
+     * Ml5Mtp::step_head so combine + ar_rmsnorm replaces add + all_reduce + add_rmsnorm -- one
+     * launch and one collective drain saved per MTP round. Calibration keeps its own path, and
+     * non-exact wires, widths outside the rows' bounds and worlds other than 2/4 keep the
+     * standalone reduction; when fc2 is not column-sharded, NemoChonkMoe keeps its own shared
+     * reduction and combine. */
+    const bool can_ar_head = !m.mtp_calib && (g.world == 2 || g.world == 4) && g.wire_exact &&
+                             (g.n_embd & 7) == 0 && g.n_embd <= 16384 &&
                              rad_op_declared(b, "ar_rmsnorm") != 0;
     NemoChonkMoe::Config mc = m.mtp_moe_cfg;
     mc.combine = true;

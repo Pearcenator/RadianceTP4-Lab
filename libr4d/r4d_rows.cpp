@@ -2390,6 +2390,12 @@ static const RadConstraint cArRmsNorm[] = {
     C_DIV("n", 8), C_IN("dtype", "bf16"), C_EQ("world_size", 2),
     C_P2P,
 };
+/* The four-rank wide one-shot form: one bf16 row in LDS (n <= 16384), exact wire only -- the
+ * init refuses wire != 0 and the entry re-checks it. */
+static const RadConstraint cArRmsNorm4[] = {
+    C_DIV("n", 8), C_LE("n", 16384), C_IN("dtype", "bf16"), C_EQ("world_size", 4),
+    C_P2P,
+};
 /* The rotated int8 twins: `n DIV 128`, since a rotation block cannot straddle the end of a row
  * (which also gives the all-reduce's 16B words). */
 static const RadConstraint cArRmsNormHadQuantI8g[] = {
@@ -6382,6 +6388,12 @@ ROW_DEV("ar_rmsnorm_bf16", "ar_rmsnorm", "norm",
     "bf16 in and out; the reduced sum rounded to bf16 as the standalone exact all-reduce stores it, the residual add rounded and stored as `add` does, and the norm taken of the stored row at rmsnorm_bf16's width -- byte-identical to all_reduce + add + rmsnorm",
     R4D_PRIO_ONLY, cArRmsNorm, ROW(tAr), nullptr, r4d_rad_ar_ln_init, r4d_rad_ar_fini, r4d_rad_ar_rmsnorm, nullptr, nullptr, nullptr, r4d_shape_ar_rmsnorm, nullptr, r4d_fuse_ar_rmsnorm),
 
+ROW_DEV("ar_rmsnorm_bf16_4rank", "ar_rmsnorm", "norm",
+    "the four-rank exact one-shot all-reduce and the residual add and RMS norm that always follow it, in one kernel, into a bf16 output: the four-rank form of ar_rmsnorm_bf16, for the TP4 MTP head",
+    "exactly 4 ranks, all peer-accessible; n a multiple of 8 (n <= 16384, one bf16 row in LDS) and x unpitched, because x is the message and a block pushes its rows as 16B words; the exact wire only; a block owns whole ROWS, so the block count is clamped to M; the residual may be null, y may not; wide transport; cudagraph-safe",
+    "bf16 in and out; ascending-rank fp32 fold rounded to bf16 as the standalone exact all-reduce stores it, the residual add rounded and stored as `add` does, and the norm taken of the stored row at rmsnorm_bf16's width -- byte-identical to all_reduce + add + rmsnorm",
+    R4D_PRIO_ONLY, cArRmsNorm4, ROW(tAr), nullptr, r4d_rad_ar_hc_wide_win_init, r4d_rad_ar_fini, r4d_rad_ar_rmsnorm_4rank, nullptr, nullptr, nullptr, r4d_shape_ar_rmsnorm, nullptr, r4d_fuse_ar_rmsnorm),
+
 ROW_DEV("ar_rmsnorm_had_quant_i8g", "ar_rmsnorm_had_quant_i8g", "quant",
     "the two-rank all-reduce and the residual add, RMS norm, 128-wide Hadamard and per-(row, 128) int8 quantisation that always follow it, in one kernel; the all-reduce's output is never read back",
     "exactly 2 ranks; n a multiple of 128 (a rotation block cannot straddle a row) and x unpitched; group 128; a block owns whole ROWS, so the block count is clamped to M; either wire, chosen by `wire` -- the rotated 6-bit payload pads a row's partial last 512-element chunk; residual and out_bf16 may be null",
@@ -7318,8 +7330,9 @@ extern "C" int rad_kernel_chain(int i) {
         "ar_rmsnorm_had_quant_i8g", "ar_rmsnorm_had_quant_iq8r",
         "ar_rmsnorm_had_quant_i8g_4rank", "ar_rmsnorm_had_quant_iq8r_4rank",
         "ar_rmsnorm_post_had_quant_iq8r", "ar_rmsnorm_post_had_quant_iq8r_4rank",
-        /* ...and its bf16 form (no quantiser) for the bf16 blocks' fold, at the same width */
-        "ar_rmsnorm_bf16",
+        /* ...and its bf16 form (no quantiser) for the bf16 blocks' fold, at the same width;
+         * the four-rank wide form chains too (M <= 64 in its entry) */
+        "ar_rmsnorm_bf16", "ar_rmsnorm_bf16_4rank",
         "ar_mhc_post_collapse_rmsnorm_4rank", "ar_mhc_post_collapse_rmsnorm_4rank_ti8",
         "ar_mhc_post_3rank", "ar_mhc_post_4rank", "ar_mhc_post_4rank_ti8",
         "ar_mhc_post_collapse_rmsnorm_3rank", "ar_mhc_post_collapse_rmsnorm_6rank",
@@ -7627,7 +7640,7 @@ extern "C" int rad_kernel_collective(int i) {
         r4d_rad_ar_wres_write_read_had_quant_i8g_4rank,
         r4d_rad_ar_rmsnorm_had_quant_i8g, r4d_rad_ar_gather_rmsnorm_had_quant_i8g,
         r4d_rad_ar_oneshot_4rank_exact, r4d_rad_ar_oneshot2_4rank_exact,
-        r4d_rad_ar_rmsnorm_had_quant_i8g_4rank, r4d_rad_ar_rmsnorm_post_had_quant_i8g_4rank, r4d_rad_ar_twoshot_4rank_exact,
+        r4d_rad_ar_rmsnorm_had_quant_i8g_4rank, r4d_rad_ar_rmsnorm_post_had_quant_i8g_4rank, r4d_rad_ar_rmsnorm_4rank, r4d_rad_ar_twoshot_4rank_exact,
         r4d_rad_ar_wres_write_read_rmsnorm_4rank, r4d_rad_ar_wres_write_read_rmsnorm_had_quant_i8g_4rank,
         r4d_rad_ar_twoshot_4rank_ti8, r4d_rad_ar_gather_4rank,
         r4d_rad_ar_hc_write_4rank, r4d_rad_ar_gather_hc_write_4rank,
