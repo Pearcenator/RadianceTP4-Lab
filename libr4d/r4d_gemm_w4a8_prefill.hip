@@ -57,7 +57,7 @@ template <int WM, int WN, int TM, int TN, int OPT, int GSW>
 __global__ __launch_bounds__(WM * WN * 32, 8) void r4d_gemm_w4a8_prefill_kernel(
     const signed char* __restrict__ A, const float* __restrict__ Ascale,
     const unsigned* __restrict__ Wq, const unsigned* __restrict__ Ws,
-    __hip_bfloat16* __restrict__ C, int M, int K, int N) {
+    __hip_bfloat16* __restrict__ C, int M, int K, int N, int gx, int gy) {
   constexpr int BK = R4D_PF_BK;
   constexpr int GRP = R4D_GEMM_W4A8_GROUP;
   constexpr int BM = WM * TM * 16, BN = WN * TN * 16;
@@ -85,9 +85,10 @@ __global__ __launch_bounds__(WM * WN * 32, 8) void r4d_gemm_w4a8_prefill_kernel(
   const int wm = wave / WN, wn = wave % WN;
   const int half = lane >> 4;                        // which 8-byte half of the 16-k step
 
-  int bx = blockIdx.x, by = blockIdx.y;
+  const int lin0 = __builtin_amdgcn_readfirstlane((int)blockIdx.x);
+  int bx = lin0 % gx, by = lin0 / gx;
   if (OPT & 1) {                                     // square-ish walk over the grid
-    const int nt = gridDim.x, mt = gridDim.y;
+    const int nt = gx, mt = gy;
     const int lin = by * nt + bx, per = GSW * nt;
     const int grp = lin / per, rem = lin - grp * per;
     const int gm = (mt - grp * GSW) < GSW ? (mt - grp * GSW) : GSW;
@@ -301,11 +302,12 @@ static void pf_launch(long a, long ascale, long wq, long ws, long c, int M, int 
   constexpr int BM = WM * TM * 16, BN = WN * TN * 16;
   if (N % BN) throw std::runtime_error("r4d gemm_w4a8_prefill: N must be a multiple of BN");
   if (K % R4D_GEMM_W4A8_GROUP) throw std::runtime_error("r4d gemm_w4a8_prefill: K % group");
-  dim3 grid(N / BN, (M + BM - 1) / BM);
+  const int gx = N / BN, gy = (M + BM - 1) / BM;
+  dim3 grid(gx * gy);
   hipLaunchKernelGGL((r4d_gemm_w4a8_prefill_kernel<WM, WN, TM, TN, OPT, GSW>), grid,
                      dim3(WM * WN * 32), 0, (hipStream_t)stream, (const signed char*)a,
                      (const float*)ascale, (const unsigned*)wq, (const unsigned*)ws,
-                     (__hip_bfloat16*)c, M, K, N);
+                     (__hip_bfloat16*)c, M, K, N, gx, gy);
 }
 
 void r4d_gemm_w4a8_prefill(long a, long ascale, long wq, long ws, long c, int M, int K, int N,
