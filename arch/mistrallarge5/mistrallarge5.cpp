@@ -1713,6 +1713,33 @@ static void step(RadCtx* c, const RadBatch* batch) {
                             l.moe.moe.glm_router.projection, T);
         /* The previous write and both reads of a shortcut block see the block input. */
         l.mix_junc.step(c, T);
+        /* Router-before-mixer expert prefetch (TRACK 2A): on a shortcut-MoE block mix_junc has
+         * just written m.route (shortcut_moe_pre_norm over the block input) -- this layer's own
+         * router input, exact, before the mixer starts. Feed it to the existing expert-prefetch
+         * machinery with THIS layer's own descriptor (l.moe.moe.xp) instead of the next layer's:
+         * xp_logits/xp_plan re-apply this layer's router to its exact input, so the selection is
+         * the router's own (zero misprediction, unlike the next-layer prediction MoeQ::pass
+         * makes from a proxy input). The descriptor is built only where xp_plan's arithmetic
+         * matches the router's (sigmoid, score-space bias, or softmax; no VL variant), so the
+         * gate below is the exactness proof. rad_expert_prefetch_mark releases the DMA on the
+         * mixer's first dispatch, so cold host-RAM experts DMA into the prefetch ring on the
+         * existing SDMA DMA queue (no second AQL queue, no ABI change) during the 80-250 us
+         * mixer window; MoeQ::pass's rad_expert_prefetch_step then patches this layer's weight
+         * tables before its GEMMs, and only where the copies have landed. No-ops where xp_ is
+         * off (no expert_tiered placement), the descriptor is absent, T > 16, or the core's own
+         * gates refuse the width (xp_predict_run: n_embd <= 4096) -- Flash 422B (5632, logit-
+         * space bias) needs the core xp hooks flagged on the swarm board to fire. Disable with
+         * RADIANCE_ML5_ROUTER_PREFETCH=0. */
+        static const bool router_prefetch_on = [] {
+            const char* e = std::getenv("RADIANCE_ML5_ROUTER_PREFETCH");
+            return !e || !*e || std::strcmp(e, "0") != 0;
+        }();
+        if (router_prefetch_on && batch->phase == RAD_PHASE_DECODE && l.bl.ffn == 'E' &&
+            T > 0 && T <= 16 && m.route.x && l.moe.moe.xp.n_parts > 0 &&
+            l.moe.moe.xp.n_expert > 0 && l.moe.moe.xp.top_k > 0) {
+            (void)rad_expert_prefetch(c, &l.moe.moe.xp, m.route.x, 0, T, E);
+            (void)rad_expert_prefetch_mark(c);
+        }
         if (m.have_df && li > 0) {
             for (int ti = 0; ti < m.n_taps; ++ti)
                 if (m.tap_block[ti] == (int)(li - 1))
