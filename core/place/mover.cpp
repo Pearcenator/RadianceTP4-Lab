@@ -127,6 +127,7 @@ Mover::~Mover() {
     for (RadEvent e : win_ev_) if (e) rad_event_destroy(e);
     if (gate_) rad_event_destroy(gate_);
     if (wb_) rad_event_destroy(wb_);
+    if (dma_after_) rad_event_destroy(dma_after_);
     /* Only what this object allocated; a Pool reservation belongs to the Pool. */
     if (owns_memory_) {
         for (ByteArena* ar : arenas())
@@ -774,6 +775,7 @@ int Mover::bind_compute_stream(RadStream s, int device) {
         }
         /* Not RAD_EVENT_LOCAL: its record releases at system scope to flush L2 before DMA reads. */
         if (!wb_) RAD_TRY(rad_event_create_as(&wb_, 0));
+        if (!dma_after_) RAD_TRY(rad_event_create_as(&dma_after_, RAD_EVENT_LOCAL));
         if (!mover_dma_) {
             mover_dma_ = true;
             RAD_INFO("mover: stage and swap copies use the DMA queue");
@@ -857,7 +859,29 @@ int Mover::begin_dispatch(int dispatch, HeatEngine* heat) {
      * (MoverConfig::max_lead_dispatches). It never waits on a transfer. */
     if (compute_ && cfg_.max_lead_dispatches > 0) {
         RadEvent old = lead_[(size_t)lead_next_];
-        if (stats_.dispatches > (uint64_t)lead_.size()) RAD_TRY(rad_event_sync(old));
+        const bool due = stats_.dispatches > (uint64_t)lead_.size();
+        int q = 1;
+        if (due) {
+            q = rad_event_query(old);
+            if (q < 0) return q;
+        }
+        switch (lead_gate_action(due, q, lead_deferred_)) {
+            case LeadGate::kDefer:
+                /* The record from max_lead_dispatches ago has not signalled: grant one more
+                 * dispatch of slack and keep the slot (the record is not re-issued over a
+                 * pending one). Quarantine recycling never depends on this wait -- it queries
+                 * its own events -- so deferring here cannot reuse a slot early. */
+                lead_deferred_ = true;
+                return RAD_OK;
+            case LeadGate::kSyncThenRecord:
+                /* Still pending after the granted dispatch: pace the host as before. */
+                lead_deferred_ = false;
+                RAD_TRY(rad_event_sync(old));
+                break;
+            case LeadGate::kRecord:
+                lead_deferred_ = false;
+                break;
+        }
         RAD_TRY(rad_event_record(old, compute_));
         lead_next_ = (lead_next_ + 1) % (int)lead_.size();
     }
@@ -3543,8 +3567,10 @@ int Mover::flush_moves() {
  * waits on the event only where the run phase reads the slot, and no second compute queue sits on
  * a barrier.
  *
- * Batches of at most kWtabPatch, one patch and one ride each: the ride must complete behind the
- * patch that arms every word its lists will clear, or a list could write its 0 before the 1. A
+ * Batches of at most kWtabPatch, one patch each, and one ride each when one is spare: the ride
+ * must complete behind the patch that arms every word its lists will clear, or a list could
+ * write its 0 before the 1. A batch past 40 whose predecessor's patch has not run yet chains
+ * behind its own patch through rad_xp_after instead of falling back (dma_batch). A
  * move the engine does not take (no ride spare, a tape recording, a DMA queue kDmaBehindMax lists
  * behind, a ring without room for its list) is copied on the compute stream: its event is
  * recorded there, or, if it was given a word, the word is completed there behind the copy
@@ -3592,12 +3618,20 @@ int Mover::dma_batch(const RadCopySeg* segs, const int32_t* recs, int k, int* wo
         refuse("the DMA queue is too far behind");
         return 0;
     }
-    /* The ride first: with another one pending (the common refusal), no event is given a word. A
-     * ride not handed to a list completes on the next dispatch, the overflow path's first copy. */
+    /* The ride first: with another one pending (the common refusal for a batch past 40, whose
+     * predecessor's patch dispatch has not run yet), chain this batch behind its own arming
+     * patch via rad_xp_after instead of taking a second ride. A ride not handed to a list
+     * completes on the next dispatch, the overflow path's first copy. */
     void* mark = nullptr;
-    if (rad_ride(compute_, &mark) < 0 || !mark) {
-        refuse("another ride is pending on the compute stream");
-        return 0;
+    bool chained = false;
+    const int rr = rad_ride(compute_, &mark);
+    if (rr < 0 || !mark) {
+        if (!dma_chain_after_ride(rr) || !dma_after_) {
+            refuse("another ride is pending on the compute stream");
+            return 0;
+        }
+        chained = true;
+        mark = nullptr;
     }
     uint32_t* word[kWtabPatch];
     /* Invariant: on return, *words == took (only lists handed to the DMA engine still own a
@@ -3617,7 +3651,7 @@ int Mover::dma_batch(const RadCopySeg* segs, const int32_t* recs, int k, int* wo
     int armed = 0;
     for (int i = 0; i < k; ++i) {
         if (rad_event_dma(moves_[(size_t)recs[i]].ev, compute_, &word[i]) < 0) {
-            rad_ride_release(mark, compute_, 1);
+            if (!chained) rad_ride_release(mark, compute_, 1);
             complete_unhanded(0, armed);  /* only j < armed were armed */
             *words = 0;
             refuse("no completion word");
@@ -3630,7 +3664,7 @@ int Mover::dma_batch(const RadCopySeg* segs, const int32_t* recs, int k, int* wo
      * could be written back over the copied bytes later. A system-scope release ahead of the
      * patch the ride completes on writes both back first. */
     if (rad_event_record(wb_, compute_) < 0) {
-        rad_ride_release(mark, compute_, 1);
+        if (!chained) rad_ride_release(mark, compute_, 1);
         complete_unhanded(0, armed);
         *words = 0;
         refuse("the L2 write-back failed");
@@ -3644,11 +3678,24 @@ int Mover::dma_batch(const RadCopySeg* segs, const int32_t* recs, int k, int* wo
     }
     if (wtab_patch(arm, compute_) < 0) {
         /* The ride is still pending: it completes on the next dispatch, the overflow copy. */
-        rad_ride_release(mark, compute_, 1);
+        if (!chained) rad_ride_release(mark, compute_, 1);
         complete_unhanded(0, armed);
         *words = 0;
         refuse("the arming patch failed");
         return 0;
+    }
+    if (chained) {
+        /* No ride to wait on: record dma_after_ behind the patch, then order this batch's
+         * lists behind it, so no list can write its word's 0 before the patch wrote the 1.
+         * Lists keep their own word per move (a list writes a single `done`), so segments
+         * are never coalesced across moves, cards, or directions. */
+        if (rad_event_record(dma_after_, compute_) < 0 ||
+            rad_xp_after(device_, dma_after_) < 0) {
+            complete_unhanded(0, armed);
+            *words = 0;
+            refuse("the chained batch could not be ordered behind its arming patch");
+            return 0;
+        }
     }
     int took = 0;
     for (; took < k; ++took) {
@@ -3674,8 +3721,10 @@ int Mover::dma_batch(const RadCopySeg* segs, const int32_t* recs, int k, int* wo
      * handed over, it is reusable once the patch it rode on has run. Complete the armed words
      * of the moves the ring refused (RAD_E_FULL) here, before returning, so *words reports
      * only handed lists and no unowned word survives the refusal. */
-    if (took > 0) rad_ride_release(mark, nullptr, 0);
-    else rad_ride_release(mark, compute_, 0);
+    if (!chained) {
+        if (took > 0) rad_ride_release(mark, nullptr, 0);
+        else rad_ride_release(mark, compute_, 0);
+    }
     if (dma_unhanded_count(armed, took) > 0) complete_unhanded(took, armed);
     *words = took;
     return took;

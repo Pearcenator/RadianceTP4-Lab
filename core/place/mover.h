@@ -503,6 +503,20 @@ public:
     static constexpr int dma_unhanded_count(int armed, int took) {
         return armed > took ? armed - took : 0;
     }
+    /* Chain a DMA batch behind the arming patch via rad_xp_after instead of taking a second
+     * ride: only when the ride is busy (RAD_E_STATE, the previous batch's patch dispatch has
+     * not run yet). Any other refusal (no signal, bad stream) means the patch itself cannot
+     * be relied on either, so the batch falls back to the compute stream unarmed. */
+    static constexpr bool dma_chain_after_ride(int rc) { return rc == RAD_E_STATE; }
+    /* Lead-gate decision for a ring slot whose previous record may still be pending (query q:
+     * 1 signalled, 0 pending). A signalled slot re-records at once; a pending slot defers the
+     * record (never re-record over a record that has not signalled) for one dispatch, then
+     * waits before recording. `due` is false while the ring is still filling. */
+    enum class LeadGate { kRecord, kDefer, kSyncThenRecord };
+    static constexpr LeadGate lead_gate_action(bool due, int q, bool deferred) {
+        if (!due || q == 1) return LeadGate::kRecord;
+        return deferred ? LeadGate::kSyncThenRecord : LeadGate::kDefer;
+    }
     ~Mover();
     Mover() = default;
     Mover(const Mover&) = delete;
@@ -1279,9 +1293,14 @@ private:
     int32_t pick_victim(int32_t klass, const int32_t* protect, int n_protect, float below);
 
     /* The lead gate's ring: one event a dispatch, and a host wait on the one from
-     * max_lead_dispatches ago. */
+     * max_lead_dispatches ago. `lead_deferred_` grants one extra dispatch of slack when that
+     * record is still pending; the record itself is never re-issued before it signals. */
     std::vector<RadEvent> lead_;
     int                   lead_next_ = 0;
+    bool                  lead_deferred_ = false;
+    /* Recorded on the compute stream behind a chained batch's arming patch; rad_xp_after
+     * orders that batch's DMA lists behind it, in place of a second ride. */
+    RadEvent              dma_after_ = nullptr;
     int32_t               prefetch_cursor_ = 0;
     int32_t               last_op_ = -1;
     int                   dispatch_ = 0;
