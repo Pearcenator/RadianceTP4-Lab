@@ -1647,9 +1647,37 @@ __device__ __forceinline__ void md_step_stg(const uint8_t* w0, long long w_ld, i
     });
 }
 
+/* One md_task chunk: CN of the step's units (Ubase .. Ubase + 32*CN), decoded in the step's
+ * order. nfc: complete 32-blocks from Ubase when every row exists, else -1. Chunking caps the
+ * raw / staged load batch (and the md_step_stg g[] array) live at once; the per-lane unit order
+ * is unchanged, so the bits are unchanged. */
+template <int T, int RPW, int CN, int XMX>
+__device__ __forceinline__ void md_run_chunk(const uint8_t* const (&wr)[RPW], const bool (&ok)[RPW],
+                                             long long w_ld, int Ubase, int UK, const float* xs, int K,
+                                             int mc, int lane, const void* tab, uint8_t* buf,
+                                             float (&acc)[RPW][XMX], int nfc) {
+    if constexpr (T == GG_IQ1_S || T == GG_IQ2_XXS) {
+        if (buf && nfc >= CN) {
+            md_step_stg<T, RPW, CN, XMX, CN>(wr[0], w_ld, Ubase, lane, UK, xs, K, mc, tab, buf, acc);
+            return;
+        }
+        if (buf && CN > 1 && nfc == CN - 1) {
+            md_step_stg<T, RPW, CN, XMX, CN - 1>(wr[0], w_ld, Ubase, lane, UK, xs, K, mc, tab, buf, acc);
+            return;
+        }
+    }
+    if (nfc >= CN)
+        md_step<T, RPW, CN, XMX, CN>(wr, ok, Ubase + lane, UK, xs, K, mc, tab, acc);
+    else if (CN > 1 && nfc == CN - 1)
+        md_step<T, RPW, CN, XMX, CN - 1>(wr, ok, Ubase + lane, UK, xs, K, mc, tab, acc);
+    else
+        md_step<T, RPW, CN, XMX, 0>(wr, ok, Ubase + lane, UK, xs, K, mc, tab, acc);
+}
+
 /* RPW weight rows from n0 of the expert at wb against the mc staged rows at xs: lane = unit mod
  * 32 as gg_row, every unit of the lane's rows loaded before the first is decoded (UF of them a
- * lane a row, UF * 32 >= the row's units for the real shapes). */
+ * lane a row, UF * 32 >= the row's units for the real shapes). A step runs in chunks of at most
+ * 4 units (3 for RPW >= 4) so the load batch never holds the whole UF step at once. */
 template <int T, int RPW, int UF, int XMX>
 __device__ __forceinline__ void md_task(const uint8_t* wb, long long w_ld, int n0, int N, int UK,
                                         const float* xs, int K, int mc, int lane, const void* tab,
@@ -1662,24 +1690,16 @@ __device__ __forceinline__ void md_task(const uint8_t* wb, long long w_ld, int n
         wr[r] = wb + (long long)(ok[r] ? n0 + r : 0) * w_ld;
     }
     const bool fullr = n0 + RPW <= N;
+    constexpr int CH = UF <= 4 ? UF : (RPW >= 4 ? 3 : 4);
     for (int U0 = 0; U0 < UK; U0 += 32 * UF) {
-        const int nf = fullr ? (UK - U0) >> 5 : 0;      /* units every lane has, this step */
-        if constexpr (T == GG_IQ1_S || T == GG_IQ2_XXS) {
-            if (buf && nf >= UF) {
-                md_step_stg<T, RPW, UF, XMX, UF>(wr[0], w_ld, U0, lane, UK, xs, K, mc, tab, buf, acc);
-                continue;
-            }
-            if (buf && UF > 1 && nf == UF - 1) {
-                md_step_stg<T, RPW, UF, XMX, (UF > 1 ? UF - 1 : 0)>(wr[0], w_ld, U0, lane, UK, xs, K, mc, tab, buf, acc);
-                continue;
-            }
+        const int nf = fullr ? (UK - U0) >> 5 : -1;   /* complete 32-blocks from U0, or -1 */
+        if constexpr (UF <= CH) {
+            md_run_chunk<T, RPW, UF, XMX>(wr, ok, w_ld, U0, UK, xs, K, mc, lane, tab, buf, acc, nf);
+        } else {
+            md_run_chunk<T, RPW, CH, XMX>(wr, ok, w_ld, U0, UK, xs, K, mc, lane, tab, buf, acc, nf);
+            md_run_chunk<T, RPW, UF - CH, XMX>(wr, ok, w_ld, U0 + 32 * CH, UK, xs, K, mc, lane, tab,
+                                               buf, acc, nf >= 0 ? nf - CH : -1);
         }
-        if (nf >= UF)
-            md_step<T, RPW, UF, XMX, UF>(wr, ok, U0 + lane, UK, xs, K, mc, tab, acc);
-        else if (UF > 1 && nf == UF - 1)
-            md_step<T, RPW, UF, XMX, (UF > 1 ? UF - 1 : 0)>(wr, ok, U0 + lane, UK, xs, K, mc, tab, acc);
-        else
-            md_step<T, RPW, UF, XMX, 0>(wr, ok, U0 + lane, UK, xs, K, mc, tab, acc);
     }
 }
 
@@ -2172,13 +2192,13 @@ template <int T, int RPW, int UF, int XMX>
 __device__ __forceinline__ bool mdd_try_pipe(const GgMdArgs& A, const uint8_t* wb, int ta, int tc, int UK,
                                              const uint16_t* xb, const float* xsm, int mc, int lane,
                                              const uint8_t* tab, bool xbad, const int* lr,
-                                             uint32_t (&rr)[2][UF][RPW][3], bool primed) {
+                                             uint32_t (&rr)[1][UF][RPW][3], bool primed) {
     (void)tc;
     if (A.N % RPW) return false;          /* by the shape only: every pass of it takes one path */
     if constexpr (UF == 5 && RPW == 2) {
-        if (UK == 160) { mdd_pipe<T, RPW, UF, 5, false, 2, true>(A, wb, ta, tc, UK, xb, xsm, lane, tab, xbad, lr, rr, primed); return true; }
+        if (UK == 160) { mdd_pipe<T, RPW, UF, 5, false, 1, false>(A, wb, ta, tc, UK, xb, xsm, lane, tab, xbad, lr, rr, primed); return true; }
     } else if constexpr (UF == 3 && RPW == 4) {
-        if (UK == 64 + 8) { mdd_pipe<T, RPW, UF, 2, true, 2, true>(A, wb, ta, tc, UK, xb, xsm, lane, tab, xbad, lr, rr, primed); return true; }
+        if (UK == 64 + 8) { mdd_pipe<T, RPW, UF, 2, true, 1, false>(A, wb, ta, tc, UK, xb, xsm, lane, tab, xbad, lr, rr, primed); return true; }
     }
     return false;
 }
@@ -2187,7 +2207,7 @@ __device__ __forceinline__ bool mdd_try_pipe(const GgMdArgs& A, const uint8_t* w
  * the staging), when mdd_try_pipe will take it. */
 template <int T, int RPW, int UF>
 __device__ __forceinline__ bool mdd_prime(const GgMdArgs& A, const uint8_t* wb, int t, int UK, int lane,
-                                          uint32_t (&rr)[2][UF][RPW][3]) {
+                                          uint32_t (&rr)[1][UF][RPW][3]) {
     if (A.N % RPW) return false;
     if constexpr (UF == 5 && RPW == 2) {
         if (UK == 160) { mdd_fetch<T, RPW, UF, 5, false>(wb + (long long)t * RPW * A.w_ld, A.w_ld, lane, UK, rr[0]); return true; }
@@ -2333,7 +2353,7 @@ __global__ __launch_bounds__(NW * 32) void gg_md_kernel(GgMdArgs A) {
     const long long wt0 = W * (gb + wave) / GW, wt1 = W * (gb + wave + 1) / GW;
     const int UK = A.K / Q::QK * Q::UPB;
     uint8_t* wbuf = A.raw_off >= 0 ? gg_smem + A.raw_off + wave * A.raw_wave : nullptr;
-    uint32_t rr[2][UF][RPW][3];          /* the dot path's task ring (mdd_pipe) */
+    uint32_t rr[1][UF][RPW][3];          /* the dot path's task ring (mdd_pipe, D=1) */
     int pr_sg = -1, pr_t = -1;
     if constexpr (DOT) {
         if (wt0 < wt1) {
