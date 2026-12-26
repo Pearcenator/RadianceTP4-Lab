@@ -59,7 +59,8 @@ extern "C" int r4d_attn_decode_h256_gqa2_qld_tree_bf16kv(const R4DArgs* a, hipSt
 // at head_dim 256. At gqa 2 a block covers NWARPS * 16 / 2 = 192 query positions. WIN is on;
 // window <= 0 gives full attention.
 #define P_NWARPS 24
-#define P_TILE   48
+// TILE 16 (as gqa6): LDS 54016 -> 20736 B, MT = 1.
+#define P_TILE   16
 #define P_OPT    3955211
 
 #define P_BQ ((P_NWARPS * 16) / B_GQA)
