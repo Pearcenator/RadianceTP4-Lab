@@ -189,7 +189,17 @@ void r4d_attn_prefill_kernel(const R4DArgs a)
     static_assert(!(OPT & (O_QK8 | O_PV8)) || !KVP,
                   "the e4m3 legs need an 8-bit cache, or they compile to the exact form");
     constexpr int SPLIT = (OPT & O_PSPLIT) ? 1 : 0;
-    static_assert(!SPLIT || !WIN, "the split partition has no window floor (the merge's WIN has)");
+    // SPLIT with WIN is sound without a window floor in the partition: the segment cut stays
+    // over the full ctx tiles (sp_tps from ctx, tstart = sp * sp_tps, ntiles clipped at the
+    // workgroup's causal end), so the partition is exactly the one the WIN = 0 merge recomputes
+    // (r4d_row_segments, causal rows). The window is enforced per key (kk >= wlo) inside the
+    // tile loop, so a segment wholly before a row's window -- or past its causal end -- walks
+    // tiles whose scores are all masked and stores the empty partial (m = -3e38, l = 0, O = 0),
+    // which the merge weighs 0 (mm <= -3e38f cut); a row always has at least its own key live,
+    // so no row is all-empty. The merge must be the WIN = 0 form (r4d_prefill_combine): its
+    // segment count is the causal superset of the window-live segments, and the extra empty
+    // partials change nothing. (The window-floored partition belongs to the decode kernel,
+    // whose WIN merge recomputes the same floor.)
     static_assert(!QK8 || KWIDE, "QK8 raw-byte staging is written for the wide K fetch");
     typedef DT16<F16> D;
     typedef typename D::frag frag16;
