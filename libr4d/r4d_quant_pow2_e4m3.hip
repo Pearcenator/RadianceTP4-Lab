@@ -423,14 +423,16 @@ __device__ __forceinline__ void kv_store_streamed_fp8ds_body(
     if (mirror_rank == 0) __threadfence_system();
 }
 
-template <class T, bool AL>
+template <class T, bool AL, class CH>
 __global__ __launch_bounds__(128) void kv_store_streamed_fp8ds_kernel(
     const T* __restrict__ k, const T* __restrict__ v, const int32_t* __restrict__ sm,
     uint8_t* __restrict__ kv, int32_t* __restrict__ res, uint8_t* __restrict__ host,
     int32_t* __restrict__ sb, Rows kr, Rows vr, int M, int D, int bs, long blocks,
     long slots, long kv_p, long kv_t, long h_p, int mirror_rank) {
+    if (CH::on) r4d_chain_wait();
     kv_store_streamed_fp8ds_body<T, AL>(k, v, sm, kv, res, host, sb, kr, vr, M, D, bs, blocks,
                                         slots, kv_p, kv_t, h_p, mirror_rank);
+    if (CH::on) r4d_chain_done();
 }
 
 } /* namespace */
@@ -481,11 +483,18 @@ extern "C" int r4d_rad_kv_store_streamed_fp8ds(const RadArgs* a, RadStream s) {
 
     const bool al = ((uintptr_t)kv->data & 3) == 0 && ((uintptr_t)host->data & 3) == 0 &&
                     kv->stride[0] % 4 == 0 && kv->stride[2] % 4 == 0;
+    const bool chain = r4d_geti_or(a, "chain", 0) != 0 && M <= 64 && mirror_rank != 0;
     const dim3 grid((unsigned)M);
     auto go = [&](auto tag, auto alt) -> int {
         using T = decltype(tag);
         constexpr bool AL = decltype(alt)::value;
-        return R4D_EMIT(s, (kv_store_streamed_fp8ds_kernel<T, AL>), grid, dim3(128), 0,
+        if (chain)
+            return R4D_EMIT(s, (kv_store_streamed_fp8ds_kernel<T, AL, r4dchain>), grid, dim3(128), 0,
+                            (const T*)k->data, (const T*)v->data, (const int32_t*)sm->data,
+                            (uint8_t*)kv->data, (int32_t*)res->data, (uint8_t*)host->data,
+                            (int32_t*)(sb ? sb->data : nullptr), kr, vr, (int)M, (int)D, (int)bs,
+                            blocks, slots, (long)kv->stride[0], (long)kv->stride[2], h_row, (int)mirror_rank);
+        return R4D_EMIT(s, (kv_store_streamed_fp8ds_kernel<T, AL, R4dUnchained>), grid, dim3(128), 0,
                         (const T*)k->data, (const T*)v->data, (const int32_t*)sm->data,
                         (uint8_t*)kv->data, (int32_t*)res->data, (uint8_t*)host->data,
                         (int32_t*)(sb ? sb->data : nullptr), kr, vr, (int)M, (int)D, (int)bs,

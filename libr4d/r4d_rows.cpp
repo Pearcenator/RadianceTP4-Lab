@@ -7493,7 +7493,7 @@ extern "C" int rad_kernel_chain(int i) {
         "gdp_update_k128_bf16",
         "mqa_attn_sparse_h256_bf16", "mqa_attn_sparse_h256_fp8ds",
         "dsa_index_store_fp8", "dsa_token_score_fp8_h4", "dsa_token_select_nemo_i32",
-        "dsa_quant_pow2_e4m3", "kv_store_fp8ds",
+        "dsa_quant_pow2_e4m3", "kv_store_fp8ds", "kv_store_streamed_fp8ds",
         /* Gemma 3's decode layer: the GELU product, the bf16 cache's store, the 128-wide q|k|v
          * norm and rotation, and its decode attention and merge at two query heads a KV head */
         "gelu_mul_bf16", "kv_store_bf16", "qkv_norm_rope_h128_bf16", "attn_decode_h128_gqa2_bf16kv",

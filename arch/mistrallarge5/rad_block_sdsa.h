@@ -108,6 +108,9 @@ struct Sdsa {
         bool prune_history = false;
         /* Indexer head count (dsa.n_heads: 4 on Nano, 8 on Flash). */
         int64_t idx_heads = kIdxHeads;
+        /* Allow KV streaming on this group when g.kv_resident > 0; false keeps an unstreamed
+         * BF16 MTP sibling on 16-token pages while the trunk FP8 group streams at 1-token pages. */
+        bool stream_ok = true;
     };
 
     /* TP4 row-sharded DSA score+select (opt-out: RADIANCE_DSA_ROW_SHARD=0; threshold tunable
@@ -432,7 +435,7 @@ struct Sdsa {
          * token when streamed so the token-granular dsa_token_select output matches the
          * block-granular kv_resolve's ids. */
         const bool stream_core =
-            g.kv_resident > 0 && rad_op_declared(b, "kv_store_streamed") != 0;
+            cfg.stream_ok && g.kv_resident > 0 && rad_op_declared(b, "kv_store_streamed") != 0;
         if ((w.striped || w.shared || w.distributed) && idx_heads != kIdxHeads) {
             std::fprintf(stderr, "mistrallarge5: TP4 index/mirror options require four index "
                                  "heads on every layer, including MTP\n");
@@ -894,13 +897,14 @@ struct Sdsa {
     // Contiguous quarters can be merged directly in rank order. Cyclic stripes
     // must first restore logical order for the stock selector's tie breaking.
     void key_select(RadCtx* ctx, const RadKVGroupBatch* cb, const RadKVGroupBatch* ib,
-                    int64_t first, int64_t rows, int64_t seqs, RadOperand pos, RadOperand cu) const {
+                    int64_t first, int64_t rows, int64_t seqs, RadOperand pos, RadOperand cu,
+                    RadOperand gate) const {
         const int64_t pages = ib->block_table_pitch;
         const int64_t cols = pages * kKvBlock;
         RAD_ISSUE_N(ctx, op_candidates, rows,
                     brow_slice(w.iqq, first * idx_heads, rows * idx_heads, kIdxDim),
                     brow_slice(w.iqs, first * idx_heads, rows * idx_heads, 1),
-                    brow_slice(w.gate, first, rows, idx_heads), kv_cache(caches.index, layer),
+                    gate, kv_cache(caches.index, layer),
                     praw2(ib->block_table, RAD_I32, seqs, pages), pos, cu,
                     brows(w.scores, rows * (cols / 4)), brows(w.pairs, rows),
                     brows(w.local_map, rows), brows(w.local_len, rows),
@@ -916,6 +920,12 @@ struct Sdsa {
         RAD_ISSUE_N(ctx, op_select, rows, brows(w.scores, rows * cols),
                     praw2(cb->block_table, RAD_I32, seqs, cb->block_table_pitch), pos, cu,
                     brow_slice(w.slots, first, rows, kTopk), brow_slice(w.length, first, rows, 1));
+    }
+
+    void key_select(RadCtx* ctx, const RadKVGroupBatch* cb, const RadKVGroupBatch* ib,
+                    int64_t first, int64_t rows, int64_t seqs, RadOperand pos, RadOperand cu) const {
+        key_select(ctx, cb, ib, first, rows, seqs, pos, cu,
+                   brow_slice(w.gate, first, rows, idx_heads));
     }
 
     void row_select(RadCtx* ctx, const RadKVGroupBatch* cb, const RadKVGroupBatch* ib,
@@ -1323,19 +1333,11 @@ struct Sdsa {
                         brows(w.iqs, S * idx_heads));
         }
         idx_wkw.step(ctx, w.in, w.kw, T);
-<<<<<<< HEAD
-        /* Fused-gate path: idx_store casts the head weights to f32 for all T rows (as step()
+        /* Fused-gate path: store_index casts the head weights to f32 for all T rows (as step()
          * does) and the S proposal rows are gathered out of w.gate below, replacing the
          * bf16 sel_kw gather + cast pair with one f32 gather. */
-        RAD_ISSUE_N(ctx, op_idx_store, T, bcol(w.kw, 0, kIdxDim, T), RAD_NONE,
-                    praw(ib->slot_mapping, RAD_I32, T), kv_cache(caches.index, layer),
-                    RAD_W(w_kn_w), RAD_W(w_kn_b),
-                    prune_fused_gate && !take_all ? bcol(w.kw, kIdxDim, idx_heads, T) : RAD_NONE,
-                    prune_fused_gate && !take_all ? brows(w.gate, T) : RAD_NONE);
+        store_index(ctx, ib, T, prune_fused_gate && !take_all);
         RadOperand gate_s = brows(w.gate, S);
-=======
-        store_index(ctx, ib, T, false);
->>>>>>> 25399c14 (Distribute exact Nano selection with either sharded or replicated index keys)
         if (!take_all) {
             if (prune_fused_gate) {
                 RAD_ISSUE_N(ctx, op_sel_gate, S, brows(w.gate, T), ids, brows(gate_pruned, S));
@@ -1358,7 +1360,7 @@ struct Sdsa {
                         praw2(cb->block_table, RAD_I32, S, cb->block_table_pitch),
                         pos_s, cu_s, brows(w.slots, S), brows(w.length, S));
         } else if (w.striped || split_keys(S, live_cols)) {
-            key_select(ctx, cb, ib, 0, S, S, pos_s, cu_s);
+            key_select(ctx, cb, ib, 0, S, S, pos_s, cu_s, gate_s);
         } else {
             const RadOperand sc = brows(w.scores, S * live_cols);
             RAD_ISSUE_N(ctx, op_score, S, brows(w.iqq, S * idx_heads), brows(w.iqs, S * idx_heads),
