@@ -54,7 +54,7 @@ __device__ __forceinline__ v2i_t pf_dq8(unsigned w) {
 // 256  unpredicated stores for blocks wholly inside the matrix (all but the last row block)
 // 512  non-temporal stores for C
 template <int WM, int WN, int TM, int TN, int OPT, int GSW>
-__global__ __launch_bounds__(WM * WN * 32, 8) void r4d_gemm_w4a8_prefill_kernel(
+__global__ __launch_bounds__(WM * WN * 32, 4) void r4d_gemm_w4a8_prefill_kernel(
     const signed char* __restrict__ A, const float* __restrict__ Ascale,
     const unsigned* __restrict__ Wq, const unsigned* __restrict__ Ws,
     __hip_bfloat16* __restrict__ C, int M, int K, int N, int gx, int gy) {
@@ -67,7 +67,6 @@ __global__ __launch_bounds__(WM * WN * 32, 8) void r4d_gemm_w4a8_prefill_kernel(
   constexpr int NT_ = WM * WN * 32;
   constexpr int UNR = GRP / BK;                      // k blocks per scale group
   constexpr bool VOPD = (OPT & 2) != 0;
-  constexpr bool NARROWA = (OPT & 8) != 0;
   constexpr bool ASCVEC = (OPT & 128) != 0;
   constexpr bool STFAST = (OPT & 256) != 0;
   constexpr bool STNT = (OPT & 512) != 0;
@@ -78,8 +77,11 @@ __global__ __launch_bounds__(WM * WN * 32, 8) void r4d_gemm_w4a8_prefill_kernel(
   constexpr int APT = (AU + NT_ - 1) / NT_, WPT = (WU + NT_ - 1) / NT_;
   constexpr bool APAD = (AU % NT_) != 0, WPAD = (WU % NT_) != 0;
 
-  __shared__ unsigned lds_a[2][AD];
-  __shared__ unsigned lds_w[2][WD];
+  // Single-buffered staging: the double buffer's second copy pushed the BM 256 x BN 128 tile
+  // to 40,960 B of LDS and kept both copies' staging registers live. One buffer, refilled
+  // between k blocks under __syncthreads, halves LDS and drops the staging register arrays.
+  __shared__ unsigned lds_a[AD];
+  __shared__ unsigned lds_w[WD];
 
   const int tid = threadIdx.x, lane = tid & 31, wave = tid >> 5;
   const int wm = wave / WN, wn = wave % WN;
@@ -102,7 +104,10 @@ __global__ __launch_bounds__(WM * WN * 32, 8) void r4d_gemm_w4a8_prefill_kernel(
 #define PF_APOS(r, h, u) ((r) * 16 + ((((h) * 8 + (u) * 2)) ^ ((((r) >> 1) & 3) << 2)))
 
   v8f_t acc[TN][TM];
-  v8i_t g[TN][TM];
+  // TM is processed in chunks of at most 4 so only one chunk's int32 sums (g) are live at a
+  // time; the TM=8 tile otherwise holds 128 accumulator/sum registers and spills. Each chunk
+  // re-reads its LDS fragments and folds into acc in the same k order, so results are identical.
+  constexpr int TMCH = TM <= 4 ? TM : 4;
 #pragma unroll
   for (int j = 0; j < TN; j++)
 #pragma unroll
@@ -112,116 +117,55 @@ __global__ __launch_bounds__(WM * WN * 32, 8) void r4d_gemm_w4a8_prefill_kernel(
   for (int j = 0; j < TN; j++) csum[j] = 0.f;
   unsigned scv[TN];
 
-  u4v_t ra[APT], rw[WPT];
-  auto issue = [&](int kk) {
+  // Merged load+store: one 16-byte global load goes straight to its LDS slot, so no staging
+  // register arrays (ra/rw) stay live across the compute loop. The caller barriers.
+  auto load_tile = [&](int kk) {
 #pragma unroll
     for (int x = 0; x < APT; x++) {
       const int t = tid + x * NT_, r = t >> 2, q = t & 3;
       if (APAD && t >= AU) continue;
       const int mm = m0 + r < M ? m0 + r : M - 1;
-      ra[x] = *(const u4v_t*)(A + (size_t)mm * (size_t)K + (size_t)(kk + q * 16));
+      const u4v_t v = *(const u4v_t*)(A + (size_t)mm * (size_t)K + (size_t)(kk + q * 16));
+      // the 16 bytes are k = 16q .. 16q+15: dwords 0,1 are the low half, 2,3 the high half
+      v2i_t lo, hi;
+      lo[0] = (int)v[0]; lo[1] = (int)v[1];
+      hi[0] = (int)v[2]; hi[1] = (int)v[3];
+      *(v2i_t*)(lds_a + PF_APOS(r, 0, q)) = lo;
+      *(v2i_t*)(lds_a + PF_APOS(r, 1, q)) = hi;
     }
 #pragma unroll
     for (int x = 0; x < WPT; x++) {
       const int t = tid + x * NT_, tl = t >> 5, o4 = t & 31;
       if (WPAD && t >= WU) continue;
-      rw[x] = *(const u4v_t*)(Wq + (((size_t)(n0 / 16 + tl) * (size_t)kpb + (size_t)(kk / BK)) * 128 + (size_t)o4 * 4));
+      *(u4v_t*)(lds_w + t * 4) =
+          *(const u4v_t*)(Wq + (((size_t)(n0 / 16 + tl) * (size_t)kpb + (size_t)(kk / BK)) * 128 + (size_t)o4 * 4));
     }
-  };
-  auto commit = [&](int buf) {
-#pragma unroll
-    for (int x = 0; x < APT; x++) {
-      const int t = tid + x * NT_, r = t >> 2, q = t & 3;
-      if (APAD && t >= AU) continue;
-      // the 16 bytes are k = 16q .. 16q+15: dwords 0,1 are the low half, 2,3 the high half
-      v2i_t lo, hi;
-      lo[0] = (int)ra[x][0]; lo[1] = (int)ra[x][1];
-      hi[0] = (int)ra[x][2]; hi[1] = (int)ra[x][3];
-      *(v2i_t*)(lds_a[buf] + PF_APOS(r, 0, q)) = lo;
-      *(v2i_t*)(lds_a[buf] + PF_APOS(r, 1, q)) = hi;
-    }
-#pragma unroll
-    for (int x = 0; x < WPT; x++) {
-      const int t = tid + x * NT_;
-      if (WPAD && t >= WU) continue;
-      *(u4v_t*)(lds_w[buf] + t * 4) = rw[x];
-    }
-  };
-  auto bar = [&]() {
-    // The release fence makes commit's LDS stores land before the signal. Unlike
-    // __syncthreads(), s_barrier_signal emits no s_wait_dscnt, so without the fence other
-    // waves would read the previous k block's LDS contents.
-    __builtin_amdgcn_fence(__ATOMIC_RELEASE, "workgroup");
-    __builtin_amdgcn_s_barrier_signal(-1);
-    __builtin_amdgcn_s_barrier_wait(-1);
   };
 
-  issue(0);
-  commit(0);
-  bar();
+  load_tile(0);
+  __syncthreads();
 
   for (int kg = 0; kg < K; kg += BK * UNR) {
 #pragma unroll
     for (int h = 0; h < UNR; h++) {
       const int k0 = kg + h * BK;
-      const int buf = h & 1;
-      if (k0 + BK < K) issue(k0 + BK);
       if ((k0 % GRP) == 0) {                         // the group scale, one k block early
 #pragma unroll
         for (int j = 0; j < TN; j++)
           scv[j] = Ws[(unsigned)(((n0 / 16 + wn * TN + j) * nsz + k0 / GRP) * 16 + (lane & 15))];
       }
 
-      // ---- fragments for the whole 64-k block, up front ----
-      v2i_t af[TM][BK / 16];
-#pragma unroll
-      for (int i = 0; i < TM; i++) {
-        const int row = (wm * TM + i) * 16 + (lane & 15);
-        if (NARROWA) {
-#pragma unroll
-          for (int u = 0; u < BK / 16; u++) {
-            const unsigned* p = lds_a[buf] + PF_APOS(row, half, u);
-            af[i][u][0] = (int)p[0];
-            af[i][u][1] = (int)p[1];
-          }
-        } else {
-#pragma unroll
-          for (int q = 0; q < BK / 32; q++) {        // one b128 = two k steps
-            const u4v_t v =
-                *(const u4v_t*)(lds_a[buf] + PF_APOS(row, half, 2 * q));
-            af[i][2 * q][0] = (int)v[0];
-            af[i][2 * q][1] = (int)v[1];
-            af[i][2 * q + 1][0] = (int)v[2];
-            af[i][2 * q + 1][1] = (int)v[3];
-          }
-        }
-      }
-      u4v_t wv[TN];
-#pragma unroll
-      for (int j = 0; j < TN; j++)
-        wv[j] = *(const u4v_t*)(lds_w[buf] + (size_t)(wn * TN + j) * 128 + lane * 4);
-
       // ---- matrix work ----
+      // Fragments are fetched one k step (u) at a time from LDS, not staged up front: holding
+      // all TM x BK/16 A fragments plus TN weight fragments live was the spill source. The
+      // PF_APOS slot for (row, half, u) holds exactly the two dwords of that k step, so a
+      // b64 load names the same bytes the b128 path split across two steps.
       // A group's first WMMA seeds C with 0x4B400000 (the float 1.5 * 2^23), so the int32 sum's
       // bits read as a float are 12582912 + sum while |sum| < 2^22. The fold below multiplies that
       // float by the scale, and the bias 12582912 * sum(scale) is removed after the K loop.
-#pragma unroll
-      for (int u = 0; u < BK / 16; u++) {
-#pragma unroll
-        for (int j = 0; j < TN; j++) {
-          const v2i_t bf = pf_dq8(wv[j][u]);
-#pragma unroll
-          for (int i = 0; i < TM; i++)
-            g[j][i] = ((k0 % GRP) == 0 && u == 0)
-                          ? __builtin_amdgcn_wmma_i32_16x16x16_iu8_w32_gfx12(
-                                true, af[i][u], true, bf, (v8i_t)(0x4B400000), false)
-                          : __builtin_amdgcn_wmma_i32_16x16x16_iu8_w32_gfx12(
-                                true, af[i][u], true, bf, g[j][i], false);
-        }
-      }
-
-      if ((k0 + BK) % GRP == 0) {                    // fold the closed group into the f32 acc
-        float sc[TN];
+      float sc[TN];
+      const bool fold = ((k0 + BK) % GRP == 0);
+      if (fold) {                    // group scale, decoded once per k block, not per chunk
 #pragma unroll
         for (int j = 0; j < TN; j++) {
           sc[j] = __half2float(__ushort_as_half((unsigned short)(scv[j] & 0xFFFFu)));
@@ -230,17 +174,48 @@ __global__ __launch_bounds__(WM * WN * 32, 8) void r4d_gemm_w4a8_prefill_kernel(
           if (VOPD) asm("" : "+v"(sc[j]));
           csum[j] += sc[j];
         }
+      }
 #pragma unroll
-        for (int j = 0; j < TN; j++)
+      for (int t0 = 0; t0 < TM; t0 += TMCH) {
+        v8i_t g[TN][TMCH];
+#pragma clang loop unroll(disable)
+        for (int u = 0; u < BK / 16; u++) {
+          v2i_t af[TMCH];
 #pragma unroll
-          for (int i = 0; i < TM; i++)
+          for (int ii = 0; ii < TMCH; ii++) {
+            const int row = (wm * TM + t0 + ii) * 16 + (lane & 15);
+            af[ii] = *(const v2i_t*)(lds_a + PF_APOS(row, half, u));
+          }
 #pragma unroll
-            for (int e = 0; e < 8; e++)
-              acc[j][i][e] = fmaf(__uint_as_float((unsigned)g[j][i][e]), sc[j], acc[j][i][e]);
+          for (int j = 0; j < TN; j++) {
+            const v2i_t bf =
+                pf_dq8(*(const unsigned*)(lds_w + (size_t)(wn * TN + j) * 128 + lane * 4 + u));
+#pragma unroll
+            for (int ii = 0; ii < TMCH; ii++)
+              g[j][ii] = ((k0 % GRP) == 0 && u == 0)
+                            ? __builtin_amdgcn_wmma_i32_16x16x16_iu8_w32_gfx12(
+                                  true, af[ii], true, bf, (v8i_t)(0x4B400000), false)
+                            : __builtin_amdgcn_wmma_i32_16x16x16_iu8_w32_gfx12(
+                                  true, af[ii], true, bf, g[j][ii], false);
+          }
+        }
+        if (fold) {
+#pragma unroll
+          for (int j = 0; j < TN; j++)
+#pragma unroll
+            for (int ii = 0; ii < TMCH; ii++)
+#pragma unroll
+              for (int e = 0; e < 8; e++)
+                acc[j][t0 + ii][e] =
+                    fmaf(__uint_as_float((unsigned)g[j][ii][e]), sc[j], acc[j][t0 + ii][e]);
+        }
       }
 
-      if (k0 + BK < K) commit(buf ^ 1);
-      bar();
+      if (k0 + BK < K) {
+        __syncthreads();          // all waves done reading the current tile before refill
+        load_tile(k0 + BK);
+        __syncthreads();
+      }
     }
   }
 #undef PF_APOS
