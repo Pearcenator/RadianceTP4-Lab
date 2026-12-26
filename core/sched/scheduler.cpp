@@ -185,6 +185,15 @@ int Scheduler::set_draft_hybrid_match(int v) {
 int Scheduler::init(Program& prog, const Config& cfg, IKVManager* kv, IPrefixCache* pc,
                     const std::vector<BatchBuilder::RankIO>& ranks, const ChunkGeometry* geo) {
     if (!kv || !pc) return RAD_E_INVAL;
+    LongBudget limits;
+    if (!limits.configure()) {
+        RAD_ERR("invalid RADIANCE_LONG_TOKEN_BUDGET, RADIANCE_LONG_THRESHOLD or RADIANCE_SHORT_SLOTS");
+        return RAD_E_INVAL;
+    }
+    long_budget_ = limits;
+    if (limits.limit)
+        RAD_INFO("scheduler: long histories >= %lld tokens share %lld tokens; reserve %lld short slots",
+                 (long long)limits.threshold, (long long)limits.limit, (long long)limits.short_slots);
     prog_ = &prog;
     cfg_ = cfg;
     kv_ = kv;
@@ -3568,6 +3577,34 @@ const RadBatch* Scheduler::step(int* status) {
     if (!any_decoding) interleave_left_ = 0;
     if (cfg_.prefill_interleave != 0 || ds41_isolate_prefill_)
         hold_prefill = interleave_left_ > 0;
+    const LongBudget& limits = long_budget_;
+    bool short_turn = false;
+    if (limits.limit) {
+        bool long_prefill = false, short_prefill = false, short_decode = false;
+        for (const int32_t slot : running_) {
+            const SchedReq& s = *reqs_[(size_t)slot];
+            if (!s.req || !s.running || s.exporting) continue;
+            const Request& r = *s.req;
+            const bool pf = r.n_computed < (int64_t)r.prompt.size() || r.n_computed + 1 < s.seq_len();
+            if (limits.is_long(r)) long_prefill |= pf;
+            else if (pf) short_prefill = true;
+            else short_decode = true;
+        }
+        /* Give short responses three decode turns to each prompt chunk, even
+         * when one long chunk could otherwise occupy every step. */
+        if (long_prefill && short_decode && step_ % 4 != 0) hold_prefill = true;
+        /* Count prefill turns, not wall-clock steps: decode interleaving must
+         * not leave either class permanently on the wrong side of a window. */
+        if (long_prefill && !hold_prefill && (m_.steps_prefill + m_.steps_mixed) % 8 < 4) {
+            short_turn = short_prefill;
+            if (!short_turn && !free_cards_.empty() && (int64_t)running_.size() < max_in_flight()) {
+                for (int32_t slot : waiting_) {
+                    const SchedReq& s = *reqs_[(size_t)slot];
+                    if (s.req && !limits.is_long(*s.req)) { short_turn = true; break; }
+                }
+            }
+        }
+    }
     if (stream_uncovered && !hold_prefill)
         hold_decode = true;
     mixed_target_active_ = cfg_.mixed_step_target_ms > 0 && any_decoding && !hold_decode;
@@ -3626,6 +3663,7 @@ const RadBatch* Scheduler::step(int* status) {
             const SchedReq& w = *reqs_[(size_t)waiting_[0]];
             lone = span_min_ == 0 || (w.req && (int64_t)w.req->prompt.size() >= span_min_);
         }
+        if (short_turn) { span_slot = -1; lone = false; }
         span_now_ = lone;
         if (!lone) budget = geo_.shared_tok;
     }
@@ -3646,7 +3684,7 @@ const RadBatch* Scheduler::step(int* status) {
     // With only cold prompts running, finish a short tail before sharing
     // another tile with long prompts. Re-evaluate on every step so arrivals
     // and the first decode immediately restore the ordinary scheduling path.
-    if (cfg_.prefill_interleave < 0 && cfg_.mixed_step_target_ms > 0 &&
+    if (!short_turn && cfg_.prefill_interleave < 0 && cfg_.mixed_step_target_ms > 0 &&
         !any_decoding && waiting_.empty() && running_.size() >= 2 && enc_want_.empty() &&
         !tree_ && cfg_.prefill_span == 1 && cfg_.long_prefill_token_threshold == 0 &&
         geo_.quantum > 0 && 4096 % geo_.quantum == 0 && geo_.span == 1 && !geo_.exact && geo_.checkpoints() &&
@@ -3685,7 +3723,7 @@ const RadBatch* Scheduler::step(int* status) {
         }
     }
 
-    const bool isolated = ds41_isolate_prefill_ && !hold_prefill && !tree_ && !overdue &&
+    const bool isolated = ds41_isolate_prefill_ && !short_turn && !hold_prefill && !tree_ && !overdue &&
         running_.size() >= 2 && enc_want_.empty() &&
         (waiting_.empty() || free_cards_.empty() || (int64_t)running_.size() >= admit_cap) &&
         (span_slot = reserve_ds41_prefill(budget)) >= 0;
@@ -3747,7 +3785,8 @@ const RadBatch* Scheduler::step(int* status) {
      * admitted, so new work never preempts work half done. Wrapped so that if hold_decode
      * leaves plan_.e empty (no prefill could be admitted or grown), we fall back once to
      * scheduling the held decode rows so decoding never stalls. */
-    for (int sched_attempt = 0; sched_attempt < 2; ++sched_attempt) {
+    const int max_attempts = short_turn ? 3 : 2;
+    for (int sched_attempt = 0; sched_attempt < max_attempts; ++sched_attempt) {
     for (size_t i = 0; i < running_.size(); ) {
         if ((int64_t)plan_.e.size() >= cfg_.max_seqs || budget <= 0) break;
         /* A spanned step holds one sequence (RadBuildCtx::max_mixed_tok): the one chosen above. */
@@ -3771,8 +3810,10 @@ const RadBatch* Scheduler::step(int* status) {
         int64_t ckpt = -1;
         InsideCkpts more;
         int64_t want;
-        if (prefill && hold_prefill) { ++held_prefill_; ++i; continue; }
-        if (!prefill && hold_decode) { ++held_decode_; ++i; continue; }
+        if (prefill && (hold_prefill || (short_turn && limits.is_long(r)))) {
+            ++held_prefill_; ++i; continue;
+        }
+        if (!prefill && (short_turn || hold_decode)) { ++held_decode_; ++i; continue; }
         if (isolated) {
             want = budget;  /* full chunk, no checkpoint, KV already reserved */
         } else if (prefill) {
@@ -4029,6 +4070,16 @@ const RadBatch* Scheduler::step(int* status) {
          * after the walk rather than cut at its front. */
         size_t at = 0;
         bool reclaimed_idle_states = false;
+        LongBudget::Credits credits{};
+        if (limits.limit && !waiting_.empty()) {
+            /* Recompute after any releases. Partial prefills, restores and
+             * speculative decoders pay their whole reservation. */
+            credits = limits.credits(admit_cap);
+            for (int32_t id : running_) {
+                const auto& p = reqs_[(size_t)id]->req;
+                if (p) credits.use(limits.charge(*p, ctx_limit_));
+            }
+        }
         while (at < waiting_.size() &&
                (int64_t)(running_.size() + took_.size()) < admit_cap &&
                (int64_t)plan_.e.size() < admit_cap && budget > 0) {
@@ -4051,6 +4102,11 @@ const RadBatch* Scheduler::step(int* status) {
             /* Media first: a request whose items are not encoded keeps its place and the next is
              * asked; the engine encodes before the next step (encodes_pending). */
             if (s.req->media && !media_ready(s)) { ++at; continue; }
+            const int64_t cost = limits.limit ? limits.charge(*s.req, ctx_limit_) : 0;
+            if (cost && (short_turn || !credits.allows(cost, limits.limit))) {
+                ++at;
+                continue;
+            }
             /* Leave one share for the next queued request when there is one and a slot for it
              * (busy_cap). Embed inputs are whole-or-nothing, so a share could only turn their
              * admission into a refusal. */
@@ -4181,6 +4237,7 @@ const RadBatch* Scheduler::step(int* status) {
                 mixed_target_prefill_planned_ += s.sched_tokens;
             }
             budget -= s.sched_tokens;
+            credits.use(cost);
             took_.push_back(at);
             ++at;
         }
@@ -4196,6 +4253,14 @@ const RadBatch* Scheduler::step(int* status) {
              * These indices belong to the queue before compaction. */
             took_.clear();
         }
+    }
+    /* If no short prompt was ready, retry the normal walk. A decoder alone
+     * must not keep the prefill window from advancing indefinitely. */
+    if (short_turn && plan_.e.empty() && !preempted_here) {
+        short_turn = false;
+        held_decode_ = 0;
+        held_prefill_ = 0;
+        continue;
     }
     if (hold_decode && plan_.e.empty()) {
         hold_decode = false;

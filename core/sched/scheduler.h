@@ -15,6 +15,7 @@
 #include "batch.h"
 #include "draft.h"
 #include "draft_conf.h"
+#include "long_budget.h"
 #include "lookup.h"
 #include "metrics.h"
 #include "ngram.h"
@@ -818,6 +819,7 @@ private:
     /* Set by admit_one when it held the admitted chunk back: what it would have taken. */
     int64_t       admit_full_ = 0;
     bool          admit_next_step_ = false;   /* admit_one's refusal is a wait for the next step */
+    LongBudget    long_budget_;              /* fixed for the lifetime of each init */
     enum class AdmissionFailure { None, Capacity, ExternalCapacity, Allocator };
     AdmissionFailure admission_failure_ = AdmissionFailure::None;
     bool          admission_reclaim_pending_ = false; /* eviction hit its per-step work bound */

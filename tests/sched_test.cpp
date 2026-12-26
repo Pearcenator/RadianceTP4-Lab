@@ -13856,3 +13856,126 @@ TEST(async_prefill_flush_clear_and_zero_step_allocs) {
     CHECK_EQ(ev1.queries, queries_before);
     CHECK_EQ(f.sch.take_retired_tps_events(retired, 4), 0);
 }
+
+#include "sched/long_budget.h"
+namespace {
+struct BudgetSetting {
+    const char* key;
+    std::string before;
+    bool had;
+    BudgetSetting(const char* k, const char* value) : key(k), had(std::getenv(k)!=nullptr) {
+        if (had) before = std::getenv(k);
+        setenv(k, value, 1);
+    }
+    ~BudgetSetting() {
+        if (had) setenv(key, before.c_str(), 1);
+        else unsetenv(key);
+    }
+};
+}
+
+TEST(long_budget_is_read_only_at_initialization) {
+    BudgetSetting a("RADIANCE_LONG_TOKEN_BUDGET", "200");
+    BudgetSetting b("RADIANCE_LONG_THRESHOLD", "128");
+    BudgetSetting c("RADIANCE_SHORT_SLOTS", "0");
+    Fixture f;
+    REQUIRE_OK(f.start());
+    setenv(a.key, "0", 1);
+    f.submit(128, 16);
+    const auto waiting = f.submit(128, 16);
+    f.step_commit();
+    CHECK(f.sch.find(waiting)->state == ReqState::Waiting);
+
+    f.sch.fini();
+    {
+        BudgetSetting invalid(a.key, "invalid");
+        CHECK_EQ(f.start(), RAD_E_INVAL);
+    }
+    REQUIRE_OK(f.start());
+    f.submit(128, 16);
+    const auto admitted = f.submit(128, 16);
+    f.step_commit();
+    CHECK(f.sch.find(admitted)->state == ReqState::Running);
+}
+
+TEST(long_budget_charges_outputs_and_partial_histories) {
+    LongBudget p{256,128,1};
+    Request r;
+    r.prompt.resize(127);
+    r.max_tokens = 4096;
+    CHECK_EQ(p.charge(r,4096),0);   /* short so far, despite a large max_tokens */
+    r.output.push_back(1);
+    CHECK_EQ(p.charge(r,4096),4096);
+    r.prompt.resize(128);
+    r.output.clear();
+    r.max_tokens = 32;
+    CHECK_EQ(p.charge(r,4096),160);
+    r.n_cached = r.n_computed = 112;
+    CHECK_EQ(p.charge(r,4096),160);
+    r.max_tokens = 0;
+    CHECK_EQ(p.charge(r,4096),4096);
+    r.embed = true;
+    CHECK_EQ(p.charge(r,4096),128);
+}
+
+TEST(long_budget_reserves_within_one_walk_and_short_can_bypass) {
+    BudgetSetting a("RADIANCE_LONG_TOKEN_BUDGET","350");
+    BudgetSetting b("RADIANCE_LONG_THRESHOLD","128");
+    Fixture f;
+    CHECK_OK(f.start());
+    const uint64_t first = f.submit(128,64);
+    const uint64_t second = f.submit(128,64);
+    const uint64_t later = f.submit(128,2);   /* fits, but cannot steal second's credits */
+    const uint64_t small = f.submit(10,4);
+    f.step_commit();
+    CHECK(f.sch.find(first)->state == ReqState::Running);
+    CHECK(f.sch.find(second)->state == ReqState::Waiting);
+    CHECK(f.sch.find(later)->state == ReqState::Waiting);
+    CHECK(f.sch.find(small)->state == ReqState::Running);
+    CHECK_OK(f.sch.cancel(first));
+    f.step_commit();
+    CHECK(f.sch.find(second)->state == ReqState::Running);
+    CHECK(f.sch.find(later)->state == ReqState::Running);
+}
+
+TEST(long_budget_slot_reserve_does_not_limit_short_requests) {
+    BudgetSetting a("RADIANCE_LONG_TOKEN_BUDGET","8192");
+    BudgetSetting b("RADIANCE_LONG_THRESHOLD","128");
+    BudgetSetting c("RADIANCE_SHORT_SLOTS","2");
+    Fixture f;
+    f.cfg.max_seqs = 3;
+    CHECK_OK(f.start());
+    f.submit(128,4);
+    const uint64_t blocked = f.submit(128,4);
+    const uint64_t one = f.submit(16,4);
+    const uint64_t two = f.submit(16,4);
+    f.step_commit();
+    CHECK(f.sch.find(blocked)->state == ReqState::Waiting);
+    CHECK(f.sch.find(one)->state == ReqState::Running);
+    CHECK(f.sch.find(two)->state == ReqState::Running);
+    for (int i=0;i<4;i++) f.step_commit();
+    CHECK(f.sch.find(blocked)->state == ReqState::Running);
+}
+
+TEST(long_budget_short_arrival_beside_oversized_chunked_prefill) {
+    BudgetSetting a("RADIANCE_LONG_TOKEN_BUDGET","1024");
+    BudgetSetting b("RADIANCE_LONG_THRESHOLD","128");
+    Fixture f;
+    f.cfg.kv_streams = true;
+    f.cfg.prefill_interleave = 0;
+    f.cfg.busy_prefill_chunk = 0;
+    CHECK_OK(f.start());
+    const uint64_t big = f.submit(3840,16);
+    f.step_commit();
+    CHECK(f.sch.find(big)->state == ReqState::Running);
+    const uint64_t other = f.submit(256,4);
+    const uint64_t small = f.submit(32,4);
+    for (int i=0;i<5 && !f.sch.find(small)->n_computed;++i) f.step_commit();
+    CHECK(f.sch.find(small)->n_computed > 0);
+    CHECK(f.sch.find(other)->state == ReqState::Waiting);
+    CHECK(f.sch.find(big)->n_computed < 3840);
+    for (int i=0;i<80 && f.sch.step();++i) f.commit_plain();
+    CHECK(f.sch.find(big)->state == ReqState::Finished);
+    CHECK(f.sch.find(small)->state == ReqState::Finished);
+    CHECK(f.sch.find(other)->state == ReqState::Finished);
+}
