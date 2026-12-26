@@ -107,8 +107,13 @@ int TierExec::configure(Registry* reg, KVManager* kv, IdleTiers* tiers,
         for (size_t i = 0; i < gi_.size(); ++i)
             if (!gi_[i].zero) { ++nonzero; fused_gi_ = i; }
         const GroupInfo& fg = gi_[fused_gi_];
-        fused_ = nonzero == 1 && fg.n_layers > 1 && fg.off == 0 &&
-                 entry_bytes_ == fg.n_layers * fg.frag;
+        /* The flattened index and the fused row count are int32 in the row kernels;
+         * refuse fusion rather than truncate silently on an absurd geometry. */
+        const int64_t fl = fg.n_layers;
+        fused_ = nonzero == 1 && fl > 1 && fg.off == 0 &&
+                 entry_bytes_ == fl * fg.frag &&
+                 fg.n_blocks * fl < INT32_MAX && max_copy_ * fl < INT32_MAX &&
+                 max_chain_ * fl < INT32_MAX && (int64_t)max_batch * fl < INT32_MAX;
     }
 
     verify_ = std::getenv("RADIANCE_DEBUG_TIER_VERIFY") != nullptr;
@@ -275,7 +280,10 @@ int TierExec::alloc_buffers() {
     const int64_t idx_n = ng * (copy_idx_ + (int64_t)kRing * chain_idx_);
     stage_    = rad_dev_alloc((int64_t)max_batch_ * entry_bytes_, RAD_MEM_DEVICE);
     if (fused_) {
-        const int64_t fn = std::max(max_copy_, max_chain_) * gi_[fused_gi_].n_layers;
+        const int64_t fl = gi_[fused_gi_].n_layers;
+        fused_copy_n_ = max_copy_ * fl;
+        fused_ring_n_ = max_chain_ * fl;
+        const int64_t fn = fused_copy_n_ + (int64_t)kRing * fused_ring_n_;
         fused_dev_  = (int32_t*)rad_dev_alloc(fn * (int64_t)sizeof(int32_t), RAD_MEM_DEVICE);
         fused_host_ = (int32_t*)rad_dev_alloc(fn * (int64_t)sizeof(int32_t), RAD_MEM_HOST_PINNED);
     }
@@ -970,6 +978,8 @@ int TierExec::issue_restore(std::vector<TierJob>& jobs, RadStream compute,
     ring_next_ = (ring_next_ + 1) % kRing;
     int32_t* h = idx_host_ + ng * copy_idx_ + (int64_t)ri * (int64_t)ng * chain_idx_;
     int32_t* d = idx_dev_  + ng * copy_idx_ + (int64_t)ri * (int64_t)ng * chain_idx_;
+    int32_t* fh = fused_ ? fused_ring_host(ri) : nullptr;  /* ringed with h/d, same event */
+    int32_t* fd = fused_ ? fused_ring_dev(ri) : nullptr;
     int st = RAD_OK;
     size_t done = 0;
     for (size_t s = 0; s < m && st == RAD_OK; s += (size_t)chain_idx_) {
@@ -987,9 +997,9 @@ int TierExec::issue_restore(std::vector<TierJob>& jobs, RadStream compute,
             for (int64_t k = 0; k < c; ++k) {
                 const int32_t blk = jobs[s + (size_t)k].blocks[fused_gi_];
                 for (int64_t l = 0; l < fg.n_layers; ++l)
-                    fused_host_[k * fg.n_layers + l] = blk < 0 ? -1 : (int32_t)(l * fg.n_blocks + blk);
+                    fh[k * fg.n_layers + l] = blk < 0 ? -1 : (int32_t)(l * fg.n_blocks + blk);
             }
-            if ((st = rad_memcpy_async(fused_dev_, fused_host_, c * fg.n_layers *
+            if ((st = rad_memcpy_async(fd, fh, c * fg.n_layers *
                                        (int64_t)sizeof(int32_t), stream_)) != RAD_OK)
                 break;
         }
@@ -1036,7 +1046,7 @@ int TierExec::issue_restore(std::vector<TierJob>& jobs, RadStream compute,
             stream_dirty_ = true;
             if (fused_ && !p2p_in)
                 st = run_rows_fused(gi_[fused_gi_].scatter, /*scatter=*/true, gi_[fused_gi_],
-                                    stage_, fused_dev_ + b * gi_[fused_gi_].n_layers, cc);
+                                    stage_, fd + b * gi_[fused_gi_].n_layers, cc);
             else for (size_t gidx = 0; gidx < ng && st == RAD_OK; ++gidx)
                 for (int64_t l = 0; l < gi_[gidx].n_layers && st == RAD_OK && !gi_[gidx].zero; ++l)
                     st = run_rows(gi_[gidx].scatter, /*scatter=*/true, gi_[gidx], l, stage_,
@@ -1113,6 +1123,7 @@ int TierExec::copy_d2h_async(void* host_dst, const void* dev_src, int64_t bytes,
     TIER_TRY(device_init(), "building the transfer staging");
     rad_dev_host_wrote();
     TIER_TRY(rad_memcpy_async(host_dst, dev_src, bytes, stream_), "persisting P2P snapshot to host");
+    stream_dirty_ = true;   /* async work on stream_: a later host-rows launch must drain it */
     TIER_TRY(rad_event_record(done_ev, stream_), "marking P2P snapshot persistence");
     return RAD_OK;
 }

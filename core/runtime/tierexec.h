@@ -337,12 +337,22 @@ private:
     int32_t*  idx_host_ = nullptr;  /* pinned: copy region, then kRing restore regions */
     int32_t*  idx_dev_ = nullptr;
     /* Multi-layer fusion (run_rows_fused): set when exactly one non-zero group moves,
-     * so a staging entry is that group's layers end to end. fused_gi_ is its gi_ slot;
-     * the fused index buffers hold max(max_copy_, max_chain_) * n_layers entries. */
+     * so a staging entry is that group's layers end to end. fused_gi_ is its gi_ slot.
+     * The fused index buffers mirror idx_host_/idx_dev_: one copy region at the base
+     * (a copy out is one at a time, so it needs no ring) followed by kRing restore
+     * regions, each reused only after rad_event_sync(ring_ev_[ri]) at the chunk top,
+     * so a back-to-back restore never rewrites a pinned host region a prior async
+     * H2D upload is still reading. */
     bool      fused_ = false;
     size_t    fused_gi_ = 0;
-    int32_t*  fused_host_ = nullptr;  /* pinned */
+    int32_t*  fused_host_ = nullptr;  /* pinned: copy region, then kRing restore regions */
     int32_t*  fused_dev_ = nullptr;
+    int64_t   fused_copy_n_ = 0;      /* entries in the copy region: max_copy_ * n_layers */
+    int64_t   fused_ring_n_ = 0;      /* entries per restore region: max_chain_ * n_layers */
+    int32_t* fused_ring_host(int ri) const {
+        return fused_host_ + fused_copy_n_ + (int64_t)ri * fused_ring_n_; }
+    int32_t* fused_ring_dev(int ri) const {
+        return fused_dev_ + fused_copy_n_ + (int64_t)ri * fused_ring_n_; }
     /* Host rows run synchronously in-thread, so a stream drain is needed only once per
      * run of async work ahead of them (a copy, an index upload, an event wait), not
      * before every per-layer launch. Set whenever async work is enqueued on stream_. */
