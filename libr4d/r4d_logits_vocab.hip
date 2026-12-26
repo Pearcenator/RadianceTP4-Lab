@@ -197,7 +197,11 @@ struct Lds {
 };
 
 template <class F, uint32_t NT, uint32_t MW, bool STAGE>
-__device__ __forceinline__ void vocab_tile(const Head& h, const Cls& cl, uint32_t bx,
+/* Scalar fields only: taking Head/Cls by reference let the compiler spill the struct
+ * copies (local memory) at NT>=3. Pointers/ints live in SGPR/VGPR instead. */
+__device__ __forceinline__ void vocab_tile(const uint8_t* w_ptr, const uint8_t* s_ptr,
+                                           const int32_t* ids, uint32_t N, uint32_t row0,
+                                           uint32_t nkb, int32_t off, uint32_t n_vocab, uint32_t bx,
                                            const int8_t* __restrict__ XH,
                                            const int8_t* __restrict__ XL,
                                            const float* __restrict__ XS, float* __restrict__ out,
@@ -208,20 +212,20 @@ __device__ __forceinline__ void vocab_tile(const Head& h, const Cls& cl, uint32_
                   "a computed trellis, one scale a row");
     constexpr uint32_t FK = kFK, FN = NT * 16, kU = FK / kBlock;
     const uint32_t tid = threadIdx.x, lane = tid & (kWave - 1), wave = tid / kWave;
-    const uint32_t K = h.nkb * kBlock;
+    const uint32_t K = nkb * kBlock;
 
     Ctx c{};
-    c.W = cl.W;
-    c.S = cl.S;
-    c.N = cl.N;
-    c.nkb = h.nkb;
+    c.W = w_ptr;
+    c.S = s_ptr;
+    c.N = N;
+    c.nkb = nkb;
     c.run_tiles = 256u / 16u;
     uint8_t* const tr = s_tr + wave * kTrBytes;
 
     const uint32_t m0 = bx * MW * 16u, n0 = 0u;  /* grid y == 1: one NT tile set per pass */
     const uint32_t wrow0 = m0 + wave * 16u;
     const uint32_t arow = wrow0 / 16u;
-    const bool alive = wrow0 < cl.N;
+    const bool alive = wrow0 < N;
 
     f8v acc[NT];
 #pragma unroll
@@ -308,7 +312,7 @@ __device__ __forceinline__ void vocab_tile(const Head& h, const Cls& cl, uint32_
                 for (uint32_t jj = 0; jj < kChunk; ++jj) {
                     const uint32_t j = j0 + jj;
                     const uint32_t tok = brow0 + j * 16;
-                    const float ws = tok < nb ? f * XS[(size_t)tok * h.nkb + kb] : 0.0f;
+                    const float ws = tok < nb ? f * XS[(size_t)tok * nkb + kb] : 0.0f;
 #pragma unroll
                     for (uint32_t t = 0; t < 8; ++t)
                         acc[j][t] = fmaf(acc_i32(raw[jj][t]), ws, acc[j][t]);
@@ -324,19 +328,19 @@ __device__ __forceinline__ void vocab_tile(const Head& h, const Cls& cl, uint32_
      * then a few consecutive lines; else each goes to its id. */
     if (!alive) return;
     const uint32_t r0 = wrow0 + acc_row(lane, 0);
-    const float4 sa = *(const float4*)((const float*)cl.S + r0), sb = *(const float4*)((const float*)cl.S + r0 + 4);
+    const float4 sa = *(const float4*)((const float*)s_ptr + r0), sb = *(const float4*)((const float*)s_ptr + r0 + 4);
     const float rs[8] = { sa.x, sa.y, sa.z, sa.w, sb.x, sb.y, sb.z, sb.w };
     if constexpr (STAGE) {
 #pragma unroll
         for (uint32_t j = 0; j < NT; ++j) {
             const uint32_t tok = brow0 + j * 16;
             if (tok >= nb) continue;
-            float* const o = out + (size_t)(cl.row0 + r0) * c_ld + tok;
+            float* const o = out + (size_t)(row0 + r0) * c_ld + tok;
 #pragma unroll
             for (uint32_t t = 0; t < 8; ++t) o[(size_t)t * c_ld] = acc[j][t] * rs[t];
         }
     } else {
-        const int4 ia = *(const int4*)(cl.ids + r0), ib = *(const int4*)(cl.ids + r0 + 4);
+        const int4 ia = *(const int4*)(ids + r0), ib = *(const int4*)(ids + r0 + 4);
         const int32_t id[8] = { ia.x, ia.y, ia.z, ia.w, ib.x, ib.y, ib.z, ib.w };
 #pragma unroll
         for (uint32_t j = 0; j < NT; ++j) {
@@ -345,8 +349,8 @@ __device__ __forceinline__ void vocab_tile(const Head& h, const Cls& cl, uint32_
             float* const o = out + (size_t)tok * c_ld;
 #pragma unroll
             for (uint32_t t = 0; t < 8; ++t) {
-                const uint32_t v = (uint32_t)(id[t] - h.off);
-                if (v < h.n_vocab) o[v] = acc[j][t] * rs[t];
+                const uint32_t v = (uint32_t)(id[t] - off);
+                if (v < n_vocab) o[v] = acc[j][t] * rs[t];
             }
         }
     }
@@ -360,7 +364,7 @@ using VF = FormT<kTrellisMad, B, 0, 16, 0, kRowF32>;
 
 /* Six waves a SIMD: 4 and 8 measure within 2% of it at every width (M = 1 .. 64). */
 template <uint32_t NT, uint32_t MW, bool STAGE>
-__global__ __launch_bounds__(MW * kWave) R4D_WAVES(6)
+__global__ __launch_bounds__(MW * kWave) R4D_WAVES(4)
 void vocab_tile_kernel(Head h, const int8_t* __restrict__ XH, const int8_t* __restrict__ XL,
                        const float* __restrict__ XS, float* __restrict__ out, uint32_t c_ld,
                        uint32_t nb) {
@@ -369,14 +373,20 @@ void vocab_tile_kernel(Head h, const int8_t* __restrict__ XH, const int8_t* __re
     __shared__ __attribute__((aligned(16))) uint8_t s_tr[MW * kTrBytes];
     /* the block's class: the last whose first block is at or below this one (uniform), copied
      * at constant indices so the argument block is never indexed at run time */
-    Cls cl = h.c[0];
+    /* Extract only the selected class's scalar fields (uniform, constant indices). */
+    const uint8_t* w_ptr = h.c[0].W; const uint8_t* s_ptr = h.c[0].S;
+    const int32_t* ids = h.c[0].ids; uint32_t N = h.c[0].N, row0 = h.c[0].row0;
+    uint32_t blk0 = h.c[0].blk0, bits = h.c[0].bits;
 #pragma unroll
     for (uint32_t i = 1; i < kMaxClass; ++i)
-        if (i < h.n && blockIdx.x >= h.c[i].blk0) cl = h.c[i];
-    const uint32_t bx = blockIdx.x - cl.blk0;
-    switch (cl.bits) {
+        if (i < h.n && blockIdx.x >= h.c[i].blk0) {
+            w_ptr = h.c[i].W; s_ptr = h.c[i].S; ids = h.c[i].ids; N = h.c[i].N;
+            row0 = h.c[i].row0; blk0 = h.c[i].blk0; bits = h.c[i].bits;
+        }
+    const uint32_t bx = blockIdx.x - blk0;
+    switch (bits) {
 #define R4D_VOCAB_CASE(b)                                                                         \
-        case b: vocab_tile<VF<b>, NT, MW, STAGE>(h, cl, bx, XH, XL, XS, out, c_ld, nb, s_bh, s_bl, s_tr); \
+        case b: vocab_tile<VF<b>, NT, MW, STAGE>(w_ptr, s_ptr, ids, N, row0, h.nkb, h.off, h.n_vocab, bx, XH, XL, XS, out, c_ld, nb, s_bh, s_bl, s_tr); \
             break;
         R4D_VOCAB_BITS(R4D_VOCAB_CASE)
 #undef R4D_VOCAB_CASE
