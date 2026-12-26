@@ -17,7 +17,7 @@
 //  * Fast paths:
 //    - Register-cached P2P decode/small-message path for all_reduce (<= 4 words/thread, right-sized
 //      grid/block, link wake, overlapped seq/parity atomics, LDS-only DPP handshake, single-read
-//      in4/ms, r4d_chain_wait_vec).
+//      in4/ms, r4d_chain_wait).
 //    - Lossless coded staged P2P prefill path for BF16 all_reduce, hc_write, gather_hc_write, and
 //      wres_write (r4d_arc2 ~12.1 b/val, single-loop push(j)->publish(j)->fold(j-1) pipeline,
 //      single-pass checksum+decode register cache, LDS-only DPP barriers).
@@ -167,6 +167,17 @@ __device__ __forceinline__ ArWresKarg ar_wres_karg() {
 
 __device__ __forceinline__ void store_sys_rel(unsigned int* p, unsigned int v) {
   __hip_atomic_store(p, v, __ATOMIC_RELEASE, __HIP_MEMORY_SCOPE_SYSTEM);
+}
+
+/* Peer-acquire scalar-cache flush, used only on the retry path of the local push-check waits
+ * (ar_archk_wait / ar_word_handshake_prefetch below): the acquire fence drops the vector
+ * caches, but a scalar load of a uniform peer-derived address is served from the scalar data
+ * cache, which the fence leaves (see r4d_chain.h). Empty it behind the fence and drain kmcnt
+ * before the next try's loads. Retry-only, so the success path pays nothing. */
+__device__ __forceinline__ void ar_peer_acquire_flush() {
+#if defined(__GFX12__)
+  asm volatile("s_dcache_inv\n\ts_wait_kmcnt 0x0" ::: "memory");
+#endif
 }
 
 __device__ __forceinline__ unsigned int ar_wave_sum_u32(unsigned int h) {
@@ -336,6 +347,7 @@ __device__ __forceinline__ void ar_archk_wait(
     if (s_ck_ok) return;
     r4d_lds_barrier();
     __builtin_amdgcn_fence(__ATOMIC_ACQUIRE, "");
+    ar_peer_acquire_flush();
     __builtin_amdgcn_s_sleep(2);
   }
 }
@@ -385,6 +397,7 @@ __device__ __forceinline__ void ar_word_handshake_prefetch(
     while (r4d_ar_seq_behind(__hip_atomic_load(&my_flags[b], __ATOMIC_RELAXED,
                                                __HIP_MEMORY_SCOPE_SYSTEM), seq)) {
       if (++z > R4D_AR_SPIN_MAX) __builtin_trap();
+      __builtin_amdgcn_s_sleep(1);
     }
   }
   r4d_lds_barrier();
@@ -410,13 +423,14 @@ __device__ __forceinline__ void ar_word_handshake_prefetch(
     if (s_wok) return;
     r4d_lds_barrier();
     __builtin_amdgcn_fence(__ATOMIC_ACQUIRE, "");
+    ar_peer_acquire_flush();
     __builtin_amdgcn_s_sleep(2);
   }
 }
 
 /* Lane-indexed wide-residual write coefficients loaded into LDS once per workgroup: keeps
  * R4dArWresCoeff (16 SGPRs) out of live SGPRs and ensures vector-only loads (zero s_load) behind
- * r4d_chain_wait_vec(). s_cf[0][k] = beta_k, s_cf[1][k] = gamma_k. */
+ * r4d_chain_wait(). s_cf[0][k] = beta_k, s_cf[1][k] = gamma_k. */
 __device__ __forceinline__ void ar_wres_load_cf(
     ArWresKarg K, float s_cf[2][R4D_ARWRES_MAX]) {
   const uint32_t tid = threadIdx.x;
@@ -511,7 +525,8 @@ __device__ __forceinline__ void ar_wres_word_lds(
 // Register-cached P2P decode / small-message exact all-reduce (<= 4 words/thread).
 // Overlaps returning seq/parity atomics with in4 loads, defers parity tail updates into the PCIe
 // RTT, caches peer scratch directly in registers during the push check (zero second read of in4 or
-// ms), and uses r4d_chain_wait_vec() (zero non-karg scalar loads). Safe in place (in4 == out4).
+// ms), and uses r4d_chain_wait() (scalar-cache-invalidating acquire; the previous
+// wait_vec claim was stale -- no wait_vec conversion was ever made). Safe in place (in4 == out4).
 template <typename T, int LANES, int WPT, class CH>
 __global__ __launch_bounds__(1024) void r4d_ar_oneshot_2rank_exact_reg_kernel(ArExactKargs K_arg) {
   (void)K_arg;
@@ -1529,7 +1544,7 @@ __global__ __launch_bounds__(1024) void r4d_ar_hc_write_coded_staged_kernel(ArHc
 
 // Register form of ar_wres_write (P2P decode / verify, <= 1 word/thread).
 // Uses scalar-named sp0..sp2 for ns <= 3 (zero VGPR scratch), lane-indexed s_cf in LDS (zero
-// non-karg scalar loads behind r4d_chain_wait_vec()), and defers coeff/gate/parity/S loads into
+// non-karg scalar loads behind r4d_chain_wait()), and defers coeff/gate/parity/S loads into
 // the PCIe RTT.
 template <class CH>
 __global__ __launch_bounds__(1024) void r4d_ar_wres_write_reg_kernel(ArWresKargs K_arg) {
