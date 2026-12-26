@@ -110,7 +110,13 @@ __device__ __forceinline__ void pcn_ar_await_lds(const R4DArWidePeers<S, NPEERS>
     if (tid < NPEERS) {
         const unsigned int* f = &my_flags[(size_t)b * WS + peers.rank[tid]];
         unsigned long long z = 0;
-        while ((int)(r4d_ar_load_sys_rlx(f) - val) < 0) {
+        for (;;) {
+            const unsigned int flag = r4d_ar_load_sys_rlx(f);
+            /* pcn publishes half-steps (2s-1, 2s), so a peer at most one launch
+             * ahead is val+2; > 2 is a lockstep desync, not lateness. Signed
+             * difference is wrap-safe (flag advances monotonically). */
+            if ((int)(flag - val) > 2) __builtin_trap();
+            if ((int)(flag - val) >= 0) break;
             __builtin_amdgcn_s_sleep(1);
             if (++z > R4D_AR_SPIN_MAX) __builtin_trap();
         }
