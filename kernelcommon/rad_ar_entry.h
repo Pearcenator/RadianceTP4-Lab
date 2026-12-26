@@ -225,6 +225,13 @@ struct ArInst {
 
 /* A parameter that may be declared as a range: init gets one band's frozen geometry, and buffers
  * are sized for the band's upper bound. */
+bool param_present(const RadParam* p, int n_p, const char* k) {
+    if (!p || !k) return false;
+    for (int i = 0; i < n_p; ++i)
+        if (std::strcmp(p[i].key, k) == 0) return true;
+    return false;
+}
+
 long long pgeti_hi(const RadParam* p, int n_p, const char* k, long long dflt) {
     if (!p || !k) return dflt;
     for (int i = 0; i < n_p; ++i) {
@@ -802,13 +809,19 @@ struct CacheKey {
     long long numel;
     int       host;
     int       whole;
+    /* Instance-kind discriminator: 0 = generic wide one-shot, 1 = ar_rmsnorm_ihc_junction_4rank.
+     * The junction takes its sequence once per launch on the shared 64*E wide instance and
+     * handshakes on flag 2*s; a DFly/windowed-wide op with the same {M_hi*n} bound must never
+     * share its seq_ctrs/flags/scratch, or per-block counters can diverge across ranks (the
+     * Dec-25 Hy4.1f hang). Default 0 keeps every existing construction generic. */
+    int       kind = 0;
     bool operator==(const CacheKey& o) const {
 #if RAD_AR_EXTENDED
         return group == o.group && rank == o.rank && world == o.world && dtype == o.dtype &&
-               numel == o.numel && host == o.host && whole == o.whole;
+               numel == o.numel && host == o.host && whole == o.whole && kind == o.kind;
 #else
         return rank == o.rank && world == o.world && dtype == o.dtype && numel == o.numel &&
-               host == o.host && whole == o.whole;
+               host == o.host && whole == o.whole && kind == o.kind;
 #endif
     }
 };
@@ -878,7 +891,7 @@ int acquire_at_least(const CacheKey& k, ArInst** out, int row_window = 0, int mo
         for (CacheSlot& s : g_cache)
             if (s.key.group == k.group && s.key.rank == k.rank && s.key.world == k.world &&
                 s.key.dtype == k.dtype && s.key.host == k.host && s.key.whole == k.whole &&
-                s.key.numel >= k.numel && s.in) {
+                s.key.kind == k.kind && s.key.numel >= k.numel && s.in) {
                 ++s.refs;
                 *out = s.in;
                 return RAD_OK;
@@ -988,7 +1001,7 @@ extern "C" int RAD_AR_FN(rad_ar_win_host_init)(const RadParam* p, int n_p, int r
 /* The fused all-reduce + norm declares `M` (range) and `n` instead of `numel`; the bound is
  * M * n, over the same world and buffers. */
 static int ar_mn_acquire(const RadParam* p, int n_p, int rank, int world, int host, int row_window,
-                         void** out) {
+                         void** out, int kind = 0) {
     const long long M = pgeti_hi(p, n_p, "M", 0);
     const long long K = pgeti_hi(p, n_p, "n", 0);
     if (M <= 0 || K <= 0) return RAD_E_INVAL;
@@ -997,10 +1010,10 @@ static int ar_mn_acquire(const RadParam* p, int n_p, int rank, int world, int ho
     const ArSlotGates g = ar_gates(p, n_p, row_window);
 #if RAD_AR_EXTENDED
     const long long group = pgeti_hi(p, n_p, "tp_group", 0);
-    int rc = acquire(CacheKey{ group, rank, world, 0 /* bf16 */, M * K, host, g.whole }, &in,
+    int rc = acquire(CacheKey{ group, rank, world, 0 /* bf16 */, M * K, host, g.whole, kind }, &in,
                      g.row_window, g.model_window);
 #else
-    int rc = acquire(CacheKey{ rank, world, 0 /* bf16 */, M * K, host, g.whole }, &in,
+    int rc = acquire(CacheKey{ rank, world, 0 /* bf16 */, M * K, host, g.whole, kind }, &in,
                      g.row_window, g.model_window);
 #endif
     if (rc != RAD_OK) return rc;
@@ -1053,7 +1066,12 @@ static int ar_hc_wide_init(const RadParam* p, int n_p, int rank, int world, int 
     if (world != 4 && world != 6) return RAD_E_SHAPE;   /* the peer bundles: four, and six (TP6) */
     if (pgeti_hi(p, n_p, "wire", 0) != 0) return RAD_E_UNSUPPORTED;
 
-    return ar_mn_acquire(p, n_p, rank, world, host, row_window, out);
+    /* Junction discriminator: ar_rmsnorm_ihc_junction_4rank is the only hc_wide_init caller whose
+     * declare carries both `ihc_eps` and `tail` (its schema, kRadSp_ar_ihc_junc); no DFly or
+     * windowed-wide op declares either. Give it its own instance kind so it can never share
+     * seq_ctrs/flags/scratch with a same-bound wide op. */
+    const int kind = (param_present(p, n_p, "ihc_eps") && param_present(p, n_p, "tail")) ? 1 : 0;
+    return ar_mn_acquire(p, n_p, rank, world, host, row_window, out, kind);
 }
 
 #if RAD_AR_EXTENDED
