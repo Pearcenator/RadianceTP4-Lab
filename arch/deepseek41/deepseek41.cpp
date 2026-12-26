@@ -313,7 +313,7 @@ struct Layer {
     rad_weight comp_w = 0, comp_norm = 0, ik_w = 0, ik_norm = 0, iq_w = 0, iproj = 0;
     rad_weight e_mult = 0, e_vsz = 0, e_off = 0, e_kv = 0, e_gate = 0;
     /* ops, in issue order */
-    rad_op e_ids = 0, e_emb = 0, e_copy = 0, e_gemm = 0, e_gate_op = 0, e_gate_op_full = 0, e_back = 0;
+    rad_op e_ids = 0, e_emb = 0, e_copy = 0, e_gemm = 0, e_gate_op = 0, e_gate_op_full = 0;
     /* Over several ranks, a one-token step's GEMM over this rank's block of the weight's rows and
      * the all_gather that lays the blocks out in ekv (Model::e_cols). */
     rad_weight e_kv_rows = 0;
@@ -2060,24 +2060,24 @@ static int layer(RadBuilder* b, Model& m, Layer& L, int l) {
                           {}, { m.ekv_part }, { m.ekv });
             if (!L.e_gemm1 || !L.e_gath) return RAD_E_INVAL;
         }
+        /* The gate writes h0 in place (no e_back copy back): every stream_gate_add backend
+         * computes each row/stream's gate from all of h before writing any of out, so out == h
+         * is bit-exact. The block reads the streams from h0, and h1 is not read until the
+         * next mhc_post writes it. e_copy above is kept: the gather's rows are HOST domain
+         * and the GEMM reads the device-domain m.embd. */
         L.e_gate_op = op(b, "stream_gate_add",
                          { RAD_RANGE("M", 1, T), RAD_INT("n", D), RAD_INT("hc", c.hc),
                            RAD_F64("eps", c.eps), RAD_F64("gate_eps", 1e-6),
                            RAD_STR("dtype", "bf16") },
-                         { L.e_gate }, { m.h0, m.ekv }, { m.h1 });
+                         { L.e_gate }, { m.h0, m.ekv }, { m.h0 });
         if (m.ekv_full) {
             L.e_gate_op_full = op(b, "stream_gate_add",
                                   { RAD_RANGE("M", 1, T), RAD_INT("n", D), RAD_INT("hc", c.hc),
                                     RAD_F64("eps", c.eps), RAD_F64("gate_eps", 1e-6),
                                     RAD_STR("dtype", "bf16") },
-                                  { L.e_gate }, { m.h0, m.ekv_full }, { m.h1 });
+                                  { L.e_gate }, { m.h0, m.ekv_full }, { m.h0 });
             if (!L.e_gate_op_full) return RAD_E_INVAL;
         }
-        /* The block reads the streams from h0: the gated streams go back there. */
-        L.e_back = op(b, "cast",
-                      { RAD_RANGE("M", 1, T), RAD_INT("n", c.hc * D), RAD_STR("from", "bf16"),
-                        RAD_STR("to", "bf16") },
-                      {}, { m.h1 }, { m.h0 });
     }
 
     /* ---- a DSpark target: the attention input's hc mean (model.py main_hiddens), after the Engram */
@@ -3052,9 +3052,11 @@ static int dsp_stage_ops(RadBuilder* b, Model& m, Layer& L, int st_idx) {
  * liveness: the drafter's passes run after the whole trunk step, as arch/llama_fp8 declares its own). */
 /* The DSpark Markov walk over the whole vocabulary (libr4d dspark_walk_step, r4d_ds41_walk.hip), as the
  * reference implementation walks, in place of the re-rank of the head's top `cand` (RadBuildCtx::dspark_walk,
- * the `dspark-walk` setting). The kernel's form 0: a thread reads its succ row. The drafter only proposes and the
+ * the `dspark-walk` setting). Form 1 stages the block's succ rows through LDS as whole 128-byte lines;
+ * the kernel falls back to form 0 (a thread reads its own succ row) when the markov rank exceeds its
+ * 256 staging bound, with the same fma chain and bits either way. The drafter only proposes and the
  * trunk verifies, so the greedy text does not depend on it; returns -1 for the re-rank, else the kernel form. */
-static int dsp_walk_form(const RadBuildCtx* ctx) { return ctx->dspark_walk ? 0 : -1; }
+static int dsp_walk_form(const RadBuildCtx* ctx) { return ctx->dspark_walk ? 1 : -1; }
 
 static int dsp_declare(RadBuilder* b, Model& m, const RadBuildCtx* ctx) {
     auto& g = m.g;
@@ -4709,12 +4711,11 @@ static void step(RadCtx* x, const RadBatch* batch) {
             /* Image-span rows shut the Engram gate (model.py: engram_mask = ~image_mask). */
             if (batch->vl_mask)
                 RAD_ISSUE_N(x, gate_op, T, brows(m.h0, T), bcol(ekv_in, 0, c.hc * D, T),
-                            bcol(ekv_in, c.hc * D, D, T), RAD_W(L.e_gate), brows(m.h1, T),
+                            bcol(ekv_in, c.hc * D, D, T), RAD_W(L.e_gate), brows(m.h0, T),
                             praw(batch->vl_mask, RAD_I32, T));
             else
                 RAD_ISSUE_N(x, gate_op, T, brows(m.h0, T), bcol(ekv_in, 0, c.hc * D, T),
-                            bcol(ekv_in, c.hc * D, D, T), RAD_W(L.e_gate), brows(m.h1, T));
-            RAD_ISSUE_N(x, L.e_back, T, brows(m.h1, T), brows(m.h0, T));
+                            bcol(ekv_in, c.hc * D, D, T), RAD_W(L.e_gate), brows(m.h0, T));
         }
         if (L.tap) {
             if (tap_r0 == 0 && tap_rn == T)
