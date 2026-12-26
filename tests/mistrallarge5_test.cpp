@@ -279,6 +279,39 @@ TEST(mistrallarge5_declares_and_steps_lint_clean) {
         }
 }
 
+/* With RADIANCE_ML5_MTP_DUMP set, a trunk step still writes trunk_hidden.bin (header + token
+ * ids + out ids + final hidden, byte layout unchanged); the wait is event-scoped in
+ * ml5_dump_wait. Unset, the same step writes nothing. */
+TEST(mistrallarge5_trunk_dump_writes_only_when_env_set) {
+    Chonk f;
+    char tmpl[] = "/tmp/ml5_dump_test_XXXXXX";
+    REQUIRE(::mkdtemp(tmpl) != nullptr);
+    const std::string dir = tmpl;
+    const std::string path = dir + "/trunk_hidden.bin";
+    RadBuilder b;
+    native_encs(b);
+    const RadBuildCtx ctx = build_ctx(0, 1);
+    REQUIRE_EQ(mistrallarge5::declare(&b, f.meta(), &ctx), RAD_OK);
+    auto trunk = kit(b, { 1, 1 }, { 8 });
+    const int64_t T = trunk->b.n_tok, n_out = trunk->b.n_out;
+    REQUIRE(T > 0 && n_out > 0);
+    ::setenv("RADIANCE_ML5_MTP_DUMP", dir.c_str(), 1);
+    auto v = run_passes(b, mistrallarge5::step, { trunk.get() }, 0, 1);
+    ::unsetenv("RADIANCE_ML5_MTP_DUMP");
+    CHECK(steps_ok(v));
+    std::ifstream in(path, std::ios::binary | std::ios::ate);
+    REQUIRE(in.good());
+    /* Header: magic, step, E, T, n_out (20 bytes). Then ids and the bf16 hidden rows. */
+    CHECK_EQ((int64_t)in.tellg(), (int64_t)20 + T * 4 + n_out * 4 + T * 3072 * 2);
+    in.close();
+    ::remove(path.c_str());
+    auto v2 = run_passes(b, mistrallarge5::step, { trunk.get() }, 0, 1);
+    CHECK(steps_ok(v2));
+    std::ifstream absent(path, std::ios::binary);
+    CHECK(!absent.good());
+    ::rmdir(dir.c_str());
+}
+
 /* A library without ar_wres_write_read_rmsnorm (an older TP4 build, or a partial plugin) leaves
  * the graph valid: the 7 reduced junctions drop back to all_reduce + local wres_write_read_rmsnorm
  * instead of issuing an undeclared op. */

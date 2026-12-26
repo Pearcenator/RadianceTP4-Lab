@@ -1599,6 +1599,23 @@ static void ml5_dump_append(const char* name, const void* hdr, size_t hlen,
     std::fclose(fp);
 }
 
+/* Wait only for the dump copies just enqueued, not for the whole stream: an event recorded
+ * behind them completes when those copies land, so the host may read the host buffers on its
+ * strength without draining anything issued after the copies. Falls back to a stream sync if
+ * the event cannot be made. Only dump paths (RADIANCE_ML5_MTP_DUMP) ever call this; normal
+ * inference issues no dump copies and no wait. */
+static bool ml5_dump_wait(RadStream s) {
+    RadEvent ev = nullptr;
+    if (rad_event_create(&ev) < 0) return rad_stream_sync(s) == 0;
+    if (rad_event_record(ev, s) < 0) {
+        rad_event_destroy(ev);
+        return rad_stream_sync(s) == 0;
+    }
+    const int rc = rad_event_sync(ev);
+    rad_event_destroy(ev);
+    return rc == 0;
+}
+
 /* One draft pass (RadBatch::draft_pass): a history pass (< 0) over every row of the trunk step,
  * its MoE and head at the proposal rows, or round r > 1 at one row a sequence. */
 static void draft_pass(RadCtx* c, Model& m, const RadBatch* batch) {
@@ -1654,7 +1671,7 @@ static void draft_pass(RadCtx* c, Model& m, const RadBatch* batch) {
         if (p_cat && p_hid) {
             ok = ok && rad_memcpy_async(h_concat.data(), p_cat, T * 2 * E * 2, rad_stream(c)) == 0;
             ok = ok && rad_memcpy_async(h_mtp.data(), p_hid, L * E * 2, rad_stream(c)) == 0;
-            if (ok && rad_stream_sync(rad_stream(c)) == 0) {
+            if (ok && ml5_dump_wait(rad_stream(c))) {
                 for (int64_t j = 0; j < L; ++j) {
                     const int64_t r = std::clamp<int64_t>(h_rows[(size_t)j], 0, T - 1);
                     std::memcpy(h_eh.data() + (size_t)(j * 2 * E),
@@ -1827,7 +1844,7 @@ static void step(RadCtx* c, const RadBatch* batch) {
         void* p_fin = rad_buf_ptr(c, m.final_hidden);
         if (p_fin) {
             ok = ok && rad_memcpy_async(h_fin.data(), p_fin, T * E * 2, rad_stream(c)) == 0;
-            if (ok && rad_stream_sync(rad_stream(c)) == 0) {
+            if (ok && ml5_dump_wait(rad_stream(c))) {
                 struct { uint32_t magic; int32_t step; uint32_t E, T, n_out; } hdr = {
                     0x314B5254u, (int32_t)batch->step, (uint32_t)E, (uint32_t)T, (uint32_t)batch->n_out
                 };

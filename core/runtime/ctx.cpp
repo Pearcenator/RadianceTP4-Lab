@@ -784,17 +784,21 @@ int Ctx::route_report_impl(int layer, const RadRouting* r, bool copy) {
              * mean something outside this path overwrote the buffer, e.g. an expert plane declared
              * at max_tok rows but written rows * top_k deep (refused by the operand guard in
              * issue.cpp). */
-            static const char* dbg = std::getenv("RADIANCE_DEBUG_ROUTING");
-            if (copy && dbg && layer == (int)std::strtol(dbg, nullptr, 10) && step < 3) {
+            /* Read the env each report (not a cached static) so toggling it takes effect
+             * without a restart; the strtol is trivial next to the copies it gates. */
+            const char* dbg = std::getenv("RADIANCE_DEBUG_ROUTING");
+            if (copy && dbg && *dbg && layer == (int)std::strtol(dbg, nullptr, 10) && step < 3) {
                 RAD_TRY(route_flush());
-                rad_stream_sync(stream_);
                 /* Also read the device buffer directly: a mismatch with the staged copy means the
-                 * copy raced. */
+                 * copy raced. Both copies are on this stream, in order, so one sync covers the
+                 * staged copy (route_flush) and the direct one alike; a second sync would only
+                 * re-wait on work already complete. */
                 std::vector<int32_t> direct((size_t)n, 0);
+                const bool direct_ok = rad_memcpy_async(direct.data(), r->expert_count,
+                                     n * (int64_t)sizeof(int32_t), stream_) >= 0;
+                if (rad_stream_sync(stream_) < 0) return RAD_OK;
                 int64_t dtot = 0;
-                if (rad_memcpy_async(direct.data(), r->expert_count,
-                                     n * (int64_t)sizeof(int32_t), stream_) >= 0 &&
-                    rad_stream_sync(stream_) >= 0)
+                if (direct_ok)
                     for (int64_t i = 0; i < n; ++i) dtot += direct[(size_t)i];
                 const int32_t* h = s.staging[bank];
                 int64_t tot = 0, used = 0, mx = 0; int arg = 0;

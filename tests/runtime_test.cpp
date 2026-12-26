@@ -880,6 +880,38 @@ TEST(route_report_is_asynchronous_and_drains_oldest_first) {
     CHECK_EQ(f.ctx.route_report(99, &r), RAD_E_INVAL);
 }
 
+/* RADIANCE_DEBUG_ROUTING still prints (first 3 steps, gated layer only) but pays exactly one
+ * host sync for both the staged flush and the direct re-read: they are stream-ordered copies,
+ * so one sync covers both. Unset, a report pays none. */
+TEST(route_debug_uses_one_host_sync_for_staged_and_direct_reads) {
+    Fixture f;
+    f.add_buffer("x", RAD_BF16, 64, 4, 0);
+    CHECK_OK(f.start());
+    int32_t counts[4] = { 7, 0, 3, 1 };
+    RadRouting r{};
+    r.n_expert = 4;
+    r.top_k = 2;
+    r.expert_count = counts;
+    const int64_t blocks0 = rad::rad_dev_host_blocks();
+    ::setenv("RADIANCE_DEBUG_ROUTING", "0", 1);
+    CHECK_OK(f.step(4, 0, [&](Ctx& c) { CHECK_OK(c.route_report(0, &r)); }));
+    ::unsetenv("RADIANCE_DEBUG_ROUTING");
+    CHECK_EQ(rad::rad_dev_host_blocks() - blocks0, (int64_t)1);
+    /* The staged histogram the debug print read is the reported one. */
+    int b = -1;
+    while ((b = f.ctx.next_histogram(0, -1, 1)) < 0) std::this_thread::yield();
+    const int32_t* h = f.ctx.last_histogram(0, b);
+    REQUIRE(h != nullptr);
+    CHECK_EQ(h[0], 7);
+    CHECK_EQ(h[2], 3);
+    /* A layer other than the gated one, and steps >= 3, stay sync-free. */
+    const int64_t blocks1 = rad::rad_dev_host_blocks();
+    ::setenv("RADIANCE_DEBUG_ROUTING", "0", 1);
+    CHECK_OK(f.step(4, 3, [&](Ctx& c) { CHECK_OK(c.route_report(1, &r)); }));
+    ::unsetenv("RADIANCE_DEBUG_ROUTING");
+    CHECK_EQ(rad::rad_dev_host_blocks() - blocks1, (int64_t)0);
+}
+
 /* The file stager reads a layer's counts through the address the layer's last report named, at
  * the layer's next trigger. That holds for a buffer in the arena's fixed region or outside the
  * arena. A transient buffer is at another offset at another arena level, and a later transient
