@@ -984,8 +984,9 @@ private:
      * pass_key() so a tape recorded against a destroyed hipStream_t can never be keyed,
      * found, or replayed after the lane is rebuilt. */
     uint64_t  lane1_epoch_ = 0;
-    /* Consecutive decode-only steps (RAD_PHASE_DECODE) completed with !lane1_used_ &&
-     * !lane1_pending_ after the end-of-step join; lane1_release() fires at the threshold. */
+    /* Consecutive decode-only steps (RAD_PHASE_DECODE) completed without lane-1 use,
+     * judged by the pre-join lane1_used_ / lane1_pending_ flags (lane_join(1, 0) clears
+     * them); lane1_release() fires at the threshold. */
     static constexpr int kLane1IdleReleaseSteps = 8;
     int       lane1_idle_decode_ = 0;
     /* The last device op on each lane that touched host-domain memory. A host op runs at issue on
