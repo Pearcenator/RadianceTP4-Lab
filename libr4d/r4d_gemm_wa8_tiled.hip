@@ -30,7 +30,7 @@ __device__ __forceinline__ v2i_t tdequant4(unsigned w) {
 }
 
 template <int Bits, int WM, int WN, int TM, int TN, int ASYM, int UNR>
-__global__ __launch_bounds__(WM * WN * 32, 8) void r4d_gemm_wa8_tiled_kernel(
+__global__ __launch_bounds__(WM * WN * 32, 4) void r4d_gemm_wa8_tiled_kernel(
     const signed char* __restrict__ A, const float* __restrict__ Ascale,
     const unsigned* __restrict__ Wq, const unsigned* __restrict__ Ws,
     const float* __restrict__ Asum, __hip_bfloat16* __restrict__ C, int M, int K, int N) {
@@ -59,7 +59,6 @@ __global__ __launch_bounds__(WM * WN * 32, 8) void r4d_gemm_wa8_tiled_kernel(
   for (int j = 0; j < TN; j++)
 #pragma unroll
     for (int i = 0; i < TM; i++) acc[j][i] = (v8f_t)(0.f);
-  v8i_t g[TN][TM];
   float csum[TN];
 #pragma unroll
   for (int j = 0; j < TN; j++) csum[j] = 0.f;
@@ -69,27 +68,29 @@ __global__ __launch_bounds__(WM * WN * 32, 8) void r4d_gemm_wa8_tiled_kernel(
 
   constexpr int APT = (AW + NT_ - 1) / NT_;
   constexpr bool APAD = (AW % NT_) != 0;
-  unsigned ra[APT];
 
-  constexpr int WPT   = Bits == 4 ? (WW / NT_) : 1;
-  constexpr int WPT4  = Bits == 4 ? ((WW / 4) / NT_) : 1;
-  constexpr bool W128 = Bits == 4 && WPT4 > 0 && (WW / 4) % NT_ == 0;
-  unsigned rw[WPT > 0 ? WPT : 1];
-  u4v_t rw4[WPT4 > 0 ? WPT4 : 1];
+  constexpr int WPT4  = Bits == 4 ? ((WW / 4 + NT_ - 1) / NT_) : 1;
+  constexpr bool W128 = Bits == 4 && WPT4 > 0;
+  constexpr bool W4PAD = Bits == 4 && (WW / 4) % NT_ != 0;
 
   constexpr int WWP  = NTILE * BK;
   constexpr int WPTU = Bits == 8 ? ((WWP + NT_ - 1) / NT_) : 1;
   constexpr bool WPAD = Bits == 8 && (WWP % NT_) != 0;
-  u4v_t rwu[WPTU];
 
-  auto issue = [&](int kk) {
+  // Single-buffer load straight from global into LDS: no staging register
+  // arrays (the old issue()/commit() pair held every tile fragment in VGPRs
+  // between the two phases, which spilled on wide arms).
+  auto load_tile = [&](int kk) {
     if constexpr (Bits == 4) {
       if constexpr (W128) {
 #pragma unroll
         for (int x = 0; x < WPT4; x++) {
-          const int t = tid + x * NT_, tl = t / 32, off4 = t % 32;
-          rw4[x] = *(const u4v_t*)(Wq + (((size_t)(n0 / 16 + tl) * (size_t)kpb + (size_t)(kk / KPB)) *
-                                         128 + (size_t)off4 * 4));
+          const int t = tid + x * NT_;
+          if (W4PAD && t >= WW / 4) continue;
+          const int tl = t / 32, off4 = t % 32;
+          *(u4v_t*)(lds_w[0] + t * 4) =
+              *(const u4v_t*)(Wq + (((size_t)(n0 / 16 + tl) * (size_t)kpb + (size_t)(kk / KPB)) *
+                                    128 + (size_t)off4 * 4));
         }
       }
     } else {
@@ -98,8 +99,9 @@ __global__ __launch_bounds__(WM * WN * 32, 8) void r4d_gemm_wa8_tiled_kernel(
         const int t = tid + x * NT_;
         if (WPAD && t >= WWP) continue;
         const int tl = t / BK, rem = t % BK, kh = rem / 32, ln = rem % 32;
-        rwu[x] = *((const u4v_t*)Wq +
-                   (((size_t)(n0 / 16 + tl) * (size_t)kpb + (size_t)(kk / KPB + kh)) * 32 + (size_t)ln));
+        *(u4v_t*)(lds_w[0] + (size_t)tl * (BK * 4) + ln * (BK / 8) + kh * 4) =
+            *((const u4v_t*)Wq +
+              (((size_t)(n0 / 16 + tl) * (size_t)kpb + (size_t)(kk / KPB + kh)) * 32 + (size_t)ln));
       }
     }
 #pragma unroll
@@ -107,133 +109,101 @@ __global__ __launch_bounds__(WM * WN * 32, 8) void r4d_gemm_wa8_tiled_kernel(
       const int t = tid + x * NT_, r = t / (BK / 4), c = t % (BK / 4);
       if (APAD && t >= AW) continue;
       const int mm = m0 + r < M ? m0 + r : M - 1;
-      ra[x] = *(const unsigned*)(A + (size_t)mm * (size_t)K + (size_t)(kk + c * 4));
-    }
-    if constexpr (Bits == 4 && !W128) {
-#pragma unroll
-      for (int x = 0; x < WPT; x++) {
-        const int t = tid + x * NT_, tl = t / 128, off = t % 128;
-        rw[x] = Wq[(((size_t)(n0 / 16 + tl) * (size_t)kpb + (size_t)(kk / KPB)) * 128 + (size_t)off)];
-      }
-    }
-  };
-  auto commit = [&](int buf) {
-    if constexpr (Bits == 4) {
-      if constexpr (W128) {
-#pragma unroll
-        for (int x = 0; x < WPT4; x++) *(u4v_t*)(lds_w[buf] + (tid + x * NT_) * 4) = rw4[x];
-      }
-    } else {
-#pragma unroll
-      for (int x = 0; x < WPTU; x++) {
-        const int t = tid + x * NT_;
-        if (WPAD && t >= WWP) continue;
-        const int tl = t / BK, rem = t % BK, kh = rem / 32, ln = rem % 32;
-        *(u4v_t*)(lds_w[buf] + (size_t)tl * (BK * 4) + ln * (BK / 8) + kh * 4) = rwu[x];
-      }
-    }
-#pragma unroll
-    for (int x = 0; x < APT; x++) {
-      const int t = tid + x * NT_, r = t / (BK / 4), c = t % (BK / 4);
-      if (APAD && t >= AW) continue;
-      lds_a[buf][ASW(r, c)] = ra[x];
-    }
-    if constexpr (Bits == 4 && !W128) {
-#pragma unroll
-      for (int x = 0; x < WPT; x++) lds_w[buf][tid + x * NT_] = rw[x];
+      lds_a[0][ASW(r, c)] = *(const unsigned*)(A + (size_t)mm * (size_t)K + (size_t)(kk + c * 4));
     }
   };
 
-  issue(0);
-  commit(0);
-  __syncthreads();
-
-  for (int kg = 0, it = 0; kg < K; kg += BK * UNR) {
+  // N-chunked group loop: only JC columns' integer accumulators are live at
+  // once (the full TN x TM g array plus acc blew the 192-VGPR cap and spilled
+  // on wide arms). Each chunk re-runs the whole scale group over the same
+  // LDS tile (single buffer, reloaded from L2-resident global), so every
+  // column's integer g and its group fold are bit-identical to the
+  // unchunked loop; only the staging/compute overlap is traded away.
+  constexpr int JC = 1;
+  for (int kg = 0; kg < K; kg += BK * UNR) {
 #pragma unroll
-    for (int h = 0; h < UNR; h++, it++) {
-      const int k0 = kg + h * BK;
-      const int buf = it & 1;
-      if (k0 + BK < K) issue(k0 + BK);
-
-      const bool first_half = (k0 % GRP) == 0;
-      if ((k0 % GRP) == 0) {
+    for (int j = 0; j < TN; j++) {
+      const unsigned idx =
+          (unsigned)(((n0 / 16 + wn * TN + j) * nsz + (kg / GRP)) * 16 + (lane & 15));
+      if constexpr (Bits == 4) scv[j] = Ws[idx];
+      else                     scv[j] = (unsigned)((const unsigned short*)Ws)[idx];
+    }
+    for (int jc0 = 0; jc0 < TN; jc0 += JC) {
+      v8i_t g[JC][TM];
+      // Deliberately not unrolled: unrolling hoists the next BK tile's
+      // issue() staging across __syncthreads and re-spills wide arms.
+      for (int h = 0; h < UNR; h++) {
+        const int k0 = kg + h * BK;
+        load_tile(k0);
+        __syncthreads();
+#pragma clang loop unroll(disable)
+        for (int u = 0; u < BK / 16; u++) {
+          v2i_t af[TM];
 #pragma unroll
-        for (int j = 0; j < TN; j++) {
-          const unsigned idx =
-              (unsigned)(((n0 / 16 + wn * TN + j) * nsz + (k0 / GRP)) * 16 + (lane & 15));
-          if constexpr (Bits == 4) scv[j] = Ws[idx];
-          else                     scv[j] = (unsigned)((const unsigned short*)Ws)[idx];
-        }
-      }
-#pragma unroll
-      for (int u = 0; u < BK / 16; u++) {
-        v2i_t af[TM];
-#pragma unroll
-        for (int i = 0; i < TM; i++) {
-          const int row = (wm * TM + i) * 16 + (lane & 15);
-          const unsigned* pa = lds_a[buf] + ASW(row, u * 4 + 2 * (lane >> 4));
-          af[i][0] = (int)pa[0];
-          af[i][1] = (int)pa[1];
-        }
-#pragma unroll
-        for (int j = 0; j < TN; j++) {
-          v2i_t bf;
-          if constexpr (Bits == 4) {
-            const u4v_t wv = *(const u4v_t*)(lds_w[buf] + (size_t)(wn * TN + j) * 128 + lane * 4);
-            bf = tdequant4(wv[u]);
-          } else {
-            bf = *(const v2i_t*)(lds_w[buf] + (size_t)(wn * TN + j) * (BK * 4) +
-                                 lane * (BK / 8) + u * 2);
+          for (int i = 0; i < TM; i++) {
+            const int row = (wm * TM + i) * 16 + (lane & 15);
+            const unsigned* pa = lds_a[0] + ASW(row, u * 4 + 2 * (lane >> 4));
+            af[i][0] = (int)pa[0];
+            af[i][1] = (int)pa[1];
           }
 #pragma unroll
-          for (int i = 0; i < TM; i++)
-            g[j][i] = (first_half && u == 0)
-                          ? tmmai<!ASYM>(af[i], bf, (v8i_t)(BIAS ? 0x4B400000 : 0))
-                          : tmmai<!ASYM>(af[i], bf, g[j][i]);
-        }
-      }
-
-      if ((k0 + BK) % GRP == 0) {
-        float sc[TN];
-#pragma unroll
-        for (int j = 0; j < TN; j++)
-          sc[j] = __half2float(__ushort_as_half((unsigned short)(scv[j] & 0xFFFFu)));
-        if constexpr (BIAS) {
-#pragma unroll
-          for (int j = 0; j < TN; j++) csum[j] += sc[j];
-        }
-        float z16[TN];
-        if constexpr (ASYM) {
-#pragma unroll
-          for (int j = 0; j < TN; j++) {
-            const float nz = __half2float(__ushort_as_half((unsigned short)(scv[j] >> 16)));
-            z16[j] = 16.f * (-nz - 1024.f);
-          }
-        }
-        const int Mpad = ((M + 15) / 16) * 16;
-#pragma unroll
-        for (int i = 0; i < TM; i++) {
-          float as[8];
-          if constexpr (ASYM) {
-            int rb = m0 + (wm * TM + i) * 16 + 8 * (lane >> 4);
-            rb = rb < Mpad - 8 ? rb : Mpad - 8;
-            const v4f_t* pv = (const v4f_t*)(Asum + (size_t)(k0 / GRP) * Mpad + rb);
-            const v4f_t v0 = pv[0], v1 = pv[1];
-#pragma unroll
-            for (int e = 0; e < 4; e++) { as[e] = v0[e]; as[e + 4] = v1[e]; }
-          }
-#pragma unroll
-          for (int j = 0; j < TN; j++)
-#pragma unroll
-            for (int e = 0; e < 8; e++) {
-              float v = BIAS ? __uint_as_float((unsigned)g[j][i][e]) : (float)g[j][i][e];
-              if constexpr (ASYM) v = fmaf(-z16[j], as[e], v);
-              acc[j][i][e] = fmaf(v, sc[j], acc[j][i][e]);
+          for (int jj = 0; jj < JC; jj++) {
+            const int j = jc0 + jj;
+            if (j >= TN) continue;
+            v2i_t bf;
+            if constexpr (Bits == 4) {
+              const u4v_t wv = *(const u4v_t*)(lds_w[0] + (size_t)(wn * TN + j) * 128 + lane * 4);
+              bf = tdequant4(wv[u]);
+            } else {
+              bf = *(const v2i_t*)(lds_w[0] + (size_t)(wn * TN + j) * (BK * 4) +
+                                   lane * (BK / 8) + u * 2);
             }
+#pragma unroll
+            for (int i = 0; i < TM; i++)
+              g[jj][i] = (h == 0 && u == 0)
+                             ? tmmai<!ASYM>(af[i], bf, (v8i_t)(BIAS ? 0x4B400000 : 0))
+                             : tmmai<!ASYM>(af[i], bf, g[jj][i]);
+          }
+        }
+        __syncthreads();
+      }
+      float sc[JC];
+      float z16[JC];
+#pragma unroll
+      for (int jj = 0; jj < JC; jj++) {
+        const int j = jc0 + jj;
+        if (j >= TN) continue;
+        sc[jj] = __half2float(__ushort_as_half((unsigned short)(scv[j] & 0xFFFFu)));
+        if constexpr (BIAS) csum[j] += sc[jj];
+        if constexpr (ASYM) {
+          const float nz = __half2float(__ushort_as_half((unsigned short)(scv[j] >> 16)));
+          z16[jj] = 16.f * (-nz - 1024.f);
         }
       }
-      if (k0 + BK < K) commit(buf ^ 1);
-      __syncthreads();
+      const int Mpad = ((M + 15) / 16) * 16;
+#pragma unroll
+      for (int i = 0; i < TM; i++) {
+        float as[8];
+        if constexpr (ASYM) {
+          int rb = m0 + (wm * TM + i) * 16 + 8 * (lane >> 4);
+          rb = rb < Mpad - 8 ? rb : Mpad - 8;
+          const v4f_t* pv = (const v4f_t*)(Asum + (size_t)(kg / GRP) * Mpad + rb);
+          const v4f_t v0 = pv[0], v1 = pv[1];
+#pragma unroll
+          for (int e = 0; e < 4; e++) { as[e] = v0[e]; as[e + 4] = v1[e]; }
+        }
+#pragma unroll
+        for (int jj = 0; jj < JC; jj++) {
+          const int j = jc0 + jj;
+          if (j >= TN) continue;
+#pragma unroll
+          for (int e = 0; e < 8; e++) {
+            float v = BIAS ? __uint_as_float((unsigned)g[jj][i][e]) : (float)g[jj][i][e];
+            if constexpr (ASYM) v = fmaf(-z16[jj], as[e], v);
+            acc[j][i][e] = fmaf(v, sc[jj], acc[j][i][e]);
+          }
+        }
+      }
     }
   }
 #undef ASW
@@ -250,20 +220,27 @@ __global__ __launch_bounds__(WM * WN * 32, 8) void r4d_gemm_wa8_tiled_kernel(
   }
 
 #pragma unroll
-  for (int j = 0; j < TN; j++)
+  for (int i = 0; i < TM; i++) {
+    // Hoist the 8 Ascale rows for this i once (reloaded per j below otherwise).
+    const int mbase = m0 + (wm * TM + i) * 16 + 8 * (lane >> 4);
+    float as8[8];
 #pragma unroll
-    for (int i = 0; i < TM; i++)
+    for (int e = 0; e < 8; e++) as8[e] = (mbase + e < M) ? Ascale[mbase + e] : 0.f;
+#pragma unroll
+    for (int j = 0; j < TN; j++) {
+      const int n = n0 + (wn * TN + j) * 16 + (lane & 15);
 #pragma unroll
       for (int e = 0; e < 8; e++) {
-        const int n = n0 + (wn * TN + j) * 16 + (lane & 15);
-        const int m = m0 + (wm * TM + i) * 16 + 8 * (lane >> 4) + e;
+        const int m = mbase + e;
         if (n < N && m < M) {
           if constexpr (Bits == 4)
-            C[(size_t)m * N + n] = (__hip_bfloat16)(acc[j][i][e] * Ascale[m] * 0.0625f);
+            C[(size_t)m * N + n] = (__hip_bfloat16)(acc[j][i][e] * as8[e] * 0.0625f);
           else
-            C[(size_t)m * N + n] = (__hip_bfloat16)(acc[j][i][e] * Ascale[m]);
+            C[(size_t)m * N + n] = (__hip_bfloat16)(acc[j][i][e] * as8[e]);
         }
       }
+    }
+  }
 }
 
 template <int Bits, int WM, int WN, int TM, int TN, int ASYM, int UNR>
