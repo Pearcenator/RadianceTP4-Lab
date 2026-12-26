@@ -185,13 +185,18 @@ int Engine::step_state_init() {
         depth_cfg_.lag  = cfg_.draft_depth_lag;
         depth_cfg_.stat = cfg_.draft_depth_stat;
         depth_cfg_.stop = cfg_.draft_depth_stop;
+        /* Default on: the EMA cut reads only the previous completed step's confidence cut
+         * (updated in finish_block_drafter, after couple_readback_ has landed behind the
+         * step_end_ wait), so issue_ahead never blocks on rad_event_sync(depth_ev_[0]).
+         * RADIANCE_DS41_DEPTH_NOSYNC=0 restores the strict sync law path. */
         depth_nosync_ = [] {
             const char* v = std::getenv("RADIANCE_DS41_DEPTH_NOSYNC");
-            return v && *v && std::strcmp(v, "0") != 0;
+            return !(v && *v && std::strcmp(v, "0") == 0);
         }();
         if (depth_nosync_)
             RAD_INFO("--draft-depth adaptive (nosync): lock-free EMA block cut enabled "
-                     "(RADIANCE_DS41_DEPTH_NOSYNC=1; zero host event sync before issue_ahead)");
+                     "(default; RADIANCE_DS41_DEPTH_NOSYNC=0 restores the strict sync law; "
+                     "zero host event sync before issue_ahead)");
         depth_cfg_.lawless = std::min(3, depth_cfg_.max);
         /* --draft-depth-lawless N (1 .. RAD_MTP_COUPLE_MAX_ROUNDS): a coupled block drafter's row
          * with no law (such as every greedy row) verifies N of its drafts via
@@ -379,9 +384,12 @@ int Engine::conf_logits(int i, const StepSlot& S, int steps, float* z) const {
 int Engine::conf_decide() {
     if (!conf_on_ || !conf_pending_) return RAD_OK;
     conf_pending_ = false;
+    /* Default on: when the query pass is still in flight the fallback below clears
+     * conf_got_ so stale logits are never passed to conf_resolve, and issue_ahead overlaps
+     * immediately. RADIANCE_DRAFT_CONF_NOSYNC=0 restores the spin-then-sync law. */
     static const bool conf_nosync = [] {
         const char* e = std::getenv("RADIANCE_DRAFT_CONF_NOSYNC");
-        return e && e[0] && e[0] != '0';
+        return !(e && e[0] && e[0] == '0');
     }();
     if (conf_nosync) {
         const int q = rad_event_query(conf_ev_);
@@ -900,7 +908,7 @@ int Engine::issue_serial_drafter(int step, StepOut& so) {
      * sampler chain, barrier release and issue. They cost the step nothing until their sum exceeds
      * the previous pass's device time. */
     static const bool stg = std::getenv("RADIANCE_DEBUG_STAGE") != nullptr;
-    static double a_batch = 0, a_samp = 0, a_rel = 0, a_iss = 0;
+    static double a_batch = 0, a_samp = 0, a_rel = 0;
     static long   n_pass = 0;
 
     /* --draft-depth adaptive: every row starts a chain; a greedy row (no draw) has no law. */
@@ -989,16 +997,8 @@ int Engine::issue_serial_drafter(int step, StepOut& so) {
         }
 
         const auto tC = std::chrono::steady_clock::now();
-        issue_what_.store(kIssueAll, std::memory_order_release);
-        step_batch_.store(db, std::memory_order_release);
-        /* Timed separately: the first crossing releases the parked ranks (the wake), the second
-         * waits for them to finish issuing (the issue). */
-        barrier_->arrive_and_wait();
-        const auto tC2 = std::chrono::steady_clock::now();
-        barrier_->arrive_and_wait();
+        const int st = release_draft_pass(db);
         const auto tD = std::chrono::steady_clock::now();
-
-        int st = step_status_.load(std::memory_order_acquire);
         if (st < 0) {
             RAD_ERR("drafter '%s': pass %d of step %d failed: %s -- the engine cannot continue",
                     drafter_.name, rd, step, rad_strerror(st));
@@ -1008,12 +1008,11 @@ int Engine::issue_serial_drafter(int step, StepOut& so) {
             using us = std::chrono::duration<double, std::micro>;
             a_batch += us(tB - tA).count();
             a_samp  += us(tC - tB).count();
-            a_rel   += us(tC2 - tC).count();
-            a_iss   += us(tD - tC2).count();
+            a_rel   += us(tD - tC).count();   /* release + join (both crossings) */
             if (++n_pass % 400 == 0)
-                RAD_INFO("draft: %ld passes; batch %.1f, sampler %.1f, release %.1f, issue %.1f us "
+                RAD_INFO("draft: %ld passes; batch %.1f, sampler %.1f, release+join %.1f us "
                          "a pass", n_pass, a_batch / (double)n_pass, a_samp / (double)n_pass,
-                         a_rel / (double)n_pass, a_iss / (double)n_pass);
+                         a_rel / (double)n_pass);
         }
         /* Probe after each pass, as block_pass does: the step loop's dump sees only the last. */
         {
@@ -1308,6 +1307,17 @@ int Engine::stage_couple_draws(const Row* rows, int n) {
  * serial driver's are (sched/advance.h), so the next step can be issued ahead of the commit.
  */
 
+int Engine::release_draft_pass(const RadBatch* db) {
+    issue_what_.store(kIssueAll, std::memory_order_release);
+    step_batch_.store(db, std::memory_order_release);
+    /* First crossing releases the parked ranks; second waits for them to finish issuing.
+     * rank_loop serves exactly one batch per pair, reading batch_for() (out_last_ only),
+     * so this pair cannot be collapsed or batched without a scheduler-side pass queue. */
+    barrier_->arrive_and_wait();
+    barrier_->arrive_and_wait();
+    return step_status_.load(std::memory_order_acquire);
+}
+
 /* One drafter pass through the barrier. Neither pass samples (no logits in the context pass; the
  * query pass has its own selector), so the sampler chain is zero rows. */
 int Engine::block_pass(const RadBatch* db, const char* what, int step) {
@@ -1318,11 +1328,7 @@ int Engine::block_pass(const RadBatch* db, const char* what, int step) {
             return s;
         }
     }
-    issue_what_.store(kIssueAll, std::memory_order_release);
-    step_batch_.store(db, std::memory_order_release);
-    barrier_->arrive_and_wait();
-    barrier_->arrive_and_wait();
-    const int s = step_status_.load(std::memory_order_acquire);
+    const int s = release_draft_pass(db);
     if (s < 0)
         RAD_ERR("drafter '%s': %s pass of step %d failed: %s -- the engine cannot continue",
                 drafter_.name, what, step, rad_strerror(s));
@@ -1369,11 +1375,15 @@ int Engine::issue_block_drafter(int step, StepOut& so) {
     if (!block_drafting()) return RAD_OK;
 
     RAD_TRY(advance_all(ADV_ACCEPT, 0, false));
+    /* The sampled ids first, ahead of tree_compact and either pass: collect_issue(fence=true)
+     * only enqueues the pinned copy and records tok_end_ on rank 0's stream (no host wait),
+     * so it overlaps all host batch-building below and is stream-ordered ahead of any pass
+     * that could overwrite the ids. tree_compact reads step_slots/pools, not tok_buf, so it
+     * has no dependency on the copy; it stays ahead of any pass reading compacted KV. */
+    RAD_TRY(collect_issue(so, /*fence=*/true));
     /* A tree's accepted path into place in the trunk's cache, against the same build (the step
      * just accepted), before any later pass reads it. */
     if (tree_) RAD_TRY(tree_compact(-1));
-    /* The sampled ids before either pass, as the serial driver reads them. */
-    RAD_TRY(collect_issue(so, /*fence=*/true));
 
     /* The short block too (block_shape): its query pass is a shorter batch the card positions
      * the same way, its proposals the front of each row at the drafter's pitch (ADV_BTAKE), and
@@ -1538,7 +1548,7 @@ int Engine::issue_block_drafter(int step, StepOut& so) {
             for (int i = 0; i < n; ++i) depth_of_[(size_t)i] = k_greedy;
             return RAD_OK;
         }
-        /* Lock-free EMA mode (RADIANCE_DS41_DEPTH_NOSYNC=1): use each sequence's previous
+        /* Lock-free EMA mode (default; RADIANCE_DS41_DEPTH_NOSYNC=0 restores sync law): use each sequence's previous
          * completed step's confidence cut so issue_ahead never stalls on rad_event_sync(). */
         if (depth_nosync_) {
             for (int i = 0; i < n; ++i) {
@@ -1680,7 +1690,7 @@ int Engine::finish_block_drafter(const StepOut& so) {
         const int rc = sched_.set_draft(seq, d, k_use, tree_ ? S.par : nullptr);
         if (mtp_couple_)
             RAD_TRY(bind_couple(seq, i, k_use, rc == RAD_OK, block_row_[(size_t)i].card));
-        /* Lock-free EMA update (RADIANCE_DS41_DEPTH_NOSYNC=1): couple_readback_ has already
+        /* Lock-free EMA update (default; =0 restores sync law): couple_readback_ has already
          * landed with slots_host_ (zero extra sync), so update the sequence's adaptive cut for
          * the next step AFTER set_draft/bind_couple consumed this step's depth_of_[i]. */
         if (depth_nosync_ && depth_cfg_.on && mtp_couple_ && !tree_) {
