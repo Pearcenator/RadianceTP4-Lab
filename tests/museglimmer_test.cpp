@@ -1843,12 +1843,13 @@ TEST(museglimmer_ct_serves_an_iq8r_trunk) {
                 const int fused = world == 2 ? 15 : 0;
                 CHECK_EQ(count_issued(is, "ar_rmsnorm_post_had_quant_i8g"), fused);
                 CHECK_EQ(count_issued(is, "rmsnorm_had_quant_i8g"), 16 - fused);
-                CHECK_EQ(count_issued(is, "gated_had_quant_i8g"), pass == 0 ? 0 : 8);
-                CHECK_EQ(count_issued(is, "gemm_nt_q_gated"), pass == 0 ? 8 : 0);
+                /* T=200 chunks at 64 rows: 4 chunks/layer, same fused counts x4. */
+                CHECK_EQ(count_issued(is, "gated_had_quant_i8g"), 0);
+                CHECK_EQ(count_issued(is, "gemm_nt_q_gated"), pass == 0 ? 8 : 32);
                 CHECK_EQ(count_issued(is, "gate_had_quant_i8g"), 8);
                 CHECK_EQ(count_issued(is, "had_quant_act_i8g"), 0);
-                CHECK_EQ(count_issued(is, "gemm_nt_q"), pass == 0 ? 16 : 56);
-                CHECK_EQ(count_issued(is, "gemm_nt_q_multi"), pass == 0 ? 8 : 0);
+                CHECK_EQ(count_issued(is, "gemm_nt_q"), 16);
+                CHECK_EQ(count_issued(is, "gemm_nt_q_multi"), pass == 0 ? 8 : 32);
                 CHECK_EQ(count_issued(is, "all_reduce"), world > 1 ? 1 + 16 - fused : 0);
             }
         }
@@ -2140,9 +2141,10 @@ TEST(museglimmer_ct_serves_an_iq8r_trunk_with_bf16_linears) {
                 CHECK_PASSES(b, v);
                 CHECK_LINT(b, v[0].get());
                 const std::vector<std::string> is = issued_ops(b, *v[0]);
-                CHECK_EQ(count_issued(is, "gemm_nt_q"), (fused && pass == 0) ? 19 : 46);
-                CHECK_EQ(count_issued(is, "gemm_nt_q_gated"), (fused && pass == 0) ? 7 : 0);
-                CHECK_EQ(count_issued(is, "gemm_nt_q_multi"), (fused && pass == 0) ? 5 : 0);
+                /* T=200 chunks at 64 rows (4/layer) on the fused path too. */
+                CHECK_EQ(count_issued(is, "gemm_nt_q"), fused ? 19 : 46);
+                CHECK_EQ(count_issued(is, "gemm_nt_q_gated"), fused ? (pass == 0 ? 7 : 28) : 0);
+                CHECK_EQ(count_issued(is, "gemm_nt_q_multi"), fused ? (pass == 0 ? 5 : 20) : 0);
                 CHECK_EQ(count_issued(is, "gemm_nt"), 10);
                 CHECK_EQ(count_issued(is, "silu_mul"), fused ? 1 : 8);
                 CHECK_EQ(count_issued(is, "gate_had_quant_i8g"), 7);
@@ -2679,6 +2681,88 @@ TEST(museglimmer_dflash2_multi_chunks_above_64_rows) {
         }
         CHECK_EQ(chunk, 2 * L);
     }
+}
+
+/* Trunk T>64: gemm_nt_q_multi and gemm_nt_q_gated cap M at 64, so c8-c16 verify
+ * (T=65/128/256) chunks both in <=64-row brow_slice issues instead of falling back
+ * to 4 separate QKV GEMMs / rgu+gq_ffn. Chunks tile [0,T) exactly, in order, with
+ * pitches h.q8=256, h.s8=1, q/gate=512, k/v=32, ffn.q8=512, ffn.s8=2 (world 1). */
+TEST(museglimmer_ct_chunks_qgkv_multi_and_gu_gated_above_64_rows) {
+    RadBuilder b;
+    b.encs = muse_iq8r_encs();
+    RadBuildCtx ctx = muse_ctx(0, 1);
+    REQUIRE_EQ(museglimmer_ct::declare(&b, muse_meta_iq8r().meta(), &ctx), RAD_OK);
+    const museglimmer_ct::Model& m = museglimmer_ct::g_model[rad_build_slot(&ctx)];
+    CHECK(m.iq8r);
+    const int64_t L = (int64_t)m.layers.size();
+    CHECK_EQ(L, 8);
+    for (int64_t T : { 65LL, 128LL, 256LL }) {
+        const int64_t chunks = (T + 63) / 64;
+        auto k = kit(b, {}, { (int)T });
+        auto v = run_passes(b, museglimmer_ct::step, { k.get() }, 0, 1);
+        CHECK_PASSES(b, v);
+        CHECK_LINT(b, v[0].get());
+        const auto is = issued_ops(b, *v[0]);
+        CHECK_EQ(count_issued(is, "gemm_nt_q_multi"), L * chunks);
+        CHECK_EQ(count_issued(is, "gemm_nt_q_gated"), L * chunks);
+        int mi = 0, gi = 0;
+        for (const auto& i : v[0]->issues) {
+            const RecOp* o = b.op_of(i.op);
+            if (!o) continue;
+            const int64_t pos = (o->op == "gemm_nt_q_multi" ? mi : gi) % chunks;
+            const int64_t want_n = std::min<int64_t>(64, T - pos * 64);
+            if (o->op == "gemm_nt_q_multi") {
+                CHECK(i.n <= 64 && i.n == want_n);
+                CHECK_EQ(i.opd[0].offset, pos * 64 * 256);   /* h.q8 pitch 256 */
+                CHECK_EQ(i.opd[0].rows, want_n);
+                CHECK_EQ(i.opd[1].offset, pos * 64 * 1);     /* h.s8 pitch 256/256 */
+                CHECK_EQ(i.opd[16].offset, pos * 64 * 512);  /* b_q pitch q_dim */
+                CHECK_EQ(i.opd[17].offset, pos * 64 * 512);  /* b_gate */
+                CHECK_EQ(i.opd[18].offset, pos * 64 * 32);   /* b_k pitch kv_dim */
+                CHECK_EQ(i.opd[19].offset, pos * 64 * 32);   /* b_v */
+                ++mi;
+            } else if (o->op == "gemm_nt_q_gated") {
+                CHECK(i.n <= 64 && i.n == want_n);
+                CHECK_EQ(i.opd[0].offset, pos * 64 * 256);
+                CHECK_EQ(i.opd[1].offset, pos * 64 * 1);
+                CHECK_EQ(i.opd[4].offset, pos * 64 * 512);   /* ffn.q8 pitch n_ff */
+                CHECK_EQ(i.opd[5].offset, pos * 64 * 2);     /* ffn.s8 pitch n_ff/256 */
+                ++gi;
+            }
+        }
+        CHECK_EQ(mi, L * chunks);
+        CHECK_EQ(gi, L * chunks);
+        /* Launch savings vs the unfused fallback: multi saves 3/layer, gated saves 1. */
+        CHECK_EQ(count_issued(is, "gemm_nt_q"), 16);  /* o_proj + down only */
+    }
+}
+
+/* RADIANCE_GLIMMER_SP_LO: cached env override, default sp_lo=4 unchanged. */
+TEST(museglimmer_ct_sp_lo_env_override) {
+    auto declare_world4 = [&]() -> int64_t {
+        MetaKV mk = muse_meta_iq8r();
+        RadModelMeta mm = *mk.meta();
+        mm.n_head = 128; mm.n_head_kv = 8; mm.n_ff = 19968;
+        mk = MetaKV(mm);
+        set_layer_sched(mk);
+        RadBuilder b;
+        b.encs = muse_iq8r_encs();
+        RadBuildCtx ctx = muse_ctx(0, 4);
+        if (museglimmer_ct::declare(&b, mk.meta(), &ctx) != RAD_OK) return -1;
+        return museglimmer_ct::g_model[rad_build_slot(&ctx)].layers.front().j_am.sp_lo;
+    };
+    ::unsetenv("RADIANCE_GLIMMER_SP_LO");
+    CHECK_EQ(declare_world4(), 4);
+    ::setenv("RADIANCE_GLIMMER_SP_LO", "17", 1);
+    CHECK_EQ(declare_world4(), 17);
+    ::setenv("RADIANCE_GLIMMER_SP_LO", "32", 1);
+    CHECK_EQ(declare_world4(), 32);
+    ::setenv("RADIANCE_GLIMMER_SP_LO", "0", 1);   /* out of range: default */
+    CHECK_EQ(declare_world4(), 4);
+    ::setenv("RADIANCE_GLIMMER_SP_LO", "bogus", 1);
+    CHECK_EQ(declare_world4(), 4);
+    ::unsetenv("RADIANCE_GLIMMER_SP_LO");
+    CHECK_EQ(declare_world4(), 4);
 }
 
 RAD_TEST_MAIN()
