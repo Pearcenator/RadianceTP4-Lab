@@ -167,10 +167,8 @@ __device__ __forceinline__ void dot_run(const Ctx& c, uint32_t rt, uint32_t kph,
                         d1[m] = __builtin_amdgcn_sudot4(false, (int)h, true, (int)xs1[m][e], d1[m], false);
                 }
 #pragma unroll
-                for (uint32_t m = 0; m < NR; ++m) {
-                    const float p = __builtin_fmaf(__int_as_float(d1[m]), s1[m], 0.0f);
-                    acc1[m][15u - q] = __builtin_fmaf(-kRbBiasF, s1[m], p);
-                }
+                for (uint32_t m = 0; m < NR; ++m)
+                    acc1[m][15u - q] = (__int_as_float(d1[m]) - kRbBiasF) * s1[m];
             }
 #pragma unroll
             for (uint32_t m = 0; m < NR; ++m) v[m] = red16(acc1[m], lane);
@@ -179,14 +177,11 @@ __device__ __forceinline__ void dot_run(const Ctx& c, uint32_t rt, uint32_t kph,
             return;
         }
     }
-    float acc[NR][16], fsum[NR];
+    float acc[NR][16];
 #pragma unroll
-    for (uint32_t m = 0; m < NR; ++m) {
-        fsum[m] = 0.0f;
+    for (uint32_t m = 0; m < NR; ++m)
 #pragma unroll
         for (uint32_t q = 0; q < 16; ++q) acc[m][q] = 0.0f;
-    }
-    uint32_t nflush = 0;
     typename D::Raw cur = D::fetch(c, rt, kph, lane, kph < c.nkb), nxt;
     uint32_t xc[NR], xn[NR];
     float xsc[NR], xsn[NR];
@@ -214,7 +209,6 @@ __device__ __forceinline__ void dot_run(const Ctx& c, uint32_t rt, uint32_t kph,
             for (uint32_t e = 0; e < 4; ++e)
                 xs[m][e] = __builtin_amdgcn_perm(0u, xc[m], e * 0x01010101u);
             s[m] = fb * xsc[m];
-            fsum[m] += s[m];
             b0[m] = kRbBias -
                     __builtin_amdgcn_sudot4(true, (int)xc[m], false, 0x7E7E7E7E, 0, false);
         }
@@ -233,20 +227,12 @@ __device__ __forceinline__ void dot_run(const Ctx& c, uint32_t rt, uint32_t kph,
                 for (uint32_t m = 0; m < NR; ++m)
                     d[m] = __builtin_amdgcn_sudot4(false, (int)h, true, (int)xs[m][e], d[m], false);
             }
-            /* the stream's position q is tile row 15 - q */
-#pragma unroll
-            for (uint32_t m = 0; m < NR; ++m)
-                acc[m][15u - q] = __builtin_fmaf(__int_as_float(d[m]), s[m], acc[m][15u - q]);
-        }
-        if (++nflush == kRbFlush) {
+            /* the stream's position q is tile row 15 - q; subtract bias before scaling */
 #pragma unroll
             for (uint32_t m = 0; m < NR; ++m) {
-#pragma unroll
-                for (uint32_t q = 0; q < 16; ++q)
-                    acc[m][q] = __builtin_fmaf(-kRbBiasF, fsum[m], acc[m][q]);
-                fsum[m] = 0.0f;
+                const float r = __int_as_float(d[m]) - kRbBiasF;
+                acc[m][15u - q] = __builtin_fmaf(r, s[m], acc[m][15u - q]);
             }
-            nflush = 0;
         }
         cur = nxt;
 #pragma unroll
@@ -256,11 +242,7 @@ __device__ __forceinline__ void dot_run(const Ctx& c, uint32_t rt, uint32_t kph,
         }
     }
 #pragma unroll
-    for (uint32_t m = 0; m < NR; ++m) {
-#pragma unroll
-        for (uint32_t q = 0; q < 16; ++q) acc[m][q] = __builtin_fmaf(-kRbBiasF, fsum[m], acc[m][q]);
-        v[m] = red16(acc[m], lane);
-    }
+    for (uint32_t m = 0; m < NR; ++m) v[m] = red16(acc[m], lane);
 #pragma unroll
     for (uint32_t m = NR; m < kDotRows; ++m) v[m] = 0.0f;
 }
