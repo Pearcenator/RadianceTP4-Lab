@@ -1136,11 +1136,12 @@ private:
     RadMtpCoupleState* depth_rb_ = nullptr;             /* pinned [rounds, couple_rows_] */
     std::vector<DraftDepthRow> depth_row_;
     std::vector<int32_t>       depth_of_;
-    /* RADIANCE_DS41_DEPTH_NOSYNC=1: lock-free adaptive block cut on coupled block drafters.
-     * Uses each sequence's EMA of the prior completed step's confidence cut (updated in
-     * finish_block_drafter after couple_readback_ has already landed) so issue_ahead never blocks
-     * on rad_event_sync(depth_ev_[0]). */
-    bool                       depth_nosync_ = false;
+    /* Lock-free adaptive block cut on coupled block drafters (default on;
+     * RADIANCE_DS41_DEPTH_NOSYNC=0 restores the strict sync law). Uses each sequence's EMA of
+     * the prior completed step's confidence cut (updated in finish_block_drafter after
+     * couple_readback_ has already landed) so issue_ahead never blocks on
+     * rad_event_sync(depth_ev_[0]). */
+    bool                       depth_nosync_ = true;
     std::unordered_map<uint64_t, double> depth_ema_;
     /* --draft-depth-lawless N on a coupled block drafter: issue_block_drafter cuts each row's
      * verify with draft_depth_block_cut (a row with no law verifies N drafts). 0: off, verify all
@@ -1204,6 +1205,12 @@ private:
      * rows carried a bound state, the kernel and its domain. Read from the sampler's build
      * snapshot after collect_step's wait, so it reports a finished verify, not an enqueue. */
     void couple_verify_evidence(int step);
+    /* Release one drafter pass to the rank threads and join them: publish the batch, then the
+     * two barrier crossings rank_loop serves (release, then join). The batch must be the
+     * scheduler's latest build when published -- rank_loop reads batch_for(), which serves only
+     * out_last_ -- so passes cannot be prebuilt or batched behind one crossing without a
+     * scheduler-side queue. Returns step_status_ after the join (negative on rank failure). */
+    int  release_draft_pass(const RadBatch* db);
 
     /* Step-time attribution, Debug only (see the barrier in step_loop): time per scheduler phase.
      * The nine phases sum to the whole step, including the readback, commit and drafter after the
