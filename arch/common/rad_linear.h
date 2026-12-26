@@ -478,12 +478,17 @@ struct NormQuant {
     /* The ops write had_quant_act_i8g's rotated int8 codes into the int8 pair (ActQ::q8_rot). */
     bool       hi8 = false;
     bool       plain = false; /* a consumer keeps BF16 or quantizes its own rows */
+    /* Whether the BF16 shadow plane `a.x` is written. Rotated-IQ8R consumers read only the
+     * int8 pair, so a caller whose consumers are all pair-fed (and whose calibration taps do
+     * not read the shadow) passes want_x=false and the kernel's bf16 store is skipped. */
+    bool       want_x = true;
     Geom       gm{};
     /* The row width, for turning a row slice into element offsets. */
     int64_t    n = 0;
 
     int  declare(RadBuilder* b, const Geom& g, rad_weight gain, rad_buf x, const ActQ& act,
-                 int64_t n, rad_buf residual = 0, int64_t max_rows = 0, int fuse_ar = kArNone);
+                 int64_t n, rad_buf residual = 0, int64_t max_rows = 0, int fuse_ar = kArNone,
+                 bool want_x = true);
     void step(RadCtx* c, int64_t T, int64_t r0 = 0, int64_t rows = 0) const;
     /* The op this step runs: the fused form for the step's wire if declared, else the plain op. */
     rad_op pick(int64_t T) const {
@@ -495,12 +500,13 @@ struct NormQuant {
     bool takes_ar(int64_t T) const { return pick(T) != op; }
     /* The plain op whatever the wire, for a caller that issued the preceding all-reduce itself
      * (qwen35_fp8's pipelined prefill, which runs it narrow beside compute). */
-    void step_plain(RadCtx* c, int64_t T, int64_t r0 = 0, int64_t rows = 0) const;
+    void step_plain(RadCtx* c, int64_t T, int64_t r0 = 0, int64_t rows = 0,
+                    bool want_x = true) const;
 };
 
 inline int NormQuant::declare(RadBuilder* b, const Geom& g, rad_weight gain, rad_buf x,
                                  const ActQ& act, int64_t n, rad_buf residual,
-                                 int64_t max_rows, int fuse_ar) {
+                                 int64_t max_rows, int fuse_ar, bool want_x_) {
     a = act;
     w = gain;
     src = x;
@@ -508,6 +514,9 @@ inline int NormQuant::declare(RadBuilder* b, const Geom& g, rad_weight gain, rad
     gm = g;
     this->n = n;                    /* the parameter shadows the member; the member is the pitch */
     plain = !a.cq() && !a.cs();
+    /* A plain norm's BF16 plane is its only output; want_x only drops the shadow on the
+     * quantised path, where the int8 pair is the product. */
+    want_x = plain || want_x_;
     op_add = op_arn = op_arn6 = 0;
     if (plain) {
         if (!src || !a.x || !w || n <= 0 || (!res && fuse_ar != kArNone))
@@ -552,7 +561,7 @@ inline int NormQuant::declare(RadBuilder* b, const Geom& g, rad_weight gain, rad
      * pair; the model checked they are declared before feeding. Otherwise E4M3, as always. */
     hi8 = a.q8_fed && a.q8_rot;
     const rad_buf cq = hi8 ? a.q8 : a.q, cs = hi8 ? a.s8 : a.s;
-    if (!src || !a.x || !cq || !cs || !w || n <= 0) return RAD_E_INVAL;
+    if (!src || (want_x && !a.x) || !cq || !cs || !w || n <= 0) return RAD_E_INVAL;
     op = RAD_OP(b, hi8 ? "rmsnorm_had_quant_i8g" : "rmsnorm_quant_fp8",
                 RAD_PARAMS(RAD_RANGE("M", 1, max_rows > 0 ? max_rows : g.max_tok),
                            RAD_INT("n", n), RAD_F64("eps", g.eps),
@@ -564,9 +573,9 @@ inline int NormQuant::declare(RadBuilder* b, const Geom& g, rad_weight gain, rad
      * lifetime-extended. `residual` is INOUT, so it is in both sets; otherwise the planner could
      * reorder a reader around it. */
     rad_buf rd[2] = { src, res };
-    rad_buf wr[4] = { cq, cs, a.x, res };
+    rad_buf wr[4] = { cq, cs, want_x ? a.x : res, res };
     rad_op_reads (b, op, rd, res ? 2 : 1);
-    rad_op_writes(b, op, wr, res ? 4 : 3);
+    rad_op_writes(b, op, wr, want_x ? (res ? 4 : 3) : (res ? 3 : 2));
 
     /* The fused form also writes the reduced message into `src`. With a fold, `src` is `a.x`,
      * already in the write set; without one it is the residual stream, so it is added (as `res`'s
@@ -584,9 +593,9 @@ inline int NormQuant::declare(RadBuilder* b, const Geom& g, rad_weight gain, rad
                                    RAD_STR("dtype", g.dtype), RAD_F64("wadd", g.wadd)),
                         RAD_WEIGHTS(w));
         if (!op_arn) return RAD_E_INVAL;
-        rad_buf wr_ar[4] = { cq, cs, a.x, res ? res : src };
+        rad_buf wr_ar[4] = { cq, cs, want_x ? a.x : (res ? res : src), res ? res : src };
         rad_op_reads (b, op_arn, rd, res ? 2 : 1);
-        rad_op_writes(b, op_arn, wr_ar, 4);
+        rad_op_writes(b, op_arn, wr_ar, want_x ? 4 : 3);
 
         /* Only where the compressed wire is reachable and servable: a lossy payload accepted, and
          * the width tiled by the chunk (otherwise a fatal step-time shape refusal). */
@@ -608,7 +617,11 @@ inline int NormQuant::declare(RadBuilder* b, const Geom& g, rad_weight gain, rad
 }
 
 /* step() below with the plain op, whatever the wire. */
-inline void NormQuant::step_plain(RadCtx* c, int64_t T, int64_t r0, int64_t rows) const {
+inline void NormQuant::step_plain(RadCtx* c, int64_t T, int64_t r0, int64_t rows,
+                                     bool want_x) const {
+    /* The caller's want_x must not exceed what declare() recorded: a shadow a tap or a
+     * bf16 consumer reads stays written even if a step asks to drop it. */
+    want_x = want_x && this->want_x;
     if (rows <= 0) rows = T - r0;
     if (plain) {
         if (op_add)
@@ -623,7 +636,7 @@ inline void NormQuant::step_plain(RadCtx* c, int64_t T, int64_t r0, int64_t rows
                 res ? brow_slice(res, r0, rows, n) : RAD_NONE, RAD_W(w),
                 brow_slice(hi8 ? a.q8 : a.q, r0, rows, n),
                 brow_slice(hi8 ? a.s8 : a.s, r0, rows, n / (hi8 ? a.g8 : (int64_t)RAD_SCALE_GROUP)),
-                brow_slice(a.x, r0, rows, n));
+                want_x ? brow_slice(a.x, r0, rows, n) : RAD_NONE);
 }
 
 /* `r0`/`rows` select a row slice, defaulting to the whole step (`brow_slice` at offset 0 equals
@@ -650,7 +663,7 @@ inline void NormQuant::step(RadCtx* c, int64_t T, int64_t r0, int64_t rows) cons
                 res ? brow_slice(res, r0, rows, n) : RAD_NONE, RAD_W(w),
                 brow_slice(hi8 ? a.q8 : a.q, r0, rows, n),
                 brow_slice(hi8 ? a.s8 : a.s, r0, rows, n / (hi8 ? a.g8 : (int64_t)RAD_SCALE_GROUP)),
-                brow_slice(a.x, r0, rows, n));
+                want_x ? brow_slice(a.x, r0, rows, n) : RAD_NONE);
 }
 
 /* rmsnorm + QuantAct, fused into rmsnorm_had_quant_i8g when rotated i8 is declared. */

@@ -736,6 +736,20 @@ __global__ __launch_bounds__(512) void r4dchain_rmsnorm_quant_direct(R4D_RQD_PAR
     rmsnorm_quant_direct_body<WF32, RES, SUB>(R4D_RQD_ARGS);
     r4d_chain_done();
 }
+/* Wide rows (4096 < n <= 8192, e.g. n=6656): one block still owns one row with
+ * n/256 waves (<= 32, <= 1024 threads). The body folds the sum of squares over
+ * kR4dSumLanes' 256-lane partition exactly as at <= 4096 (only the first 8 waves
+ * fold d_ss; the rest emit from registers), so bits are unchanged. */
+template <bool WF32, bool RES, uint32_t SUB>
+__global__ __launch_bounds__(1024) void rmsnorm_quant_direct_wide_kernel(R4D_RQD_PARAMS) {
+    rmsnorm_quant_direct_body<WF32, RES, SUB>(R4D_RQD_ARGS);
+}
+template <bool WF32, bool RES, uint32_t SUB>
+__global__ __launch_bounds__(1024) void r4dchain_rmsnorm_quant_direct_wide(R4D_RQD_PARAMS) {
+    r4d_chain_wait_vec();
+    rmsnorm_quant_direct_body<WF32, RES, SUB>(R4D_RQD_ARGS);
+    r4d_chain_done();
+}
 #undef R4D_RQD_ARGS
 #undef R4D_RQD_PARAMS
 
@@ -5080,7 +5094,7 @@ static int rmsnorm_quant_launch(long x, long res, long w, long y, long q, long s
     if (!s_ld) s_ld = nkb;
 
     const bool ch = chain && hi8 && M <= 64;
-    const bool direct_ok = hi8 && (n >= 256) && (n <= 4096) && ((n % 256) == 0) &&
+    const bool direct_ok = hi8 && (n >= 256) && (n <= 8192) && ((n % 256) == 0) &&
         (((uintptr_t)x & 15u) == 0u) && ((x_ld & 7) == 0) &&
         (!res || ((((uintptr_t)res & 15u) == 0u) && ((r_ld & 7) == 0)));
     if (direct_ok) {
@@ -5095,7 +5109,9 @@ static int rmsnorm_quant_launch(long x, long res, long w, long y, long q, long s
                    wadd, (uint32_t)x_ld, (uint32_t)r_ld, (uint32_t)y_ld, (uint32_t)q_ld,        \
                    (uint32_t)s_ld)
 #define R4D_RQD_C(wf, rs, SUB)                                                                  \
-    do { if (ch) R4D_RQD_K((r4dchain_rmsnorm_quant_direct<wf, rs, SUB>));                       \
+    do { if (n > 4096) { if (ch) R4D_RQD_K((r4dchain_rmsnorm_quant_direct_wide<wf, rs, SUB>));   \
+         else R4D_RQD_K((rmsnorm_quant_direct_wide_kernel<wf, rs, SUB>)); }                      \
+         else if (ch) R4D_RQD_K((r4dchain_rmsnorm_quant_direct<wf, rs, SUB>));                   \
          else R4D_RQD_K((rmsnorm_quant_direct_kernel<wf, rs, SUB>)); } while (0)
 #define R4D_RQD(wf, rs)                                                                         \
     do { if (wide) R4D_RQD_C(wf, rs, 2u); else R4D_RQD_C(wf, rs, 1u); } while (0)
@@ -6091,7 +6107,9 @@ extern "C" int r4d_ar_rmsnorm_post_had_quant_i8g_4rank(
     // int8 q + f32 scale (+ residual when sp==2). Requires no bf16 output `y`.
     // For M=17..64, use thr=512 so 2 blocks/WGP fit within 40 KiB LDS.
     const int thr_sp = (M >= 17 && M <= 64 && thr == 1024) ? 512 : thr;
-    if (sp > 0 && !y && (thr_sp == 512 || thr_sp == 1024) && q_ld % 16 == 0 &&
+    /* THR=256 covers prefill windows of 256 rows (r4d_act_threads(256, n)); the
+     * split body is width-generic (lds[THR/kWave]) and kR4dSumLanes is untouched. */
+    if (sp > 0 && !y && (thr_sp == 256 || thr_sp == 512 || thr_sp == 1024) && q_ld % 16 == 0 &&
         (sp != 2 || r_ld % 8 == 0)) {
         const int nbs = (M + WS - 1) / WS;
         const int n16 = n / 8, c16 = n / 16, sc16 = (nkb * 4 + 15) / 16;
@@ -6118,7 +6136,9 @@ extern "C" int r4d_ar_rmsnorm_post_had_quant_i8g_4rank(
                                (int)slot_stride16, rank, drain, acq, pub, (long long*)gate,        \
                                (unsigned int*)gate_ctr)
 #define R4D_ARPHSP_S(WF, SUB)                                                                      \
-            do { if (thr_sp == 1024) R4D_ARPHSP_L(WF, 1024, SUB); else R4D_ARPHSP_L(WF, 512, SUB); } while (0)
+            do { if (thr_sp == 1024) R4D_ARPHSP_L(WF, 1024, SUB);                                   \
+                 else if (thr_sp == 512) R4D_ARPHSP_L(WF, 512, SUB);                                \
+                 else R4D_ARPHSP_L(WF, 256, SUB); } while (0)
 #define R4D_ARPHSP_W(WF) do { if (wide) R4D_ARPHSP_S(WF, 2u); else R4D_ARPHSP_S(WF, 1u); } while (0)
             if (w_f32) R4D_ARPHSP_W(true);
             else       R4D_ARPHSP_W(false);
