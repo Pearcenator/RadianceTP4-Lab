@@ -1395,7 +1395,7 @@ bool Ctx::tapes_agree(const PassTape& a, const PassTape& b, std::string* why) {
         const TapeHost& y = b.host[i];
         bool same = x.h == y.h && x.launch == y.launch && x.n == y.n && x.drain == y.drain &&
                     x.touch[0] == y.touch[0] && x.touch[1] == y.touch[1] &&
-                    x.args.n_t == y.args.n_t && x.args.scratch == y.args.scratch;
+                    x.args.n_t == y.args.n_t && x.args.scratch_bytes == y.args.scratch_bytes;
         for (int k = 0; same && k < x.args.n_t; ++k)
             same = std::memcmp(&x.t[k], &y.t[k], sizeof(RadTensor)) == 0;
         if (!same) { *why = fmt("host op %zu (op %u) differs", i, (unsigned)x.h); return false; }
@@ -1549,6 +1549,10 @@ int Ctx::play_pass(PassTape& t) {
                 break;
             }
             rc = host_join_wait(th.drain);
+            if (rc >= 0 && th.args.scratch_bytes > 0) {
+                th.args.scratch = ensure_host_scratch(th.args.scratch_bytes);
+                if (!th.args.scratch) rc = RAD_E_NOMEM;
+            }
             if (rc >= 0) {
                 th.args.t = th.t;
                 if (th.rp.n) row_prefetch_run(th.rp, th.t, th.n);
