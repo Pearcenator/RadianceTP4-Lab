@@ -124,6 +124,13 @@ void Scheduler::score_waiting() {
                       (long long)((now - s.wait_since_us()) / 1000));
         }
     }
+    /* Skip the sort when the queue already stands in comparator order: scoring and aging
+     * above are the only things that can change the keys, and when neither moved a key that
+     * already sorts correctly, stable_sort would be an identity pass. The adjacent check is
+     * the same strict comparator, so ties keep their current (stable) order either way. */
+    for (size_t i = 1; i < waiting_.size(); ++i)
+        if (waits_ahead_of(waiting_[i], waiting_[i - 1])) break;
+    else if (i == waiting_.size()) return;
     std::stable_sort(waiting_.begin(), waiting_.end(),
                      [&](int32_t a, int32_t b) { return waits_ahead_of(a, b); });
 }
@@ -663,6 +670,13 @@ int Scheduler::init(Program& prog, const Config& cfg, IKVManager* kv, IPrefixCac
     reqs_.reserve((size_t)cfg.max_seqs);
     completed_.reserve((size_t)cfg.max_seqs);
     committed_.reserve((size_t)cfg.max_seqs);
+    {
+        size_t ix_n = 16;
+        while (ix_n < (size_t)cfg.max_seqs * 2) ix_n *= 2;
+        committed_ix_keys_.assign(ix_n, 0);
+        committed_ix_vals_.assign(ix_n, -1);
+        committed_ix_used_.reserve((size_t)cfg.max_seqs);
+    }
     by_id_.reserve((size_t)cfg.max_seqs * 2);
     max_in_flight_.store(cfg.max_seqs, std::memory_order_relaxed);
     hit_blocks_.resize(prog.kv_groups.size());
@@ -676,6 +690,7 @@ void Scheduler::fini() {
         if (s && s->req && (s->running || s->pending_free)) kv_->free_sequence(s->req->id);
     builder_.fini();
     reqs_.clear();
+    committed_ix_used_.clear();
     free_slots_.clear();
     free_cards_.clear();
     by_id_.clear();
@@ -839,6 +854,8 @@ int Scheduler::add_locked(std::unique_ptr<Request> r) {
     s.arrived_us = mono_us();
     s.first_tok_us = 0;
     s.preempted_us = 0;
+    s.preempt_stall = 0;
+    s.preempt_room_blocks = 0;
     /* A recycled slot keeps its struct, and the prefill figure is computed from admitted_us
      * whenever it is non-zero: left standing, it would date this request's first token to the
      * admission of whichever request held the slot before. The re-admission guard below needs
@@ -906,9 +923,47 @@ bool Scheduler::running(uint64_t id) const {
     return s.req && s.req->state == ReqState::Running;
 }
 
+void Scheduler::committed_ix_reset() {
+    for (size_t i : committed_ix_used_) committed_ix_vals_[i] = -1;
+    committed_ix_used_.clear();
+}
+
+void Scheduler::committed_push(CommittedSeq c) {
+    const size_t idx = committed_.size();
+    committed_.push_back(c);
+    if (committed_ix_vals_.empty()) return;
+    const size_t n = committed_ix_vals_.size();
+    size_t h = (size_t)(c.seq * 0x9E3779B97F4A7C15ull) & (n - 1);
+    for (size_t probe = 0; probe < n; ++probe) {
+        const size_t i = (h + probe) & (n - 1);
+        if (committed_ix_vals_[i] < 0) {
+            committed_ix_keys_[i] = c.seq;
+            committed_ix_vals_[i] = (int32_t)idx;
+            committed_ix_used_.push_back(i);
+            return;
+        }
+        if (committed_ix_keys_[i] == c.seq) return;   /* first entry wins */
+    }
+    /* Table full (plan larger than max_seqs): committed_seq falls back to a scan. */
+}
+
 bool Scheduler::committed_seq(uint64_t seq, uint64_t* n_out, bool* live) const {
     std::lock_guard<std::mutex> lk(mu_);
-    for (const CommittedSeq& c : committed_)
+    if (!committed_ix_vals_.empty()) {
+        const size_t n = committed_ix_vals_.size();
+        size_t h = (size_t)(seq * 0x9E3779B97F4A7C15ull) & (n - 1);
+        for (size_t probe = 0; probe < n; ++probe) {
+            const size_t i = (h + probe) & (n - 1);
+            if (committed_ix_vals_[i] < 0) break;     /* absent (or unindexed overflow) */
+            if (committed_ix_keys_[i] == seq) {
+                const CommittedSeq& c = committed_[(size_t)committed_ix_vals_[i]];
+                if (n_out) *n_out = c.n_out;
+                if (live) *live = c.live;
+                return true;
+            }
+        }
+    }
+    for (const CommittedSeq& c : committed_)   /* fallback: table full or not sized */
         if (c.seq == seq) {
             if (n_out) *n_out = c.n_out;
             if (live) *live = c.live;
@@ -2485,11 +2540,31 @@ int64_t Scheduler::interleave_steps() const {
 }
 
 /* ------------------------------------------------------------------ preemption */
+int64_t Scheduler::free_room_blocks() const {
+    int64_t room = 0;
+    for (size_t g = 0; g < kvgeom_.g.size(); ++g) {
+        const KVGeom::G& gg = kvgeom_.g[g];
+        if (gg.kind != RAD_KV_FULL || !gg.paged || kv_->total_blocks((int32_t)g) <= 0) continue;
+        room += kv_->available_blocks((int32_t)g);
+    }
+    return room;
+}
+
 Scheduler::PreemptResult Scheduler::preempt_back() {
     int32_t slot = running_.back();
     SchedReq& s = *reqs_[(size_t)slot];
     if (s.export_busy()) return PreemptResult::Skipped;   /* GPU gather/snapshot in flight: blocks must stay held */
     Request& r = *s.req;
+    /* Hysteresis baseline, before the blocks go back: a preemption still inside the prompt
+     * is the thrash shape (re-admit, first chunk, throw back to zero). One at or past the
+     * prompt's end made its prefill and clears the stall. */
+    if (r.n_computed < (int64_t)r.prompt.size()) {
+        ++s.preempt_stall;
+        s.preempt_room_blocks = free_room_blocks();
+    } else {
+        s.preempt_stall = 0;
+        s.preempt_room_blocks = 0;
+    }
 
     /* Preemption by recompute: the blocks go back and the request restarts from zero. Its output
      * is the tail of its token sequence, so it simply re-prefills prompt ++ output. What it computed
@@ -2557,6 +2632,14 @@ int Scheduler::admit_one(SchedReq& s, int64_t budget, int64_t reserve,
             if (!(idle && preempt_wait_overdue(s) && kv_->can_ever_fit(s.seq_len())))
                 return kAdmitWait;
         }
+        /* Hysteresis: a request stalled by mid-prefill preemptions re-enters beside other
+         * runners only when the pool's free room has strictly improved over the room at
+         * its last throw-out. Idle and overdue admissions bypass it (nothing else can
+         * free room, or the wait is already bounded), as does a stall cleared by a
+         * preemption past the prompt's end. */
+        if (s.preempt_stall > 0 && !idle && !preempt_wait_overdue(s) &&
+            free_room_blocks() <= s.preempt_room_blocks)
+            return kAdmitWait;
     }
 
     if (!kv_->has_sequence(r.id)) RAD_TRY(kv_->add_sequence(r.id));
@@ -4646,6 +4729,7 @@ int Scheduler::commit(StepResult& res) {
     /* What the serial bind reads after commit, copied here while the Requests are still held:
      * reap() may release a finished one before finish_serial_drafter runs. */
     committed_.clear();
+    committed_ix_reset();
 
     const int32_t W = conv_window();
 
@@ -4678,7 +4762,7 @@ int Scheduler::commit(StepResult& res) {
                 s.pending_free = false;
                 --n_deferred_;
             }
-            committed_.push_back({e.seq, (uint64_t)r.output.size(), false});
+            committed_push({e.seq, (uint64_t)r.output.size(), false});
             continue;
         }
 
@@ -4985,7 +5069,7 @@ int Scheduler::commit(StepResult& res) {
                       drafted_end ? "an end-of-generation id among the drafts"
                                   : "no end-of-generation id among the drafts");
         }
-        committed_.push_back({e.seq, (uint64_t)r.output.size(), r.state == ReqState::Running});
+        committed_push({e.seq, (uint64_t)r.output.size(), r.state == ReqState::Running});
     }
 
     m_.prefill_tokens += step_prefill_tok_;

@@ -3115,6 +3115,83 @@ TEST(a_preempted_prefill_waits_for_the_whole_prompt_and_running_headroom) {
     f.commit_plain();
 }
 
+/* committed_seq is the O(1) index over the last commit only: a finished request is named
+ * (not live) by its own commit and gone after the next one, and an unknown id is never found. */
+TEST(committed_seq_names_only_the_last_commit) {
+    Fixture f;
+    CHECK_OK(f.start());
+    const uint64_t a = f.submit(160, /*max_tokens=*/1);
+    f.step_commit();
+    REQUIRE(f.sch.find(a) != nullptr);
+    CHECK_EQ((int)f.sch.find(a)->state, (int)ReqState::Finished);
+    uint64_t n_out = 99;
+    bool live = true;
+    CHECK(f.sch.committed_seq(a, &n_out, &live));
+    CHECK(!live);
+    CHECK_EQ(n_out, (uint64_t)1);
+    CHECK(!f.sch.committed_seq(424242, &n_out, &live));
+    const uint64_t b = f.submit(160, 4);
+    f.step_commit();
+    CHECK(!f.sch.committed_seq(a, &n_out, &live));   /* replaced by b's commit */
+    CHECK(f.sch.committed_seq(b, &n_out, &live));
+    CHECK(live);
+    (void)b;
+}
+
+/* A mid-prefill preemption arms the hysteresis stall: while the higher-priority runner keeps
+ * the pool, the stalled request stays Preempted (no re-admit / re-preempt cycle) and goes in
+ * once the runner finishes and the room has genuinely improved. */
+TEST(a_mid_prefill_preemption_holds_until_room_improves) {
+    Fixture f(/*blocks=*/34, /*states=*/64);   /* 34 x 16 = 544 tokens */
+    f.cfg.preempt_wait_ms = 60000;
+    CHECK_OK(f.start());
+    uint64_t a = f.submit(287, 64, /*priority=*/5);
+    uint64_t b = f.submit(287, 64, /*priority=*/0);
+    CHECK(f.sch.step() != nullptr);            /* both take a 256-token first chunk */
+    f.commit_plain();
+    CHECK(f.sch.step() != nullptr);            /* A finishes its prompt; B's chunk is refused */
+    CHECK_EQ((int)f.sch.find(b)->state, (int)ReqState::Preempted);
+    CHECK(f.sch.find(b)->n_computed < 287);    /* still inside the prompt */
+    CHECK_EQ(f.sch.metrics().preemptions, 1);
+    f.commit_plain();
+    for (int i = 0; i < 80 && f.sch.find(a)->state != ReqState::Finished; ++i) {
+        CHECK(f.sch.step() != nullptr);
+        CHECK_EQ((int)f.sch.find(b)->state, (int)ReqState::Preempted);
+        CHECK_EQ(f.sch.metrics().preemptions, 1);   /* no thrash cycle while A runs */
+        f.commit_plain();
+    }
+    CHECK_EQ((int)f.sch.find(a)->state, (int)ReqState::Finished);
+    CHECK(f.sch.step() != nullptr);
+    CHECK_EQ((int)f.sch.find(b)->state, (int)ReqState::Running);
+    CHECK_EQ(f.sch.metrics().preemptions, 1);
+    f.commit_plain();
+}
+
+/* Throughput admission keeps the waiting queue in (priority, aged, cost, arrival) order across
+ * repeated score_waiting passes: with one slot, the cheapest request goes first and the rest
+ * stay in cost order behind it. */
+TEST(throughput_queue_keeps_cheapest_first_across_steps) {
+    Fixture f;
+    f.cfg.sched_policy = Config::SchedPolicy::Throughput;
+    f.cfg.max_seqs = 1;
+    f.cfg.max_tok = 64;
+    CHECK_OK(f.start());
+    const uint64_t long_r = f.submit(320, 4);
+    const uint64_t short_r = f.submit(32, /*max_tokens=*/1);  /* finishes on its first commit */
+    const uint64_t mid_r = f.submit(160, 4);
+    uint64_t q[8];
+    CHECK(f.sch.step() != nullptr);
+    CHECK_EQ((int)f.sch.find(short_r)->state, (int)ReqState::Running);
+    CHECK_EQ(f.sch.queue_snapshot(q, 8), 2);
+    CHECK_EQ(q[0], mid_r);
+    CHECK_EQ(q[1], long_r);
+    f.commit_plain();
+    CHECK(f.sch.step() != nullptr);
+    CHECK_EQ((int)f.sch.find(mid_r)->state, (int)ReqState::Running);
+    f.commit_plain();
+    (void)long_r;
+}
+
 /* A FRESH PREFILL's room gate: it starts only when its whole prompt plus one decode position
  * fits beside the runners' whole prompts and their next-token headroom. An admission that
  * reserved the first chunk alone would let a long prefill reach 100% and then be preempted at
