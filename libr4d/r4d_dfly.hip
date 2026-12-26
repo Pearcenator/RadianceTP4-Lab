@@ -11,21 +11,31 @@
 // libref/ref_dfly.cpp is the oracle (byte for byte), kernels/dfly2.md §4 the design; written for
 // this repository.
 //
-// One workgroup of 64 threads a (row, 64-column chunk): thread 0 computes the row's scalars
-// (a, g0, k, n, nrec, e) once -- binary search of cu included -- into LDS, all 64 threads then
-// write their own column from the shared scalars (bit-identical to the per-thread recompute).
-// No scratch. len and count are written by the thread of column 0. Columns of `out` at and past
-// `blocks` are not touched.
+// One warp of 32 threads a (row, 64-column chunk): lane 0 computes the row's scalars (a, g0, k, n,
+// nrec, e) once -- binary search of cu included -- and broadcasts them with __shfl_sync, so there
+// is no LDS and no __syncthreads. Each lane writes two adjacent columns, as one int2 load/store
+// when both columns fall in the same source region and both addresses are 8-byte aligned, else
+// scalar. Bit-identical to the per-thread recompute. No scratch. len and count are written by
+// lane 0. Columns of `out` at and past `blocks` are not touched.
+//
+// Also here, q_split_rope: one launch splitting q_b's [M, H*(N+RO)] output into q_nope [M, H*N]
+// (plain copy) and q_rope [M, H*RO] rotated by rope_turn (the same expression, and the same
+// (2i, 2i+1) pair layout, as the `rope` launch it replaces), so the draft layer's copy+copy+rope
+// chain is one launch. Entry point only -- registration (r4d_rows.cpp / r4d_plugin.h / schemas)
+// is outside this file's ownership; the kernel is byte-identical to the chain it replaces.
 #include <hip/hip_runtime.h>
 #include "r4d_args.h"
 #include "r4d_chain.h"
 #include "r4d_common.h"
 #include "r4d_emit.h"
+#include "r4d_rope.h"
 #include <cstdint>
+#include <cstdlib>
+#include <cstring>
 
 namespace {
 
-enum { kDfThreads = 64 };
+enum { kDfThreads = 32, kDfCols = 64 };  // one warp, two columns a lane
 
 struct DflySel {
     const int32_t* sel;
@@ -56,49 +66,82 @@ __device__ __forceinline__ int32_t df_seq_of(const int32_t* __restrict__ cu, int
 
 __device__ __forceinline__ void dfly_sel_body(DflySel p) {
     const int32_t r = (int32_t)blockIdx.x;
-    const int32_t c = (int32_t)(blockIdx.y * kDfThreads + threadIdx.x);
+    const int32_t c0 = (int32_t)(blockIdx.y * kDfCols + (int32_t)threadIdx.x * 2);
     if (r >= p.M) return;
-    /* Warp-per-row: only thread 0 runs the cu binary search and row scalars; the rest
-     * broadcast through LDS. Values are exactly the former per-thread recompute. */
-    __shared__ int32_t s_s, s_g0, s_k, s_ps, s_row;
-    __shared__ int64_t s_nrec, s_e, s_n;
+    /* Warp-per-row-chunk: only lane 0 runs the cu binary search and row scalars; the rest
+     * broadcast through __shfl_sync. Values are exactly the former per-thread recompute. All
+     * scalars fit int32: nrec <= blocks_in and e = ps/ratio - g0 with ps an int32 position. */
+    int32_t s = -1, g0 = 0, k = -1, ps = 0, nrec = 0, e = 0, n = 0, row = 0;
     if (threadIdx.x == 0) {
-        const int32_t s = df_seq_of(p.cu, p.n_seq, r);
-        bool row = false;
-        int64_t nrec = 0, e = 0, g0 = 0, k = -1, n = 0, ps = 0;
+        s = df_seq_of(p.cu, p.n_seq, r);
         if (s >= 0) {
             const int32_t r0 = p.cu[s] < 0 ? 0 : p.cu[s];
-            const int64_t anc = p.pos[r0];
+            const int32_t anc = p.pos[r0];
             g0 = anc > 0 ? (anc - 1) / p.ratio : 0;
             k = p.src[s];
             bool ok = k >= 0 && k < p.R && anc >= 0;
-            n = ok ? (int64_t)p.nsel[k] : 0;
+            n = ok ? p.nsel[k] : 0;
             nrec = n > 0 ? n - 1 : g0;
             if (ok && n > 0 && nrec > p.blocks_in) ok = false;
             ps = p.pos[r];
             e = ps / p.ratio - g0;
-            row = ok && ps >= anc && e >= 0;
+            row = ok && ps >= anc && e >= 0 ? 1 : 0;
             if (row && (nrec + e + 1 > p.blocks || g0 + e >= p.pitch || (n <= 0 && nrec > p.pitch)))
-                row = false;
+                row = 0;
         }
-        s_s = s; s_g0 = (int32_t)g0; s_k = (int32_t)k; s_ps = (int32_t)ps;
-        s_nrec = nrec; s_e = e; s_n = n; s_row = row ? 1 : 0;
     }
-    __syncthreads();
-    const bool row = s_row != 0;
-    const int64_t nrec = s_nrec, e = s_e, g0 = s_g0, k = s_k, n = s_n, ps = s_ps;
-    const int32_t s = s_s;
-    if (c < p.blocks) {
-        int32_t v = -1;
+    const uint64_t mask = 0xffffffffull;
+    s    = __shfl_sync(mask, s, 0);
+    g0   = __shfl_sync(mask, g0, 0);
+    k    = __shfl_sync(mask, k, 0);
+    ps   = __shfl_sync(mask, ps, 0);
+    nrec = __shfl_sync(mask, nrec, 0);
+    e    = __shfl_sync(mask, e, 0);
+    n    = __shfl_sync(mask, n, 0);
+    row  = __shfl_sync(mask, row, 0);
+    const int32_t c1 = c0 + 1;
+    if (c0 < p.blocks) {
+        int32_t v0 = -1, v1 = -1;
         if (row) {
-            if (c < nrec)
-                v = n > 0 ? p.sel[k * p.sp + c] : p.bt[(int64_t)s * p.bp + c];
-            else if (c <= nrec + e)
-                v = p.bt[(int64_t)s * p.bp + g0 + (c - nrec)];
+            const bool in0 = c0 < nrec, in1 = c1 < nrec;
+            const bool tail0 = !in0 && c0 <= nrec + e, tail1 = !in1 && c1 <= nrec + e;
+            if (in0 && in1) {
+                const int64_t off = n > 0 ? (int64_t)k * p.sp + c0 : (int64_t)s * p.bp + c0;
+                const int32_t* srcp = n > 0 ? p.sel : p.bt;
+                if ((((uintptr_t)(srcp + off) | (uintptr_t)(p.out + (int64_t)r * p.op + c0)) & 7u) == 0) {
+                    const int2 pair = *reinterpret_cast<const int2*>(srcp + off);
+                    *reinterpret_cast<int2*>(p.out + (int64_t)r * p.op + c0) = pair;
+                } else {
+                    v0 = srcp[off]; v1 = srcp[off + 1];
+                    p.out[(int64_t)r * p.op + c0] = v0;
+                    if (c1 < p.blocks) p.out[(int64_t)r * p.op + c1] = v1;
+                }
+            } else if (tail0 && tail1) {
+                const int64_t off = (int64_t)s * p.bp + g0 + (c0 - nrec);
+                if ((((uintptr_t)(p.bt + off) | (uintptr_t)(p.out + (int64_t)r * p.op + c0)) & 7u) == 0) {
+                    *reinterpret_cast<int2*>(p.out + (int64_t)r * p.op + c0) =
+                        *reinterpret_cast<const int2*>(p.bt + off);
+                } else {
+                    v0 = p.bt[off]; v1 = p.bt[off + 1];
+                    p.out[(int64_t)r * p.op + c0] = v0;
+                    if (c1 < p.blocks) p.out[(int64_t)r * p.op + c1] = v1;
+                }
+            } else {
+                if (in0) v0 = n > 0 ? p.sel[(int64_t)k * p.sp + c0] : p.bt[(int64_t)s * p.bp + c0];
+                else if (tail0) v0 = p.bt[(int64_t)s * p.bp + g0 + (c0 - nrec)];
+                if (c1 < p.blocks) {
+                    if (in1) v1 = n > 0 ? p.sel[(int64_t)k * p.sp + c1] : p.bt[(int64_t)s * p.bp + c1];
+                    else if (tail1) v1 = p.bt[(int64_t)s * p.bp + g0 + (c1 - nrec)];
+                    p.out[(int64_t)r * p.op + c1] = v1;
+                }
+                p.out[(int64_t)r * p.op + c0] = v0;
+            }
+        } else {
+            p.out[(int64_t)r * p.op + c0] = -1;
+            if (c1 < p.blocks) p.out[(int64_t)r * p.op + c1] = -1;
         }
-        p.out[(int64_t)r * p.op + c] = v;
     }
-    if (c == 0) {
+    if (c0 == 0) {
         p.len[r] = row ? (int32_t)(nrec * p.ratio + (ps - g0 * p.ratio) + 1) : 0;
         if (p.cnt) p.cnt[r] = row ? (int32_t)(nrec + e + 1) : 0;
     }
@@ -113,6 +156,61 @@ __global__ __launch_bounds__(kDfThreads) void dfly_sel_kernel(DflySel p) {
 }
 
 bool df_i32(const RadTensor* t) { return t && t->dtype == RAD_I32; }
+
+// ---------------------------------------------------------------- q_split_rope
+
+struct QSplitRope {
+    const uint16_t* q;    // [M, H*(N+RO)]
+    const int32_t* pos;   // [M] or [3, M]
+    uint16_t* q_nope;     // [M, H*N]
+    uint16_t* q_rope;     // [M, H*RO]
+    int64_t qp, np, rp;   // row pitches
+    uint32_t M, H, N, RO, plane;
+    float theta, rscale;
+    int mode, s0, s1, s2, n_sec;
+    RadYarn yarn;
+    RadLlama3 l3;
+};
+
+template <class CH>
+__global__ __launch_bounds__(32) void q_split_rope_kernel(QSplitRope p) {
+    if (CH::on) r4d_chain_wait();
+    const uint32_t r = blockIdx.x;
+    if (r < p.M) {
+        const uint16_t* __restrict__ qr = p.q + (size_t)r * (size_t)p.qp;
+        uint16_t* __restrict__ nn = p.q_nope + (size_t)r * (size_t)p.np;
+        uint16_t* __restrict__ rr = p.q_rope + (size_t)r * (size_t)p.rp;
+        const int sec[3] = { p.s0, p.s1, p.s2 };
+        const uint32_t half = p.RO >> 1;
+        // nope part: plain copy, uint4 (8 bf16) when both addresses allow it.
+        for (uint32_t h = 0; h < p.H; ++h) {
+            const uint16_t* src = qr + (size_t)h * (p.N + p.RO);
+            uint16_t* dst = nn + (size_t)h * p.N;
+            uint32_t i = threadIdx.x;
+            if ((((uintptr_t)src | (uintptr_t)dst) & 15u) == 0) {
+                for (; i + 7 < p.N; i += 32) {
+                    *reinterpret_cast<uint4*>(dst + i) = *reinterpret_cast<const uint4*>(src + i);
+                }
+            }
+            for (; i < p.N; i += 32) dst[i] = src[i];
+        }
+        // rope part: rope_turn per pair, (2i, 2i+1) layout, one sincosf per pair.
+        for (uint32_t h = 0; h < p.H; ++h) {
+            const uint16_t* src = qr + (size_t)h * (p.N + p.RO) + p.N;
+            uint16_t* dst = rr + (size_t)h * p.RO;
+            for (uint32_t i = threadIdx.x; i < half; i += 32) {
+                float c, s;
+                rope_turn(p.pos, r, i, (int)p.RO, half, p.theta, p.rscale, p.mode, sec,
+                          p.n_sec, p.plane, p.yarn, p.l3, &c, &s);
+                const uint32_t i0 = 2 * i, i1 = 2 * i + 1;
+                const float x0 = bf16_to_f32(src[i0]), x1 = bf16_to_f32(src[i1]);
+                dst[i0] = f32_to_bf16(x0 * c - x1 * s);
+                dst[i1] = f32_to_bf16(x0 * s + x1 * c);
+            }
+        }
+    }
+    if (CH::on) r4d_chain_done();
+}
 
 }  // namespace
 
@@ -166,10 +264,86 @@ extern "C" int r4d_rad_dfly_sel(const RadArgs* a, RadStream s) {
     p.blocks = (int32_t)blocks;
     p.blocks_in = (int32_t)blocks_in;
     p.ratio = (int32_t)ratio;
-    const uint32_t chunks = (uint32_t)((blocks + kDfThreads - 1) / kDfThreads);
+    const uint32_t chunks = (uint32_t)((blocks + kDfCols - 1) / kDfCols);
     return r4d_geti_or(a, "chain", 0) != 0
                ? R4D_EMIT(s, (dfly_sel_kernel<r4dchain>), dim3((uint32_t)M, chunks),
                           dim3(kDfThreads), 0, p)
                : R4D_EMIT(s, (dfly_sel_kernel<R4dUnchained>), dim3((uint32_t)M, chunks),
                           dim3(kDfThreads), 0, p);
+}
+
+extern "C" int r4d_rad_q_split_rope(const RadArgs* a, RadStream s) {
+    enum { Q = 0, POS, Q_NOPE, Q_ROPE };
+    const RadTensor *q = r4d_opt(a, Q), *pos = r4d_opt(a, POS), *qn = r4d_opt(a, Q_NOPE),
+                    *qr = r4d_opt(a, Q_ROPE);
+    if (!q || !pos || !qn || !qr) return R4D_NO(RAD_E_INVAL);
+    if (q->dtype != RAD_BF16 || qn->dtype != RAD_BF16 || qr->dtype != RAD_BF16 ||
+        (pos->dtype != RAD_I32 && pos->dtype != RAD_U32))
+        return R4D_NO(RAD_E_DTYPE);
+    const long long H = r4d_geti_or(a, "n_head", 0), N = r4d_geti_or(a, "nope_dim", 0),
+                    RO = r4d_geti_or(a, "rotary_dim", 0);
+    const double theta = r4d_getf(a, "theta", 0), rscale = r4d_getf(a, "scale", 1.0);
+    if (H < 1 || N < 1 || RO < 2 || (RO & 1) || !std::isfinite(theta) || theta <= 0 ||
+        !std::isfinite(rscale) || rscale <= 0 || H > 65535 || N > INT32_MAX || RO > INT32_MAX)
+        return R4D_NO(RAD_E_SHAPE);
+    if (q->rank != 2 || qn->rank != 2 || qr->rank != 2 || q->shape[0] < 1 ||
+        q->shape[1] != H * (N + RO) || qn->shape[1] != H * N || qr->shape[1] != H * RO ||
+        qn->shape[0] < q->shape[0] || qr->shape[0] < q->shape[0] || q->stride[1] != 1 ||
+        qn->stride[1] != 1 || qr->stride[1] != 1 || q->stride[0] < H * (N + RO) ||
+        qn->stride[0] < H * N || qr->stride[0] < H * RO)
+        return R4D_NO(RAD_E_SHAPE);
+    if (pos->rank != 1 && pos->rank != 2) return R4D_NO(RAD_E_SHAPE);
+    if (pos->rank == 2 ? pos->stride[1] != 1 : pos->stride[0] != 1) return R4D_NO(RAD_E_STRIDE);
+    const long long Mp = pos->rank == 2 ? pos->shape[1] : r4d_numel(pos);
+    if (Mp < q->shape[0]) return R4D_NO(RAD_E_SHAPE);
+    const char* mode_s = r4d_gets(a, "mode");
+    int mode = 0;
+    if (mode_s && !std::strcmp(mode_s, "gptj")) mode = 1;
+    else if (mode_s && !std::strcmp(mode_s, "imrope_gptj")) mode = 3;
+    else return R4D_NO(RAD_E_UNSUPPORTED);
+    int sec[3] = { 0, 0, 0 }, n_sec = 0;
+    for (const char* v = r4d_gets(a, "sections"); v && *v;) {
+        char* e = nullptr;
+        const long x = std::strtol(v, &e, 10);
+        if (e == v) break;
+        if (x <= 0 || n_sec >= 3) return R4D_NO(RAD_E_SHAPE);
+        sec[n_sec++] = (int)x;
+        v = e;
+    }
+    uint32_t plane = 0;
+    if (pos->rank == 2) {
+        if (mode != 3 || n_sec != 3 || pos->shape[0] < 3) return R4D_NO(RAD_E_SHAPE);
+        plane = (uint32_t)(pos->stride[0] >= pos->shape[1] ? pos->stride[0] : pos->shape[1]);
+    }
+    const RadYarn yarn = rad_yarn_args(a);
+    const RadLlama3 l3 = rad_llama3_args(a);
+    if (!rad_yarn_valid(yarn) || !rad_llama3_valid(l3)) return R4D_NO(RAD_E_INVAL);
+    if (yarn.factor != 0.0f && rscale != 1.0f) return R4D_NO(RAD_E_UNSUPPORTED);
+    if (l3.factor != 0.0f && (pos->rank == 2 || yarn.factor != 0.0f))
+        return R4D_NO(RAD_E_UNSUPPORTED);
+    QSplitRope p{};
+    p.q = (const uint16_t*)q->data;
+    p.pos = (const int32_t*)pos->data;
+    p.q_nope = (uint16_t*)qn->data;
+    p.q_rope = (uint16_t*)qr->data;
+    p.qp = q->stride[0];
+    p.np = qn->stride[0];
+    p.rp = qr->stride[0];
+    p.M = (uint32_t)q->shape[0];
+    p.H = (uint32_t)H;
+    p.N = (uint32_t)N;
+    p.RO = (uint32_t)RO;
+    p.plane = plane;
+    p.theta = (float)theta;
+    p.rscale = (float)rscale;
+    p.mode = mode;
+    p.s0 = sec[0];
+    p.s1 = sec[1];
+    p.s2 = sec[2];
+    p.n_sec = n_sec;
+    p.yarn = yarn;
+    p.l3 = l3;
+    return r4d_geti_or(a, "chain", 0) != 0
+               ? R4D_EMIT(s, (q_split_rope_kernel<r4dchain>), dim3(p.M), dim3(32), 0, p)
+               : R4D_EMIT(s, (q_split_rope_kernel<R4dUnchained>), dim3(p.M), dim3(32), 0, p);
 }
