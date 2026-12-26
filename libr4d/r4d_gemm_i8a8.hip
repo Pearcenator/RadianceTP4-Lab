@@ -543,6 +543,18 @@ inline bool i8_kpar_chain_ok(bool asked, int64_t M, uint32_t /*nblk*/, uint32_t 
                              uint32_t /*lds_bytes*/ = 0u) {
     return asked && r4d_chain_rows_ok(M);
 }
+
+/* Kill-switch for the SB=256 kpar2 NT=1 wide-decode path below: RADIANCE_I8_SB256_KPAR2=0
+ * restores the single-tile gemm_i8_kpar_kernel<...,256u,...> dispatch for A/B benchmarking.
+ * Any other value (including unset) leaves the kpar2 path enabled. Cached: the env is read
+ * once per process, like the other dispatch pins. */
+inline bool i8_sb256_kpar2_enabled() {
+    static const bool on = [] {
+        const char* v = std::getenv("RADIANCE_I8_SB256_KPAR2");
+        return !(v && v[0] == '0' && v[1] == '\0');
+    }();
+    return on;
+}
 typedef uint32_t r4d_u32x4_a8 __attribute__((ext_vector_type(4), aligned(8)));
 
 /* Unpack four 16-byte activation loads (h=0 owns even 16-K steps, h=1 owns odd 16-K steps) into
@@ -2753,6 +2765,37 @@ static int gemm_i8a8_nt_m16_emit(long a, long ascale, long wq, long ws, long c,
             R4D_I8K_PK_E(sb_, nt_, sg_, R4dUnchained,                                        \
                          dim3(r4d_cliff_rows(nb_pk_, 1u, 8u)));                             \
 } while (0)
+        /* Wide (g256) decode at M <= 16: pair two 16-row weight tiles per wave with the
+         * SB=256 kpar2 kernel (NT=1 only; NT>=2 keeps the single-tile path below, whose
+         * SB=256 epilogue is the proven form for two token tiles). Grid is N/32, so N must
+         * be a multiple of 32; KW follows the SB=128 kpar2 branch (SINGLE exactly when
+         * KW == ngrp). Chain/unchained selection mirrors R4D_I8K2_E above. */
+        if (wide && i8_sb256_kpar2_enabled() && knt == 1u && N >= 2048 && (N % 32) == 0 &&
+            ngrp >= 8u) {
+            const uint32_t nblk2 = (uint32_t)N / 32u;
+#define R4D_I8K2_256_C(kw_, sg_, ch_, gr_)                                                   \
+            emit_rc = R4D_EMIT(stream, (gemm_i8_kpar2_kernel<kw_, 1u, sg_, ch_, 256u>),      \
+                               gr_, dim3((kw_) * kWave), 0,                                   \
+                               (const uint8_t*)wq, (const uint16_t*)ws,                        \
+                               (const int8_t*)a, (const float*)ascale, (uint16_t*)c,           \
+                               (uint32_t)N, (uint32_t)K, (uint32_t)M,                          \
+                               (uint32_t)a_ld, (uint32_t)sa_ld)
+#define R4D_I8K2_256(kw_, sg_) do {                                                          \
+            if (i8_kpar_chain_ok(chain, M, nblk2, kw_))                                      \
+                R4D_I8K2_256_C(kw_, sg_, r4dchain, dim3(nblk2));                             \
+            else                                                                             \
+                R4D_I8K2_256_C(kw_, sg_, R4dUnchained,                                        \
+                               dim3(r4d_cliff_rows(nblk2, 1u, kw_)));                         \
+} while (0)
+            if (ngrp == 12u)           R4D_I8K2_256(12u, true);
+            else if ((ngrp % 12u) == 0u) R4D_I8K2_256(12u, false);
+            else if (ngrp == 8u)       R4D_I8K2_256(8u, true);
+            else                       R4D_I8K2_256(8u, false);
+#undef R4D_I8K2_256
+#undef R4D_I8K2_256_C
+            if (emit_rc != RAD_OK || hipGetLastError() != hipSuccess) return -6;
+            return 0;
+        }
         const int kw8_lim = (M <= 8) ? 3072 : 2048;
         if (wide) {
             if (M <= 16 && N <= kw8_lim && ngrp >= 8u) {
