@@ -347,6 +347,7 @@ __global__ __launch_bounds__(THR) void ar_rmsnorm_quant_i8_kernel(
         for (int k = r0 * wpr + (int)tid; k < r1 * wpr; k += (int)THR)
             h += r4d_archk_u4(r4d_archk_keep(&ms[k], md), 4u * (unsigned)k);
     });
+    r4d_chain_flush_scalar();  // post-acquire K$ invalidate: scalar loads below must not serve stale K$ entries
     ms = r4d_archk_moved(ms, md);
 
     const uint16_t* __restrict__ P = (const uint16_t*)ms;   /* the peer's rows, in my scratch */
@@ -432,6 +433,7 @@ __global__ __launch_bounds__(THR) void ar_rmsnorm_quant_i8_wide_kernel(
     }
 
     r4d_ar_handshake<WS>(peers, my_flags, b, rank, 2u * s, drain, acq, pub);
+    r4d_chain_flush_scalar();  // post-peer-acquire K$ invalidate: scalar Kargs re-reads below must not serve stale K$ entries
     /* The one-shot's release: the fold and the junction behind it are local VRAM traffic, so the
      * last block past its handshake ends the engine's hold on the link (r4d_ar_seq.h). Every block
      * owns at least one row and takes exactly one handshake, so every path reaches it. */
@@ -533,6 +535,7 @@ __device__ __forceinline__ void ar_rmsnorm_quant_i8_tail_body(
             for (int k = w0 + tid; k < lim; k += nt) dst[k] = src[k];
         }
         r4d_ar_handshake<WS>(peers, my_flags, b, rank, 2u * s - 1u, drain, acq, pub);
+        r4d_chain_flush_scalar();  // post-peer-acquire K$ invalidate: scalar Kargs re-reads below must not serve stale K$ entries
         const int4* src[WS];
 #pragma unroll
         for (int r = 0; r < WS; ++r)
@@ -560,6 +563,7 @@ __device__ __forceinline__ void ar_rmsnorm_quant_i8_tail_body(
             for (int p = 0; p < NPEERS; ++p) pa[p][sh_max + k] = o;
         }
         r4d_ar_handshake<WS>(peers, my_flags, b, rank, 2u * s, drain, acq, pub);
+        r4d_chain_flush_scalar();  // post-peer-acquire K$ invalidate: scalar Kargs re-reads below must not serve stale K$ entries
         r4d_ar_link_landed(gate, gate_word, gate_ctr, (unsigned int)nbt, (unsigned int)tid);
         for (int p = 0; p < NPEERS; ++p) {
             const int owner = peers.rank[p];
@@ -591,6 +595,7 @@ __device__ __forceinline__ void ar_rmsnorm_quant_i8_tail_body(
     }
     __syncthreads();
     __builtin_amdgcn_fence(__ATOMIC_ACQUIRE, "agent");
+    r4d_chain_flush_scalar();  // post-acquire K$ invalidate before junction scalar loads
     junction_reg_row<WF32, RES, POST, SCL, THR, EPT>(
         x + (size_t)row * n, RES ? res + (size_t)row * r_ld : nullptr, w, wp, sc, sc_f32,
         q + (size_t)row * n, S + row, yo ? yo + (size_t)row * y_ld : nullptr, n, eps, wadd, ybuf,
@@ -689,6 +694,7 @@ __device__ __forceinline__ void ar_rmsnorm_quant_i8_sp_body(
         for (int k = (int)tid; k < n16; k += (int)THR) dst[k] = src[k];
     }
     r4d_ar_handshake<WS>(peers, my_flags, b, rank, 2u * s - 1u, drain, acq, pub);
+    r4d_chain_flush_scalar();  // post-peer-acquire K$ invalidate: scalar Kargs re-reads below must not serve stale K$ entries
 
     if (b < R4D_SP_NR(rank)) {
         const int row = R4D_SP_R0(rank) + b;
@@ -800,6 +806,7 @@ __device__ __forceinline__ void ar_rmsnorm_quant_i8_sp_body(
         }
     }
     r4d_ar_handshake<WS>(peers, my_flags, b, rank, 2u * s, drain, acq, pub);
+    r4d_chain_flush_scalar();  // post-peer-acquire K$ invalidate: scalar Kargs re-reads below must not serve stale K$ entries
     r4d_ar_link_landed(gate, gate_word, gate_ctr, gridDim.x, tid);
     // ---- the peers' local row b, codes and scale (and residual), into place
     for (int p = 0; p < NPEERS; ++p) {
