@@ -95,7 +95,10 @@ __global__ void r4d_gemm_mxfp4a8_nt_m64_kernel(
   // per chunk, cheap against the streamed weight. Bit-exact: K loop, ABLK rescaling and
   // the final-scale multiply are unchanged, only chunked. Tile indices are also
   // recomputed per chunk (JC entries) instead of NPW-wide arrays.
-  constexpr int JC = ABLK ? 1 : 2;
+  // JC must divide NPW (host enforces NPW in {1,2,4,8}): JC=2 with NPW=1 would run a
+  // phantom second column (j0+1 >= NPW), stashing into the next wave's LDS slot and
+  // past the WV*NPW*SK*256-float allocation. JC=1 for NPW<2 and for ABLK (register cap).
+  constexpr int JC = (NPW < 2 || ABLK) ? 1 : 2;
 
   // Column tiles this wave owns, clamped to the last real tile: grid.x rounds N/16 up to a multiple
   // of WV*NPW, and the weight is indexed by tile, so an unclamped index would fault. The epilogue
