@@ -394,9 +394,10 @@ __device__ __forceinline__ void ar_word_handshake_prefetch(
   prefetch();
   if (tid == 0u) {
     unsigned long long z = 0;
+    unsigned long long t0 = 0;
     while (r4d_ar_seq_behind(__hip_atomic_load(&my_flags[b], __ATOMIC_RELAXED,
                                                __HIP_MEMORY_SCOPE_SYSTEM), seq)) {
-      if (++z > R4D_AR_SPIN_MAX) __builtin_trap();
+      if (r4d_ar_spin_tick(z, t0)) __builtin_trap();
       __builtin_amdgcn_s_sleep(1);
     }
   }
@@ -714,9 +715,10 @@ __global__ __launch_bounds__(1024) void r4d_ar_oneshot_2rank_exact_coded_staged_
             r4d_arc2_at(Kw->my_base + (size_t)slot * Kw->slot_stride16, Kw->n16);
         if (tid == 0) {
           unsigned long long z = 0;
+          unsigned long long t0 = 0;
           while (r4d_ar_seq_behind(__hip_atomic_load(&Kw->my_flags[v], __ATOMIC_RELAXED,
                                                      __HIP_MEMORY_SCOPE_SYSTEM), sq)) {
-            if (++z > R4D_AR_SPIN_MAX) __builtin_trap();
+            if (r4d_ar_spin_tick(z, t0)) __builtin_trap();
             __builtin_amdgcn_s_sleep(1);
           }
         }
@@ -830,9 +832,10 @@ __global__ __launch_bounds__(1024) void r4d_ar_oneshot_2rank_exact_kernel(ArExac
                      drain == 4, s_ck_put, nw);
     if (tid == 0) {
       unsigned long long z = 0;
+      unsigned long long t0 = 0;
       while (r4d_ar_seq_behind(__hip_atomic_load(&Kh->my_flags[b], __ATOMIC_RELAXED,
                                                  __HIP_MEMORY_SCOPE_SYSTEM), sq)) {
-        if (++z > R4D_AR_SPIN_MAX) __builtin_trap();
+        if (r4d_ar_spin_tick(z, t0)) __builtin_trap();
         __builtin_amdgcn_s_sleep(1);
       }
     }
@@ -925,9 +928,10 @@ __global__ __launch_bounds__(1024) void r4d_ar_hc_write_kernel(ArHcKargs K_arg) 
                      s_ck_put, nw);
     if (tid == 0) {
       unsigned long long z = 0;
+      unsigned long long t0 = 0;
       while (r4d_ar_seq_behind(__hip_atomic_load(&Kh->my_flags[b], __ATOMIC_RELAXED,
                                                  __HIP_MEMORY_SCOPE_SYSTEM), sq)) {
-        if (++z > R4D_AR_SPIN_MAX) __builtin_trap();
+        if (r4d_ar_spin_tick(z, t0)) __builtin_trap();
         __builtin_amdgcn_s_sleep(1);
       }
     }
@@ -1087,9 +1091,10 @@ __global__ __launch_bounds__(1024) void r4d_ar_gather_hc_write_kernel(ArHcKargs 
                      s_ck_put, nw);
     if (tid == 0) {
       unsigned long long z = 0;
+      unsigned long long t0 = 0;
       while (r4d_ar_seq_behind(__hip_atomic_load(&Kh->my_flags[b], __ATOMIC_RELAXED,
                                                  __HIP_MEMORY_SCOPE_SYSTEM), sq)) {
-        if (++z > R4D_AR_SPIN_MAX) __builtin_trap();
+        if (r4d_ar_spin_tick(z, t0)) __builtin_trap();
         __builtin_amdgcn_s_sleep(1);
       }
     }
@@ -1481,9 +1486,10 @@ __global__ __launch_bounds__(1024) void r4d_ar_hc_write_coded_staged_kernel(ArHc
             r4d_arc2_at(Kw->my_base + (size_t)slot * Kw->slot_stride16, Kw->n16);
         if (tid == 0) {
           unsigned long long z = 0;
+          unsigned long long t0 = 0;
           while (r4d_ar_seq_behind(__hip_atomic_load(&Kw->my_flags[v], __ATOMIC_RELAXED,
                                                      __HIP_MEMORY_SCOPE_SYSTEM), sq)) {
-            if (++z > R4D_AR_SPIN_MAX) __builtin_trap();
+            if (r4d_ar_spin_tick(z, t0)) __builtin_trap();
             __builtin_amdgcn_s_sleep(1);
           }
         }
@@ -1728,9 +1734,10 @@ __global__ __launch_bounds__(1024) void r4d_ar_wres_write_kernel(ArWresKargs K_a
                      drain == 4, s_ck_put, nw);
     if (tid == 0) {
       unsigned long long z = 0;
+      unsigned long long t0 = 0;
       while (r4d_ar_seq_behind(__hip_atomic_load(&Kh->my_flags[b], __ATOMIC_RELAXED,
                                                  __HIP_MEMORY_SCOPE_SYSTEM), sq)) {
-        if (++z > R4D_AR_SPIN_MAX) __builtin_trap();
+        if (r4d_ar_spin_tick(z, t0)) __builtin_trap();
         __builtin_amdgcn_s_sleep(1);
       }
     }
@@ -1862,9 +1869,10 @@ __global__ __launch_bounds__(1024) void r4d_ar_wres_write_coded_staged_kernel(Ar
             r4d_arc2_at(Kw->my_base + (size_t)slot * Kw->slot_stride16, Kw->n16);
         if (tid == 0) {
           unsigned long long z = 0;
+          unsigned long long t0 = 0;
           while (r4d_ar_seq_behind(__hip_atomic_load(&Kw->my_flags[v], __ATOMIC_RELAXED,
                                                      __HIP_MEMORY_SCOPE_SYSTEM), sq)) {
-            if (++z > R4D_AR_SPIN_MAX) __builtin_trap();
+            if (r4d_ar_spin_tick(z, t0)) __builtin_trap();
             __builtin_amdgcn_s_sleep(1);
           }
         }

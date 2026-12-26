@@ -326,12 +326,13 @@ __global__ __launch_bounds__(kThreads) void ar_ihc_junction_4rank_kernel(
     if (tid < NPEERS) {
         const unsigned int* f = &my_flags[(size_t)bk * WS + s_rank[tid]];
         unsigned long long z = 0;
+        unsigned long long t0 = 0;
         for (;;) {
             const unsigned int flag = r4d_ar_load_sys_rlx(f);
             if ((int)(flag - 2u * s) > 2) __builtin_trap();
             if ((int)(flag - 2u * s) >= 0) break;
             __builtin_amdgcn_s_sleep(2);
-            if (++z > R4D_AR_SPIN_MAX) __builtin_trap();
+            if (r4d_ar_spin_tick(z, t0)) __builtin_trap();
         }
     }
     r4d_lds_barrier();

@@ -88,9 +88,10 @@ __device__ __forceinline__ void ts_handshake(unsigned int** fl, int* rk,
   if (tid < NPEERS) {
     const unsigned int* f = &my_flags[(size_t)b * WS + rk[tid]];
     unsigned long long z = 0;
+    unsigned long long t0 = 0;
     while ((int)(r4d_ar_load_sys_rlx(f) - val) < 0) {
       __builtin_amdgcn_s_sleep(2);
-      if (++z > R4D_AR_SPIN_MAX) __builtin_trap();
+      if (r4d_ar_spin_tick(z, t0)) __builtin_trap();
     }
   }
   __syncthreads();
@@ -124,9 +125,10 @@ __device__ __forceinline__ void ts_await(int* rk, unsigned int* __restrict__ my_
   if (tid < NPEERS) {
     const unsigned int* f = &my_flags[(size_t)b * WS + rk[tid]];
     unsigned long long z = 0;
+    unsigned long long t0 = 0;
     while ((int)(r4d_ar_load_sys_rlx(f) - val) < 0) {
       __builtin_amdgcn_s_sleep(2);
-      if (++z > R4D_AR_SPIN_MAX) __builtin_trap();
+      if (r4d_ar_spin_tick(z, t0)) __builtin_trap();
     }
   }
   __syncthreads();
