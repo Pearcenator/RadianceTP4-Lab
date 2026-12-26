@@ -329,18 +329,32 @@ bool verify_once_enabled() {
     }();
     return on;
 }
+/* 64-bit content fingerprint (FNV-1a) over the full 256-byte header plus the
+ * first 16 bytes of block 0 and of the exception area when present. Pointer
+ * identity alone is not a generation token: a freed buffer remapped at the
+ * same address with an identical header would otherwise hit stale entries. */
+u64 verify_fingerprint(const u8* hd, const u8* codes, const u8* exc) {
+    u64 h = 14695981039346656037ull;
+    auto mix = [&](const u8* p, size_t n) {
+        for (size_t i = 0; i < n; ++i) { h ^= p[i]; h *= 1099511628211ull; }
+    };
+    mix(hd, KTQ_EBLOCK_HEADER_BYTES);
+    mix(codes, 16);
+    if (exc) mix(exc, 16);
+    return h;
+}
 struct VerifyKey {
-    const void* codes; const void* exc; u64 rows; u32 width; u32 header_crc;
+    const void* codes; const void* exc; u64 rows; u32 width; u64 fingerprint;
     bool operator==(const VerifyKey& o) const {
         return codes == o.codes && exc == o.exc && rows == o.rows && width == o.width &&
-               header_crc == o.header_crc;
+               fingerprint == o.fingerprint;
     }
 };
 struct VerifyKeyHash {
     size_t operator()(const VerifyKey& k) const noexcept {
         size_t h = std::hash<const void*>{}(k.codes) ^ (std::hash<const void*>{}(k.exc) << 1);
         h ^= std::hash<u64>{}(k.rows + 0x9e3779b97f4a7c15ull + (h << 6) + (h >> 2));
-        h ^= std::hash<u32>{}(k.width ^ k.header_crc);
+        h ^= std::hash<u64>{}(k.fingerprint + (u64)k.width);
         return h;
     }
 };
@@ -351,10 +365,14 @@ std::unordered_map<VerifyKey, std::unordered_set<u64>, VerifyKeyHash> g_verified
 bool block_verified(const Table& t, u64 k, const VerifyKey& key) {
     if (verify_once_enabled()) {
         std::lock_guard<std::mutex> lk(g_verify_mu);
-        auto& set = g_verified[key];
-        if (set.count(k)) return true;
-        if (!t.block_ok(k)) return false;
-        set.insert(k);
+        auto it = g_verified.find(key);
+        if (it != g_verified.end() && it->second.count(k)) return true;
+        if (!t.block_ok(k)) return false;   /* never record a failed check */
+        if (it == g_verified.end()) {
+            if (g_verified.size() >= 16) g_verified.clear();  /* bounded: never grows unbounded */
+            it = g_verified.emplace(key, std::unordered_set<u64>{}).first;
+        }
+        it->second.insert(k);
         return true;
     }
     return t.block_ok(k);
@@ -406,7 +424,8 @@ int gather(const RadArgs* a) {
     const unsigned hw = std::max(1u, std::thread::hardware_concurrency());
     const unsigned most = std::max(1u, std::min(8u, hw / (unsigned)std::max(1, a->world_size)));
     const unsigned threads = threads_for(M, g.ne, most);
-    const VerifyKey vkey{ cd->data, ex->data, h.rows, h.width, engram::load32((const u8*)hd->data + 252) };
+    const VerifyKey vkey{ cd->data, ex->data, h.rows, h.width,
+                          verify_fingerprint((const u8*)hd->data, (const u8*)cd->data, (const u8*)ex->data) };
 
     const bool held = g_ram.load(std::memory_order_relaxed) &&
                       Helper::get().hold(cd->data, h.rows * t.row_bytes);
