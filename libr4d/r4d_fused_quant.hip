@@ -1402,6 +1402,7 @@ __device__ __forceinline__ void fq_archk_publish_nw(
             arq_store_rel(&peer_flags[b], seq);
         }
     }
+    r4d_chain_flush_scalar();  // post-fence K$ invalidate: scalar Kargs re-reads below must not serve stale K$ entries
 }
 
 template <uint32_t THR>
@@ -1432,6 +1433,7 @@ __device__ __forceinline__ void fq_archk_publish(
             arq_store_rel(&peer_flags[b], seq);
         }
     }
+    r4d_chain_flush_scalar();  // post-fence K$ invalidate: scalar Kargs re-reads below must not serve stale K$ entries
 }
 
 // Push-check verification loop using DPP wave reduction and LDS-only barriers on the common first
@@ -1463,7 +1465,7 @@ __device__ __forceinline__ void fq_archk_wait_nw(
             s_ok = ok ? 1u : 0u;
         }
         r4d_lds_barrier();
-        if (s_ok) return;
+        if (s_ok) { r4d_chain_flush_scalar(); return; }  // post-acquire K$ invalidate before scalar Kargs re-reads
         r4d_lds_barrier();
         __builtin_amdgcn_fence(__ATOMIC_ACQUIRE, "");
         __builtin_amdgcn_s_sleep(2);
@@ -1499,7 +1501,7 @@ __device__ __forceinline__ void fq_archk_wait(
             s_ok = ok ? 1u : 0u;
         }
         r4d_lds_barrier();
-        if (s_ok) return;
+        if (s_ok) { r4d_chain_flush_scalar(); return; }  // post-acquire K$ invalidate before scalar Kargs re-reads
         r4d_lds_barrier();
         __builtin_amdgcn_fence(__ATOMIC_ACQUIRE, "");
         __builtin_amdgcn_s_sleep(2);
@@ -4523,6 +4525,7 @@ __global__ __launch_bounds__(THR) void ar_rmsnorm_had_quant_i8g_wide_kernel(
         }
         r4d_ar_handshake_lds<WS>(peers, Kw->my_flags, b, Kw->rank, 2u * s_seq, Kw->drain, Kw->acq,
                                  Kw->pub);
+                                 r4d_chain_flush_scalar();  // post-peer-acquire K$ invalidate: scalar Kargs re-reads below must not serve stale K$ entries
         r4d_ar_link_landed(Kw->gate, (tid == 0u) ? s_gate_word : 0LL, Kw->gate_ctr,
                            (unsigned int)nb, tid);
     }
@@ -4717,6 +4720,7 @@ __global__ __launch_bounds__(THR) void ar_rmsnorm_post_had_quant_i8g_wide_kernel
     }
 
     r4d_ar_handshake_lds<WS>(peers, my_flags, b, rank, 2u * sq, drain, acq, pub);
+    r4d_chain_flush_scalar();  // post-peer-acquire K$ invalidate: scalar Kargs re-reads below must not serve stale K$ entries
     r4d_ar_link_landed(gate, gate_word, gate_ctr, (unsigned int)nb, tid);
 
     const int4* src4[WS];
@@ -4788,6 +4792,7 @@ __device__ __forceinline__ void ar_rmsnorm_post_had_quant_i8g_tail_body(
             for (int k = w0 + tid; k < lim; k += nt) dst[k] = src[k];
         }
         r4d_ar_handshake_lds<WS>(peers, my_flags, b, rank, 2u * sq - 1u, drain, acq, pub);
+        r4d_chain_flush_scalar();  // post-peer-acquire K$ invalidate: scalar Kargs re-reads below must not serve stale K$ entries
         const int4* src[WS];
 #pragma unroll
         for (int r = 0; r < WS; ++r)
@@ -4802,6 +4807,7 @@ __device__ __forceinline__ void ar_rmsnorm_post_had_quant_i8g_tail_body(
             for (int p = 0; p < NPEERS; ++p) pa[p][sh_max + k] = o;
         }
         r4d_ar_handshake_lds<WS>(peers, my_flags, b, rank, 2u * sq, drain, acq, pub);
+        r4d_chain_flush_scalar();  // post-peer-acquire K$ invalidate: scalar Kargs re-reads below must not serve stale K$ entries
         r4d_ar_link_landed(gate, gate_word, gate_ctr, (unsigned int)nbt, (unsigned int)tid);
         for (int p = 0; p < NPEERS; ++p) {
             const int owner = peers.rank[p];
@@ -4915,6 +4921,7 @@ __device__ __forceinline__ void ar_rmsnorm_post_had_quant_i8g_sp_body(
         for (int k = (int)tid; k < n16; k += (int)THR) dst[k] = src[k];
     }
     r4d_ar_handshake_lds<WS>(peers, my_flags, b, rank, 2u * sq - 1u, drain, acq, pub);
+    r4d_chain_flush_scalar();  // post-peer-acquire K$ invalidate: scalar Kargs re-reads below must not serve stale K$ entries
 
     if (b < R4D_PHSP_NR(rank)) {
         const int row = R4D_PHSP_R0(rank) + b;
@@ -4960,6 +4967,7 @@ __device__ __forceinline__ void ar_rmsnorm_post_had_quant_i8g_sp_body(
     }
 
     r4d_ar_handshake_lds<WS>(peers, my_flags, b, rank, 2u * sq, drain, acq, pub);
+    r4d_chain_flush_scalar();  // post-peer-acquire K$ invalidate: scalar Kargs re-reads below must not serve stale K$ entries
     r4d_ar_link_landed(gate, gate_word, gate_ctr, (unsigned int)gridDim.x, tid);
 
     for (int p = 0; p < NPEERS; ++p) {
