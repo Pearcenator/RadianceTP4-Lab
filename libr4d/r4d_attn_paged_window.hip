@@ -772,6 +772,10 @@ __global__ __launch_bounds__(kWThreads) void attn_wmma_kernel(AttnArgs A) {
     const int r = rg * 16 + n, p = r / GQA, g = r - p * GQA;
     const bool rval = p < npos;
     const int pos = qbase + p;
+    /* This wave's rows: p spans [(rg * 16) / GQA, min(npos - 1, (rg * 16 + 15) / GQA)], so its
+     * earliest and latest positions bound every row the wave scores. */
+    const int pos_first = qbase + (rg * 16) / GQA;
+    const int pos_last = qbase + imin(npos - 1, (rg * 16 + 15) / GQA);
 
     win_v8s qf[DQ / 16];
     {
@@ -952,9 +956,16 @@ __global__ __launch_bounds__(kWThreads) void attn_wmma_kernel(AttnArgs A) {
         }
         /* ---- online softmax, row n: eight keys here, eight in lane ^ 16 */
         float sv[8], mx = -__builtin_inff();
-        /* A tile wholly inside [lo, hi) and, causal, at or before the block's first position
-         * (every row's pos >= qbase) is visible to every valid row: the same scores, unmasked. */
-        const bool interior = window <= 0 && k0 >= lo && k0 + 16 <= hi && (!causal || k0 + 15 <= qbase);
+        /* A tile wholly inside [lo, hi) is visible to every valid row iff the per-key bounds
+         * hold at the wave's extremes: causal needs the last key at or before the earliest
+         * row (k0 + 15 <= pos_first); a window's lower bound needs the first key within the
+         * latest row's window (k0 >= pos_last - window + 1, i.e. pos_last - k0 < window);
+         * and a non-causal, non-ahead window's upper bound needs the last key within the
+         * earliest row's forward window (k0 + 15 - pos_first < window). With window <= 0
+         * there is no window bound at all. Only the <=2 tiles straddling an edge stay masked. */
+        const bool interior = k0 >= lo && k0 + 16 <= hi && (!causal || k0 + 15 <= pos_first) &&
+                              (window <= 0 || k0 >= pos_last - window + 1) &&
+                              (causal || A.ahead || window <= 0 || k0 + 15 < pos_first + window);
         if (interior) {
             const bool vis = rval && tok;
 #pragma unroll
