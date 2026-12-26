@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import argparse
 import datetime as dt
+import hashlib
 import html
 import json
 import math
@@ -57,14 +58,14 @@ MODEL_CATALOG: dict[str, dict[str, Any]] = {
     "mistral-nano-95b": {
         "name": "Mistral Nano 95B",
         "short": "Mistral Nano 95B",
-        "quant": "IQ8R · all_vram · MTP-4",
+        "quant": "IQ8R · all_vram · MTP-4 · 512K KV",
         "file": "nemochonk-nano-iq8r-head-tp4.rad",
         "tp": 4,
         "config": "configs/tp4-nemochonk-nano-allvram.yaml",
         "color": "#38bdf8",
-        "role": "95B-A7B latent MoE (`IQ8R`, `all_vram`, MTP-4)",
+        "role": "95B-A7B latent MoE (`IQ8R`, `all_vram`, MTP-4, 512K KV)",
         "weights_md": "[StillDeadcode/mistral-5-nano-iq8r-rtn](https://huggingface.co/StillDeadcode/mistral-5-nano-iq8r-rtn) or [Pearcenator TP4 RAD](https://huggingface.co/Pearcenator/NemoChonk-Nano-95B-IQ8R-Head-TP4-RAD)",
-        "readme_notes": "20p Wave C (`dot4 MXFP4 T<=320`, `mqa_sparse_pair_h256`), `p99 9.2 ms`, `c=8 951.2`, `c=16 954.9`, `16K PF 13,831`",
+        "readme_notes": "5p Dec 26 (Hero #549 prefetch + GDP route-ahead, multi-block `sample_topk`, `512K` ctx), `p99 9.1 ms`, `c=8 943.6`, `16K PF 13,562`, `64K PF 13,490`",
     },
     "hy4.1-flash": {
         "name": "Hy4.1 Flash",
@@ -77,7 +78,7 @@ MODEL_CATALOG: dict[str, dict[str, Any]] = {
         "default_live": True,
         "role": "220B MoE + Engram + DFly2.1 (`4.66 bpw` IQR-V4 `v2`, 154 GiB, 256K i8 KV)",
         "weights_md": "[`hy41-flash-iqr-v4-4.66bpw.rad`](https://huggingface.co/Pearcenator/Hy4.1-flash-IQR-V4-4.66bpw-RAD)",
-        "readme_notes": "5p PR #4/#5/#7 (`spec=5`, `mb=8k`, `ckpt=8k`, `hp=24576`, `shadow=4`, `RADIANCE_HY4_INDEXER=fp8`), `p99 16.6 ms`, `c=4 347.1`, `c=8 442.3`, `16K PF 6,158`, `64K PF 5,862`, `mean KLD 0.07703` / `94.35%` top-1",
+        "readme_notes": "5p Dec 26 (PR #24 + Keptn #550 chained `dsa_score_fp8` + `sample_topk`, `spec=5`, `mb=8k`, `hp=24576`, `RADIANCE_HY4_INDEXER=fp8`), `p99 16.6 ms`, `c=8 447.5`, `16K PF 6,211`, `64K PF 5,952`, `mean KLD 0.07703` / `94.35%` top-1",
     },
     "hy4-flash-ar": {
         "name": "Hy4 Flash Auto Router",
@@ -111,8 +112,8 @@ MODEL_CATALOG: dict[str, dict[str, Any]] = {
         "color": "#ec4899",
         "role": "422B-A24B latent MoE (`IQ3R` `u3`/`u4` GPTQ, 165.6 GiB, MTP-3 + Suffix)",
         "weights_md": "[Pearcenator/NemoChonk-Flash-422B-Pruned-IQ3R-GPTQ-RAD](https://huggingface.co/Pearcenator/NemoChonk-Flash-422B-Pruned-IQ3R-GPTQ-RAD)",
-        "extra_config_md": " / [`TP2 192G`](configs/tp2-nemochonk-flash-192gib.yaml)",
-        "readme_notes": "5p PR #4/#5/#7 (`4K`, `hp=65536`, `shadow=4`, staggered P2P + EarlyTiering), `p99 22.3 ms` (`-3.5 ms`), `c=4 276.5`, `c=8 316.0`, `16K PF 4,635`, `64K PF 4,749`",
+        "extra_config_md": " / [`1M Streaming`](configs/tp4-nemochonk-flash-1m-8lane-256gib.yaml) / [`TP2 192G`](configs/tp2-nemochonk-flash-192gib.yaml)",
+        "readme_notes": "5p Dec 26 (PR #24 + Candidate 1B 1M shared mirror + Hero #549 + `sample_topk`, `4K`, `hp=65536`), `p99 22.0 ms`, `c=4 274.6`, `c=8 314.2`, `16K PF 4,635`, `64K PF 4,592`",
     },
     "hemmingway-1.5": {
         "name": "Hemmingway 1.5",
@@ -129,15 +130,15 @@ MODEL_CATALOG: dict[str, dict[str, Any]] = {
     "deepseek-v41-flash": {
         "name": "DeepSeek V4.1 Flash 1214",
         "short": "DeepSeek V4.1",
-        "quant": "V2 1.83 bpw · MXFP4 DSpark · RAM Engram",
+        "quant": "V2 1.83 bpw · MXFP4 DSpark · 512K fp8 KV",
         "file": "deepseek-v4.1-flash-1214-tp4-phaseb-b5-mxfp4.rad",
         "tp": 4,
         "config": "configs/tp4-ds41-256gib.yaml",
         "color": "#f59e0b",
-        "role": "MoE + MLA + Engram + MXFP4 DSpark (`1.83 bpw` IQR-V4, 236.1 GiB, 256K fp8 KV)",
+        "role": "MoE + MLA + Engram + MXFP4 DSpark (`1.83 bpw` IQR-V4, 236.1 GiB, 512K fp8 KV)",
         "weights_md": "[Pearcenator/DeepSeek-V4.1-Flash-1214-V2-IQR-V4-1.83bpw-RAD](https://huggingface.co/Pearcenator/DeepSeek-V4.1-Flash-1214-V2-IQR-V4-1.83bpw-RAD)",
         "extra_config_md": " / [21-preset matrix](configs/tp2-ds41-128gib.yaml)",
-        "readme_notes": "5p PR #4/#5/#7 (`256K fp8 KV`, `draft-suffix: on`, `conf_resolve` fix, `U1_PACK10`, `INDEX_SHORT`, 1D `moe_gather`), `p99 28.6 ms`, `16K PF 6,620`, `64K PF 7,516` (20p Batch 5: `121.9` dec, `c=8 240.3`)",
+        "readme_notes": "5p Dec 26 (PR #24 + PR #11 Engram + `512K fp8 KV`, `draft-suffix: on`, `conf_resolve` fix, `U1_PACK10`, `INDEX_SHORT`), `p99 28.6 ms`, `16K PF 6,620`, `64K PF 7,620` (20p Batch 5: `121.9` dec, `c=8 240.3`)",
     },
     "muse-glimmer-1.5": {
         "name": "Muse Glimmer 1.5 30B",
@@ -149,7 +150,7 @@ MODEL_CATALOG: dict[str, dict[str, Any]] = {
         "color": "#94a3b8",
         "role": "30B multimodal (`IQ8R`, `all_vram`, DFlash2-15 + coupling, `bf16` KV)",
         "weights_md": "[Danielkgr/Muse-Glimmer-1.5-30B-IQ8R-Radiance](https://huggingface.co/Danielkgr/Muse-Glimmer-1.5-30B-IQ8R-Radiance)",
-        "readme_notes": "5p PR #4/#5/#7 (`thr_sp=512`, `int4` sandwich, staggered P2P, RAM vision tower), `p99 22.1 ms`, `c=4 562.4`, `c=8 704.3`, `16K PF 5,605`, `64K PF 5,350`",
+        "readme_notes": "5p Dec 26 (PR #24 + Keptn #558 prefetch + `sample_topk`, `thr_sp=512`, `int4` sandwich, RAM vision tower), `p99 21.8 ms`, `c=8 658.6`, `16K PF 5,605`, `64K PF 5,424`",
     },
 }
 
@@ -395,7 +396,31 @@ def latest_by_model(hist: dict[str, Any]) -> dict[str, dict[str, Any]]:
     return out
 
 
-def render_summary_svg_text(hist: dict[str, Any]) -> str:
+def load_highlights(path: Path | None) -> dict[str, Any]:
+    if path is None or not path.exists():
+        return {
+            "schema_version": 1,
+            "build_label": "Radiance v2.13.0 + TP4-Lab",
+            "updated_cst": "",
+            "highlights": [],
+        }
+    data = json.loads(path.read_text())
+    if not isinstance(data, dict) or not isinstance(data.get("highlights"), list):
+        raise ValueError(f"Invalid highlights file: {path}")
+    return data
+
+
+def compute_sync_tag(hist: dict[str, Any], highlights: dict[str, Any] | None = None) -> str:
+    base = re.sub(r"[^0-9A-Za-z]", "", str(hist.get("updated_utc") or ""))
+    if highlights and highlights.get("highlights"):
+        h_digest = hashlib.sha256(
+            json.dumps(highlights, sort_keys=True, separators=(",", ":")).encode("utf-8")
+        ).hexdigest()[:8]
+        return f"{base}-{h_digest}" if base else h_digest
+    return base
+
+
+def render_summary_svg_text(hist: dict[str, Any], highlights: dict[str, Any] | None = None) -> str:
     latest = latest_by_model(hist)
     rows: list[dict[str, Any]] = []
     for mk, meta in MODEL_CATALOG.items():
@@ -458,6 +483,7 @@ def render_summary_svg_text(hist: dict[str, Any]) -> str:
     pf_w = 290
 
     updated_cst = hist.get("updated_cst") or format_central(dt.datetime.now(dt.timezone.utc))
+    build_label = (highlights or {}).get("build_label") or "Radiance v2.13.0 + TP4-Lab"
 
     parts: list[str] = [
         f'<svg xmlns="http://www.w3.org/2000/svg" width="{width}" height="{height}" viewBox="0 0 {width} {height}" role="img" aria-label="RadianceTP4-Lab production model decode and prefill benchmarks">',
@@ -482,7 +508,7 @@ def render_summary_svg_text(hist: dict[str, Any]) -> str:
         "</defs>",
         f'<rect class="bg" x="0.5" y="0.5" width="{width-1}" height="{height-1}" rx="10" />',
         f'<text class="title" x="{pad_x}" y="34">RadianceTP4-Lab · Production Model Speeds (4x R9700, 210 W)</text>',
-        f'<text class="sub" x="{pad_x}" y="56">Radiance v2.13.0 + TP4-Lab (Waves A-F + Batch 5 + PRs #4/#5/#7) · BetterBench 26.12.2.2 weighted decode &amp; 64K cold prefill</text>',
+        f'<text class="sub" x="{pad_x}" y="56">{html.escape(build_label)} · BetterBench 26.12.2.2 weighted decode &amp; 64K cold prefill</text>',
         f'<rect class="badge" x="{width - pad_x - 196}" y="20" width="196" height="24" rx="12" />',
         f'<text class="badge-txt" x="{width - pad_x - 98}" y="35.5" text-anchor="middle">gfx1201 · 128 GiB VRAM</text>',
         f'<line class="grid" x1="{pad_x}" y1="{header_h - 6}" x2="{width - pad_x}" y2="{header_h - 6}" />',
@@ -550,8 +576,8 @@ def render_summary_svg_text(hist: dict[str, Any]) -> str:
     return "\n".join(parts)
 
 
-def render_summary_svg(hist: dict[str, Any], svg_path: Path) -> None:
-    text = render_summary_svg_text(hist)
+def render_summary_svg(hist: dict[str, Any], svg_path: Path, highlights: dict[str, Any] | None = None) -> None:
+    text = render_summary_svg_text(hist, highlights)
     if not text:
         return
     svg_path.parent.mkdir(parents=True, exist_ok=True)
@@ -560,9 +586,38 @@ def render_summary_svg(hist: dict[str, Any], svg_path: Path) -> None:
 
 README_START = "<!-- BENCHMARKS-TABLE:START -->"
 README_END = "<!-- BENCHMARKS-TABLE:END -->"
+HIGHLIGHTS_START = "<!-- RECENT-HIGHLIGHTS:START -->"
+HIGHLIGHTS_END = "<!-- RECENT-HIGHLIGHTS:END -->"
 
 
-def render_readme_table(hist: dict[str, Any]) -> str:
+def render_readme_highlights(highlights: dict[str, Any]) -> str:
+    items = highlights.get("highlights") or []
+    updated_cst = highlights.get("updated_cst") or ""
+    lines = [
+        HIGHLIGHTS_START,
+        "## Recent Highlights",
+        "",
+    ]
+    if updated_cst:
+        lines.append(
+            f"_Significant engine, preset, and benchmark updates auto-synced from [`docs/highlights.json`](docs/highlights.json) onto both this README and the [interactive dashboard](https://pearcenator.github.io/RadianceTP4-Lab/) · updated {updated_cst}._"
+        )
+        lines.append("")
+    for item in items[:6]:
+        date_s = str(item.get("date_cst") or "").strip()
+        cat_s = str(item.get("category") or "").strip()
+        title_s = str(item.get("title") or "").strip()
+        summary_s = str(item.get("summary") or "").strip()
+        prefix = f"**{date_s}**" if date_s else ""
+        if cat_s:
+            prefix = f"{prefix} (`{cat_s}`)" if prefix else f"(`{cat_s}`)"
+        head = f"{prefix} — **{title_s}:**" if prefix else f"**{title_s}:**"
+        lines.append(f"- {head} {summary_s}")
+    lines.append(HIGHLIGHTS_END)
+    return "\n".join(lines)
+
+
+def render_readme_table(hist: dict[str, Any], highlights: dict[str, Any] | None = None) -> str:
     latest = latest_by_model(hist)
     rows: list[tuple[float, str]] = []
     for mk, meta in MODEL_CATALOG.items():
@@ -605,9 +660,10 @@ def render_readme_table(hist: dict[str, Any]) -> str:
 
     rows.sort(key=lambda r: r[0], reverse=True)
     updated_cst = hist.get("updated_cst") or format_central(dt.datetime.now(dt.timezone.utc))
+    build_label = (highlights or {}).get("build_label") or "Radiance v2.13.0 + TP4-Lab"
     header = [
         README_START,
-        f"Measured on **Radiance `v2.13.0` + TP4-Lab (Waves A–F + Batch 5 + PRs #4/#5/#7)** (`BetterBench v26.12.2.2`, `210 W` per card, `tp-wire: exact`, PCIe 4.0 x16 root ports; auto-synced from [`docs/benchmarks/history.json`](docs/benchmarks/history.json) via [`scripts/record_benchmark.py`](scripts/record_benchmark.py) · updated {updated_cst}):",
+        f"Measured on **{build_label}** (`BetterBench v26.12.2.2`, `210 W` per card, `tp-wire: exact`, PCIe 4.0 x16 root ports; auto-synced from [`docs/benchmarks/history.json`](docs/benchmarks/history.json) via [`scripts/record_benchmark.py`](scripts/record_benchmark.py) · updated {updated_cst}):",
         "",
         "| Model | Role / Quant | Container / Weights | Weighted Decode | Prefill 64K | Code / Reasoning | TTFT p50 | Notes / Required Env | TP4 Config |",
         "| --- | --- | --- | ---: | ---: | ---: | ---: | --- | --- |",
@@ -615,18 +671,35 @@ def render_readme_table(hist: dict[str, Any]) -> str:
     return "\n".join(header + [line for _, line in rows] + [README_END])
 
 
-def sync_readme(hist: dict[str, Any], readme_path: Path, check_only: bool = False) -> bool:
+def sync_readme(
+    hist: dict[str, Any],
+    readme_path: Path,
+    highlights: dict[str, Any] | None = None,
+    check_only: bool = False,
+) -> bool:
     if not readme_path.exists():
         return True
     cur = readme_path.read_text()
-    i0 = cur.find(README_START)
-    i1 = cur.find(README_END)
+    new_text = cur
+
+    if highlights and highlights.get("highlights"):
+        h0 = new_text.find(HIGHLIGHTS_START)
+        h1 = new_text.find(HIGHLIGHTS_END)
+        if h0 < 0 or h1 < 0 or h1 < h0:
+            if check_only:
+                return False
+        else:
+            want_hl = render_readme_highlights(highlights)
+            new_text = new_text[:h0] + want_hl + new_text[h1 + len(HIGHLIGHTS_END):]
+
+    i0 = new_text.find(README_START)
+    i1 = new_text.find(README_END)
     if i0 < 0 or i1 < 0 or i1 < i0:
-        return True
-    want_block = render_readme_table(hist)
-    new_text = cur[:i0] + want_block + cur[i1 + len(README_END):]
-    # Bust GitHub's Camo/CDN image cache whenever history.json updates so summary.svg never shows stale numbers.
-    vtag = re.sub(r"[^0-9A-Za-z]", "", str(hist.get("updated_utc") or ""))
+        return not check_only
+    want_block = render_readme_table(hist, highlights)
+    new_text = new_text[:i0] + want_block + new_text[i1 + len(README_END):]
+    # Bust GitHub's Camo/CDN image cache whenever history.json or highlights.json updates so summary.svg never shows stale numbers.
+    vtag = compute_sync_tag(hist, highlights)
     if vtag:
         new_text = re.sub(
             r"docs/benchmarks/summary\.svg(?:\?v=[0-9A-Za-z_-]+)?",
@@ -640,13 +713,38 @@ def sync_readme(hist: dict[str, Any], readme_path: Path, check_only: bool = Fals
     return True
 
 
+def sync_dashboard(
+    hist: dict[str, Any],
+    dashboard_path: Path | None,
+    highlights: dict[str, Any] | None = None,
+    check_only: bool = False,
+) -> bool:
+    if dashboard_path is None or not dashboard_path.exists():
+        return True
+    cur = dashboard_path.read_text()
+    vtag = compute_sync_tag(hist, highlights)
+    if not vtag:
+        return True
+    pat = re.compile(r'(const DASHBOARD_DATA_VERSION = ")[^"]*(";\s*)')
+    if not pat.search(cur):
+        return False if check_only else True
+    new_text = pat.sub(rf'\g<1>{vtag}\g<2>', cur, count=1)
+    if check_only:
+        return new_text == cur
+    if new_text != cur:
+        dashboard_path.write_text(new_text)
+    return True
+
+
 def main() -> None:
-    ap = argparse.ArgumentParser(description="Record BetterBench JSON runs and regenerate README SVG + table.")
+    ap = argparse.ArgumentParser(description="Record BetterBench JSON runs and regenerate README SVG, highlights, table, and dashboard stamp.")
     ap.add_argument("--history", type=Path, default=Path("docs/benchmarks/history.json"))
     ap.add_argument("--svg", type=Path, default=Path("docs/benchmarks/summary.svg"))
     ap.add_argument("--readme", type=Path, default=Path("README.md"))
-    ap.add_argument("--render-only", action="store_true", help="Only regenerate summary.svg and README.md from history.json")
-    ap.add_argument("--check", action="store_true", help="Verify summary.svg and README.md match history.json without writing")
+    ap.add_argument("--highlights", type=Path, default=None)
+    ap.add_argument("--dashboard", type=Path, default=None)
+    ap.add_argument("--render-only", action="store_true", help="Only regenerate summary.svg, README.md, and dashboard stamp from history.json + highlights.json")
+    ap.add_argument("--check", action="store_true", help="Verify summary.svg, README.md, and docs/index.html match history.json + highlights.json without writing")
     ap.add_argument("--model-key", choices=sorted(MODEL_CATALOG.keys()))
     ap.add_argument("--radiance-version", default="v2.13.0")
     ap.add_argument("--label", default="")
@@ -657,16 +755,24 @@ def main() -> None:
     ap.add_argument("--run-id", default=None)
     args = ap.parse_args()
 
+    docs_dir = args.history.parent.parent if args.history.parent.name == "benchmarks" else args.readme.parent / "docs"
+    highlights_path = args.highlights if args.highlights is not None else docs_dir / "highlights.json"
+    dashboard_path = args.dashboard if args.dashboard is not None else docs_dir / "index.html"
+
     hist = load_history(args.history)
+    highlights = load_highlights(highlights_path) if highlights_path.exists() else None
     if args.check:
-        ok_svg = args.svg.exists() and args.svg.read_text() == render_summary_svg_text(hist)
-        ok_readme = sync_readme(hist, args.readme, check_only=True)
-        if not ok_svg or not ok_readme:
+        ok_svg = args.svg.exists() and args.svg.read_text() == render_summary_svg_text(hist, highlights)
+        ok_readme = sync_readme(hist, args.readme, highlights, check_only=True)
+        ok_dash = sync_dashboard(hist, dashboard_path, highlights, check_only=True)
+        if not ok_svg or not ok_readme or not ok_dash:
             raise SystemExit(
-                f"Benchmark drift detected: summary.svg={'ok' if ok_svg else 'STALE'}, "
-                f"README.md={'ok' if ok_readme else 'STALE'}. Run: python3 scripts/record_benchmark.py --render-only"
+                f"Benchmark/dashboard drift detected: summary.svg={'ok' if ok_svg else 'STALE'}, "
+                f"README.md={'ok' if ok_readme else 'STALE'}, "
+                f"docs/index.html={'ok' if ok_dash else 'STALE'}. "
+                f"Run: python3 scripts/record_benchmark.py --render-only"
             )
-        print("Benchmarks in sync (history.json == summary.svg == README.md)")
+        print("Benchmarks & dashboard in sync (history.json + highlights.json == summary.svg == README.md == docs/index.html)")
         return
 
     if not args.render_only:
@@ -691,9 +797,10 @@ def main() -> None:
         )
     else:
         save_history(args.history, hist)
-    render_summary_svg(hist, args.svg)
-    sync_readme(hist, args.readme)
-    print(f"Wrote {args.svg} and synced {args.readme}")
+    render_summary_svg(hist, args.svg, highlights)
+    sync_readme(hist, args.readme, highlights)
+    sync_dashboard(hist, dashboard_path, highlights)
+    print(f"Wrote {args.svg}, synced {args.readme}, and stamped {dashboard_path}")
 
 
 if __name__ == "__main__":

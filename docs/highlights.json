@@ -1,0 +1,31 @@
+{
+  "schema_version": 1,
+  "build_label": "Radiance v2.13.0 + TP4-Lab (Dec 26: PR #24, PR #11, 1M KV Streaming, Hero #549, Keptn #550/#558, 512K Ctx)",
+  "updated_cst": "Dec 26, 2026 · 4:30 p.m. CST",
+  "highlights": [
+    {
+      "date_cst": "Dec 26, 2026",
+      "category": "Speed",
+      "title": "New BetterBench 26.12.2.2 records across five production models",
+      "summary": "Hero #549 decode prefetch and GDP route-ahead, Keptn #550 chained dsa_score_fp8, Keptn #558 Glimmer prefetch, and fleet-wide multi-block sample_topk_slices_f32 lifted Mistral Nano 95B decode from 369.5 to 382.1 tok/s (c=8 from 882.7 to 943.6), Mistral Flash 422B from 154.8 to 157.9 tok/s (p99 22.0 ms), Hy4.1 Flash from 188.3 to 189.1 tok/s (c=8 from 439.0 to 447.5, 64K prefill 5,952), Muse Glimmer 1.5 to 265.0 tok/s (64K prefill 5,424), and DeepSeek V4.1 Flash to 127.7 tok/s (64K prefill 7,620)."
+    },
+    {
+      "date_cst": "Dec 26, 2026",
+      "category": "Context",
+      "title": "1M-token Mistral Flash 422B streaming and 512K per-lane context on DeepSeek V4.1 & Nano 95B",
+      "summary": "Integrated unikiteam TP4 KV streaming plus Candidate 1B shared host mirrors for Mistral Flash 422B (cutting host mirror RAM from 40.2 GiB to 10.05 GiB across 1.57M live tokens in configs/tp4-nemochonk-flash-1m-8lane-256gib.yaml), and doubled per-lane context from 256K to 512K on DeepSeek V4.1 Flash (4.0 full sessions, 0 B spill) and Mistral Nano 95B (4.9 full sessions)."
+    },
+    {
+      "date_cst": "Dec 26, 2026",
+      "category": "Engine",
+      "title": "PR #24 TP4 rollup, PR #11 Engram reader, and mandatory kernel/push verification gates",
+      "summary": "Landed the Wave 10 TP4 rollup (zero-wedge Hy4.1 stability, FP8 KV transpose fixes, shared-prefix checkpoints), opticblu PR #11 unified O_DIRECT/io_uring Engram reader with gather-ahead safety, and scripts/pr_gate.sh plus an automatic pre-push hook keeping the GitHub dashboard, summary SVG, and README highlights synced on every push."
+    },
+    {
+      "date_cst": "Dec 25, 2026",
+      "category": "Engine",
+      "title": "Native Apache-2.0 lossless BF16 Engram codec and reasoning_effort server fixes",
+      "summary": "Ported lossless 11-bit BF16 Engram blocks (ktq_eblock) natively into libavx, libquant, Hy4.1 Flash, and DeepSeek V4.1; fixed seven reasoning_effort routing bugs across /v1/chat/completions, /v1/responses, and /tokenize; and retired Hy4.0 Flash in favor of Hy4.1 Flash as the default live model."
+    }
+  ]
+}
