@@ -480,8 +480,11 @@ __global__ __launch_bounds__(256) void ds41_index_score_kernel(DsScoreArgs a) {
  * a single LDS add, which keeps the first pass (most keys share their top bits) off the atomic
  * unit. Up to kDsCache keys stay in LDS after the first pass. */
 constexpr int kDsSelThreads = 1024;
-constexpr int kDsCache = 8192;
+constexpr int kDsCache = 4096;
 constexpr int kDsCacheUse = kDsCache;               /* rows up to this many keys run from LDS */
+/* 4096 keys (16 KiB) + DsSelShared (8.3 KiB) = 24.7 KiB: two 1024-thread workgroups fit a
+ * gfx1201 CU's 64 KiB LDS. Larger rows re-run the pure Get functors in ds_select/ds_emit
+ * instead of staging keys, which gives the same bits. */
 
 struct DsSelShared {
     uint32_t hist[2048];
@@ -697,13 +700,14 @@ __global__ __launch_bounds__(kDsSelThreads) void ds41_index_topk_split1_kernel(D
     n = n < 0 ? 0 : (n > a.chunk ? a.chunk : n);
     const DsTopkKey get{ a.t.sc + m * a.t.sr, a.t.keep ? a.t.keep + m * a.t.kr : nullptr, a.t.scs,
                          a.t.kcs, j0, a.t.block, a.t.bshift };
-    ds_select(get, (uint32_t)n, (uint32_t)a.t.K, cache, &s);
+    uint32_t* cc = n <= (uint32_t)kDsCacheUse ? cache : nullptr;
+    ds_select(get, (uint32_t)n, (uint32_t)a.t.K, cc, &s);
     unsigned long long* out = a.cand + (m * a.nch + c) * (long)a.t.K;
     int* cnt = a.cnt + m * a.nch + c;
-    ds_emit(get, (uint32_t)n, cache, &s,
+    ds_emit(get, (uint32_t)n, cc, &s,
             [&](uint32_t i, bool take, uint32_t o) {
                 if (take)
-                    out[o] = ((unsigned long long)cache[i] << 32) |
+                    out[o] = ((unsigned long long)(cc ? cc[i] : get(i)) << 32) |
                              (unsigned long long)(uint32_t)(j0 + (long)i);
             },
             [&](uint32_t tot) { if (threadIdx.x == 0) *cnt = (int)tot; });

@@ -2875,6 +2875,49 @@ struct CvRun {
 
 }  // namespace
 
+/* The Engram table as DeepSeek-V4.1-Flash-1214 ships it: fp8_e4m3 codes with an e8m0 scale
+ * per 32, read in place by embed_lookup_planes. The declare names the stored planes
+ * (code_dtype/scale_dtype) so the shape hook describes the real dtypes instead of the
+ * historical i8/bf16 defaults, and the views carry the plane dtypes and group geometry. An
+ * i8/bf16 affine table declares exactly as before: no code_dtype/scale_dtype anywhere. */
+TEST(ds41_engram_e4m3_e8m0_planes_name_their_plane_dtypes) {
+    for (bool fp8 : { true, false }) {
+        Ds41Meta dm(2, false, false, 3, /*engram=*/true);
+        RadBuilder b;
+        b.kv_block = 2;
+        ds41_encs(b);
+        const RadEncoding ple = fp8 ? rad_enc_affine(RAD_F8E4M3, RAD_E8M0, 1, 32)
+                                    : rad_enc_affine(RAD_I8, RAD_BF16, 1, 32);
+        b.encs.insert(b.encs.begin(), { "per_layer_token_embd.weight", ple });
+        const RadBuildCtx build = ds41_ctx(RAD_BF16, 0, 1);
+        int rc = RAD_OK;
+        const std::string err = stderr_of([&] { rc = deepseek41::declare(&b, &dm.meta, &build); });
+        if (rc != RAD_OK) std::fprintf(stderr, "%s", err.c_str());
+        REQUIRE_EQ(rc, RAD_OK);
+        const RecWeight* codes = find_w(b, "per_layer_token_embd.weight");
+        const RecWeight* scale = find_w(b, "per_layer_token_embd.scale");
+        REQUIRE(codes != nullptr && scale != nullptr);
+        CHECK_EQ(codes->d.dtype, fp8 ? (uint32_t)RAD_F8E4M3 : (uint32_t)RAD_I8);
+        CHECK_EQ(scale->d.dtype, fp8 ? (uint32_t)RAD_E8M0 : (uint32_t)RAD_BF16);
+        CHECK_EQ(codes->d.shape[0], (int64_t)64);  /* ple.head_vocab_sizes: 4 x 16 */
+        CHECK_EQ(codes->d.shape[1], (int64_t)32);  /* embedding_length_per_layer_input */
+        CHECK_EQ(scale->d.shape[0], (int64_t)64);
+        CHECK_EQ(scale->d.shape[1], (int64_t)1);   /* 32 / group 32 */
+        int planes = 0;
+        for (const auto& o : b.ops) {
+            if (o.op != "embed_lookup_planes") continue;
+            ++planes;
+            CHECK_EQ(pint(&o, "group"), (long long)32);
+            CHECK_EQ(pint(&o, "n_embd"), (long long)32);
+            CHECK_EQ(pint(&o, "n_vocab"), (long long)64);
+            CHECK_EQ(pstr(&o, "dtype"), "bf16");
+            CHECK_EQ(pstr(&o, "code_dtype"), fp8 ? "fp8_e4m3" : "<absent>");
+            CHECK_EQ(pstr(&o, "scale_dtype"), fp8 ? "e8m0" : "<absent>");
+        }
+        CHECK_EQ(planes, 1);  /* one Engram layer (layer 1) */
+    }
+}
+
 /* GLP's hc_fold_pre_engram site (core/cvec.cpp, read_glp), on one rank and on each of three. A
  * vector that is loaded but not asked for changes no issued op: every step issues the stock
  * program, op for op. A steered step issues one hc_project_mean after each steered layer's post
