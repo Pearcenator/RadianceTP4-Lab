@@ -617,7 +617,8 @@ struct NemoChonkMoe {
         /* ML5-06 PR2 fused w1 epilogue (moe_gemm_iqr `relu2` launch arg) writes eff.q/s
          * directly for decode runs <= 2; `egu` is ALWAYS allocated: runs > 2 and prefill
          * fall back to the BF16 tile path, which writes `egu`. Never drop it here.
-         * (Wiring relu2/q/s into MoeQ::declare's op[0]/gq_exp lives in rad_block_moe_q.h.) */
+         * Wired in MoeQ::declare (RADIANCE_ML5_FUSED_W1=1, default off): a per-cohort
+         * op_gu_fused beside op[0]; passes of <= 2 rows issue it and skip gq_exp. */
         m->egu = 0;
         m->egu = decl_b(b, nm.f("%s", egu_name), RAD_BF16, { slots, eff_w });
         if (!m->egu) return RAD_E_INVAL;
