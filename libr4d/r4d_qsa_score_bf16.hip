@@ -60,7 +60,7 @@ constexpr int kQT      = 4;               // query rows a workgroup, and the gri
 // max_ctx and would mostly score padding. nc is an upper bound for every query in the chunk;
 // qsa_select applies the exact per-query bound from `pos`.
 template <int VPL, int HEADS>
-__global__ __launch_bounds__(kThreads) R4D_WAVES(HEADS * VPL >= 32 ? 6 : 8) void qsa_score_kernel(
+__global__ __launch_bounds__(kThreads) R4D_WAVES(HEADS * VPL >= 32 ? 4 : 8) void qsa_score_kernel(
     const __hip_bfloat16* __restrict__ q, const __hip_bfloat16* __restrict__ bk,
     const int32_t* __restrict__ bt, const int32_t* __restrict__ cu,
     const int32_t* __restrict__ nc, float* __restrict__ out,
@@ -114,20 +114,10 @@ __global__ __launch_bounds__(kThreads) R4D_WAVES(HEADS * VPL >= 32 ? 6 : 8) void
         }
         const int b1 = (b0 + kWaves * kBPW) < nbs ? (b0 + kWaves * kBPW) : nbs;
 
-        /* The query tile in registers (kQT * HEADS * VPL, 64 at this model's shape), loaded once
-         * for all of this workgroup's blocks; in LDS every block would re-read it, and LDS issue
-         * is this kernel's bottleneck. A query past the part reads its last row, unscored. */
-        float qv[kQT][HEADS][VPL];
-#pragma unroll
-        for (int mi = 0; mi < kQT; ++mi) {
-            const int row = m + (mi < nq ? mi : nq - 1);
-#pragma unroll
-            for (int h = 0; h < HEADS; ++h) {
-                const __hip_bfloat16* qp = q + (size_t)row * q_ld + (size_t)h * n + lane * VPL;
-#pragma unroll
-                for (int jj = 0; jj < VPL; ++jj) qv[mi][h][jj] = __bfloat162float(qp[jj]);
-            }
-        }
+        /* Query rows are loaded per (query, head) inside the scoring loop below: the tile
+         * form (kQT * HEADS * VPL, up to 256 floats) pushed HEADS * VPL >= 32 shapes past
+         * the VGPR cap and spilled. A head's slice is one transient VPL-float array, and
+         * the rows stay L1-hot across this workgroup's blocks. */
 
         /* Issue all of this wave's loads before scoring: each block is two dependent reads (page
          * id, then key), so all page ids are read first, then all keys, instead of 2 * kBPW
@@ -193,9 +183,14 @@ __global__ __launch_bounds__(kThreads) R4D_WAVES(HEADS * VPL >= 32 ? 6 : 8) void
                 float dv[HEADS];
 #pragma unroll
                 for (int h = 0; h < HEADS; ++h) {
+                    const __hip_bfloat16* qp = q + (size_t)(m + mi) * q_ld + (size_t)h * n
+                                             + lane * VPL;
+                    float qv_h[VPL];
+#pragma unroll
+                    for (int jj = 0; jj < VPL; ++jj) qv_h[jj] = __bfloat162float(qp[jj]);
                     float d = 0.0f;
 #pragma unroll
-                    for (int j = 0; j < VPL; ++j) d = fmaf(qv[mi][h][j], kv[j], d);
+                    for (int j = 0; j < VPL; ++j) d = fmaf(qv_h[j], kv[j], d);
                     dv[h] = d;
                 }
 #pragma unroll
