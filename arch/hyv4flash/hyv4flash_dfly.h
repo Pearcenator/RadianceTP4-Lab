@@ -384,6 +384,7 @@ struct Dfly {
                    kv_norm = 0, kv_b = 0, gate = 0, out = 0, post_norm = 0, sinks = 0, gu = 0,
                    down = 0;
         rad_buf tab = 0, len = 0, cnt = 0;
+        rad_buf q_b_out = 0;   /* q_flat when op_qsplit, else the rank-3 q the copies slice */
         Proj p_qa, p_qb, p_kva, p_gate, p_out, p_gu, p_down;
         rad_op op_tab = 0, op_attn_norm = 0, op_qa_norm = 0, op_qn = 0,
                op_qr = 0, op_q_rope = 0, op_qsplit = 0, op_kv_norm = 0, op_k_rope = 0, op_store = 0,
@@ -427,7 +428,8 @@ struct Dfly {
                f_gate1 = 0, f_gate2 = 0, c_hnorm = 0, c_enorm = 0, c_gate = 0, c_up = 0,
                c_down = 0, lc_down = 0, lc_out = 0, lc_slot_scale = 0, out_norm = 0;
     rad_buf final_hidden = 0;
-    rad_buf x = 0, xn = 0, y = 0, ffgu = 0, ffo = 0, qa = 0, q = 0, q_nope = 0, q_rope = 0,
+    rad_buf x = 0, xn = 0, y = 0, ffgu = 0, ffo = 0, qa = 0, q = 0, q_flat = 0,
+            q_nope = 0, q_rope = 0,
             row = 0, q_lat = 0, lat = 0, ao = 0, gt = 0, ag = 0, o = 0, z = 0;
     rad_buf qa_raw = 0;   /* q_a's output, which a fused q residual norm reads */
     rad_buf row0 = 0, row_s = 0, ea = 0, th = 0, cat = 0, fu = 0, fu_g = 0;
@@ -590,7 +592,12 @@ struct Dfly {
         ffgu = bf("ffn_gate_up", { Md, 2 * F });
         ffo = bf("ffn_act", { Md, F });
         qa = bf("q_a", { Md, s.q_lora });
+        /* q_b's output has two declarations of the same contiguous bytes: q is the rank-3
+         * [Md, H, Q] view the fallback's per-head column slices need, q_flat the rank-2
+         * [Md, H*Q] view q_split_rope takes. Each layer's q_b writes the one its op_qsplit
+         * declare actually selected, so a refused optional op still falls back cleanly. */
         q = bf("q", { Md, H, Q });
+        q_flat = bf("q_flat", { Md, H * Q });
         q_nope = bf("q_nope", { Md, H * N });
         q_rope = bf("q_rope", { Md, H * RO });
         row = bf("kv_row", { Md, L + RO });
@@ -669,7 +676,7 @@ struct Dfly {
             gath = decl_b(b, nm.f("dfly.cand_gathered"), RAD_F32, { S, s.world * R, 2 });
             if (!pairs || !gath) return RAD_E_INVAL;
         }
-        if (!tokens || !x || !xn || !y || !ffgu || !ffo || !qa || !q || !q_nope ||
+        if (!tokens || !x || !xn || !y || !ffgu || !ffo || !qa || !q || !q_flat || !q_nope ||
             !q_rope || !row || !q_lat || !lat || !ao || !gt || !ag || !o || !z || !row0 ||
             (fuse012 && (!row_s || !fu_g)) || !ea ||
             !th || !cat || !fu || !rowk || !zk || !pe || !ccat || !cg || !cup ||
@@ -885,19 +892,14 @@ struct Dfly {
             d.op_qa_norm =
                 decl_rmsnorm(b, Md, s.q_lora, dfly_eps, d.qa_norm, d.ra ? qa_raw : qa, qa);
             RAD_ARCH_TRY(d.t_qres.declare(b, nm, Md, "dfly.attn_q_resid", li, RAD_BF16, s.q_lora, qa));
-            RAD_ARCH_TRY(linear(d.p_qb, ln + ".attn_q_b", gi, Md, H * Q, s.q_lora, d.q_b, qa, q, RAD_SHARD_ROW, {}));
-            /* the q residual's norm writes q_b's codes: its quantiser then issues none */
-            if (d.ra && qplans(d.p_qb) && d.p_qb.lin.form.rot &&
-                s.q_lora % d.p_qb.lin.g8 == 0)
-                d.op_qa_norm_q = decl_norm_codes(b, Md, s.q_lora, dfly_eps, d.qa_norm, qa_raw, qa,
-                                                 d.p_qb.lin.q8, d.p_qb.lin.s8, d.p_qb.lin.g8);
             /* The sparse layers' rotary (vLLM's `target_rope_parameters`): M-RoPE where the
              * program serves pictures, at the pass's rotary positions (the card keeps each row's
              * offset to its index, as it does for decode rows). q_b stays one tensor (the manifest
              * is the checkpoint's): its output is split a head at a time into the nope and rope
              * parts, in one q_split_rope launch where a library serves it -- the two copies and
              * the rope below, byte-identical -- else the three-op chain. No yarn/llama3 is used
-             * here (decl_rope_gptj passes neither), so the fused form's defaults match. */
+             * here (decl_rope_gptj passes neither), so the fused form's defaults match. Declare
+             * the fused op before q_b so its rank-2 input view is the one q_b writes. */
             const char* sec = s.mrope ? s.mrope_sparse.c_str() : nullptr;
             if (rad_op_declared(b, "q_split_rope")) {
                 d.op_qsplit = (sec && *sec)
@@ -906,13 +908,21 @@ struct Dfly {
                                RAD_INT("rotary_dim", RO), RAD_F64("theta", s.theta_sparse),
                                RAD_F64("scale", 1.0), RAD_STR("mode", "imrope_gptj"),
                                RAD_STR("sections", sec) },
-                             {}, { q }, { q_nope, q_rope })
+                             {}, { q_flat }, { q_nope, q_rope })
                     : mk_opt(b, "q_split_rope",
                              { RAD_RANGE("M", 1, Md), RAD_INT("n_head", H), RAD_INT("nope_dim", N),
                                RAD_INT("rotary_dim", RO), RAD_F64("theta", s.theta_sparse),
                                RAD_F64("scale", 1.0), RAD_STR("mode", "gptj") },
-                             {}, { q }, { q_nope, q_rope });
+                             {}, { q_flat }, { q_nope, q_rope });
             }
+            d.q_b_out = d.op_qsplit ? q_flat : q;
+            RAD_ARCH_TRY(linear(d.p_qb, ln + ".attn_q_b", gi, Md, H * Q, s.q_lora, d.q_b, qa,
+                                d.q_b_out, RAD_SHARD_ROW, {}));
+            /* the q residual's norm writes q_b's codes: its quantiser then issues none */
+            if (d.ra && qplans(d.p_qb) && d.p_qb.lin.form.rot &&
+                s.q_lora % d.p_qb.lin.g8 == 0)
+                d.op_qa_norm_q = decl_norm_codes(b, Md, s.q_lora, dfly_eps, d.qa_norm, qa_raw, qa,
+                                                 d.p_qb.lin.q8, d.p_qb.lin.s8, d.p_qb.lin.g8);
             if (!d.op_qsplit) {
                 d.op_qn = decl_copy(b, Md, H * N, RAD_BF16, q, q_nope);
                 d.op_qr = decl_copy(b, Md, H * RO, RAD_BF16, q, q_rope);
@@ -1529,9 +1539,9 @@ struct Dfly {
             else
                 RAD_ISSUE_N(c, d.op_qa_norm, M, brows(qa_in, M), RAD_W(d.qa_norm), brows(qa, M));
             d.t_qres.step(c, brows(qa, M), M);
-            run(c, d.p_qb, qa, q, M, d.op_qa_norm_q != 0);
+            run(c, d.p_qb, qa, d.q_b_out, M, d.op_qa_norm_q != 0);
             if (d.op_qsplit) {
-                RAD_ISSUE_N(c, d.op_qsplit, M, brows(q, M), rpos, brows(q_nope, M),
+                RAD_ISSUE_N(c, d.op_qsplit, M, brows(q_flat, M), rpos, brows(q_nope, M),
                             brows(q_rope, M));
             } else {
                 RadOperand qn = brows(q, M), qr = qn;

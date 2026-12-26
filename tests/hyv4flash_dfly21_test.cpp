@@ -144,6 +144,18 @@ const RecWeight* find_w_local(const RadBuilder& b, const std::string& name) {
     return nullptr;
 }
 
+const RecBuf* find_buf_local(const RadBuilder& b, const std::string& name) {
+    for (const RecBuf& buf : b.bufs)
+        if (buf.name == name) return &buf;
+    return nullptr;
+}
+
+rad_buf buf_handle(const RadBuilder& b, const std::string& name) {
+    for (size_t i = 0; i < b.bufs.size(); ++i)
+        if (b.bufs[i].name == name) return (rad_buf)(i + 1);
+    return 0;
+}
+
 int count_dfly_rmsnorm_with_eps(const RadBuilder& b, double want_eps) {
     int n = 0;
     for (const RecOp& o : b.ops) {
@@ -738,16 +750,37 @@ TEST(hyv4flash_dfly21_q_split_rope_single_launch_and_fallback) {
         const auto& df = hyv4flash::models[0]->df;
         REQUIRE(df.served);
         CHECK_EQ(count_ops(b, "q_split_rope"), 2);
+        /* The fused input is a flat rank-2 view; q_nope/q_rope were already rank 2. */
+        const RecBuf* qf = find_buf_local(b, "dfly.q_flat");
+        const RecBuf* q3 = find_buf_local(b, "dfly.q");
+        const RecBuf* qn = find_buf_local(b, "dfly.q_nope");
+        const RecBuf* qr = find_buf_local(b, "dfly.q_rope");
+        REQUIRE(qf && q3 && qn && qr);
+        CHECK_EQ(qf->d.rank, 2u);
+        CHECK_EQ(qf->d.shape[0], df.Md);
+        CHECK_EQ(qf->d.shape[1], 4 * (16 + 16));
+        CHECK_EQ(q3->d.rank, 3u);  /* the fallback's per-head slices keep their view */
+        CHECK_EQ(q3->d.shape[1], 4);
+        CHECK_EQ(q3->d.shape[2], 16 + 16);
+        CHECK_EQ(qn->d.rank, 2u);
+        CHECK_EQ(qn->d.shape[1], 4 * 16);
+        CHECK_EQ(qr->d.rank, 2u);
+        CHECK_EQ(qr->d.shape[1], 4 * 16);
+        const rad_buf qf_h = buf_handle(b, "dfly.q_flat");
+        const rad_buf qn_h = buf_handle(b, "dfly.q_nope");
+        const rad_buf qr_h = buf_handle(b, "dfly.q_rope");
         for (const auto& d : df.lay) {
             REQUIRE(d.op_qsplit != 0);
             CHECK_EQ(d.op_qn, (rad_op)0);
             CHECK_EQ(d.op_qr, (rad_op)0);
             CHECK_EQ(d.op_q_rope, (rad_op)0);
+            CHECK_EQ(d.q_b_out, qf_h);
             const RecOp* o = b.op_of(d.op_qsplit);
             REQUIRE(o);
             CHECK_EQ(pint(o, "n_head"), 4);
             CHECK_EQ(pint(o, "nope_dim"), 16);
             CHECK_EQ(pint(o, "rotary_dim"), 16);
+            CHECK(std::find(o->reads.begin(), o->reads.end(), qf_h) != o->reads.end());
         }
         DraftHarness h(b, sparse_kv_handle(b), 1, 7);
         hyv4flash::step(&h.ctx, &h.batch);
@@ -756,7 +789,17 @@ TEST(hyv4flash_dfly21_q_split_rope_single_launch_and_fallback) {
         for (const RecIssue& is : h.ctx.issues) {
             const RecOp* o = b.op_of(is.op);
             REQUIRE(o);
-            if (o->op == "q_split_rope") ++n_qsplit;
+            if (o->op == "q_split_rope") {
+                ++n_qsplit;
+                /* Issued as {q_flat, pos, q_nope, q_rope}, all full-width rank-2 views. */
+                REQUIRE(is.opd.size() == 4);
+                CHECK_EQ(is.opd[0].handle, qf_h);
+                CHECK_EQ(is.opd[0].rows, (int64_t)7);
+                CHECK_EQ(is.opd[0].cols, (int64_t)0);
+                CHECK_EQ(is.opd[0].offset, (int64_t)0);
+                CHECK_EQ(is.opd[2].handle, qn_h);
+                CHECK_EQ(is.opd[3].handle, qr_h);
+            }
             if (o->op == "mla_attn_sel_sink") {
                 ++n_attn;
                 if (is.opd.size() > 7) ++n_attn_with_pos;  /* 7 + optional rope_pos */
@@ -776,8 +819,13 @@ TEST(hyv4flash_dfly21_q_split_rope_single_launch_and_fallback) {
         const auto& df = hyv4flash::models[0]->df;
         REQUIRE(df.served);
         CHECK_EQ(count_ops(b, "q_split_rope"), 0);
+        const RecBuf* q3 = find_buf_local(b, "dfly.q");
+        REQUIRE(q3);
+        CHECK_EQ(q3->d.rank, 3u);
+        const rad_buf q_h = buf_handle(b, "dfly.q");
         for (const auto& d : df.lay) {
             CHECK_EQ(d.op_qsplit, (rad_op)0);
+            CHECK_EQ(d.q_b_out, q_h);
             REQUIRE(d.op_qn != 0 && d.op_qr != 0 && d.op_q_rope != 0);
         }
         DraftHarness h(b, sparse_kv_handle(b), 1, 7);
