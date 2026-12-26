@@ -337,8 +337,10 @@ inline int GdpQ::declare(RadBuilder* b, Names& nm, const Geom& geom, const Confi
     }
     if (fuse_prefill) {
         const rad_weight w_chunk_fused[4] = { w_a_log, w_dt_bias, w_conv, w_ab };
+        /* Reads declare the union: non-cut prefill reads w.in/w.h.x (fused), ckpt-cut
+         * pieces read w.qkv/w.ab (unfused); liveness is conservative either way. */
         op_chunk = rw(b, rad_decl_op(b, "gdp_chunk", pc, pc_n, w_chunk_fused, 4),
-                      { w.in, w.h.x }, { w.core });
+                      { w.in, w.h.x, w.qkv, w.ab }, { w.core });
     } else {
         op_chunk = rw(b, rad_decl_op(b, "gdp_chunk", pc, pc_n, w_decay, 2),
                       { w.qkv, w.ab }, { w.core });
@@ -403,7 +405,7 @@ inline void GdpQ::step(RadCtx* c, const RadBatch* batch) const {
                          "sequence alone and its cut rows (rad_ckpt_cuts)");
         return;
     }
-    if (!fuse_ab || (D < S && !fuse_prefill))
+    if (!fuse_ab || (D < S && !fuse_prefill) || n_cut > 0)
         RAD_ISSUE_N(c, op_ab, T, brows(w.h.x, T), RAD_W(w_ab), brows(w.ab, T));
     for (int verify = 1; verify >= 0; --verify) {
         const int64_t seq0 = verify ? 0 : D, seqs = verify ? D : S - D, rows = verify ? DT : T;
