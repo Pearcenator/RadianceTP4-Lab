@@ -799,8 +799,9 @@ __device__ __forceinline__ void merge_sink_body(const float* scratch, const floa
 /* Wave-group tiled sliding/paged MLA prefill (BQ query rows x 16 heads per BQ*128-thread
  * workgroup). Repurposes HG=BQ wave-groups so group = wave >> 2 owns query row r = r0 + group
  * while all groups share the single staged key tile keys[16 * kPitch] in LDS (KB=1).
- * BQ=4: ~36.5 KiB LDS (1 WG/CU). BQ=2 (RADIANCE_MLA_BQ4=2): partial halves, ~26.8 KiB LDS
- * (< 32 KiB, 2 WG/CU); same chunk/partial order as BQ=4, so bit-identical.
+ * BQ=4 (RADIANCE_MLA_BQ4=4): ~36.5 KiB LDS (1 WG/CU). BQ=2 (the default, and
+ * RADIANCE_MLA_BQ4=2): partial halves, ~26.8 KiB LDS (< 32 KiB, 2 WG/CU); same
+ * chunk/partial order as BQ=4, so bit-identical.
  * Uses a 1D flattened grid (n_rtiles * n_htiles) to avoid blockIdx.y (TTMP7) on gfx12.
  * Active rows sharing one sequence share span_pages and walk [min_lo, max_hi) with per-group
  * visibility masks; tiles crossing a sequence boundary fall back to cooperative bq=1 per group. */
@@ -1454,15 +1455,15 @@ int sink_body(const RadArgs* a, RadStream stream) {
         }
     }
     /* `kb`: an explicit op `kb` wins; else RADIANCE_MLA_KB=1|2; else KB=1 for the stable
-     * decode band at HG<=2 (LDS 23-27 KiB < 32 KiB -> 2 WG/CU; KB is schedule-only, so the
-     * sink law is unchanged), KB=2 elsewhere. */
+     * decode band and for SEL decode at HG<=2 (LDS 23-28.4 KiB < 32 KiB -> 2 WG/CU; KB is
+     * schedule-only, so the sink law is unchanged), KB=2 elsewhere. */
     long kb = kb_in;
     if (!kb) {
         static const int s_kb_env = []() {
             const char* e = std::getenv("RADIANCE_MLA_KB");
             return e && (e[0] == '1' || e[0] == '2') ? e[0] - '0' : 0;
         }();
-        kb = s_kb_env ? s_kb_env : (stable && hg <= 2 ? 1 : 2);
+        kb = s_kb_env ? s_kb_env : ((stable || SEL) && hg <= 2 ? 1 : 2);
     }
     const SinkMeta m{ q.stride[0],
                       q.stride[1],
@@ -1528,7 +1529,10 @@ int sink_body(const RadArgs* a, RadStream stream) {
     if constexpr (!SEL) {
         static const int s_bq4_env = []() {
             const char* e = std::getenv("RADIANCE_MLA_BQ4");
-            return !e || e[0] == '1' ? 4 : e && e[0] == '2' ? 2 : 0;
+            /* Default BQ=2 (< 32 KiB LDS, 2 WG/CU, bit-identical to BQ=4); explicit
+             * RADIANCE_MLA_BQ4=4 (or legacy '1') keeps BQ=4 for A/B, any other value
+             * disables the bq4 path. */
+            return !e || e[0] == '2' ? 2 : e[0] == '4' || e[0] == '1' ? 4 : 0;
         }();
         const bool use_bq4 = s_bq4_env != 0 && !form && !r4d_geti_or(a, "hg", 0) &&
                              splits == 1 && !fused && !stable && rows >= 16;
