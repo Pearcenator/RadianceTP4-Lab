@@ -586,7 +586,11 @@ __device__ __forceinline__ void moe_iqr_body(R4D_MOEIQR_PARAMS, uint32_t bx, uin
         const uint32_t m = lane >> 4, q = red16_row(lane);
         if constexpr (FUSED) {
             if (m < nrows)
-                s_fus[m][tin * 16u + q] = !pad && dok[m] ? o * row_scale<F>(c, row0 + q) : 0.0f;
+                /* Round to bf16 first: the standalone path feeds bf16 `egu` into
+                 * relu2_clamped_had_quant_i8g, so the fused relu2/FWHT must see the
+                 * same bf16-rounded input for bit-exactness. */
+                s_fus[m][tin * 16u + q] = !pad && dok[m]
+                    ? bf16w_hi(bf16_hi_rne_nan(o * row_scale<F>(c, row0 + q))) : 0.0f;
         } else if (m < nrows) {
             Y[(size_t)(rs + m) * y_ld + part * fy + tin * 16u + q] =
                 f32_to_bf16(!pad && dok[m] ? o * row_scale<F>(c, row0 + q) : 0.0f);
@@ -733,6 +737,9 @@ __device__ __forceinline__ void moe_iqr_body(R4D_MOEIQR_PARAMS, uint32_t bx, uin
      * otherwise pays as a third of its work. */
     for (uint32_t tw = 0; tw < TPW; ++tw) tile((by * RTB + rtb) * TPW + tw);
     if constexpr (FUSED) {
+        /* Only the dot path staged s_fus (nrows <= kDotRows). Runs > 2 took the tile
+         * path and wrote the BF16 Y plane; never read s_fus for them (OOB). */
+        if (nrows <= kDotRows) {
         __syncthreads();
         /* Single wave (KW==RTB==1): lane holds 4 contiguous columns; rows sequentially. */
         for (uint32_t mr = 0; mr < nrows; ++mr) {
@@ -748,9 +755,10 @@ __device__ __forceinline__ void moe_iqr_body(R4D_MOEIQR_PARAMS, uint32_t bx, uin
             float mm = fmaxf(fmaxf(fabsf(v[0]), fabsf(v[1])), fmaxf(fabsf(v[2]), fabsf(v[3])));
             mm = moe_iqr_wave_max(mm);
             const float sc = mm > 0.0f ? mm * (1.0f / 127.0f) : 1.0f;
-            if (lane == 0u) YS[(size_t)(rs + mr) * s_ld + by * 8u] = sc;
+            if (lane == 0u) YS[(size_t)(rs + mr) * s_ld + by] = sc;
             *reinterpret_cast<uint32_t*>(YQ + (size_t)(rs + mr) * q_ld + (size_t)by * 128u + lane * 4u) =
                 q8_pack4<true>(v[0], v[1], v[2], v[3], 1.0f / sc);
+        }
         }
     }
 }
