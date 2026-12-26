@@ -94,10 +94,24 @@ bool row_pages_resident(const RowPrefetch& rp, const RadTensor& ids, int64_t m, 
 
 bool row_residency_warm(const RowPrefetch& rp, const RadTensor& ids, int64_t m, const RadTensor* t) {
     if (rp.n <= 0 || m <= 0 || !ids.data) return false;
-    struct Gate { bool warm = false; int since_check = 0; };
-    thread_local Gate gate;
-    if (gate.warm && ++gate.since_check < kRowAheadGateRecheck) return true;
-    gate.since_check = 0;
+    /* Keyed 8-slot direct-mapped cache: a verdict for one table must never
+     * suppress hints for a different (cold) table. Key mixes every table
+     * base + row_bytes, plus rows/voff. */
+    struct Gate { uint64_t key = 0; bool valid = false, warm = false; int since_check = 0; };
+    uint64_t key = (uint64_t)(uint32_t)rp.rows * 0x9e3779b97f4a7c15ULL ^
+                   (uint64_t)(uint32_t)rp.voff;
+    for (int k = 0; k < rp.n; ++k) {
+        key ^= (uint64_t)(uintptr_t)t[rp.opd[k]].data + 0x9e3779b97f4a7c15ULL + (key << 6) + (key >> 2);
+        key ^= (uint64_t)(uint32_t)rp.row_bytes[k] * 0x100000001b3ULL;
+    }
+    thread_local Gate gates[8];
+    Gate& gate = gates[key & 7u];
+    if (gate.valid && gate.key == key) {
+        if (gate.warm && ++gate.since_check < kRowAheadGateRecheck) return true;
+        gate.since_check = 0;
+    } else {
+        gate.key = key; gate.valid = true; gate.warm = false; gate.since_check = 0;
+    }
     const int64_t pg = row_prefetch_page();
     const uintptr_t mask = ~(uintptr_t)(pg - 1);
     const int64_t S = m < kRowAheadGateSample ? m : kRowAheadGateSample;
@@ -119,7 +133,7 @@ bool row_residency_warm(const RowPrefetch& rp, const RadTensor& ids, int64_t m, 
             }
         }
     }
-    if (checked == 0) return false;
+    if (checked == 0) { gate.warm = false; return false; }
     gate.warm = (double)resident / (double)checked >= kRowAheadGateWarmFrac;
     return gate.warm;
 }
