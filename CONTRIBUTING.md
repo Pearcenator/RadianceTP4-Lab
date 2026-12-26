@@ -16,8 +16,14 @@ Run from the repository root before opening a PR:
 
 This checks:
 1. `RAD_ABI_VERSION == 53` in `abi/rad_abi.h`.
-2. YAML and benchmark consistency (`scripts/check_radiance_yaml.py`, `scripts/record_benchmark.py --check`, and no `tp-wire: wht6` in `configs/*.yaml`).
+2. YAML, benchmark, highlights, and dashboard consistency (`scripts/check_radiance_yaml.py`, `scripts/record_benchmark.py --check` verifying `docs/benchmarks/history.json`, `docs/highlights.json`, `docs/benchmarks/summary.svg`, `README.md`, and `docs/index.html`, plus no `tp-wire: wht6` in `configs/*.yaml`).
 3. **Kernel selftest coverage guard:** Every modified `libr4d/*.hip` file is checked against `libr4d/r4d_selftest.cpp`. If a PR modifies a HIP kernel that lacks a `r4d_selftest` numeric parity case, you must add one and pass it on silicon before submitting.
+
+To enforce the dashboard, README, and highlights sync automatically on every local `git push`, enable the repo hook once:
+
+```sh
+git config core.hooksPath .githooks
+```
 
 For full CPU + GFX1201 ISA verification (matching upstream `radmath` CI):
 

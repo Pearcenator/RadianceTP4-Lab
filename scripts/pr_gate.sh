@@ -32,20 +32,40 @@ if [[ "$ABI_VER" != "53" && "$ABI_VER" != "53u" ]]; then
 fi
 echo "PASS: RAD_ABI_VERSION = ${ABI_VER}"
 
-echo "=== [2/4] YAML, tp-wire, and benchmark consistency ==="
+echo "=== [2/4] YAML, tp-wire, highlights, README, and dashboard consistency ==="
 if grep -rnE 'tp-wire:[[:space:]]*wht6' configs/*.yaml >/dev/null 2>&1; then
   echo "FAIL: tp-wire: wht6 is banned in configs/*.yaml (must use tp-wire: exact)" >&2
   grep -rnE 'tp-wire:[[:space:]]*wht6' configs/*.yaml >&2
   exit 1
 fi
 python3 scripts/check_radiance_yaml.py configs/*.yaml
+python3 - <<'PY'
+import json
+from pathlib import Path
+hl_path = Path("docs/highlights.json")
+if not hl_path.exists():
+    raise SystemExit("FAIL: docs/highlights.json is missing")
+data = json.loads(hl_path.read_text())
+items = data.get("highlights")
+if not isinstance(items, list) or not items:
+    raise SystemExit("FAIL: docs/highlights.json must contain at least one highlight entry")
+for idx, item in enumerate(items):
+    for key in ("date_cst", "category", "title", "summary"):
+        if not str(item.get(key) or "").strip():
+            raise SystemExit(f"FAIL: docs/highlights.json highlights[{idx}] missing non-empty '{key}'")
+readme = Path("README.md").read_text()
+for marker in ("<!-- RECENT-HIGHLIGHTS:START -->", "<!-- RECENT-HIGHLIGHTS:END -->", "<!-- BENCHMARKS-TABLE:START -->", "<!-- BENCHMARKS-TABLE:END -->"):
+    if marker not in readme:
+        raise SystemExit(f"FAIL: README.md missing required marker {marker}")
+print(f"PASS: docs/highlights.json valid ({len(items)} highlights)")
+PY
 python3 scripts/record_benchmark.py --check
 if [[ -f scripts/check_effort_parity.py ]] && [[ -d "$HOME/GitPearce/microPi-Desktop" ]]; then
   python3 scripts/check_effort_parity.py
 else
   echo "NOTE: skipping local-only check_effort_parity.py (external environment)"
 fi
-echo "PASS: YAML and benchmark checks clean"
+echo "PASS: YAML, highlights, README, and dashboard checks clean"
 
 echo "=== [3/4] HIP kernel r4d_selftest coverage guard ==="
 python3 - "$BASE_REF" "$ALLOW_MISSING_SELFTEST" <<'PY'

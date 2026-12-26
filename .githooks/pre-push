@@ -1,0 +1,69 @@
+#!/usr/bin/env bash
+# Mandatory pre-push gate for Pearcenator/RadianceTP4-Lab.
+# Enable once per clone: git config core.hooksPath .githooks
+#
+# Enforces on every push:
+#   1. Dashboard, summary SVG, highlights, and README.md are in exact sync
+#      (scripts/record_benchmark.py --check).
+#   2. Pushing to main runs ./scripts/pr_gate.sh and blocks pushing significant
+#      code/config/benchmark commits unless docs/highlights.json (and synced
+#      README.md / docs/index.html) was updated in the pushed range.
+#      For trivial non-user-facing maintenance on main, override explicitly with:
+#      RADIANCE_ALLOW_NO_HIGHLIGHT=1 git push ...
+set -euo pipefail
+
+ROOT="$(git rev-parse --show-toplevel)"
+cd "$ROOT"
+
+REMOTE_NAME="${1:-origin}"
+ZERO_SHA="0000000000000000000000000000000000000000"
+
+if [[ -f scripts/record_benchmark.py && -f docs/benchmarks/history.json ]]; then
+  echo "[pre-push] Checking dashboard, summary.svg, highlights, and README.md sync..."
+  python3 scripts/record_benchmark.py --check
+fi
+
+PUSHING_MAIN=0
+MAIN_LOCAL_SHA=""
+MAIN_REMOTE_SHA=""
+
+while read -r local_ref local_sha remote_ref remote_sha; do
+  [[ -z "${local_ref:-}" ]] && continue
+  if [[ "$remote_ref" == "refs/heads/main" && "$local_sha" != "$ZERO_SHA" ]]; then
+    PUSHING_MAIN=1
+    MAIN_LOCAL_SHA="$local_sha"
+    MAIN_REMOTE_SHA="$remote_sha"
+  fi
+done
+
+if [[ "$PUSHING_MAIN" == "1" ]]; then
+  echo "[pre-push] Pushing to main (${REMOTE_NAME}); running ./scripts/pr_gate.sh..."
+  BASE_REF="origin/main"
+  if [[ "$MAIN_REMOTE_SHA" != "$ZERO_SHA" ]] && git cat-file -e "${MAIN_REMOTE_SHA}^{commit}" 2>/dev/null; then
+    BASE_REF="$MAIN_REMOTE_SHA"
+  fi
+  ./scripts/pr_gate.sh --base "$BASE_REF"
+
+  if [[ "${RADIANCE_ALLOW_NO_HIGHLIGHT:-0}" != "1" ]] && [[ "$MAIN_REMOTE_SHA" != "$ZERO_SHA" ]] && git cat-file -e "${MAIN_REMOTE_SHA}^{commit}" 2>/dev/null; then
+    CHANGED_FILES="$(git diff --name-only "${MAIN_REMOTE_SHA}..${MAIN_LOCAL_SHA}")"
+    if [[ -n "$CHANGED_FILES" ]]; then
+      SIG_FILES="$(printf '%s\n' "$CHANGED_FILES" | grep -E '^(arch/|libr4d/|libavx/|libgeneric/|libquant/|core/|server/|plugin/|configs/|docs/benchmarks/history\.json$)' || true)"
+      if [[ -n "$SIG_FILES" ]]; then
+        if ! printf '%s\n' "$CHANGED_FILES" | grep -qx 'docs/highlights.json'; then
+          echo "" >&2
+          echo "FAIL [pre-push]: Significant changes are being pushed to main without updating docs/highlights.json!" >&2
+          echo "Changed significant paths:" >&2
+          printf '%s\n' "$SIG_FILES" | head -n 15 | sed 's/^/  - /' >&2
+          echo "" >&2
+          echo "Update docs/highlights.json with the highlight, then run:" >&2
+          echo "  python3 scripts/record_benchmark.py --render-only" >&2
+          echo "and commit the updated docs/highlights.json, README.md, docs/benchmarks/summary.svg, and docs/index.html." >&2
+          echo "(For trivial internal maintenance only, bypass with: RADIANCE_ALLOW_NO_HIGHLIGHT=1 git push ...)" >&2
+          exit 1
+        fi
+      fi
+    fi
+  fi
+fi
+
+echo "[pre-push] All push checks passed."

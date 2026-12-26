@@ -260,6 +260,44 @@
       margin-bottom: 18px;
     }
 
+    .hl-grid {
+      display: grid;
+      grid-template-columns: repeat(2, minmax(0, 1fr));
+      gap: 12px;
+    }
+    .hl-card {
+      background: var(--bg);
+      border: 1px solid var(--border);
+      border-radius: 8px;
+      padding: 12px 14px;
+    }
+    .hl-meta {
+      display: flex;
+      align-items: center;
+      gap: 8px;
+      font-family: var(--mono);
+      font-size: 0.72rem;
+      color: var(--muted);
+      margin-bottom: 5px;
+    }
+    .hl-cat {
+      padding: 1px 7px;
+      border-radius: 999px;
+      border: 1px solid var(--border-strong);
+      color: var(--text);
+      font-weight: 600;
+    }
+    .hl-title {
+      font-weight: 700;
+      font-size: 0.9rem;
+      margin-bottom: 4px;
+    }
+    .hl-summary {
+      font-size: 0.82rem;
+      color: var(--muted);
+      line-height: 1.45;
+    }
+
     .kpi {
       background: var(--surface);
       border: 1px solid var(--border);
@@ -550,6 +588,7 @@
 
     @media (max-width: 960px) {
       .kpi-grid { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+      .hl-grid { grid-template-columns: 1fr; }
       .two-col { grid-template-columns: 1fr; }
     }
     @media (max-width: 560px) {
@@ -604,6 +643,14 @@
     </section>
 
     <section class="kpi-grid" id="kpiGrid" aria-label="Summary metrics"></section>
+
+    <section class="panel" id="highlightsPanel" aria-label="Recent highlights" style="display:none;">
+      <div class="panel-head">
+        <h2>Recent Highlights</h2>
+        <span class="hint" id="highlightsUpdated"></span>
+      </div>
+      <div class="hl-grid" id="highlightsGrid"></div>
+    </section>
 
     <section class="panel" aria-label="Performance over time">
       <div class="panel-head">
@@ -674,6 +721,7 @@
   </div>
 
   <script>
+    const DASHBOARD_DATA_VERSION = "20261226T220138Z-54243c15";
     const prefill64Tps = r => r?.prefill?.depths?.["64000"]?.pp_tps ?? (r?.prefill?.headline_depth === 64000 ? r.prefill?.headline_tps : null) ?? null;
 
     const METRICS = [
@@ -1279,6 +1327,29 @@
       renderLedger(runs);
     }
 
+    function renderHighlights(hl) {
+      const panel = document.getElementById("highlightsPanel");
+      const grid = document.getElementById("highlightsGrid");
+      const upd = document.getElementById("highlightsUpdated");
+      const items = hl?.highlights || [];
+      if (!items.length) {
+        panel.style.display = "none";
+        return;
+      }
+      panel.style.display = "";
+      upd.textContent = hl.updated_cst ? `Updated ${hl.updated_cst} · docs/highlights.json` : "docs/highlights.json";
+      grid.innerHTML = items.slice(0, 4).map(item => `
+        <article class="hl-card">
+          <div class="hl-meta">
+            <span>${esc(item.date_cst || "")}</span>
+            ${item.category ? `<span class="hl-cat">${esc(item.category)}</span>` : ""}
+          </div>
+          <div class="hl-title">${esc(item.title || "")}</div>
+          <div class="hl-summary">${esc(item.summary || "")}</div>
+        </article>
+      `).join("");
+    }
+
     async function init() {
       const themeBtn = document.getElementById("themeBtn");
       const applyTheme = t => {
@@ -1339,9 +1410,16 @@
       });
 
       try {
-        const resp = await fetch("benchmarks/history.json", { cache: "no-store" });
+        const qv = `?v=${encodeURIComponent(DASHBOARD_DATA_VERSION)}`;
+        const [resp, hlResp] = await Promise.all([
+          fetch(`benchmarks/history.json${qv}`, { cache: "no-store" }),
+          fetch(`highlights.json${qv}`, { cache: "no-store" }).catch(() => null),
+        ]);
         if (!resp.ok) throw new Error(`HTTP ${resp.status}`);
         state.data = await resp.json();
+        if (hlResp && hlResp.ok) {
+          renderHighlights(await hlResp.json());
+        }
         for (const r of state.data.runs) {
           if (!state.data.models[r.model_key]?.retired) state.selectedModels.add(r.model_key);
         }

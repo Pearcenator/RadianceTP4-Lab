@@ -70,14 +70,14 @@ The live canonical benchmark table, SVG chart, and per-model production configs 
 10. **Playbook & queue:** Reusable workflow lives at [`docs/PEARCE_MODEL_OPTIMIZATION_RUNBOOK.md`](docs/PEARCE_MODEL_OPTIMIZATION_RUNBOOK.md); active Wave 5 and Muse Glimmer 1.5 `IQ8R`/KTQ queue lives at [`docs/OPTIMIZATION_QUEUE.md`](docs/OPTIMIZATION_QUEUE.md).
 11. **`v2.12.1` merge (`b5ffb266`, Gitea PR #37):** Merged upstream `60883f88` (ABI 52 unchanged; 0 of 20 carried PRs superseded). Resolved 5 textual conflicts, kept `loc_forget()` on `aql.cpp`'s `pin_job_join` fast path, wrapped `engine_bringup.cpp`'s `else if (card)` pinning span in `TpCardPause` for gfx1201 CWSR safety, and kept `r4d_gemm_bf16_nt_m64.hip` 1D grid fix. Verified `211/211` host unit tests passing (0 failed) on `/srv/radiance-flash/tp4-main-v2121/build`.
 
-## Standing Automatic Checklist (Every Rebase / Benchmark Run)
+## Standing Automatic Checklist (Every Push, Rebase, or Benchmark Run)
 
-Whenever a rebase or benchmark pass lands in this repo, automatically run all of the following without waiting to be asked:
-1. Ingest all JSON runs via `scripts/record_benchmark.py` (`docs/benchmarks/history.json` + `docs/benchmarks/summary.svg`).
-2. Update the production tables, versions, and notes in `README.md` and `TP4-LAB.md`.
-3. Re-sync the live Codeberg PR table via `python3 scripts/sync_upstream_prs.py --write`.
-4. Run all local gates (`check_radiance_yaml.py`, `test_check_radiance_*.py`, `test_sync_upstream_prs.py`, `radisa_pr_report_test.py`).
-5. Merge cleanly into `main` via Gitea PR (`origin`), push `main` to GitHub (`github`), and verify both remotes match.
+Whenever a push, rebase, or benchmark pass lands in this repo, automatically run all of the following without waiting to be asked:
+1. For any significant update (new speed record, kernel/arch/scheduler change, preset/context change, bug fix, or merged PR), add or refresh the top entry in `docs/highlights.json` with a CST date and plain-English "from X to Y" summary.
+2. Ingest any new BetterBench JSON runs via `scripts/record_benchmark.py` (or run `python3 scripts/record_benchmark.py --render-only`) so `docs/benchmarks/history.json`, `docs/highlights.json`, `docs/benchmarks/summary.svg`, `README.md` (Recent Highlights + Active Production Models), and `docs/index.html` (interactive GitHub Pages dashboard) stay in exact sync.
+3. Re-sync the live Codeberg PR table via `python3 scripts/sync_upstream_prs.py --write` whenever carried upstream PRs change.
+4. Run `./scripts/pr_gate.sh --base origin/main` (and keep `.githooks/pre-push` active via `git config core.hooksPath .githooks`).
+5. Merge cleanly into `main` via Gitea PR (`origin`), push `main` to GitHub (`github`), verify `HEAD == origin/main == github/main`, and confirm GitHub Pages (`pearcenator.github.io/RadianceTP4-Lab/`) reports `status: built`.
 
 ## Building for 4x R9700 (`gfx1201`, ROCm 7.2)
 

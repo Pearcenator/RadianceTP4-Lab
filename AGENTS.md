@@ -10,12 +10,21 @@ Operator rule (Dec 25, 2026): **"there's open PRs on my radiance tp4 you need to
 2. Never ignore, silently duplicate, or ship past open community or collaborator PRs. Diagnose every open PR promptly: check its diff, audit for correctness/ABI/hardware safety, identify overlap or superseding PRs, and either test and land it, cherry-pick valid pieces with attribution, or explain clearly why it should be closed or revised.
 3. When closing or superseding a GitHub PR, leave a clear, respectful comment referencing the merged commit or superseding PR.
 
+## Mandatory Every-Push Dashboard, README & Highlights Rule
+
+Operator rule (Dec 26, 2026): **"make rules that everytime we push, my dashboard on the git and readme gets updated and i need sgingifcant updates to be highlighted in readme"**
+
+1. Before **every** push to `origin/main` or `github/main`, regenerate and verify the full GitHub benchmark dashboard and `README.md` stack via `python3 scripts/record_benchmark.py` (or `--render-only` when no new BetterBench JSONs are added). This keeps five files in exact lockstep: `docs/benchmarks/history.json`, `docs/highlights.json`, `docs/benchmarks/summary.svg` (with `?v=<sync-tag>` cache-buster), `README.md` (Recent Highlights + Active Production Models table), and `docs/index.html` (`DASHBOARD_DATA_VERSION` cache-buster + Recent Highlights panel).
+2. Whenever a push includes any **significant update** (new speed record, kernel/arch/scheduler optimization, new model or preset, context expansion, stability/bug fix, or merged upstream/community PR), add or refresh a top entry in `docs/highlights.json` (`date_cst`, `category`, `title`, plain-English `summary` with real "from X to Y" deltas, and `build_label` / `updated_cst` in Central time) and run `python3 scripts/record_benchmark.py --render-only` so the update is prominently highlighted in both `README.md` and `https://pearcenator.github.io/RadianceTP4-Lab/`.
+3. Keep the tracked `.githooks/pre-push` hook enabled (`git config core.hooksPath .githooks`). It automatically runs `scripts/record_benchmark.py --check`, `./scripts/pr_gate.sh`, and blocks pushing significant code/config/benchmark commits to `main` if `docs/highlights.json` and `README.md` were not updated.
+4. After every push to `github main`, confirm `HEAD == origin/main == github/main` and verify GitHub Pages (`gh api repos/Pearcenator/RadianceTP4-Lab/pages/builds/latest`) completes with `status: built`.
+
 ## Hardware & Engine Invariants
 
 - **Power cap:** Strictly `210 W` (`210000000` uW) on all 4 R9700 cards on `aibuild` (`root@192.168.50.207`). Never raise or lower it.
 - **TP wire:** Strictly `tp-wire: exact` (`wht6` banned).
 - **ABI:** Preserve `RAD_ABI_VERSION = 53` so out-of-tree plugins (`opencast.so`) stay compatible.
 - **Metrics:** Headline 64K cold prefill; report overall **mean KLD** and **Top-1** only (never median KLD). Use `BetterBench 26.12.2.2` (`/srv/radiance-flash/.venv-bb-26/bin/betterbench`).
-- **Sync & ship:** Every benchmark/config push must pass `python3 scripts/record_benchmark.py --check`, `scripts/check_radiance_yaml.py`, `scripts/check_effort_parity.py`, and host `ctest`, sync `README.md` (with `?v=<timestamp>` SVG cache-buster) + `docs/benchmarks/summary.svg` + `docs/benchmarks/history.json`, match `HEAD == origin/main == github/main`, rebuild & push `ghcr.io/pearcenator/radiance-tp4-lab:latest`, and restore live `radiance-hy41-prod` on `aibuild:11437`.
+- **Sync & ship:** Every push must pass `./scripts/pr_gate.sh` (`RAD_ABI_VERSION == 53`, `scripts/check_radiance_yaml.py`, `scripts/record_benchmark.py --check`, `scripts/check_effort_parity.py`, and HIP selftest coverage) and host `ctest` for code changes; keep `docs/benchmarks/history.json`, `docs/highlights.json`, `docs/benchmarks/summary.svg`, `README.md`, and `docs/index.html` synced; match `HEAD == origin/main == github/main`; verify GitHub Pages builds cleanly; and for runtime/config releases rebuild & push `ghcr.io/pearcenator/radiance-tp4-lab:latest` and restore live `radiance-hy41-prod` on `aibuild:11437`.
 - **macOS tar:** Always use `COPYFILE_DISABLE=1 tar` when copying files to `aibuild`.
 - **GitHub push:** Use `git -c credential.helper= -c credential.helper='!gh auth git-credential' push github main`.
