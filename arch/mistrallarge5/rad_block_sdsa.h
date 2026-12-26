@@ -180,6 +180,12 @@ struct Sdsa {
     int64_t core_bs = kKvBlock;
     rad_buf pos_pruned = 0, q_pruned = 0, kw_pruned = 0;
     rad_op op_cu_iota = 0, op_pos_sub = 0, op_sel_in = 0, op_sel_kw = 0, op_sel_q = 0;
+    /* Fused-gate pruned path (env RADIANCE_SDSA_PRUNE_FUSED_GATE, default off; declare-changing,
+     * so gated): idx_store writes the f32 gate for all T rows (as step() does) and one f32
+     * gather_rows picks the S proposal rows, replacing the bf16 sel_kw gather + cast. */
+    bool prune_fused_gate = false;
+    rad_buf gate_pruned = 0;
+    rad_op op_sel_gate = 0;
 
     static int64_t plane_rows(const Geom& g) {
         const int64_t c = ((g.max_ctx + kKvBlock - 1) / kKvBlock) * kKvBlock;
@@ -300,8 +306,9 @@ struct Sdsa {
         if (multi_chunk && (!w.cu_step || !w.cu_part)) return RAD_E_INVAL;
         const bool rep = g.world > 1;
         const bool prune = cfg.prune_history && multi_chunk;
-        pos_pruned = q_pruned = kw_pruned = 0;
-        op_cu_iota = op_pos_sub = op_sel_in = op_sel_kw = op_sel_q = 0;
+        pos_pruned = q_pruned = kw_pruned = gate_pruned = 0;
+        op_cu_iota = op_pos_sub = op_sel_in = op_sel_kw = op_sel_q = op_sel_gate = 0;
+        prune_fused_gate = false;
         if (prune) {
             pos_pruned = decl_b(b, nm.f("blk.%d.sdsa.pos_pruned", l), RAD_I32, { g.max_seqs });
             q_pruned   = decl_b(b, nm.f("blk.%d.sdsa.q_pruned", l), RAD_BF16,
@@ -309,6 +316,13 @@ struct Sdsa {
             kw_pruned  = decl_b(b, nm.f("blk.%d.sdsa.kw_pruned", l), RAD_BF16,
                                 { g.max_seqs, idx_heads });
             if (!pos_pruned || !q_pruned || !kw_pruned) return RAD_E_INVAL;
+            const char* fg = std::getenv("RADIANCE_SDSA_PRUNE_FUSED_GATE");
+            if (fg && std::strcmp(fg, "0") != 0) {
+                gate_pruned = decl_b(b, nm.f("blk.%d.sdsa.gate_pruned", l), RAD_F32,
+                                     { g.max_seqs, idx_heads });
+                if (!gate_pruned) return RAD_E_INVAL;
+                prune_fused_gate = true;
+            }
         }
 
         /* 1. q | k | v. A rank owns its query heads and the whole K and V head: a span per row part
@@ -471,6 +485,15 @@ struct Sdsa {
                                      RAD_NOWEIGHTS),
                            { w.kw }, { kw_pruned });
             if (!op_sel_kw) return RAD_E_INVAL;
+            if (prune_fused_gate) {
+                op_sel_gate = rw(b, RAD_OP(b, "gather_rows",
+                                           RAD_PARAMS(RAD_RANGE("M", 1, g.max_seqs),
+                                                      RAD_INT("n", idx_heads),
+                                                      RAD_STR("dtype", "f32")),
+                                           RAD_NOWEIGHTS),
+                                 { w.gate }, { gate_pruned });
+                if (!op_sel_gate) return RAD_E_INVAL;
+            }
         }
         op_gate = cast_op(b, T, idx_heads, "bf16", "f32", w.kw, w.gate);
         if (!op_gate) return RAD_E_INVAL;
@@ -544,6 +567,8 @@ struct Sdsa {
         if (prune) {
             RAD_ARCH_TRY(rad_op_reads(b, op_score, RAD_BUFS(pos_pruned)));
             RAD_ARCH_TRY(rad_op_reads(b, op_select, RAD_BUFS(pos_pruned)));
+            if (prune_fused_gate)
+                RAD_ARCH_TRY(rad_op_reads(b, op_score, RAD_BUFS(gate_pruned)));
         }
         op_gather_slots = op_gather_len = 0;
         if (g.world == 4 && T >= row_shard_min() && row_shard_enabled() &&
@@ -1001,6 +1026,7 @@ struct Sdsa {
     bool can_prune_history(const RadBatch* batch) const {
         if (!batch || !op_cu_iota || !op_pos_sub || !op_sel_in || !op_sel_kw || !op_sel_q)
             return false;
+        if (prune_fused_gate && (!op_sel_gate || !gate_pruned)) return false;
         if (batch->draft_pass >= 0 || batch->n_seq <= 1 || batch->n_draft_out != batch->n_seq ||
             batch->n_tok <= batch->n_seq || batch->n_seq > g.max_seqs || !batch->draft_out_ids)
             return false;
@@ -1059,13 +1085,24 @@ struct Sdsa {
                         brows(w.iqs, S * idx_heads));
         }
         idx_wkw.step(ctx, w.in, w.kw, T);
+        /* Fused-gate path: idx_store casts the head weights to f32 for all T rows (as step()
+         * does) and the S proposal rows are gathered out of w.gate below, replacing the
+         * bf16 sel_kw gather + cast pair with one f32 gather. */
         RAD_ISSUE_N(ctx, op_idx_store, T, bcol(w.kw, 0, kIdxDim, T), RAD_NONE,
                     praw(ib->slot_mapping, RAD_I32, T), kv_cache(caches.index, layer),
-                    RAD_W(w_kn_w), RAD_W(w_kn_b), RAD_NONE, RAD_NONE);
+                    RAD_W(w_kn_w), RAD_W(w_kn_b),
+                    prune_fused_gate && !take_all ? bcol(w.kw, kIdxDim, idx_heads, T) : RAD_NONE,
+                    prune_fused_gate && !take_all ? brows(w.gate, T) : RAD_NONE);
+        RadOperand gate_s = brows(w.gate, S);
         if (!take_all) {
-            RAD_ISSUE_N(ctx, op_sel_kw, S, bcol(w.kw, kIdxDim, idx_heads, T), ids,
-                        brows(kw_pruned, S));
-            RAD_ISSUE_N(ctx, op_gate, S, brows(kw_pruned, S), brows(w.gate, S));
+            if (prune_fused_gate) {
+                RAD_ISSUE_N(ctx, op_sel_gate, S, brows(w.gate, T), ids, brows(gate_pruned, S));
+                gate_s = brows(gate_pruned, S);
+            } else {
+                RAD_ISSUE_N(ctx, op_sel_kw, S, bcol(w.kw, kIdxDim, idx_heads, T), ids,
+                            brows(kw_pruned, S));
+                RAD_ISSUE_N(ctx, op_gate, S, brows(kw_pruned, S), brows(w.gate, S));
+            }
         }
         /* Pruned cu_seqlens is [0, 1, ..., S] (one row per sequence), and each sequence's last
          * row sits at position seqused[s] - 1 (core cache is full, non-windowed). */
@@ -1081,7 +1118,7 @@ struct Sdsa {
         } else {
             const RadOperand sc = brows(w.scores, S * live_cols);
             RAD_ISSUE_N(ctx, op_score, S, brows(w.iqq, S * idx_heads), brows(w.iqs, S * idx_heads),
-                        brows(w.gate, S), kv_cache(caches.index, layer),
+                        gate_s, kv_cache(caches.index, layer),
                         praw2(ib->block_table, RAD_I32, S, ib->block_table_pitch),
                         pos_s, cu_s, sc, RAD_NONE);
             RAD_ISSUE_N(ctx, op_select, S, sc,
