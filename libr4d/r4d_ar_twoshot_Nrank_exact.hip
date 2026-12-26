@@ -58,6 +58,82 @@ struct R4DArShardOff {
   int sh_max;
 };
 
+// LDS-staged peer table. The wide kernels' handshake helpers index peers.rank[tid] at runtime,
+// which forces the by-value peers struct (and every local copy of it) out of the SGPR file into
+// local memory; staging the three small tables in LDS once per block and reading them as scalar
+// LDS loads keeps the whole handshake register-clean. These helpers mirror r4d_ar_handshake /
+// r4d_ar_publish / r4d_ar_await exactly (drain/acq/pub, R4D_AR_SPIN_MAX trap, tl stamps).
+template <int WS, int NPEERS>
+__device__ __forceinline__ void ts_handshake(unsigned int** fl, int* rk,
+                                             unsigned int* __restrict__ my_flags, int b,
+                                             int rank, unsigned int val, int drain, int acq,
+                                             int pub, long long* tl = nullptr) {
+  r4d_ar_drain(drain);
+  __syncthreads();
+  const int tid = threadIdx.x;
+  if (tl && tid == 0) tl[0] = (long long)wall_clock64();
+  if (tid == 0) {
+    if (drain == 2) __threadfence_system();
+    if (pub) {
+      __builtin_amdgcn_fence(__ATOMIC_RELEASE, "");
+#pragma unroll
+      for (int p = 0; p < NPEERS; ++p)
+        r4d_ar_store_sys_rlx(&fl[p][(size_t)b * WS + rank], val);
+    } else {
+#pragma unroll
+      for (int p = 0; p < NPEERS; ++p)
+        r4d_ar_store_sys_rel(&fl[p][(size_t)b * WS + rank], val);
+    }
+  }
+  if (tid < NPEERS) {
+    const unsigned int* f = &my_flags[(size_t)b * WS + rk[tid]];
+    unsigned long long z = 0;
+    while ((int)(r4d_ar_load_sys_rlx(f) - val) < 0) {
+      __builtin_amdgcn_s_sleep(2);
+      if (++z > R4D_AR_SPIN_MAX) __builtin_trap();
+    }
+  }
+  __syncthreads();
+  if (tl && tid == 0) tl[1] = (long long)wall_clock64();
+  r4d_ar_acquire(acq);
+}
+template <int WS, int NPEERS>
+__device__ __forceinline__ void ts_publish(unsigned int** fl, int b, int rank, unsigned int val,
+                                           int drain, int pub) {
+  r4d_ar_drain(drain);
+  __syncthreads();
+  if (threadIdx.x == 0) {
+    if (drain == 2) __threadfence_system();
+    if (pub) {
+      __builtin_amdgcn_fence(__ATOMIC_RELEASE, "");
+#pragma unroll
+      for (int p = 0; p < NPEERS; ++p)
+        r4d_ar_store_sys_rlx(&fl[p][(size_t)b * WS + rank], val);
+    } else {
+#pragma unroll
+      for (int p = 0; p < NPEERS; ++p)
+        r4d_ar_store_sys_rel(&fl[p][(size_t)b * WS + rank], val);
+    }
+  }
+}
+template <int WS, int NPEERS>
+__device__ __forceinline__ void ts_await(int* rk, unsigned int* __restrict__ my_flags, int b,
+                                         unsigned int val, int acq, long long* tl = nullptr) {
+  const int tid = threadIdx.x;
+  if (tl && tid == 0) tl[0] = (long long)wall_clock64();
+  if (tid < NPEERS) {
+    const unsigned int* f = &my_flags[(size_t)b * WS + rk[tid]];
+    unsigned long long z = 0;
+    while ((int)(r4d_ar_load_sys_rlx(f) - val) < 0) {
+      __builtin_amdgcn_s_sleep(2);
+      if (++z > R4D_AR_SPIN_MAX) __builtin_trap();
+    }
+  }
+  __syncthreads();
+  if (tl && tid == 0) tl[1] = (long long)wall_clock64();
+  r4d_ar_acquire(acq);
+}
+
 // PIECED false fixes pieces at 1, so the unpipelined launch keeps the straight-line kernel.
 // CHAIN: the chained form's wait (before the sequence take, so a block of the next launch on the
 // instance never starts ahead of this one's) and add (r4d_chain.h); no block returns early.
@@ -85,26 +161,34 @@ __device__ __forceinline__ void r4d_ar_twoshot_wide_exact_body(
                             ? tl_all + (size_t)b * R4D_AR_TL_WORDS : nullptr;
   r4d_ar_tl_stamp(tl, 0);
 
-  const int sh_max = sh.sh_max;
-#define R4D_TS_OFF(s) (sh.off[s])
-#define R4D_TS_LEN(s) (sh.off[(s) + 1] - sh.off[s])
+  // Stage peers + shard table in LDS (see ts_handshake): no local pa[]/src[] arrays, no
+  // runtime-indexed SGPR peer struct anywhere below.
+  __shared__ int4* s_scratch[NPEERS];
+  __shared__ unsigned int* s_flags[NPEERS];
+  __shared__ int s_rank[NPEERS];
+  __shared__ int s_off[WS + 1];
+  __shared__ int s_sh_max;
+  if (tid == 0) {
+#pragma unroll
+    for (int p = 0; p < NPEERS; ++p) {
+      s_scratch[p] = peers.scratch[p];
+      s_flags[p] = peers.flags[p];
+      s_rank[p] = peers.rank[p];
+    }
+#pragma unroll
+    for (int s = 0; s <= WS; ++s) s_off[s] = sh.off[s];
+    s_sh_max = sh.sh_max;
+  }
+  __syncthreads();
+  const int sh_max = s_sh_max;
+#define R4D_TS_OFF(s) (s_off[s])
+#define R4D_TS_LEN(s) (s_off[(s) + 1] - s_off[s])
 
   const int w = (sh_max + nb - 1) / nb;    // block b owns words [w0,w1) of the SHARD space
   const int w0 = b * w;
   int w1 = w0 + w; if (w1 > sh_max) w1 = sh_max;
   const int pw = (w + pieces - 1) / pieces;  // piece j of the block: [w0 + j*pw, +pw) within w1
 
-  // region A of my slot in every peer's scratch (B sits at +sh_max)
-  int4* pa[NPEERS];
-#pragma unroll
-  for (int p = 0; p < NPEERS; ++p)
-    pa[p] = peers.scratch[p] + ((size_t)parity * WS + rank) * (size_t)slot_stride16;
-
-  const int4* src[WS];
-#pragma unroll
-  for (int r = 0; r < WS; ++r)
-    src[r] = (r == rank) ? (in4 + (size_t)R4D_TS_OFF(rank))
-                         : (my_base + ((size_t)parity * WS + r) * (size_t)slot_stride16);
   int4* my_out = out4 + (size_t)R4D_TS_OFF(rank);
 
   // phase 1: my contribution to each peer-owned shard -> owner's region A
@@ -112,9 +196,9 @@ __device__ __forceinline__ void r4d_ar_twoshot_wide_exact_body(
     const int p0 = w0 + j * pw, p1 = p0 + pw < w1 ? p0 + pw : w1;
     for (int i = 0; i < NPEERS; ++i) {
       const int p = (FORM == R4D_AR8_FORM_LOCKSTEP && WS != 4) ? i : (i + rank) % NPEERS;
-      const int owner = peers.rank[p];
+      const int owner = s_rank[p];
       const int4* s1 = in4 + (size_t)R4D_TS_OFF(owner);
-      int4* dst = pa[p];
+      int4* dst = s_scratch[p] + ((size_t)parity * WS + rank) * (size_t)slot_stride16;
       const int lim = p1 < R4D_TS_LEN(owner) ? p1 : R4D_TS_LEN(owner);
       for (int k = p0 + tid; k < lim; k += nt) dst[k] = s1[k];
     }
@@ -130,7 +214,9 @@ __device__ __forceinline__ void r4d_ar_twoshot_wide_exact_body(
       for (int l = 0; l < LANES; ++l) acc[l] = 0.0f;
 #pragma unroll
       for (int r = 0; r < WS; ++r) {
-        const int4 v = src[r][k];
+        const int4* srcr = (r == rank) ? (in4 + (size_t)R4D_TS_OFF(rank))
+                                       : (my_base + ((size_t)parity * WS + r) * (size_t)slot_stride16);
+        const int4 v = srcr[k];
         const T* pv = reinterpret_cast<const T*>(&v);
 #pragma unroll
         for (int l = 0; l < LANES; ++l) acc[l] += r4d_ar_to_f(pv[l]);
@@ -143,7 +229,7 @@ __device__ __forceinline__ void r4d_ar_twoshot_wide_exact_body(
 #pragma unroll
       for (int i = 0; i < NPEERS; ++i) {
         const int p = (WS == 4) ? (i + rank) % NPEERS : i;
-        pa[p][sh_max + k] = o;  // region B
+        (s_scratch[p] + ((size_t)parity * WS + rank) * (size_t)slot_stride16)[sh_max + k] = o;  // region B
       }
     }
   };
@@ -151,7 +237,7 @@ __device__ __forceinline__ void r4d_ar_twoshot_wide_exact_body(
   auto assemble = [&](int j) {
     const int p0 = w0 + j * pw, p1 = p0 + pw < w1 ? p0 + pw : w1;
     for (int p = 0; p < NPEERS; ++p) {
-      const int owner = peers.rank[p];
+      const int owner = s_rank[p];
       const int4* srcB = my_base + ((size_t)parity * WS + owner) * (size_t)slot_stride16 + sh_max;
       int4* dst = out4 + (size_t)R4D_TS_OFF(owner);
       const int lim = p1 < R4D_TS_LEN(owner) ? p1 : R4D_TS_LEN(owner);
@@ -168,12 +254,12 @@ __device__ __forceinline__ void r4d_ar_twoshot_wide_exact_body(
    * the in-place form safe. */
   if constexpr (FORM != R4D_AR8_FORM_SPLIT) {
     push1(0);
-    r4d_ar_handshake<WS>(peers, my_flags, b, rank, v0, drain, acq, pub, tl ? tl + 1 : nullptr);
+    ts_handshake<WS, NPEERS>(s_flags, s_rank, my_flags, b, rank, v0, drain, acq, pub, tl ? tl + 1 : nullptr);
     for (int j = 0; j < pieces; ++j) {
       if (j + 1 < pieces) push1(j + 1);
       reduce2(j);
       if (j > 0) assemble(j - 1);
-      r4d_ar_handshake<WS>(peers, my_flags, b, rank, v0 + 1u + (unsigned int)j, drain, acq, pub,
+      ts_handshake<WS, NPEERS>(s_flags, s_rank, my_flags, b, rank, v0 + 1u + (unsigned int)j, drain, acq, pub,
                            tl ? tl + 3 + 2 * j : nullptr);
     }
     /* The hold ends after the last handshake, not the first: the reduce is fused with the phase-2
@@ -197,22 +283,22 @@ __device__ __forceinline__ void r4d_ar_twoshot_wide_exact_body(
     int n = 0;
     auto tlp = [&]() { long long* p = tl ? tl + 1 + 2 * n : nullptr; ++n; return p; };
     push1(0);
-    r4d_ar_publish<WS>(peers, b, rank, v0, drain, pub);
+    ts_publish<WS, NPEERS>(s_flags, b, rank, v0, drain, pub);
     for (int j = 0; j < pieces; ++j) {
       if (j + 1 < pieces) {
         push1(j + 1);
-        r4d_ar_publish<WS>(peers, b, rank, v0 + 2u * (unsigned int)j + 1u, drain, pub);
+        ts_publish<WS, NPEERS>(s_flags, b, rank, v0 + 2u * (unsigned int)j + 1u, drain, pub);
       }
-      r4d_ar_await<WS>(peers, my_flags, b, j == 0 ? v0 : v0 + 2u * (unsigned int)j - 1u, acq,
+      ts_await<WS, NPEERS>(s_rank, my_flags, b, j == 0 ? v0 : v0 + 2u * (unsigned int)j - 1u, acq,
                        tlp());
       reduce2(j);
-      r4d_ar_publish<WS>(peers, b, rank, v0 + 2u * (unsigned int)j + 2u, drain, pub);
+      ts_publish<WS, NPEERS>(s_flags, b, rank, v0 + 2u * (unsigned int)j + 2u, drain, pub);
       if (j > 0) {
-        r4d_ar_await<WS>(peers, my_flags, b, v0 + 2u * (unsigned int)j, acq, tlp());
+        ts_await<WS, NPEERS>(s_rank, my_flags, b, v0 + 2u * (unsigned int)j, acq, tlp());
         assemble(j - 1);
       }
     }
-    r4d_ar_await<WS>(peers, my_flags, b, v0 + 2u * (unsigned int)pieces, acq, tlp());
+    ts_await<WS, NPEERS>(s_rank, my_flags, b, v0 + 2u * (unsigned int)pieces, acq, tlp());
     r4d_ar_link_landed(gate, gate_word, gate_ctr, (unsigned int)nb, (unsigned int)tid);
     assemble(pieces - 1);
     if (tl) {
@@ -275,19 +361,31 @@ __device__ __forceinline__ void r4d_ar_twoshot_coded_body(
   int w1 = w0 + w; if (w1 > SL) w1 = SL;
   const size_t RB = r4d_arc_region_bytes(SL);
   const int lane = tid & 31;
+  __shared__ int4* s_scratch[NPEERS];
+  __shared__ unsigned int* s_flags[NPEERS];
+  __shared__ int s_rank[NPEERS];
+  if (tid == 0) {
+#pragma unroll
+    for (int p = 0; p < NPEERS; ++p) {
+      s_scratch[p] = peers.scratch[p];
+      s_flags[p] = peers.flags[p];
+      s_rank[p] = peers.rank[p];
+    }
+  }
+  __syncthreads();
 
   // phase 1: my contribution to each peer-owned shard, coded, into the owner's region A for me
   for (int p = 0; p < NPEERS; ++p) {
-    const int owner = peers.rank[p];
+    const int owner = s_rank[p];
     const int4* src = in4 + (size_t)owner * SL;
-    R4dArcRegion dst[1] = {r4d_arc_region(peers.scratch[p] + ((size_t)parity * WS + rank) * (size_t)slot_stride16, SL)};
+    R4dArcRegion dst[1] = {r4d_arc_region(s_scratch[p] + ((size_t)parity * WS + rank) * (size_t)slot_stride16, SL)};
     for (int k = w0 + tid; k - lane < w1; k += nt) {
       const bool valid = k < w1;
       const int4 v = valid ? src[k] : make_int4(0, 0, 0, 0);
       r4d_arc_put<1>(dst, k - lane, r4d_arc_enc(v, valid), v, valid);
     }
   }
-  r4d_ar_handshake<WS>(peers, my_flags, b, rank, 2u * s - 1u, drain, acq, pub);
+  ts_handshake<WS, NPEERS>(s_flags, s_rank, my_flags, b, rank, 2u * s - 1u, drain, acq, pub);
 
   // reduce my shard (fp32, ascending rank, my own contribution raw from the input), code it once,
   // and push it to every peer's region B
@@ -297,7 +395,7 @@ __device__ __forceinline__ void r4d_ar_twoshot_coded_body(
     srcA[r] = r4d_arc_region(my_base + ((size_t)parity * WS + r) * (size_t)slot_stride16, SL);
 #pragma unroll
   for (int p = 0; p < NPEERS; ++p)
-    dstB[p] = r4d_arc_region((const char*)(peers.scratch[p] + ((size_t)parity * WS + rank) * (size_t)slot_stride16) + RB, SL);
+    dstB[p] = r4d_arc_region((const char*)(s_scratch[p] + ((size_t)parity * WS + rank) * (size_t)slot_stride16) + RB, SL);
   const int4* own = in4 + (size_t)rank * SL;
   int4* my_out = out4 + (size_t)rank * SL;
   for (int k = w0 + tid; k - lane < w1; k += nt) {
@@ -320,12 +418,12 @@ __device__ __forceinline__ void r4d_ar_twoshot_coded_body(
     if (valid) my_out[k] = o;
     r4d_arc_put<NPEERS>(dstB, k0, r4d_arc_enc(o, valid), o, valid);
   }
-  r4d_ar_handshake<WS>(peers, my_flags, b, rank, 2u * s, drain, acq, pub);
+  ts_handshake<WS, NPEERS>(s_flags, s_rank, my_flags, b, rank, 2u * s, drain, acq, pub);
   r4d_ar_link_landed(gate, gate_word, gate_ctr, (unsigned int)nb, (unsigned int)tid);
 
   // assemble: every peer-owned shard from my region B
   for (int p = 0; p < NPEERS; ++p) {
-    const int owner = peers.rank[p];
+    const int owner = s_rank[p];
     const R4dArcRegion src = r4d_arc_region((const char*)(my_base + ((size_t)parity * WS + owner) * (size_t)slot_stride16) + RB, SL);
     int4* dst = out4 + (size_t)owner * SL;
     for (int k = w0 + tid; k - lane < w1; k += nt) {
@@ -380,21 +478,32 @@ __device__ __forceinline__ void r4d_ar_twoshot_coded_pieced_body(
     unsigned int* gate_ctr) {
   if (CHAIN) r4d_chain_wait();
   const int b = blockIdx.x, nb = gridDim.x, tid = threadIdx.x;
-  if (!PIECED) ts.pieces = 1;
+  // Stage the (by-value, mutated) ts in LDS: its peer/off arrays indexed at runtime otherwise
+  // force the whole struct into local memory (184 B private, all pieced rows).
+  __shared__ R4dArCodedTs<WS> s_ts;
   __shared__ unsigned int s_seq, s_slot;
+  __shared__ unsigned int* s_flags[WS - 1];
+  __shared__ int s_rank[WS - 1];
+  if (tid == 0) {
+    s_ts = ts; if (!PIECED) s_ts.pieces = 1;
+#pragma unroll
+    for (int p = 0; p < WS - 1; ++p) { s_flags[p] = peers.flags[p]; s_rank[p] = peers.rank[p]; }
+  }
+  __syncthreads();
   const long long gate_word = r4d_ar_link_word(gate, (unsigned int)tid);
-  r4d_ar_seq_take(seq_ctrs, R4D_AR_WIDE_MAX_BLOCKS, s_seq, s_slot, (unsigned int)ts.pieces);
+  r4d_ar_seq_take(seq_ctrs, R4D_AR_WIDE_MAX_BLOCKS, s_seq, s_slot, (unsigned int)s_ts.pieces);
   const unsigned int v0 = 2u * s_seq - 1u;
-  ts.parity = (int)s_slot;
-  const typename R4dArCodedTs<WS>::Span sp = ts.span(b, nb);
-  ts.step(sp, 0);
-  r4d_ar_handshake<WS>(peers, my_flags, b, ts.rank, v0, drain, acq, pub);
-  for (int j = 0; j < ts.pieces; ++j) {
-    ts.step(sp, 1 + j);
-    r4d_ar_handshake<WS>(peers, my_flags, b, ts.rank, v0 + 1u + (unsigned int)j, drain, acq, pub);
+  if (tid == 0) s_ts.parity = (int)s_slot;
+  __syncthreads();
+  const typename R4dArCodedTs<WS>::Span sp = s_ts.span(b, nb);
+  s_ts.step(sp, 0);
+  ts_handshake<WS, WS - 1>(s_flags, s_rank, my_flags, b, s_ts.rank, v0, drain, acq, pub);
+  for (int j = 0; j < s_ts.pieces; ++j) {
+    s_ts.step(sp, 1 + j);
+    ts_handshake<WS, WS - 1>(s_flags, s_rank, my_flags, b, s_ts.rank, v0 + 1u + (unsigned int)j, drain, acq, pub);
   }
   r4d_ar_link_landed(gate, gate_word, gate_ctr, (unsigned int)nb, (unsigned int)tid);
-  ts.step(sp, ts.pieces + 1);
+  s_ts.step(sp, s_ts.pieces + 1);
   if (CHAIN) r4d_chain_done();
 }
 #define R4D_ARTCP_PARAMS R4dArCodedTs<WS> ts, R4DArWidePeers<int4, WS - 1> peers,                  \
