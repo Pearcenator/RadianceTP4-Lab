@@ -841,4 +841,36 @@ TEST(hyv4flash_dfly21_q_split_rope_single_launch_and_fallback) {
     }
 }
 
+/* The four-rank AR+iHC junction's fused bound: kjRows4 = 128, so aggregate M=65..128 (c=8..16
+ * DFly2.1 depth-5 verify) stays on the one-shot ar_rmsnorm_ihc_junction and only M>128 falls
+ * back to add + all_reduce + rmsnorm_ihc_junction in Junction::step. The bound is the declared
+ * M range (the ArInst slot is sized for it), so assert it at both the helper and the declare. */
+TEST(hyv4flash_junction_ar_rows_cap128) {
+    CHECK_EQ(hyv4flash::junction_ar_rows(4, 1), 1);
+    CHECK_EQ(hyv4flash::junction_ar_rows(4, 64), 64);
+    CHECK_EQ(hyv4flash::junction_ar_rows(4, 65), 65);
+    CHECK_EQ(hyv4flash::junction_ar_rows(4, 128), 128);
+    CHECK_EQ(hyv4flash::junction_ar_rows(4, 129), 128);
+    CHECK_EQ(hyv4flash::junction_ar_rows(4, 4096), 128);
+    CHECK_EQ(hyv4flash::junction_ar_rows(1, 128), 0);
+    CHECK_EQ(hyv4flash::junction_ar_rows(2, 128), 0);
+    CHECK_EQ(hyv4flash::junction_ar_rows(3, 128), 0);
+    for (int64_t max_tok : { 64, 65, 128, 129, 256 }) {
+        RadBuilder b;
+        RadBuildCtx ctx = hy4_ctx(1, 4, 7, max_tok);
+        REQUIRE_EQ(hyv4flash::declare(&b, hy41_dfly21_meta().meta(), &ctx), RAD_OK);
+        int n_ar = 0;
+        for (const RecOp& o : b.ops) {
+            if (o.op != "ar_rmsnorm_ihc_junction") continue;
+            ++n_ar;
+            const RecParam* m = param(&o, "M");
+            REQUIRE(m);
+            CHECK_EQ(m->ival, 1);
+            CHECK_EQ(m->ihi, max_tok < 128 ? max_tok : 128);
+            CHECK_EQ(pint(&o, "world_size"), 4);
+        }
+        CHECK(n_ar > 0);
+    }
+}
+
 RAD_TEST_MAIN()

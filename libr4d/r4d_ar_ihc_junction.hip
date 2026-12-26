@@ -4,8 +4,14 @@
 // rmsnorm_ihc_junction`, which is itself the five unfused ops' bytes.
 //
 //   * A block owns whole rows (the junction's norms close over a row), the partition of
-//     ar_rmsnorm_quant_i8 (r4d_rmsnorm_quant_i8.hip), whose transport this copies: at two ranks the
-//     one-shot's per-block handshake, the double-buffered slot, the device-resident sequence and the
+//     ar_rmsnorm_quant_i8 (r4d_rmsnorm_quant_i8.hip), whose transport this copies. At four ranks
+//     the grid is capped at R4D_AR_WIDE_MAX_BLOCKS (64), so aggregate M up to 128 is two rows a
+//     block on the same one-shot handshake, slot (sized for the declared M*n bound) and LDS
+//     budget -- no two-shot tail is needed; the junction body and the fold are per-row and
+//     per-word, so 65..128 rows are byte-identical to the <=64 form. M > 128 is refused here and
+//     falls back in the caller to add + standalone all_reduce + rmsnorm_ihc_junction. At two
+//     ranks the one-shot's per-block handshake, the double-buffered slot, the device-resident
+//     sequence and the
 //     push check (r4d_ar_seq.h), so the instance (r4d_rad_ar_ln_init's, keyed {M_hi * n}) is shared
 //     with the standalone all_reduce of the same bound; at four the wide family's one-shot
 //     (r4d_ar_wide.h), as ar_rmsnorm_quant_i8_4rank and ar_hc_write_4rank ride it.
@@ -18,7 +24,8 @@
 //     junction then reads it.
 //
 // The fold reads every source of a word before it stores it, by the thread that pushed it; no peer
-// reads this rank's `a`, so in place is safe. 512 threads a block; LDS n bf16 + about 1 KiB.
+// reads this rank's `a`, so in place is safe. 512 threads a block; LDS lds_rows*n bf16 (1 row at
+// M<=128 for hc<=4, up to 2 for hc=8 at M=128) + about 1 KiB static, clamped to 32 KiB total.
 #include "r4d.h"
 #include "r4d_args.h"
 #include "r4d_emit.h"
@@ -369,7 +376,8 @@ extern "C" int r4d_ar_ihc_junction_4rank(long peer_scratch0, long peer_scratch1,
     const long pf[NPEERS] = { peer_flags0, peer_flags1, peer_flags2 };
     if (!my_scratch || !my_flags || !seq_ctrs) return -1;
     if (rank < 0 || rank >= WS) return -1;
-    if (j.ap != (long long)j.r.n) return -2;
+    if (j.ap != (long long)j.r.n || !j.r.n) return -2;
+    if (j.M < 1 || j.M > 128) return -6;   /* the audited one-shot bound (see header) */
     if ((long)j.M * j.r.n / 8 > slot_stride16) return -7;
     const int M = (int)j.M;
     ArijPeers peers;
@@ -409,7 +417,14 @@ extern "C" int r4d_ar_ihc_junction_4rank(long peer_scratch0, long peer_scratch1,
     const bool ch = chain != 0;
     const bool add = j.b != nullptr;
     const int want_b = (j.hc <= 4) ? 4 : 2;
-    const int lds_rows = (j.tail && M >= nb * want_b && j.r.n <= 6144u) ? want_b : 1;
+    int lds_rows = (j.tail && M >= nb * want_b && j.r.n <= 6144u) ? want_b : 1;
+    /* Dynamic LDS plus the static JuncLds/peer-table allowance (max 1424 B in the res table)
+     * must stay inside 32 KiB: clamp a batched row count that would not. A clamped count below
+     * want_b only drops the batched path in arij_rows (single-row loop, same bytes). */
+    if (lds_rows > 1) {
+        const uint32_t budget_rows = (32768u - 2048u) / (2u * j.r.n);
+        if (budget_rows < (uint32_t)lds_rows) lds_rows = budget_rows ? (int)budget_rows : 1;
+    }
     const uint32_t lds = j.r.n * 2u * (uint32_t)lds_rows;
 #define R4D_ARIJ4_K(HC_, PO_, TA_, AD_, CH_)                                                       \
     R4D_EMIT((RadStream)stream, (ar_ihc_junction_4rank_kernel<HC_, PO_, TA_, AD_, CH_>),          \
