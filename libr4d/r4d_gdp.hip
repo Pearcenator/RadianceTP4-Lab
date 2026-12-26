@@ -2258,7 +2258,89 @@ struct alignas(16) PrepSmem {
   int qstep[GQR], qtok[GQR];
 };
 
-template <int HN>
+// Fused-prefill conv helpers (FUSE template arms of r4d_gdp_prep_kernel / r4d_gdp_scan_kernel):
+// the 4-tap causal depthwise conv + SiLU computed on the fly from the raw [T, pitch] w.in
+// slice, history from the conv-state cache for the first three tokens of a warm sequence
+// (ple_conv's rule: warm = init != 0, history slot p holds position p - 3). `trel` is the
+// token's index within its sequence; `b0` is the sequence's first absolute row.
+__device__ __forceinline__ unsigned short gdp_conv_hist(GdpArgs g, int slot, int channel, int p, bool warm) {
+  if (!warm || !g.cstate) return 0;
+  return ldg_u16(g.cstate + (long)slot * g.cs0 + (long)channel * g.cs1 + (long)p * g.cs2);
+}
+__device__ __forceinline__ unsigned short gdp_conv1(GdpArgs g, const unsigned short* src, int pitch,
+                                                    int channel, int trel, int b0, int slot, bool warm) {
+  float acc = 0.f;
+#pragma unroll
+  for (int j = 0; j < 4; ++j) {
+    const int rel = trel - 3 + j;
+    const float xv = rel >= 0 ? bf16w_lo(ldg_u16(src + (long)(b0 + rel) * pitch + channel))
+                              : bf16w_lo(gdp_conv_hist(g, slot, channel, rel + 3, warm));
+    acc += xv * bf16w_lo(ldg_u16(g.cw + (long)channel * g.cw_ld + j));
+  }
+  return bf_rne(gdp_siluf(acc));
+}
+// Eight consecutive channels of one token's conv output, as a uint4. History held as four
+// uint4s; weights loaded a channel pair at a time (two uint2s).
+__device__ __forceinline__ r4d_u32x4 gdp_conv4(GdpArgs g, const unsigned short* src, int pitch,
+                                               int channel, int trel, int b0, int slot, bool warm) {
+  r4d_u32x4 h[4];
+#pragma unroll
+  for (int j = 0; j < 4; ++j) {
+    const int rel = trel - 3 + j;
+    if (rel >= 0) {
+      h[j] = *(const r4d_u32x4*)(src + (long)(b0 + rel) * pitch + channel);
+    } else {
+      r4d_u32x4 v = { 0u, 0u, 0u, 0u };
+      if (warm && g.cstate) {
+#pragma unroll
+        for (int e = 0; e < 8; ++e) {
+          const unsigned vv = ldg_u16(g.cstate + (long)slot * g.cs0 + (long)(channel + e) * g.cs1 + (long)(rel + 3) * g.cs2);
+          if (e & 1) v[e >> 1] |= vv << 16; else v[e >> 1] = vv;
+        }
+      }
+      h[j] = v;
+    }
+  }
+  r4d_u32x4 out = { 0u, 0u, 0u, 0u };
+#pragma unroll 1
+  for (int e = 0; e < 8; e += 2) {
+    const uint2 w01 = *(const uint2*)(g.cw + (long)(channel + e) * g.cw_ld);
+    const uint2 w23 = *(const uint2*)(g.cw + (long)(channel + e) * g.cw_ld + 2);
+    const uint2 w01b = *(const uint2*)(g.cw + (long)(channel + e + 1) * g.cw_ld);
+    const uint2 w23b = *(const uint2*)(g.cw + (long)(channel + e + 1) * g.cw_ld + 2);
+    const float x0 = bf16w_lo(h[0][e >> 1]), x1 = bf16w_hi(h[0][e >> 1]);
+    const float y0 = bf16w_lo(h[1][e >> 1]), y1 = bf16w_hi(h[1][e >> 1]);
+    const float z0 = bf16w_lo(h[2][e >> 1]), z1 = bf16w_hi(h[2][e >> 1]);
+    const float u0 = bf16w_lo(h[3][e >> 1]), u1 = bf16w_hi(h[3][e >> 1]);
+    const float a0 = x0 * bf16w_lo(w01.x) + y0 * bf16w_hi(w01.x) + z0 * bf16w_lo(w01.y) + u0 * bf16w_hi(w01.y);
+    const float a1 = x1 * bf16w_lo(w01b.x) + y1 * bf16w_hi(w01b.x) + z1 * bf16w_lo(w01b.y) + u1 * bf16w_hi(w01b.y);
+    const float a2 = x0 * bf16w_lo(w23.x) + y0 * bf16w_hi(w23.x) + z0 * bf16w_lo(w23.y) + u0 * bf16w_hi(w23.y);
+    const float a3 = x1 * bf16w_lo(w23b.x) + y1 * bf16w_hi(w23b.x) + z1 * bf16w_lo(w23b.y) + u1 * bf16w_hi(w23b.y);
+    out[e >> 1] = (unsigned)bf_rne(gdp_siluf(a0 + a2)) | ((unsigned)bf_rne(gdp_siluf(a1 + a3)) << 16);
+  }
+  return out;
+}
+// One [a | b] row of ab_w dotted with in_x[tok] (fused prefill ab, prep only).
+__device__ __forceinline__ float gdp_ab_dot(GdpArgs g, int tok, int row) {
+  const unsigned short* x = g.in_x + (long)tok * g.in_xp;
+  const unsigned short* wrow = g.ab_w + (long)row * g.ab_wp;
+  float acc = 0.f;
+  if (g.ab_aligned) {
+    for (int k = 0; k < g.K_in; k += 8) {
+      const r4d_u32x4 xv = *(const r4d_u32x4*)(x + k);
+      const r4d_u32x4 wv = *(const r4d_u32x4*)(wrow + k);
+#pragma unroll
+      for (int z = 0; z < 4; ++z)
+        acc = __builtin_fmaf(bf16w_lo(xv[z]), bf16w_lo(wv[z]), __builtin_fmaf(bf16w_hi(xv[z]), bf16w_hi(wv[z]), acc));
+    }
+  } else {
+    for (int k = 0; k < g.K_in; ++k)
+      acc = __builtin_fmaf(bf16w_lo(ldg_u16(x + k)), bf16w_lo(ldg_u16(wrow + k)), acc);
+  }
+  return acc;
+}
+
+template <int HN, bool FUSE = false>
 __global__ __launch_bounds__(256) void r4d_gdp_prep_kernel(GdpArgs g, GdpScr sc) {
   __shared__ PrepSmem sm;
   constexpr int kPt0K = (HN == 2) ? 2 : (HN == 3) ? 3 : 4;
@@ -2307,6 +2389,8 @@ __global__ __launch_bounds__(256) void r4d_gdp_prep_kernel(GdpArgs g, GdpScr sc)
   const int Lc = steps - c0 < GCL ? steps - c0 : GCL;
   const long srow = (long)h * sc.S + (long)b0 * HN + c0;
   const float neg_ea = -expf(g.alog[h]), dtb = g.dtb[h];
+  const int cslot = FUSE && g.cidx ? g.cidx[s] : s;
+  const bool warm = !g.init || g.init[s] != 0;
 
   // ---- every global read first (keys, queries, the decay and beta logits), coalesced to full
   // 128-byte cache lines (8 lanes x 16B for both keys and queries).
@@ -2319,7 +2403,13 @@ __global__ __launch_bounds__(256) void r4d_gdp_prep_kernel(GdpArgs g, GdpScr sc)
   unsigned pl0 = 0u, pl1 = 0u;
 #pragma unroll
   for (int c = 0; c < 4; ++c) pk[c] = zero;
-  if constexpr (HN == 2) {
+  if constexpr (FUSE && HN == 2) {
+    auto ck = [&](int r, int off) -> r4d_u32x4 {
+      return r < Lc ? gdp_conv4(g, g.k, g.kp, (h * 2 + (r & 1)) * GKD + off, (c0 >> 1) + (r >> 1), b0, cslot, warm) : zero;
+    };
+    pk[0] = ck(krow0, kpart * 8);       pk[1] = ck(krow0, 64 + kpart * 8);
+    pk[2] = ck(krow0 + 32, kpart * 8);  pk[3] = ck(krow0 + 32, 64 + kpart * 8);
+  } else if constexpr (HN == 2) {
     const long kp = g.kp;
     const unsigned short* kb_p =
         g.k + (long)(b0 + (c0 >> 1) + (krow0 >> 1)) * kp + (long)(h * 2 + (krow0 & 1)) * GKD + kpart * 8;
@@ -2332,6 +2422,12 @@ __global__ __launch_bounds__(256) void r4d_gdp_prep_kernel(GdpArgs g, GdpScr sc)
       pk[2] = *(const r4d_u32x4*)kb1;
       pk[3] = *(const r4d_u32x4*)(kb1 + 64);
     }
+  } else if constexpr (FUSE && HN == 4) {
+    auto ck = [&](int r, int off) -> r4d_u32x4 {
+      return r < Lc ? gdp_conv4(g, g.k, g.kp, (h * 4 + (r & 3)) * GKD + off, (c0 >> 2) + (r >> 2), b0, cslot, warm) : zero;
+    };
+    pk[0] = ck(krow0, kpart * 8);       pk[1] = ck(krow0, 64 + kpart * 8);
+    pk[2] = ck(krow0 + 32, kpart * 8);  pk[3] = ck(krow0 + 32, 64 + kpart * 8);
   } else if constexpr (HN == 4) {
     const long kp = g.kp;
     const unsigned short* kb_p =
@@ -2345,6 +2441,14 @@ __global__ __launch_bounds__(256) void r4d_gdp_prep_kernel(GdpArgs g, GdpScr sc)
       pk[2] = *(const r4d_u32x4*)kb1;
       pk[3] = *(const r4d_u32x4*)(kb1 + 64);
     }
+  } else if constexpr (FUSE) {  // HN == 3
+    auto ck = [&](int r, int off) -> r4d_u32x4 {
+      if (r >= Lc) return zero;
+      const int st = c0 + r, tq = divn_c<3>(st);
+      return gdp_conv4(g, g.k, g.kp, (h * 3 + (st - tq * 3)) * GKD + off, tq, b0, cslot, warm);
+    };
+    pk[0] = ck(krow0, kpart * 8);       pk[1] = ck(krow0, 64 + kpart * 8);
+    pk[2] = ck(krow0 + 32, kpart * 8);  pk[3] = ck(krow0 + 32, 64 + kpart * 8);
   } else {
     const int st0 = c0 + krow0, tq0 = divn_c<3>(st0), j0 = st0 - tq0 * 3;
     if (krow0 < Lc) {
@@ -2361,12 +2465,48 @@ __global__ __launch_bounds__(256) void r4d_gdp_prep_kernel(GdpArgs g, GdpScr sc)
       pk[3] = *(const r4d_u32x4*)(kp1 + 64);
     }
   }
-  if ((HN < 4 || qrow < 16) && qi_ < Lc) {
+  if constexpr (FUSE) {
+    if ((HN < 4 || qrow < 16) && qi_ < Lc) {
+      pq[0] = gdp_conv4(g, g.q, g.qp, h * GKD + qpart * 8, c0_div + qrow, b0, cslot, warm);
+      pq[1] = gdp_conv4(g, g.q, g.qp, h * GKD + 64 + qpart * 8, c0_div + qrow, b0, cslot, warm);
+    }
+  } else if ((HN < 4 || qrow < 16) && qi_ < Lc) {
     const unsigned short* qp = g.q + (long)(b0 + c0_div + qrow) * g.qp + (long)h * GKD + qpart * 8;
     pq[0] = *(const r4d_u32x4*)qp;
     pq[1] = *(const r4d_u32x4*)(qp + 64);
   }
-  if (w < 2) {
+  if constexpr (FUSE) {
+    if (w < 2) {
+      const int i0 = 2 * lane;
+      auto ab_bits = [&](int tok, int row) -> unsigned {
+        return (unsigned)bf_rne(gdp_ab_dot(g, tok, row));
+      };
+      if constexpr (HN == 2) {
+        const int tok = b0 + c0_div + lane;
+        if (w == 0) { if (i0 < Lc) pl0 = ab_bits(tok, h); }
+        else {
+          if (i0 < Lc) pl0 = ab_bits(tok, g.H + h * 2);
+          if (i0 + 1 < Lc) pl1 = ab_bits(tok, g.H + h * 2 + 1);
+        }
+      } else if constexpr (HN == 4) {
+        const int tok = b0 + c0_div + (lane >> 1);
+        if (w == 0) { if (i0 < Lc && (lane & 1) == 0) pl0 = ab_bits(tok, h); }
+        else {
+          const int j0 = (lane & 1) * 2;
+          if (i0 < Lc) pl0 = ab_bits(tok, g.H + h * 4 + j0);
+          if (i0 + 1 < Lc) pl1 = ab_bits(tok, g.H + h * 4 + j0 + 1);
+        }
+      } else {
+        auto step_ab = [&](int i, unsigned* out) {
+          if (i >= Lc) return;
+          const int st = c0 + i, tq = divn_c<3>(st), j = st - tq * 3;
+          if (w == 1) *out = ab_bits(b0 + tq, g.H + h * 3 + j);
+          else if (j == 0) *out = ab_bits(b0 + tq, h);
+        };
+        step_ab(i0, &pl0); step_ab(i0 + 1, &pl1);
+      }
+    }
+  } else if (w < 2) {
     const int i0 = 2 * lane;
     if constexpr (HN == 2) {
       const int tok = b0 + c0_div + lane;
@@ -2889,7 +3029,7 @@ static_assert(sizeof(ScanSmem<2>) <= 65536, "ScanSmem<2> must fit two WGs per 12
 static_assert(sizeof(ScanSmem<3>) <= 65536, "ScanSmem<3> must fit two WGs per 128 KB WGP");
 static_assert(sizeof(ScanSmem<4>) <= 65536, "ScanSmem<4> must fit two WGs per 128 KB WGP");
 
-template <int HN>
+template <int HN, bool FUSE = false>
 __global__ __launch_bounds__(256) void r4d_gdp_scan_kernel(GdpArgs g, GdpScr sc) {
   __shared__ ScanSmem<HN> sm;
   constexpr int kPt0K = ScanSmem<HN>::kPt0K;
@@ -2899,6 +3039,7 @@ __global__ __launch_bounds__(256) void r4d_gdp_scan_kernel(GdpArgs g, GdpScr sc)
   const int h = blockIdx.x, sl = blockIdx.y, s = blockIdx.z;
   const int tid = threadIdx.x, w = tid >> 5, lane = tid & 31, lo = lane & 15, hi = lane >> 4;
   const int b0 = g.cu[s], e0 = g.cu[s + 1];
+  const int cslot = FUSE && g.cidx ? g.cidx[s] : s;
   if (e0 <= b0 || g.iw < 1) return;
   const int slot = g.sidx[(long)s * g.is0];
   if (slot < 0) {
@@ -2942,7 +3083,28 @@ __global__ __launch_bounds__(256) void r4d_gdp_scan_kernel(GdpArgs g, GdpScr sc)
     const int qbase = HN - 1 - (c0 - c0_div * HN);
     const int qtok0 = b0 + c0_div;
     const int nq = divn_c<HN>(Lc - 1 - qbase) + 1;
-    if constexpr (HN == 2) {
+    if constexpr (FUSE && HN == 2) {
+      auto ck = [&](int r, int off) -> r4d_u32x4 {
+        return r < Lc ? gdp_conv4(g, g.k, g.kp, (h * 2 + (r & 1)) * GKD + off, (c0 >> 1) + (r >> 1), b0, cslot, warm) : z4;
+      };
+      pk0 = ck(kr0 + 0, kpart * 8);  pk1 = ck(kr0 + 16, kpart * 8);
+      pk2 = ck(kr0 + 32, kpart * 8); pk3 = ck(kr0 + 48, kpart * 8);
+    } else if constexpr (FUSE && HN == 4) {
+      auto ck = [&](int r, int off) -> r4d_u32x4 {
+        return r < Lc ? gdp_conv4(g, g.k, g.kp, (h * 4 + (r & 3)) * GKD + off, (c0 >> 2) + (r >> 2), b0, cslot, warm) : z4;
+      };
+      pk0 = ck(kr0 + 0, kpart * 8);  pk1 = ck(kr0 + 16, kpart * 8);
+      pk2 = ck(kr0 + 32, kpart * 8); pk3 = ck(kr0 + 48, kpart * 8);
+    } else if constexpr (FUSE) {  // HN == 3
+      auto ck = [&](int r, int off) -> r4d_u32x4 {
+        if (r >= Lc) return z4;
+        const int st = c0 + r, tq = divn_c<3>(st);
+        return gdp_conv4(g, g.k, g.kp, (h * 3 + (st - tq * 3)) * GKD + off, tq, b0, cslot, warm);
+      };
+      pk0 = ck(kr0 + 0, kpart * 8);  pk1 = ck(kr0 + 16, kpart * 8);
+      __asm__ volatile("" : "+v"(pk0), "+v"(pk1) : : "memory");
+      pk2 = ck(kr0 + 32, kpart * 8); pk3 = ck(kr0 + 48, kpart * 8);
+    } else if constexpr (HN == 2) {
       const long kp = g.kp;
       const unsigned short* kb =
           g.k + (long)(b0 + (c0 >> 1) + (kr0 >> 1)) * kp + (long)(h * 2 + (kr0 & 1)) * GKD + kpart * 8;
@@ -2972,12 +3134,28 @@ __global__ __launch_bounds__(256) void r4d_gdp_scan_kernel(GdpArgs g, GdpScr sc)
       pk3 = load_k(kr0 + 48);
     }
     pq0 = pq1 = z4;
-    if (qrow < kMaxQ && qrow < nq) {
+    if constexpr (FUSE) {
+      if (qrow < kMaxQ && qrow < nq) {
+        pq0 = gdp_conv4(g, g.q, g.qp, h * GKD + qpart * 8, c0_div + qrow, b0, cslot, warm);
+        pq1 = gdp_conv4(g, g.q, g.qp, h * GKD + 64 + qpart * 8, c0_div + qrow, b0, cslot, warm);
+      }
+    } else if (qrow < kMaxQ && qrow < nq) {
       const unsigned short* qp = g.q + (long)(qtok0 + qrow) * g.qp + (long)h * GKD + qpart * 8;
       pq0 = *(const r4d_u32x4*)qp;
       pq1 = *(const r4d_u32x4*)(qp + 64);
     }
-    {
+    if constexpr (FUSE) {
+      const int i0 = (w >> 1) * 16 + 8 * hi;
+      const int el = sl * GVS + (w & 1) * 16 + lo;
+      const int vbase = g.H * (1 + HN) * GKD + h * HN * g.V + el;
+      auto cv = [&](int r) -> unsigned {
+        if (i0 + r >= Lc) return 0u;
+        const int st = c0 + i0 + r, tq = divn_c<HN>(st);
+        return gdp_conv1(g, g.v, g.vp, vbase + (st - tq * HN) * g.V, tq, b0, cslot, warm);
+      };
+#pragma unroll 1
+      for (int r = 0; r < 8; ++r) { if (r < 4) pv0[r] = cv(r); else pv1[r - 4] = cv(r); }
+    } else {
       const int i0 = (w >> 1) * 16 + 8 * hi, st0 = c0 + i0;
       const long vp = g.vp;
       if constexpr (HN == 2) {
@@ -3265,6 +3443,33 @@ __global__ __launch_bounds__(256) void r4d_gdp_scan_kernel(GdpArgs g, GdpScr sc)
     float* sp = g.state + sbase_st + (long)e * GKD + d0;
     *(float4*)sp = make_float4(St[et][0], St[et][1], St[et][2], St[et][3]);
     *(float4*)(sp + 4) = make_float4(St[et][4], St[et][5], St[et][6], St[et][7]);
+  }
+  if constexpr (FUSE) {
+    // Commit the conv window this sequence leaves (ple_conv's write-back, prefill form): only
+    // sl == 0, one workgroup a head, the last three raw inputs per channel, history first.
+    if (sl == 0 && g.cstate && cslot >= 0) {
+      const int len = e0 - b0;
+      const int nch = GKD + HN * GKD + HN * g.V;
+      for (int ch = tid; ch < nch; ch += 256) {
+        const unsigned short* src = nullptr; int pitch = 0;
+        if (ch < GKD) { src = g.q; pitch = g.qp; }
+        else if (ch < GKD + HN * GKD) { src = g.k; pitch = g.kp; }
+        else { src = g.v; pitch = g.vp; }
+        const int off = ch < GKD ? h * GKD + ch
+                      : ch < GKD + HN * GKD ? (h * HN + (ch - GKD) / GKD) * GKD + (ch - GKD) % GKD
+                      : (h * HN + (ch - GKD - HN * GKD) / g.V) * g.V + (ch - GKD - HN * GKD) % g.V;
+        const int gch = ch < GKD ? h * GKD + ch
+                      : ch < GKD + HN * GKD ? g.H * GKD + (h * HN + (ch - GKD) / GKD) * GKD + (ch - GKD) % GKD
+                      : g.H * GKD + g.H * HN * GKD + (h * HN + (ch - GKD - HN * GKD) / g.V) * g.V + (ch - GKD - HN * GKD) % g.V;
+#pragma unroll
+        for (int pp = 0; pp < 3; ++pp) {
+          const int rel = len - 3 + pp;
+          const unsigned short val = rel >= 0 ? ldg_u16(src + (long)(b0 + rel) * pitch + off)
+              : (warm ? gdp_conv_hist(g, cslot, gch, rel + 3, true) : (unsigned short)0);
+          g.cstate[(long)cslot * g.cs0 + (long)gch * g.cs1 + (long)pp * g.cs2] = val;
+        }
+      }
+    }
   }
 }
 
@@ -4280,8 +4485,9 @@ unsigned* gdp_pair_ctr(RadStream s, const void* out, int64_t npairs) {
 int gdp_launch(const RadArgs* a, RadStream s, bool chunk) {
   const int n_opd = chunk ? 12 : 13;
   if (!a || a->n_t < n_opd) return R4D_NO(RAD_E_INVAL);
-  const RadTensor* in_x = (!chunk && a->n_t > 16) ? r4d_opt(a, 16) : nullptr;
-  const RadTensor* ab_w = (!chunk && a->n_t > 17) ? r4d_opt(a, 17) : nullptr;
+  // Fused prefill (chunk): cw/cs/cidx at 12/13/14, in_x/ab_w at 15/16; update keeps 13..17.
+  const RadTensor* in_x = a->n_t > (chunk ? 15 : 16) ? r4d_opt(a, chunk ? 15 : 16) : nullptr;
+  const RadTensor* ab_w = a->n_t > (chunk ? 16 : 17) ? r4d_opt(a, chunk ? 16 : 17) : nullptr;
   if (in_x || ab_w) {
     if (!in_x || !ab_w) return R4D_NO(RAD_E_INVAL);
   }
@@ -4374,9 +4580,9 @@ int gdp_launch(const RadArgs* a, RadStream s, bool chunk) {
   g.init = init ? (const int*)init->data : nullptr;
   g.H = (int)H; g.V = (int)V; g.n = (int)n; g.N = N;
 
-  const RadTensor* cw = !chunk && a->n_t > 13 ? r4d_opt(a, 13) : nullptr;
-  const RadTensor* cs = !chunk && a->n_t > 14 ? r4d_opt(a, 14) : nullptr;
-  const RadTensor* cidx = !chunk && a->n_t > 15 ? r4d_opt(a, 15) : nullptr;
+  const RadTensor* cw = a->n_t > (chunk ? 12 : 13) ? r4d_opt(a, chunk ? 12 : 13) : nullptr;
+  const RadTensor* cs = a->n_t > (chunk ? 13 : 14) ? r4d_opt(a, chunk ? 13 : 14) : nullptr;
+  const RadTensor* cidx = a->n_t > (chunk ? 14 : 15) ? r4d_opt(a, chunk ? 14 : 15) : nullptr;
   if (cw || cs || cidx) {
     if (!cw || !cs) return R4D_NO(RAD_E_INVAL);
     if (V != 64) return R4D_NO(RAD_E_UNSUPPORTED);
@@ -4463,6 +4669,7 @@ int gdp_launch(const RadArgs* a, RadStream s, bool chunk) {
   }
 
   const dim3 grid((unsigned)(V / GVS), (unsigned)H, (unsigned)N);
+  if (chunk && ((g.cw && !g.in_x) || (!g.cw && g.in_x))) return R4D_NO(RAD_E_INVAL);
   if (chunk) {
     /* With scratch, the state-independent half runs first over every block at once (prep), then
      * the sequential scan; without, the fused kernel does both (the same values up to summation
@@ -4478,6 +4685,21 @@ int gdp_launch(const RadArgs* a, RadStream s, bool chunk) {
       const long long nblk = T * n / GCL + N;            /* >= the blocks of every sequence */
       if (nblk >= (1LL << 31)) return R4D_NO(RAD_E_SHAPE);
       const unsigned nblk_launch = r4d_cliff_rows((unsigned)nblk, (unsigned)H, 8);
+      if (g.cw && g.in_x) {
+        if (n == 3)
+          hipLaunchKernelGGL((r4d_gdp_prep_kernel<3, true>), dim3(nblk_launch, (unsigned)H), dim3(256), 0, (hipStream_t)s, g, sc);
+        else if (n == 2)
+          hipLaunchKernelGGL((r4d_gdp_prep_kernel<2, true>), dim3(nblk_launch, (unsigned)H), dim3(256), 0, (hipStream_t)s, g, sc);
+        else
+          hipLaunchKernelGGL((r4d_gdp_prep_kernel<4, true>), dim3(nblk_launch, (unsigned)H), dim3(256), 0, (hipStream_t)s, g, sc);
+        const dim3 grid_scan((unsigned)H, (unsigned)(V / GVS), (unsigned)N);
+        if (n == 3)
+          hipLaunchKernelGGL((r4d_gdp_scan_kernel<3, true>), grid_scan, dim3(256), 0, (hipStream_t)s, g, sc);
+        else if (n == 2)
+          hipLaunchKernelGGL((r4d_gdp_scan_kernel<2, true>), grid_scan, dim3(256), 0, (hipStream_t)s, g, sc);
+        else
+          hipLaunchKernelGGL((r4d_gdp_scan_kernel<4, true>), grid_scan, dim3(256), 0, (hipStream_t)s, g, sc);
+      } else {
       if (n == 3)
         hipLaunchKernelGGL((r4d_gdp_prep_kernel<3>), dim3(nblk_launch, (unsigned)H), dim3(256), 0,
                            (hipStream_t)s, g, sc);
@@ -4487,9 +4709,12 @@ int gdp_launch(const RadArgs* a, RadStream s, bool chunk) {
       else
         hipLaunchKernelGGL((r4d_gdp_prep_kernel<4>), dim3(nblk_launch, (unsigned)H), dim3(256), 0,
                            (hipStream_t)s, g, sc);
+      }  // fused prep/scan dispatch
       const long long nh_tot_scan = (long long)N * H;
       const long long nh_lim = (n == 2) ? 16 : 24;
-      if (nh_tot_scan <= 16 && V == 64 && (n == 3 || n == 4)) {
+      if (g.cw && g.in_x) {
+        // fused scan already launched above
+      } else if (nh_tot_scan <= 16 && V == 64 && (n == 3 || n == 4)) {
         const dim3 grid32((unsigned)H, (unsigned)(V / GVS), (unsigned)N);
         if (n == 3)
           hipLaunchKernelGGL((r4d_gdp_scan_v32_16w_kernel<3>), grid32, dim3(512), 0, (hipStream_t)s, g, sc);
@@ -4512,6 +4737,8 @@ int gdp_launch(const RadArgs* a, RadStream s, bool chunk) {
         else
           hipLaunchKernelGGL((r4d_gdp_scan_kernel<4>), grid_scan, dim3(256), 0, (hipStream_t)s, g, sc);
       }
+    } else if (g.cw && g.in_x) {
+      return R4D_NO(RAD_E_UNSUPPORTED);  // fused prefill needs the split prep/scan scratch path
     } else {
       hipLaunchKernelGGL(r4d_gdp_chunk_kernel, grid, dim3(256), 0, (hipStream_t)s, g);
     }
