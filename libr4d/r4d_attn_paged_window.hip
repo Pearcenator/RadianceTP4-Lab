@@ -332,7 +332,14 @@ __device__ __forceinline__ void attn_body(AttnArgs A) {
                   "tile must split over threads");
     static_assert(BK == 32 || BK == 16, "the reduce-scatter is written for 16 or 32 keys");
 
-    __shared__ uint4 s_kv[NPT * kThreads];
+    /* HD256/HD512 bf16: K and V share one 16,384 B tile (BK rows of HD*2 bytes), staged in
+     * phases -- K, score, then V into the same rows -- so the tile is half the interleaved one
+     * (32,808 -> 16,424 B). BK, fetch() and every read offset stay as before; only the LDS
+     * layout and the phase split change, so scores, softmax and FMA order are bit-identical. */
+    constexpr bool UNION = (KV8 == 0 && (HD == 256 || HD == 512));
+    constexpr int SLOT_U4 = KEY_BYTES / 16;         /* 16-byte loads a slot spans */
+    constexpr int K_U4 = SLOT_U4 / 2;               /* 16-byte loads a K (or V) half spans */
+    __shared__ uint4 s_kv[UNION ? (BK * K_U4) : (NPT * kThreads)];
     __shared__ int s_scan[kWaves];
     __shared__ int s_res[2];
 
@@ -484,15 +491,30 @@ __device__ __forceinline__ void attn_body(AttnArgs A) {
     };
 
     const unsigned char* sb = (const unsigned char*)s_kv;
+    float p_save[RW];                               /* UNION: per-row p, kept for the V phase */
     if (kt_lo < kt_hi) fetch(kt_lo);
     for (int kt = kt_lo; kt < kt_hi; ++kt) {
         __syncthreads();                             /* the previous tile is consumed */
+        if constexpr (UNION) {
+            /* K half only, de-interleaved from the slot-interleaved prefetch: key j's K row
+             * lands at s_kv[j * K_U4]. The V halves stay in pre[] until the score phase. */
 #pragma unroll
-        for (int i = 0; i < NPT; ++i) s_kv[tid + i * kThreads] = pre[i];
+            for (int i = 0; i < NPT; ++i) {
+                const int gi = tid + i * kThreads;
+                const int b = gi >= BLK_U4 ? NB - 1 : 0;
+                const int off = gi - b * BLK_U4;
+                const int slot = off / SLOT_U4, u = off - slot * SLOT_U4;
+                if (u < K_U4) s_kv[(b * 16 + slot) * K_U4 + u] = pre[i];
+            }
+        } else {
+#pragma unroll
+            for (int i = 0; i < NPT; ++i) s_kv[tid + i * kThreads] = pre[i];
+        }
         const bool ok0 = pre_ok[0], ok1 = pre_ok[NB - 1];   /* values: see reduce_scatter */
         __syncthreads();
         const int k0 = lo_a + kt * BK;
-        if (kt + 1 < kt_hi) fetch(kt + 1);
+        /* UNION keeps pre[] for the V stage, so the next fetch waits until after it. */
+        if constexpr (!UNION) if (kt + 1 < kt_hi) fetch(kt + 1);
 
         const int jl = lane & (BK - 1);              /* the key this lane scores */
         const int kk = k0 + jl;
@@ -504,7 +526,7 @@ __device__ __forceinline__ void attn_body(AttnArgs A) {
             float sc[BK];
 #pragma unroll
             for (int j = 0; j < BK; ++j) {
-                const unsigned char* row = sb + j * KEY_BYTES;
+                const unsigned char* row = sb + j * (UNION ? HD * ESZ : KEY_BYTES);
                 float acc = 0.0f;
 #pragma unroll
                 for (int c = 0; c < NC; ++c) {
@@ -535,7 +557,10 @@ __device__ __forceinline__ void attn_body(AttnArgs A) {
                 vis = vis && (wpq - kk < window) && (causal || A.ahead || kk - wpq < window);
             const float sv = vis ? sc[0] : -__builtin_inff();
             const float mn = __builtin_fmaxf(m[i], wave_max(sv));
-            if (mn == -__builtin_inff()) return;     /* nothing visible yet: uniform */
+            if (mn == -__builtin_inff()) {           /* nothing visible yet: uniform */
+                if constexpr (UNION) p_save[i] = 0.0f;
+                return;
+            }
             const float corr = ex2(m[i] - mn);
             const float p = vis ? ex2(sv - mn) : 0.0f;
             l[i] = l[i] * corr + wave_sum((BK == 16 && lane >= 16) ? 0.0f : p);
@@ -543,6 +568,7 @@ __device__ __forceinline__ void attn_body(AttnArgs A) {
             for (int c = 0; c < NC; ++c)
 #pragma unroll
                 for (int e = 0; e < EL; ++e) o[i][c][e] *= corr;
+            if constexpr (UNION) { p_save[i] = p; m[i] = mn; return; }  /* V phase below */
 #pragma unroll
             for (int j = 0; j < BK; ++j) {
                 const float pj = readlane(p, j);     /* uniform; a masked key's V is never read */
@@ -562,6 +588,40 @@ __device__ __forceinline__ void attn_body(AttnArgs A) {
             m[i] = mn;
         };
         StaticFor<0, RW>::run(row_step);
+        if constexpr (UNION) {
+            __syncthreads();                         /* every K read of this tile is done */
+            /* V half into the same rows, from the same prefetch registers. */
+#pragma unroll
+            for (int i = 0; i < NPT; ++i) {
+                const int gi = tid + i * kThreads;
+                const int b = gi >= BLK_U4 ? NB - 1 : 0;
+                const int off = gi - b * BLK_U4;
+                const int slot = off / SLOT_U4, u = off - slot * SLOT_U4;
+                if (u >= K_U4) s_kv[(b * 16 + slot) * K_U4 + (u - K_U4)] = pre[i];
+            }
+            __syncthreads();                         /* V staged; the next fetch may reuse pre[] */
+            if (kt + 1 < kt_hi) fetch(kt + 1);
+            auto v_step = [&](auto ic) __attribute__((always_inline)) {
+                constexpr int i = decltype(ic)::value;
+                if (!val[i]) return;                 /* uniform: one row, all lanes */
+#pragma unroll
+                for (int j = 0; j < BK; ++j) {
+                    const float pj = readlane(p_save[i], j);
+                    if (pj != 0.0f) {
+                        const unsigned char* row = sb + j * HD * ESZ;
+#pragma unroll
+                        for (int c = 0; c < NC; ++c) {
+                            float v[EL];
+                            if constexpr (EL == 2) lds2<KV8>(row, lane * 2, v);
+                            else                   lds4<KV8>(row, c * 128 + lane * 4, v);
+#pragma unroll
+                            for (int e = 0; e < EL; ++e) o[i][c][e] = __builtin_fmaf(pj, v[e], o[i][c][e]);
+                        }
+                    }
+                }
+            };
+            StaticFor<0, RW>::run(v_step);
+        }
     }
 
     /* ---- out: normalised bf16 rows, or this split's partials */
@@ -722,9 +782,13 @@ __global__ __launch_bounds__(kWThreads) void attn_wmma_kernel(AttnArgs A) {
     static_assert(R % GQA == 0 && NS * G::RG == kWWaves, "rows must split over heads and waves");
     static_assert(KS % 16 == 0 && VS % 16 == 0, "16-byte LDS rows");
 
-    __shared__ uint4 s_k[16 * KS / 16];
-    __shared__ uint4 s_vt[HD * VS / 16];
-    __shared__ float4 s_x[kWWaves * 32 * 2];
+    /* K and V share one tile of max(16*KS, HD*VS) bytes: K is staged, scored, then V
+     * overwrites the same rows. KS/VS strides and every WMMA fragment offset are unchanged,
+     * so QK/PV indexing is bit-identical. s_x holds one slice's eight scores per row group
+     * (RG*8*32 floats), exchanged one slice at a time in slice order, keeping the sum order
+     * bit-identical; NS == 1 needs no exchange at all. */
+    __shared__ __align__(16) unsigned char s_stage[(16 * KS > HD * VS) ? 16 * KS : HD * VS];
+    __shared__ float s_x[NS > 1 ? (kWWaves / NS) * 8 * 32 : 4];
     __shared__ unsigned s_sc[KV8 == 2 ? 16 : 1];  /* a key's scales: K's f16 low, V's high */
     __shared__ int s_scan[kWWaves];
     __shared__ int s_res[2];
@@ -837,8 +901,8 @@ __global__ __launch_bounds__(kWThreads) void attn_wmma_kernel(AttnArgs A) {
         }
     };
 
-    unsigned char* kb = (unsigned char*)s_k;
-    unsigned char* vb = (unsigned char*)s_vt;
+    unsigned char* kb = s_stage;                    /* K phase */
+    unsigned char* vb = s_stage;                    /* V phase: the same rows */
     if (nkt > 0) fetch(0);
     for (int kt = 0; kt < nkt; ++kt) {
         const int k0 = lo_a + kt * 16;
@@ -868,8 +932,50 @@ __global__ __launch_bounds__(kWThreads) void attn_wmma_kernel(AttnArgs A) {
         if constexpr (KV8 == 2) {
             if (tid < 16) s_sc[tid] = psc;
         }
-        /* ---- V: [dim][key] as f16, two keys a dword; the row order rotated by 2 per 8-lane
-         * group, so the four groups of a wave write four different rows mod 8 -- 32 banks */
+        __syncthreads();                             /* K staged */
+
+        /* ---- S^T partial over this wave's slice: A = K rows (key n), B = Q^T (row n) */
+        win_v8f sacc;
+#pragma unroll
+        for (int e = 0; e < 8; ++e) sacc[e] = 0.0f;
+        {
+            /* One accumulator: a second hides the chain latency but costs 12 VGPRs; at 187 VGPRs
+             * two 16-wave workgroups fit a WGP (8 waves per SIMD), at 200 only one, and the extra
+             * waves hide latency better. */
+            const unsigned char* ka = kb + n * KS + (sl * DQ + 8 * h) * 2;
+#pragma unroll
+            for (int kc = 0; kc < DQ / 16; ++kc)
+                sacc = wmma_bf16(__builtin_bit_cast(win_v8s, *(const uint4*)(ka + kc * 32)), qf[kc], sacc);
+        }
+        /* ---- the slices' partials meet: one slice at a time, in slice order. Every wave
+         * reads slice j's staged scores (its own included, identical bits), sums in
+         * j = 0..NS-1 order, and the trailing barrier keeps the next slice's write off
+         * this slice's reads. All barriers are reached by every wave. */
+        float tot[8];
+        if constexpr (NS > 1) {
+#pragma unroll
+            for (int j = 0; j < NS; ++j) {
+                if (sl == j) {
+#pragma unroll
+                    for (int e = 0; e < 8; ++e) s_x[(rg * 8 + e) * 32 + lane] = sacc[e];
+                }
+                __syncthreads();                     /* slice j's scores are staged */
+#pragma unroll
+                for (int e = 0; e < 8; ++e) {
+                    const float v = s_x[(rg * 8 + e) * 32 + lane];
+                    tot[e] = j == 0 ? v : tot[e] + v;
+                }
+                __syncthreads();                     /* reads done: slice j+1 may write */
+            }
+        } else {
+#pragma unroll
+            for (int e = 0; e < 8; ++e) tot[e] = sacc[e];
+            __syncthreads();                         /* QK reads done before V overwrites K */
+        }
+
+        /* ---- V into the K rows (the union): [dim][key] as f16, two keys a dword; the row
+         * order rotated by 2 per 8-lane group, so the four groups of a wave write four
+         * different rows mod 8 -- 32 banks (VS=48 fragment layout unchanged) */
 #pragma unroll
         for (int j = 0; j < VPT; ++j) {
             const int idx = tid + j * kWThreads;
@@ -911,42 +1017,8 @@ __global__ __launch_bounds__(kWThreads) void attn_wmma_kernel(AttnArgs A) {
                 }
             }
         }
-        __syncthreads();
+        __syncthreads();                             /* V staged; fetch may reuse pk/pv */
         if (kt + 1 < nkt) fetch(kt + 1);
-
-        /* ---- S^T partial over this wave's slice: A = K rows (key n), B = Q^T (row n) */
-        win_v8f sacc;
-#pragma unroll
-        for (int e = 0; e < 8; ++e) sacc[e] = 0.0f;
-        {
-            /* One accumulator: a second hides the chain latency but costs 12 VGPRs; at 187 VGPRs
-             * two 16-wave workgroups fit a WGP (8 waves per SIMD), at 200 only one, and the extra
-             * waves hide latency better. */
-            const unsigned char* ka = kb + n * KS + (sl * DQ + 8 * h) * 2;
-#pragma unroll
-            for (int kc = 0; kc < DQ / 16; ++kc)
-                sacc = wmma_bf16(__builtin_bit_cast(win_v8s, *(const uint4*)(ka + kc * 32)), qf[kc], sacc);
-        }
-        /* ---- the slices' partials meet: every slice sums them in slice order */
-        s_x[(wave * 2 + 0) * 32 + lane] = make_float4(sacc[0], sacc[1], sacc[2], sacc[3]);
-        s_x[(wave * 2 + 1) * 32 + lane] = make_float4(sacc[4], sacc[5], sacc[6], sacc[7]);
-        __syncthreads();
-        float tot[8];
-#pragma unroll
-        for (int j = 0; j < NS; ++j) {
-            float v[8];
-            if (j == sl) {                           /* uniform: the wave's own, as written */
-#pragma unroll
-                for (int e = 0; e < 8; ++e) v[e] = sacc[e];
-            } else {
-                const float4 a = s_x[((rg * NS + j) * 2 + 0) * 32 + lane];
-                const float4 b = s_x[((rg * NS + j) * 2 + 1) * 32 + lane];
-                v[0] = a.x; v[1] = a.y; v[2] = a.z; v[3] = a.w;
-                v[4] = b.x; v[5] = b.y; v[6] = b.z; v[7] = b.w;
-            }
-#pragma unroll
-            for (int e = 0; e < 8; ++e) tot[e] = j == 0 ? v[e] : tot[e] + v[e];
-        }
 
         /* The int8 cache: a key's dot is over its codes, times its K scale. */
         if constexpr (KV8 == 2) {
