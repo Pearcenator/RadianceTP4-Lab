@@ -62,12 +62,20 @@ __device__ __forceinline__ int4 ar_vsum_own(const int4* const* __restrict__ src,
   float acc[LANES];
 #pragma unroll
   for (int j = 0; j < LANES; ++j) acc[j] = 0.0f;
+  // Ascending rank order with `own` folded at its own rank (two loops, no runtime ternary
+  // selecting between `own` and src[r], which reserved a 32 B addressable stack slot).
 #pragma unroll
   for (int r = 0; r < WS; ++r) {
-    const int4 v = r == rank ? own : src[r][k];
-    const T* pv = reinterpret_cast<const T*>(&v);
+    if (r == rank) {
+      const T* pv = reinterpret_cast<const T*>(&own);
 #pragma unroll
-    for (int j = 0; j < LANES; ++j) acc[j] += r4d_ar_to_f(pv[j]);
+      for (int j = 0; j < LANES; ++j) acc[j] += r4d_ar_to_f(pv[j]);
+    } else {
+      const int4 v = src[r][k];
+      const T* pv = reinterpret_cast<const T*>(&v);
+#pragma unroll
+      for (int j = 0; j < LANES; ++j) acc[j] += r4d_ar_to_f(pv[j]);
+    }
   }
   int4 o;
   T* po = reinterpret_cast<T*>(&o);
@@ -112,19 +120,23 @@ __global__ void r4d_ar_oneshot_wide_exact_kernel(
   for (int p = 0; p < NPEERS; ++p)
     ps[p] = peers.scratch[p] + ((size_t)parity * WS + rank) * (size_t)slot_stride16;
 
-  const auto ld = [&](int k) { return SPLIT && k >= n16a ? in4b[k - n16a] : in4[k]; };
   // Push, 4x unrolled; loaded words are reused across peers so the input is read once.
+  // (The SPLIT word source is inlined rather than a lambda: the lambda's capture forced a
+  // 32 B addressable-stack reservation on every SPLIT instantiation.)
   {
     int k = start + tid;
     for (; k + 3 * nt < end; k += 4 * nt) {
-      const int4 v0 = ld(k), v1 = ld(k + nt), v2 = ld(k + 2 * nt), v3 = ld(k + 3 * nt);
+      const int4 v0 = SPLIT && k >= n16a ? in4b[k - n16a] : in4[k];
+      const int4 v1 = SPLIT && k + nt >= n16a ? in4b[k + nt - n16a] : in4[k + nt];
+      const int4 v2 = SPLIT && k + 2 * nt >= n16a ? in4b[k + 2 * nt - n16a] : in4[k + 2 * nt];
+      const int4 v3 = SPLIT && k + 3 * nt >= n16a ? in4b[k + 3 * nt - n16a] : in4[k + 3 * nt];
 #pragma unroll
       for (int p = 0; p < NPEERS; ++p) {
         ps[p][k] = v0; ps[p][k + nt] = v1; ps[p][k + 2 * nt] = v2; ps[p][k + 3 * nt] = v3;
       }
     }
     for (; k < end; k += nt) {
-      const int4 v = ld(k);
+      const int4 v = SPLIT && k >= n16a ? in4b[k - n16a] : in4[k];
 #pragma unroll
       for (int p = 0; p < NPEERS; ++p) ps[p][k] = v;
     }
