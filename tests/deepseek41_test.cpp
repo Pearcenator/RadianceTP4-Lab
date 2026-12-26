@@ -1313,9 +1313,9 @@ int notes_matching(const SpeedDecl& r, const std::string& text) {
  * declared graph, including a return to a short decode after a longer prefill. */
 TEST(ds41_short_index_only_bypasses_when_all_positions_fit) {
     for (bool candidate : { false, true }) {
-        for (int mode : { 0, 1, 2 }) {  // default, enabled, enabled without its kernel
+        for (int mode : { 0, 1, 2 }) {  // disabled, enabled (default), enabled without its kernel
             SpeedEnv env;
-            if (mode) env.set("RADIANCE_DS41_INDEX_SHORT", "1");
+            env.set("RADIANCE_DS41_INDEX_SHORT", mode ? "1" : "0");
             Ds41Meta dm(2);
             MetaKV mk(dm.meta);
             if (candidate) {
