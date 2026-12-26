@@ -1,0 +1,40 @@
+# Ready-to-enable GitHub Actions PR gate workflow.
+# Once your GitHub token has the `workflow` scope (`gh auth refresh -h github.com -s workflow`),
+# copy this file to `.github/workflows/pr-gates.yml` and mark `pr-gates` as a required check on `main`.
+name: RadianceTP4-Lab PR Gates
+
+on:
+  pull_request:
+    branches: [main]
+
+concurrency:
+  group: pr-gates-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  pr-gates:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Install build dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            build-essential cmake ninja-build clang python3 python3-yaml
+
+      - name: Run RadianceTP4-Lab PR gate (ABI 53, YAML, benchmarks, HIP selftest coverage)
+        run: |
+          ./scripts/pr_gate.sh --base "origin/${{ github.base_ref }}"
+
+      - name: Build host backend and run full host CTest suite
+        run: |
+          cmake -S . -B build-ci -G Ninja \
+            -DCMAKE_BUILD_TYPE=Release \
+            -DRAD_WITH_HIP=OFF \
+            -DRAD_WITH_FFMPEG=OFF \
+            -DRAD_BUILD_TESTS=ON
+          cmake --build build-ci -j
+          ctest --test-dir build-ci -LE "gpu|oot|parity|slow|kbench" -j4 --output-on-failure
