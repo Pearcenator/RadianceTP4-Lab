@@ -1,7 +1,15 @@
 #pragma once
 #include "r4d_ar_seq.h"
 #include "r4d_ar_shards.h"
-#define R4D_AR_SPIN_MAX 4000000000ULL
+/* Deadline for a peer-flag handshake spin. A healthy peer publishes in microseconds; the
+ * deadline exists only to turn a rank-desync (a peer that will never publish this flag value,
+ * e.g. parity-counter divergence on a shared AR instance) into a visible kernel trap instead
+ * of a permanent GPU wave spin. It MUST stay well below the host stuck-exit (60 s default):
+ * the previous 4e9 polls (~200 s at s_sleep(2) granularity) outlived stuck-exit, so the host
+ * killed the process while waves were still spinning, leaving the gfx1201 MES/CWSR queue dirty
+ * and the next process wedged at packet 1. 1e8 polls is still orders of magnitude above any
+ * legitimate peer latency. */
+#define R4D_AR_SPIN_MAX 100000000ULL
 #define R4D_AR_WIDE_MAX_BLOCKS 64
 #define R4D_AR_NB_DESIGN 16
 #define R4D_AR_WIDE_MAX_PEERS 7

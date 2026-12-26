@@ -498,6 +498,11 @@ struct MoverCounters {
 /* ------------------------------------------------------------------ the mover */
 class Mover {
 public:
+    /* How many armed DMA completion words dma_batch must complete itself when the DMA engine
+     * took only `took` of `armed`: every armed-but-unhanded word, never a handed one. */
+    static constexpr int dma_unhanded_count(int armed, int took) {
+        return armed > took ? armed - took : 0;
+    }
     ~Mover();
     Mover() = default;
     Mover(const Mover&) = delete;

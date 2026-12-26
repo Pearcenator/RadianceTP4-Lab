@@ -956,18 +956,33 @@ void dump_queues(const char* where) {
                 }
             } else if (type == HSA_PACKET_TYPE_BARRIER_AND) {
                 auto* b = reinterpret_cast<hsa_barrier_and_packet_t*>(p);
-                what = "barrier-and";
+                /* Print every dep slot (null handles included) and the completion signal's
+                 * handle, so a dep-less fence (all dep handles 0, done still armed at 1) is
+                 * distinguishable from an un-signaled cross-queue dependency -- the Dec-26
+                 * rank-0 wedge was the former, and the old dump hid the null deps. Also decode
+                 * the acquire/release fence scopes from the packet header. */
+                what = fmt("barrier-and acq=%d rel=%d", (h >> HSA_PACKET_HEADER_SCACQUIRE_FENCE_SCOPE) & 0x7,
+                           (h >> HSA_PACKET_HEADER_SCRELEASE_FENCE_SCOPE) & 0x7);
                 for (int i = 0; i < 5; ++i)
-                    if (b->dep_signal[i].handle)
-                        what += fmt(" dep[%d]=%" PRId64, i, (int64_t)hsa_signal_load_relaxed(b->dep_signal[i]));
-                if (b->completion_signal.handle)
-                    what += fmt(" done=%" PRId64, (int64_t)hsa_signal_load_relaxed(b->completion_signal));
+                    what += b->dep_signal[i].handle
+                                ? fmt(" dep[%d]=h%" PRIx64 ":%" PRId64, i,
+                                      (uint64_t)(uintptr_t)b->dep_signal[i].handle,
+                                      (int64_t)hsa_signal_load_relaxed(b->dep_signal[i]))
+                                : fmt(" dep[%d]=null", i);
+                what += b->completion_signal.handle
+                            ? fmt(" done=h%" PRIx64 ":%" PRId64, (uint64_t)(uintptr_t)b->completion_signal.handle,
+                                  (int64_t)hsa_signal_load_relaxed(b->completion_signal))
+                            : " done=null";
             } else {
                 what = fmt("packet type %d", type);
             }
         }
-        RAD_ERR("  device %d queue %p: written %" PRIu64 ", read %" PRIu64 " -> %s", s->ord,
-                (void*)s->q, wr, rd, what.c_str());
+        /* Stream id + priority identify which logical stream this queue is (dump order alone
+         * does not: g_spare reuse reshuffles it). The first-created stream per card is the
+         * rank's primary compute stream (ctx.cpp); later, drained streams are lane-1 / xp /
+         * mover-maintenance queues. */
+        RAD_ERR("  device %d queue %p stream %u%s: written %" PRIu64 ", read %" PRIu64 " -> %s", s->ord,
+                (void*)s->q, s->id, s->high ? " high" : "", wr, rd, what.c_str());
     }
     if (g_dump_lanes) g_dump_lanes();
 }
@@ -1130,8 +1145,28 @@ void report_running(int card) {
             auto it = g_names.find(p->kernel_object);
             name = it != g_names.end() ? it->second : fmt("%#" PRIx64, p->kernel_object);
         }
-        RAD_ERR("device %d: queue %p packet %" PRIu64 " (of %" PRIu64 " written) ran kernel %s", card,
-                (void*)s->q, rd, wr, name.c_str());
+        RAD_ERR("device %d: queue %p packet %" PRIu64 " (of %" PRIu64 " written, %" PRIu64
+                " in flight) ran kernel %s", card, (void*)s->q, rd, wr, wr - rd, name.c_str());
+        /* The faulting packet need not be the read-index one: host lookahead can leave
+         * thousands of packets queued behind it. Name a bounded window of successors so
+         * attribution does not silently blame the read-index packet. */
+        {
+            std::lock_guard<std::mutex> nl(g_names_mu);
+            for (uint64_t j = rd + 1; j < wr && j <= rd + 8; ++j) {
+                auto* q = static_cast<hsa_kernel_dispatch_packet_t*>(s->q->base_address) +
+                          (j & s->mask);
+                const uint16_t qh = __atomic_load_n(&q->header, __ATOMIC_ACQUIRE);
+                const int qt = (qh >> HSA_PACKET_HEADER_TYPE) & 0xff;
+                if (qt == HSA_PACKET_TYPE_KERNEL_DISPATCH) {
+                    auto it = g_names.find(q->kernel_object);
+                    RAD_ERR("  next packet %" PRIu64 ": kernel %s", j,
+                            it != g_names.end() ? it->second.c_str()
+                                                : fmt("%#" PRIx64, q->kernel_object).c_str());
+                } else {
+                    RAD_ERR("  next packet %" PRIu64 ": type %d", j, qt);
+                }
+            }
+        }
         const uint64_t* ka = static_cast<const uint64_t*>(p->kernarg_address);
         if (!ka) continue;
         std::lock_guard<std::mutex> lk(g_alloc_mu);
@@ -1153,17 +1188,61 @@ std::atomic<bool> g_stuck_watch{false};
  * wait. Without the exit a hung device left the process up for good: /health answered 503, a
  * SIGTERM could not drain a thread blocked in the driver, and a restart policy had nothing to
  * act on. */
+/* True when some live queue holds exactly one packet (written 1, read 0): the very first
+ * packet of a fresh queue was never retired. During bringup that is not a slow load -- the
+ * CP never fetched packet 1, which means the card's MES/CP state is wedged (it survives
+ * process restart; only a host GPU reset clears it). */
+bool first_packet_wedged() {
+    std::lock_guard<std::mutex> lk(G().streams_mu);
+    for (Stream* s : G().streams) {
+        if (hsa_queue_load_write_index_relaxed(s->q) == 1 &&
+            hsa_queue_load_read_index_relaxed(s->q) == 0)
+            return true;
+    }
+    return false;
+}
+
+/* Best-effort abort signalling before fatal(): release any pending rad_ride signal so SDMA
+ * lists / waiters blocked on it unblock, and mark stuck queues faulted so host waits fail
+ * fast instead of parking in the driver. Queues are deliberately NOT destroyed here --
+ * hsa_queue_destroy while packets are in flight is what g_spare exists to avoid, and a
+ * destroy cannot un-wedge a CP that never fetched the packet. */
+void attempt_queue_abort() {
+    std::lock_guard<std::mutex> lk(G().streams_mu);
+    for (Stream* s : G().streams) {
+        if (hsa_queue_load_read_index_relaxed(s->q) <
+            hsa_queue_load_write_index_relaxed(s->q)) {
+            std::lock_guard<Stream> qlk(*s);
+            if (s->ride.handle) {
+                hsa_signal_store_screlease(s->ride, 0);
+                s->ride.handle = 0;
+            }
+            s->fault.store(1, std::memory_order_release);
+        }
+    }
+}
+
 void stuck_watch() {
     for (;;) {
         std::this_thread::sleep_for(std::chrono::seconds(1));
         const int64_t ms = stuck_ms();
         const int64_t limit = rad::dev_stuck_exit_ms.load(std::memory_order_relaxed);
-        /* The load phase is exempt (device.h): a verdict standing before the first engine
-         * finished bringup is a slow load, not a hang, and killing on it trades a patient
-         * start for a crash loop. The dumps and the log line still fire, so an operator
-         * watching a stuck load sees the queue state. */
+        /* Bringup fast-fail: a first packet that never retires for 15 s is a wedged card, not
+         * a slow load. The old exemption left this hanging forever (stuck-exit unarmed) and
+         * every restart re-hung at packet 1 until a host reboot. Fail loudly and say so. */
+        if (!rad::dev_engine_ready.load(std::memory_order_acquire) && ms >= 15000 &&
+            first_packet_wedged()) {
+            dump_queues("the device");
+            attempt_queue_abort();
+            fatal("the device has not retired its first packet in 15 s during bringup "
+                  "(written 1, read 0): the card is wedged in firmware and a process restart "
+                  "will not clear it -- a host GPU reset is required");
+        }
+        /* The load phase is otherwise exempt (device.h): a verdict standing before the first
+         * engine finished bringup is a slow load, not a hang. The dumps still fire. */
         if (limit > 0 && ms >= limit && rad::dev_engine_ready.load(std::memory_order_acquire)) {
             dump_queues("the device");
+            attempt_queue_abort();
             fatal("the device has advanced nothing for %lld s (the queue dumps above name the "
                   "packets it is stuck on); exiting so a restart can bring the server back",
                   (long long)(ms / 1000));
