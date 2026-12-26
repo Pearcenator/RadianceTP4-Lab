@@ -74,97 +74,87 @@ __device__ __forceinline__ void r4d_gemm_wa8_nt_m64_body(
   const int groups = Ks / GRP;
   const int kbase = ksplit * Ks;
 
-  v8f acc[NPW][MT];
-#pragma unroll
-  for (int j = 0; j < NPW; j++)
-#pragma unroll
-    for (int i = 0; i < MT; i++) acc[j][i] = (v8f)(0.f);
+  // Zero-spill restructure: the original kept BOTH a float acc[NPW][MT] and an
+  // int g_acc[NPW][MT] live across the whole K loop (2 * NPW*MT*8 VGPRs: 512
+  // for <4,8>), exceeding the 256-VGPR launch bound and spilling. Instead,
+  // process NPW in chunks with MT*NPWC <= 8 tiles live at once: a chunk's
+  // float acc and int g_acc coexist only for that chunk, then the chunk's
+  // epilogue runs before the next chunk. Per-element accumulation order
+  // (group ascending, WMMA step order, single fmaf fold per group) is
+  // unchanged, so results are bit-exact; A fragments are re-read from global
+  // memory per chunk (L2-resident, skinny-M) and weights are read once.
+  constexpr int NPWC = NPW < (8 / MT) ? NPW : (8 / MT);
+  const int ncols = WV * NPW;
+  const int nthreads = WV * SK * WAVE32;
+  // NO early return on n0 >= N: n0 is wave-dependent (col_local), so an
+  // early return would be wave-divergent and deadlock against the SK
+  // reduction __syncthreads() on partial last blocks. Out-of-range waves
+  // instead compute with the existing clamped pointers (row -> M-1,
+  // tile -> ntlast, rb -> Mpad-8) and every store is guarded by n < N
+  // (direct SK==1 path) or n < N && m < M (reduction path), so their
+  // results are discarded while all waves reach __syncthreads() together.
 
-  if (n0 < N) {
-    r4d_ga2 pa[MT];
+  r4d_ga2 pa[MT];
 #pragma unroll
-    for (int i = 0; i < MT; i++) {
-      int r = (mt0 + i) * 16 + (lane & 15);
-      r = r < M - 1 ? r : M - 1;
-      const size_t off = (size_t)r * K + kbase + 8 * (lane >> 4);
-      pa[i] = (r4d_ga2)(const uint2v*)(A + off);
-    }
+  for (int i = 0; i < MT; i++) {
+    int r = (mt0 + i) * 16 + (lane & 15);
+    r = r < M - 1 ? r : M - 1;
+    const size_t off = (size_t)r * K + kbase + 8 * (lane >> 4);
+    pa[i] = (r4d_ga2)(const uint2v*)(A + off);
+  }
 
-    const int kpb = K / KPB;
-    const int nsz = K / GRP;
-    r4d_gw4 pw[NPW];
-    r4d_gh1 ps4[NPW];
-    r4d_gs2 ps8[NPW];
-    const int ntlast = N / 16 - 1;
+  const int kpb = K / KPB;
+  const int nsz = K / GRP;
+  r4d_gw4 pw[NPW];
+  r4d_gh1 ps4[NPW];
+  r4d_gs2 ps8[NPW];
+  const int ntlast = N / 16 - 1;
 #pragma unroll
-    for (int j = 0; j < NPW; j++) {
-      const int t = (nt0 + j) < ntlast ? (nt0 + j) : ntlast;
-      pw[j] = (r4d_gw4)(const uint4v*)(Wq) +
-              (size_t)(t * kpb + kbase / KPB) * WAVE32 + lane;
-      if constexpr (Bits == 4)
-        ps4[j] = (r4d_gh1)(const unsigned*)(Ws) +
-                 (size_t)(t * nsz + kbase / GRP) * 16 + (lane & 15);
-      else
-        ps8[j] = (r4d_gs2)(const unsigned short*)(Ws) +
-                 (size_t)(t * nsz + kbase / GRP) * 16 + (lane & 15);
-    }
+  for (int j = 0; j < NPW; j++) {
+    const int t = (nt0 + j) < ntlast ? (nt0 + j) : ntlast;
+    pw[j] = (r4d_gw4)(const uint4v*)(Wq) +
+            (size_t)(t * kpb + kbase / KPB) * WAVE32 + lane;
+    if constexpr (Bits == 4)
+      ps4[j] = (r4d_gh1)(const unsigned*)(Ws) +
+               (size_t)(t * nsz + kbase / GRP) * 16 + (lane & 15);
+    else
+      ps8[j] = (r4d_gs2)(const unsigned short*)(Ws) +
+               (size_t)(t * nsz + kbase / GRP) * 16 + (lane & 15);
+  }
 
-    constexpr int bpg = GRP / KPB;
+  constexpr int bpg = GRP / KPB;
+
+  for (int c0 = 0; c0 < NPW; c0 += NPWC) {
+    constexpr int CNP = NPWC;  // chunk width (last chunk may be narrower;
+                               // NPW is 1/2/4/8 and NPWC divides it)
+    v8f acc[CNP][MT];
+#pragma unroll
+    for (int j = 0; j < CNP; j++)
+#pragma unroll
+      for (int i = 0; i < MT; i++) acc[j][i] = (v8f)(0.f);
+    r4d_ga2 pac[MT];
+#pragma unroll
+    for (int i = 0; i < MT; i++) pac[i] = pa[i];
 
     for (int g = 0; g < groups; g++) {
-      float sc[NPW];
-#pragma unroll
-      for (int j = 0; j < NPW; j++) {
-        if constexpr (Bits == 4)
-          sc[j] = __half2float(__ushort_as_half(
-              (unsigned short)(ps4[j][(size_t)g * 16] & 0xFFFFu)));
-        else
-          sc[j] = __half2float(__ushort_as_half(ps8[j][(size_t)g * 16]));
-      }
-
-      float z16[NPW];
-      float asum[MT][8];
-      if constexpr (Bits == 4 && ASYM) {
-#pragma unroll
-        for (int j = 0; j < NPW; j++) {
-          const float nz = __half2float(__ushort_as_half(
-              (unsigned short)(ps4[j][(size_t)g * 16] >> 16)));
-          z16[j] = 16.f * (-nz - 1024.f);
-        }
-        const int Mpad = ((M + 15) / 16) * 16;
-        const size_t gi = (size_t)(kbase / GRP + g) * Mpad;
-#pragma unroll
-        for (int i = 0; i < MT; i++) {
-          int rb = (mt0 + i) * 16 + 8 * (lane >> 4);
-          rb = rb < Mpad - 8 ? rb : Mpad - 8;
-          const v4f* pv = (const v4f*)(Asum + gi + rb);
-          const v4f v0 = pv[0], v1 = pv[1];
-#pragma unroll
-          for (int e = 0; e < 4; e++) {
-            asum[i][e] = v0[e];
-            asum[i][e + 4] = v1[e];
-          }
-        }
-      }
-
-      v8i g_acc[NPW][MT];
+      v8i g_acc[CNP][MT];
       if constexpr (Bits == 4) {
 #pragma unroll
         for (int b = 0; b < bpg; b++) {
-          uint4v wv[NPW];
+          uint4v wv[CNP];
 #pragma unroll
-          for (int j = 0; j < NPW; j++) {
+          for (int j = 0; j < CNP; j++) {
             const size_t o = (size_t)(g * bpg + b) * WAVE32;
-            wv[j] = NT ? __builtin_nontemporal_load(&pw[j][o]) : pw[j][o];
+            wv[j] = NT ? __builtin_nontemporal_load(&pw[c0 + j][o]) : pw[c0 + j][o];
           }
 #pragma unroll
           for (int s = 0; s < 4; s++) {
             const int u = b * 4 + s;
             v2i afrag[MT];
 #pragma unroll
-            for (int i = 0; i < MT; i++) afrag[i] = fragA8(pa[i], u);
+            for (int i = 0; i < MT; i++) afrag[i] = fragA8(pac[i], u);
 #pragma unroll
-            for (int j = 0; j < NPW; j++) {
+            for (int j = 0; j < CNP; j++) {
               const v2i bfrag = dequant4(wv[j][s]);
 #pragma unroll
               for (int i = 0; i < MT; i++)
@@ -178,14 +168,14 @@ __device__ __forceinline__ void r4d_gemm_wa8_nt_m64_body(
 #pragma unroll
         for (int u = 0; u < 2 * bpg; u++)
 #pragma unroll
-          for (int i = 0; i < MT; i++) afg[u][i] = fragA8(pa[i], u);
+          for (int i = 0; i < MT; i++) afg[u][i] = fragA8(pac[i], u);
 #pragma unroll
         for (int b = 0; b < bpg; b++) {
-          uint4v wv[NPW];
+          uint4v wv[CNP];
 #pragma unroll
-          for (int j = 0; j < NPW; j++) {
+          for (int j = 0; j < CNP; j++) {
             const size_t o = (size_t)(g * bpg + b) * WAVE32;
-            wv[j] = NT ? __builtin_nontemporal_load(&pw[j][o]) : pw[j][o];
+            wv[j] = NT ? __builtin_nontemporal_load(&pw[c0 + j][o]) : pw[c0 + j][o];
           }
 #pragma unroll
           for (int s = 0; s < 2; s++) {
@@ -194,7 +184,7 @@ __device__ __forceinline__ void r4d_gemm_wa8_nt_m64_body(
 #pragma unroll
             for (int i = 0; i < MT; i++) afrag[i] = afg[u][i];
 #pragma unroll
-            for (int j = 0; j < NPW; j++) {
+            for (int j = 0; j < CNP; j++) {
               v2i bfrag;
               bfrag[0] = (int)wv[j][2 * s];
               bfrag[1] = (int)wv[j][2 * s + 1];
@@ -206,67 +196,100 @@ __device__ __forceinline__ void r4d_gemm_wa8_nt_m64_body(
           }
         }
       }
+      float sc[CNP];
 #pragma unroll
-      for (int j = 0; j < NPW; j++)
+      for (int j = 0; j < CNP; j++) {
+        if constexpr (Bits == 4)
+          sc[j] = __half2float(__ushort_as_half(
+              (unsigned short)(ps4[c0 + j][(size_t)g * 16] & 0xFFFFu)));
+        else
+          sc[j] = __half2float(__ushort_as_half(ps8[c0 + j][(size_t)g * 16]));
+      }
+
+      float z16[CNP];
+      if constexpr (Bits == 4 && ASYM) {
 #pragma unroll
-        for (int i = 0; i < MT; i++)
+        for (int j = 0; j < CNP; j++) {
+          const float nz = __half2float(__ushort_as_half(
+              (unsigned short)(ps4[c0 + j][(size_t)g * 16] >> 16)));
+          z16[j] = 16.f * (-nz - 1024.f);
+        }
+      }
+
+      // Fold i-outer so ASYM asum is loaded once per i (8 regs) instead of
+      // retaining asum[MT][8] across the fold; per-element order unchanged.
+#pragma unroll
+      for (int i = 0; i < MT; i++) {
+        float asum_i[8];
+        if constexpr (Bits == 4 && ASYM) {
+          const int Mpad = ((M + 15) / 16) * 16;
+          const size_t gi = (size_t)(kbase / GRP + g) * Mpad;
+          int rb = (mt0 + i) * 16 + 8 * (lane >> 4);
+          rb = rb < Mpad - 8 ? rb : Mpad - 8;
+          const v4f* pv = (const v4f*)(Asum + gi + rb);
+          const v4f v0 = pv[0], v1 = pv[1];
+#pragma unroll
+          for (int e = 0; e < 4; e++) {
+            asum_i[e] = v0[e];
+            asum_i[e + 4] = v1[e];
+          }
+        }
+#pragma unroll
+        for (int j = 0; j < CNP; j++)
 #pragma unroll
           for (int e = 0; e < 8; e++) {
             float t = (float)g_acc[j][i][e];
-            if constexpr (Bits == 4 && ASYM) t -= z16[j] * asum[i][e];
+            if constexpr (Bits == 4 && ASYM) t -= z16[j] * asum_i[e];
             acc[j][i][e] = fmaf(t, sc[j], acc[j][i][e]);
           }
+      }
 #pragma unroll
-      for (int i = 0; i < MT; i++) pa[i] += GRP / 8;
+      for (int i = 0; i < MT; i++) pac[i] += GRP / 8;
     }
-  }
 
-  const int ncols = WV * NPW;
-  const int nthreads = WV * SK * WAVE32;
-
-  if constexpr (Bits == 8) {
-    if (SK == 1) {
-      if (n0 >= N) return;
+    if constexpr (Bits == 8) {
+      if (SK == 1) {
 #pragma unroll
-      for (int j = 0; j < NPW; j++) {
-        const int n = (nt0 + j) * 16 + (lane & 15);
-        if (n >= N) continue;
+        for (int j = 0; j < CNP; j++) {
+          const int n = (nt0 + c0 + j) * 16 + (lane & 15);
+          if (n >= N) continue;
 #pragma unroll
-        for (int i = 0; i < MT; i++) {
-          const int mb = (mt0 + i) * 16 + 8 * (lane >> 4);
+          for (int i = 0; i < MT; i++) {
+            const int mb = (mt0 + i) * 16 + 8 * (lane >> 4);
 #pragma unroll
-          for (int e = 0; e < 8; e++) {
-            const int m = mb + e;
-            if (m < M) C[(size_t)m * N + n] = (__hip_bfloat16)(acc[j][i][e] * Ascale[m]);
+            for (int e = 0; e < 8; e++) {
+              const int m = mb + e;
+              if (m < M) C[(size_t)m * N + n] = (__hip_bfloat16)(acc[j][i][e] * Ascale[m]);
+            }
           }
         }
+        continue;
       }
-      return;
     }
-  }
 
 #pragma unroll
-  for (int i = 0; i < MT; i++) {
-    __syncthreads();
+    for (int i = 0; i < MT; i++) {
+      __syncthreads();
 #pragma unroll
-    for (int j = 0; j < NPW; j++) {
-      const int slot = ((col_local * NPW + j) * SK + ksplit) * 256;
+      for (int j = 0; j < CNP; j++) {
+        const int slot = ((col_local * NPW + c0 + j) * SK + ksplit) * 256;
 #pragma unroll
-      for (int e = 0; e < 8; e++) red[slot + e * WAVE32 + lane] = acc[j][i][e];
-    }
-    __syncthreads();
-    for (int idx = tid; idx < ncols * 256; idx += nthreads) {
-      const int col = idx >> 8, off = idx & 255;
-      float v = 0.f;
-      for (int s = 0; s < SK; s++) v += red[(col * SK + s) * 256 + off];
-      const int l = off & 31;
-      const int n = (bx * ncols + col) * 16 + (l & 15);
-      const int m = (mt0 + i) * 16 + 8 * (l >> 4) + (off >> 5);
-      if (n < N && m < M) {
-        if constexpr (Bits == 4)
-          C[(size_t)m * N + n] = (__hip_bfloat16)(v * Ascale[m] * 0.0625f);
-        else
-          C[(size_t)m * N + n] = (__hip_bfloat16)(v * Ascale[m]);
+        for (int e = 0; e < 8; e++) red[slot + e * WAVE32 + lane] = acc[j][i][e];
+      }
+      __syncthreads();
+      for (int idx = tid; idx < CNP * 256; idx += nthreads) {
+        const int col = col_local * NPW + c0 + (idx >> 8), off = idx & 255;
+        float v = 0.f;
+        for (int s = 0; s < SK; s++) v += red[(col * SK + s) * 256 + off];
+        const int l = off & 31;
+        const int n = (bx * ncols + col) * 16 + (l & 15);
+        const int m = (mt0 + i) * 16 + 8 * (l >> 4) + (off >> 5);
+        if (n < N && m < M) {
+          if constexpr (Bits == 4)
+            C[(size_t)m * N + n] = (__hip_bfloat16)(v * Ascale[m] * 0.0625f);
+          else
+            C[(size_t)m * N + n] = (__hip_bfloat16)(v * Ascale[m]);
+        }
       }
     }
   }
