@@ -3481,8 +3481,8 @@ TEST(aql_batch_event_record_and_wait_flush_pending) {
                     dst(4096, RAD_MEM_HOST);
     REQUIRE(src && mid && dst);
     fill(src.p, 4096, 0xB47C);
-    CHECK_OK(rad_memset_async(mid.p, 0xEE, 4096, a.s));
-    for (int i = 0; i < 8; ++i) CHECK_OK(rad_memcpy_async(mid.p, src.p, 4096, a.s));
+    CHECK_OK(rad_memcpy_async(mid.p, src.p, 4096, a.s));  /* H2D: system-scope fence flushes */
+    for (int i = 0; i < 8; ++i) CHECK_OK(rad_memset_async(mid.p, 0xA0 + i, 4096, a.s));
     CHECK_EQ(rad::aql::aql_batch_pending(a.s), 8);
     Event ev;
     CHECK_OK(rad_event_record(ev.e, a.s));  /* barrier flushes the pending batch */
@@ -3491,6 +3491,7 @@ TEST(aql_batch_event_record_and_wait_flush_pending) {
     CHECK_OK(rad_memcpy_async(dst.p, mid.p, 4096, b.s));
     CHECK_OK(rad_stream_sync(b.s));
     CHECK_OK(rad_stream_sync(a.s));
+    std::memset(src.p, 0xA7, 4096);
     CHECK_EQ(std::memcmp(dst.p, src.p, 4096), 0);
     CHECK_EQ(rad_event_query(ev.e), 1);
 }

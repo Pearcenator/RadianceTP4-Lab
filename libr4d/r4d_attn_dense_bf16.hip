@@ -150,12 +150,7 @@ void r4d_attn_dense_kernel(const uint16_t* __restrict__ gq, const uint16_t* __re
     constexpr int MT     = TILE / 16;
     // Row strides padded by 8 shorts: 16-byte aligned, and off the bank period.
     constexpr int KSTR   = HD + 8;
-    // V is staged one 16-key mt slice at a time (see the deferred load below), so a slice
-    // needs only 16 keys a row: 16 + 8 pad keeps every uint4 store/read 16-byte aligned.
-    // A slice is HD * VSS shorts. (Wave 8 allocated HD * (TILE+8) / MT but indexed slices
-    // with the full TILE+8 row stride, overflowing sKV/sX on HD256/160 and corrupting or
-    // trapping on silicon.)
-    constexpr int VSS    = 24;
+    constexpr int VSTR   = TILE + 8;
     constexpr int DG     = HD / 8;              // eight-element dim groups in a row
     constexpr int KGRP   = TILE / 8;            // eight-key groups in a tile
     constexpr int KITEMS = TILE * DG;           // 16-byte K fetches a tile
@@ -167,16 +162,9 @@ void r4d_attn_dense_kernel(const uint16_t* __restrict__ gq, const uint16_t* __re
     static_assert(HD % (16 * DSPLIT) == 0 && TILE % 16 == 0, "geometry");
     static_assert(DSPLIT == 1 || DSPLIT == 2, "a head is split across at most two waves");
 
-    /* K tile plus one 16-key V slice: at MT == 1 the V slice is the whole V tile and
-     * overlays the K tile (max(TILE*KSTR, HD*VSS)); at MT > 1 the V slice sits after the K
-     * tile, so K survives for every mt while V is staged per mt. KSTR and every K WMMA
-     * fragment offset are unchanged. sX holds one slot per dp pair (32 lanes x 8 floats),
-     * exchanged in dp order, instead of one slot per wave. */
-    __shared__ __align__(16) uint16_t sKV[MT == 1 ? ((HD * VSS > TILE * KSTR) ? HD * VSS : TILE * KSTR)
-                                                  : (TILE * KSTR + HD * VSS)];
-    __shared__ __align__(16) float sX[DSPLIT > 1 ? (NWARPS / 2) * 32 * 8 : 4];
-    uint16_t* sK = sKV;
-    uint16_t* sV = MT == 1 ? sKV : sKV + TILE * KSTR;
+    __shared__ __align__(16) uint16_t sK[TILE * KSTR];
+    __shared__ __align__(16) uint16_t sV[HD * VSTR];
+    __shared__ __align__(16) float sX[DSPLIT > 1 ? NWARPS * 32 * 8 : 4];
 
     const int tid = threadIdx.x, lane = tid & 31, warp = tid >> 5;
     const int c = lane & 15, h = lane >> 4;
@@ -252,7 +240,7 @@ void r4d_attn_dense_kernel(const uint16_t* __restrict__ gq, const uint16_t* __re
                               (blocks && (q_straddle || k0 / block != (k0 + TILE - 1) / block ||
                                           k0 / block != q0 / block));
 
-            uint4 kr[KP];
+            uint4 kr[KP], vr[VP];
             #pragma unroll
             for (int p = 0; p < KP; ++p) {
                 const int i = tid + p * NTHR;
@@ -262,12 +250,32 @@ void r4d_attn_dense_kernel(const uint16_t* __restrict__ gq, const uint16_t* __re
                     kr[p] = *(const uint4*)(kbase + (long)(s0 + kk) * k_ld + gg * 8);
                 }
             }
-            // V is loaded per mt below, transposed on load: a group's eight lanes name
-            // eight key rows at the same eight dims, and global_load_tr_b128 gives lane j
-            // dim d0+j across all eight. Holding the whole tile's V in registers across
-            // the QK loop costs more VGPRs than the deferred loads do.
+            // V transposed on load: a group's eight lanes name eight key rows at the same eight
+            // dims, and global_load_tr_b128 gives lane j dim d0+j across all eight.
+            #pragma unroll
+            for (int r = 0; r < VP; ++r) {
+                const int u = lgi + r * LGRP;
+                if (NTR % LGRP == 0 || u < NTR) {
+                    const int kg = u % KGRP, dg = u / KGRP;
+                    const int kk0 = k0 + kg * 8 + vj;
+                    const int kk = (kk0 < ke) ? kk0 : ke - 1;
+                    vr[r] = __builtin_bit_cast(uint4, load_tr_b128(vbase + (long)(s0 + kk) * v_ld +
+                                                                   dg * 8));
+                }
+            }
 
             lds_barrier();          // the previous tile's readers are done
+            #pragma unroll
+            for (int r = 0; r < VP; ++r) {
+                const int u = lgi + r * LGRP;
+                if (NTR % LGRP == 0 || u < NTR) {
+                    const int kg = u % KGRP, dg = u / KGRP;
+                    const uint4 w = vr[r];
+                    *(uint4*)&sV[(dg * 8 + vj) * VSTR + kg * 8] =
+                        make_uint4(D::from_bf16w(w.x), D::from_bf16w(w.y),
+                                   D::from_bf16w(w.z), D::from_bf16w(w.w));
+                }
+            }
             #pragma unroll
             for (int p = 0; p < KP; ++p) {
                 const int i = tid + p * NTHR;
@@ -301,56 +309,19 @@ void r4d_attn_dense_kernel(const uint16_t* __restrict__ gq, const uint16_t* __re
                     }
                 }
                 if (DSPLIT > 1) {
-                    // The other half of q.k, through one slot per dp pair in dp order:
-                    // dp 1 stages, dp 0 reads it (kept in registers) and stages its own,
-                    // then both add the partner's scores. Each wave ends with own + partner
-                    // (a + b == b + a bit for bit); all barriers are workgroup-uniform.
-                    float* slot = &sX[((warp >> 1) * 32 + lane) * 8];
-                    if (dp == 1) {
-                        *(float4*)slot       = make_float4(s[0], s[1], s[2], s[3]);
-                        *(float4*)(slot + 4) = make_float4(s[4], s[5], s[6], s[7]);
-                    }
+                    // The other half of q.k, from the wave that owns it.
+                    float* mine = &sX[(warp * 32 + lane) * 8];
+                    const float* theirs = &sX[((warp ^ 1) * 32 + lane) * 8];
+                    *(float4*)mine       = make_float4(s[0], s[1], s[2], s[3]);
+                    *(float4*)(mine + 4) = make_float4(s[4], s[5], s[6], s[7]);
                     lds_barrier();
-                    float4 pa, pb;               /* dp 0's copy of dp 1's scores */
-                    if (dp == 0) {
-                        pa = *(const float4*)slot; pb = *(const float4*)(slot + 4);
-                        *(float4*)slot       = make_float4(s[0], s[1], s[2], s[3]);
-                        *(float4*)(slot + 4) = make_float4(s[4], s[5], s[6], s[7]);
-                    }
+                    const float4 a = *(const float4*)theirs, b = *(const float4*)(theirs + 4);
+                    s[0] += a.x; s[1] += a.y; s[2] += a.z; s[3] += a.w;
+                    s[4] += b.x; s[5] += b.y; s[6] += b.z; s[7] += b.w;
                     lds_barrier();
-                    if (dp == 0) {
-                        s[0] += pa.x; s[1] += pa.y; s[2] += pa.z; s[3] += pa.w;
-                        s[4] += pb.x; s[5] += pb.y; s[6] += pb.z; s[7] += pb.w;
-                    }
-                    if (dp == 1) {
-                        const float4 a = *(const float4*)slot, b = *(const float4*)(slot + 4);
-                        s[0] += a.x; s[1] += a.y; s[2] += a.z; s[3] += a.w;
-                        s[4] += b.x; s[5] += b.y; s[6] += b.z; s[7] += b.w;
-                    }
-                    lds_barrier();     // the next mt may reuse the slot
                 }
-            lds_barrier();          // this mt's K reads done (and prior PV reads)
-            #pragma unroll 1        // runtime r: keep the deferred load single-issue
-            for (int r = 0; r < VP; ++r) {
-                const int u = lgi + r * LGRP;
-                if (NTR % LGRP == 0 || u < NTR) {
-                    const int kg = u % KGRP, dg = u / KGRP;
-                    // Each mt owns exactly two 8-key groups: kg in [2*mt, 2*mt+1]. The
-                    // global address is the baseline one (same kk clamp, same dg*8);
-                    // only the LDS destination is slice-local: dim * VSS + (kg-2*mt)*8.
-                    if (kg >= 2 * mt && kg < 2 * mt + 2) {
-                        const int kk0 = k0 + kg * 8 + vj;
-                        const int kk = (kk0 < ke) ? kk0 : ke - 1;
-                        const uint4 w = __builtin_bit_cast(uint4, load_tr_b128(
-                            vbase + (long)(s0 + kk) * v_ld + dg * 8));
-                        *(uint4*)&sV[(dg * 8 + vj) * VSS + (kg - 2 * mt) * 8] =
-                            make_uint4(D::from_bf16w(w.x), D::from_bf16w(w.y),
-                                       D::from_bf16w(w.z), D::from_bf16w(w.w));
-                    }
-                }
-            }
-            lds_barrier();
-            float sc[8];
+
+                float sc[8];
                 #pragma unroll
                 for (int e = 0; e < 8; ++e) sc[e] = s[e];
                 if (mask) {
@@ -396,14 +367,14 @@ void r4d_attn_dense_kernel(const uint16_t* __restrict__ gq, const uint16_t* __re
                 const frag16 p16 = D::mk(make_uint2(pw[0], pw[1]), make_uint2(pw[2], pw[3]));
 
                 {
-                    const uint16_t* vrow = &sV[(dp * HDP + c) * VSS] + 8 * h;
+                    const uint16_t* vrow = &sV[(dp * HDP + c) * VSTR + mt * 16] + 8 * h;
                     #pragma unroll
                     for (int t0 = 0; t0 < NKS; t0 += 4) {
                         frag16 vf[4];
                         #pragma unroll
                         for (int j = 0; j < 4; ++j)
                             if (t0 + j < NKS) {
-                                const uint4 u = *(const uint4*)(vrow + (t0 + j) * 16 * VSS);
+                                const uint4 u = *(const uint4*)(vrow + (t0 + j) * 16 * VSTR);
                                 vf[j] = D::mk(make_uint2(u.x, u.y), make_uint2(u.z, u.w));
                             }
                         sched_barrier();
@@ -439,11 +410,11 @@ void r4d_attn_dense_kernel(const uint16_t* __restrict__ gq, const uint16_t* __re
 // One instantiation per (head_dim, gqa), at a workgroup shape picked for it:
 //   h64  gqa1: 8 query blocks of 16, K/V tiles of 64 keys          (the vision towers' heads)
 //   h80  gqa1: the same shape, five 16-wide k-tiles a head          (C-RADIO's heads)
-//   h256 gqa1: 8 query blocks of 16, tiles of 32 (LDS: 29,184 B, K tile + 16-key V slice)
-//   h256 gqa2, 4, 8: 8, 4, 2 query blocks x the heads, tiles of 32 (LDS: 29,184 B)
-//   h256 gqa6: 3 query blocks x the heads (576 threads), tiles of 32 (LDS: 29,184 B) -- Qwen3.5 / 3.8 27B's
+//   h256 gqa1: 8 query blocks of 16, tiles of 32 (LDS: 37 KiB)
+//   h256 gqa2, 4, 8: 8, 4, 2 query blocks x the heads, tiles of 32 (LDS: 37 KiB)
+//   h256 gqa6: 3 query blocks x the heads (576 threads), tiles of 32 (LDS: 37 KiB) -- Qwen3.5 / 3.8 27B's
 //             24 query heads over 4 KV heads (12 over 2 at --tp 2)
-//   h512 gqa2, 4, 8: 4, 2, 1 query blocks x the heads x 2 head halves, tiles of 16 (LDS: 32,768 B, union + dp-pair sX)
+//   h512 gqa2, 4, 8: 4, 2, 1 query blocks x the heads x 2 head halves, tiles of 16 (LDS: 57 KiB)
 // The LDS holds one K/V tile, so the query heads a workgroup carries change its waves, not it.
 // A wider group (16 query heads a KV head and up, any multiple of 8) runs as krep workgroups of
 // eight heads each over the same KV head: 16 heads in one would need 32 waves and, at h512, more
@@ -514,8 +485,8 @@ extern "C" int r4d_attn_dense_bf16(const void* q, const void* k, const void* v, 
                                                       cdiv, causal, q_ld, k_ld, v_ld, o_ld, s,
                                                       cover);
     /* h160 gqa1 (Cohere Transcribe 2's conformer, eight heads of 160): the shape h80 and h96 use,
-     * with ten 16-wide k-tiles a head. K tile + one 16-key V slice: 29,184 B LDS, so TILE
-     * stays at 64. */
+     * with ten 16-wide k-tiles a head. Its LDS is 43.5 KiB, under the h512 instantiation's 57, so
+     * TILE stays at 64. */
     if (head_dim == 160 && gqa == 1)
         return r4d_attn_dense_launch<160, 1, 8, 1, 64>(q, k, v, o, cu_seqlens, num_seqs, max_seqlen,
                                                       n_head_kv, scale, window, wright, block,
