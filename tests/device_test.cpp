@@ -3374,4 +3374,207 @@ TEST(ride_generation_and_double_release_safety) {
     rad_ride_release(mark2, nullptr, 0);
 }
 
+/* ------------------------------------------------------------------ AQL doorbell/HDP batching
+ *
+ * RADIANCE_AQL_BATCH (default OFF) defers only the announcement (header, write-index,
+ * doorbell) of up to N dispatches into one host_writes_out + write-index + doorbell. Every
+ * test here issues work without a host wait in between, then checks bytes, the pending
+ * count, and that a flush actually covered more than one packet. */
+struct BatchEnv {
+    bool had = false;
+    std::string saved;
+    explicit BatchEnv(const char* v) {
+        if (const char* cur = std::getenv("RADIANCE_AQL_BATCH")) { had = true; saved = cur; }
+        if (v) setenv("RADIANCE_AQL_BATCH", v, 1);
+        else unsetenv("RADIANCE_AQL_BATCH");
+    }
+    ~BatchEnv() {
+        if (had) setenv("RADIANCE_AQL_BATCH", saved.c_str(), 1);
+        else unsetenv("RADIANCE_AQL_BATCH");
+    }
+};
+
+TEST(aql_batch_cap_parsing) {
+    if (rad::device_is_host()) SKIP("AQL backend only");
+    { BatchEnv e(nullptr); CHECK_EQ(rad::aql::aql_batch_cap(), 0u); }
+    { BatchEnv e("0"); CHECK_EQ(rad::aql::aql_batch_cap(), 0u); }
+    { BatchEnv e("1"); CHECK_EQ(rad::aql::aql_batch_cap(), 1u); }
+    { BatchEnv e("32"); CHECK_EQ(rad::aql::aql_batch_cap(), 32u); }
+    { BatchEnv e("64"); CHECK_EQ(rad::aql::aql_batch_cap(), 64u); }
+    { BatchEnv e("65"); CHECK_EQ(rad::aql::aql_batch_cap(), 0u); }
+    { BatchEnv e("-3"); CHECK_EQ(rad::aql::aql_batch_cap(), 0u); }
+    { BatchEnv e("abc"); CHECK_EQ(rad::aql::aql_batch_cap(), 0u); }
+    { BatchEnv e("32x"); CHECK_EQ(rad::aql::aql_batch_cap(), 0u); }
+}
+
+TEST(aql_batch_off_announces_every_dispatch) {
+    if (rad::device_is_host()) SKIP("AQL backend only");
+    BatchEnv e(nullptr);
+    Stream st;
+    DevBuf<uint8_t> dst(20 * 256, RAD_MEM_DEVICE);
+    REQUIRE(dst);
+    const uint64_t f0 = rad::aql::aql_batch_flush_count();
+    for (int i = 0; i < 20; ++i) CHECK_OK(rad_memset_async(dst.p + i * 256, i + 1, 256, st.s));
+    CHECK_EQ(rad::aql::aql_batch_pending(st.s), 0);
+    CHECK_EQ(rad::aql::aql_batch_flush_count(), f0);  /* no batch flushes when OFF */
+    CHECK_OK(rad_stream_sync(st.s));
+    CHECK_EQ(rad::aql::aql_batch_pending(st.s), 0);
+}
+
+TEST(aql_batch_threshold_flushes_and_orders) {
+    if (rad::device_is_host()) SKIP("AQL backend only");
+    BatchEnv e("32");
+    Stream st;
+    constexpr int kN = 100;
+    DevBuf<uint8_t> dst(kN * 256, RAD_MEM_DEVICE);
+    REQUIRE(dst);
+    const uint64_t f0 = rad::aql::aql_batch_flush_count();
+    const uint64_t p0 = rad::aql::aql_batch_packet_count();
+    for (int i = 0; i < 10; ++i) CHECK_OK(rad_memset_async(dst.p + i * 256, i + 1, 256, st.s));
+    CHECK_EQ(rad::aql::aql_batch_pending(st.s), 10);  /* held, not announced */
+    for (int i = 10; i < kN; ++i) CHECK_OK(rad_memset_async(dst.p + i * 256, i + 1, 256, st.s));
+    CHECK_EQ(rad::aql::aql_batch_pending(st.s), kN % 32);  /* 3 threshold flushes done */
+    CHECK(rad::aql::aql_batch_flush_count() - f0 >= 3);
+    CHECK_OK(rad_stream_sync(st.s));  /* sync flushes the tail */
+    CHECK_EQ(rad::aql::aql_batch_pending(st.s), 0);
+    CHECK(rad::aql::aql_batch_packet_count() - p0 >= (uint64_t)kN);
+    DevBuf<uint8_t> back(kN * 256, RAD_MEM_HOST_PINNED);
+    REQUIRE(back);
+    CHECK_OK(rad_memcpy_async(back.p, dst.p, kN * 256, st.s));
+    CHECK_OK(rad_stream_sync(st.s));
+    int bad = 0;
+    for (int i = 0; i < kN; ++i)
+        for (int j = 0; j < 256; ++j) bad += back.p[i * 256 + j] != (uint8_t)(i + 1);
+    CHECK_EQ(bad, 0);
+}
+
+TEST(aql_batch_64_chain_marks_keep_their_own_arguments) {
+    if (std::strcmp(rad::device_backend_name(), "aql") != 0) SKIP("AQL backend only");
+    BatchEnv e("64");
+    Stream st;
+    const unsigned n = 300;
+    DevBuf<unsigned> seen((int64_t)n * sizeof(unsigned), RAD_MEM_DEVICE);
+    REQUIRE(seen);
+    rad_dev_chain_infer(1);
+    CHECK_OK(rad_memset_async(seen.p, 0, (int64_t)n * sizeof(unsigned), st.s));
+    CHECK_OK(rad_stream_sync(st.s));
+    const uint64_t f0 = rad::aql::aql_batch_flush_count();
+    CHECK_OK(rad::aql::chain_marks(st.s, seen.p, n));
+    CHECK(rad::aql::aql_batch_flush_count() > f0);  /* batched, not per-packet */
+    CHECK_OK(rad_stream_sync(st.s));
+    std::vector<unsigned> got(n);
+    CHECK_OK(rad_memcpy_async(got.data(), seen.p, (int64_t)n * sizeof(unsigned), st.s));
+    CHECK_OK(rad_stream_sync(st.s));
+    rad_dev_chain_infer(0);
+    unsigned wrong = 0;
+    for (unsigned i = 0; i < n; ++i) wrong += got[i] != i + 1u;
+    CHECK_EQ(wrong, 0u);
+}
+
+TEST(aql_batch_event_record_and_wait_flush_pending) {
+    if (rad::device_is_host()) SKIP("AQL backend only");
+    BatchEnv e("32");
+    Stream a, b;
+    DevBuf<uint8_t> src(4096, RAD_MEM_HOST_PINNED), mid(4096, RAD_MEM_DEVICE),
+                    dst(4096, RAD_MEM_HOST);
+    REQUIRE(src && mid && dst);
+    fill(src.p, 4096, 0xB47C);
+    CHECK_OK(rad_memset_async(mid.p, 0xEE, 4096, a.s));
+    for (int i = 0; i < 8; ++i) CHECK_OK(rad_memcpy_async(mid.p, src.p, 4096, a.s));
+    CHECK_EQ(rad::aql::aql_batch_pending(a.s), 8);
+    Event ev;
+    CHECK_OK(rad_event_record(ev.e, a.s));  /* barrier flushes the pending batch */
+    CHECK_EQ(rad::aql::aql_batch_pending(a.s), 0);
+    CHECK_OK(rad_event_wait(b.s, ev.e));
+    CHECK_OK(rad_memcpy_async(dst.p, mid.p, 4096, b.s));
+    CHECK_OK(rad_stream_sync(b.s));
+    CHECK_OK(rad_stream_sync(a.s));
+    CHECK_EQ(std::memcmp(dst.p, src.p, 4096), 0);
+    CHECK_EQ(rad_event_query(ev.e), 1);
+}
+
+TEST(aql_batch_ride_flushes_pending_before_attaching) {
+    if (rad::device_is_host()) SKIP("AQL backend only");
+    BatchEnv e("32");
+    Stream st;
+    DevBuf<uint8_t> pad(4096, RAD_MEM_DEVICE);
+    REQUIRE(pad);
+    for (int i = 0; i < 5; ++i) CHECK_OK(rad_memset_async(pad.p, i + 1, 4096, st.s));
+    CHECK_EQ(rad::aql::aql_batch_pending(st.s), 5);
+    void* mark = nullptr;
+    REQUIRE_EQ(rad_ride(st.s, &mark), RAD_OK);  /* flushes pending, arms next dispatch */
+    CHECK_EQ(rad::aql::aql_batch_pending(st.s), 0);
+    CHECK_OK(rad_memset_async(pad.p, 9, 4096, st.s));  /* ride dispatch announces at once */
+    CHECK_EQ(rad::aql::aql_batch_pending(st.s), 0);
+    CHECK_OK(rad_stream_sync(st.s));
+    rad_ride_release(mark, nullptr, 0);
+}
+
+TEST(aql_batch_gate_room_and_stream_gate_flush_pending) {
+    if (rad::device_is_host()) SKIP("AQL backend only");
+    BatchEnv e("32");
+    Stream st;
+    DevBuf<uint8_t> pad(4096, RAD_MEM_DEVICE);
+    REQUIRE(pad);
+    for (int i = 0; i < 6; ++i) CHECK_OK(rad_memset_async(pad.p, i + 1, 4096, st.s));
+    CHECK_EQ(rad::aql::aql_batch_pending(st.s), 6);
+    CHECK(rad_gate_room(st.s) >= 0);  /* flushes before reading wr/rd */
+    CHECK_EQ(rad::aql::aql_batch_pending(st.s), 0);
+    void* gate = nullptr;
+    REQUIRE_EQ(rad_stream_gate(st.s, &gate), RAD_OK);
+    CHECK_EQ(rad::aql::aql_batch_pending(st.s), 0);
+    CHECK_OK(rad_gate_open(gate));
+    CHECK_OK(rad_stream_sync(st.s));
+}
+
+TEST(aql_batch_ring_lap_reserve_flushes_before_waiting) {
+    if (std::strcmp(rad::device_backend_name(), "aql") != 0) SKIP("AQL backend only");
+    BatchEnv e("64");
+    Stream st;
+    const unsigned n = 8192 + 37;  /* two ring laps: reserve() must flush, never wait unannounced */
+    DevBuf<unsigned> seen((int64_t)n * sizeof(unsigned), RAD_MEM_DEVICE);
+    REQUIRE(seen);
+    rad_dev_chain_infer(1);
+    CHECK_OK(rad_memset_async(seen.p, 0, (int64_t)n * sizeof(unsigned), st.s));
+    CHECK_OK(rad_stream_sync(st.s));
+    CHECK_OK(rad::aql::chain_marks(st.s, seen.p, n));
+    CHECK_OK(rad_stream_sync(st.s));
+    std::vector<unsigned> got(n);
+    CHECK_OK(rad_memcpy_async(got.data(), seen.p, (int64_t)n * sizeof(unsigned), st.s));
+    CHECK_OK(rad_stream_sync(st.s));
+    rad_dev_chain_infer(0);
+    unsigned wrong = 0;
+    for (unsigned i = 0; i < n; ++i) wrong += got[i] != i + 1u;
+    CHECK_EQ(wrong, 0u);
+}
+
+TEST(aql_batch_tape_cut_flushes_and_plays_back) {
+    if (std::strcmp(rad::device_backend_name(), "aql") != 0) SKIP("AQL backend only");
+    BatchEnv e("32");
+    Stream st;
+    DevBuf<uint8_t> dst(20 * 256, RAD_MEM_DEVICE);
+    REQUIRE(dst);
+    CHECK_OK(rad::tape_begin());
+    for (int i = 0; i < 20; ++i) CHECK_OK(rad_memset_async(dst.p + i * 256, i + 1, 256, st.s));
+    const int mark = rad::tape_mark();  /* a tape cut flushes pending dispatches */
+    CHECK_EQ(mark, 20);
+    CHECK_EQ(rad::aql::aql_batch_pending(st.s), 0);
+    rad::RadTape t = rad::tape_end(true);
+    REQUIRE(t != nullptr);
+    CHECK_EQ(rad::tape_len(t), 20);
+    CHECK_OK(rad_memset_async(dst.p, 0, 20 * 256, st.s));
+    CHECK_OK(rad_stream_sync(st.s));
+    CHECK_OK(rad::tape_play(t, 0, 20));  /* PlayRun flushes live pending before playing */
+    CHECK_OK(rad_stream_sync(st.s));
+    rad::tape_destroy(t);
+    DevBuf<uint8_t> back(20 * 256, RAD_MEM_HOST_PINNED);
+    REQUIRE(back);
+    CHECK_OK(rad_memcpy_async(back.p, dst.p, 20 * 256, st.s));
+    CHECK_OK(rad_stream_sync(st.s));
+    int bad = 0;
+    for (int i = 0; i < 20; ++i)
+        for (int j = 0; j < 256; ++j) bad += back.p[i * 256 + j] != (uint8_t)(i + 1);
+    CHECK_EQ(bad, 0);
+}
+
 RAD_TEST_MAIN_HOST_KARGS()
