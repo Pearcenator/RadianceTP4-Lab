@@ -100,9 +100,9 @@ extern "C" int r4d_attn_prefill_h128_gqa8w_bf16kv(const R4DArgs* a, hipStream_t 
 /* Prefill RadArgs wrappers; the int8 cache's token row is 2 * 128 + 4 bytes. The decode wrappers
  * are in r4d_attn_paged_h256_gqa6.hip beside decode_common. */
 // The split's f32 partials at declare (r4d_prefill_scratch); a windowed launch now splits too,
-// so this is no longer 0 for window > 0. The prefill rows in r4d_rows.cpp still carry no
-// scratch hook, so declare-time sizing reaches the engine only once the row is wired -- until
-// then r4d_prefill_splits returns 1 and launches stay on the plain form.
+// so this is no longer 0 for window > 0. Both prefill rows in r4d_rows.cpp register these
+// hooks with RAD_KERNEL_CAP_DYNAMIC_PREFILL_SPLIT, so the engine sizes the partial region at
+// declare and r4d_prefill_splits can return > 1 when the launch under-fills the card.
 extern "C" int64_t r4d_rad_attn_prefill_h128_gqa8w_i8_scratch(const RadArgs* a) {
     return r4d_prefill_scratch(a, B_HEAD_DIM, 2LL * B_HEAD_DIM + 4, P_BQ, P_TILE);
 }
