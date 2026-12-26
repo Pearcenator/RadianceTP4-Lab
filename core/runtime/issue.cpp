@@ -1511,8 +1511,17 @@ void Ctx::row_prefetch_plan(const RadArgs& a, const RadOperand* opd, int n_opd, 
 
 void Ctx::row_prefetch_run(const RowPrefetch& rp, const RadTensor* t, int64_t n) {
     ahead_run(rp, t);
+    /* Rank 0 only (DS41-EA-01): all ranks share one OS page cache and one mapping, so
+     * hints from one rank warm the pages for all four. Rank 0 owns device 0. */
+    if (device_ != 0) return;
     const int64_t have = rad_tensor_numel(&t[0]);
     const int64_t m = have > 0 && have < n ? have : n;
+    if (m > 0 && rp.n > 0 && t[0].data && m * rp.n <= 4096 && row_residency_warm(rp, t[0], m, t)) {
+        /* >=99% resident: bypass all MADV_WILLNEED hints for this gather. The gate
+         * re-samples periodically and re-arms automatically if residency drops. */
+        ++rowpf_calls_;
+        return;
+    }
     if (m > 0 && rp.n > 0 && m * rp.n > kRowAheadInline && t[0].data &&
         row_pages_resident(rp, t[0], m, t)) {
         /* Long and its sampled rows resident: beside the kernel (rowprefetch.h);
@@ -1535,10 +1544,12 @@ void Ctx::row_prefetch_run(const RowPrefetch& rp, const RadTensor* t, int64_t n)
  * it; the walk outlives the issue and is stopped by async_drain() at the end of the pass, before
  * anything may write those ids again. */
 void Ctx::ahead_run(const RowPrefetch& rp, const RadTensor* t) {
+    if (device_ != 0) return;   /* rank 0 only: shared OS page cache (DS41-EA-01) */
     if (rp.ahead_buf < 0 || rp.ahead_rows <= 0) return;
     const RadTensor& id = buf_tmpl_[(size_t)rp.ahead_buf];
     const int64_t m = rp.ahead_rows;
     if (m <= 0 || !id.data) return;
+    if (rp.n > 0 && row_residency_warm(rp, id, m, t)) return;   /* already resident */
     RowPrefetch r = rp;
     r.ahead_buf = -1;
     std::lock_guard<std::mutex> lk(ahead_mu_);
@@ -1640,11 +1651,13 @@ int Ctx::async_start(const TapeHost& th, RadStream ls, bool lane1) {
                 int64_t pages = 0;
                 if (e0) rc = rad_event_sync(e0);
                 if (rc >= 0 && e1) rc = rad_event_sync(e1);
-                if (rc >= 0 && rp.n > 0 && tp[0].data) {
+                if (rc >= 0 && rp.n > 0 && tp[0].data && device_ == 0) {
                     const int64_t have = rad_tensor_numel(&tp[0]);
                     const int64_t m = have > 0 && have < n ? have : n;
-                    const int64_t pg = row_prefetch(rp, tp[0], m, tp, &A->sc);
-                    if (pg > 0) pages += pg;
+                    if (!(m > 0 && m * rp.n <= 4096 && row_residency_warm(rp, tp[0], m, tp))) {
+                        const int64_t pg = row_prefetch(rp, tp[0], m, tp, &A->sc);
+                        if (pg > 0) pages += pg;
+                    }
                 }
                 if (rc >= 0 && rp.ahead_buf >= 0) ahead_run(rp, tp);
                 if (rc >= 0) {
@@ -1840,10 +1853,14 @@ bool Ctx::gather_ahead_try(int si, const RadTensor* t, int n_t, int64_t n) {
     int rc = RAD_E_INVAL;
     {
         std::unique_lock<std::mutex> lk(st.mu);
-        st.cv.wait(lk, [&] { return !s.busy; });
-        have = s.have;
-        ahead_m = s.ahead_m;
-        rc = s.rc;
+        /* Bounded wait: a slot whose worker is still gathering (or stuck) must not
+         * starve the step path in a mixed batch -- fall through to the synchronous
+         * kernel and let gather_ahead_schedule() wait for the worker instead. */
+        if (st.cv.wait_for(lk, std::chrono::milliseconds(50), [&] { return !s.busy; })) {
+            have = s.have;
+            ahead_m = s.ahead_m;
+            rc = s.rc;
+        }
     }
     bool matched = false;
     if (have && rc == RAD_OK && n > 0) {
@@ -1866,12 +1883,42 @@ bool Ctx::gather_ahead_try(int si, const RadTensor* t, int n_t, int64_t n) {
                             if (i == out_i) continue;
                             if (!ga_tensor_same(s.fixed[i], t[i])) ok = false;
                         }
-                        for (int64_t m = 0; m < M && ok; ++m) {
-                            int64_t id = 0;
-                            if (!row_id_at(tok, m, &id) || id != s.ids[(size_t)m]) ok = false;
+                        /* Fast path: contiguous ids compare without row_id_at()'s
+                         * per-element rank loop of modulo/divisions (98,304 of them
+                         * on a 64K prefill chunk). I64 uses std::memcmp; I32 walks
+                         * the int32_t array directly against the stored int64 ids. */
+                        bool fast = false;
+                        if (tok.rank == 1 && tok.stride[0] == 1) {
+                            if (tok.dtype == RAD_I64) {
+                                ok = std::memcmp(tok.data, s.ids.data(),
+                                                 (size_t)M * sizeof(int64_t)) == 0;
+                                fast = true;
+                            } else if (tok.dtype == RAD_I32) {
+                                const int32_t* p = (const int32_t*)tok.data;
+                                for (int64_t m = 0; m < M; ++m)
+                                    if ((int64_t)p[m] != s.ids[(size_t)m]) { ok = false; break; }
+                                fast = true;
+                            }
+                        }
+                        if (!fast) {
+                            for (int64_t m = 0; m < M && ok; ++m) {
+                                int64_t id = 0;
+                                if (!row_id_at(tok, m, &id) || id != s.ids[(size_t)m]) ok = false;
+                            }
                         }
                         if (ok) {
-                            std::memcpy(out.data, s.rows.data(), (size_t)M * (size_t)row_bytes);
+                            const size_t total = (size_t)M * (size_t)row_bytes;
+                            const unsigned char* src = s.rows.data();
+                            unsigned char* dst = (unsigned char*)out.data;
+                            if (total >= (1u << 20)) {
+#pragma omp parallel for schedule(static)
+                                for (int64_t m = 0; m < M; ++m)
+                                    std::memcpy(dst + (size_t)m * (size_t)row_bytes,
+                                                src + (size_t)m * (size_t)row_bytes,
+                                                (size_t)row_bytes);
+                            } else {
+                                std::memcpy(dst, src, total);
+                            }
                             matched = true;
                         }
                     }
@@ -1968,7 +2015,9 @@ void Ctx::gather_ahead_schedule(rad_op h, const RadArgs& a, RadLaunchFn launch, 
     GatherAheadSlot& s = st.slots[(size_t)si];
     {
         std::unique_lock<std::mutex> lk(st.mu);
-        st.cv.wait(lk, [&] { return !s.busy; });
+        /* Bounded like gather_ahead_try: a busy slot must not starve a mixed
+         * batch's step path; the next chunk's schedule retries once it drains. */
+        if (!st.cv.wait_for(lk, std::chrono::milliseconds(50), [&] { return !s.busy; })) return;
     }
     s.ids.resize((size_t)M_a);
     for (int64_t m = 0; m < M_a; ++m) {
