@@ -3469,6 +3469,11 @@ static const RadTunable tMlaSink[] = {
   { "kb", kMlaSinkKb, NELEM(kMlaSinkKb), 2, "key buffers in LDS: 2 double-buffers the fetched chunk, 1 stores it in place for 18.7 KiB less" },
 };
 
+static const RadConstraint cSampleTopkSlices[] = {
+    C_GE("M", 1), C_LE("M", 64),
+    C_GE("n_vocab", 8192), C_LE("n_vocab", 131072), C_DIV("n_vocab", 4),
+};
+
 static const RadKernelInfo kKernels[] = {
 ROW_DEV_NOTUNE("attn_umt5_bf16", "attn_umt5", "attn",
     "UMT5 signed relative-position attention",
@@ -3837,6 +3842,13 @@ ROW_DEV_NOTUNE("logits_gemm_k128_scale_add_topk_bf16", "logits_gemm_k128_scale_a
  * composes per request, including stages the fused form lacks: penalties, DRY, a grammar bitmask,
  * locally-typical, XTC (spec §2.3: fusion is a selection).
  */
+
+ROW_DEV_NOTUNE("sample_topk_slices_f32", "sample_topk", "sample",
+    "multi-block sliced radix top-k (8192 logits/block) + merge sort, optional vocab-parallel pairs",
+    "M 1..64, n_vocab 8192..131072 (% 4), n_cand <= 1024",
+    "f32 logits, RadSampleParams, i32 cand_id, f32 cand_val, optional i32 pairs; bit-identical to libref",
+    R4D_PRIO_ONLY, cSampleTopkSlices, r4d_rad_sample_topk_slices, r4d_rad_sample_topk_slices_scratch,
+    nullptr, nullptr, r4d_shape_sample_topk, nullptr),
 
 /* ---------------------------------------------------------------------------------- attention */
 

@@ -379,6 +379,10 @@ struct NemoChonkMoe {
     int64_t           fc2_row_n_ = 0, fc2_row_off_ = 0;
     bool              needs_reduce_ = false;
     bool              fc2_write_x_ = true;
+    /* Optional decode-only prefetch of fc2 beside the latent collective (Hero PR #549). */
+    rad_op            pf_lat_op = 0;
+    rad_weight        pf_lat_w = 0;
+    bool              pf_lat_on = false;
 
     bool combined_out() const { return op_add != 0 || op_add_slice != 0; }
     bool needs_reduce() const { return needs_reduce_; }
@@ -1005,17 +1009,16 @@ struct NemoChonkMoe {
     }
 
     /* shortcut, in -> out (and sout), overwriting both. In declaration order. */
-    void step(RadCtx* c, const RadBatch* batch) const { step_impl(c, batch, batch->n_tok); }
+    void step(RadCtx* c, const RadBatch* batch, bool fc1_done = false) const {
+        step_impl(c, batch, batch->n_tok, fc1_done);
+    }
     /* The same over the first `T` rows of the wires only (the MTP head's history pass runs its
      * MoE at the proposal rows, gathered to the front: rad_block_ml5_mtp.h). */
-    void step_rows(RadCtx* c, int64_t T) const { step_impl(c, nullptr, T); }
+    void step_rows(RadCtx* c, int64_t T) const { step_impl(c, nullptr, T, false); }
 
-    /* Composable phases for dual-lane overlap on shortcut blocks (can_overlap() == true):
-     *   1. step_routed_compute: reads w.shortcut, writes w.lat & w.moe.* (0 collectives)
-     *   2. step_routed_ar_norm: reads w.moe.{edn,ew,inv/sorted} or w.lat.x, writes w.ln.* (1 AR)
-     *   3. step_shared:         reads w.in, writes w.sup, w.sff.*, w.sout (0 collectives)
-     *   4. step_routed_finish:  reads w.ln, writes w.out (fc2) */
-    void step_routed_compute(RadCtx* c, const RadBatch* batch, int64_t T) const {
+    /* Routed latent projection alone (reads w.shortcut, writes w.lat). Used by decode route-ahead
+     * behind GdpQ::step's recurrence when w.lat is already live across the mixer. */
+    void step_fc1(RadCtx* c, int64_t T) const {
         if (op_fc1_qfp8 && T <= fc1_qfp8_rows) {
             RAD_ISSUE_N(c, op_fc1_qfp8, T,
                         brows(w.shortcut.cq(), T), brows(w.shortcut.cs(), T),
@@ -1026,11 +1029,28 @@ struct NemoChonkMoe {
             fc1.step(c, w.shortcut, w.lat.x, T);
             lat_q.step(c, T);
         }
+    }
+
+    /* Composable phases for dual-lane overlap on shortcut blocks (can_overlap() == true):
+     *   1. step_routed_compute: reads w.shortcut, writes w.lat & w.moe.* (0 collectives)
+     *   2. step_routed_ar_norm: reads w.moe.{edn,ew,inv/sorted} or w.lat.x, writes w.ln.* (1 AR)
+     *   3. step_shared:         reads w.in, writes w.sup, w.sff.*, w.sout (0 collectives)
+     *   4. step_routed_finish:  reads w.ln, writes w.out (fc2) */
+    void step_routed_compute(RadCtx* c, const RadBatch* batch, int64_t T,
+                             bool fc1_done = false) const {
+        if (!fc1_done) step_fc1(c, T);
         if (batch) moe.step(c, batch);
         else       moe.step_rows(c, T);
     }
 
     void step_routed_ar_norm(RadCtx* c, int64_t T) const {
+        const bool has_lat_ar = (op_ar_gather_ln && T <= moe.gather_out_rows) ||
+                                (op_ar_ln && T <= ar_ln_rows) || op_lat_ar != 0;
+        if (pf_lat_on && pf_lat_op && has_lat_ar && g.world > 1) {
+            const RadBatch* current = rad_batch(c);
+            if (current && current->phase == RAD_PHASE_DECODE)
+                prefetch_beside(c, pf_lat_op, pf_lat_w, T <= 32 ? 1 : INT64_MAX);
+        }
         if (op_ar_gather_ln && T <= moe.gather_out_rows) {
             const int64_t k = s.top_k;
             RAD_ISSUE_N(c, op_ar_gather_ln, T,
@@ -1096,8 +1116,8 @@ struct NemoChonkMoe {
         if (op_trunk_ar) RAD_ISSUE_N(c, op_trunk_ar, T * s.embd, brows(w.out, T), RAD_NONE);
     }
 private:
-    void step_impl(RadCtx* c, const RadBatch* batch, int64_t T) const {
-        step_routed_compute(c, batch, T);
+    void step_impl(RadCtx* c, const RadBatch* batch, int64_t T, bool fc1_done = false) const {
+        step_routed_compute(c, batch, T, fc1_done);
         step_routed_ar_norm(c, T);
         if (op_add_slice) {
             step_shared(c, T);

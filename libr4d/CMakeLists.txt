@@ -250,6 +250,7 @@ set(R4D_UNITS
   "r4d_ar_ihc_junction|"
   "r4d_dfly|"
   "r4d_idx_util|"
+  "r4d_sample_topk|"
 )
 
 set(R4D_SRC "")

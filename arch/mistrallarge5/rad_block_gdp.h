@@ -196,7 +196,11 @@ struct GdpQ {
 
     int  declare(RadBuilder* b, Names& nm, const Geom& geom, const Config& c, int l,
                  rad_kvgroup state, rad_kvgroup conv, const Wire& wire, const Src& s);
-    void step(RadCtx* c, const RadBatch* batch) const;
+    /* `beside(c, arg)`: independent work issued right behind the fused decode update (whose
+     * serial recurrence leaves most of the card idle), so a recorded pass runs it beside the
+     * recurrence on lane 0 without lane-1 overhead. */
+    void step(RadCtx* c, const RadBatch* batch, void (*beside)(RadCtx*, void*) = nullptr,
+              void* arg = nullptr) const;
 };
 
 inline int GdpQ::declare(RadBuilder* b, Names& nm, const Geom& geom, const Config& c, int l,
@@ -377,7 +381,8 @@ inline int GdpQ::declare(RadBuilder* b, Names& nm, const Geom& geom, const Confi
     return RAD_OK;
 }
 
-inline void GdpQ::step(RadCtx* c, const RadBatch* batch) const {
+inline void GdpQ::step(RadCtx* c, const RadBatch* batch, void (*beside)(RadCtx*, void*),
+                       void* arg) const {
     const RadKVGroupBatch *st = kv_batch(batch, kv_state), *cv = kv_batch(batch, kv_conv);
     if (!st || !cv || !st->state_index || !cv->state_index) {
         rad_step_fail(c, "mistrallarge5 GDP requires recurrent and convolution state indices");
@@ -423,6 +428,7 @@ inline void GdpQ::step(RadCtx* c, const RadBatch* batch) const {
                         brows(w.o.x, rows), RAD_W(w_conv), kv_cache(kv_conv, layer), cidx,
                         brows(w.h.x, rows), RAD_W(w_ab), z, RAD_W(w_gain),
                         brows(w.o.cq(), rows), brows(w.o.cs(), rows));
+            if (beside && D == S) beside(c, arg);
         } else if (verify && fuse_ab) {
             const RadOperand q = bcol(w.in, 0, qd, rows), k = bcol(w.in, qd, kd, rows),
                              v = bcol(w.in, qd + kd, vd, rows);

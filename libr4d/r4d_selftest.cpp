@@ -30787,6 +30787,99 @@ static void kv_resolve_case(const Plugin& pl) {
 
 }
 
+static void sample_topk_slices_case(const Plugin& pl) {
+    const char* what = "sample_topk_slices_f32 vs libref (exact + partial slices + ties/NaN/greedy)";
+    const RadKernelInfo* r = require_row(pl, "sample_topk_slices_f32", what); if (!r) return;
+    const RadKernelInfo* oracle = find_libref_row("sample_topk");
+    if (!oracle) { ok(what, false, "reference operation unavailable"); return; }
+
+    struct Cfg { const char* name; int64_t M, nv, nc, voff; };
+    const Cfg cfgs[] = {
+        { "Nano/Flash TP4 (65536, M=4)",       4,  65536, 1024, 65536 },
+        { "Hy4.1/Glimmer TP4 (32768, M=8)",    8,  32768, 1024, 32768 },
+        { "DS4.1 TP4 partial (32320, M=6)",    6,  32320, 1024, 32320 },
+        { "Qwen TP4 partial (62080, M=4)",     4,  62080, 1024, 62080 },
+        { "ERNIE TP4 partial (25856, M=4)",    4,  25856,  512, 25856 },
+        { "Tail < k (8200, M=5, nc=1024)",     5,   8200, 1024,  8200 },
+    };
+
+    for (const Cfg& c : cfgs) {
+        std::vector<float> lg((size_t)(c.M * c.nv));
+        uint64_t rng = 0x9e3779b97f4a7c15ULL ^ (uint64_t)c.nv;
+        auto next_u32 = [&]() -> uint32_t {
+            rng ^= rng >> 12; rng ^= rng << 25; rng ^= rng >> 27;
+            return (uint32_t)((rng * 2685821657736338717ULL) >> 32);
+        };
+        for (int64_t m = 0; m < c.M; ++m) {
+            for (int64_t j = 0; j < c.nv; ++j) {
+                const uint32_t u = next_u32();
+                if ((u & 1023u) == 0u)      lg[(size_t)(m * c.nv + j)] = std::nanf("");
+                else if ((u & 1023u) == 1u) lg[(size_t)(m * c.nv + j)] = -0.0f;
+                else if ((u & 1023u) == 2u) lg[(size_t)(m * c.nv + j)] = +0.0f;
+                else if ((u & 63u) == 3u)   lg[(size_t)(m * c.nv + j)] = 1.25f; /* ties */
+                else lg[(size_t)(m * c.nv + j)] = ((float)(int32_t)(u >> 8) / 8388608.0f) * 8.0f;
+            }
+        }
+        std::vector<RadSampleParams> sp((size_t)c.M);
+        std::memset(sp.data(), 0, sizeof(RadSampleParams) * (size_t)c.M);
+        for (int64_t m = 0; m < c.M; ++m) {
+            if (m == 0) sp[(size_t)m].top_k = 0;                 /* full n_cand */
+            else if (m == 1) sp[(size_t)m].top_k = 50;
+            else if (m == 2) sp[(size_t)m].flags = RAD_SP_GREEDY; /* greedy -> all holes */
+            else if (m == 3) sp[(size_t)m].top_k = 1024;
+            else sp[(size_t)m].top_k = 257;
+        }
+        std::vector<int32_t>  oci((size_t)(c.M * c.nc), 0), gci((size_t)(c.M * c.nc), 0);
+        std::vector<float>    ocv((size_t)(c.M * c.nc), 0), gcv((size_t)(c.M * c.nc), 0);
+        std::vector<uint32_t> opr((size_t)(c.M * 2 * c.nc), 0), gpr((size_t)(c.M * 2 * c.nc), 0);
+
+        RadParam ps[3] = {
+            RadParam{ "M", RAD_P_INT, c.M, 0, nullptr },
+            RadParam{ "n_vocab", RAD_P_INT, c.nv, 0, nullptr },
+            RadParam{ "vocab_off", RAD_P_INT, c.voff, 0, nullptr },
+        };
+        RadTensor ot[5] = {
+            T(lg.data(), RAD_F32, { c.M, c.nv }),
+            T(sp.data(), RAD_F32, { c.M, (int64_t)(sizeof(RadSampleParams) / 4) }),
+            T(oci.data(), RAD_I32, { c.M, c.nc }),
+            T(ocv.data(), RAD_F32, { c.M, c.nc }),
+            T(opr.data(), RAD_I32, { c.M, 2 * c.nc }),
+        };
+        RadArgs oa{}; oa.t = ot; oa.n_t = 5; oa.p = ps; oa.n_p = 3;
+        const int orc = oracle->launch(&oa, nullptr);
+
+        void* d_lg = dalloc(lg.size() * 4);
+        void* d_sp = dalloc(sizeof(RadSampleParams) * (size_t)c.M);
+        void* d_ci = dalloc(gci.size() * 4);
+        void* d_cv = dalloc(gcv.size() * 4);
+        void* d_pr = dalloc(gpr.size() * 4);
+        const int64_t scr_b = r->scratch ? r->scratch(&oa) : 0;
+        void* d_scr = scr_b > 0 ? dalloc((size_t)scr_b) : nullptr;
+        st_memcpy(d_lg, lg.data(), lg.size() * 4, hipMemcpyHostToDevice);
+        st_memcpy(d_sp, sp.data(), sizeof(RadSampleParams) * (size_t)c.M, hipMemcpyHostToDevice);
+        RadTensor gt[5] = {
+            T(d_lg, RAD_F32, { c.M, c.nv }),
+            T(d_sp, RAD_F32, { c.M, (int64_t)(sizeof(RadSampleParams) / 4) }),
+            T(d_ci, RAD_I32, { c.M, c.nc }),
+            T(d_cv, RAD_F32, { c.M, c.nc }),
+            T(d_pr, RAD_I32, { c.M, 2 * c.nc }),
+        };
+        RadArgs ga{}; ga.t = gt; ga.n_t = 5; ga.p = ps; ga.n_p = 3;
+        ga.scratch = d_scr; ga.scratch_bytes = scr_b;
+        const int grc = r->launch(&ga, nullptr);
+        (void)hipDeviceSynchronize();
+        st_memcpy(gci.data(), d_ci, gci.size() * 4, hipMemcpyDeviceToHost);
+        st_memcpy(gcv.data(), d_cv, gcv.size() * 4, hipMemcpyDeviceToHost);
+        st_memcpy(gpr.data(), d_pr, gpr.size() * 4, hipMemcpyDeviceToHost);
+
+        const bool id_ok = (oci == gci);
+        const bool val_ok = (std::memcmp(ocv.data(), gcv.data(), ocv.size() * 4) == 0);
+        const bool pr_ok = (opr == gpr);
+        ok(c.name, orc == RAD_OK && grc == RAD_OK && id_ok && val_ok && pr_ok,
+           fmt("orc=%d grc=%d id=%d val=%d pairs=%d", orc, grc, (int)id_ok, (int)val_ok, (int)pr_ok));
+    }
+}
+
 /* sample_ngram_ban, against a host port of the reference processor.
  *
  * The oracle is modeling_unlimitedocr.py:353-383's SlidingWindowNoRepeatNgramProcessor, restated
@@ -42882,6 +42975,11 @@ static void device_phase(const Plugin& pl) {
     if (sel("kv_resolve_i32")) {
         if (!g_case) std::printf("\nthe streamed-KV residency map, against libref\n");
         kv_resolve_case(pl);
+    }
+
+    if (sel("sample_topk_slices_f32")) {
+        if (!g_case) std::printf("\nmulti-block sliced sample_topk, against libref\n");
+        sample_topk_slices_case(pl);
     }
 
     if (sel("kv_store_streamed_fp8")) {

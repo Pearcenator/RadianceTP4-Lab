@@ -41,7 +41,7 @@ models:
     draft-depth-load: "on"
     draft-depth-load-from: 2
     draft-suffix: "on"
-    weight-prefetch: "off"
+    weight-prefetch: "on"
     reasoning-effort: high
     reasoning-effort-map:
       off: low
