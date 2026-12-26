@@ -386,7 +386,7 @@ struct Dfly {
         rad_buf tab = 0, len = 0, cnt = 0;
         Proj p_qa, p_qb, p_kva, p_gate, p_out, p_gu, p_down;
         rad_op op_tab = 0, op_attn_norm = 0, op_qa_norm = 0, op_qn = 0,
-               op_qr = 0, op_q_rope = 0, op_kv_norm = 0, op_k_rope = 0, op_store = 0,
+               op_qr = 0, op_q_rope = 0, op_qsplit = 0, op_kv_norm = 0, op_k_rope = 0, op_store = 0,
                op_store_stream = 0, op_resolve = 0, op_absorb = 0, op_attn = 0,
                op_expand = 0, op_expand_gate = 0, op_gmul = 0, op_post = 0, op_add1 = 0,
                op_ffn_norm = 0, op_silu = 0, op_add2 = 0;
@@ -891,15 +891,33 @@ struct Dfly {
                 s.q_lora % d.p_qb.lin.g8 == 0)
                 d.op_qa_norm_q = decl_norm_codes(b, Md, s.q_lora, dfly_eps, d.qa_norm, qa_raw, qa,
                                                  d.p_qb.lin.q8, d.p_qb.lin.s8, d.p_qb.lin.g8);
-            /* q_b stays one tensor (the manifest is the checkpoint's): its output is split a head
-             * at a time into the nope and rope parts. */
-            d.op_qn = decl_copy(b, Md, H * N, RAD_BF16, q, q_nope);
-            d.op_qr = decl_copy(b, Md, H * RO, RAD_BF16, q, q_rope);
             /* The sparse layers' rotary (vLLM's `target_rope_parameters`): M-RoPE where the
              * program serves pictures, at the pass's rotary positions (the card keeps each row's
-             * offset to its index, as it does for decode rows). */
+             * offset to its index, as it does for decode rows). q_b stays one tensor (the manifest
+             * is the checkpoint's): its output is split a head at a time into the nope and rope
+             * parts, in one q_split_rope launch where a library serves it -- the two copies and
+             * the rope below, byte-identical -- else the three-op chain. No yarn/llama3 is used
+             * here (decl_rope_gptj passes neither), so the fused form's defaults match. */
             const char* sec = s.mrope ? s.mrope_sparse.c_str() : nullptr;
-            d.op_q_rope = decl_rope_gptj(b, Md, H, RO, s.theta_sparse, q_rope, sec);
+            if (rad_op_declared(b, "q_split_rope")) {
+                d.op_qsplit = (sec && *sec)
+                    ? mk_opt(b, "q_split_rope",
+                             { RAD_RANGE("M", 1, Md), RAD_INT("n_head", H), RAD_INT("nope_dim", N),
+                               RAD_INT("rotary_dim", RO), RAD_F64("theta", s.theta_sparse),
+                               RAD_F64("scale", 1.0), RAD_STR("mode", "imrope_gptj"),
+                               RAD_STR("sections", sec) },
+                             {}, { q }, { q_nope, q_rope })
+                    : mk_opt(b, "q_split_rope",
+                             { RAD_RANGE("M", 1, Md), RAD_INT("n_head", H), RAD_INT("nope_dim", N),
+                               RAD_INT("rotary_dim", RO), RAD_F64("theta", s.theta_sparse),
+                               RAD_F64("scale", 1.0), RAD_STR("mode", "gptj") },
+                             {}, { q }, { q_nope, q_rope });
+            }
+            if (!d.op_qsplit) {
+                d.op_qn = decl_copy(b, Md, H * N, RAD_BF16, q, q_nope);
+                d.op_qr = decl_copy(b, Md, H * RO, RAD_BF16, q, q_rope);
+                d.op_q_rope = decl_rope_gptj(b, Md, H, RO, s.theta_sparse, q_rope, sec);
+            }
             RAD_ARCH_TRY(linear(d.p_kva, ln + ".attn_kv_a", gi, Md, L + RO, E, d.kv_a, xn, row, RAD_SHARD_NONE, {}));
             d.op_kv_norm = decl_rmsnorm(b, Md, L, dfly_eps, d.kv_norm, row, row);
             d.op_k_rope = decl_rope_gptj(b, Md, 1, RO, s.theta_sparse, row, sec);
@@ -1075,8 +1093,8 @@ struct Dfly {
             HY4_NEED(d.p_qa.ok() && d.p_qb.ok() && d.p_kva.ok() && d.p_gate.ok() && d.p_out.ok() &&
                          d.p_gu.ok() && d.p_down.ok(),
                      "gemm_nt (bf16)");
-            HY4_NEED(d.op_qn && d.op_qr, "cast");
-            HY4_NEED(d.op_q_rope && d.op_k_rope, "rope (gptj)");
+            HY4_NEED(d.op_qsplit || (d.op_qn && d.op_qr), "cast / q_split_rope");
+            HY4_NEED((d.op_qsplit || d.op_q_rope) && d.op_k_rope, "rope (gptj)");
             HY4_NEED(d.op_store, "kv_store");
             HY4_NEED(d.op_absorb && d.op_expand, "mla_project_kv");
             HY4_NEED(d.op_attn, "mla_attn_sel_sink");
@@ -1512,12 +1530,19 @@ struct Dfly {
                 RAD_ISSUE_N(c, d.op_qa_norm, M, brows(qa_in, M), RAD_W(d.qa_norm), brows(qa, M));
             d.t_qres.step(c, brows(qa, M), M);
             run(c, d.p_qb, qa, q, M, d.op_qa_norm_q != 0);
-            RadOperand qn = brows(q, M), qr = qn;
-            qn.cols = N;
-            qr.offset = N;
-            qr.cols = RO;
-            RAD_ISSUE_N(c, d.op_qn, M, qn, brows(q_nope, M));
-            RAD_ISSUE_N(c, d.op_qr, M, qr, brows(q_rope, M));
+            if (d.op_qsplit) {
+                RAD_ISSUE_N(c, d.op_qsplit, M, brows(q, M), rpos, brows(q_nope, M),
+                            brows(q_rope, M));
+            } else {
+                RadOperand qn = brows(q, M), qr = qn;
+                qn.cols = N;
+                qr.offset = N;
+                qr.cols = RO;
+                RAD_ISSUE_N(c, d.op_qn, M, qn, brows(q_nope, M));
+                RAD_ISSUE_N(c, d.op_qr, M, qr, brows(q_rope, M));
+                /* q_rope stays raw here: mla_attn_sel_sink turns it when issued with
+                 * `rope_pos` below (op_q_rope is declared for the chain only). */
+            }
             run(c, d.p_kva, xn, row, M, ac && d.p_kva.lin.q8 == d.p_qa.lin.q8);
             const RadOperand slots = praw(kb->slot_mapping, RAD_I32, M);
             const bool row_q = d.op_row_q && !kb->stream;
@@ -1563,8 +1588,17 @@ struct Dfly {
                 }
                 kv_resolve_issue(c, d.op_resolve, S, brows(d.tab, M), brows(d.cnt, M), kvg, d.kvl, M);
             }
-            RAD_ISSUE_N(c, d.op_attn, M, brows(q_lat, M), brows(q_rope, M), kv_cache(kvg, d.kvl),
-                        brows(d.tab, M), brows(d.len, M), RAD_W(d.sinks), brows(lat, M), rpos);
+            if (d.op_qsplit) {
+                /* q_split_rope already rotated q_rope: no `rope_pos`, so the attention
+                 * takes the rotated columns as they arrive. */
+                RAD_ISSUE_N(c, d.op_attn, M, brows(q_lat, M), brows(q_rope, M),
+                            kv_cache(kvg, d.kvl), brows(d.tab, M), brows(d.len, M),
+                            RAD_W(d.sinks), brows(lat, M));
+            } else {
+                RAD_ISSUE_N(c, d.op_attn, M, brows(q_lat, M), brows(q_rope, M),
+                            kv_cache(kvg, d.kvl), brows(d.tab, M), brows(d.len, M),
+                            RAD_W(d.sinks), brows(lat, M), rpos);
+            }
             /* the fused expansion takes at most kFuseRows rows: a taller block of drafts keeps
              * mla_expand_gate (when served) or the plain expansion and o_proj's own quantiser */
             const bool xq = d.op_expand_q && M <= kFuseRows;

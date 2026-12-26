@@ -721,4 +721,76 @@ TEST(hyv4flash_dfly21_numerical_parity_tp1_and_tp4) {
     }
 }
 
+TEST(hyv4flash_dfly21_q_split_rope_single_launch_and_fallback) {
+    MetaKV mk = hy41_dfly21_meta();
+    auto count_ops = [](const RadBuilder& b, const char* name) {
+        int n = 0;
+        for (const RecOp& o : b.ops)
+            if (o.op == name) ++n;
+        return n;
+    };
+    /* Fused: one q_split_rope per draft layer, no q-side `rope` (the key's stays), and the
+     * step issues the fused op once a layer with `rope_pos` omitted from the attention. */
+    {
+        RadBuilder b;
+        RadBuildCtx ctx = hy4_ctx(0, 1, 7);
+        REQUIRE_EQ(hyv4flash::declare(&b, mk.meta(), &ctx), RAD_OK);
+        const auto& df = hyv4flash::models[0]->df;
+        REQUIRE(df.served);
+        CHECK_EQ(count_ops(b, "q_split_rope"), 2);
+        for (const auto& d : df.lay) {
+            REQUIRE(d.op_qsplit != 0);
+            CHECK_EQ(d.op_qn, (rad_op)0);
+            CHECK_EQ(d.op_qr, (rad_op)0);
+            CHECK_EQ(d.op_q_rope, (rad_op)0);
+            const RecOp* o = b.op_of(d.op_qsplit);
+            REQUIRE(o);
+            CHECK_EQ(pint(o, "n_head"), 4);
+            CHECK_EQ(pint(o, "nope_dim"), 16);
+            CHECK_EQ(pint(o, "rotary_dim"), 16);
+        }
+        DraftHarness h(b, sparse_kv_handle(b), 1, 7);
+        hyv4flash::step(&h.ctx, &h.batch);
+        CHECK(h.ctx.step_fail.empty());
+        int n_qsplit = 0, n_attn = 0, n_attn_with_pos = 0;
+        for (const RecIssue& is : h.ctx.issues) {
+            const RecOp* o = b.op_of(is.op);
+            REQUIRE(o);
+            if (o->op == "q_split_rope") ++n_qsplit;
+            if (o->op == "mla_attn_sel_sink") {
+                ++n_attn;
+                if (is.opd.size() > 7) ++n_attn_with_pos;  /* 7 + optional rope_pos */
+            }
+        }
+        CHECK_EQ(n_qsplit, 2);
+        CHECK_EQ(n_attn, 2);
+        CHECK_EQ(n_attn_with_pos, 0);
+    }
+    /* Fallback: q_split_rope undeclared -> the two copies plus the q-side `rope` declare, and
+     * the attention keeps `rope_pos`. */
+    {
+        RadBuilder b;
+        b.undeclared.insert("q_split_rope");
+        RadBuildCtx ctx = hy4_ctx(0, 1, 7);
+        REQUIRE_EQ(hyv4flash::declare(&b, mk.meta(), &ctx), RAD_OK);
+        const auto& df = hyv4flash::models[0]->df;
+        REQUIRE(df.served);
+        CHECK_EQ(count_ops(b, "q_split_rope"), 0);
+        for (const auto& d : df.lay) {
+            CHECK_EQ(d.op_qsplit, (rad_op)0);
+            REQUIRE(d.op_qn != 0 && d.op_qr != 0 && d.op_q_rope != 0);
+        }
+        DraftHarness h(b, sparse_kv_handle(b), 1, 7);
+        hyv4flash::step(&h.ctx, &h.batch);
+        CHECK(h.ctx.step_fail.empty());
+        int n_attn_with_pos = 0;
+        for (const RecIssue& is : h.ctx.issues) {
+            const RecOp* o = b.op_of(is.op);
+            REQUIRE(o);
+            if (o->op == "mla_attn_sel_sink" && is.opd.size() > 7) ++n_attn_with_pos;
+        }
+        CHECK_EQ(n_attn_with_pos, 2);
+    }
+}
+
 RAD_TEST_MAIN()

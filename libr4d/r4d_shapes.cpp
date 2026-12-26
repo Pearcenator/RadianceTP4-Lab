@@ -256,6 +256,37 @@ extern "C" int r4d_shape_dfly_sel(const RadParam* p, int n_p, int operand, RadOp
     R4D_PICK(l);
 }
 
+extern "C" int r4d_shape_q_split_rope(const RadParam* p, int n_p, int operand, RadOpdDesc* out) {
+    const int64_t M = pi(p, n_p, "M"), H = pi(p, n_p, "n_head"), N = pi(p, n_p, "nope_dim"),
+                  RO = pi(p, n_p, "rotary_dim");
+    const char* mode = r4d_pgets(p, n_p, "mode");
+    const char* sec = r4d_pgets(p, n_p, "sections");
+    if (M <= 0 || H < 1 || N < 1 || RO < 2 || (RO & 1) || !mode ||
+        (std::strcmp(mode, "gptj") && std::strcmp(mode, "imrope_gptj")))
+        return RAD_E_UNSUPPORTED;
+    /* Sections, as the kernel parses them: 1..3 positive integers; imrope_gptj needs all three
+     * (its [3, M] position planes). */
+    int n_sec = 0;
+    for (const char* q = sec; q && *q;) {
+        char* e = nullptr;
+        const long long v = std::strtoll(q, &e, 10);
+        if (e == q || v <= 0 || ++n_sec > 3) return RAD_E_UNSUPPORTED;
+        q = e;
+    }
+    if (!std::strcmp(mode, "imrope_gptj") && n_sec != 3) return RAD_E_UNSUPPORTED;
+    long long wq = 0, wn = 0, wr = 0;
+    if (!r4d_mul_ok(H, N + RO, &wq) || !r4d_mul_ok(H, N, &wn) || !r4d_mul_ok(H, RO, &wr))
+        return RAD_E_UNSUPPORTED;
+    const bool multi = !std::strcmp(mode, "imrope_gptj");
+    const RadOpdDesc l[] = {
+        opd((uint32_t)RAD_BF16, M, wq),                              /* q [M, H*(N+RO)] */
+        multi ? opd_idx(3, M, M) : opd_idx(M, 0, M),                 /* pos [3, M] or [M] */
+        opd((uint32_t)RAD_BF16, M, wn),                              /* q_nope [M, H*N] */
+        opd((uint32_t)RAD_BF16, M, wr),                              /* q_rope [M, H*RO] */
+    };
+    R4D_PICK(l);
+}
+
 extern "C" int r4d_shape_engram_gate(const RadParam* p, int n_p, int operand, RadOpdDesc* out) {
     const int64_t M = pi(p, n_p, "M"), n = pi(p, n_p, "n"), hc = pi(p, n_p, "hc");
     long long hcn = 0;
