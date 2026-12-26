@@ -125,7 +125,14 @@ def blocks(lines):
             b[2].append(m.group(2))
             if m.group(1) == "cbranch":
                 b[2].append(i + 1)
-        elif op not in ("s_endpgm", "s_setpc_b64"):
+        elif op == "s_setpc_b64":
+            # LLVM AMDGPU long-branch trampoline: s_getpc_b64 + s_add ... (.LBBx-.Lpost_getpcY) + s_setpc_b64.
+            for ins in reversed(b[1]):
+                lm = re.search(r"\((\.LBB\d+_\d+)-\.Lpost_getpc", ins)
+                if lm:
+                    b[2].append(lm.group(1))
+                    break
+        elif op != "s_endpgm":
             b[2].append(i + 1)
     return out
 
@@ -172,6 +179,7 @@ def step(st, s, row):
         return k - ds, {x for x in lanes if x[0] not in dv}, acq, dc
     if ops and sregs(ops[0]) and not op.startswith(("s_cmp", "s_bitcmp", "s_wait", "s_cbranch")):
         d = set(sregs(ops[0]))
+        ds = set()  # scalar _co_ ops carry into scc, not a register
         srcs = ops[1:]
 
         def kn(t):
@@ -183,10 +191,34 @@ def step(st, s, row):
         elif op in ("s_add_nc_u64", "s_add_u32", "s_add_co_u32", "s_add_nc_u32", "s_add_co_ci_u32",
                     "s_addc_u32") and srcs:
             derived = sregs(srcs[0]) != [] and kn(srcs[0])
+        elif op in ("s_sub_b32", "s_sub_b64", "s_sub_nc_u32", "s_sub_co_u32", "s_sub_nc_u64") and len(srcs) >= 2:
+            # base - (immediate or known): stays a kernarg-segment address
+            derived = kn(srcs[0]) and (imm(srcs[1]) or kn(srcs[1]))
+        elif op in ("s_or_b32", "s_and_b32", "s_or_b64", "s_and_b64") and len(srcs) >= 2:
+            # e.g. `s_or_b32 s36, s0, 8` / `s_mov_b32 s37, s1`: the compiler builds a
+            # kernarg-segment field address by OR-ing the low word's offset bit. One side
+            # must be the known segment address and the other an immediate (or known):
+            # an arbitrary register on either side could point anywhere.
+            derived = (kn(srcs[0]) and (imm(srcs[1]) or kn(srcs[1]))) or \
+                      (kn(srcs[1]) and (imm(srcs[0]) or kn(srcs[0])))
         elif op in ("s_cselect_b32", "s_cselect_b64") and len(srcs) >= 2:
             derived = kn(srcs[0]) and kn(srcs[1])
-        return (k | d) if derived else (k - d), lanes, acq, dc
+        if derived:
+            return (k | d | ds), lanes, acq, dc
+        return (k - d - ds), lanes, acq, dc
     return k, lanes, acq, dc
+
+
+def kernarg_pair(meta):
+    """The entry SGPR pair holding kernarg_segment_ptr, from the kernel's .amdhsa_kernel
+    user-SGPR flags. Per AMDHSA ABI: private_segment_buffer takes 4 SGPRs (s[0:3]),
+    dispatch_ptr takes 2, queue_ptr takes 2, then kernarg_segment_ptr starts at the
+    next pair. None when absent/unparsed."""
+    if not meta.get("kernarg"):
+        return None
+    return (4 if meta.get("private") else 0) + 2 * sum(
+        1 for k in ("dispatch", "queue") if meta.get(k)
+    )
 
 
 def audit(row, lines):
@@ -196,7 +228,8 @@ def audit(row, lines):
     bs = blocks(lines)
     at = {b[0]: i for i, b in enumerate(bs) if b[0]}
     entry = [None] * len(bs)
-    entry[0] = (frozenset({0, 1}), frozenset(), False, True)
+    kp = row.get("kernarg_pair")
+    entry[0] = (frozenset({kp, kp + 1}) if kp is not None else frozenset({0, 1}), frozenset(), False, True)
     work = [0]
     while work:
         i = work.pop()
@@ -226,32 +259,60 @@ def audit_file(fn):
     """Every chained kernel of one unit's assembly, audited: a row per kernel."""
     cur = None
     rows = []
+    bodies = []
     body = []
+    metas = {}
+    meta_name = None
+    meta = {}
+    _usgpr = {"private_segment_buffer": "private", "dispatch_ptr": "dispatch",
+              "queue_ptr": "queue", "kernarg_segment_ptr": "kernarg",
+              "dispatch_id": "dispatch_id", "private_segment_size": "priv_size"}
     for line in open(fn, errors="replace"):
+        km = re.match(r"^\s*\.amdhsa_kernel\s+(\S+)", line)
+        if km:
+            meta_name = km.group(1)
+            meta = {}
+            continue
+        if line.strip().startswith(".end_amdhsa_kernel"):
+            if meta_name is not None:
+                metas[meta_name] = meta
+            meta_name = None
+            meta = {}
+            continue
+        if meta_name is not None:
+            mm = re.match(r"^\s*\.amdhsa_user_sgpr_(\w+)\s+(\d+)", line)
+            if mm and mm.group(1) in _usgpr:
+                meta[_usgpr[mm.group(1)]] = bool(int(mm.group(2)))
+            continue
         m = re.match(r"^(_Z\S+):\s*; @", line)
         if m:
             if cur is not None:
-                audit(cur, body)
+                bodies.append((cur, body))
             cur = None
             body = []
             # Only chained kernels are reported, so only their bodies are walked: the others are most
             # of every unit, and walking them took minutes.
             if "r4dchain" in m.group(1):
-                cur = {"name": m.group(1), "dc": 0, "dc_post": 0, "after": 0, "ex": []}
+                cur = {"name": m.group(1), "dc": 0, "dc_post": 0, "after": 0, "ex": [],
+                       "kernarg_pair": None}
                 rows.append(cur)
             continue
         if cur is None:
             continue
         s = line.strip()
         if s.startswith(".Lfunc_end"):
-            audit(cur, body)
+            bodies.append((cur, body))
             cur = None
+            body = []
             continue
         if s.startswith("s_dcache_inv"):
             cur["dc"] += 1
         body.append(s)
     if cur is not None:
-        audit(cur, body)
+        bodies.append((cur, body))
+    for row, b in bodies:
+        row["kernarg_pair"] = kernarg_pair(metas.get(row["name"], {}))
+        audit(row, b)
     return rows
 
 
