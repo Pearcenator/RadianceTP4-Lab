@@ -752,4 +752,83 @@ TEST(sdsa_row_shard_env_off) {
     CHECK_EQ((int)y->blk[0].op_gather_slots, 0);
 }
 
+/* step_history_pruned launch reduction: by default the pruned gate costs a bf16 gather_rows
+ * (sel_kw) plus a cast; RADIANCE_SDSA_PRUNE_FUSED_GATE folds the cast into dsa_index_store
+ * (as step() does) and gathers the S proposal rows out of w.gate in one f32 gather_rows,
+ * one launch fewer per layer, with no cast issued. Declare hashes change under the env, so
+ * it is opt-in; the default graph is untouched. */
+void run_pruned_history(Built& B, std::vector<std::string>* ops_out, rad_buf* score_gate_handle) {
+    auto his = kit(B.b, {}, std::vector<int>(4, 4), 2500);
+    his->b.draft_pass = -1;
+    his->b.n_draft_out = his->b.n_seq;
+    his->b.draft_out_ids = his->dout.data();
+    std::vector<std::vector<int32_t>> tables;
+    set_group_pitches(B, his.get(), tables);
+    RadCtx c;
+    c.b = &B.b;
+    c.batch = &his->b;
+    B.in.issue(&c, his->b.n_tok);
+    CHECK(B.blk[0].can_prune_history(&his->b));
+    B.blk[0].step_history_pruned(&c, &his->b);
+    B.blk[1].step_history_pruned(&c, &his->b);
+    CHECK(c.step_fail.empty());
+    CHECK_LINT(B.b, &c);
+    check_schemas(B.b, c);
+    if (ops_out) *ops_out = issued_ops(B.b, c);
+    if (score_gate_handle) {
+        *score_gate_handle = 0;
+        for (const auto& is : c.issues) {
+            const RecOp* o = B.b.op_of(is.op);
+            if (o && o->op == "dsa_token_score") { *score_gate_handle = is.opd[2].handle; break; }
+        }
+    }
+}
+
+TEST(sdsa_pruned_history_default_gate_pair) {
+    Sdsa::Config cfg{};
+    cfg.prune_history = true;
+    auto x = build(sdsa_geom(false), false, cfg);
+    REQUIRE(x);
+    Built& B = *x;
+    CHECK_EQ((int)B.blk[0].op_sel_gate, 0);
+    CHECK(!B.blk[0].prune_fused_gate);
+    CHECK(find_b(B.b, "blk.5.sdsa.gate_pruned") == nullptr);
+    std::vector<std::string> ops;
+    run_pruned_history(B, &ops, nullptr);
+    /* Indexed mode (live_cols > 2048): score/select run once per layer on S rows, and the
+     * gate still costs sel_kw gather + cast per layer. */
+    CHECK_EQ(count_issued(ops, "dsa_token_score"), 2);
+    CHECK_EQ(count_issued(ops, "cast"), 2);
+    CHECK_EQ(count_issued(ops, "gather_rows"), 6);  /* sel_in, sel_kw, sel_q per layer */
+}
+
+TEST(sdsa_pruned_history_fused_gate_env) {
+    setenv("RADIANCE_SDSA_PRUNE_FUSED_GATE", "1", 1);
+    Sdsa::Config cfg{};
+    cfg.prune_history = true;
+    auto x = build(sdsa_geom(false), false, cfg);
+    unsetenv("RADIANCE_SDSA_PRUNE_FUSED_GATE");
+    REQUIRE(x);
+    Built& B = *x;
+    CHECK(B.blk[0].prune_fused_gate && B.blk[0].op_sel_gate != 0);
+    const RecBuf* gp = find_b(B.b, "blk.5.sdsa.gate_pruned");
+    REQUIRE(gp);
+    CHECK_EQ(gp->d.dtype, (uint32_t)RAD_F32);
+    CHECK_EQ(gp->d.shape[0], 8);
+    CHECK_EQ(gp->d.shape[1], 4);
+    std::vector<std::string> ops;
+    rad_buf gate_handle = 0;
+    run_pruned_history(B, &ops, &gate_handle);
+    CHECK_EQ(count_issued(ops, "dsa_token_score"), 2);
+    CHECK_EQ(count_issued(ops, "cast"), 0);  /* fused into dsa_index_store */
+    CHECK_EQ(count_issued(ops, "gather_rows"), 6);  /* sel_in, sel_gate, sel_q per layer */
+    CHECK_EQ(gate_handle, B.blk[0].gate_pruned);
+    /* Opt-out keeps the default graph. */
+    setenv("RADIANCE_SDSA_PRUNE_FUSED_GATE", "0", 1);
+    auto y = build(sdsa_geom(false), false, cfg);
+    unsetenv("RADIANCE_SDSA_PRUNE_FUSED_GATE");
+    REQUIRE(y);
+    CHECK_EQ((int)y->blk[0].op_sel_gate, 0);
+}
+
 RAD_TEST_MAIN()
