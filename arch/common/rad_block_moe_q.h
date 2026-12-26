@@ -2172,12 +2172,14 @@ inline int MoeQ::declare(RadBuilder* b, Names& nm, const Geom& geom, int l,
     {
         const char* fw_env = std::getenv("RADIANCE_ML5_FUSED_W1");
         int fw_exp = 0;
-        /* RADIANCE_ML5_FUSED_W1=0 or false disables cleanly (any other value leaves it on). */
-        const bool fw_off = fw_env && (std::strcmp(fw_env, "0") == 0 ||
-                                       std::strcmp(fw_env, "false") == 0 ||
-                                       std::strcmp(fw_env, "False") == 0 ||
-                                       std::strcmp(fw_env, "FALSE") == 0);
-        const bool fw_on = !fw_off;
+        /* Opt-in via RADIANCE_ML5_FUSED_W1=1: live 4x R9700 A/B on NemoChonk-Flash-422B
+         * showed the KW=1 fused kernel wins c4 (+16-23%, 428-452 vs 368 tok/s) but
+         * regresses c1 verify (rows=4 across 36 trunk layers, 107 vs 144 tok/s, -25%).
+         * Keep default OFF so c1 stays fast; opt in for c4+ batch serving. */
+        const bool fw_on = fw_env && (std::strcmp(fw_env, "1") == 0 ||
+                                      std::strcmp(fw_env, "true") == 0 ||
+                                      std::strcmp(fw_env, "True") == 0 ||
+                                      std::strcmp(fw_env, "TRUE") == 0);
         const bool fw_ok = fw_on && !cohorts.empty() && ncls == 2 && !c.cyclic6 &&
                            prot.empty() && gu == 1 && !src.experts_gate_up_bias && !c.calib &&
                            !c.calib_exp_hook.fn && !down_codebook_fp8 && a8 && rot &&
@@ -3170,14 +3172,12 @@ inline void MoeQ::pass(RadCtx* c_, int64_t T, int64_t r0, int64_t rows, bool own
         rows * k < std::max<int64_t>(512, 4 * cohorts[0].len) &&
         !(2 * ct_wq[0] <= 1024 && g.n_embd >= 2048);
     const bool use_gu_fused = use_gu_gated || use_gu_relu2_fp8 || use_gu_swiglu_fp8;
-    /* ML5 fused IQR-V4 w1: rows in [2, 4] bounds every expert run to <= 4 while keeping
-     * c1 (rows == 1) on the higher-occupancy KW=4 unfused path (live R9700 A/B: unfused
-     * wins c1 by +30% at 143.9 vs 110.7 tok/s, while fused wins c4 by +16.5% at 428.2 vs
-     * 367.5 tok/s). Larger passes keep op[0] + gq_exp (egu + standalone quant). The fused
-     * launch carries a split-slot operand (RAD_NONE when no split) because moe_iqr_launch
-     * reads q/s one and two slots past it. */
+    /* ML5 fused IQR-V4 w1 (opt-in via RADIANCE_ML5_FUSED_W1=1): rows <= 4 bounds every
+     * expert run to <= 4; larger passes keep op[0] + gq_exp (egu + standalone quant). The
+     * fused launch carries a split-slot operand (RAD_NONE when no split) because
+     * moe_iqr_launch reads q/s one and two slots past it. */
     const bool use_gu_fused_iqr = ml5_fused_w1 && !use_gu_fused && !ct_posted && !split_on &&
-                                  !op_gu_bias && rows >= 2 && rows <= 4;
+                                  !op_gu_bias && rows <= 4;
     if (act_bf16())
         RAD_ISSUE_N(c_, op_gu, rows, brow_slice(w.h.x, r0, rows, g.n_embd),
                     RAD_WTAB(w_gu[0], ne), brows(w.sorted, rows * k), brows(w.eoff, ne + 1),
