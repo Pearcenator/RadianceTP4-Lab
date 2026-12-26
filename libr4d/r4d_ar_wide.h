@@ -66,7 +66,15 @@ __device__ __forceinline__ void r4d_ar_handshake_lds(const R4DArWidePeers<S, NPE
   if (tid < NPEERS) {
     const unsigned int* f = &my_flags[(size_t)b * WS + peers.rank[tid]];
     unsigned long long z = 0;
-    while ((int)(r4d_ar_load_sys_rlx(f) - val) < 0) {
+    for (;;) {
+      const unsigned int flag = r4d_ar_load_sys_rlx(f);
+      /* A peer at most one launch ahead (diff == 2 in the 2*seq flag space) is normal;
+       * > 2 means it has lapped this block's flag by a whole launch -- a lockstep
+       * desync, not lateness, and waiting would only wedge the job. The signed
+       * difference is wrap-safe: the flag advances monotonically, so a peer more
+       * than 2^31 steps away cannot occur in a healthy run. */
+      if ((int)(flag - val) > 2) __builtin_trap();
+      if ((int)(flag - val) >= 0) break;
       __builtin_amdgcn_s_sleep(2);
       if (++z > R4D_AR_SPIN_MAX) __builtin_trap();  // lockstep violation
     }
