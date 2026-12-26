@@ -3853,9 +3853,16 @@ void Checkpoint::detect_import() {
                 const std::string gs = qc(w + "group_size");
                 const long long gn = gs.empty() ? 0 : std::atoll(gs.c_str());
                 const std::string ao = qc(w + "actorder");
-                if (qc("format") != "pack-quantized")
+                /* A mixed-precision release (Hy4.1-flash-INT4) states 8-bit float activations beside
+                 * its int4 weights: the runtime's own quantiser writes those, and they do not
+                 * change what a stored code means. */
+                const std::string ia = "config_groups." + g + ".input_activations.";
+                const bool act_fp8 = qc("format") == "mixed-precision" &&
+                                     qc(ia + "num_bits") == "8" && qc(ia + "type") == "float" &&
+                                     qc(ia + "dynamic") == "1";
+                if (qc("format") != "pack-quantized" && qc("format") != "mixed-precision")
                     why = "its format is '" + qc("format") + "', and an int4 group is read only "
-                          "in a pack-quantized config";
+                          "in a pack-quantized or mixed-precision config";
                 else if (ao == "group" || ao == "dynamic")
                     why = "config group '" + g + "' has act-order '" + ao + "', which reorders "
                           "the columns' groups through weight_g_idx; the int4 GEMMs read groups "
@@ -3865,9 +3872,10 @@ void Checkpoint::detect_import() {
                          (qc(w + "symmetric") != "1" && qc(w + "symmetric") != "0") ||
                          qc(w + "strategy") != "group" || qc(w + "dynamic") != "0" || gn <= 0 ||
                          (!ao.empty() && ao != "static" && ao != "weight") ||
-                         any_under("config_groups." + g + ".input_activations."))
+                         (any_under(ia) && !act_fp8))
                     why = "config group '" + g + "' is not 4-bit int weights in groups, packed, "
-                          "with unquantised activations, which is the one this reads";
+                          "with unquantised activations (or dynamic 8-bit float ones in a "
+                          "mixed-precision config), which is the one this reads";
                 else if (group && gn != group)
                     why = "its config groups state different group sizes";
                 else
@@ -3878,7 +3886,9 @@ void Checkpoint::detect_import() {
                 why = "config group '" + g + "' is in the format '" + f + "'";
             }
         }
-        if (why.empty() && n_int4 && (n_nvfp4 || n_fp8))
+        /* Symmetric int4 beside float-quantized FP8 is one release's two forms: a weight with
+         * `_packed` codes is int4 (import_piece), any other reads by the FP8 path. */
+        if (why.empty() && n_int4 && (n_nvfp4 || (n_fp8 && (n_asym || qc("format") != "mixed-precision"))))
             why = "it mixes pack-quantized int4 groups with float ones";
         if (why.empty() && n_asym && n_asym != n_int4)
             why = "it mixes symmetric and asymmetric int4 groups";
@@ -4350,10 +4360,36 @@ int Checkpoint::import_piece(const std::string& name, const SrcTensor** codes,
 
     if (im == Import::CtInt4) {
         std::string base;
-        if (!weight_base(name, &base)) return RAD_E_NOTFOUND;
         const SrcTensor* pk = find(name + "_packed");
         if (!pk) return RAD_E_NOTFOUND;
         const SrcTensor* sc = find(name + "_scale");
+        /* Stacked experts, `X.experts.<proj>_packed` int32 [E, N, K/8] beside `_scale` float
+         * [E, N, K/group]: every expert is a symmetric matrix of the 2-D form below. The stack is
+         * registered whole and read one expert at a time (import_expert). */
+        if (pk->shape.size() == 3) {
+            const std::string what = "'" + pk->name + "'";
+            const int64_t X = pk->shape[0], N = pk->shape[1], K = pk->shape[2] * 8;
+            if (pk->rad_dtype != RAD_I32 || ct_asym_ || find(name + "_zero_point"))
+                return refuse(RAD_E_FORMAT, what + " is not a stack of symmetric int32 [E, N, K/8] "
+                                                   "codes");
+            if (X <= 0 || N <= 0 || K <= 0 || K % ct_group_)
+                return refuse(RAD_E_SHAPE, what + " has " + std::to_string(K) + " columns, not "
+                                           "whole groups of " + std::to_string(ct_group_));
+            if (!sc || sc->shape.size() != 3 || sc->shape[0] != X || sc->shape[1] != N ||
+                sc->shape[2] != K / ct_group_ || !is_float_dt(sc->rad_dtype))
+                return refuse(RAD_E_FORMAT, what + " has no float [" + std::to_string(X) + ", " +
+                                            std::to_string(N) + ", " +
+                                            std::to_string(K / ct_group_) + "] '" + name +
+                                            "_scale' beside it");
+            RAD_TRY(check_in_order_gidx(find(name + "_g_idx"), K, ct_group_, /*allow_i64=*/true));
+            SrcTensor c = *pk;
+            c.rad_dtype = RAD_I4;
+            c.shape = { X, N, K };
+            c.ct_group = ct_group_;
+            c.ct_zero = nullptr;
+            return commit(push_view(std::move(c)), sc);
+        }
+        if (!weight_base(name, &base)) return RAD_E_NOTFOUND;
         const SrcTensor* zp = find(name + "_zero_point");
         const std::string what = "'" + pk->name + "'";
         if (pk->rad_dtype != RAD_I32 || pk->shape.size() != 2)
@@ -4516,6 +4552,21 @@ int Checkpoint::import_expert(const std::string& name, int index, const SrcTenso
         return rc;
     };
     if (level) *level = nullptr;
+    if (imports_at(name) == Import::CtInt4) {
+        const SrcTensor *C = nullptr, *S = nullptr;
+        std::string w;
+        const int rc = import_piece(name, &C, &S, &w);
+        if (rc != RAD_OK) return refuse(rc, w);
+        if (C->shape.size() != 3) return RAD_E_NOTFOUND;
+        const SrcTensor* ce = slice(*C, index, name.c_str());
+        const SrcTensor* se = slice(*S, index, name.c_str());
+        if (!ce || !se)
+            return refuse(RAD_E_SHAPE, "expert " + std::to_string(index) + " of '" + name +
+                                       "' cannot be sliced");
+        *codes = ce;
+        *scale = se;
+        return RAD_OK;
+    }
     if (imports_at(name) != Import::PerTensor) return RAD_E_NOTFOUND;
     const auto form = per_tensor_form_.find(name);
     if (form == per_tensor_form_.end()) return RAD_E_NOTFOUND;
@@ -5341,6 +5392,7 @@ const SrcTensor* Checkpoint::slice(const SrcTensor& st, int index, const char* d
     v.bytes     = st.bytes / n;
     v.data      = (const uint8_t*)st.data + (size_t)index * (size_t)v.bytes;
     v.convrot_group = st.convrot_group;
+    v.ct_group  = st.ct_group;   /* one expert of a stacked CT-INT4 tensor is a CT-INT4 matrix */
     if (!st.loras.empty()) {
         v.loras = st.loras;
         const int64_t stride =
@@ -6035,7 +6087,9 @@ int ckpt_resolve(Checkpoint& ck, const Program& prog, const std::string& name, b
             const SrcTensor *ic = nullptr, *is = nullptr;
             std::string iw;
             const int ir = ck.import_piece(s1.name, &ic, &is, &iw);
-            if (ir == RAD_OK && ck.imports_at(s1.name) == Checkpoint::Import::PerTensor) {
+            const bool ct_stack = ir == RAD_OK && ic->ct_group && ic->shape.size() == 3;
+            if (ir == RAD_OK &&
+                (ct_stack || ck.imports_at(s1.name) == Checkpoint::Import::PerTensor)) {
                 /* A stack of experts is read one expert at a time: the map names the index. */
                 if (s1.index < 0)
                     return refuse(RAD_E_SHAPE, "it is the stacked experts '" + std::string(s1.name) +
@@ -6134,7 +6188,7 @@ int ckpt_resolve(Checkpoint& ck, const Program& prog, const std::string& name, b
         }
         out->pieces.push_back(st);
         out->scales.push_back(sc);
-        if (per_tensor) out->levels.push_back(lv);
+        if (per_tensor && !st->ct_group) out->levels.push_back(lv);
         if (alternatives) break;
     }
     if (out->pieces.empty()) {
@@ -6973,8 +7027,11 @@ int ckpt_import_form(CkptWeight* w, const ImportForm& f, std::string* why) {
             return refuse(RAD_E_INVAL, "'" + w->name + "' is an integer grid (" + en + "); the "
                                        "import rule's block= re-grids an FP8 scale, not a group");
         int sgn = 0;
-        const bool unsign = asym || f.codes != RAD_DT_INVALID;
-        if (f.codes != RAD_DT_INVALID &&
+        /* Only the symmetric CT-INT4 reader widens codes to bytes under the original scales.
+         * GPTQ's column reader still emits packed words. */
+        const bool widen = p0.ct_group && !asym && f.codes == RAD_I8;
+        const bool unsign = !widen && (asym || f.codes != RAD_DT_INVALID);
+        if (f.codes != RAD_DT_INVALID && !widen &&
             (rad_dtype_packed_int(f.codes, &sgn) != bits || sgn) && !(bits == 8 && f.codes == RAD_U8))
             return refuse(RAD_E_INVAL, std::string("the import rule's codes=") +
                                        rad_dtype_name(f.codes) + " is not the unsigned " +
@@ -6995,7 +7052,8 @@ int ckpt_import_form(CkptWeight* w, const ImportForm& f, std::string* why) {
                                        " does not hold the " + std::to_string(bits) +
                                        "-bit zero points of '" + w->name + "'");
         const int64_t gs = sp->block[1];
-        const uint32_t cdt = unsign ? (uint32_t)(bits == 4 ? RAD_U4 : RAD_U8) : w->enc.plane[0].dtype;
+        const uint32_t cdt = widen ? (uint32_t)RAD_I8
+                           : unsign ? (uint32_t)(bits == 4 ? RAD_U4 : RAD_U8) : w->enc.plane[0].dtype;
         rad_enc_add_plane(&e, "codes", cdt, 1, 1);
         rad_enc_add_plane(&e, "scale", sdt, 1, gs);
         if (unsign) rad_enc_add_plane(&e, "zero", zdt, 1, gs);
@@ -8239,7 +8297,14 @@ int ckpt_plane_rows(const CkptWeight& w, int k, int64_t r0, int64_t nr, void* ds
                 const int64_t n = r - base;
                 if (role == "codes" && c.ct_group) {
                     const uint8_t* q = (const uint8_t*)c.data + n * (K / 2);
-                    for (int64_t i = 0; i < K / 2; ++i) *o++ = q[i] ^ flip;
+                    if (w.enc.plane[0].dtype == RAD_I8) {   /* import codes=i8 */
+                        for (int64_t i = 0; i < K / 2; ++i) {
+                            *o++ = (uint8_t)(int8_t)((int)(q[i] & 0xFu) - 8);
+                            *o++ = (uint8_t)(int8_t)((int)(q[i] >> 4) - 8);
+                        }
+                    } else {
+                        for (int64_t i = 0; i < K / 2; ++i) *o++ = q[i] ^ flip;
+                    }
                 } else if (role == "codes") {
                     const uint8_t* q = (const uint8_t*)c.data;
                     for (int64_t wi = 0; wi < K * c.gptq_bits / 32; ++wi) {
