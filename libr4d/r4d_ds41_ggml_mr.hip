@@ -92,6 +92,7 @@ struct GgMrArgs {
     int NS;                              /* stages a row (the last may be partial) */
     int SS;                              /* stages a slab */
     int x_al;
+    int gx;  /* pre-flatten gridDim.x */
 };
 
 /* ------------------------------------------------------------------ weight words
@@ -218,8 +219,9 @@ __global__ __launch_bounds__(kMrThreads) void gg_mr_kernel(GgMrArgs A) {
     float* const xs = mr_xs;
     const int lane = (int)threadIdx.x & 31, wave = (int)threadIdx.x >> 5, nw = (int)blockDim.x >> 5;
     const int g = lane / LPR, i = lane - g * LPR;
-    const int nl = ((int)blockIdx.x * nw + wave) * (H * R) + g * R;   /* this lane's first weight row */
-    const int m0 = (int)blockIdx.y * MT, mc = min(MT, A.M - m0);
+    const int lin = __builtin_amdgcn_readfirstlane((int)blockIdx.x);
+    const int nl = ((lin % A.gx) * nw + wave) * (H * R) + g * R;   /* this lane's first weight row */
+    const int m0 = (lin / A.gx) * MT, mc = min(MT, A.M - m0);
     const uint8_t* wr[R];
 #pragma unroll
     for (int r = 0; r < R; ++r) wr[r] = A.w + (long long)min(nl + r, A.N - 1) * A.w_ld;
@@ -344,7 +346,8 @@ __global__ __launch_bounds__(kMrThreads) void gg_mr_kernel(GgMrArgs A) {
 }
 
 template <int T, typename OT, class CH = R4dUnchained>
-int mr_launch_t(RadStream s, int H, int R, int MT, const GgMrArgs& A, dim3 grid, unsigned thr, unsigned lds) {
+int mr_launch_t(RadStream s, int H, int R, int MT, GgMrArgs A, dim3 grid, unsigned thr, unsigned lds) {
+    A.gx = (int)grid.x; grid = dim3(grid.x * grid.y);
 #define MR_CASE(h, r, mt)                                                                                  \
     if (H == h && R == r && MT == mt) return R4D_EMIT(s, (gg_mr_kernel<T, h, r, mt, OT, CH>), grid, dim3(thr), lds, A);
     MR_FORMS(MR_CASE)
@@ -353,7 +356,7 @@ int mr_launch_t(RadStream s, int H, int R, int MT, const GgMrArgs& A, dim3 grid,
 }
 
 /* `chain`: the chained forms (r4d_chain.h). */
-int mr_launch(RadStream s, int ty, bool f32out, int H, int R, int MT, const GgMrArgs& A, dim3 grid, unsigned thr,
+int mr_launch(RadStream s, int ty, bool f32out, int H, int R, int MT, GgMrArgs A, dim3 grid, unsigned thr,
               unsigned lds, bool chain = false) {
 #define MR_T(T, OT) (chain ? mr_launch_t<T, OT, r4dchain>(s, H, R, MT, A, grid, thr, lds)                            : mr_launch_t<T, OT>(s, H, R, MT, A, grid, thr, lds))
     if (f32out) return ty == GG_Q6_K ? MR_T(GG_Q6_K, float) : R4D_GG_MR_DECLINE;

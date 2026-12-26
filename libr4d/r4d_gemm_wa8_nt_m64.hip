@@ -59,15 +59,17 @@ __device__ __forceinline__ void r4d_gemm_wa8_nt_m64_body(
     const signed char* __restrict__ A, const float* __restrict__ Ascale,
     const unsigned* __restrict__ Wq, const void* __restrict__ Ws,
     const float* __restrict__ Asum, __hip_bfloat16* __restrict__ C,
-    int M, int K, int N, int WV, int SK) {
+    int M, int K, int N, int WV, int SK, int gx) {
   constexpr int GRP = Bits == 4 ? R4D_GEMM_W4A8_GROUP : R4D_GEMM_W8A8_GROUP;
   constexpr int KPB = Bits == 4 ? 64 : R4D_GEMM_W8A8_KPB;
   extern __shared__ float red[];
   const int tid = threadIdx.x, wave = tid / WAVE32, lane = tid % WAVE32;
   const int col_local = wave / SK, ksplit = wave % SK;
-  const int nt0 = (blockIdx.x * WV + col_local) * NPW;
+  const int lin = __builtin_amdgcn_readfirstlane((int)blockIdx.x);
+  const int bx = lin % gx, by = lin / gx;
+  const int nt0 = (bx * WV + col_local) * NPW;
   const int n0 = nt0 * 16;
-  const int mt0 = blockIdx.y * MT;
+  const int mt0 = by * MT;
   const int Ks = K / SK;
   const int groups = Ks / GRP;
   const int kbase = ksplit * Ks;
@@ -258,7 +260,7 @@ __device__ __forceinline__ void r4d_gemm_wa8_nt_m64_body(
       float v = 0.f;
       for (int s = 0; s < SK; s++) v += red[(col * SK + s) * 256 + off];
       const int l = off & 31;
-      const int n = (blockIdx.x * ncols + col) * 16 + (l & 15);
+      const int n = (bx * ncols + col) * 16 + (l & 15);
       const int m = (mt0 + i) * 16 + 8 * (l >> 4) + (off >> 5);
       if (n < N && m < M) {
         if constexpr (Bits == 4)
@@ -275,8 +277,8 @@ __global__ __launch_bounds__(R4D_W4A8_BOUNDS(NPW)) void r4d_gemm_w4a8_nt_m64_ker
     const signed char* __restrict__ A, const float* __restrict__ Ascale,
     const unsigned* __restrict__ Wq, const unsigned* __restrict__ Ws,
     const float* __restrict__ Asum, __hip_bfloat16* __restrict__ C,
-    int M, int K, int N, int WV, int SK) {
-  r4d_gemm_wa8_nt_m64_body<4, MT, NPW, NT, ASYM>(A, Ascale, Wq, Ws, Asum, C, M, K, N, WV, SK);
+    int M, int K, int N, int WV, int SK, int gx) {
+  r4d_gemm_wa8_nt_m64_body<4, MT, NPW, NT, ASYM>(A, Ascale, Wq, Ws, Asum, C, M, K, N, WV, SK, gx);
 }
 
 template <int MT, int NPW, bool NT, bool ASYM>
@@ -284,9 +286,9 @@ __global__ __launch_bounds__(R4D_W4A8_BOUNDS(NPW)) void r4dchain_gemm_w4a8_nt_m6
     const signed char* __restrict__ A, const float* __restrict__ Ascale,
     const unsigned* __restrict__ Wq, const unsigned* __restrict__ Ws,
     const float* __restrict__ Asum, __hip_bfloat16* __restrict__ C,
-    int M, int K, int N, int WV, int SK) {
+    int M, int K, int N, int WV, int SK, int gx) {
   r4d_chain_wait_vec();
-  r4d_gemm_wa8_nt_m64_body<4, MT, NPW, NT, ASYM>(A, Ascale, Wq, Ws, Asum, C, M, K, N, WV, SK);
+  r4d_gemm_wa8_nt_m64_body<4, MT, NPW, NT, ASYM>(A, Ascale, Wq, Ws, Asum, C, M, K, N, WV, SK, gx);
   r4d_chain_done();
 }
 
@@ -294,17 +296,17 @@ template <int MT, int NPW, bool NT>
 __global__ __launch_bounds__(R4D_W8A8_BOUNDS(MT, NPW)) void r4d_gemm_w8a8_nt_m64_kernel(
     const signed char* __restrict__ A, const float* __restrict__ Ascale,
     const unsigned* __restrict__ Wq, const unsigned short* __restrict__ Ws,
-    __hip_bfloat16* __restrict__ C, int M, int K, int N, int WV, int SK) {
-  r4d_gemm_wa8_nt_m64_body<8, MT, NPW, NT, false>(A, Ascale, Wq, Ws, nullptr, C, M, K, N, WV, SK);
+    __hip_bfloat16* __restrict__ C, int M, int K, int N, int WV, int SK, int gx) {
+  r4d_gemm_wa8_nt_m64_body<8, MT, NPW, NT, false>(A, Ascale, Wq, Ws, nullptr, C, M, K, N, WV, SK, gx);
 }
 
 template <int MT, int NPW, bool NT>
 __global__ __launch_bounds__(R4D_W8A8_BOUNDS(MT, NPW)) void r4dchain_gemm_w8a8_nt_m64(
     const signed char* __restrict__ A, const float* __restrict__ Ascale,
     const unsigned* __restrict__ Wq, const unsigned short* __restrict__ Ws,
-    __hip_bfloat16* __restrict__ C, int M, int K, int N, int WV, int SK) {
+    __hip_bfloat16* __restrict__ C, int M, int K, int N, int WV, int SK, int gx) {
   r4d_chain_wait_vec();
-  r4d_gemm_wa8_nt_m64_body<8, MT, NPW, NT, false>(A, Ascale, Wq, Ws, nullptr, C, M, K, N, WV, SK);
+  r4d_gemm_wa8_nt_m64_body<8, MT, NPW, NT, false>(A, Ascale, Wq, Ws, nullptr, C, M, K, N, WV, SK, gx);
   r4d_chain_done();
 }
 
@@ -323,7 +325,8 @@ void r4d_gemm_w4a8_impl(long a, long ascale, long wq, long ws, long asum, long c
     throw std::runtime_error("r4d gemm_w4a8_nt_m64: NPW must be 1, 2, 4 or 8");
   const int ntiles = N / 16, mtiles = (M + 15) / 16;
   const int ncols = WV * NPW;
-  dim3 grid((ntiles + ncols - 1) / ncols, (mtiles + MB - 1) / MB), block(WV * SK * WAVE32);
+  const int gridx = (ntiles + ncols - 1) / ncols, gridy = (mtiles + MB - 1) / MB;
+  dim3 grid(gridx * gridy), block(WV * SK * WAVE32);
   size_t smem = (size_t)ncols * SK * 256 * sizeof(float);
   if (smem > 64 * 1024) throw std::runtime_error("r4d gemm_w4a8_nt_m64: WV*NPW*SK too large");
   auto Ap = (const signed char*)a;
@@ -335,9 +338,9 @@ void r4d_gemm_w4a8_impl(long a, long ascale, long wq, long ws, long asum, long c
   hipStream_t st = (hipStream_t)stream;
 #define LAUNCH(MT, NP, TT, AS) do { if (chain) \
     hipLaunchKernelGGL((r4dchain_gemm_w4a8_nt_m64<MT, NP, TT, AS>), \
-    grid, block, smem, st, Ap, Sp, Wp, Zp, Up, Cp, M, K, N, WV, SK); else \
+    grid, block, smem, st, Ap, Sp, Wp, Zp, Up, Cp, M, K, N, WV, SK, gridx); else \
     hipLaunchKernelGGL((r4d_gemm_w4a8_nt_m64_kernel<MT, NP, TT, AS>), \
-    grid, block, smem, st, Ap, Sp, Wp, Zp, Up, Cp, M, K, N, WV, SK); } while (0)
+    grid, block, smem, st, Ap, Sp, Wp, Zp, Up, Cp, M, K, N, WV, SK, gridx); } while (0)
 #define LAUNCH_MB(NP, TT, AS) switch (MB) { \
     case 1: LAUNCH(1, NP, TT, AS); break; \
     case 2: LAUNCH(2, NP, TT, AS); break; \
@@ -374,7 +377,8 @@ void gemm_w8a8_m64_impl(long a, long ascale, long wq, long ws, long c, int M, in
     throw std::runtime_error("r4d gemm_w8a8_nt_m64: NPW must be 1, 2, 4 or 8");
   const int ntiles = N / 16, mtiles = (M + 15) / 16;
   const int ncols = WV * NPW;
-  dim3 grid((ntiles + ncols - 1) / ncols, (mtiles + MB - 1) / MB), block(WV * SK * WAVE32);
+  const int gridx = (ntiles + ncols - 1) / ncols, gridy = (mtiles + MB - 1) / MB;
+  dim3 grid(gridx * gridy), block(WV * SK * WAVE32);
   size_t smem = (size_t)ncols * SK * 256 * sizeof(float);
   if (smem > 64 * 1024) throw std::runtime_error("r4d gemm_w8a8_nt_m64: WV*NPW*SK too large");
   auto Ap = (const signed char*)a;
@@ -385,7 +389,7 @@ void gemm_w8a8_m64_impl(long a, long ascale, long wq, long ws, long c, int M, in
   hipStream_t st = (hipStream_t)stream;
 #define LAUNCH8(MT, NP, TT) hipLaunchKernelGGL((chain ? r4dchain_gemm_w8a8_nt_m64<MT, NP, TT> \
                                                       : r4d_gemm_w8a8_nt_m64_kernel<MT, NP, TT>), \
-    grid, block, smem, st, Ap, Sp, Wp, Zp, Cp, M, K, N, WV, SK)
+    grid, block, smem, st, Ap, Sp, Wp, Zp, Cp, M, K, N, WV, SK, gridx)
 #define LAUNCH8_MB4(NP, TT) switch (MB) { \
     case 1: LAUNCH8(1, NP, TT); break; \
     case 2: LAUNCH8(2, NP, TT); break; \

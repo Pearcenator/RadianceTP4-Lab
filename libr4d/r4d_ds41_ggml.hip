@@ -2478,6 +2478,7 @@ struct GgTiledArgs {
     const int32_t* off;
     int M, N, K;                         /* MoE: M is T, the output rows */
     int n_expert, top_k, a_sorted, AR, x_al, tab_bytes;
+    int gx;  /* pre-flatten gridDim.x: blockIdx.x is linear (by*gx+bx) */
 };
 
 /* BM activation rows x 128 weight rows a block. BM 128: 8 x 8 outputs a thread; BM 32: 4 x 4. Each
@@ -2504,7 +2505,8 @@ __global__ __launch_bounds__(kGgThreads) void gg_tiled_kernel(GgTiledArgs A) {
          * a time. */
         if (wave == 0) {
             if (lane == 0) s_e = -1;
-            const uint32_t slot = blockIdx.x;
+            const uint32_t lin = __builtin_amdgcn_readfirstlane((int)blockIdx.x);
+            const uint32_t slot = lin % (uint32_t)A.gx;
             uint32_t base = 0;
             for (int e0 = 0; e0 < A.n_expert; e0 += 32) {
                 const int ee = e0 + lane;
@@ -2530,7 +2532,7 @@ __global__ __launch_bounds__(kGgThreads) void gg_tiled_kernel(GgTiledArgs A) {
         r0 = s_r0;
         r1 = s_r1;
     } else {
-        r0 = (int)blockIdx.x * BM;
+        r0 = (int)(__builtin_amdgcn_readfirstlane((int)blockIdx.x) % (uint32_t)A.gx) * BM;
         r1 = min(r0 + BM, A.M);
     }
     if (tid < BM) {
@@ -2544,7 +2546,7 @@ __global__ __launch_bounds__(kGgThreads) void gg_tiled_kernel(GgTiledArgs A) {
     }
     __syncthreads();
 
-    const int n0 = (int)blockIdx.y * kTN;
+    const int n0 = (int)(__builtin_amdgcn_readfirstlane((int)blockIdx.x) / (uint32_t)A.gx) * kTN;
     const uint8_t* wb = A.w;
     if constexpr (MOE) wb = A.wtab ? A.wtab[e] : A.w + (long long)e * A.w_es;
     const int S = A.K / Q::QK * Q::UPB;
@@ -3129,7 +3131,8 @@ __global__ __launch_bounds__(256) void gg_wm_kernel(GgTiledArgs A) {
          * experts' weights stream better spread across the dispatch.) */
         if (wave == 0) {
             if (lane == 0) s_e = -1;
-            const uint32_t slot = blockIdx.x;
+            const uint32_t lin = __builtin_amdgcn_readfirstlane((int)blockIdx.x);
+            const uint32_t slot = lin % (uint32_t)A.gx;
             uint32_t base = 0;
             for (int e0 = 0; e0 < A.n_expert; e0 += 32) {
                 const int ee = e0 + lane;
@@ -3155,7 +3158,7 @@ __global__ __launch_bounds__(256) void gg_wm_kernel(GgTiledArgs A) {
         r0 = s_r0;
         r1 = s_r1;
     } else {
-        r0 = (int)blockIdx.x * BM;
+        r0 = (int)(__builtin_amdgcn_readfirstlane((int)blockIdx.x) % (uint32_t)A.gx) * BM;
         r1 = min(r0 + BM, A.M);
     }
     if (tid == 0) {
@@ -3178,7 +3181,7 @@ __global__ __launch_bounds__(256) void gg_wm_kernel(GgTiledArgs A) {
     }
     __syncthreads();
     const int nmt = __builtin_amdgcn_readfirstlane(s_nmt);   /* 16-row tiles up to the last live row */
-    const int n0 = (int)blockIdx.y * kWmBN;
+    const int n0 = (int)(__builtin_amdgcn_readfirstlane((int)blockIdx.x) / (uint32_t)A.gx) * kWmBN;
     if (nmt == 0) {
         for (int i = tid; i < (r1 - r0) * kWmBN; i += 256) {
             const int n = n0 + (i & (kWmBN - 1));
@@ -3592,8 +3595,9 @@ int gg_launch_gemv_t(RadStream s, int rpw, bool moe, bool f32out, const GgGemvAr
 }
 
 template <int T>
-int gg_launch_tiled_t(RadStream s, int bm, bool moe, bool f32out, const GgTiledArgs& A, dim3 grid,
+int gg_launch_tiled_t(RadStream s, int bm, bool moe, bool f32out, GgTiledArgs A, dim3 grid,
                       unsigned lds) {
+    A.gx = (int)grid.x; grid = dim3(grid.x * grid.y);
     if (bm == 32) {
         if (moe) return R4D_EMIT(s, (gg_tiled_kernel<T, 32, true, uint16_t>), grid, dim3(kGgThreads), lds, A);
         if (f32out) return R4D_EMIT(s, (gg_tiled_kernel<T, 32, false, float>), grid, dim3(kGgThreads), lds, A);
@@ -3742,7 +3746,8 @@ int gg_wm_mt(int ty, bool moe, long long M, long long L, long long N, long long 
     return 5 * waves(64) < 4 * waves(48) ? 4 : 3;
 }
 template <int T, int MT = T == GG_IQ1_S ? 4 : 3>
-int gg_launch_wm_t(bool moe, bool f32out, RadStream s, const GgTiledArgs& A, dim3 grid) {
+int gg_launch_wm_t(bool moe, bool f32out, RadStream s, GgTiledArgs A, dim3 grid) {
+    A.gx = (int)grid.x; grid = dim3(grid.x * grid.y);
     const unsigned lds = gg_wm_lds<T>(16 * MT);
     if (moe) return R4D_EMIT(s, (gg_wm_kernel<T, MT, true, uint16_t>), grid, dim3(256), lds, A);
     if (f32out) return R4D_EMIT(s, (gg_wm_kernel<T, MT, false, float>), grid, dim3(256), lds, A);
