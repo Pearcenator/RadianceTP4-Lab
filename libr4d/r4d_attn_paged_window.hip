@@ -315,7 +315,11 @@ __device__ void find_tile(const int* cu, int n_seq, int tile, int* s_scan, int* 
  * since its blocks return early. */
 template <int HD, int GQA, int KV8, bool TREE = false>
 __device__ __forceinline__ void attn_body(AttnArgs A) {
-    constexpr int R = RowsG<HD, GQA>::R, BK = Geo<HD>::BK, RW = R / kWaves, BQ = R / GQA;
+    /* KV8=0 at HD 256/512: Geo's BK fills the whole 32 KiB LDS budget (BK * 2 * HD * 2
+     * bytes), leaving no room for s_scan/s_res (40 B) or s_tpar (256 B, TREE). Halve the
+     * tile there -- 16 keys at HD 256, 8 at HD 512 -- so the smalls fit under 32 KiB. */
+    constexpr int BK = KV8 == 0 ? (HD == 512 ? 8 : HD == 256 ? 16 : Geo<HD>::BK) : Geo<HD>::BK;
+    constexpr int R = RowsG<HD, GQA>::R, RW = R / kWaves, BQ = R / GQA;
     constexpr int EL = HD < 128 ? 2 : 4;             /* elements per chunk per lane (2 at HD 64, 4 at >=128) */
     constexpr int NC = HD / (32 * EL);               /* chunks a lane holds of a row */
     constexpr int ESZ = KV8 ? 1 : 2;
@@ -326,11 +330,11 @@ __device__ __forceinline__ void attn_body(AttnArgs A) {
      * round is short, and a block's loads are found by division. */
     constexpr int NPT = (TILE_U4 + kThreads - 1) / kThreads;
     constexpr int BLK_U4 = 16 * KEY_BYTES / 16;      /* one paged block of one kv head */
-    constexpr int NB = BK / 16;                      /* paged blocks a key tile spans */
+    constexpr int NB = BK >= 16 ? BK / 16 : 1;       /* paged blocks a key tile spans */
     static_assert(R % kWaves == 0 && R % GQA == 0, "rows must split over waves and heads");
     static_assert(TAIL != 0 || (TILE_U4 % kThreads == 0 && BLK_U4 % kThreads == 0),
                   "tile must split over threads");
-    static_assert(BK == 32 || BK == 16, "the reduce-scatter is written for 16 or 32 keys");
+    static_assert(BK == 32 || BK == 16 || BK == 8, "the reduce-scatter is written for 8, 16 or 32 keys");
 
     __shared__ uint4 s_kv[NPT * kThreads];
     __shared__ int s_scan[kWaves];
@@ -519,6 +523,15 @@ __device__ __forceinline__ void attn_body(AttnArgs A) {
             }
             if constexpr (BK == 32) {
                 reduce_scatter<16, BK>(sc, lane);
+            } else if constexpr (BK == 8) {
+                /* Fold the 32 lanes into 8 key groups first (16 then 8), then the
+                 * butterfly over the 8 lanes that hold a key; lanes >= 8 get no score. */
+#pragma unroll
+                for (int j = 0; j < BK; ++j) {
+                    sc[j] += shfl_xor(sc[j], 16);
+                    sc[j] += shfl_xor(sc[j], 8);
+                }
+                reduce_scatter<4, BK>(sc, lane);
             } else {
 #pragma unroll
                 for (int j = 0; j < BK; ++j) sc[j] += shfl_xor(sc[j], 16);
@@ -533,7 +546,7 @@ __device__ __forceinline__ void attn_body(AttnArgs A) {
                 vis = vis && (wpq - kk < window);
             else if (window > 0)
                 vis = vis && (wpq - kk < window) && (causal || A.ahead || kk - wpq < window);
-            const float sv = vis ? sc[0] : -__builtin_inff();
+            const float sv = (BK != 8 || lane < 8) && vis ? sc[0] : -__builtin_inff();
             const float mn = __builtin_fmaxf(m[i], wave_max(sv));
             if (mn == -__builtin_inff()) return;     /* nothing visible yet: uniform */
             const float corr = ex2(m[i] - mn);
