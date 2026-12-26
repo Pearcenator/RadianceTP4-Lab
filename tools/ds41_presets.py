@@ -63,7 +63,7 @@ SLACK_GIB = 1.25
 CELLS = [
     # tp, RAM, ctx,    seqs, chunk, interval
     # --- TP4 (4 x 32 GiB R9700) ---
-    (4, 256, 262144, 16, 8192, 65536),
+    (4, 256, 524288, 16, 8192, 65536),
     (4, 192, 262144,  8, 8192, 65536),
     (4, 128, 131072,  6, 4096, 65536),
     (4,  96,  65536,  4, 4096, 65536),
@@ -296,6 +296,7 @@ def cell_yaml(p):
         "    draft-coupling: on",
         "    draft-verify: traversal",
         '    draft-hybrid: "off"',
+        *(['    draft-suffix: "on"'] if p["cell"] == (4, 256) else []),
         "    draft-confidence: /models/dspark-conf.bin",
         *(["    draft-max-lanes: %d" % draft_max_lanes] if p["seqs"] > draft_max_lanes else []),
         "    temp: 1.0",

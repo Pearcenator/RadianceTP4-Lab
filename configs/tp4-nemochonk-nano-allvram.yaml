@@ -19,7 +19,7 @@ models:
     embedding-placement: vram
     vision-tower-placement: ram
     kv-cache-dtype: fp8
-    max-model-len: 131072
+    max-model-len: 524288
     max-num-seqs: 16
     max-num-batched-tokens: 8192
     prefill-span: 4
