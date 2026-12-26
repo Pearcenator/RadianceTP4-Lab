@@ -6738,6 +6738,77 @@ TEST(a_conversation_restored_from_host_is_byte_identical_in_new_blocks) {
     run_transfer({ 1, /*fragment=*/false });
     run_transfer({ 1, /*fragment=*/true });
 }
+
+/* One paged group only: a staging entry is that group's layers end to end, so TierExec
+ * fuses all layers into one flattened-index gather/scatter launch per staging batch
+ * instead of one per layer. The round trip below (max_batch 3 over twenty entries, so
+ * seven staging batches) must stay byte-identical in new blocks, layer for layer. */
+TEST(a_single_group_fuses_every_layer_into_one_launch_per_batch) {
+    if (!device_is_host())
+        SKIP("the tier transfer needs the host backend (%s here)", device_backend_name());
+    Registry reg;
+    REQUIRE_EQ(reg.load_plugin(rows_plugin(), 0), RAD_OK);
+    CHECK_OK(reg.check_complete());
+    Fixture f;
+    f.cfg.checkpoint_slots = 0;
+    REQUIRE_EQ(f.build_groups(hybrid_groups(false)), RAD_OK);   /* G_FULL only, 2 layers */
+    const std::vector<int32_t>& cg = f.pc.entry_groups();
+    REQUIRE_EQ(cg.size(), 1u);
+    const KVGroupPlan* p = f.kv.plan(cg[0]);
+    REQUIRE(p->n_layers == 2);
+    const int64_t slot = p->bytes_per_block;
+    IdleTiers t;
+    init_tiers(t, 40 * slot, slot);
+    f.pc.set_tiers(&t);
+    RadStream compute;
+    REQUIRE_EQ(rad_stream_create(&compute, 0), RAD_OK);
+    TierExec x;
+    REQUIRE_EQ(x.configure(&reg, &f.kv, &t, cg, /*max_batch=*/3, /*max_copy=*/64,
+                           /*max_chain=*/64, /*leader=*/true, /*device=*/0,
+                           /*slot_off=*/0, /*shared=*/nullptr), RAD_OK);
+    REQUIRE_EQ(x.entry_bytes(), slot);
+    const auto prompt = tok_run(4100, 336);
+    publish(f, 1, prompt, 320);
+    f.kv.free_sequence(1);
+    std::vector<std::vector<int32_t>> hit;
+    REQUIRE_EQ(f.pc.lookup(prompt, {}, &hit).n_attn_tokens, 320);
+    const std::vector<std::vector<int32_t>> was = hit;
+    fill(f, 0);
+    auto jobs = writeback_jobs(t, 64);
+    REQUIRE_EQ(jobs.size(), 20u);
+    CHECK_OK(x.issue_copy(jobs, compute));
+    int st = 0;
+    for (int spin = 0; spin < 20000 && (st = x.copy_state()) == 0; ++spin) usleep(100);
+    CHECK_EQ(st, 1);
+    CHECK_EQ(x.stats().bytes_out, 20 * slot);
+    x.report_pass(jobs, std::vector<char>(jobs.size(), 1), 0);
+    CHECK_EQ(f.pc.drop_clean(), 20);
+    scribble(f);
+    f.add_ensure(2, 5 * 16);
+    const std::vector<BlockHash> keys = f.pc.restorable_from(prompt, {});
+    REQUIRE_EQ(keys.size(), 20u);
+    std::vector<TierJob> up;
+    for (const BlockHash& k : keys) {
+        TierJob j;
+        REQUIRE(x.plan_promote(k, &j));
+        up.push_back(j);
+    }
+    std::vector<char> ok;
+    CHECK_OK(x.issue_restore(up, compute, &ok));
+    REQUIRE_EQ(ok.size(), up.size());
+    for (char c : ok) CHECK(c);
+    x.report_pass(up, ok, 0);
+    for (const TierJob& j : up) CHECK_OK(f.pc.rebind(j.key, j.blocks));
+    CHECK_OK(rad_stream_sync(compute));
+    REQUIRE_EQ(f.pc.lookup(prompt, {}, &hit).n_attn_tokens, 320);
+    int64_t moved = 0;
+    for (size_t k = 0; k < was[0].size(); ++k) moved += was[0][k] != hit[0][k];
+    CHECK(moved > 0);
+    CHECK_EQ(same_bytes(f, 0, was, hit), 20);
+    x.close();
+    rad_stream_destroy(compute);
+    f.pc.set_tiers(nullptr);
+}
 TEST(each_rank_restores_its_own_window_of_a_shared_slot) {
     run_transfer({ 2, /*fragment=*/false });
     run_transfer({ 2, /*fragment=*/true });

@@ -98,6 +98,23 @@ int TierExec::configure(Registry* reg, KVManager* kv, IdleTiers* tiers,
         return RAD_OK;
     }
     entry_bytes_ = off;
+    /* Multi-layer fusion: with exactly one non-zero group a staging entry is that
+     * group's layers end to end, so one flattened-index launch moves them all
+     * (run_rows_fused). With two or more groups the entry interleaves groups and
+     * no uniform row stride covers a layer run, so the per-layer launches stay. */
+    {
+        size_t nonzero = 0;
+        for (size_t i = 0; i < gi_.size(); ++i)
+            if (!gi_[i].zero) { ++nonzero; fused_gi_ = i; }
+        const GroupInfo& fg = gi_[fused_gi_];
+        /* The flattened index and the fused row count are int32 in the row kernels;
+         * refuse fusion rather than truncate silently on an absurd geometry. */
+        const int64_t fl = fg.n_layers;
+        fused_ = nonzero == 1 && fl > 1 && fg.off == 0 &&
+                 entry_bytes_ == fl * fg.frag &&
+                 fg.n_blocks * fl < INT32_MAX && max_copy_ * fl < INT32_MAX &&
+                 max_chain_ * fl < INT32_MAX && (int64_t)max_batch * fl < INT32_MAX;
+    }
 
     verify_ = std::getenv("RADIANCE_DEBUG_TIER_VERIFY") != nullptr;
     verify_rep_ = verify_ && !leader_ && rep_bytes_ > 0;
@@ -222,6 +239,7 @@ void TierExec::close() {
     release_device();
     copy_out_ = false;
     gi_.clear();
+    fused_ = false;
     host_rows_ = false;
     order_.clear();
     verify_pending_.clear();
@@ -238,6 +256,8 @@ void TierExec::close() {
 
 void TierExec::release_device() {
     if (stage_)    { rad_dev_free(stage_, RAD_MEM_DEVICE); stage_ = nullptr; }
+    if (fused_dev_)  { rad_dev_free(fused_dev_, RAD_MEM_DEVICE); fused_dev_ = nullptr; }
+    if (fused_host_) { rad_dev_free(fused_host_, RAD_MEM_HOST_PINNED); fused_host_ = nullptr; }
     if (idx_dev_)  { rad_dev_free(idx_dev_, RAD_MEM_DEVICE); idx_dev_ = nullptr; }
     if (idx_host_) { rad_dev_free(idx_host_, RAD_MEM_HOST_PINNED); idx_host_ = nullptr; }
     if (vrep_)     { rad_dev_free(vrep_, RAD_MEM_HOST_PINNED); vrep_ = nullptr; }
@@ -259,6 +279,14 @@ int TierExec::alloc_buffers() {
     chain_idx_ = max_chain_;
     const int64_t idx_n = ng * (copy_idx_ + (int64_t)kRing * chain_idx_);
     stage_    = rad_dev_alloc((int64_t)max_batch_ * entry_bytes_, RAD_MEM_DEVICE);
+    if (fused_) {
+        const int64_t fl = gi_[fused_gi_].n_layers;
+        fused_copy_n_ = max_copy_ * fl;
+        fused_ring_n_ = max_chain_ * fl;
+        const int64_t fn = fused_copy_n_ + (int64_t)kRing * fused_ring_n_;
+        fused_dev_  = (int32_t*)rad_dev_alloc(fn * (int64_t)sizeof(int32_t), RAD_MEM_DEVICE);
+        fused_host_ = (int32_t*)rad_dev_alloc(fn * (int64_t)sizeof(int32_t), RAD_MEM_HOST_PINNED);
+    }
     idx_dev_  = (int32_t*)rad_dev_alloc(idx_n * (int64_t)sizeof(int32_t), RAD_MEM_DEVICE);
     idx_host_ = (int32_t*)rad_dev_alloc(idx_n * (int64_t)sizeof(int32_t), RAD_MEM_HOST_PINNED);
     /* The verify scratch is a diagnostic's: without it the replicated groups go unchecked, and
@@ -272,7 +300,7 @@ int TierExec::alloc_buffers() {
             verify_rep_ = false;
         }
     }
-    if (!stage_ || !idx_dev_ || !idx_host_) {
+    if (!stage_ || !idx_dev_ || !idx_host_ || (fused_ && (!fused_dev_ || !fused_host_))) {
         release_device();
         return RAD_E_NOMEM;
     }
@@ -356,8 +384,54 @@ int TierExec::run_rows(const Resolved& r, bool scatter, const GroupInfo& gi, int
     /* A host library's kernel runs here and now, not in stream order: everything queued ahead of
      * it (the copy that fills the staging it reads, the copy that still reads the staging it is
      * about to overwrite, the wait for the step that wrote the blocks) has to have run, as Ctx
-     * joins the stream before a host op. What is queued after it follows by itself. */
-    if (host_rows_) RAD_TRY(rad_stream_sync(stream_));
+     * joins the stream before a host op. What is queued after it follows by itself. A host
+     * launch itself enqueues nothing async, so one drain covers the whole run of per-layer
+     * launches that follows an async segment; stream_dirty_ tracks that segment boundary. */
+    if (host_rows_ && stream_dirty_) {
+        RAD_TRY(rad_stream_sync(stream_));
+        stream_dirty_ = false;
+    }
+    return r.row->info->launch(&a, stream_);
+}
+
+/* One launch for every layer of the sole non-zero group. The pool's layers are dense
+ * (layer_stride == n_blocks * frag), so the pool as [n_layers * n_blocks, frag] with a
+ * flattened index l*n_blocks + block names every fragment, and the staging entry is
+ * [layer][frag] with no pitch between layers, so the pack is [n_jobs * n_layers, frag]
+ * at stride frag. Callers must have built the flattened index and confirmed fused_. */
+int TierExec::run_rows_fused(const Resolved& r, bool scatter, const GroupInfo& gi,
+                             void* stage_base, const int32_t* d_idx, int64_t n_jobs) {
+    RadTensor pool{};
+    pool.dtype = RAD_U8;
+    pool.rank = 2;
+    pool.shape[0] = gi.n_blocks * gi.n_layers;  pool.shape[1] = gi.frag;
+    pool.stride[0] = gi.frag;                   pool.stride[1] = 1;
+    pool.data = gi.base;
+
+    RadTensor idx{};
+    idx.dtype = RAD_I32; idx.rank = 1;
+    idx.shape[0] = n_jobs * gi.n_layers; idx.stride[0] = 1;
+    idx.data = (void*)d_idx;
+
+    RadTensor pack{};
+    pack.dtype = RAD_U8;
+    pack.rank = 2;
+    pack.shape[0] = n_jobs * gi.n_layers;  pack.shape[1] = gi.frag;
+    pack.stride[0] = gi.frag;              pack.stride[1] = 1;
+    pack.data = stage_base;
+
+    RadTensor t3[3];
+    if (scatter) { t3[0] = pack; t3[1] = idx; t3[2] = pool; }
+    else         { t3[0] = pool; t3[1] = idx; t3[2] = pack; }
+
+    RadArgs a{};
+    a.t = t3; a.n_t = 3;
+    a.p = r.geom.params(); a.n_p = r.geom.n_params();
+    a.instance = r.instance;
+    if (host_rows_ && stream_dirty_) {
+        RAD_TRY(rad_stream_sync(stream_));
+        stream_dirty_ = false;
+    }
     return r.row->info->launch(&a, stream_);
 }
 
@@ -675,20 +749,42 @@ int TierExec::enqueue_copy(std::vector<TierJob>& jobs, RadStream compute, HostAr
         TIER_TRY(rad_event_record(ev_compute_, compute), "ordering the copy after the step");
         TIER_TRY(rad_event_wait(stream_, ev_compute_), "ordering the copy after the step");
     }
+    stream_dirty_ = true;
 
     if (n > 0) {
         const int64_t ng = (int64_t)gi_.size();
+        const bool do_fused = fused_ && (p2p_out || gathers(gi_[fused_gi_]));
         int32_t* h = idx_host_;                           /* the copy region */
-        for (int64_t g = 0; g < ng; ++g)
+        if (do_fused) {
+            /* One flattened index for the whole copy, uploaded once: entry k's layer l
+             * is l*n_blocks + block, in (job, layer) order. */
+            const GroupInfo& fg = gi_[fused_gi_];
             for (int64_t k = 0; k < n; ++k) {
                 const std::vector<int32_t>& b = order_[(size_t)k]->blocks;
-                h[g * n + k] = (size_t)g < b.size() ? b[(size_t)g] : -1;
+                const int32_t blk = fused_gi_ < b.size() ? b[fused_gi_] : -1;
+                for (int64_t l = 0; l < fg.n_layers; ++l)
+                    fused_host_[k * fg.n_layers + l] = blk < 0 ? -1 : (int32_t)(l * fg.n_blocks + blk);
             }
-        TIER_TRY(rad_memcpy_async(idx_dev_, h, ng * n * (int64_t)sizeof(int32_t), stream_),
-                 "the block-index upload");
+            TIER_TRY(rad_memcpy_async(fused_dev_, fused_host_, n * gi_[fused_gi_].n_layers *
+                                      (int64_t)sizeof(int32_t), stream_),
+                     "the block-index upload");
+        } else {
+            for (int64_t g = 0; g < ng; ++g)
+                for (int64_t k = 0; k < n; ++k) {
+                    const std::vector<int32_t>& b = order_[(size_t)k]->blocks;
+                    h[g * n + k] = (size_t)g < b.size() ? b[(size_t)g] : -1;
+                }
+            TIER_TRY(rad_memcpy_async(idx_dev_, h, ng * n * (int64_t)sizeof(int32_t), stream_),
+                     "the block-index upload");
+        }
+        stream_dirty_ = true;
         for (int64_t s = 0; s < n; s += max_batch_) {
             const int64_t c = std::min<int64_t>(max_batch_, n - s);
-            for (size_t gidx = 0; gidx < gi_.size(); ++gidx) {
+            if (do_fused)
+                TIER_TRY(run_rows_fused(gi_[fused_gi_].gather, /*scatter=*/false, gi_[fused_gi_],
+                                        stage_, fused_dev_ + s * gi_[fused_gi_].n_layers, c),
+                         "the gather out of the pool");
+            else for (size_t gidx = 0; gidx < gi_.size(); ++gidx) {
                 const bool do_gather = p2p_out ? !gi_[gidx].zero : gathers(gi_[gidx]);
                 for (int64_t l = 0; l < gi_[gidx].n_layers && do_gather; ++l)
                     TIER_TRY(run_rows(gi_[gidx].gather, /*scatter=*/false, gi_[gidx], l, stage_,
@@ -697,6 +793,7 @@ int TierExec::enqueue_copy(std::vector<TierJob>& jobs, RadStream compute, HostAr
             }
             TIER_TRY(copy_runs(order_, (size_t)s, c, /*out=*/true, arena, nullptr, p2p_out),
                      p2p_out ? "the P2P copy to decode VRAM" : "the copy to host memory");
+            stream_dirty_ = true;
         }
         st_.bytes_out += n * ((p2p_out || leader_) ? entry_bytes_ : own_bytes_);
     }
@@ -860,6 +957,7 @@ int TierExec::issue_restore(std::vector<TierJob>& jobs, RadStream compute,
      * whose window/cancelled blocks were just recycled) so scatter writes cannot race in-flight
      * reads or writes on `compute`. */
     if (compute && compute != stream_) {
+        stream_dirty_ = true;
         if (rad_event_record(ev_compute_, compute) != RAD_OK ||
             rad_event_wait(stream_, ev_compute_) != RAD_OK) {
             const int fence = rad_stream_sync(compute);
@@ -880,6 +978,8 @@ int TierExec::issue_restore(std::vector<TierJob>& jobs, RadStream compute,
     ring_next_ = (ring_next_ + 1) % kRing;
     int32_t* h = idx_host_ + ng * copy_idx_ + (int64_t)ri * (int64_t)ng * chain_idx_;
     int32_t* d = idx_dev_  + ng * copy_idx_ + (int64_t)ri * (int64_t)ng * chain_idx_;
+    int32_t* fh = fused_ ? fused_ring_host(ri) : nullptr;  /* ringed with h/d, same event */
+    int32_t* fd = fused_ ? fused_ring_dev(ri) : nullptr;
     int st = RAD_OK;
     size_t done = 0;
     for (size_t s = 0; s < m && st == RAD_OK; s += (size_t)chain_idx_) {
@@ -889,6 +989,20 @@ int TierExec::issue_restore(std::vector<TierJob>& jobs, RadStream compute,
             for (int64_t k = 0; k < c; ++k) h[(int64_t)g * c + k] = jobs[s + (size_t)k].blocks[g];
         if ((st = rad_memcpy_async(d, h, (int64_t)ng * c * (int64_t)sizeof(int32_t), stream_)) != RAD_OK)
             break;
+        stream_dirty_ = true;
+        if (fused_ && !p2p_in) {
+            /* The stage_ scatter fuses all layers; the P2P-direct scatter keeps its
+             * per-layer launches against the slab's own entry pitch. */
+            const GroupInfo& fg = gi_[fused_gi_];
+            for (int64_t k = 0; k < c; ++k) {
+                const int32_t blk = jobs[s + (size_t)k].blocks[fused_gi_];
+                for (int64_t l = 0; l < fg.n_layers; ++l)
+                    fh[k * fg.n_layers + l] = blk < 0 ? -1 : (int32_t)(l * fg.n_blocks + blk);
+            }
+            if ((st = rad_memcpy_async(fd, fh, c * fg.n_layers *
+                                       (int64_t)sizeof(int32_t), stream_)) != RAD_OK)
+                break;
+        }
         if ((st = rad_event_record(ring_ev_[ri], stream_)) != RAD_OK) break;
         ring_used_[ri] = true;
         /* Peer PCIe posted writes land in decode VRAM bypassing decode's L2; bump the host epoch
@@ -929,7 +1043,11 @@ int TierExec::issue_restore(std::vector<TierJob>& jobs, RadStream compute,
             if ((st = copy_runs(order_, s + (size_t)b, cc, /*out=*/false, arena, slice,
                                 nullptr, p2p_in, p2p_rank)) != RAD_OK)
                 break;
-            for (size_t gidx = 0; gidx < ng && st == RAD_OK; ++gidx)
+            stream_dirty_ = true;
+            if (fused_ && !p2p_in)
+                st = run_rows_fused(gi_[fused_gi_].scatter, /*scatter=*/true, gi_[fused_gi_],
+                                    stage_, fd + b * gi_[fused_gi_].n_layers, cc);
+            else for (size_t gidx = 0; gidx < ng && st == RAD_OK; ++gidx)
                 for (int64_t l = 0; l < gi_[gidx].n_layers && st == RAD_OK && !gi_[gidx].zero; ++l)
                     st = run_rows(gi_[gidx].scatter, /*scatter=*/true, gi_[gidx], l, stage_,
                                   d + (int64_t)gidx * c + b, cc);
@@ -1005,6 +1123,7 @@ int TierExec::copy_d2h_async(void* host_dst, const void* dev_src, int64_t bytes,
     TIER_TRY(device_init(), "building the transfer staging");
     rad_dev_host_wrote();
     TIER_TRY(rad_memcpy_async(host_dst, dev_src, bytes, stream_), "persisting P2P snapshot to host");
+    stream_dirty_ = true;   /* async work on stream_: a later host-rows launch must drain it */
     TIER_TRY(rad_event_record(done_ev, stream_), "marking P2P snapshot persistence");
     return RAD_OK;
 }
