@@ -4876,11 +4876,11 @@ __device__ __forceinline__ void ar_rmsnorm_post_had_quant_i8g_tail_body(
 
     const int row = b - nbt;
     if (tid == 0) {
-        unsigned long long z = 0;
+        unsigned long long z = 0, t0 = 0;
         while (__hip_atomic_load(&tail[0], __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_AGENT) <
                (unsigned int)nbt) {
             __builtin_amdgcn_s_sleep(1);
-            if (++z > R4D_AR_SPIN_MAX) __builtin_trap();
+            if (r4d_ar_spin_tick(z, t0)) __builtin_trap();
         }
     }
     __syncthreads();
