@@ -227,9 +227,18 @@ __device__ __forceinline__ void vocab_tile(const uint8_t* w_ptr, const uint8_t* 
     const uint32_t arow = wrow0 / 16u;
     const bool alive = wrow0 < N;
 
-    f8v acc[NT];
+    /* NT in outer chunks of kOC across the whole K loop: acc[NT] (64 VGPR at NT=4)
+     * live across every k0/kU unit pushed NT>=3 over the 256-VGPR cap (705 spills
+     * at NT=4). Only kOC accumulators are live now; the weight unit is decoded once
+     * per chunk (twice at NT=4) and only this chunk's X rows are staged. The fold
+     * and epilogue per (token, block) are unchanged, so the bits are identical. */
+    constexpr uint32_t kOC = NT > 2u ? 2u : NT;
+#pragma unroll 1
+    for (uint32_t j0 = 0; j0 < NT; j0 += kOC) {
+    const uint32_t jend = j0 + kOC < NT ? j0 + kOC : NT;
+    f8v acc[kOC];
 #pragma unroll
-    for (uint32_t j = 0; j < NT; ++j) acc[j] = acc_zero();
+    for (uint32_t jj = 0; jj < kOC; ++jj) acc[jj] = acc_zero();
 
     /* Staging: kTPR threads a token row of a chunk, both planes. */
     constexpr uint32_t kSeg = 32, kTPR = FK / kSeg, kRPP = (MW * kWave) / kTPR;
@@ -250,28 +259,27 @@ __device__ __forceinline__ void vocab_tile(const uint8_t* w_ptr, const uint8_t* 
     const uint32_t mA = ab[0], mB = ab[1];
 
     for (uint32_t k0 = 0; k0 < K; k0 += FK) {
-        Stage8 ph[kBP], pl[kBP];
+        /* Load and store one p at a time: holding ph/pl[kBP] (32 VGPR at kBP=2) live
+         * across the staging loop pushed NT>=3 over the 256-VGPR cap. One Stage8 pair
+         * (16 VGPR) is enough; the barrier still separates staging from the MMA loop. */
 #pragma unroll
         for (uint32_t p = 0; p < kBP; ++p) {
             const uint32_t r = sn + p * kRPP;
-            const bool live = r < FN && n0 + r < nb;
-            ph[p] = stage8_load(hsrc + (size_t)p * kRPP * K + k0, live);
-            pl[p] = stage8_load(lsrc + (size_t)p * kRPP * K + k0, live);
-        }
-#pragma unroll
-        for (uint32_t p = 0; p < kBP; ++p) {
-            const uint32_t r = sn + p * kRPP;
-            if (r < FN) {
-                stage8_store<FK>(s_bh, r, sk, ph[p]);
-                stage8_store<FK>(s_bl, r, sk, pl[p]);
+            const bool in_chunk = r >= j0 * 16u && r < jend * 16u;
+            const bool live = in_chunk && n0 + r < nb;
+            const Stage8 ph = stage8_load(hsrc + (size_t)p * kRPP * K + k0, live);
+            const Stage8 pl = stage8_load(lsrc + (size_t)p * kRPP * K + k0, live);
+            if (in_chunk) {
+                stage8_store<FK>(s_bh, r, sk, ph);
+                stage8_store<FK>(s_bl, r, sk, pl);
             }
         }
         __syncthreads();
 
-        /* NT in chunks of two: the weight is decoded and fragged once per unit, then hi+lo
-         * run per chunk, so only kChunk raw accumulators (not NT) are live across the
-         * decode/frag. The fold stays one exact int32->f32 fmaf per (token, block) as before. */
-        constexpr uint32_t kChunk = NT > 2u ? 2u : NT;
+        /* One outer chunk: the weight is decoded and fragged once per unit, hi+lo
+         * run for this chunk only. The fold stays one exact int32->f32 fmaf per
+         * (token, block) as before. */
+        constexpr uint32_t kChunk = kOC;
 #pragma unroll
         for (uint32_t p = 0; p < kU; ++p) {
             const uint32_t kb = k0 / kBlock + p;
@@ -281,11 +289,9 @@ __device__ __forceinline__ void vocab_tile(const uint8_t* w_ptr, const uint8_t* 
             Stage8 a8[2];
             frag(w, tr, lane, a8);
             const float f = alive ? fold_f32<F>(c, wrow0, kb) : 0.0f;
-#pragma unroll
-            for (uint32_t j0 = 0; j0 < NT; j0 += kChunk) {
-                /* Tail chunk (NT=3: j0=2) has one phantom jj: guard every use so j never
-                 * reaches NT (no acc[NT] write, no LDS row FN read). j0/jj are unrolled
-                 * constants, so the guard folds away for full chunks. */
+            {  /* this outer chunk only; tail chunk (NT=3, j0=2) has one phantom jj:
+                 * guard every use so j never reaches NT (no acc write past kOC, no
+                 * LDS row past the chunk). j0/jj are unrolled constants. */
                 f8v raw[kChunk];
 #pragma unroll
                 for (uint32_t jj = 0; jj < kChunk; ++jj) raw[jj] = acc_zero();
@@ -322,7 +328,7 @@ __device__ __forceinline__ void vocab_tile(const uint8_t* w_ptr, const uint8_t* 
                     const float ws = tok < nb ? f * XS[(size_t)tok * nkb + kb] : 0.0f;
 #pragma unroll
                     for (uint32_t t = 0; t < 8; ++t)
-                        acc[j][t] = fmaf(acc_i32(raw[jj][t]), ws, acc[j][t]);
+                        acc[jj][t] = fmaf(acc_i32(raw[jj][t]), ws, acc[jj][t]);
                 }
             }
         }
@@ -333,34 +339,37 @@ __device__ __forceinline__ void vocab_tile(const uint8_t* w_ptr, const uint8_t* 
      * row scales and ids are two 16-byte loads each. STAGE: the logits go to the staging plane in
      * the classes' row order, `c_ld` (the pass's tokens rounded up to four) a row, a wave's rows
      * then a few consecutive lines; else each goes to its id. */
-    if (!alive) return;
+    if (!alive) continue;
     const uint32_t r0 = wrow0 + acc_row(lane, 0);
     const float4 sa = *(const float4*)((const float*)s_ptr + r0), sb = *(const float4*)((const float*)s_ptr + r0 + 4);
     const float rs[8] = { sa.x, sa.y, sa.z, sa.w, sb.x, sb.y, sb.z, sb.w };
     if constexpr (STAGE) {
 #pragma unroll
-        for (uint32_t j = 0; j < NT; ++j) {
-            const uint32_t tok = brow0 + j * 16;
+        for (uint32_t jj = 0; jj < kOC; ++jj) {
+            if (j0 + jj >= NT) continue;
+            const uint32_t tok = brow0 + (j0 + jj) * 16;
             if (tok >= nb) continue;
             float* const o = out + (size_t)(row0 + r0) * c_ld + tok;
 #pragma unroll
-            for (uint32_t t = 0; t < 8; ++t) o[(size_t)t * c_ld] = acc[j][t] * rs[t];
+            for (uint32_t t = 0; t < 8; ++t) o[(size_t)t * c_ld] = acc[jj][t] * rs[t];
         }
     } else {
         const int4 ia = *(const int4*)(ids + r0), ib = *(const int4*)(ids + r0 + 4);
         const int32_t id[8] = { ia.x, ia.y, ia.z, ia.w, ib.x, ib.y, ib.z, ib.w };
 #pragma unroll
-        for (uint32_t j = 0; j < NT; ++j) {
-            const uint32_t tok = brow0 + j * 16;
+        for (uint32_t jj = 0; jj < kOC; ++jj) {
+            if (j0 + jj >= NT) continue;
+            const uint32_t tok = brow0 + (j0 + jj) * 16;
             if (tok >= nb) continue;
             float* const o = out + (size_t)tok * c_ld;
 #pragma unroll
             for (uint32_t t = 0; t < 8; ++t) {
                 const uint32_t v = (uint32_t)(id[t] - off);
-                if (v < n_vocab) o[v] = acc[j][t] * rs[t];
+                if (v < n_vocab) o[v] = acc[jj][t] * rs[t];
             }
         }
     }
+    }  // j0 outer chunk
 }
 
 template <uint32_t B>
