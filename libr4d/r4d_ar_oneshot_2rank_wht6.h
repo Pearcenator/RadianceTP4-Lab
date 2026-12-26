@@ -209,9 +209,10 @@ __device__ __forceinline__ void wht6_handshake(unsigned int* peer_flags, unsigne
      * every poll pays a system-scope cache invalidate each iteration. The single acquire
      * below (acq) covers the re-hash's reads once the flag has arrived. */
     unsigned long long z = 0;
+    unsigned long long t0 = 0;
     while (r4d_ar_seq_behind(__hip_atomic_load(&my_flags[b], __ATOMIC_RELAXED,
                                                __HIP_MEMORY_SCOPE_SYSTEM), s)) {
-      if (++z > R4D_AR_SPIN_MAX) __builtin_trap();
+      if (r4d_ar_spin_tick(z, t0)) __builtin_trap();
       __builtin_amdgcn_s_sleep(1);
     }
     (void)load_sys_acq(&my_flags[b]);

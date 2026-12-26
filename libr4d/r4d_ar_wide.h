@@ -66,6 +66,7 @@ __device__ __forceinline__ void r4d_ar_handshake_lds(const R4DArWidePeers<S, NPE
   if (tid < NPEERS) {
     const unsigned int* f = &my_flags[(size_t)b * WS + peers.rank[tid]];
     unsigned long long z = 0;
+    unsigned long long t0 = 0;
     for (;;) {
       const unsigned int flag = r4d_ar_load_sys_rlx(f);
       /* A peer at most one launch ahead (diff == 2 in the 2*seq flag space) is normal;
@@ -76,7 +77,7 @@ __device__ __forceinline__ void r4d_ar_handshake_lds(const R4DArWidePeers<S, NPE
       if ((int)(flag - val) > 2) __builtin_trap();
       if ((int)(flag - val) >= 0) break;
       __builtin_amdgcn_s_sleep(2);
-      if (++z > R4D_AR_SPIN_MAX) __builtin_trap();  // lockstep violation
+      if (r4d_ar_spin_tick(z, t0)) __builtin_trap();  // lockstep violation
     }
   }
   r4d_lds_barrier();

@@ -110,6 +110,7 @@ __device__ __forceinline__ void pcn_ar_await_lds(const R4DArWidePeers<S, NPEERS>
     if (tid < NPEERS) {
         const unsigned int* f = &my_flags[(size_t)b * WS + peers.rank[tid]];
         unsigned long long z = 0;
+        unsigned long long t0 = 0;
         for (;;) {
             const unsigned int flag = r4d_ar_load_sys_rlx(f);
             /* pcn publishes half-steps (2s-1, 2s), so a peer at most one launch
@@ -118,7 +119,7 @@ __device__ __forceinline__ void pcn_ar_await_lds(const R4DArWidePeers<S, NPEERS>
             if ((int)(flag - val) > 2) __builtin_trap();
             if ((int)(flag - val) >= 0) break;
             __builtin_amdgcn_s_sleep(1);
-            if (++z > R4D_AR_SPIN_MAX) __builtin_trap();
+            if (r4d_ar_spin_tick(z, t0)) __builtin_trap();
         }
     }
     r4d_lds_barrier();
@@ -564,10 +565,11 @@ __device__ __forceinline__ void ar_mhc_pcn_tail_body(
     } else {
         if (tid == 0) {
             unsigned long long z = 0;
+            unsigned long long t0 = 0;
             while (__hip_atomic_load(&tail[0], __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_AGENT) <
                    (unsigned int)nbt) {
                 __builtin_amdgcn_s_sleep(1);
-                if (++z > R4D_AR_SPIN_MAX) __builtin_trap();
+                if (r4d_ar_spin_tick(z, t0)) __builtin_trap();
             }
         }
         r4d_lds_barrier();
@@ -629,10 +631,11 @@ __device__ __forceinline__ void ar_mhc_pcn_tail_ti8_body(
     } else {
         if (tid == 0) {
             unsigned long long z = 0;
+            unsigned long long t0 = 0;
             while (__hip_atomic_load(&tail[0], __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_AGENT) <
                    (unsigned int)nbt) {
                 __builtin_amdgcn_s_sleep(1);
-                if (++z > R4D_AR_SPIN_MAX) __builtin_trap();
+                if (r4d_ar_spin_tick(z, t0)) __builtin_trap();
             }
         }
         __syncthreads();
@@ -1102,10 +1105,11 @@ __device__ __forceinline__ void ar_mhc_pcn_hq_tail_body(
     } else {
         if (tid == 0) {
             unsigned long long z = 0;
+            unsigned long long t0 = 0;
             while (__hip_atomic_load(&tail[0], __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_AGENT) <
                    (unsigned int)nbt) {
                 __builtin_amdgcn_s_sleep(1);
-                if (++z > R4D_AR_SPIN_MAX) __builtin_trap();
+                if (r4d_ar_spin_tick(z, t0)) __builtin_trap();
             }
         }
         r4d_lds_barrier();
@@ -1539,10 +1543,11 @@ __device__ __forceinline__ void post_epilogue_wait_and_write(
     const int b = (int)blockIdx.x, ep = (int)gridDim.x - nbt, tid = (int)threadIdx.x;
     if (tid == 0) {
         unsigned long long z = 0;
+        unsigned long long t0 = 0;
         while (__hip_atomic_load(&tail[0], __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_AGENT) <
                (unsigned int)nbt) {
             __builtin_amdgcn_s_sleep(1);
-            if (++z > R4D_AR_SPIN_MAX) __builtin_trap();
+            if (r4d_ar_spin_tick(z, t0)) __builtin_trap();
         }
     }
     r4d_lds_barrier();
