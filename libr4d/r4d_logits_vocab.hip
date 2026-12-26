@@ -223,9 +223,9 @@ __device__ __forceinline__ void vocab_tile(const Head& h, const Cls& cl, uint32_
     const uint32_t arow = wrow0 / 16u;
     const bool alive = wrow0 < cl.N;
 
-    f8v raw[NT], acc[NT];
+    f8v acc[NT];
 #pragma unroll
-    for (uint32_t j = 0; j < NT; ++j) { raw[j] = acc_zero(); acc[j] = acc_zero(); }
+    for (uint32_t j = 0; j < NT; ++j) acc[j] = acc_zero();
 
     /* Staging: kTPR threads a token row of a chunk, both planes. */
     constexpr uint32_t kSeg = 32, kTPR = FK / kSeg, kRPP = (MW * kWave) / kTPR;
@@ -235,23 +235,25 @@ __device__ __forceinline__ void vocab_tile(const Head& h, const Cls& cl, uint32_
     const uint8_t* const hsrc = (const uint8_t*)XH + (size_t)(n0 + sn) * K + sk;
     const uint8_t* const lsrc = (const uint8_t*)XL + (size_t)(n0 + sn) * K + sk;
 
-    Stage8 ph[kBP], pl[kBP];
-#pragma unroll
-    for (uint32_t p = 0; p < kBP; ++p) {
-        const uint32_t r = sn + p * kRPP;
-        const bool live = r < FN && n0 + r < nb;
-        ph[p] = stage8_load(hsrc + (size_t)p * kRPP * K, live);
-        pl[p] = stage8_load(lsrc + (size_t)p * kRPP * K, live);
-    }
-    typename D::Raw pf[kU], pfn[kU];
-#pragma unroll
-    for (uint32_t p = 0; p < kU; ++p) pf[p] = D::fetch(c.W, c.nkb, arow, p, lane, alive);
+    /* Weight units stream one at a time: a pf/pfn double buffer held 4 Raw (up to 18 VGPR
+     * each at B=7) live across the whole chunk and spilled at NT>=2. One Raw at a time
+     * keeps the chunk's live set to acc + one chunk of raw (below). Staging likewise loads
+     * only the current chunk: holding the next chunk's ph/pl across the MMA loop cost
+     * 32 more VGPRs than the load latency it hid. */
     /* the computed code's A and B, after its 2^16 values (kept for the unrelayout) */
     constexpr Form fm{ F::KIND, F::B, F::LV, F::L, F::LRB, F::SC, 0 };
     const uint32_t* const ab = (const uint32_t*)(c.W + aux_off(fm, c.N, (int64_t)K));
     const uint32_t mA = ab[0], mB = ab[1];
 
     for (uint32_t k0 = 0; k0 < K; k0 += FK) {
+        Stage8 ph[kBP], pl[kBP];
+#pragma unroll
+        for (uint32_t p = 0; p < kBP; ++p) {
+            const uint32_t r = sn + p * kRPP;
+            const bool live = r < FN && n0 + r < nb;
+            ph[p] = stage8_load(hsrc + (size_t)p * kRPP * K + k0, live);
+            pl[p] = stage8_load(lsrc + (size_t)p * kRPP * K + k0, live);
+        }
 #pragma unroll
         for (uint32_t p = 0; p < kBP; ++p) {
             const uint32_t r = sn + p * kRPP;
@@ -261,65 +263,58 @@ __device__ __forceinline__ void vocab_tile(const Head& h, const Cls& cl, uint32_
             }
         }
         __syncthreads();
-        const uint32_t k1 = k0 + FK;
-        if (k1 < K) {
-#pragma unroll
-            for (uint32_t p = 0; p < kBP; ++p) {
-                const uint32_t r = sn + p * kRPP;
-                const bool live = r < FN && n0 + r < nb;
-                if (r < FN) {
-                    ph[p] = stage8_load(hsrc + (size_t)p * kRPP * K + k1, live);
-                    pl[p] = stage8_load(lsrc + (size_t)p * kRPP * K + k1, live);
-                }
-            }
-#pragma unroll
-            for (uint32_t p = 0; p < kU; ++p) pfn[p] = D::fetch(c.W, c.nkb, arow, k1 / kBlock + p, lane, alive);
-        }
 
+        /* NT in chunks of two: the weight is decoded and fragged once per unit, then hi+lo
+         * run per chunk, so only kChunk raw accumulators (not NT) are live across the
+         * decode/frag. The fold stays one exact int32->f32 fmaf per (token, block) as before. */
+        constexpr uint32_t kChunk = NT > 2u ? 2u : NT;
 #pragma unroll
         for (uint32_t p = 0; p < kU; ++p) {
             const uint32_t kb = k0 / kBlock + p;
+            const typename D::Raw pf = D::fetch(c.W, c.nkb, arow, kb, lane, alive);
             uint32_t w[16];
-            D::rows(pf[p], mA, mB, w);
+            D::rows(pf, mA, mB, w);
             Stage8 a8[2];
             frag(w, tr, lane, a8);
-            /* hi: 128 times its sum, exactly, in the accumulator; then lo on top */
-#pragma unroll
-            for (uint32_t kk = 0; kk < kBlock / kK; ++kk) {
-                const uint32_t ks = p * kBlock + kk * kK;
-                const i2v af = frag_of(a8[kk / 4u], kk % 4u);
-#pragma unroll
-                for (uint32_t j = 0; j < NT; ++j)
-                    raw[j] = mma_i8(af, frag<FK>(s_bh, j * 16, ks, lane), raw[j]);
-            }
-#pragma unroll
-            for (uint32_t j = 0; j < NT; ++j)
-#pragma unroll
-                for (uint32_t t = 0; t < 8; ++t)
-                    raw[j][t] = __int_as_float(__float_as_int(raw[j][t]) << 7);
-#pragma unroll
-            for (uint32_t kk = 0; kk < kBlock / kK; ++kk) {
-                const uint32_t ks = p * kBlock + kk * kK;
-                const i2v af = frag_of(a8[kk / 4u], kk % 4u);
-#pragma unroll
-                for (uint32_t j = 0; j < NT; ++j)
-                    raw[j] = mma_i8(af, frag<FK>(s_bl, j * 16, ks, lane), raw[j]);
-            }
-            /* the block's factor (shared by every row) times each token's activation scale */
             const float f = alive ? fold_f32<F>(c, wrow0, kb) : 0.0f;
 #pragma unroll
-            for (uint32_t j = 0; j < NT; ++j) {
-                const uint32_t tok = brow0 + j * 16;
-                const float ws = tok < nb ? f * XS[(size_t)tok * h.nkb + kb] : 0.0f;
+            for (uint32_t j0 = 0; j0 < NT; j0 += kChunk) {
+                f8v raw[kChunk];
 #pragma unroll
-                for (uint32_t t = 0; t < 8; ++t) {
-                    acc[j][t] = fmaf(acc_i32(raw[j][t]), ws, acc[j][t]);
-                    raw[j][t] = 0.0f;
+                for (uint32_t jj = 0; jj < kChunk; ++jj) raw[jj] = acc_zero();
+                /* hi: 128 times its sum, exactly, in the accumulator; then lo on top */
+#pragma unroll
+                for (uint32_t kk = 0; kk < kBlock / kK; ++kk) {
+                    const uint32_t ks = p * kBlock + kk * kK;
+                    const i2v af = frag_of(a8[kk / 4u], kk % 4u);
+#pragma unroll
+                    for (uint32_t jj = 0; jj < kChunk; ++jj)
+                        raw[jj] = mma_i8(af, frag<FK>(s_bh, (j0 + jj) * 16, ks, lane), raw[jj]);
+                }
+#pragma unroll
+                for (uint32_t jj = 0; jj < kChunk; ++jj)
+#pragma unroll
+                    for (uint32_t t = 0; t < 8; ++t)
+                        raw[jj][t] = __int_as_float(__float_as_int(raw[jj][t]) << 7);
+#pragma unroll
+                for (uint32_t kk = 0; kk < kBlock / kK; ++kk) {
+                    const uint32_t ks = p * kBlock + kk * kK;
+                    const i2v af = frag_of(a8[kk / 4u], kk % 4u);
+#pragma unroll
+                    for (uint32_t jj = 0; jj < kChunk; ++jj)
+                        raw[jj] = mma_i8(af, frag<FK>(s_bl, (j0 + jj) * 16, ks, lane), raw[jj]);
+                }
+#pragma unroll
+                for (uint32_t jj = 0; jj < kChunk; ++jj) {
+                    const uint32_t j = j0 + jj;
+                    const uint32_t tok = brow0 + j * 16;
+                    const float ws = tok < nb ? f * XS[(size_t)tok * h.nkb + kb] : 0.0f;
+#pragma unroll
+                    for (uint32_t t = 0; t < 8; ++t)
+                        acc[j][t] = fmaf(acc_i32(raw[jj][t]), ws, acc[j][t]);
                 }
             }
         }
-#pragma unroll
-        for (uint32_t p = 0; p < kU; ++p) pf[p] = pfn[p];
         __syncthreads();
     }
 
