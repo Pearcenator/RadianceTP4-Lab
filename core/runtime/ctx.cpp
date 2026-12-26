@@ -218,6 +218,11 @@ int Ctx::bind_arena() {
     int64_t dev_bytes = 0, total = 0;
     arena_plan_bytes(P, &dev_bytes, &total);
 
+    /* Arena::init allocates a lane-1 scratch region only when P.scratch_regions > 1 (set
+     * only when the declare named concurrent buffers for a second lane); with one region
+     * scratch_bytes_lane1 is ignored, so a program without a second lane pays no lane-1
+     * scratch. The region is a declare-time property: a lane used only on prefill still
+     * needs it, so runtime decode idleness (lane1_release) cannot shrink it. */
     RAD_TRY(arena_.init(dev_bytes, P.scratch_bytes, RAD_MEM_DEVICE, std::max(P.scratch_regions, 1),
                         P.scratch_bytes_lane1));
     /* The arena is in no pool and scales with max_tok, so core/mem/vram_budget.cpp charges it by
@@ -1052,6 +1057,41 @@ int Ctx::lane_init() {
     return RAD_OK;
 }
 
+int Ctx::lane1_release() {
+    if (!lane1_) { lane1_idle_decode_ = 0; return RAD_OK; }   /* idempotent: nothing to tear down */
+    /* Between steps only: never while on lane 1, while recording, or with unjoined lane-1 work
+     * still in flight. run_step joins lane 1 before calling this, which clears both flags. */
+    if (lane_ != 0 || rec_ || lane1_pending_ || lane1_used_) return RAD_E_STATE;
+    /* Drain before destroying: a stream with work still queued must not be freed. Sync
+     * stream_ too: lane_ev_[0] is recorded on it (lane_init / lane_join(0, *)), lane_ev_[1]
+     * on lane1_, so an event must not be destroyed while either stream still has work
+     * queued behind it. On failure leave everything intact so the caller can retry / fail
+     * the step loudly. */
+    if (rad_stream_sync(lane1_) < 0 || rad_stream_sync(stream_) < 0) return RAD_E_STATE;
+    /* Safety guard: a recorded pass that ran on lane 1 holds a RadTape whose packets name
+     * lane1_'s hipStream_t. Dropping the stream without dropping those tapes would replay
+     * packets onto a destroyed stream. Erase every lane1_used tape, then bump the epoch so
+     * pass_key() can never reproduce a pre-release key even after lane_init() rebuilds the lane. */
+    for (size_t i = 0; i < tapes_.size();) {
+        if (tapes_[i].lane1_used) { tape_drop(tapes_[i]); tapes_.erase(tapes_.begin() + (ptrdiff_t)i); }
+        else ++i;
+    }
+    ++lane1_epoch_;
+    lane1_idle_decode_ = 0;
+    for (int i = 0; i < 2; ++i) {
+        if (lane_ev_[i]) { rad_event_destroy(lane_ev_[i]); lane_ev_[i] = nullptr; }
+    }
+    if (own_lane1_) rad_stream_destroy(lane1_);
+    lane1_      = nullptr;
+    own_lane1_  = false;
+    lane_       = 0;
+    lane1_pending_ = false;
+    lane1_used_    = false;
+    host_touch_pending_[1] = false;
+    scratch_open_[1] = false;
+    return RAD_OK;
+}
+
 int Ctx::set_lane(int lane) {
     if (lane != 0 && lane != 1) return RAD_E_INVAL;
     if (lane == 0 && !lane1_) { lane_ = 0; return RAD_OK; }   /* lane 0 needs nothing built */
@@ -1158,6 +1198,7 @@ uint64_t Ctx::pass_key(const RadBatch* b) const {
         mix(geometry);
     }
     mix((uint64_t)level_);
+    mix(lane1_epoch_);   /* lane1_release() bump: pre-release tapes must never key again */
     mix(dense_epoch_);
     mix(domain_epoch_.load(std::memory_order_relaxed));
     ptr(arena_.base());
@@ -1762,6 +1803,10 @@ int Ctx::run_step(const RadBatch* b) {
         if (rc < 0 && step_status_ >= 0) step_status_ = rc;
     }
 
+    /* Capture lane-1 use BEFORE the join below: lane_join(1, 0) clears lane1_pending_ /
+     * lane1_used_, so the ML5-01 idle streak must judge the step by its pre-join flags or
+     * every decode step would count as idle even when it ran on lane 1. */
+    const bool step_used_lane1 = lane1_used_ || lane1_pending_;
     /* Join lane 1 back into lane 0 before the step ends when lane 1 has unjoined work or when the
      * pass errored mid-way (e.g. a recorded play_pass() failing before setting lane1_used_), so
      * lane 1 never outlives staged weights or step teardown. */
@@ -1787,6 +1832,18 @@ int Ctx::run_step(const RadBatch* b) {
 
     if (profiling_) profile_collect();
     flush_issued();
+    /* ML5-01: release the prefill-only prio-1 lane after kLane1IdleReleaseSteps consecutive
+     * decode-only steps that never touched it, judged by step_used_lane1 captured before the
+     * join cleared the flags. Any prefill/mixed step, any lane-1 use, or any step error resets
+     * the streak; lane_init() rebuilds the lane lazily on the next prefill. */
+    if (step_status_ >= 0 && b->phase == RAD_PHASE_DECODE && lane1_ && !step_used_lane1) {
+        if (++lane1_idle_decode_ >= kLane1IdleReleaseSteps) {
+            const int rc = lane1_release();
+            if (rc < 0) step_status_ = rc;
+        }
+    } else {
+        lane1_idle_decode_ = 0;
+    }
     return step_status_;
 }
 
