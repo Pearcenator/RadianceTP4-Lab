@@ -1027,7 +1027,8 @@ inline int MoeQ::declare(RadBuilder* b, Names& nm, const Geom& geom, int l,
     ar_out = ar_out_;
     if (!w.h.cq() && !w.h.cs() && ar_out && ar_out_take == kArOutNorm) ar_out_take = kArOutExact;
     if (c.router_score && *c.router_score &&
-        !(std::strcmp(c.router_score, "sigmoid_logit") == 0 && c.n_group <= 1))
+        !(std::strcmp(c.router_score, "sigmoid_logit") == 0 && c.n_group <= 1) &&
+        std::strcmp(c.router_score, "sqrtsoftplus") != 0)
         c.router_fuse = 0;
     const double sh_limit = c.shared_swiglu_limit < 0 ? c.swiglu_limit : c.shared_swiglu_limit;
     /* 0 means not expert-parallel: this rank owns every expert. */
@@ -2688,8 +2689,11 @@ inline int MoeQ::declare(RadBuilder* b, Names& nm, const Geom& geom, int l,
      * Undeclared or unresolved, the separate ops serve. */
     const bool router_logit_bias =
         c.router_score && std::strcmp(c.router_score, "sigmoid_logit") == 0;
+    const bool router_scored =
+        c.router_score && std::strcmp(c.router_score, "sqrtsoftplus") == 0;
     if (c.sigmoid_router && c.router_fuse &&
-        (!c.router_score || !*c.router_score || (router_logit_bias && c.n_group <= 1))) {
+        (!c.router_score || !*c.router_score || router_scored ||
+         (router_logit_bias && c.n_group <= 1))) {
         const bool grouped = c.n_group > 1;
         const char* const op_name = grouped ? "router_sigmoid_group_topk_scatter"
                                             : "router_sigmoid_topk_scatter";
@@ -2721,6 +2725,7 @@ inline int MoeQ::declare(RadBuilder* b, Names& nm, const Geom& geom, int l,
             }
             sp[n_sp++] = RAD_INT("norm", c.norm_topk);
             sp[n_sp++] = RAD_F64("route_scale", c.route_scale);
+            if (c.router_score && *c.router_score) sp[n_sp++] = RAD_STR("score", c.router_score);
             sp[n_sp++] = RAD_STR("dtype", "f32");
             sp[n_sp++] = RAD_INT("expert_base", c.expert_base);
             if (prot_list) sp[n_sp++] = RAD_STR("protect", prot_list);
@@ -2739,9 +2744,12 @@ inline int MoeQ::declare(RadBuilder* b, Names& nm, const Geom& geom, int l,
         }
     }
 
+    /* Declared even when the router is VL-masked: the runtime gate in pass() (on vl_mask_)
+     * keeps text steps on a VL-enabled model on the fused path and image batches on
+     * step_masked. Gating here would make the fused path a silent no-op on VL models. */
     if (op_sigmoid_scatter && !sigmoid_scatter_gate && glm_router.w_bf16 &&
-        (!c.router_score || !*c.router_score || router_logit_bias) &&
-        c.n_group <= 1 && !glm_router.masked() && (glm_router.g.n_embd % 16 == 0) &&
+        (!c.router_score || !*c.router_score || router_logit_bias || router_scored) &&
+        c.n_group <= 1 && (glm_router.g.n_embd % 16 == 0) &&
         rad_op_declared(b, "router_sigmoid_gemm_topk_scatter")) {
         /* Fused BF16 router GEMM + sigmoid top-k + scatter across the decode band (M <= 64):
          * each workgroup reuses one loaded weight tile across all 16-row activation tiles and the
@@ -2758,6 +2766,7 @@ inline int MoeQ::declare(RadBuilder* b, Names& nm, const Geom& geom, int l,
             sgp[n_sgp++] = RAD_INT("top_k", c.top_k);
             sgp[n_sgp++] = RAD_INT("norm", c.norm_topk);
             sgp[n_sgp++] = RAD_F64("route_scale", c.route_scale);
+            if (c.router_score && *c.router_score) sgp[n_sgp++] = RAD_STR("score", c.router_score);
             sgp[n_sgp++] = RAD_STR("dtype", "bf16");
             sgp[n_sgp++] = RAD_INT("expert_base", c.expert_base);
             if (prot_list) sgp[n_sgp++] = RAD_STR("protect", prot_list);
@@ -2826,7 +2835,13 @@ inline int MoeQ::declare(RadBuilder* b, Names& nm, const Geom& geom, int l,
      * its correction) is ranked by the prefetch as it selects: sigmoid + correction. */
     const bool xp_sig = c.sigmoid_router && !c.router_score && c.n_group <= 1 && glm_router.projection &&
                         !glm_router.correction_vl_w;
-    if ((!c.sigmoid_router || xp_sig) && !c.ext_router && !act_bf16() && c.n_expert_all > 0 && n_reg > 0) {
+    /* sigmoid_logit ranks raw logit + correction, weights unbiased sigmoid(logit):
+     * xp_plan's sig=2 mode (core/runtime/xprefetch). */
+    const bool xp_sig_logit = c.sigmoid_router && c.router_score &&
+                              std::strcmp(c.router_score, "sigmoid_logit") == 0 && c.n_group <= 1 &&
+                              glm_router.projection && !glm_router.correction_vl_w;
+    if ((!c.sigmoid_router || xp_sig || xp_sig_logit) && !c.ext_router && !act_bf16() &&
+        c.n_expert_all > 0 && n_reg > 0) {
         const int64_t na = c.n_expert_all;
         xp_parts.assign((size_t)(na * 4), 0);
         xp_count_at.assign((size_t)na, -1);
@@ -2843,9 +2858,9 @@ inline int MoeQ::declare(RadBuilder* b, Names& nm, const Geom& geom, int l,
         }
         xp.layer = layer;
         xp.router = w_router;
-        xp.sigmoid = xp_sig ? 1 : 0;
-        xp.router_f32 = xp_sig && !glm_router.w_bf16 ? 1 : 0;
-        xp.score_bias = xp_sig ? glm_router.correction : 0;
+        xp.sigmoid = xp_sig_logit ? 2 : (xp_sig ? 1 : 0);
+        xp.router_f32 = (xp_sig || xp_sig_logit) && !glm_router.w_bf16 ? 1 : 0;
+        xp.score_bias = (xp_sig || xp_sig_logit) ? glm_router.correction : 0;
         xp.n_expert = na;
         xp.top_k = c.top_k;
         xp.n_parts = 4;
@@ -2931,8 +2946,12 @@ inline void MoeQ::pass(RadCtx* c_, int64_t T, int64_t r0, int64_t rows, bool own
     /* The fused router when it resolved and the pass fits: router, topk + scatter and (with
      * `router_fused_gate`) the shared gate in one launch. Otherwise the separate ops. */
     const bool rfused = op_router_fused && rows <= router_fused_rows;
-    const bool sgfused = op_sigmoid_gemm_scatter && rows <= sigmoid_gemm_scatter_rows;
-    const bool sfused = !sgfused && op_sigmoid_scatter && rows <= sigmoid_scatter_rows;
+    /* VL-masked routers fall back only while this batch actually carries a VL mask:
+     * text steps on a VL-enabled model take the fused path, image batches take
+     * step_masked below. */
+    const bool masked_now = glm_router.masked() && vl_mask_;
+    const bool sgfused = op_sigmoid_gemm_scatter && rows <= sigmoid_gemm_scatter_rows && !masked_now;
+    const bool sfused = !sgfused && op_sigmoid_scatter && rows <= sigmoid_scatter_rows && !masked_now;
     const bool sh_router = shared && T <= sh_router_rows && c.sigmoid_router && !sgfused && !sfused &&
                            !(glm_router.masked() && vl_mask_);
     if (sgfused) {
