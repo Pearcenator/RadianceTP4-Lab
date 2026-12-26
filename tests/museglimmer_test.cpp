@@ -131,15 +131,32 @@ std::vector<std::string> trunk_decl(int n_layer, int world) {
     want.push_back("gather_rows");
     want.push_back("logits_gemm");
     want.push_back("logit_softcap");
+    if (world > 1)
+        for (int i = 0; i < 2 * n_layer; ++i) want.push_back("prefetch");
     return want;
 }
 
-/* The trunk's ops as ISSUED: kv_store runs before its layer's attention. */
+/* The trunk's ops as ISSUED: kv_store runs before its layer's attention, and on TP>1 decode each
+ * layer's two weight prefetches run right beside its two all-reduces. */
 std::vector<std::string> trunk_step(int n_layer, int world) {
-    std::vector<std::string> want = trunk_decl(n_layer, world);
-    for (size_t i = 0; i + 1 < want.size(); ++i)
-        if (want[i] == "attn_paged" && want[i + 1] == "kv_store")
-            std::swap(want[i], want[i + 1]);
+    std::vector<std::string> want = { "embed_lookup" };
+    if (world > 1) want.push_back("all_reduce");
+    want.push_back("rmsnorm");
+    for (int l = 0; l < n_layer; ++l) {
+        const bool glob = l % 4 == 3;
+        auto lo = layer_ops(!glob, world > 1);
+        for (size_t i = 0; i + 1 < lo.size(); ++i)
+            if (lo[i] == "attn_paged" && lo[i + 1] == "kv_store")
+                std::swap(lo[i], lo[i + 1]);
+        for (const std::string& s : lo) {
+            if (world > 1 && s == "all_reduce") want.push_back("prefetch");
+            want.push_back(s);
+        }
+    }
+    want.push_back("rmsnorm");
+    want.push_back("gather_rows");
+    want.push_back("logits_gemm");
+    want.push_back("logit_softcap");
     return want;
 }
 

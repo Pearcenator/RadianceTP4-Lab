@@ -1019,6 +1019,9 @@ int64_t r4d_rad_logits_gemm_k128_scale_add_topk_scratch(const RadArgs*);
  * docs/OPS.md's eleven ops, beside r4d_rad_sample_chain's fused form. The fused one suits a
  * speculative verify; these let an engine compose the chain per request and carry the stages the
  * fused one lacks. */
+int     r4d_rad_sample_topk_slices        (const RadArgs*, RadStream);
+int64_t r4d_rad_sample_topk_slices_scratch(const RadArgs*);
+int     r4d_shape_sample_topk             (const RadParam*, int, int operand, RadOpdDesc*);
 /* The windowed no-repeat-ngram ban (r4d_sample_ngram_f32.hip): the row's history, one -infinity
  * a banned column. */
 

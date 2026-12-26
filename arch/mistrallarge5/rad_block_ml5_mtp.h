@@ -97,6 +97,9 @@ struct Ml5Mtp {
     rad_op op_moe_combine = 0, op_ar_head = 0, op_final = 0, op_norm = 0, op_final_norm = 0;
     rad_op op_head = 0;
     rad_op op_couple[RAD_MTP_COUPLE_MAX_ROUNDS] = {};
+    bool   prefetch_off = false;
+    rad_op op_eh_pf = 0, op_join_pf = 0, op_head_pf = 0;
+    rad_weight eh_pf_w = 0, join_pf_w = 0, head_pf_w = 0;
     NormQuantPair attn_nq{}, ffn_nq{}, route_nq{};
     mistrallarge5::ImageRows images{}; /* rad_block_vision.h (included first): the image rows (0: none) */
 
@@ -325,6 +328,13 @@ struct Ml5Mtp {
             RAD_ARCH_TRY(eh.declare(b, nm, g, "eh_proj", E, 2 * E, RAD_SHARD_NONE, grp,
                                     { nm.ckpt("mtp_linear.weight") }, concat, x0));
         }
+        eh_pf_w = eh.w;
+        op_eh_pf = 0;
+        if (!prefetch_off && g.world > 1 && eh.w && eh.N > 0 && eh.K > 0 && eh.w_dtype) {
+            const int64_t bytes = rad_dtype_bytes(eh.w_dtype, eh.N * eh.K);
+            if (bytes > 0)
+                op_eh_pf = decl_prefetch(b, eh.w, std::min<int64_t>(bytes, 8LL << 20));
+        }
         return attn_nq.declare(b, g, an, x0, w.act, E);
     }
 
@@ -484,6 +494,15 @@ struct Ml5Mtp {
                                                      "bf16", dh_shard, w.dlog, w.didx, w.dval,
                                                      w.dpair));
             }
+            head_pf_w = sl ? sl_head : dhead.w_dh;
+            op_head_pf = 0;
+            if (!prefetch_off && g.world > 1 && head_pf_w) {
+                const uint32_t dt = sl ? weight_codes_dtype(b, w.head_src, RAD_BF16)
+                                       : (uint32_t)RAD_U2;
+                const int64_t bytes = rad_dtype_bytes(dt, hrows * E);
+                if (bytes > 0)
+                    op_head_pf = decl_prefetch(b, head_pf_w, std::min<int64_t>(bytes, 8LL << 20));
+            }
             /* The coarse U2 head is reranked against the exact trunk head; a shortlist head already
              * reads the exact head, and a split shortlist's global ids cross rank shards, so only
              * single-rank shortlist reranks. */
@@ -571,14 +590,20 @@ struct Ml5Mtp {
         RAD_ISSUE_N(c, op_embed, T, praw(batch->token_ids, RAD_I32, T), RAD_W(w.token),
                     brows(embedding, T));
         images.step(c, batch, T, E);
+        const bool pf_dec = (batch->phase == RAD_PHASE_DECODE && g.world > 1);
         if (op_hn_q) {
             const int64_t s_cols = E / concat.cg();
             if (op_en_ar_q && T <= en_ar_rows) {
+                if (pf_dec && op_eh_pf)
+                    prefetch_beside(c, op_eh_pf, eh_pf_w, T <= 32 ? 1 : INT64_MAX);
                 RAD_ISSUE_N(c, op_en_ar_q, T, brows(embedding, T), RAD_NONE, RAD_W(en),
                             bcol(concat.q8, 0, E, T), bcol(concat.s8, 0, s_cols, T), RAD_NONE);
             } else {
-                if (op_embed_ar)
+                if (op_embed_ar) {
+                    if (pf_dec && op_eh_pf)
+                        prefetch_beside(c, op_eh_pf, eh_pf_w, T <= 32 ? 1 : INT64_MAX);
                     RAD_ISSUE_N(c, op_embed_ar, T * E, brows(embedding, T), RAD_NONE);
+                }
                 RAD_ISSUE_N(c, op_en_q, T, brows(embedding, T), RAD_NONE, RAD_W(en),
                             bcol(concat.q8, 0, E, T), bcol(concat.s8, 0, s_cols, T), RAD_NONE);
             }
@@ -586,11 +611,16 @@ struct Ml5Mtp {
                         bcol(concat.q8, E, E, T), bcol(concat.s8, s_cols, s_cols, T), RAD_NONE);
         } else {
             if (op_en_ar) {
+                if (pf_dec && op_eh_pf)
+                    prefetch_beside(c, op_eh_pf, eh_pf_w, T <= 32 ? 1 : INT64_MAX);
                 RAD_ISSUE_N(c, op_en_ar, T, brows(embedding, T), RAD_NONE, RAD_W(en),
                             bcol(concat.x, 0, E, T));
             } else {
-                if (op_embed_ar)
+                if (op_embed_ar) {
+                    if (pf_dec && op_eh_pf)
+                        prefetch_beside(c, op_eh_pf, eh_pf_w, T <= 32 ? 1 : INT64_MAX);
                     RAD_ISSUE_N(c, op_embed_ar, T * E, brows(embedding, T), RAD_NONE);
+                }
                 RAD_ISSUE_N(c, op_en, T, brows(embedding, T), RAD_W(en), bcol(concat.x, 0, E, T));
             }
             RAD_ISSUE_N(c, op_hn, T, brows(hidden, T), RAD_W(hn), bcol(concat.x, E, E, T));
@@ -609,12 +639,16 @@ struct Ml5Mtp {
         if (fuse_sdsa_ar) {
             if (join_uses_x0(batch)) {
                 if (w.shortcut_moe) route_nq.step(c, L, sn, x0, w.route);
+                if (batch->phase == RAD_PHASE_DECODE && g.world > 1 && op_join_pf)
+                    prefetch_beside(c, op_join_pf, join_pf_w, L <= 32 ? 1 : INT64_MAX);
                 issue_ar_ffn(c, L, w.branch, x0);
             } else {
                 const RadOperand ids = praw(batch->draft_out_ids, RAD_I32, L);
                 RAD_ISSUE_N(c, op_sel_x, L, brows(x0, T), ids, brows(r1, L));
                 RAD_ISSUE_N(c, op_sel_b, L, brows(w.branch, T), ids, brows(tmp, L));
                 if (w.shortcut_moe) route_nq.step(c, L, sn, r1, w.route);
+                if (batch->phase == RAD_PHASE_DECODE && g.world > 1 && op_join_pf)
+                    prefetch_beside(c, op_join_pf, join_pf_w, L <= 32 ? 1 : INT64_MAX);
                 issue_ar_ffn(c, L, tmp, r1);
             }
             return;
@@ -648,6 +682,8 @@ struct Ml5Mtp {
         if (fuse_sdsa_ar) {
             RAD_ISSUE_N(c, op_sel_x, L, brows(x0, T), ids, brows(r1, L));
             if (w.shortcut_moe) route_nq.step(c, L, sn, r1, w.route);
+            if (batch->phase == RAD_PHASE_DECODE && g.world > 1 && op_join_pf)
+                prefetch_beside(c, op_join_pf, join_pf_w, L <= 32 ? 1 : INT64_MAX);
             issue_ar_ffn(c, L, w.branch, r1);
             return;
         }
@@ -664,6 +700,8 @@ struct Ml5Mtp {
             RAD_ISSUE_N(c, op_moe_combine, L, brows(w.branch, L), brows(branch2, L),
                         brows(w.branch, L));
         if (op_ar_head) {
+            if (batch->phase == RAD_PHASE_DECODE && g.world > 1 && op_head_pf)
+                prefetch_beside(c, op_head_pf, head_pf_w, L <= 32 ? 1 : INT64_MAX);
             RAD_ISSUE_N(c, op_ar_head, L, brows(w.branch, L), brows(res, L), RAD_W(norm),
                         brows(hidden, L));
         } else if (op_final_norm) {

@@ -446,6 +446,10 @@ struct Layer {
     bool                 has_probed_moe = false;
     int64_t              local_eff_w = 0;
     rad_op         op_pf_router = 0, op_pf_router_v = 0;
+    /* This block's first GEMM weight (gdp.in / sdsa.qkv), warmed beside mix_junc's collective. */
+    rad_weight     next_pf_w = 0;
+    rad_op         next_pf_op = 0;
+    bool           route_ahead_ok = false;
     HcProject      proj{};
     rad_op         op_flush_ar = 0;
     bool           flush_write = false;
@@ -1062,6 +1066,7 @@ static int declare_mtp(RadBuilder* b, Model& m, const RadModelMeta* meta, const 
                         "(U2) in the container\n");
         return RAD_E_UNSUPPORTED;
     }
+    m.mtp.prefetch_off = ctx->weight_prefetch_off || m.calib_out_dir != nullptr;
     RAD_ARCH_TRY(m.mtp.declare_inputs(b, g, w, l));
 
     /* A cache group holds one row format: when the MTP head keeps bf16 beside an fp8 trunk, it
@@ -1105,6 +1110,27 @@ static int declare_mtp(RadBuilder* b, Model& m, const RadModelMeta* meta, const 
     RAD_ARCH_TRY(m.mtp_moe.declare(b, m.mtp.nm, g, l, m.mtp_moe_shape, mc, mw,
                                    Ml5Mtp::kPre,
                                    m.have_probed_mtp_moe ? &m.probed_mtp_moe : nullptr));
+    m.mtp.join_pf_w = m.mtp_moe.fc1.w;
+    m.mtp.op_join_pf = 0;
+    if (!m.mtp.prefetch_off && g.world > 1 && m.mtp_moe.fc1.w && m.mtp_moe.fc1.N > 0 &&
+        m.mtp_moe.fc1.K > 0 && m.mtp_moe.fc1.w_dtype) {
+        const int64_t bytes =
+            rad_dtype_bytes(m.mtp_moe.fc1.w_dtype, m.mtp_moe.fc1.N * m.mtp_moe.fc1.K);
+        if (bytes > 0)
+            m.mtp.op_join_pf = decl_prefetch(b, m.mtp_moe.fc1.w,
+                                             std::min<int64_t>(bytes, 8LL << 20));
+    }
+    m.mtp_moe.pf_lat_w = m.mtp_moe.fc2.w;
+    m.mtp_moe.pf_lat_on = !m.mtp.prefetch_off && g.world > 1;
+    m.mtp_moe.pf_lat_op = 0;
+    if (m.mtp_moe.pf_lat_on && m.mtp_moe.fc2.w && m.mtp_moe.fc2.N > 0 &&
+        m.mtp_moe.fc2.K > 0 && m.mtp_moe.fc2.w_dtype) {
+        const int64_t bytes =
+            rad_dtype_bytes(m.mtp_moe.fc2.w_dtype, m.mtp_moe.fc2.N * m.mtp_moe.fc2.K);
+        if (bytes > 0)
+            m.mtp_moe.pf_lat_op = decl_prefetch(b, m.mtp_moe.fc2.w,
+                                                std::min<int64_t>(bytes, 8LL << 20));
+    }
     RAD_ARCH_TRY(m.mtp.declare_head(b, m.mtp_moe.needs_reduce(),
                                     m.mtp_moe.combined_out() ? 0 : mw.sout));
     m.have_mtp = true;
@@ -1516,6 +1542,28 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
         }
     }
     if (lane1_win) RAD_ARCH_TRY(rad_lane1_window_end(b));
+    /* Next-block first-GEMM prefetch (Hero PR #549): warm gdp.in / sdsa.qkv (up to 8 MiB) beside
+     * mix_junc's decode collective; RADIANCE_ML5_NEXT_PF=0 disables. */
+    {
+        const char* npf = std::getenv("RADIANCE_ML5_NEXT_PF");
+        const bool next_pf_on = !ctx->weight_prefetch_off && !m.calib_out_dir && g.world > 1 &&
+                                (!npf || !*npf || std::strcmp(npf, "0") != 0);
+        bool seen_moe = false;
+        for (size_t k = 0; k < m.layers.size(); ++k) {
+            Layer& lay = m.layers[k];
+            if (lay.bl.ffn == 'E') {
+                lay.route_ahead_ok = seen_moe && lay.bl.mixer == 'M';
+                seen_moe = true;
+            }
+            if (!next_pf_on || k == 0) continue;
+            const LinearQ& lin = lay.bl.mixer == 'M' ? lay.gdp.in : lay.sdsa.qkv;
+            if (!lin.w || lin.N <= 0 || lin.K <= 0 || !lin.w_dtype) continue;
+            const int64_t bytes = rad_dtype_bytes(lin.w_dtype, lin.N * lin.K);
+            if (bytes <= 0) continue;
+            lay.next_pf_w = lin.w;
+            lay.next_pf_op = decl_prefetch(b, lin.w, std::min<int64_t>(bytes, 8LL << 20));
+        }
+    }
     if (m.weight_pf) {
         for (Layer& lay : m.layers) {
             if (lay.bl.ffn == 'E' && lay.moe.moe.glm_router.projection) {
@@ -1731,9 +1779,16 @@ static void step(RadCtx* c, const RadBatch* batch) {
     m.inject.step(c, batch, T, E);
     if (m.embed_ar) RAD_ISSUE_N(c, m.embed_ar, T * E, brows(m.embd, T), RAD_NONE);
     m.enter.step(c, m.embd, m.S, T);
+    static const int64_t route_ahead_max_t = [] {
+        const char* e = std::getenv("RADIANCE_ML5_ROUTE_AHEAD");
+        if (e && std::strcmp(e, "0") == 0) return int64_t{ 0 };
+        return int64_t{ 8 };
+    }();
     for (size_t li = 0; li < m.layers.size(); ++li) {
         const Layer& l = m.layers[li];
         const bool ov = m.lane1_overlap && l.bl.ffn == 'E' && T <= 128;
+        if (li > 0 && batch->phase == RAD_PHASE_DECODE && m.g.world > 1 && l.next_pf_op)
+            prefetch_beside(c, l.next_pf_op, l.next_pf_w, T <= 32 ? 1 : INT64_MAX);
         if (ov && li > 0 && batch->phase == RAD_PHASE_DECODE && l.moe.moe.glm_router.projection)
             prefetch_beside(c, l.op_pf_router_v && T >= kVerifyRows ? l.op_pf_router_v
                                                                     : l.op_pf_router,
@@ -1779,8 +1834,22 @@ static void step(RadCtx* c, const RadBatch* batch) {
             l.moe.step_routed(c, batch);
             rad_lane(c, 0);
         }
-        if (l.bl.mixer == 'M') l.gdp.step(c, batch);
-        else                   l.sdsa.step(c, batch);
+        struct Fc1Ahead {
+            const Layer* l;
+            int64_t T;
+            bool done;
+            static void issue(RadCtx* cc, void* arg) {
+                auto* s = static_cast<Fc1Ahead*>(arg);
+                s->l->moe.step_fc1(cc, s->T);
+                s->done = true;
+            }
+        } fc1_ahead{ &l, T, false };
+        const bool do_fc1_ahead = !ov && l.route_ahead_ok && batch->phase == RAD_PHASE_DECODE &&
+                                  T > 0 && T <= route_ahead_max_t;
+        if (l.bl.mixer == 'M')
+            l.gdp.step(c, batch, do_fc1_ahead ? &Fc1Ahead::issue : nullptr, &fc1_ahead);
+        else
+            l.sdsa.step(c, batch);
         if (l.bl.ffn) {
             if (!ov && batch->phase == RAD_PHASE_DECODE && l.bl.ffn == 'E' &&
                 l.moe.moe.glm_router.projection)
@@ -1800,7 +1869,7 @@ static void step(RadCtx* c, const RadBatch* batch) {
                 rad_lane(c, 1);
                 l.ffn_junc.step(c, T);
                 rad_lane(c, 0);
-                l.moe.step_routed_compute(c, batch, T);
+                l.moe.step_routed_compute(c, batch, T, fc1_ahead.done);
                 rad_lane_join(c, 1, 0);
                 rad_lane_join(c, 0, 1);
                 rad_lane(c, 1);
@@ -1816,7 +1885,7 @@ static void step(RadCtx* c, const RadBatch* batch) {
                     rad_lane_join(c, 1, 0);
                     l.moe.step_finish(c, batch);
                 } else {
-                    l.moe.step(c, batch);
+                    l.moe.step(c, batch, fc1_ahead.done);
                 }
             }
         }

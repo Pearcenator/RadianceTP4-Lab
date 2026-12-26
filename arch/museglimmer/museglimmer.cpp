@@ -204,6 +204,8 @@ struct Layer {
     rad_op op_gate_hq = 0;
     rad_op op_post = 0, op_add = 0;
     rad_op op_fnorm = 0, op_act = 0, op_far = 0, op_fpost = 0, op_fadd = 0;
+    rad_weight pf_gu_w = 0, pf_next_w = 0;
+    rad_op     op_pf_gu = 0, op_pf_next = 0;
 
     /* The layer's calibration inputs (rad_calib_full.h): -1 where the run does not record it. */
     int cs_in = -1, cs_o = -1, cs_mlp = -1, cs_down = -1;
@@ -1147,6 +1149,58 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
         RAD_ARCH_TRY(m.vit.declare(b, meta, ctx, nm, g.n_embd, (int)g.n_layer));
     }
 
+    /* Bounded leading-weight prefetch into the 64 MiB Infinity Cache beside TP decode collectives
+     * (Keptn PR #558): warms gate_up beside Attn->FFN AR and next layer's Q (or lm_head) beside
+     * FFN->Next AR. RADIANCE_MUSE_PREFETCH_KB=0 disables (default 8192 KiB). */
+    if (g.world > 1 && !ctx->weight_prefetch_off && rad_op_declared(b, "prefetch")) {
+        int64_t pf_kb = 8192;
+        if (const char* pfe = std::getenv("RADIANCE_MUSE_PREFETCH_KB")) {
+            char* end = nullptr;
+            const long v = std::strtol(pfe, &end, 10);
+            if (end != pfe && *end == '\0' && v >= 0 && v <= 65536) pf_kb = (int64_t)v;
+        }
+        const int64_t pf_cap = pf_kb << 10;
+        auto lin_pf = [&](bool is_rot, const LinearQ& rq, const MlLinear& lq,
+                          rad_weight* out_w) -> int64_t {
+            if (is_rot) {
+                *out_w = rq.w;
+                if (!rq.w || rq.N <= 0 || rq.K <= 0 || !rq.w_dtype) return 0;
+                return rad_dtype_bytes(rq.w_dtype, rq.N * rq.K);
+            }
+            *out_w = lq.w;
+            if (!lq.w || lq.N <= 0 || lq.K <= 0) return 0;
+            const int64_t el = lq.N * lq.K;
+            if (!lq.quant) return el * 2;
+            if (lq.a4) return el / 2;
+            return el;
+        };
+        if (pf_cap > 0) {
+            for (size_t li = 0; li < m.layers.size(); ++li) {
+                Layer& lay = m.layers[li];
+                const int64_t gu_b =
+                    std::min<int64_t>(lin_pf((lay.rot & kRotGU) != 0, lay.rgu, lay.lgu,
+                                             &lay.pf_gu_w),
+                                      pf_cap);
+                if (lay.pf_gu_w && gu_b >= 16)
+                    lay.op_pf_gu = decl_prefetch(b, lay.pf_gu_w, gu_b);
+                if (li + 1 < m.layers.size()) {
+                    const Layer& nx = m.layers[li + 1];
+                    const int64_t nx_b =
+                        std::min<int64_t>(lin_pf((nx.rot & kRotQ) != 0, nx.rq, nx.lq,
+                                                 &lay.pf_next_w),
+                                          pf_cap);
+                    if (lay.pf_next_w && nx_b >= 16)
+                        lay.op_pf_next = decl_prefetch(b, lay.pf_next_w, nx_b);
+                } else if (m.w_lm_head) {
+                    lay.pf_next_w = m.w_lm_head;
+                    const int64_t hd_b =
+                        std::min<int64_t>(g.n_vocab * g.n_embd * 2, pf_cap);
+                    if (hd_b >= 16) lay.op_pf_next = decl_prefetch(b, lay.pf_next_w, hd_b);
+                }
+            }
+        }
+    }
+
     /* ---- the drafter is declared last so its buffers cannot overlap trunk temporaries. */
     if (m.taps.n > 0) {
         if (muse_draft_is_dflash2(meta)) {
@@ -1384,6 +1438,8 @@ static void step(RadCtx* c, const RadBatch* batch) {
         if (l.cs_o >= 0) m.calib.tap(c, (size_t)l.cs_o, T);
         if (l.rot & kRotO) l.ro.step(c, m.a_attn, m.b_h, T);
         else               l.lo.step(c, m.b_attn, m.b_h, T);
+        if (batch->phase == RAD_PHASE_DECODE && m.g.world > 1 && l.op_pf_gu)
+            prefetch_beside(c, l.op_pf_gu, l.pf_gu_w, T <= 32 ? 1 : INT64_MAX);
         if (m.fuse_junc && l.j_am.fits(T)) {
             l.j_am.step(c, T);
         } else {
@@ -1417,6 +1473,8 @@ static void step(RadCtx* c, const RadBatch* batch) {
         if (l.rot & kRotDown) l.rdown.step(c, m.a_ffn, m.b_h, T);
         else                  l.ldown.step(c, m.b_ffn, m.b_h, T);
         if (l.cs_down >= 0) m.calib.tap(c, (size_t)l.cs_down, T);
+        if (batch->phase == RAD_PHASE_DECODE && m.g.world > 1 && l.op_pf_next)
+            prefetch_beside(c, l.op_pf_next, l.pf_next_w, T <= 32 ? 1 : INT64_MAX);
         if (m.fuse_junc && l.j_ma.fits(T)) {
             l.j_ma.step(c, T);
             skip_attn_norm = true;
