@@ -31,6 +31,7 @@
 
 /* Collective abort latch, implemented in core/runtime/issue.cpp (Wave 9 asymmetric-skip guard). */
 namespace rad {
+void collective_abort_bind(std::atomic<uint64_t>* latch);
 void collective_abort_set(int step, int st);
 int  collective_abort_get(int step);
 }
@@ -549,6 +550,47 @@ TEST(asymmetric_skip_guard_blocks_collectives_after_a_rank_aborts) {
     }));
     CHECK_EQ(g_rec.size(), (size_t)1);
     CHECK_EQ(rad::collective_abort_get(8), RAD_OK);
+}
+
+/* Two Engines in one process each carry their own latch: Engine A aborting step 1 must not block
+ * Engine B at the same step number, nor overwrite A's error. Standalone Ctx users keep the global
+ * fallback when no latch is bound. */
+TEST(per_engine_collective_abort_latch_is_isolated_across_engines) {
+    Fixture a, b;
+    auto [wa, xa, ya] = a.add_xyw();
+    auto [wb, xb, yb] = b.add_xyw();
+    rad_op ara = a.add_op("all_reduce", "numel", { 4096 }, { k_pre }, { "prefill" }, nullptr, {});
+    rad_op arb = b.add_op("all_reduce", "numel", { 4096 }, { k_pre }, { "prefill" }, nullptr, {});
+    CHECK_OK(a.start());
+    CHECK_OK(b.start());
+
+    std::atomic<uint64_t> latch_a{0}, latch_b{0};
+    rad::collective_abort_bind(&latch_a);
+    int sa2 = RAD_OK;
+    const int sa = a.step(4, 1, [&](Ctx& c) {
+        RadOperand opd[1] = { RAD_B(xa) };
+        CHECK_OK(c.issue(ara, opd, 1, 1024));
+        rad::collective_abort_set(1, RAD_E_DEVICE);    /* Engine A aborts step 1 */
+        sa2 = c.issue(ara, opd, 1, 1024);
+    });
+    CHECK_EQ(sa, RAD_E_DEVICE);
+    CHECK_EQ(sa2, RAD_E_DEVICE);
+    CHECK_EQ(rad::collective_abort_get(1), RAD_E_DEVICE);
+
+    /* Engine B at the same step number is untouched: it launches and returns RAD_OK. */
+    rad::collective_abort_bind(&latch_b);
+    g_rec.clear();
+    CHECK_OK(b.step(4, 1, [&](Ctx& c) {
+        RadOperand opd[1] = { RAD_B(xb) };
+        CHECK_OK(c.issue(arb, opd, 1, 1024));
+    }));
+    CHECK_EQ(rad::collective_abort_get(1), RAD_OK);
+    CHECK_EQ(g_rec.size(), (size_t)1);
+
+    /* A's latch still holds its own error after B ran. */
+    rad::collective_abort_bind(&latch_a);
+    CHECK_EQ(rad::collective_abort_get(1), RAD_E_DEVICE);
+    rad::collective_abort_bind(nullptr);               /* restore the standalone fallback */
 }
 
 /* A weight the mover has in flight is waited on with a stream wait, once per generation, and the

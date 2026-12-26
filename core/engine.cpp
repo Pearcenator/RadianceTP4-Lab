@@ -57,6 +57,7 @@
 namespace rad {
 
 /* Collective abort latch, implemented in runtime/issue.cpp (Fix #2 asymmetric-skip guard). */
+void collective_abort_bind(std::atomic<uint64_t>* latch);
 void collective_abort_set(int step, int st);
 int  collective_abort_get(int step);
 
@@ -1698,6 +1699,8 @@ void Engine::xstats_close() {
 void Engine::rank_loop(int index) {
     EarlyTiering tiering;
     Rank& r = *ranks_[(size_t)index];
+    /* This rank thread shares this Engine's latch; another Engine's threads keep their own. */
+    collective_abort_bind(&collective_abort_);
     if (r.ctx.bind_thread() < 0) {
         RAD_ERR("rank %d: could not bind its device", index);
         collective_abort_set(0, RAD_E_DEVICE);
@@ -4440,6 +4443,8 @@ int Engine::serve(std::unique_ptr<StallWatch> watch) {
         RAD_ERR("serve: start() has not run, or stopped at --debug-graph");
         return RAD_E_STATE;
     }
+    /* The stepper thread (this one) uses this Engine's latch; rank threads bind it on entry. */
+    collective_abort_bind(&collective_abort_);
     embedding_ = ranks_[0]->program.pooled_buf != RAD_NULL_HANDLE;
     const bool audio_gen = ranks_[0]->program.is_audio_generator();
     const bool video_gen = ranks_[0]->program.is_video_generator();

@@ -38,25 +38,35 @@ namespace rad {
  * so a new step's epoch makes a previous step's error invisible without a clear barrier, and the
  * steady-state cost is one relaxed/acquire atomic load per collective launch only. */
 namespace {
+/* Fallback latch for standalone Ctx users (unit tests without an Engine). An Engine binds its own
+ * member latch on its stepper thread and on each rank thread, so two Engines in one process never
+ * share or overwrite each other's abort state. */
 std::atomic<uint64_t> g_collective_abort_{0};
+thread_local std::atomic<uint64_t>* t_collective_abort_ = nullptr;
+inline std::atomic<uint64_t>& abort_latch() {
+    return t_collective_abort_ ? *t_collective_abort_ : g_collective_abort_;
+}
 inline uint64_t abort_pack(int step, int st) {
     return ((uint64_t)(uint32_t)step << 32) | (uint64_t)(uint32_t)st;
 }
 }  /* namespace */
 
+void collective_abort_bind(std::atomic<uint64_t>* latch) { t_collective_abort_ = latch; }
+
 void collective_abort_set(int step, int st) {
     if (st >= 0) return;
     const uint64_t want = abort_pack(step, st);
-    uint64_t cur = g_collective_abort_.load(std::memory_order_acquire);
+    std::atomic<uint64_t>& l = abort_latch();
+    uint64_t cur = l.load(std::memory_order_acquire);
     for (;;) {
         if ((int32_t)(cur >> 32) == step && (int32_t)(uint32_t)cur < 0) return; /* keep the first error */
-        if (g_collective_abort_.compare_exchange_weak(cur, want, std::memory_order_acq_rel,
-                                                      std::memory_order_acquire)) return;
+        if (l.compare_exchange_weak(cur, want, std::memory_order_acq_rel,
+                                    std::memory_order_acquire)) return;
     }
 }
 
 int collective_abort_get(int step) {
-    const uint64_t v = g_collective_abort_.load(std::memory_order_acquire);
+    const uint64_t v = abort_latch().load(std::memory_order_acquire);
     if ((int32_t)(v >> 32) != step) return RAD_OK;
     return (int32_t)(uint32_t)v;
 }
