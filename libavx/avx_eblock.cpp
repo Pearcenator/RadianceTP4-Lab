@@ -16,7 +16,10 @@
 #include <cstdlib>
 #include <cstring>
 #include <deque>
+#include <functional>
 #include <list>
+#include <unordered_map>
+#include <unordered_set>
 #include <mutex>
 #include <new>
 #include <thread>
@@ -242,17 +245,138 @@ inline int64_t id_of(const RadTensor* t, int64_t i) {
     return t->dtype == RAD_I32 ? (int64_t)((const int32_t*)t->data)[i] : ((const int64_t*)t->data)[i];
 }
 
+/* Process-lifetime worker pool: persistent threads, one job at a time, instead
+ * of spawning std::threads on every call. Executions are serialized (a job
+ * holds a shared callable); workers take shards 1.. and the caller shard 0.
+ * The pool is intentionally leaked so no shutdown race can join it under a
+ * still-running gather. */
+class Pool {
+public:
+    static Pool& get() {
+        static Pool* p = new Pool();
+        return *p;
+    }
+    template <class F>
+    void run(int64_t n, unsigned threads, F&& fn) {
+        std::lock_guard<std::mutex> exec(exec_mu_);
+        const int64_t t = std::max<int64_t>(1, std::min<int64_t>(threads, n));
+        if (t <= 1 || n <= 0) { fn(0, n); return; }
+        {
+            std::lock_guard<std::mutex> lk(mu_);
+            job_.n = n; job_.shards = t; job_.fn = [&fn](int64_t lo, int64_t hi) { fn(lo, hi); };
+            job_.next = 1; job_.remaining = (int)(t - 1); ++job_.seq;
+        }
+        cv_.notify_all();
+        fn(0, n / t);
+        std::unique_lock<std::mutex> lk(mu_);
+        done_cv_.wait(lk, [&] { return job_.remaining == 0; });
+    }
+private:
+    struct Job {
+        int64_t n = 0, shards = 1;
+        std::function<void(int64_t, int64_t)> fn;
+        std::atomic<int> next{1}, remaining{0};
+        unsigned seq = 0;
+    };
+    Pool() {
+        const unsigned hw = std::max(1u, std::thread::hardware_concurrency());
+        const unsigned workers = std::min(7u, hw > 1 ? hw - 1 : 0);
+        for (unsigned i = 0; i < workers; ++i) threads_.emplace_back([this] { loop(); });
+    }
+    void loop() {
+        unsigned seen = 0;
+        for (;;) {
+            std::unique_lock<std::mutex> lk(mu_);
+            cv_.wait(lk, [&] { return job_.seq != seen; });
+            seen = job_.seq;
+            int k = job_.next.fetch_add(1);
+            if (k >= job_.shards) continue;
+            auto fn = job_.fn; const int64_t n = job_.n, t = job_.shards;
+            lk.unlock();
+            fn(n * k / t, n * (k + 1) / t);
+            std::lock_guard<std::mutex> lk2(mu_);
+            if (--job_.remaining == 0) done_cv_.notify_all();
+        }
+    }
+    std::mutex exec_mu_;
+    std::mutex mu_;
+    std::condition_variable cv_, done_cv_;
+    Job job_;
+    std::vector<std::thread> threads_;
+};
 template <class F>
-void parallel_for(int64_t n, unsigned threads, F&& fn) {
-    const int64_t t = std::max<int64_t>(1, std::min<int64_t>(threads, n));
-    std::vector<std::thread> pool;
-    pool.reserve((size_t)t - 1);
-    for (int64_t k = 1; k < t; ++k) pool.emplace_back([&fn, n, k, t] { fn(n * k / t, n * (k + 1) / t); });
-    fn(0, n / t);
-    for (std::thread& th : pool) th.join();
+void parallel_for(int64_t n, unsigned threads, F&& fn) { Pool::get().run(n, threads, std::forward<F>(fn)); }
+
+/* Work-based threading: single-threaded below 16K elements (covers M=1..16
+ * at any width), else clamp(M*W/16K, 1, most). Replaces the old 192-row rule. */
+unsigned threads_for(int64_t M, int64_t W, unsigned most) {
+    const __int128 work = (__int128)M * W;
+    if (work < 16384) return 1;
+    const int64_t want = (int64_t)(work / 16384);
+    return (unsigned)std::max<int64_t>(1, std::min<int64_t>(want, most));
 }
 
-constexpr int64_t kThreadRows = 192;   /* below this a call stays on the caller's thread */
+/* RADIANCE_EBLOCK_VERIFY_ONCE (default off): once a block's CRC passes for a
+ * given table identity (codes/exc pointers, rows, width, header check word)
+ * it need not be re-read for the process lifetime -- production tables are
+ * PROT_READ MAP_PRIVATE and immutable. Header is still re-read and checked
+ * every call, and exception-vector CRCs are still checked per row. Guarded
+ * by a mutex so parallel_for/Helper/gather_ahead never race. */
+bool verify_once_enabled() {
+    static const bool on = [] {
+        const char* v = std::getenv("RADIANCE_EBLOCK_VERIFY_ONCE");
+        return v && std::strcmp(v, "1") == 0;
+    }();
+    return on;
+}
+/* 64-bit content fingerprint (FNV-1a) over the full 256-byte header plus the
+ * first 16 bytes of block 0 and of the exception area when present. Pointer
+ * identity alone is not a generation token: a freed buffer remapped at the
+ * same address with an identical header would otherwise hit stale entries. */
+u64 verify_fingerprint(const u8* hd, const u8* codes, const u8* exc, u64 exc_bytes) {
+    u64 h = 14695981039346656037ull;
+    auto mix = [&](const u8* p, size_t n) {
+        for (size_t i = 0; i < n; ++i) { h ^= p[i]; h *= 1099511628211ull; }
+    };
+    mix(hd, KTQ_EBLOCK_HEADER_BYTES);
+    mix(codes, 16);
+    if (exc && exc_bytes >= 1) mix(exc, (size_t)std::min<u64>(16, exc_bytes));
+    return h;
+}
+struct VerifyKey {
+    const void* codes; const void* exc; u64 rows; u32 width; u64 fingerprint;
+    bool operator==(const VerifyKey& o) const {
+        return codes == o.codes && exc == o.exc && rows == o.rows && width == o.width &&
+               fingerprint == o.fingerprint;
+    }
+};
+struct VerifyKeyHash {
+    size_t operator()(const VerifyKey& k) const noexcept {
+        size_t h = std::hash<const void*>{}(k.codes) ^ (std::hash<const void*>{}(k.exc) << 1);
+        h ^= std::hash<u64>{}(k.rows + 0x9e3779b97f4a7c15ull + (h << 6) + (h >> 2));
+        h ^= std::hash<u64>{}(k.fingerprint + (u64)k.width);
+        return h;
+    }
+};
+std::mutex g_verify_mu;
+std::unordered_map<VerifyKey, std::unordered_set<u64>, VerifyKeyHash> g_verified;
+/* True if block k may be decoded: already verified (verify-once), or CRC
+ * passes now (and, when enabled, recorded). False only on CRC failure. */
+bool block_verified(const Table& t, u64 k, const VerifyKey& key) {
+    if (verify_once_enabled()) {
+        std::lock_guard<std::mutex> lk(g_verify_mu);
+        auto it = g_verified.find(key);
+        if (it != g_verified.end() && it->second.count(k)) return true;
+        if (!t.block_ok(k)) return false;   /* never record a failed check */
+        if (it == g_verified.end()) {
+            if (g_verified.size() >= 16) g_verified.clear();  /* bounded: never grows unbounded */
+            it = g_verified.emplace(key, std::unordered_set<u64>{}).first;
+        }
+        it->second.insert(k);
+        return true;
+    }
+    return t.block_ok(k);
+}
 
 int gather(const RadArgs* a) {
     Shape g;
@@ -299,7 +423,12 @@ int gather(const RadArgs* a) {
     const Table t(h, cd->data, ex->data, h.rows);
     const unsigned hw = std::max(1u, std::thread::hardware_concurrency());
     const unsigned most = std::max(1u, std::min(8u, hw / (unsigned)std::max(1, a->world_size)));
-    const unsigned threads = M >= kThreadRows ? most : 1u;
+    const unsigned threads = threads_for(M, g.ne, most);
+    const VerifyKey vkey{ cd->data, ex->data, h.rows, h.width,
+                          verify_once_enabled() ? verify_fingerprint((const u8*)hd->data, (const u8*)cd->data,
+                                                                     (const u8*)ex->data,
+                                                                     (u64)h.exc_cap * (h.width + 4))
+                                                : 0 };
 
     const bool held = g_ram.load(std::memory_order_relaxed) &&
                       Helper::get().hold(cd->data, h.rows * t.row_bytes);
@@ -319,6 +448,7 @@ int gather(const RadArgs* a) {
     const bool f32 = x->dtype == RAD_F32;
     parallel_for(M, threads, [&](int64_t lo, int64_t hi) {
         u16 row[KTQ_EBLOCK_MAX_WIDTH];
+        u64 checked_block = UINT64_MAX;   /* within-call dedup: consecutive rows in one block */
         for (int64_t m = lo; m < hi; ++m) {
             const int64_t id = id_of(tk, m) - g.voff;
             u8* dst = (u8*)x->data + m * pitch * (f32 ? 4 : 2);
@@ -326,7 +456,16 @@ int gather(const RadArgs* a) {
                 std::memset(dst, 0, (size_t)(g.ne * (f32 ? 4 : 2)));
                 continue;
             }
-            if (!t.block_ok((u64)id / KTQ_EBLOCK_ROWS) || !t.row((u64)id, f32 ? row : (u16*)dst)) {
+            const u64 blk = (u64)id / KTQ_EBLOCK_ROWS;
+            if (blk != checked_block && !block_verified(t, blk, vkey)) {
+                std::fprintf(stderr, "radiance: ktqi: the block of row %lld of a packed n-gram table "
+                                     "is not what was written; the container is damaged\n",
+                             (long long)id);
+                rc.store(RAD_E_FORMAT);
+                return;
+            }
+            checked_block = blk;
+            if (!t.row((u64)id, f32 ? row : (u16*)dst)) {
                 std::fprintf(stderr, "radiance: ktqi: the block of row %lld of a packed n-gram table "
                                      "is not what was written; the container is damaged\n",
                              (long long)id);
