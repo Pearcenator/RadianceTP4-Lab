@@ -371,7 +371,7 @@ __device__ __forceinline__ void moe_iqr_body(R4D_MOEIQR_PARAMS, uint32_t bx, uin
     __shared__ __attribute__((aligned(16))) uint8_t s_tr[NW * kTrBytes];
     static_assert(8u * kWave * 4u <= kTrBytes, "a wave's partials in its transpose tile");
     __shared__ uint32_t s_sel[4];
-    __shared__ float s_fus[kDotRows][128];  /* FUSED only: one 128-group, 2 rows */
+    __shared__ float s_fus[FUSED ? 4u : kDotRows][128];  /* FUSED only: one 128-group, up to 4 rows (two dot batches) */
     auto red = [&](uint32_t w) { return (float*)(s_tr + w * kTrBytes); };
     const uint32_t tid = threadIdx.x, lane = tid & (kWave - 1);
     const uint32_t wave = __builtin_amdgcn_readfirstlane(tid / kWave);
@@ -597,6 +597,42 @@ __device__ __forceinline__ void moe_iqr_body(R4D_MOEIQR_PARAMS, uint32_t bx, uin
         }
         return;
     }
+    /* FUSED runs of 3-4 rows: the wave's two 16-lane halves hold two rows, so take the run in
+     * two dot batches of <= 2 (KW==1 for FUSED, so no cross-wave reduction). Each batch stages
+     * into its own s_fus rows; the epilogue quantises all nrows. dot_run's accumulation is
+     * per-row, so batching does not change any row's value. */
+    if constexpr (FUSED) {
+        if (nrows > kDotRows && nrows <= 4u) {
+            for (uint32_t base = 0; base < nrows; base += kDotRows) {
+                const uint32_t nr = nrows - base > kDotRows ? kDotRows : nrows - base;
+                const int8_t* prow[kDotRows];
+                const float* psr[kDotRows];
+                bool pok[kDotRows];
+#pragma unroll
+                for (uint32_t m = 0; m < kDotRows; ++m) {
+                    const uint32_t sr = rs + base + (m < nr ? m : nr - 1u);
+                    const int32_t fr = a_sorted ? 0 : (int32_t)__builtin_amdgcn_readfirstlane((uint32_t)sorted[sr]);
+                    const uint32_t tk = a_sorted ? sr : (fr < 0 ? 0u : slot_token((uint32_t)fr, inv_k));
+                    pok[m] = a_sorted || fr >= 0;
+                    prow[m] = X + (size_t)tk * x_ld;
+                    psr[m] = XS + (size_t)tk * xs_ld;
+                }
+                float v[kDotRows];
+#pragma unroll
+                for (uint32_t m = 0; m < kDotRows; ++m) v[m] = 0.0f;
+                if (!pad) {
+                    if (nr == 1u) dot_run<F, KW, 1u>(c, rt, kph, lane, prow, psr, ash, v);
+                    else          dot_run<F, KW, 2u>(c, rt, kph, lane, prow, psr, ash, v);
+                }
+                const float o = r4d_pick(lane < 16u, v[0], v[1]);
+                const uint32_t m = lane >> 4, q = red16_row(lane);
+                if (m < nr)
+                    s_fus[base + m][tin * 16u + q] = !pad && pok[m]
+                        ? bf16w_hi(bf16_hi_rne_nan(o * row_scale<F>(c, row0 + q))) : 0.0f;
+            }
+            return;
+        }
+    }
 
     /* ---- the tile path. A unit is decoded and transposed once and then multiplied against each
      * token tile the run reaches, so a long run pays its decode once for NT * 16 rows. */
@@ -737,9 +773,9 @@ __device__ __forceinline__ void moe_iqr_body(R4D_MOEIQR_PARAMS, uint32_t bx, uin
      * otherwise pays as a third of its work. */
     for (uint32_t tw = 0; tw < TPW; ++tw) tile((by * RTB + rtb) * TPW + tw);
     if constexpr (FUSED) {
-        /* Only the dot path staged s_fus (nrows <= kDotRows). Runs > 2 took the tile
-         * path and wrote the BF16 Y plane; never read s_fus for them (OOB). */
-        if (nrows <= kDotRows) {
+        /* Only the dot path(s) staged s_fus (nrows <= 4, in batches of <= kDotRows).
+         * Runs > 4 took the tile path and wrote the BF16 Y plane; never read s_fus for them (OOB). */
+        if (nrows <= 4u) {
         __syncthreads();
         /* Single wave (KW==RTB==1): lane holds 4 contiguous columns; rows sequentially. */
         for (uint32_t mr = 0; mr < nrows; ++mr) {
@@ -978,7 +1014,7 @@ struct Launch {
     bool dec_map;  /* compact 16-row run map inside the decode band (c=4/c=8) */
     bool chain;    /* the chained form (r4d_chain.h) */
     bool dot_wide; /* deterministic: the one-token accumulation at every decode length */
-    bool fused;    /* ML5-06 PR2: fused relu2_clamped_had_quant_i8g epilogue (decode, runs<=2) */
+    bool fused;    /* ML5-06 PR2: fused relu2_clamped_had_quant_i8g epilogue (decode, runs<=4) */
     int8_t* yq; float* ys; uint32_t q_ld, s_ld; float r_limit, r_inv; uint32_t r_round;
 };
 
@@ -1054,7 +1090,7 @@ int launch_form(const Launch& g, RadStream stream) {
     const bool dot_wide = g.dot_wide && !g.map && !wide_k && g.nkb >= 8u && g.T >= kOneWaveMinRows;
     const bool rtb2 = (g.N % 32u) == 0u;
     if (g.fused) {
-        /* ML5-06 PR2: decode-band dot runs only, one 128-group per block (KW=1, TPW=8). */
+        /* ML5-06 PR2: decode-band dot runs only (<=4 rows, in batches of <=2), one 128-group per block (KW=1, TPW=8). */
         if (g.chain) R4D_MOEIQR_E(1u, 1u, false, 1u, 8u, r4dchain, false, true);
         else         R4D_MOEIQR_E(1u, 1u, false, 1u, 8u, R4dUnchained, false, true);
         return rc;
@@ -1227,7 +1263,7 @@ int moe_iqr_launch(const RadArgs* a, RadStream stream, int ncls) {
 
     /* ML5-06 PR2 fused epilogue (decode band only): operands after `split`: q [T,N] i8,
      * s [T,N/128] f32; `relu2` != 0, `limit` a power of two > 0 (exact-inv path). Runs > 2
-     * fall back to the tile path's BF16 plane, so callers enable this for decode runs <= 2. */
+     * fall back to the tile path's BF16 plane, so callers enable this for decode runs <= 4. */
     g.fused = false; g.yq = nullptr; g.ys = nullptr; g.q_ld = g.s_ld = 0;
     g.r_limit = g.r_inv = 0.0f; g.r_round = 1;
     if (band && r4d_geti_or(a, "relu2", 0) != 0) {
