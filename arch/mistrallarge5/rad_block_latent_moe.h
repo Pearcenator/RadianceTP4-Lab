@@ -327,10 +327,6 @@ struct NemoChonkMoe {
         /* Probed routed-expert activation wire: true for rotated int8 / IQR trellis experts
          * (had_quant_act_i8g at group 128), false for native OCP MXFP4 (32/ue8m0). */
         bool    expert_a8 = false;
-        /* ML5-06 PR2: fused IQR-V4 w1 + relu2_clamped_had_quant_i8g epilogue (moe_gemm_iqr
-         * `relu2`, decode runs <= 2, eff_w % 128 == 0, clamp a power of two). When set, the
-         * kernel writes eff.q/s directly and the BF16 `egu` plane is not allocated. */
-        bool    fused_w1_relu2 = false;
         /* Per-linear int8 activation pairs probed before declare_wire (shared_ff and latent_norm). */
         bool    sff_probed = false, sff_i8 = false;
         int64_t sff_g8 = RAD_SCALE_GROUP;
@@ -618,12 +614,13 @@ struct NemoChonkMoe {
         /* Ungated: the first GEMM is local expert_ff wide, not twice it. Skip the bf16 activation
          * plane when relu2_clamped_quant_fp8 is available (the MXFP4 experts read only eff.q/s,
          * so an unused eff.x would otherwise stay pinned across the entire arena lifetime). */
-        const bool fused_w1 = c.fused_w1_relu2 && c.expert_a8 && (eff_w & 127) == 0 &&
-                              rad_op_declared(b, "relu2_clamped_had_quant_i8g") != 0;
-        if (!fused_w1) {
-            m->egu = decl_b(b, nm.f("%s", egu_name), RAD_BF16, { slots, eff_w });
-            if (!m->egu) return RAD_E_INVAL;
-        }
+        /* ML5-06 PR2 fused w1 epilogue (moe_gemm_iqr `relu2` launch arg) writes eff.q/s
+         * directly for decode runs <= 2; `egu` is ALWAYS allocated: runs > 2 and prefill
+         * fall back to the BF16 tile path, which writes `egu`. Never drop it here.
+         * (Wiring relu2/q/s into MoeQ::declare's op[0]/gq_exp lives in rad_block_moe_q.h.) */
+        m->egu = 0;
+        m->egu = decl_b(b, nm.f("%s", egu_name), RAD_BF16, { slots, eff_w });
+        if (!m->egu) return RAD_E_INVAL;
         m->eff = ActQ{};
         const bool need_eff_x = c.calib ||
                                 !(s.clamp > 0.0 &&
