@@ -2777,7 +2777,7 @@ inline int MoeQ::declare(RadBuilder* b, Names& nm, const Geom& geom, int l,
                                 "sharing pool, and it is not\n", l);
                 return RAD_E_STATE;
             }
-            RadParam sp[12];
+            RadParam sp[13];
             int n_sp = 0;
             sp[n_sp++] = RAD_RANGE("M", 1, sigmoid_scatter_rows);
             sp[n_sp++] = RAD_INT("n_expert", c.n_expert_all);
@@ -2789,7 +2789,7 @@ inline int MoeQ::declare(RadBuilder* b, Names& nm, const Geom& geom, int l,
             }
             sp[n_sp++] = RAD_INT("norm", c.norm_topk);
             sp[n_sp++] = RAD_F64("route_scale", c.route_scale);
-            if (c.router_score && *c.router_score) sp[n_sp++] = RAD_STR("score", c.router_score);
+            if (router_scored) sp[n_sp++] = RAD_STR("score", c.router_score);
             sp[n_sp++] = RAD_STR("dtype", "f32");
             sp[n_sp++] = RAD_INT("expert_base", c.expert_base);
             if (prot_list) sp[n_sp++] = RAD_STR("protect", prot_list);
@@ -2821,7 +2821,7 @@ inline int MoeQ::declare(RadBuilder* b, Names& nm, const Geom& geom, int l,
         const int64_t cap = kMoeRouterFusedRows < 64 ? kMoeRouterFusedRows : 64;
         sigmoid_gemm_scatter_rows = sigmoid_scatter_rows < cap ? sigmoid_scatter_rows : cap;
         if (sigmoid_gemm_scatter_rows > 0) {
-            RadParam sgp[11];
+            RadParam sgp[12];
             int n_sgp = 0;
             sgp[n_sgp++] = RAD_RANGE("M", 1, sigmoid_gemm_scatter_rows);
             sgp[n_sgp++] = RAD_INT("K", glm_router.g.n_embd);
@@ -2830,7 +2830,7 @@ inline int MoeQ::declare(RadBuilder* b, Names& nm, const Geom& geom, int l,
             sgp[n_sgp++] = RAD_INT("top_k", c.top_k);
             sgp[n_sgp++] = RAD_INT("norm", c.norm_topk);
             sgp[n_sgp++] = RAD_F64("route_scale", c.route_scale);
-            if (c.router_score && *c.router_score) sgp[n_sgp++] = RAD_STR("score", c.router_score);
+            if (router_scored) sgp[n_sgp++] = RAD_STR("score", c.router_score);
             sgp[n_sgp++] = RAD_STR("dtype", "bf16");
             sgp[n_sgp++] = RAD_INT("expert_base", c.expert_base);
             if (prot_list) sgp[n_sgp++] = RAD_STR("protect", prot_list);
