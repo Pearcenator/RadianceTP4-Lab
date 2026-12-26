@@ -780,6 +780,10 @@ private:
     enum { kIssueAll = 0, kIssueModel = 1, kIssueSampler = 2, kIssueEarlyModel = 3 };
     std::atomic<int>              issue_what_{kIssueAll};
     std::atomic<int>              step_status_{RAD_OK};
+    /* Per-Engine collective abort latch (Fix #2): packed (epoch<<32)|status for this Engine's TP
+     * steps only. Bound on the stepper thread and each rank thread via collective_abort_bind();
+     * two Engines in one process keep independent latches. */
+    std::atomic<uint64_t>         collective_abort_{0};
     std::atomic<bool>             stopping_{false};
     /* Set only by the stepper thread (after step/gen_loop finishes or in fail_loop) right before
      * barrier_->abort(), so rank threads never exit between the release and join barriers. */
