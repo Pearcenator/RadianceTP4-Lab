@@ -2268,33 +2268,33 @@ __device__ __forceinline__ unsigned short gdp_conv_hist(GdpArgs g, int slot, int
   return ldg_u16(g.cstate + (long)slot * g.cs0 + (long)channel * g.cs1 + (long)p * g.cs2);
 }
 __device__ __forceinline__ unsigned short gdp_conv1(GdpArgs g, const unsigned short* src, int pitch,
-                                                    int channel, int trel, int b0, int slot, bool warm) {
+                                                    int src_off, int gch, int trel, int b0, int slot, bool warm) {
   float acc = 0.f;
 #pragma unroll
   for (int j = 0; j < 4; ++j) {
     const int rel = trel - 3 + j;
-    const float xv = rel >= 0 ? bf16w_lo(ldg_u16(src + (long)(b0 + rel) * pitch + channel))
-                              : bf16w_lo(gdp_conv_hist(g, slot, channel, rel + 3, warm));
-    acc += xv * bf16w_lo(ldg_u16(g.cw + (long)channel * g.cw_ld + j));
+    const float xv = rel >= 0 ? bf16w_lo(ldg_u16(src + (long)(b0 + rel) * pitch + src_off))
+                              : bf16w_lo(gdp_conv_hist(g, slot, gch, rel + 3, warm));
+    acc += xv * bf16w_lo(ldg_u16(g.cw + (long)gch * g.cw_ld + j));
   }
   return bf_rne(gdp_siluf(acc));
 }
 // Eight consecutive channels of one token's conv output, as a uint4. History held as four
 // uint4s; weights loaded a channel pair at a time (two uint2s).
 __device__ __forceinline__ r4d_u32x4 gdp_conv4(GdpArgs g, const unsigned short* src, int pitch,
-                                               int channel, int trel, int b0, int slot, bool warm) {
+                                               int src_off, int gch, int trel, int b0, int slot, bool warm) {
   r4d_u32x4 h[4];
 #pragma unroll
   for (int j = 0; j < 4; ++j) {
     const int rel = trel - 3 + j;
     if (rel >= 0) {
-      h[j] = *(const r4d_u32x4*)(src + (long)(b0 + rel) * pitch + channel);
+      h[j] = *(const r4d_u32x4*)(src + (long)(b0 + rel) * pitch + src_off);
     } else {
       r4d_u32x4 v = { 0u, 0u, 0u, 0u };
       if (warm && g.cstate) {
 #pragma unroll
         for (int e = 0; e < 8; ++e) {
-          const unsigned vv = ldg_u16(g.cstate + (long)slot * g.cs0 + (long)(channel + e) * g.cs1 + (long)(rel + 3) * g.cs2);
+          const unsigned vv = ldg_u16(g.cstate + (long)slot * g.cs0 + (long)(gch + e) * g.cs1 + (long)(rel + 3) * g.cs2);
           if (e & 1) v[e >> 1] |= vv << 16; else v[e >> 1] = vv;
         }
       }
@@ -2304,10 +2304,10 @@ __device__ __forceinline__ r4d_u32x4 gdp_conv4(GdpArgs g, const unsigned short* 
   r4d_u32x4 out = { 0u, 0u, 0u, 0u };
 #pragma unroll 1
   for (int e = 0; e < 8; e += 2) {
-    const uint2 w01 = *(const uint2*)(g.cw + (long)(channel + e) * g.cw_ld);
-    const uint2 w23 = *(const uint2*)(g.cw + (long)(channel + e) * g.cw_ld + 2);
-    const uint2 w01b = *(const uint2*)(g.cw + (long)(channel + e + 1) * g.cw_ld);
-    const uint2 w23b = *(const uint2*)(g.cw + (long)(channel + e + 1) * g.cw_ld + 2);
+    const uint2 w01 = *(const uint2*)(g.cw + (long)(gch + e) * g.cw_ld);
+    const uint2 w23 = *(const uint2*)(g.cw + (long)(gch + e) * g.cw_ld + 2);
+    const uint2 w01b = *(const uint2*)(g.cw + (long)(gch + e + 1) * g.cw_ld);
+    const uint2 w23b = *(const uint2*)(g.cw + (long)(gch + e + 1) * g.cw_ld + 2);
     const float x0 = bf16w_lo(h[0][e >> 1]), x1 = bf16w_hi(h[0][e >> 1]);
     const float y0 = bf16w_lo(h[1][e >> 1]), y1 = bf16w_hi(h[1][e >> 1]);
     const float z0 = bf16w_lo(h[2][e >> 1]), z1 = bf16w_hi(h[2][e >> 1]);
@@ -2405,7 +2405,7 @@ __global__ __launch_bounds__(256) void r4d_gdp_prep_kernel(GdpArgs g, GdpScr sc)
   for (int c = 0; c < 4; ++c) pk[c] = zero;
   if constexpr (FUSE && HN == 2) {
     auto ck = [&](int r, int off) -> r4d_u32x4 {
-      return r < Lc ? gdp_conv4(g, g.k, g.kp, (h * 2 + (r & 1)) * GKD + off, (c0 >> 1) + (r >> 1), b0, cslot, warm) : zero;
+      return r < Lc ? gdp_conv4(g, g.k, g.kp, (h * 2 + (r & 1)) * GKD + off, g.H * GKD + (h * 2 + (r & 1)) * GKD + off, (c0 >> 1) + (r >> 1), b0, cslot, warm) : zero;
     };
     pk[0] = ck(krow0, kpart * 8);       pk[1] = ck(krow0, 64 + kpart * 8);
     pk[2] = ck(krow0 + 32, kpart * 8);  pk[3] = ck(krow0 + 32, 64 + kpart * 8);
@@ -2424,7 +2424,7 @@ __global__ __launch_bounds__(256) void r4d_gdp_prep_kernel(GdpArgs g, GdpScr sc)
     }
   } else if constexpr (FUSE && HN == 4) {
     auto ck = [&](int r, int off) -> r4d_u32x4 {
-      return r < Lc ? gdp_conv4(g, g.k, g.kp, (h * 4 + (r & 3)) * GKD + off, (c0 >> 2) + (r >> 2), b0, cslot, warm) : zero;
+      return r < Lc ? gdp_conv4(g, g.k, g.kp, (h * 4 + (r & 3)) * GKD + off, g.H * GKD + (h * 4 + (r & 3)) * GKD + off, (c0 >> 2) + (r >> 2), b0, cslot, warm) : zero;
     };
     pk[0] = ck(krow0, kpart * 8);       pk[1] = ck(krow0, 64 + kpart * 8);
     pk[2] = ck(krow0 + 32, kpart * 8);  pk[3] = ck(krow0 + 32, 64 + kpart * 8);
@@ -2445,7 +2445,7 @@ __global__ __launch_bounds__(256) void r4d_gdp_prep_kernel(GdpArgs g, GdpScr sc)
     auto ck = [&](int r, int off) -> r4d_u32x4 {
       if (r >= Lc) return zero;
       const int st = c0 + r, tq = divn_c<3>(st);
-      return gdp_conv4(g, g.k, g.kp, (h * 3 + (st - tq * 3)) * GKD + off, tq, b0, cslot, warm);
+      return gdp_conv4(g, g.k, g.kp, (h * 3 + (st - tq * 3)) * GKD + off, g.H * GKD + (h * 3 + (st - tq * 3)) * GKD + off, tq, b0, cslot, warm);
     };
     pk[0] = ck(krow0, kpart * 8);       pk[1] = ck(krow0, 64 + kpart * 8);
     pk[2] = ck(krow0 + 32, kpart * 8);  pk[3] = ck(krow0 + 32, 64 + kpart * 8);
@@ -2467,8 +2467,8 @@ __global__ __launch_bounds__(256) void r4d_gdp_prep_kernel(GdpArgs g, GdpScr sc)
   }
   if constexpr (FUSE) {
     if ((HN < 4 || qrow < 16) && qi_ < Lc) {
-      pq[0] = gdp_conv4(g, g.q, g.qp, h * GKD + qpart * 8, c0_div + qrow, b0, cslot, warm);
-      pq[1] = gdp_conv4(g, g.q, g.qp, h * GKD + 64 + qpart * 8, c0_div + qrow, b0, cslot, warm);
+      pq[0] = gdp_conv4(g, g.q, g.qp, h * GKD + qpart * 8, h * GKD + qpart * 8, c0_div + qrow, b0, cslot, warm);
+      pq[1] = gdp_conv4(g, g.q, g.qp, h * GKD + 64 + qpart * 8, h * GKD + 64 + qpart * 8, c0_div + qrow, b0, cslot, warm);
     }
   } else if ((HN < 4 || qrow < 16) && qi_ < Lc) {
     const unsigned short* qp = g.q + (long)(b0 + c0_div + qrow) * g.qp + (long)h * GKD + qpart * 8;
@@ -3085,13 +3085,13 @@ __global__ __launch_bounds__(256) void r4d_gdp_scan_kernel(GdpArgs g, GdpScr sc)
     const int nq = divn_c<HN>(Lc - 1 - qbase) + 1;
     if constexpr (FUSE && HN == 2) {
       auto ck = [&](int r, int off) -> r4d_u32x4 {
-        return r < Lc ? gdp_conv4(g, g.k, g.kp, (h * 2 + (r & 1)) * GKD + off, (c0 >> 1) + (r >> 1), b0, cslot, warm) : z4;
+        return r < Lc ? gdp_conv4(g, g.k, g.kp, (h * 2 + (r & 1)) * GKD + off, g.H * GKD + (h * 2 + (r & 1)) * GKD + off, (c0 >> 1) + (r >> 1), b0, cslot, warm) : z4;
       };
       pk0 = ck(kr0 + 0, kpart * 8);  pk1 = ck(kr0 + 16, kpart * 8);
       pk2 = ck(kr0 + 32, kpart * 8); pk3 = ck(kr0 + 48, kpart * 8);
     } else if constexpr (FUSE && HN == 4) {
       auto ck = [&](int r, int off) -> r4d_u32x4 {
-        return r < Lc ? gdp_conv4(g, g.k, g.kp, (h * 4 + (r & 3)) * GKD + off, (c0 >> 2) + (r >> 2), b0, cslot, warm) : z4;
+        return r < Lc ? gdp_conv4(g, g.k, g.kp, (h * 4 + (r & 3)) * GKD + off, g.H * GKD + (h * 4 + (r & 3)) * GKD + off, (c0 >> 2) + (r >> 2), b0, cslot, warm) : z4;
       };
       pk0 = ck(kr0 + 0, kpart * 8);  pk1 = ck(kr0 + 16, kpart * 8);
       pk2 = ck(kr0 + 32, kpart * 8); pk3 = ck(kr0 + 48, kpart * 8);
@@ -3099,7 +3099,7 @@ __global__ __launch_bounds__(256) void r4d_gdp_scan_kernel(GdpArgs g, GdpScr sc)
       auto ck = [&](int r, int off) -> r4d_u32x4 {
         if (r >= Lc) return z4;
         const int st = c0 + r, tq = divn_c<3>(st);
-        return gdp_conv4(g, g.k, g.kp, (h * 3 + (st - tq * 3)) * GKD + off, tq, b0, cslot, warm);
+        return gdp_conv4(g, g.k, g.kp, (h * 3 + (st - tq * 3)) * GKD + off, g.H * GKD + (h * 3 + (st - tq * 3)) * GKD + off, tq, b0, cslot, warm);
       };
       pk0 = ck(kr0 + 0, kpart * 8);  pk1 = ck(kr0 + 16, kpart * 8);
       __asm__ volatile("" : "+v"(pk0), "+v"(pk1) : : "memory");
@@ -3136,9 +3136,9 @@ __global__ __launch_bounds__(256) void r4d_gdp_scan_kernel(GdpArgs g, GdpScr sc)
     pq0 = pq1 = z4;
     if constexpr (FUSE) {
       if (qrow < kMaxQ && qrow < nq) {
-        pq0 = gdp_conv4(g, g.q, g.qp, h * GKD + qpart * 8, c0_div + qrow, b0, cslot, warm);
+        pq0 = gdp_conv4(g, g.q, g.qp, h * GKD + qpart * 8, h * GKD + qpart * 8, c0_div + qrow, b0, cslot, warm);
         __asm__ volatile("" : "+v"(pq0) : : "memory");
-        pq1 = gdp_conv4(g, g.q, g.qp, h * GKD + 64 + qpart * 8, c0_div + qrow, b0, cslot, warm);
+        pq1 = gdp_conv4(g, g.q, g.qp, h * GKD + 64 + qpart * 8, h * GKD + 64 + qpart * 8, c0_div + qrow, b0, cslot, warm);
       }
       __asm__ volatile("" : "+v"(pq0), "+v"(pq1) : : "memory");
     } else if (qrow < kMaxQ && qrow < nq) {
@@ -3149,11 +3149,13 @@ __global__ __launch_bounds__(256) void r4d_gdp_scan_kernel(GdpArgs g, GdpScr sc)
     if constexpr (FUSE) {
       const int i0 = (w >> 1) * 16 + 8 * hi;
       const int el = sl * GVS + (w & 1) * 16 + lo;
-      const int vbase = g.H * (1 + HN) * GKD + h * HN * g.V + el;
+      // v_off is slice-relative (the g.v pointer already sits on the v slice); gch adds
+      // the [q | k] conv_dim prefix, matching the writeback's global channel.
       auto cv = [&](int r) -> unsigned {
         if (i0 + r >= Lc) return 0u;
         const int st = c0 + i0 + r, tq = divn_c<HN>(st);
-        return gdp_conv1(g, g.v, g.vp, vbase + (st - tq * HN) * g.V, tq, b0, cslot, warm);
+        const int v_off = (h * HN + (st - tq * HN)) * g.V + el;
+        return gdp_conv1(g, g.v, g.vp, v_off, g.H * (1 + HN) * GKD + v_off, tq, b0, cslot, warm);
       };
 #pragma unroll 1
       for (int r = 0; r < 8; ++r) { if (r < 4) pv0[r] = cv(r); else pv1[r - 4] = cv(r); }
