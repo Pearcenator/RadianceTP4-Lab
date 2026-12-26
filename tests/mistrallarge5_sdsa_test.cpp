@@ -663,4 +663,93 @@ TEST(sdsa_streamed_cache_only_pass_writes_mirror_only) {
     CHECK_EQ(idx, 1);
 }
 
+static int count_issued(const std::vector<std::string>& ops, const char* name) {
+    int n = 0;
+    for (const auto& o : ops) n += o == name;
+    return n;
+}
+
+/* TP4 row-shard at decode/verify heights (T >= 4, below the old 128 gate): each rank scores
+ * only its R = shard_run_rows(T) rows into slots_part, then both all_gathers run on every
+ * rank. Ranks past T (rn == 0) skip q-norm/iq/gate/score/select but still gather, so the
+ * collective stays in lockstep; T == 3 stays unsharded. */
+TEST(sdsa_row_shard_tp4_small_T) {
+    for (int rank = 0; rank < 4; ++rank) {
+        const Geom g = sdsa_geom(false, 4, rank, 16);
+        auto x = build(g, false);
+        REQUIRE(x);
+        Built& B = *x;
+        CHECK(B.blk[0].op_gather_slots != 0 && B.blk[0].op_gather_len != 0);
+        const RecBuf* sp = find_b(B.b, "sdsa.slots_part");
+        REQUIRE(sp);
+        CHECK_EQ(sp->d.shape[0], 4);  /* shard_run_rows(16) */
+        CHECK_EQ(sp->d.shape[1], 2048);
+        CHECK_EQ(find_b(B.b, "sdsa.slots")->d.shape[0], 16);  /* 4 * R */
+        const int64_t R = Sdsa::shard_run_rows(16);
+        auto expect = [&](int64_t T) {
+            const int64_t rn = std::max<int64_t>(0, std::min(R, T - (int64_t)rank * R));
+            std::vector<std::string> ops;
+            run_step(B, {}, {(int)T}, T, &ops, 2500);
+            CHECK_EQ(count_issued(ops, "all_gather"), 4);        /* both, per layer */
+            CHECK_EQ(count_issued(ops, "dsa_token_score"), rn > 0 ? 2 : 0);
+            CHECK_EQ(count_issued(ops, "dsa_token_select"), rn > 0 ? 2 : 0);
+            CHECK_EQ(count_issued(ops, "layernorm"), rn > 0 ? 2 : 0);
+            CHECK_EQ(count_issued(ops, "dsa_index_store"), 2);   /* full-T on every rank */
+            CHECK_EQ(count_issued(ops, "kv_store"), 2);
+        };
+        expect(4);   /* rank 0: rn=4; ranks 1..3: rn=0, gathers only */
+        expect(5);   /* rank 1: rn=1; ranks 2..3: rn=0 */
+        expect(16);  /* every rank: rn=4 */
+        std::vector<std::string> ops3;
+        run_step(B, {}, {3}, 3, &ops3, 2500);  /* below the threshold: unsharded */
+        CHECK_EQ(count_issued(ops3, "all_gather"), 0);
+        CHECK_EQ(count_issued(ops3, "dsa_token_score"), 2);
+    }
+}
+
+/* S > 1 sharded steps need op_row_iota/op_cu_sub for ranks with r0 > 0; an rn == 0 rank
+ * issues neither, but still issues both all_gathers. */
+TEST(sdsa_row_shard_tp4_multiseq_iota) {
+    {
+        auto x = build(sdsa_geom(false, 4, 1, 16), false);
+        REQUIRE(x);
+        std::vector<std::string> ops;
+        run_step(*x, {}, {3, 2}, 5, &ops, 2500);  /* rank 1: r0=4, rn=1 */
+        CHECK_EQ(count_issued(ops, "iota"), 2);
+        CHECK_EQ(count_issued(ops, "sub_i32"), 2);
+        CHECK_EQ(count_issued(ops, "dsa_token_score"), 2);
+        CHECK_EQ(count_issued(ops, "all_gather"), 4);
+    }
+    {
+        auto x = build(sdsa_geom(false, 4, 3, 16), false);
+        REQUIRE(x);
+        std::vector<std::string> ops;
+        run_step(*x, {}, {3, 2}, 5, &ops, 2500);  /* rank 3: r0=12, rn=0 */
+        CHECK_EQ(count_issued(ops, "iota"), 0);
+        CHECK_EQ(count_issued(ops, "sub_i32"), 0);
+        CHECK_EQ(count_issued(ops, "dsa_token_score"), 0);
+        CHECK_EQ(count_issued(ops, "all_gather"), 4);
+    }
+}
+
+/* RADIANCE_DSA_ROW_SHARD=0 (and a raised RADIANCE_DSA_ROW_SHARD_MIN) keep declare unsharded
+ * and bit-identical to the pre-shard graph. */
+TEST(sdsa_row_shard_env_off) {
+    setenv("RADIANCE_DSA_ROW_SHARD", "0", 1);
+    auto x = build(sdsa_geom(false, 4, 0, 16), false);
+    unsetenv("RADIANCE_DSA_ROW_SHARD");
+    REQUIRE(x);
+    CHECK_EQ((int)x->blk[0].op_gather_slots, 0);
+    CHECK(find_b(x->b, "sdsa.slots_part") == nullptr);
+    std::vector<std::string> ops;
+    run_step(*x, {}, {4}, 4, &ops, 2500);
+    CHECK_EQ(count_issued(ops, "all_gather"), 0);
+    CHECK_EQ(count_issued(ops, "dsa_token_score"), 2);
+    setenv("RADIANCE_DSA_ROW_SHARD_MIN", "128", 1);
+    auto y = build(sdsa_geom(false, 4, 0, 16), false);
+    unsetenv("RADIANCE_DSA_ROW_SHARD_MIN");
+    REQUIRE(y);
+    CHECK_EQ((int)y->blk[0].op_gather_slots, 0);
+}
+
 RAD_TEST_MAIN()
