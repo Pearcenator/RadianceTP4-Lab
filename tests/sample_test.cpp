@@ -1577,6 +1577,29 @@ struct HostChain {
         return RAD_OK;
     }
 
+    /* One drafter greedy pass: stage `n` greedy rows and run the chain. */
+    int greedy_run(int64_t n, const std::vector<float>& lg, std::vector<int32_t>* out) {
+        if ((int64_t)lg.size() != n * nv) return RAD_E_SHAPE;
+        const int bs = s.build_greedy(n);
+        if (bs < 0) return bs;
+        std::memcpy(ctx.buf_ptr(logits), lg.data(), lg.size() * sizeof(float));
+        int32_t* t = (int32_t*)ctx.buf_ptr(tokens);
+        for (int64_t i = 0; i < n; ++i) t[i] = -7;
+        RadBatch batch{};
+        batch.phase = RAD_PHASE_DECODE;
+        batch.n_tok = n;
+        batch.n_seq = n;
+        cur = this;
+        st = RAD_OK;
+        const int rs = ctx.run_step(&batch);
+        cur = nullptr;
+        if (rs < 0) return rs;
+        if (st < 0) return st;
+        rad_stream_sync(ctx.stream());
+        out->assign(t, t + n);
+        return RAD_OK;
+    }
+
     int32_t step1(Request& r, const std::vector<float>& lg) {
         std::vector<int32_t> tok;
         CHECK_OK(step({ &r }, lg, &tok));
@@ -3898,6 +3921,81 @@ TEST(a_top1_row_issues_no_candidate_cut) {
     Request b = make_req(2, { 1 }, two);
     CHECK_OK(ch.step({ &b }, lg, &tok));
     for (const char* op : kCuts) CHECK(issued(op));
+}
+
+/* Repeated drafter greedy passes stage identical rows: the second run skips the params upload
+ * and still argmaxes identically. An intervening build_step overwrites the plane, so the next
+ * greedy pass uploads again. */
+TEST(repeated_greedy_passes_skip_the_unchanged_params_upload) {
+    HostChain ch(32, 2, 0);
+    NEED_CHAIN(ch)
+    std::vector<float> lg(2 * 32, 0.0f);
+    lg[5] = 20.0f;
+    lg[32 + 9] = 20.0f;
+    std::vector<int32_t> tok, tok2;
+    CHECK_OK(ch.greedy_run(2, lg, &tok));
+    CHECK_EQ(tok[0], 5);
+    CHECK_EQ(tok[1], 9);
+    CHECK_EQ(ch.s.run_stats().params_uploaded, (int64_t)1);
+    CHECK_EQ(ch.s.run_stats().params_skipped, (int64_t)0);
+    CHECK_OK(ch.greedy_run(2, lg, &tok2));
+    CHECK(tok2 == tok);
+    CHECK_EQ(ch.s.run_stats().params_uploaded, (int64_t)1);
+    CHECK_EQ(ch.s.run_stats().params_skipped, (int64_t)1);
+    /* A build_step step in between overwrites buf_params_; the greedy pass must re-upload. */
+    Request a = make_req(1, { 1 }, greedy_params());
+    std::vector<float> one(32, 0.0f);
+    one[7] = 20.0f;
+    std::vector<int32_t> t1;
+    CHECK_OK(ch.step({ &a }, one, &t1));
+    CHECK_EQ(t1[0], 7);
+    CHECK_OK(ch.greedy_run(2, lg, &tok2));
+    CHECK(tok2 == tok);
+    CHECK_EQ(ch.s.run_stats().params_uploaded, (int64_t)3);
+    CHECK_EQ(ch.s.run_stats().params_skipped, (int64_t)1);
+}
+
+/* A coupled traversal step uploads the couple and trav planes once and issues no candidate cut
+ * (top_p at its default, top_k full); a following greedy pass uploads neither plane, and
+ * repeating the coupled step reproduces the accepted tokens bit for bit. */
+TEST(coupled_verify_planes_upload_only_for_chain_steps) {
+    HostChain ch(64, 2, 3, nullptr, 8, "spechub.so", true, false, true);
+    NEED_CHAIN(ch)
+    const int32_t draft[3] = { 21, 22, 23 };
+    RadMtpCoupleState bound[3];
+    Request r = bind_couple_req(ch, 7, { 1, 2, 3 }, draft, 3, bound);
+    std::vector<float> lg(4 * 64, 0.0f);
+    lg[0 * 64 + 21] = 20.0f;
+    lg[1 * 64 + 22] = 20.0f;
+    lg[2 * 64 + 23] = 20.0f;
+    lg[3 * 64 + 9] = 20.0f;
+    std::vector<int32_t> tok;
+    CHECK_OK(ch.step({ &r }, lg, &tok));
+    CHECK_EQ(tok[0], 21);
+    CHECK_EQ(tok[1], 22);
+    CHECK_EQ(tok[2], 23);
+    CHECK_EQ(tok[3], 9);
+    CHECK_EQ(ch.s.run_stats().couple_uploaded, (int64_t)1);
+    CHECK_EQ(ch.s.run_stats().trav_uploaded, (int64_t)1);
+    CHECK_EQ(ch.s.run_stats().topp_issued, (int64_t)0);
+    CHECK_EQ(ch.s.run_stats().minp_issued, (int64_t)0);
+    CHECK_EQ(ch.s.run_stats().typical_issued, (int64_t)0);
+    CHECK_EQ(ch.s.run_stats().xtc_issued, (int64_t)0);
+    std::vector<float> gl(2 * 64, 0.0f);
+    gl[3] = 20.0f;
+    gl[64 + 4] = 20.0f;
+    std::vector<int32_t> gt;
+    CHECK_OK(ch.greedy_run(2, gl, &gt));
+    CHECK_EQ(gt[0], 3);
+    CHECK_EQ(gt[1], 4);
+    CHECK_EQ(ch.s.run_stats().couple_uploaded, (int64_t)1);
+    CHECK_EQ(ch.s.run_stats().trav_uploaded, (int64_t)1);
+    CHECK_OK(ch.s.set_mtp_couple(r.id, bound, 3));
+    std::vector<int32_t> tok2;
+    CHECK_OK(ch.step({ &r }, lg, &tok2));
+    CHECK(tok2 == tok);
+    CHECK_EQ(ch.s.run_stats().couple_uploaded, (int64_t)2);
+    CHECK_EQ(ch.s.run_stats().trav_uploaded, (int64_t)2);
 }
 
 TEST(accept_tree_invalid_args_and_accept_cut_at_eog_boundaries) {
