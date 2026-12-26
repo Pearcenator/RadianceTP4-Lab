@@ -6,12 +6,12 @@
 
 ## Active Production Models & Verified Configs
 
-[![RadianceTP4-Lab Production Model Decode and Prefill Benchmarks](docs/benchmarks/summary.svg)](https://pearcenator.github.io/RadianceTP4-Lab/)
+[![RadianceTP4-Lab Production Model Decode and Prefill Benchmarks](docs/benchmarks/summary.svg?v=20261225T223530Z)](https://pearcenator.github.io/RadianceTP4-Lab/)
 
 **[Open Interactive Benchmark Dashboard (filter by model, decode/prefill curves, and history over time)](https://pearcenator.github.io/RadianceTP4-Lab/)** · Raw ledger: [`docs/benchmarks/history.json`](docs/benchmarks/history.json)
 
 <!-- BENCHMARKS-TABLE:START -->
-Measured on **Radiance `v2.13.0` + TP4-Lab (Waves A–F)** (`BetterBench v26.12.2.2`, `210 W` per card, `tp-wire: exact`, PCIe 4.0 x16 root ports; auto-synced from [`docs/benchmarks/history.json`](docs/benchmarks/history.json) via [`scripts/record_benchmark.py`](scripts/record_benchmark.py) · updated Dec 25, 2026 · 4:35 p.m. CST):
+Measured on **Radiance `v2.13.0` + TP4-Lab (Waves A–F + Batch 5)** (`BetterBench v26.12.2.2`, `210 W` per card, `tp-wire: exact`, PCIe 4.0 x16 root ports; auto-synced from [`docs/benchmarks/history.json`](docs/benchmarks/history.json) via [`scripts/record_benchmark.py`](scripts/record_benchmark.py) · updated Dec 25, 2026 · 4:35 p.m. CST):
 
 | Model | Role / Quant | Container / Weights | Weighted Decode | Prefill 64K | Code / Reasoning | TTFT p50 | Notes / Required Env | TP4 Config |
 | --- | --- | --- | ---: | ---: | ---: | ---: | --- | --- |

@@ -11,6 +11,7 @@ import datetime as dt
 import html
 import json
 import math
+import re
 import statistics
 from pathlib import Path
 from typing import Any
@@ -481,7 +482,7 @@ def render_summary_svg_text(hist: dict[str, Any]) -> str:
         "</defs>",
         f'<rect class="bg" x="0.5" y="0.5" width="{width-1}" height="{height-1}" rx="10" />',
         f'<text class="title" x="{pad_x}" y="34">RadianceTP4-Lab · Production Model Speeds (4x R9700, 210 W)</text>',
-        f'<text class="sub" x="{pad_x}" y="56">Radiance v2.13.0 + TP4-Lab (Waves A-F) · BetterBench 26.12.2.2 weighted decode &amp; 64K cold prefill</text>',
+        f'<text class="sub" x="{pad_x}" y="56">Radiance v2.13.0 + TP4-Lab (Waves A-F + Batch 5) · BetterBench 26.12.2.2 weighted decode &amp; 64K cold prefill</text>',
         f'<rect class="badge" x="{width - pad_x - 196}" y="20" width="196" height="24" rx="12" />',
         f'<text class="badge-txt" x="{width - pad_x - 98}" y="35.5" text-anchor="middle">gfx1201 · 128 GiB VRAM</text>',
         f'<line class="grid" x1="{pad_x}" y1="{header_h - 6}" x2="{width - pad_x}" y2="{header_h - 6}" />',
@@ -606,7 +607,7 @@ def render_readme_table(hist: dict[str, Any]) -> str:
     updated_cst = hist.get("updated_cst") or format_central(dt.datetime.now(dt.timezone.utc))
     header = [
         README_START,
-        f"Measured on **Radiance `v2.13.0` + TP4-Lab (Waves A–F)** (`BetterBench v26.12.2.2`, `210 W` per card, `tp-wire: exact`, PCIe 4.0 x16 root ports; auto-synced from [`docs/benchmarks/history.json`](docs/benchmarks/history.json) via [`scripts/record_benchmark.py`](scripts/record_benchmark.py) · updated {updated_cst}):",
+        f"Measured on **Radiance `v2.13.0` + TP4-Lab (Waves A–F + Batch 5)** (`BetterBench v26.12.2.2`, `210 W` per card, `tp-wire: exact`, PCIe 4.0 x16 root ports; auto-synced from [`docs/benchmarks/history.json`](docs/benchmarks/history.json) via [`scripts/record_benchmark.py`](scripts/record_benchmark.py) · updated {updated_cst}):",
         "",
         "| Model | Role / Quant | Container / Weights | Weighted Decode | Prefill 64K | Code / Reasoning | TTFT p50 | Notes / Required Env | TP4 Config |",
         "| --- | --- | --- | ---: | ---: | ---: | ---: | --- | --- |",
@@ -624,6 +625,14 @@ def sync_readme(hist: dict[str, Any], readme_path: Path, check_only: bool = Fals
         return True
     want_block = render_readme_table(hist)
     new_text = cur[:i0] + want_block + cur[i1 + len(README_END):]
+    # Bust GitHub's Camo/CDN image cache whenever history.json updates so summary.svg never shows stale numbers.
+    vtag = re.sub(r"[^0-9A-Za-z]", "", str(hist.get("updated_utc") or ""))
+    if vtag:
+        new_text = re.sub(
+            r"docs/benchmarks/summary\.svg(?:\?v=[0-9A-Za-z_-]+)?",
+            f"docs/benchmarks/summary.svg?v={vtag}",
+            new_text,
+        )
     if check_only:
         return new_text == cur
     if new_text != cur:
