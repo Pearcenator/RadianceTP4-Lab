@@ -409,6 +409,10 @@ int Sampler::declare(RadBuilder* b, const SamplerConfig& cfg) {
 }
 
 int Sampler::stage_alloc() {
+    /* Fresh staging (and possibly a fresh buf_params_): no cached upload describes it, even
+     * if the allocator reuses the old greedy_stage_ address. */
+    params_cached_stage_ = nullptr;
+    params_cached_n_ = -1;
     const int64_t rows = rows_for(cfg_);
     /* At most one entry per request; reserved here so a coupled step never allocates. */
     couple_build_.seqs.reserve((size_t)cfg_.max_seqs);
@@ -484,6 +488,10 @@ void Sampler::stage_free() {
     greedy_stage_ = nullptr;
     late_stage_   = nullptr;
     cur_stage_    = nullptr;
+    /* The device plane is freed with the staging; a re-alloc at the same address must not
+     * hit the greedy-upload cache and skip its first upload. */
+    params_cached_stage_ = nullptr;
+    params_cached_n_ = -1;
     hist_stage_   = nullptr;
     brk_stage_    = nullptr;
     ngram_stage_    = nullptr;
