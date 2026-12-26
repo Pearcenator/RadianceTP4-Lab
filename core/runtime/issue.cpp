@@ -1777,6 +1777,25 @@ void Ctx::live_pass_done() {
     ahead_ids_ = 0;
 }
 
+/* How long the step path waits for a gather-ahead worker before falling back, in ms.
+ * Default 0 (nonblocking): a busy slot falls straight through to the synchronous gather,
+ * whose launch writes the live `out` tensor directly -- never the worker's slot buffer -- so
+ * the fallback is bit-identical and cannot race the worker. The old 50 ms cap turned a
+ * lagging worker into a 50 ms upd-p99 spike on every chunk it trailed. RADIANCE_ENGRAM_AHEAD_WAIT_MS
+ * restores a bounded wait (clamped to [0, 50] ms) for deployments that prefer hit rate over
+ * tail latency. Parsed once; the step path pays one load. */
+static int ga_wait_ms() {
+    static const int ms = [] {
+        const char* v = std::getenv("RADIANCE_ENGRAM_AHEAD_WAIT_MS");
+        if (!v || !*v) return 0;
+        char* end = nullptr;
+        const long x = std::strtol(v, &end, 10);
+        if (end == v || x < 0) return 0;
+        return x > 50 ? 50 : (int)x;
+    }();
+    return ms;
+}
+
 int Ctx::gather_ahead_find(rad_op h) const {
     if (!gather_ahead_) return -1;
     for (size_t i = 0; i < gather_ahead_->slots.size(); ++i)
@@ -1853,10 +1872,14 @@ bool Ctx::gather_ahead_try(int si, const RadTensor* t, int n_t, int64_t n) {
     int rc = RAD_E_INVAL;
     {
         std::unique_lock<std::mutex> lk(st.mu);
-        /* Bounded wait: a slot whose worker is still gathering (or stuck) must not
-         * starve the step path in a mixed batch -- fall through to the synchronous
-         * kernel and let gather_ahead_schedule() wait for the worker instead. */
-        if (st.cv.wait_for(lk, std::chrono::milliseconds(50), [&] { return !s.busy; })) {
+        /* Nonblocking by default (ga_wait_ms): a slot whose worker is still gathering
+         * (or stuck) must not starve the step path -- fall through to the synchronous
+         * kernel, which writes the live `out` tensor, never s.rows. Safety: !busy is
+         * published under st.mu only after the worker's launch returns, so observing
+         * !busy here (under the same mutex) happens-after the worker's last write to
+         * s.rows/s.ids; and only this step thread enqueues new jobs, so no worker can
+         * start writing the slot again until gather_ahead_schedule() re-checks !busy. */
+        if (st.cv.wait_for(lk, std::chrono::milliseconds(ga_wait_ms()), [&] { return !s.busy; })) {
             have = s.have;
             ahead_m = s.ahead_m;
             rc = s.rc;
@@ -2015,9 +2038,12 @@ void Ctx::gather_ahead_schedule(rad_op h, const RadArgs& a, RadLaunchFn launch, 
     GatherAheadSlot& s = st.slots[(size_t)si];
     {
         std::unique_lock<std::mutex> lk(st.mu);
-        /* Bounded like gather_ahead_try: a busy slot must not starve a mixed
-         * batch's step path; the next chunk's schedule retries once it drains. */
-        if (!st.cv.wait_for(lk, std::chrono::milliseconds(50), [&] { return !s.busy; })) return;
+        /* Nonblocking by default (ga_wait_ms): a busy slot must not starve a mixed
+         * batch's step path; the next chunk's schedule retries once it drains.
+         * On timeout return WITHOUT touching the slot: the worker still owns
+         * s.rows/s.ids (busy is cleared only under st.mu after its launch returns),
+         * so resizing/filling them here would race its writes. */
+        if (!st.cv.wait_for(lk, std::chrono::milliseconds(ga_wait_ms()), [&] { return !s.busy; })) return;
     }
     s.ids.resize((size_t)M_a);
     for (int64_t m = 0; m < M_a; ++m) {
