@@ -2163,12 +2163,21 @@ inline int MoeQ::declare(RadBuilder* b, Names& nm, const Geom& geom, int l,
      * is only issued for rows <= 4. Declared beside op[0] (same params plus
      * relu2/limit/round); `limit` must be a power of two, as the kernel's exact-inv path
      * requires. Default-off was conservative opt-in only: the epilogue is bit-identical to
-     * the standalone path (bf16-rounded clamp before relu2/FWHT-128/group-128 i8 quant). */
+     * the standalone path (bf16-rounded clamp before relu2/FWHT-128/group-128 i8 quant).
+     * Multi-cohort is strictly safe: cohorts partition the experts and each cohort's fused
+     * launch writes only its own rows' cq/cs (dropped rows zeroed), exactly as the existing
+     * op_gu_gated loop does before skipping gq_exp.step; all_fused requires every cohort to
+     * qualify, else ml5_fused_w1 stays false and the unfused op[0]+gq_exp path runs. */
     ml5_fused_w1 = false;
     {
         const char* fw_env = std::getenv("RADIANCE_ML5_FUSED_W1");
         int fw_exp = 0;
-        const bool fw_on = !(fw_env && std::strcmp(fw_env, "0") == 0);
+        /* RADIANCE_ML5_FUSED_W1=0 or false disables cleanly (any other value leaves it on). */
+        const bool fw_off = fw_env && (std::strcmp(fw_env, "0") == 0 ||
+                                       std::strcmp(fw_env, "false") == 0 ||
+                                       std::strcmp(fw_env, "False") == 0 ||
+                                       std::strcmp(fw_env, "FALSE") == 0);
+        const bool fw_on = !fw_off;
         const bool fw_ok = fw_on && !cohorts.empty() && ncls == 2 && !c.cyclic6 &&
                            prot.empty() && gu == 1 && !src.experts_gate_up_bias && !c.calib &&
                            !c.calib_exp_hook.fn && !down_codebook_fp8 && a8 && rot &&

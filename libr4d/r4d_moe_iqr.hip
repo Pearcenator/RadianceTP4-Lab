@@ -517,6 +517,10 @@ __device__ __forceinline__ void moe_iqr_body(R4D_MOEIQR_PARAMS, uint32_t bx, uin
     const uint32_t part = inv_ft ? __umulhi(ty, inv_ft) : 0u, tin = ty - part * ft;
     const bool pad = tin * 16u >= fc;
     const uint32_t rt = part * (fc / 16u) + tin, row0 = rt * 16u;
+    /* Block-local column of this tile in s_fus: the block owns kCols = RTB*TPW*16 columns
+     * starting at ycol0 = by*kCols, and the tile's 16 columns are block-local here. The fused
+     * epilogue reads s_fus[mr][lane*4+j] over 0..127 (FUSED: RTB==1, TPW==8 => lcol == tw*16). */
+    const uint32_t lcol = ty * 16u - ycol0;
 
     /* The one-token accumulation, for every row of the run. A pair is dot_run's own two rows (their
      * partials do not meet); a leftover row is its one-row form. The cross-wave sum is the dot
@@ -589,7 +593,7 @@ __device__ __forceinline__ void moe_iqr_body(R4D_MOEIQR_PARAMS, uint32_t bx, uin
                 /* Round to bf16 first: the standalone path feeds bf16 `egu` into
                  * relu2_clamped_had_quant_i8g, so the fused relu2/FWHT must see the
                  * same bf16-rounded input for bit-exactness. */
-                s_fus[m][tin * 16u + q] = !pad && dok[m]
+                s_fus[m][lcol + q] = !pad && dok[m]
                     ? bf16w_hi(bf16_hi_rne_nan(o * row_scale<F>(c, row0 + q))) : 0.0f;
         } else if (m < nrows) {
             Y[(size_t)(rs + m) * y_ld + part * fy + tin * 16u + q] =
@@ -627,7 +631,7 @@ __device__ __forceinline__ void moe_iqr_body(R4D_MOEIQR_PARAMS, uint32_t bx, uin
                 const float o = r4d_pick(lane < 16u, v[0], v[1]);
                 const uint32_t m = lane >> 4, q = red16_row(lane);
                 if (m < nr)
-                    s_fus[base + m][tin * 16u + q] = !pad && pok[m]
+                    s_fus[base + m][lcol + q] = !pad && pok[m]
                         ? bf16w_hi(bf16_hi_rne_nan(o * row_scale<F>(c, row0 + q))) : 0.0f;
             }
             return;
