@@ -4064,7 +4064,8 @@ extern "C" int RAD_AR_FN(ar_row_decl_ok)(RadInitFn init, RadLaunchFn launch) {
            launch == RAD_AR_FN(rad_ar_rmsnorm_post_had_quant_i8g_4rank) ||
            launch == RAD_AR_FN(rad_ar_rmsnorm_quant_i8) ||
            launch == RAD_AR_FN(rad_ar_rmsnorm_quant_i8g) ||
-           launch == RAD_AR_FN(rad_ar_rmsnorm_quant_i8_4rank);
+           launch == RAD_AR_FN(rad_ar_rmsnorm_quant_i8_4rank) ||
+           launch == RAD_AR_FN(rad_ar_rmsnorm_4rank);
 }
 #endif
 
