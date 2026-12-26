@@ -6864,6 +6864,192 @@ TEST(a_restore_reservation_the_pool_cannot_back_is_cut_and_goes_back_whole) {
     CHECK_EQ(f.kv.held_blocks(cg[0]), 0ll);
     CHECK_EQ(f.kv.held_blocks(cg[1]), 0ll);
 }
+/* Asymmetric restore (M -> N): the producer's host slot lays each (group, layer) at a padded
+ * pitch, and this rank takes only a head sub-slice of each fragment. The batched list path must
+ * land every row at its dec offset and touch nothing outside the sub-slice (the pool is first
+ * filled with 0xEE, so a pitch error writes a visible byte). */
+TEST(an_asymmetric_slice_restore_lands_head_sub_slices_byte_identical) {
+    if (!device_is_host()) SKIP("the tier transfer needs the host backend (%s here)", device_backend_name());
+    Registry reg;
+    REQUIRE_EQ(reg.load_plugin(rows_plugin(), 0), RAD_OK);
+    Fixture f;
+    f.cfg.checkpoint_slots = 0;
+    REQUIRE_EQ(f.build_groups(two_paged_groups()), RAD_OK);
+    const std::vector<int32_t>& cg = f.pc.entry_groups();
+    REQUIRE_EQ(cg.size(), 2u);
+    IdleTiers t;
+    CHECK_OK(t.configure(tier_config(1 << 20, 1024)));
+    TierExec x;
+    REQUIRE_EQ(x.configure(&reg, &f.kv, &t, cg, /*max_batch=*/2, /*max_copy=*/64,
+                           /*max_chain=*/64, /*leader=*/true, /*device=*/0, /*slot_off=*/0,
+                           /*shared=*/nullptr), RAD_OK);
+    /* Staging-entry offsets, as configure() lays them (no replicated groups: cached order). */
+    int64_t dec_off[2];
+    int64_t entry = 0;
+    for (int gi = 0; gi < 2; ++gi) {
+        dec_off[gi] = entry;
+        entry += f.kv.plan(cg[(size_t)gi])->n_layers * f.kv.plan(cg[(size_t)gi])->layer_bytes_per_block();
+    }
+    REQUIRE(entry > 0);
+    /* Pre layout: padded layer pitch, a 5-byte head skipped on both ends, tail padding. */
+    const int64_t skip = 5, pad = 13;
+    int64_t pre_off[2], pre_pitch[2];
+    int64_t pre_slot = 11;
+    for (int gi = 0; gi < 2; ++gi) {
+        const KVGroupPlan* p = f.kv.plan(cg[(size_t)gi]);
+        pre_off[gi] = pre_slot;
+        pre_pitch[gi] = p->layer_bytes_per_block() + pad;
+        pre_slot += p->n_layers * pre_pitch[gi] + 3;
+    }
+    pre_slot += 29;
+    HostArena from;
+    REQUIRE_EQ(from.open(pre_slot, pre_slot * 8), RAD_OK);
+    int32_t got = 0;
+    const int32_t s0 = from.alloc_run(4, &got);
+    REQUIRE_EQ(got, 4);
+    auto want = [](int slot, int gi, int64_t l, int64_t i) {
+        return (unsigned char)(0x31 + slot * 37 + gi * 11 + (int)(l * 5) + (int)i);
+    };
+    for (int32_t s = 0; s < 4; ++s) {
+        char* slot = (char*)from.at(s0 + s);
+        REQUIRE(slot != nullptr);
+        std::memset(slot, 0x5A, (size_t)pre_slot);
+        for (int gi = 0; gi < 2; ++gi) {
+            const KVGroupPlan* p = f.kv.plan(cg[(size_t)gi]);
+            for (int64_t l = 0; l < p->n_layers; ++l)
+                for (int64_t i = skip; i < p->layer_bytes_per_block(); ++i)
+                    slot[pre_off[gi] + l * pre_pitch[gi] + i] = want(s, gi, l, i - skip);
+        }
+    }
+    TierExec::SliceMap sm;
+    sm.pre_slot_bytes = pre_slot;
+    for (int gi = 0; gi < 2; ++gi) {
+        TierExec::SliceMap::Group g;
+        TierExec::SliceMap::Piece pc;
+        pc.pre_group_off = pre_off[gi];
+        pc.pre_layer_bytes = pre_pitch[gi];
+        pc.pre_slice_off = skip;
+        pc.dec_slice_off = skip;
+        pc.bytes = f.kv.plan(cg[(size_t)gi])->layer_bytes_per_block() - skip;
+        g.pieces.push_back(pc);
+        sm.groups.push_back(g);
+    }
+    /* Pool rows start as 0xEE so anything outside the sub-slice that moves is caught. */
+    for (int32_t g : cg) {
+        const KVGroupPlan* p = f.kv.plan(g);
+        for (int64_t l = 0; l < p->n_layers; ++l)
+            std::memset((char*)p->base + l * p->layer_stride(), 0xEE, (size_t)p->layer_stride());
+    }
+    std::vector<TierJob> jobs(4);
+    for (int i = 0; i < 4; ++i) {
+        jobs[(size_t)i].kind = TierJob::Kind::ToDevice;
+        jobs[(size_t)i].host_slot = s0 + i;
+    }
+    RadStream compute = nullptr;
+    REQUIRE_EQ(rad_stream_create(&compute, 0), RAD_OK);
+    std::vector<char> ok;
+    CHECK_OK(x.issue_restore(jobs, compute, &ok, &from, /*reserved=*/false, &sm));
+    REQUIRE_EQ(ok.size(), 4u);
+    for (char c : ok) CHECK(c);
+    CHECK_OK(rad_stream_sync(compute));
+    for (int i = 0; i < 4; ++i) {
+        for (int gi = 0; gi < 2; ++gi) {
+            const KVGroupPlan* p = f.kv.plan(cg[(size_t)gi]);
+            const int32_t b = jobs[(size_t)i].blocks[(size_t)gi];
+            REQUIRE(b >= 0);
+            for (int64_t l = 0; l < p->n_layers; ++l) {
+                const unsigned char* row = (const unsigned char*)p->base + l * p->layer_stride() +
+                                           (int64_t)b * p->layer_bytes_per_block();
+                for (int64_t k = skip; k < p->layer_bytes_per_block(); ++k)
+                    CHECK_EQ(row[k], want(i, gi, l, k - skip));
+            }
+        }
+    }
+    (void)dec_off;
+    x.close();
+    rad_stream_destroy(compute);
+}
+
+/* Grouped P2P push: the staging entry is sliced per (group, layer) into a decode rank's VRAM
+ * slab. Every byte the decode slab receives must be the pool byte the gather staged, with the
+ * groups kept apart by their pre/dec offsets. */
+TEST(a_grouped_p2p_push_lands_each_group_layer_byte_identical) {
+    if (!device_is_host()) SKIP("the tier transfer needs the host backend (%s here)", device_backend_name());
+    Registry reg;
+    REQUIRE_EQ(reg.load_plugin(rows_plugin(), 0), RAD_OK);
+    Fixture f;
+    f.cfg.checkpoint_slots = 0;
+    REQUIRE_EQ(f.build_groups(two_paged_groups()), RAD_OK);
+    const std::vector<int32_t>& cg = f.pc.entry_groups();
+    REQUIRE_EQ(cg.size(), 2u);
+    IdleTiers t;
+    CHECK_OK(t.configure(tier_config(1 << 20, 1024)));
+    TierExec x;
+    REQUIRE_EQ(x.configure(&reg, &f.kv, &t, cg, /*max_batch=*/2, /*max_copy=*/64,
+                           /*max_chain=*/64, /*leader=*/true, /*device=*/0, /*slot_off=*/0,
+                           /*shared=*/nullptr), RAD_OK);
+    const int64_t entry = x.entry_bytes();
+    REQUIRE(entry > 0);
+    const auto prompt = tok_run(4100, 80);
+    publish(f, 1, prompt, 64);
+    std::vector<std::vector<int32_t>> hit;
+    REQUIRE_EQ(f.pc.lookup(prompt, {}, &hit).n_attn_tokens, 64);
+    REQUIRE_EQ(hit.size(), 2u);
+    REQUIRE_EQ(hit[0].size(), 4u);
+    fill(f, 0);
+    P2PParcelArena arena;
+    REQUIRE_EQ(arena.open({0}, {entry}, entry * 4), RAD_OK);
+    REQUIRE(arena.enabled());
+    TierExec::P2PPush push;
+    TierExec::P2PPush::Target tgt;
+    tgt.arena = &arena;
+    tgt.dec_rank = 0;
+    tgt.dec_entry_bytes = entry;
+    int64_t off = 0;
+    for (int32_t g : cg) {
+        const KVGroupPlan* p = f.kv.plan(g);
+        TierExec::P2PPush::Group pg;
+        pg.pre_group_off = off;
+        pg.pre_layer_bytes = p->layer_bytes_per_block();
+        pg.dec_group_off = off;
+        pg.dec_layer_bytes = p->layer_bytes_per_block();
+        pg.slice_bytes = p->layer_bytes_per_block();
+        pg.n_layers = p->n_layers;
+        tgt.groups.push_back(pg);
+        off += p->n_layers * p->layer_bytes_per_block();
+    }
+    REQUIRE_EQ(off, entry);
+    push.targets.push_back(tgt);
+    std::vector<TierJob> jobs(4);
+    for (int i = 0; i < 4; ++i) {
+        jobs[(size_t)i].kind = TierJob::Kind::WriteBack;
+        jobs[(size_t)i].host_slot = i;
+        for (int gi = 0; gi < 2; ++gi) jobs[(size_t)i].blocks.push_back(hit[(size_t)gi][(size_t)i]);
+    }
+    RadStream compute = nullptr;
+    REQUIRE_EQ(rad_stream_create(&compute, 0), RAD_OK);
+    CHECK_OK(x.issue_copy(jobs, compute, nullptr, &push));
+    int st = 0;
+    for (int spin = 0; spin < 20000 && (st = x.copy_state()) == 0; ++spin) usleep(100);
+    CHECK_EQ(st, 1);
+    CHECK_OK(rad_stream_sync(compute));
+    off = 0;
+    for (int gi = 0; gi < 2; ++gi) {
+        const KVGroupPlan* p = f.kv.plan(cg[(size_t)gi]);
+        for (int i = 0; i < 4; ++i) {
+            const unsigned char* dst = (const unsigned char*)arena.rank_at(0, i);
+            REQUIRE(dst != nullptr);
+            for (int64_t l = 0; l < p->n_layers; ++l)
+                for (int64_t k = 0; k < p->layer_bytes_per_block(); ++k)
+                    CHECK_EQ(dst[off + l * p->layer_bytes_per_block() + k],
+                             pat(0, cg[(size_t)gi] * 16 + l, hit[(size_t)gi][(size_t)i], k));
+        }
+        off += p->n_layers * p->layer_bytes_per_block();
+    }
+    x.close();
+    rad_stream_destroy(compute);
+}
+
 /* The flag must agree across the ranks: one rank's replicated group that another rank declared
  * zero or did not declare replicated has no one window every rank can read, so bringup stops. */
 TEST(a_group_replicated_on_one_rank_only_is_refused_by_the_slot_layout) {

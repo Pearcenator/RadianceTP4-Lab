@@ -448,6 +448,34 @@ bool TierExec::blocks_backed(const std::vector<int32_t>& blocks, const char* wha
     return true;
 }
 
+/* Expand one pitched 2-D copy into 1-D RadCopySeg segments, one per row, merging a row into the
+ * previous segment when both ends are contiguous with it (pitch == width on both sides, as the
+ * next layer or entry follows directly). rad_memcpy_list_async takes only 1-D segments, so a 2-D
+ * copy cannot be one segment unless both pitches equal the width; expanding rows is the only
+ * faithful batching, and it never moves a byte a 2-D copy would not. Returns false on a shape
+ * rad_memcpy_2d_async would refuse (negative size, a pitch shorter than the row, null ends for a
+ * non-empty copy); the caller then issues nothing for the run, rather than a prefix of it. */
+static bool push_2d_segments(std::vector<RadCopySeg>& segs, void* dst, int64_t dpitch,
+                             const void* src, int64_t spitch, int64_t width, int64_t height) {
+    if (width < 0 || height < 0 || dpitch < width || spitch < width) return false;
+    if (width == 0 || height == 0) return true;
+    if (!dst || !src) return false;
+    for (int64_t r = 0; r < height; ++r) {
+        const char* s = static_cast<const char*>(src) + r * spitch;
+        char* d = static_cast<char*>(dst) + r * dpitch;
+        if (!segs.empty()) {
+            RadCopySeg& prev = segs.back();
+            if (static_cast<const char*>(prev.src) + prev.bytes == s &&
+                static_cast<char*>(prev.dst) + prev.bytes == d) {
+                prev.bytes += width;
+                continue;
+            }
+        }
+        segs.push_back(RadCopySeg{ s, d, width });
+    }
+    return true;
+}
+
 int TierExec::copy_runs(const std::vector<TierJob*>& order, size_t first, int64_t n, bool out,
                         const HostArena* arena, const SliceMap* slice,
                         const P2PPush* p2p_out,
@@ -509,20 +537,31 @@ int TierExec::copy_runs(const std::vector<TierJob*>& order, size_t first, int64_
                     if (entry_bytes_ > 0)
                         st = rad_memcpy_async(dst, dev, run * entry_bytes_, stream_);
                 } else {
+                    /* One list per target, not one 2-D copy per (group, layer): every row of
+                     * every group becomes a segment of a single rad_memcpy_list_async on this
+                     * rank's stream (peer destinations fall back per segment inside the list, in
+                     * order, so a target never shares a list with another card). The whole
+                     * target is expanded and validated before anything is issued. */
+                    copy_segs_.clear();
+                    bool shape_ok = true;
                     for (const P2PPush::Group& g : t.groups) {
                         const int64_t width = g.slice_bytes > 0 ? g.slice_bytes : g.dec_layer_bytes;
                         if (width <= 0 || g.n_layers <= 0) continue;
-                        for (int64_t l = 0; l < g.n_layers && st == RAD_OK; ++l) {
+                        for (int64_t l = 0; l < g.n_layers && shape_ok; ++l) {
                             const int64_t src_off = g.pre_group_off + l * g.pre_layer_bytes +
                                                     g.pre_slice_off;
                             const int64_t dst_off = g.dec_group_off + l * g.dec_layer_bytes +
                                                     g.dec_slice_off;
-                            st = rad_memcpy_2d_async(dst + dst_off, t.dec_entry_bytes,
-                                                     dev + src_off, entry_bytes_,
-                                                     width, run, stream_);
+                            shape_ok = push_2d_segments(copy_segs_, dst + dst_off,
+                                                        t.dec_entry_bytes, dev + src_off,
+                                                        entry_bytes_, width, run);
                         }
-                        if (st != RAD_OK) break;
+                        if (!shape_ok) break;
                     }
+                    if (!shape_ok) st = RAD_E_INVAL;
+                    else if (!copy_segs_.empty())
+                        st = rad_memcpy_list_async(copy_segs_.data(), (int)copy_segs_.size(),
+                                                   RAD_COPY_YIELD, stream_);
                 }
                 if (st != RAD_OK) break;
             }
@@ -536,23 +575,32 @@ int TierExec::copy_runs(const std::vector<TierJob*>& order, size_t first, int64_
             char* host = arena ? (char*)arena->at(s0) : nullptr;
             if (!host) return RAD_E_STATE;
             /* Asymmetric TP restore (arbitrary M -> N parcel -> decode): copy this rank's
-             * head sub-slices of every (group, layer) directly from the host slot into staging. */
-            for (size_t gidx = 0; gidx < gi_.size() && st == RAD_OK; ++gidx) {
+             * head sub-slices of every (group, layer) directly from the host slot into staging.
+             * One list per run, not one 2-D copy per (group, layer, piece): each row becomes a
+             * segment, the whole run is expanded and validated first, and the single list runs
+             * on this rank's stream with RAD_COPY_YIELD like the bulk path. */
+            copy_segs_.clear();
+            bool shape_ok = true;
+            for (size_t gidx = 0; gidx < gi_.size() && shape_ok; ++gidx) {
                 const GroupInfo& gi = gi_[gidx];
                 if (gi.zero) continue;
                 const SliceMap::Group& sg = slice->groups[gidx];
                 for (const SliceMap::Piece& pc : sg.pieces) {
                     if (pc.bytes <= 0) continue;
-                    for (int64_t l = 0; l < gi.n_layers && st == RAD_OK; ++l) {
+                    for (int64_t l = 0; l < gi.n_layers && shape_ok; ++l) {
                         const int64_t src_off = pc.pre_group_off + l * pc.pre_layer_bytes +
                                                 pc.pre_slice_off;
                         const int64_t dst_off = gi.off + l * gi.frag + pc.dec_slice_off;
-                        st = rad_memcpy_2d_async(dev + dst_off, entry_bytes_,
-                                                 host + src_off, slice->pre_slot_bytes,
-                                                 pc.bytes, run, stream_);
+                        shape_ok = push_2d_segments(copy_segs_, dev + dst_off, entry_bytes_,
+                                                    host + src_off, slice->pre_slot_bytes,
+                                                    pc.bytes, run);
                     }
                 }
             }
+            if (!shape_ok) st = RAD_E_INVAL;
+            else if (!copy_segs_.empty())
+                st = rad_memcpy_list_async(copy_segs_.data(), (int)copy_segs_.size(),
+                                           RAD_COPY_YIELD, stream_);
         }
         if (st != RAD_OK) return st;
         k += run;
