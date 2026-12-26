@@ -250,20 +250,18 @@ __device__ __forceinline__ void vocab_tile(const uint8_t* w_ptr, const uint8_t* 
     const uint32_t mA = ab[0], mB = ab[1];
 
     for (uint32_t k0 = 0; k0 < K; k0 += FK) {
-        Stage8 ph[kBP], pl[kBP];
+        /* Load and store one p at a time: holding ph/pl[kBP] (32 VGPR at kBP=2) live
+         * across the staging loop pushed NT>=3 over the 256-VGPR cap. One Stage8 pair
+         * (16 VGPR) is enough; the barrier still separates staging from the MMA loop. */
 #pragma unroll
         for (uint32_t p = 0; p < kBP; ++p) {
             const uint32_t r = sn + p * kRPP;
             const bool live = r < FN && n0 + r < nb;
-            ph[p] = stage8_load(hsrc + (size_t)p * kRPP * K + k0, live);
-            pl[p] = stage8_load(lsrc + (size_t)p * kRPP * K + k0, live);
-        }
-#pragma unroll
-        for (uint32_t p = 0; p < kBP; ++p) {
-            const uint32_t r = sn + p * kRPP;
+            const Stage8 ph = stage8_load(hsrc + (size_t)p * kRPP * K + k0, live);
+            const Stage8 pl = stage8_load(lsrc + (size_t)p * kRPP * K + k0, live);
             if (r < FN) {
-                stage8_store<FK>(s_bh, r, sk, ph[p]);
-                stage8_store<FK>(s_bl, r, sk, pl[p]);
+                stage8_store<FK>(s_bh, r, sk, ph);
+                stage8_store<FK>(s_bl, r, sk, pl);
             }
         }
         __syncthreads();
@@ -371,7 +369,7 @@ using VF = FormT<kTrellisMad, B, 0, 16, 0, kRowF32>;
 
 /* Six waves a SIMD: 4 and 8 measure within 2% of it at every width (M = 1 .. 64). */
 template <uint32_t NT, uint32_t MW, bool STAGE>
-__global__ __launch_bounds__(MW * kWave) R4D_WAVES(4)
+__global__ __launch_bounds__(MW * kWave) R4D_WAVES(NT >= 3u ? 3u : 4u)
 void vocab_tile_kernel(Head h, const int8_t* __restrict__ XH, const int8_t* __restrict__ XL,
                        const float* __restrict__ XS, float* __restrict__ out, uint32_t c_ld,
                        uint32_t nb) {
