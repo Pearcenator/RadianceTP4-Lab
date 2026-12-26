@@ -327,13 +327,14 @@ __global__ __launch_bounds__(kDenseThreads) void mvm_kernel(
 template <class CH = R4dUnchained>
 __global__ __launch_bounds__(128) void lm_fwht128_bf16_kernel(
     const uint16_t* __restrict__ src, uint32_t s_ld, uint16_t* __restrict__ dst,
-    uint32_t M, uint32_t K) {
+    uint32_t M, uint32_t K, uint32_t gx) {
     if constexpr (CH::on) r4d_chain_wait();
     const uint32_t lane = threadIdx.x & 31u;
     const uint32_t wave = threadIdx.x >> 5;
-    const uint32_t g = blockIdx.x * 4u + wave;
+    const uint32_t lin = __builtin_amdgcn_readfirstlane((int)blockIdx.x);
+    const uint32_t m = lin / gx;
+    const uint32_t g = (lin % gx) * 4u + wave;
     const uint32_t ng = K >> 7;
-    const uint32_t m = blockIdx.y;
     if (m < M && g < ng) {
         const uint32_t c0 = g * 128u + lane * 4u;
         const uint2 raw = *(const uint2*)(src + (size_t)m * s_ld + c0);
@@ -892,9 +893,9 @@ extern "C" int r4d_rad_logits_gemm_i8h(const RadArgs* a, RadStream s) {
         const bool ch_run = ch && r4d_chain_rows_ok((int)mc);
         const int rc_h = R4D_EMIT(s, (ch_run ? lm_fwht128_bf16_kernel<r4dchain>
                                              : lm_fwht128_bf16_kernel<R4dUnchained>),
-                                  dim3(gx, (unsigned)mc), dim3(128), 0,
+                                  dim3(gx * (unsigned)mc), dim3(128), 0,
                                   x_base + m0 * x_ld, (uint32_t)x_ld, scr,
-                                  (uint32_t)mc, (uint32_t)n_embd);
+                                  (uint32_t)mc, (uint32_t)n_embd, gx);
         if (rc_h != RAD_OK) return rc_h;
         if (logits_gemm_8<>(
                 (long)(uintptr_t)scr, r4d_addr(w), (long)(uintptr_t)(y_base + m0 * y_ld),

@@ -79,8 +79,10 @@ struct Head {
 __global__ __launch_bounds__(kWave) void vocab_quant_kernel(const uint16_t* __restrict__ X,
                                                             uint32_t x_ld, int8_t* __restrict__ XH,
                                                             int8_t* __restrict__ XL,
-                                                            float* __restrict__ XS, uint32_t K) {
-    const uint32_t m = blockIdx.x, kb = blockIdx.y, lane = threadIdx.x;
+                                                            float* __restrict__ XS, uint32_t K,
+                                                            uint32_t gx) {
+    const uint32_t lin = __builtin_amdgcn_readfirstlane((int)blockIdx.x);
+    const uint32_t m = lin / gx, kb = lin % gx, lane = threadIdx.x;
     const uint32_t nkb = K / kBlock;
     const uint2 raw = *(const uint2*)(X + (size_t)m * x_ld + kb * kBlock + 4u * lane);
     float v[4] = { __uint_as_float(raw.x << 16), __uint_as_float(raw.x & 0xFFFF0000u),
@@ -216,7 +218,7 @@ __device__ __forceinline__ void vocab_tile(const Head& h, const Cls& cl, uint32_
     c.run_tiles = 256u / 16u;
     uint8_t* const tr = s_tr + wave * kTrBytes;
 
-    const uint32_t m0 = bx * MW * 16u, n0 = blockIdx.y * FN;
+    const uint32_t m0 = bx * MW * 16u, n0 = 0u;  /* grid y == 1: one NT tile set per pass */
     const uint32_t wrow0 = m0 + wave * 16u;
     const uint32_t arow = wrow0 / 16u;
     const bool alive = wrow0 < cl.N;
@@ -505,8 +507,9 @@ extern "C" int r4d_rad_logits_gemm_vocab(const RadArgs* a, RadStream s) {
         blocks += c.N / (kMW * 16u);
     }
 
-    if (R4D_EMIT(s, vocab_quant_kernel, dim3((uint32_t)M, (uint32_t)nkb), dim3(kWave), 0,
-                 (const uint16_t*)g.x->data, (uint32_t)K, xh, xl, xs, (uint32_t)K) != RAD_OK)
+    if (R4D_EMIT(s, vocab_quant_kernel, dim3((uint32_t)M * (uint32_t)nkb), dim3(kWave), 0,
+                 (const uint16_t*)g.x->data, (uint32_t)K, xh, xl, xs, (uint32_t)K,
+                 (uint32_t)nkb) != RAD_OK)
         return R4D_NO(RAD_E_DEVICE);
     for (long long t0 = 0; t0 < M; t0 += kPassTok) {
         const uint32_t nb = (uint32_t)std::min<long long>(kPassTok, M - t0);
