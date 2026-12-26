@@ -109,12 +109,23 @@ struct Sdsa {
         int64_t idx_heads = kIdxHeads;
     };
 
-    /* TP4 row-sharded DSA score+select prefill (opt-out: RADIANCE_DSA_ROW_SHARD=0).
-     * Runs are multiples of 4 rows so i32/f32 gathers of [R, kTopk] and [R] are 16B-aligned. */
-    static constexpr int64_t kRowShardMin = 128;
+    /* TP4 row-sharded DSA score+select (opt-out: RADIANCE_DSA_ROW_SHARD=0; threshold tunable
+     * via RADIANCE_DSA_ROW_SHARD_MIN, default 4). Below the threshold the all_gather latency
+     * exceeds the saved scoring work, so T == 1..3 stays unsharded. Runs are multiples of 4 rows
+     * so i32/f32 gathers of [R, kTopk] and [R] are 16B-aligned. */
+    static constexpr int64_t kRowShardMin = 4;
     static bool row_shard_enabled() {
         const char* e = std::getenv("RADIANCE_DSA_ROW_SHARD");
         return !e || std::strcmp(e, "0") != 0;
+    }
+    static int64_t row_shard_min() {
+        const char* e = std::getenv("RADIANCE_DSA_ROW_SHARD_MIN");
+        if (e) {
+            char* end = nullptr;
+            const long v = std::strtol(e, &end, 10);
+            if (end != e && v >= 1) return (int64_t)v;
+        }
+        return kRowShardMin;
     }
     static int64_t shard_run_rows(int64_t rows) { return 4 * ((rows + 15) / 16); }
 
@@ -158,6 +169,7 @@ struct Sdsa {
     rad_op op_kv_store = 0, op_qnorm = 0, op_iqq = 0, op_idx_store = 0;
     rad_op op_gate = 0, op_score = 0, op_select = 0, op_attn = 0, op_ar = 0;
     rad_op op_gather_slots = 0, op_gather_len = 0;
+    rad_op op_pad_slots = 0, op_pad_len = 0; /* fill unowned slots_part/len_part rows [rn, R) */
     rad_op op_cu_fill = 0, op_cu_add0 = 0, op_cu_add = 0, op_row_iota = 0, op_cu_sub = 0;
     /* The streamed core path: the store into the host mirror and the ring, and the resolve that
      * turns the selection's block ids into ring slots. Both are zero when no ring is asked for
@@ -168,6 +180,12 @@ struct Sdsa {
     int64_t core_bs = kKvBlock;
     rad_buf pos_pruned = 0, q_pruned = 0, kw_pruned = 0;
     rad_op op_cu_iota = 0, op_pos_sub = 0, op_sel_in = 0, op_sel_kw = 0, op_sel_q = 0;
+    /* Fused-gate pruned path (env RADIANCE_SDSA_PRUNE_FUSED_GATE, default off; declare-changing,
+     * so gated): idx_store writes the f32 gate for all T rows (as step() does) and one f32
+     * gather_rows picks the S proposal rows, replacing the bf16 sel_kw gather + cast. */
+    bool prune_fused_gate = false;
+    rad_buf gate_pruned = 0;
+    rad_op op_sel_gate = 0;
 
     static int64_t plane_rows(const Geom& g) {
         const int64_t c = ((g.max_ctx + kKvBlock - 1) / kKvBlock) * kKvBlock;
@@ -214,7 +232,7 @@ struct Sdsa {
         if (!w->in.x || !w->out) return RAD_E_INVAL;
         const int64_t T = g.max_tok, q_dim = heads_all * kHeadDim, lq = q_dim / g.world;
         const int64_t idx_kw = kIdxDim + idx_heads;
-        const bool row_shard = g.world == 4 && T >= kRowShardMin && row_shard_enabled() &&
+        const bool row_shard = g.world == 4 && T >= row_shard_min() && row_shard_enabled() &&
                                rad_op_declared(b, "all_gather");
         const int64_t shard_part = row_shard ? shard_run_rows(T) : 0;
         const int64_t pad_T = row_shard ? 4 * shard_part : T;
@@ -288,8 +306,9 @@ struct Sdsa {
         if (multi_chunk && (!w.cu_step || !w.cu_part)) return RAD_E_INVAL;
         const bool rep = g.world > 1;
         const bool prune = cfg.prune_history && multi_chunk;
-        pos_pruned = q_pruned = kw_pruned = 0;
-        op_cu_iota = op_pos_sub = op_sel_in = op_sel_kw = op_sel_q = 0;
+        pos_pruned = q_pruned = kw_pruned = gate_pruned = 0;
+        op_cu_iota = op_pos_sub = op_sel_in = op_sel_kw = op_sel_q = op_sel_gate = 0;
+        prune_fused_gate = false;
         if (prune) {
             pos_pruned = decl_b(b, nm.f("blk.%d.sdsa.pos_pruned", l), RAD_I32, { g.max_seqs });
             q_pruned   = decl_b(b, nm.f("blk.%d.sdsa.q_pruned", l), RAD_BF16,
@@ -297,6 +316,13 @@ struct Sdsa {
             kw_pruned  = decl_b(b, nm.f("blk.%d.sdsa.kw_pruned", l), RAD_BF16,
                                 { g.max_seqs, idx_heads });
             if (!pos_pruned || !q_pruned || !kw_pruned) return RAD_E_INVAL;
+            const char* fg = std::getenv("RADIANCE_SDSA_PRUNE_FUSED_GATE");
+            if (fg && std::strcmp(fg, "0") != 0) {
+                gate_pruned = decl_b(b, nm.f("blk.%d.sdsa.gate_pruned", l), RAD_F32,
+                                     { g.max_seqs, idx_heads });
+                if (!gate_pruned) return RAD_E_INVAL;
+                prune_fused_gate = true;
+            }
         }
 
         /* 1. q | k | v. A rank owns its query heads and the whole K and V head: a span per row part
@@ -459,6 +485,15 @@ struct Sdsa {
                                      RAD_NOWEIGHTS),
                            { w.kw }, { kw_pruned });
             if (!op_sel_kw) return RAD_E_INVAL;
+            if (prune_fused_gate) {
+                op_sel_gate = rw(b, RAD_OP(b, "gather_rows",
+                                           RAD_PARAMS(RAD_RANGE("M", 1, g.max_seqs),
+                                                      RAD_INT("n", idx_heads),
+                                                      RAD_STR("dtype", "f32")),
+                                           RAD_NOWEIGHTS),
+                                 { w.gate }, { gate_pruned });
+                if (!op_sel_gate) return RAD_E_INVAL;
+            }
         }
         op_gate = cast_op(b, T, idx_heads, "bf16", "f32", w.kw, w.gate);
         if (!op_gate) return RAD_E_INVAL;
@@ -532,9 +567,11 @@ struct Sdsa {
         if (prune) {
             RAD_ARCH_TRY(rad_op_reads(b, op_score, RAD_BUFS(pos_pruned)));
             RAD_ARCH_TRY(rad_op_reads(b, op_select, RAD_BUFS(pos_pruned)));
+            if (prune_fused_gate)
+                RAD_ARCH_TRY(rad_op_reads(b, op_score, RAD_BUFS(gate_pruned)));
         }
         op_gather_slots = op_gather_len = 0;
-        if (g.world == 4 && T >= kRowShardMin && row_shard_enabled() &&
+        if (g.world == 4 && T >= row_shard_min() && row_shard_enabled() &&
             w.slots_part && w.len_part && rad_op_declared(b, "all_gather")) {
             const int64_t part = shard_run_rows(T);
             /* all_gather moves raw 32-bit words; f32 matches i32 element width and cArGather4. */
@@ -551,9 +588,26 @@ struct Sdsa {
                            RAD_STR("dtype", "f32")),
                 nullptr, 0);
             if (gs && gl) {
-                op_gather_slots = rw(b, gs, { w.slots_part }, { w.slots });
-                op_gather_len   = rw(b, gl, { w.len_part }, { w.length });
-                RAD_ARCH_TRY(rad_op_writes(b, op_select, RAD_BUFS(w.slots_part, w.len_part)));
+                /* Ranks with rn < R (rn == 0 or a partial tail) never select into
+                 * slots_part/len_part rows [rn, R); fill them this step (-1 / 0) so the
+                 * all_gathers below never read unwritten rows. */
+                op_pad_slots = rw(b, RAD_OP(b, "fill",
+                                            RAD_PARAMS(RAD_RANGE("M", 1, part), RAD_INT("n", kTopk),
+                                                       RAD_STR("dtype", "i32"),
+                                                       RAD_F64("value", -1.0)),
+                                            RAD_NOWEIGHTS),
+                                  {}, { w.slots_part });
+                op_pad_len = rw(b, RAD_OP(b, "fill",
+                                          RAD_PARAMS(RAD_RANGE("M", 1, part), RAD_INT("n", 1),
+                                                     RAD_STR("dtype", "i32"),
+                                                     RAD_F64("value", 0.0)),
+                                          RAD_NOWEIGHTS),
+                                {}, { w.len_part });
+                if (op_pad_slots && op_pad_len) {
+                    op_gather_slots = rw(b, gs, { w.slots_part }, { w.slots });
+                    op_gather_len   = rw(b, gl, { w.len_part }, { w.length });
+                    RAD_ARCH_TRY(rad_op_writes(b, op_select, RAD_BUFS(w.slots_part, w.len_part)));
+                }
             }
         }
 
@@ -687,7 +741,7 @@ struct Sdsa {
         }
         const bool take_all = (live_cols <= kTopk);
         const bool row_shard = op_gather_slots && op_gather_len && !take_all &&
-                               T >= kRowShardMin &&
+                               T >= row_shard_min() &&
                                (S == 1 || (op_row_iota && op_cu_sub && S <= g.max_seqs));
 
         /* 1-2. q | k | v, and K, V into the core cache before anything reads it. */
@@ -697,52 +751,69 @@ struct Sdsa {
         if (row_shard) {
             const int64_t R  = shard_run_rows(T);
             const int64_t r0 = (int64_t)g.rank * R;
-            const int64_t rn = std::min(R, T - r0);
-            /* 3. Indexer query for this rank's rows [r0, r0 + rn) only. */
-            RAD_ISSUE_N(ctx, op_qnorm, rn, brow_slice(w.in.x, r0, rn, g.n_embd),
-                        RAD_W(w_qn_w), RAD_W(w_qn_b), brows(w.qin.x, rn));
-            qin_quant.step(ctx, rn);
-            idx_wq_b.step(ctx, w.qin, w.iq, rn);
-            RAD_ISSUE_N(ctx, op_iqq, rn * idx_heads, brows(w.iq, rn),
-                        brows(w.iqq, rn * idx_heads), brows(w.iqs, rn * idx_heads));
+            /* rn == 0 (r0 >= T) is possible once the threshold is 4: this rank owns no rows.
+             * Skip only the per-rank q-norm/iq/gate/score/select work; the replicated indexer
+             * key store stays full-T and BOTH all_gathers below are still issued in lockstep so
+             * TP4 never deadlocks. Stale slots_part/len_part words gather into slots[>= T],
+             * which the attention (T rows) never reads. */
+            const int64_t rn = std::max<int64_t>(0, std::min(R, T - r0));
+            if (rn > 0) {
+                /* 3. Indexer query for this rank's rows [r0, r0 + rn) only. */
+                RAD_ISSUE_N(ctx, op_qnorm, rn, brow_slice(w.in.x, r0, rn, g.n_embd),
+                            RAD_W(w_qn_w), RAD_W(w_qn_b), brows(w.qin.x, rn));
+                qin_quant.step(ctx, rn);
+                idx_wq_b.step(ctx, w.qin, w.iq, rn);
+                RAD_ISSUE_N(ctx, op_iqq, rn * idx_heads, brows(w.iq, rn),
+                            brows(w.iqq, rn * idx_heads), brows(w.iqs, rn * idx_heads));
+            }
             /* 4. Indexer key cache stays full T on every rank; gate only this rank's rows. */
             idx_wkw.step(ctx, w.in, w.kw, T);
             RAD_ISSUE_N(ctx, op_idx_store, T, bcol(w.kw, 0, kIdxDim, T), RAD_NONE,
                         praw(ib->slot_mapping, RAD_I32, T), kv_cache(caches.index, layer),
                         RAD_W(w_kn_w), RAD_W(w_kn_b), RAD_NONE, RAD_NONE);
-            RAD_ISSUE_N(ctx, op_gate, rn,
-                        bcol_at(w.kw, r0, kIdxDim + idx_heads, kIdxDim, idx_heads, rn),
-                        brows(w.gate, rn));
-            /* 5. Score & select this rank's rows (with L3 slicing), then all_gather compact ids. */
-            const int64_t score_floats = score_rows * score_cols;
-            const int64_t cap_rows = std::max<int64_t>(score_rows, score_floats / live_cols);
-            const int64_t l3_floats = kScoreL3Bytes / (int64_t)sizeof(float);
-            const int64_t l3_rows = std::max<int64_t>(
-                kScoreSliceAlign, (l3_floats / live_cols) & ~(kScoreSliceAlign - 1));
-            const int64_t pack_rows = std::min<int64_t>(rn, std::min<int64_t>(cap_rows, l3_rows));
-            if (S > 1 && (r0 > 0 || pack_rows < rn))
-                RAD_ISSUE_N(ctx, op_row_iota, r0 + rn, brows(w.row_iota, r0 + rn));
-            for (int64_t s0 = 0; s0 < rn; s0 += pack_rows) {
-                const int64_t sn = std::min(pack_rows, rn - s0);
-                const int64_t off = r0 + s0;
-                if (S > 1 && off > 0)
-                    RAD_ISSUE_N(ctx, op_cu_sub, S + 1, praw(batch->cu_seqlens, RAD_I32, S + 1),
-                                brow_slice(w.row_iota, off, 1, 1), brows(w.cu_part, S + 1));
-                const RadOperand cu_opd = (S > 1 && off > 0)
-                    ? brows(w.cu_part, S + 1)
-                    : praw(batch->cu_seqlens, RAD_I32, S + 1);
-                const RadOperand sc = brows(w.scores, sn * live_cols);
-                RAD_ISSUE_N(ctx, op_score, sn,
-                            brow_slice(w.iqq, s0 * idx_heads, sn * idx_heads, kIdxDim),
-                            brow_slice(w.iqs, s0 * idx_heads, sn * idx_heads, 1),
-                            brow_slice(w.gate, s0, sn, idx_heads), kv_cache(caches.index, layer),
-                            praw2(ib->block_table, RAD_I32, S, ib->block_table_pitch),
-                            praw(batch->positions + off, RAD_I32, sn), cu_opd, sc, RAD_NONE);
-                RAD_ISSUE_N(ctx, op_select, sn, sc,
-                            praw2(cb->block_table, RAD_I32, S, cb->block_table_pitch),
-                            praw(batch->positions + off, RAD_I32, sn), cu_opd,
-                            brow_slice(w.slots_part, s0, sn, kTopk),
-                            brow_slice(w.len_part, s0, sn, 1));
+            if (rn > 0) {
+                RAD_ISSUE_N(ctx, op_gate, rn,
+                            bcol_at(w.kw, r0, kIdxDim + idx_heads, kIdxDim, idx_heads, rn),
+                            brows(w.gate, rn));
+                /* 5. Score & select this rank's rows (with L3 slicing), then all_gather below. */
+                const int64_t score_floats = score_rows * score_cols;
+                const int64_t cap_rows = std::max<int64_t>(score_rows, score_floats / live_cols);
+                const int64_t l3_floats = kScoreL3Bytes / (int64_t)sizeof(float);
+                const int64_t l3_rows = std::max<int64_t>(
+                    kScoreSliceAlign, (l3_floats / live_cols) & ~(kScoreSliceAlign - 1));
+                const int64_t pack_rows =
+                    std::min<int64_t>(rn, std::min<int64_t>(cap_rows, l3_rows));
+                if (S > 1 && (r0 > 0 || pack_rows < rn))
+                    RAD_ISSUE_N(ctx, op_row_iota, r0 + rn, brows(w.row_iota, r0 + rn));
+                for (int64_t s0 = 0; s0 < rn; s0 += pack_rows) {
+                    const int64_t sn = std::min(pack_rows, rn - s0);
+                    const int64_t off = r0 + s0;
+                    if (S > 1 && off > 0)
+                        RAD_ISSUE_N(ctx, op_cu_sub, S + 1, praw(batch->cu_seqlens, RAD_I32, S + 1),
+                                    brow_slice(w.row_iota, off, 1, 1), brows(w.cu_part, S + 1));
+                    const RadOperand cu_opd = (S > 1 && off > 0)
+                        ? brows(w.cu_part, S + 1)
+                        : praw(batch->cu_seqlens, RAD_I32, S + 1);
+                    const RadOperand sc = brows(w.scores, sn * live_cols);
+                    RAD_ISSUE_N(ctx, op_score, sn,
+                                brow_slice(w.iqq, s0 * idx_heads, sn * idx_heads, kIdxDim),
+                                brow_slice(w.iqs, s0 * idx_heads, sn * idx_heads, 1),
+                                brow_slice(w.gate, s0, sn, idx_heads), kv_cache(caches.index, layer),
+                                praw2(ib->block_table, RAD_I32, S, ib->block_table_pitch),
+                                praw(batch->positions + off, RAD_I32, sn), cu_opd, sc, RAD_NONE);
+                    RAD_ISSUE_N(ctx, op_select, sn, sc,
+                                praw2(cb->block_table, RAD_I32, S, cb->block_table_pitch),
+                                praw(batch->positions + off, RAD_I32, sn), cu_opd,
+                                brow_slice(w.slots_part, s0, sn, kTopk),
+                                brow_slice(w.len_part, s0, sn, 1));
+                }
+            }
+            /* Fill unowned rows [rn, R) before gathering (covers rn == 0 and partial rn < R),
+             * then issue both collectives unconditionally: every rank must arrive here in
+             * lockstep or TP4 deadlocks. */
+            if (rn < R) {
+                RAD_ISSUE_N(ctx, op_pad_slots, R - rn, brow_slice(w.slots_part, rn, R - rn, kTopk));
+                RAD_ISSUE_N(ctx, op_pad_len, R - rn, brow_slice(w.len_part, rn, R - rn, 1));
             }
             RAD_ISSUE_N(ctx, op_gather_slots, R * kTopk, brows(w.slots_part, R),
                         brows(w.slots, 4 * R));
@@ -955,6 +1026,7 @@ struct Sdsa {
     bool can_prune_history(const RadBatch* batch) const {
         if (!batch || !op_cu_iota || !op_pos_sub || !op_sel_in || !op_sel_kw || !op_sel_q)
             return false;
+        if (prune_fused_gate && (!op_sel_gate || !gate_pruned)) return false;
         if (batch->draft_pass >= 0 || batch->n_seq <= 1 || batch->n_draft_out != batch->n_seq ||
             batch->n_tok <= batch->n_seq || batch->n_seq > g.max_seqs || !batch->draft_out_ids)
             return false;
@@ -1013,13 +1085,24 @@ struct Sdsa {
                         brows(w.iqs, S * idx_heads));
         }
         idx_wkw.step(ctx, w.in, w.kw, T);
+        /* Fused-gate path: idx_store casts the head weights to f32 for all T rows (as step()
+         * does) and the S proposal rows are gathered out of w.gate below, replacing the
+         * bf16 sel_kw gather + cast pair with one f32 gather. */
         RAD_ISSUE_N(ctx, op_idx_store, T, bcol(w.kw, 0, kIdxDim, T), RAD_NONE,
                     praw(ib->slot_mapping, RAD_I32, T), kv_cache(caches.index, layer),
-                    RAD_W(w_kn_w), RAD_W(w_kn_b), RAD_NONE, RAD_NONE);
+                    RAD_W(w_kn_w), RAD_W(w_kn_b),
+                    prune_fused_gate && !take_all ? bcol(w.kw, kIdxDim, idx_heads, T) : RAD_NONE,
+                    prune_fused_gate && !take_all ? brows(w.gate, T) : RAD_NONE);
+        RadOperand gate_s = brows(w.gate, S);
         if (!take_all) {
-            RAD_ISSUE_N(ctx, op_sel_kw, S, bcol(w.kw, kIdxDim, idx_heads, T), ids,
-                        brows(kw_pruned, S));
-            RAD_ISSUE_N(ctx, op_gate, S, brows(kw_pruned, S), brows(w.gate, S));
+            if (prune_fused_gate) {
+                RAD_ISSUE_N(ctx, op_sel_gate, S, brows(w.gate, T), ids, brows(gate_pruned, S));
+                gate_s = brows(gate_pruned, S);
+            } else {
+                RAD_ISSUE_N(ctx, op_sel_kw, S, bcol(w.kw, kIdxDim, idx_heads, T), ids,
+                            brows(kw_pruned, S));
+                RAD_ISSUE_N(ctx, op_gate, S, brows(kw_pruned, S), brows(w.gate, S));
+            }
         }
         /* Pruned cu_seqlens is [0, 1, ..., S] (one row per sequence), and each sequence's last
          * row sits at position seqused[s] - 1 (core cache is full, non-windowed). */
@@ -1035,7 +1118,7 @@ struct Sdsa {
         } else {
             const RadOperand sc = brows(w.scores, S * live_cols);
             RAD_ISSUE_N(ctx, op_score, S, brows(w.iqq, S * idx_heads), brows(w.iqs, S * idx_heads),
-                        brows(w.gate, S), kv_cache(caches.index, layer),
+                        gate_s, kv_cache(caches.index, layer),
                         praw2(ib->block_table, RAD_I32, S, ib->block_table_pitch),
                         pos_s, cu_s, sc, RAD_NONE);
             RAD_ISSUE_N(ctx, op_select, S, sc,

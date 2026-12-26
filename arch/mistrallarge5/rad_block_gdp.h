@@ -81,6 +81,7 @@
 
 #include <cmath>
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
 
 namespace rad {
@@ -174,6 +175,9 @@ struct GdpQ {
     bool       fuse_ab = false;
     /* Set at declare when Mamba-2 gated RMSNorm + FWHT128 int8 quant also fuses into gdp_update. */
     bool       fuse_gate = false;
+    /* Set at declare (RADIANCE_ML5_GDP_FUSE_CONV=1 only) when prefill gdp_chunk's prep/scan
+     * compute the conv and [a | b] on the fly from w.in / w.h.x, skipping op_conv and op_ab. */
+    bool       fuse_prefill = false;
 
     /* The transient buffers of Wire at this geometry, `w.h` and `w.out` excepted (the caller's).
      * `i8`/`g8` as ActQ::declare_qs takes them for the out projection's input. */
@@ -288,6 +292,8 @@ inline int GdpQ::declare(RadBuilder* b, Names& nm, const Geom& geom, const Confi
     fuse_ab = fuse_conv && g.n_embd >= 8 && (g.n_embd & 7) == 0 &&
               (!g.dtype || !std::strcmp(g.dtype, "bf16"));
     fuse_gate = fuse_ab && op_gate_fused != 0 && (H % 2 == 0);
+    const char* fuse_conv_env = std::getenv("RADIANCE_ML5_GDP_FUSE_CONV");
+    fuse_prefill = fuse_ab && fuse_conv_env && !std::strcmp(fuse_conv_env, "1");
     const bool has_lb = std::isfinite(cfg.lower_bound);
     const RadParam pu_gate[] = {
         RAD_RANGE("M", 1, g.max_tok), RAD_INT("heads", H), RAD_INT("head_k", cfg.head_k),
@@ -329,8 +335,16 @@ inline int GdpQ::declare(RadBuilder* b, Names& nm, const Geom& geom, const Confi
         op_update = rw(b, rad_decl_op(b, "gdp_update", pu, pu_n, w_decay, 2),
                        { w.qkv, w.ab }, { w.core });
     }
-    op_chunk = rw(b, rad_decl_op(b, "gdp_chunk", pc, pc_n, w_decay, 2),
-                  { w.qkv, w.ab }, { w.core });
+    if (fuse_prefill) {
+        const rad_weight w_chunk_fused[4] = { w_a_log, w_dt_bias, w_conv, w_ab };
+        /* Reads declare the union: non-cut prefill reads w.in/w.h.x (fused), ckpt-cut
+         * pieces read w.qkv/w.ab (unfused); liveness is conservative either way. */
+        op_chunk = rw(b, rad_decl_op(b, "gdp_chunk", pc, pc_n, w_chunk_fused, 4),
+                      { w.in, w.h.x, w.qkv, w.ab }, { w.core });
+    } else {
+        op_chunk = rw(b, rad_decl_op(b, "gdp_chunk", pc, pc_n, w_decay, 2),
+                      { w.qkv, w.ab }, { w.core });
+    }
 
     if (!op_gate_fused) {
         /* The mamba2 gate (see the header): silu(z) * o, the norm over each head's head_v, the gain. */
@@ -391,7 +405,7 @@ inline void GdpQ::step(RadCtx* c, const RadBatch* batch) const {
                          "sequence alone and its cut rows (rad_ckpt_cuts)");
         return;
     }
-    if (!fuse_ab || D < S)
+    if (!fuse_ab || (D < S && !fuse_prefill) || n_cut > 0)
         RAD_ISSUE_N(c, op_ab, T, brows(w.h.x, T), RAD_W(w_ab), brows(w.ab, T));
     for (int verify = 1; verify >= 0; --verify) {
         const int64_t seq0 = verify ? 0 : D, seqs = verify ? D : S - D, rows = verify ? DT : T;
@@ -451,6 +465,15 @@ inline void GdpQ::step(RadCtx* c, const RadBatch* batch) const {
                     rad_ckpt_snap_at(c, kv_conv, layer, p);
                 }
             }
+        } else if (!verify && fuse_prefill) {
+            /* Fused prefill: prep computes conv + [a | b] from raw w.in / w.h.x and scan
+             * computes conv on the fly; neither op_conv nor op_ab runs, and scan commits
+             * the conv window. ckpt-cut pieces above keep the unfused path. */
+            RAD_ISSUE_N(c, op_chunk, rows, bcol(w.in, 0, qd, rows), bcol(w.in, qd, kd, rows),
+                        bcol(w.in, qd + kd, vd, rows), RAD_NONE, RAD_NONE, RAD_W(w_a_log),
+                        RAD_W(w_dt_bias), kv_cache(kv_state, layer), idx, cu, init,
+                        brows(w.core, rows), RAD_W(w_conv), kv_cache(kv_conv, layer), cidx,
+                        brows(w.h.x, rows), RAD_W(w_ab));
         } else {
             const RadOperand a = bcol(w.ab, 0, H, rows), bb = bcol(w.ab, H, H * cfg.householder, rows);
             RAD_ISSUE_N(c, op_conv, rows, bcol(w.in, 0, conv_dim, rows), RAD_W(w_conv),
