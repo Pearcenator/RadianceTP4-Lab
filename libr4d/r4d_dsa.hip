@@ -1,5 +1,6 @@
 #include <hip/hip_runtime.h>
 #include "r4d_args.h"
+#include "r4d_chain.h"
 #include "r4d_common.h"
 #include "r4d_emit.h"
 #include "r4d_fwht.h"
@@ -18,34 +19,43 @@ __device__ uint32_t bytes4(const uint8_t* p) {
     if (!((uintptr_t)p & 3)) return *(const uint32_t*)p;
     return (uint32_t)p[0] | ((uint32_t)p[1] << 8) | ((uint32_t)p[2] << 16) | ((uint32_t)p[3] << 24);
 }
+template <int kHeads, int kScoreTiles>
+struct ScoreLds {
+    static constexpr int kWaves = kHeads / 16, kScoreKeys = 16 * kScoreTiles;
+    __align__(16) uint8_t qa[kHeads * 136];
+    __align__(16) uint8_t kb[kScoreKeys * 136];
+    int seq;
+    int pages[kScoreKeys];
+    float scales[kScoreKeys];
+    float coefficients[kHeads];
+    float partial[kWaves][kScoreKeys];
+};
+
 /* One wave covers 16 heads (heads=16, Hy4.1-flash) and two waves cover 32 heads (heads=32, DS4.1),
  * reusing the query across `kScoreTiles` 16-key tiles (one up to 32 blocks and two past them).
- * 1D flattened grid avoids the gfx12 TTMP7 blockIdx.y hazard. FP8 dot products stay on WMMA;
- * scales and signed per-head gates fold only after the per-head ReLU. The query operands start at
- * a part's first row, so only the sequence lookup sees the step row (`row0 + r`). */
+ * 1D flattened grid avoids the gfx12 TTMP7 blockIdx.y hazard. Factored into a __device__ helper
+ * so the early return on `b0 >= live` never skips r4d_chain_done() on the chained form. */
 template <int kHeads, int kScoreTiles>
-__global__ __launch_bounds__((kHeads / 16) * 32) void dsa_score_kernel(
+__device__ __forceinline__ void dsa_score_work(
     const uint8_t* q, const float* qs, const float* gate, const uint8_t* k, const float* ks,
-    const int* bt, const int* cu, const int* nc, float* out, ScoreMeta m) {
+    const int* bt, const int* cu, const int* nc, float* out, const ScoreMeta& m,
+    ScoreLds<kHeads, kScoreTiles>& L) {
     constexpr int kWaves = kHeads / 16;
     constexpr int kThreads = kWaves * 32;
     constexpr int kScoreKeys = 16 * kScoreTiles;
-    __shared__ __align__(16) uint8_t qa[kHeads * 136], kb[kScoreKeys * 136];
-    __shared__ int seq, pages[kScoreKeys];
-    __shared__ float scales[kScoreKeys], coefficients[kHeads], partial[kWaves][kScoreKeys];
     const int tid = threadIdx.x, lane = tid & 31, wave = tid >> 5;
     const int r = (int)(blockIdx.x / (unsigned)m.btiles);
     const int b0 = (int)(blockIdx.x % (unsigned)m.btiles) * kScoreKeys;
     if (!tid) {
-        seq = -1;
+        L.seq = -1;
         for (int s = 0; s < m.seqs; ++s)
             if (m.row0 + r >= cu[(long)s * m.cur] && m.row0 + r < cu[(long)(s + 1) * m.cur]) {
-                seq = s;
+                L.seq = s;
                 break;
             }
     }
     __syncthreads();
-    const int live = seq >= 0 ? min(nc[(long)seq * m.ncr], m.blocks) : 0;
+    const int live = L.seq >= 0 ? min(nc[(long)L.seq * m.ncr], m.blocks) : 0;
     if (b0 >= live) {
         for (int i = tid; i < kScoreKeys; i += kThreads)
             if (b0 + i < m.blocks) out[(long)r * m.op + b0 + i] = -INFINITY;
@@ -53,23 +63,23 @@ __global__ __launch_bounds__((kHeads / 16) * 32) void dsa_score_kernel(
     }
     for (int i = tid; i < kScoreKeys; i += kThreads) {
         const int b = b0 + i;
-        int p = seq >= 0 && b < m.blocks && b < nc[(long)seq * m.ncr]
-                    ? bt[(long)seq * m.btr + b * m.btc]
+        int p = L.seq >= 0 && b < m.blocks && b < nc[(long)L.seq * m.ncr]
+                    ? bt[(long)L.seq * m.btr + b * m.btc]
                     : -1;
         if (p >= m.pages) p = -1;
-        pages[i] = p;
-        scales[i] = p >= 0 ? ks[(long)p * m.ksr] : 0;
+        L.pages[i] = p;
+        L.scales[i] = p >= 0 ? ks[(long)p * m.ksr] : 0;
     }
     if (tid < kHeads)
-        coefficients[tid] = qs[(long)r * m.qsr + tid * m.qsc] * gate[(long)r * m.gr + tid * m.gc];
+        L.coefficients[tid] = qs[(long)r * m.qsr + tid * m.qsc] * gate[(long)r * m.gr + tid * m.gc];
     for (int j = tid; j < kHeads * 32; j += kThreads) {
         const int h = j / 32, d = (j % 32) * 4;
-        *(uint32_t*)(qa + h * 136 + d) = bytes4(q + (long)r * m.qr + (long)h * m.qh + d);
+        *(uint32_t*)(L.qa + h * 136 + d) = bytes4(q + (long)r * m.qr + (long)h * m.qh + d);
     }
     __syncthreads();
     for (int j = tid; j < kScoreKeys * 32; j += kThreads) {
-        const int b = j / 32, d = (j % 32) * 4, p = pages[b];
-        *(uint32_t*)(kb + b * 136 + d) = p >= 0 ? bytes4(k + (long)p * m.kr + d) : 0;
+        const int b = j / 32, d = (j % 32) * 4, p = L.pages[b];
+        *(uint32_t*)(L.kb + b * 136 + d) = p >= 0 ? bytes4(k + (long)p * m.kr + d) : 0;
     }
     __syncthreads();
     r4d_fp8::f8v acc[kScoreTiles];
@@ -77,29 +87,39 @@ __global__ __launch_bounds__((kHeads / 16) * 32) void dsa_score_kernel(
     for (int tile = 0; tile < kScoreTiles; ++tile) acc[tile] = r4d_fp8::acc_zero();
 #pragma unroll
     for (int d = 0; d < 128; d += 16) {
-        const auto a = r4d_fp8::frag<128>(qa, wave * 16, d, lane);
+        const auto a = r4d_fp8::frag<128>(L.qa, wave * 16, d, lane);
 #pragma unroll
         for (int tile = 0; tile < kScoreTiles; ++tile)
-            acc[tile] = r4d_fp8::mma(a, r4d_fp8::frag<128>(kb, tile * 16, d, lane), acc[tile]);
+            acc[tile] = r4d_fp8::mma(a, r4d_fp8::frag<128>(L.kb, tile * 16, d, lane), acc[tile]);
     }
 #pragma unroll
     for (int tile = 0; tile < kScoreTiles; ++tile) {
         float value = 0;
 #pragma unroll
         for (int j = 0; j < 8; ++j)
-            value += fmaxf(acc[tile][j], 0.0f) * coefficients[wave * 16 + (lane >> 4) * 8 + j];
+            value += fmaxf(acc[tile][j], 0.0f) * L.coefficients[wave * 16 + (lane >> 4) * 8 + j];
         value += __shfl_xor(value, 16, 32);
-        if (lane < 16) partial[wave][tile * 16 + lane] = value;
+        if (lane < 16) L.partial[wave][tile * 16 + lane] = value;
     }
     __syncthreads();
     for (int i = tid; i < kScoreKeys; i += kThreads) {
         if (b0 + i < m.blocks) {
-            float sum = partial[0][i];
-            if constexpr (kWaves > 1) sum += partial[1][i];
+            float sum = L.partial[0][i];
+            if constexpr (kWaves > 1) sum += L.partial[1][i];
             out[(long)r * m.op + b0 + i] =
-                pages[i] >= 0 ? sum * scales[i] * m.norm : -INFINITY;
+                L.pages[i] >= 0 ? sum * L.scales[i] * m.norm : -INFINITY;
         }
     }
+}
+
+template <int kHeads, int kScoreTiles, class C>
+__global__ __launch_bounds__((kHeads / 16) * 32) void dsa_score_kernel(
+    const uint8_t* q, const float* qs, const float* gate, const uint8_t* k, const float* ks,
+    const int* bt, const int* cu, const int* nc, float* out, ScoreMeta m) {
+    if constexpr (C::on) r4d_chain_wait();
+    __shared__ ScoreLds<kHeads, kScoreTiles> L;
+    dsa_score_work<kHeads, kScoreTiles>(q, qs, gate, k, ks, bt, cu, nc, out, m, L);
+    if constexpr (C::on) r4d_chain_done();
 }
 constexpr int kDsaTRows = 16;
 constexpr int kDsaTWaves = 8;
@@ -365,14 +385,21 @@ int score_body(const RadArgs* a, RadStream stream) {
         return heads == 16 ? SCORE_TILE(16) : SCORE_TILE(32);
 #undef SCORE_TILE
     }
-#define SCORE(H, NT)                                                                               \
-    R4D_EMIT(stream, (dsa_score_kernel<H, NT>), dim3((unsigned)(rtiles * btiles)),                 \
+#define SCORE_EMIT(H, NT, CH_)                                                                     \
+    R4D_EMIT(stream, (dsa_score_kernel<H, NT, CH_>), dim3((unsigned)(rtiles * btiles)),            \
              dim3((H / 16) * 32), 0, (const uint8_t*)q.data, (const float*)qs.data,                \
              (const float*)g.data, (const uint8_t*)k.data, (const float*)ks.data,                  \
              (const int*)bt.data, (const int*)cu.data, (const int*)nc.data, (float*)o.data, m)
+#define SCORE(H, NT)                                                                               \
+    ((!cu_part && r4d_geti_or(a, "chain", 0) != 0 &&                                               \
+      (uint64_t)rtiles * (uint64_t)btiles <= 128ull &&                                             \
+      (uint64_t)rtiles * (uint64_t)btiles * (uint64_t)((H) / 16) <= 384ull)                        \
+         ? SCORE_EMIT(H, NT, r4dchain)                                                             \
+         : SCORE_EMIT(H, NT, R4dUnchained))
     if (heads == 16) return nt == 1 ? SCORE(16, 1) : SCORE(16, 2);
     return nt == 1 ? SCORE(32, 1) : SCORE(32, 2);
 #undef SCORE
+#undef SCORE_EMIT
 }
 }
 extern "C" int r4d_rad_dsa_score(const RadArgs* a, RadStream stream) {
