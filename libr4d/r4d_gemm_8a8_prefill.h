@@ -371,8 +371,9 @@ __device__ __forceinline__ void gemm_8a8_prefill_body(
             Stage8 cur[kPTW];
 #pragma unroll
             for (uint32_t i = 0; i < kPTW; ++i)
-                cur[i] = stage8_load((w_wave[i] + (size_t)((kb * SB + H * kPFK) / kSuperK) *
-                                      kTileBytes) + w_lane_off, true);
+                cur[i] = ROWM ? row_stage(i, kb * SB + H * kPFK)
+                              : stage8_load((w_wave[i] + (size_t)((kb * SB + H * kPFK) / kSuperK) *
+                                             kTileBytes) + w_lane_off, true);
 #pragma unroll
             for (uint32_t ks = 0; ks < kPFK / kK; ++ks) {
 #pragma unroll
@@ -389,14 +390,14 @@ __device__ __forceinline__ void gemm_8a8_prefill_body(
                 pa = stage8_load((a_blk + c1) + a_off, true);
                 if (H + 1u < kTPB) {
                     st_a(s_a[(H + 1u) & 1u], pa);
-                    if (H == 2u && has_next) s_as[(kb + 1u) % 2u][tid % kBM] = scn;
+                    if (H == kTPB - 2u && has_next) s_as[(kb + 1u) % 2u][tid % kBM] = scn;
                 }
                 if (H == kTPB - 1u)
                     scn = *(const float*)((const uint8_t*)(s_blk + min(kb + 2u, nkb - 1u)) + s_off);
             }
             sched_barrier();
         }
-        if constexpr (RB == 0 && !ROWF && !ROWM) {
+        if constexpr (RB == 0 && !ROWF) {
 #pragma unroll
             for (uint32_t j = 0; j < kPTA; ++j)
                 asv[j] = s_as[kb % 2u][arow + j * 16u + frag_c(lane)];
@@ -426,7 +427,7 @@ __device__ __forceinline__ void gemm_8a8_prefill_body(
             for (uint32_t i = 0; i < kPTW; ++i)
                 w8[i] = *(const uint4*)((const uint8_t*)(sw_wave_t[i] + kb * 16u) + sw_lane_off);
         }
-        if constexpr (kTPB == 2u) {
+        if constexpr (kTPB == 2u && RB != 8 && !ROWM) {
             tile(kb, PrefillHalf<0u>{}, std::true_type{}, has_next_c, w0, w1);
             tile(kb, PrefillHalf<1u>{}, has_next_c, std::false_type{}, w1, w0);
         } else {
