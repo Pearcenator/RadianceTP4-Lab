@@ -2634,4 +2634,51 @@ TEST(museglimmer_fuses_qkv_norm_rope_kv_store_and_act_mul) {
     CHECK_EQ(count_issued(issued_ops(fb, *v_fb[0]), "sigmoid"), 8);
 }
 
+/* DFlash2 T > 64: the gemm_nt_q_multi kernel caps M at 64, so context K+V and query
+ * Q+K+V are issued in 64-row brow_slice chunks instead of falling back to separate
+ * gemm_nt_q launches. At block 4, 17 sequences give T = 68 on both passes: two chunks
+ * (64 + 4) per layer, every chunk inside the declared M band and the buffer extents. */
+TEST(museglimmer_dflash2_multi_chunks_above_64_rows) {
+    RadEncoding r8 = rad_enc_affine(RAD_I8, RAD_BF16, 1, 128);
+    rad_enc_copy_str(r8.transform, "fwht128");
+    MetaKV mk = muse_dflash2_meta();
+    RadBuilder b;
+    b.encs = { { "dflash.fc.", r8 }, { "dflash.blk.", r8 } };
+    RadBuildCtx ctx = spec_ctx(0, 1, 3);
+    ctx.max_seqs = 32;
+    ctx.max_tok = 256;
+    REQUIRE_EQ(museglimmer::declare(&b, mk.meta(), &ctx), RAD_OK);
+    const museglimmer::Model& m = museglimmer::g_model[rad_build_slot(&ctx)];
+    CHECK(m.have_df2);
+    const int64_t L = m.df2.g.n_layer;
+    CHECK_EQ(L, 2);
+    CHECK_EQ(count_op(b, "gemm_nt_q_multi"), 2 * L);
+
+    auto trunk = kit(b, std::vector<int>(17, 4), {});  /* T = 68 > kMultiMaxM */
+    auto hp = context_pass(b, *trunk);
+    auto qp = query_pass(b, 17, 4, 3);                 /* T = 68 > kMultiMaxM */
+    auto v = run_passes(b, museglimmer::step, { trunk.get(), hp.get(), qp.get() }, 0, 1);
+    CHECK_PASSES(b, v);
+    for (const auto& pass : v) CHECK(pass->step_fail.empty());
+
+    /* Both passes stay on the fused path: 2 chunks (64 + 4) per layer. */
+    CHECK_EQ(count_issued(issued_ops(b, *v[1]), "gemm_nt_q_multi"), 2 * L);
+    CHECK_EQ(count_issued(issued_ops(b, *v[2]), "gemm_nt_q_multi"), 2 * L);
+    /* No chunk exceeds the kernel's M = 64 cap, and the chunks tile [0, 68) exactly:
+     * first chunk offset 0 / 64 rows, second offset 64 / 4 rows, in issue order. */
+    for (int pass : { 1, 2 }) {
+        int chunk = 0;
+        for (const auto& i : v[pass]->issues) {
+            const RecOp* o = b.op_of(i.op);
+            if (!o || o->op != "gemm_nt_q_multi") continue;
+            CHECK(i.n <= 64);
+            CHECK(i.n >= 1);
+            CHECK_EQ(i.opd[0].offset, (int64_t)(chunk % 2) * 64 * (int64_t)256);
+            CHECK_EQ(i.opd[0].rows, chunk % 2 == 0 ? 64 : 4);
+            ++chunk;
+        }
+        CHECK_EQ(chunk, 2 * L);
+    }
+}
+
 RAD_TEST_MAIN()
