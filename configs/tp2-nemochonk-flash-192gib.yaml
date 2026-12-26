@@ -21,6 +21,7 @@ models:
     cards: [0, 1]
     tp-wire: exact
     placement: expert_tiered
+    expert-fast-adapt: false  # CT701 A/B: true thrashes expert_tiered placement (c=1 106.5->143.4, c=4 207.4->242.8 tok/s)
     weights-disk-tier: false
     host-pool-mib: 122880
     embedding-placement: ram
