@@ -1656,7 +1656,9 @@ TEST(museglimmer_ct_fuses_gate_had_quant_for_rotated_o_proj) {
                 CHECK(in(o.reads, (rad_buf)b_h(b, "attn_out")));
                 CHECK(in(o.writes, aq));
                 CHECK(in(o.writes, as));
-                CHECK(in(o.writes, (rad_buf)b_h(b, "attn_out")));
+                /* GLIMMER-PF-03: the BF16 attn_out shadow write is dropped when
+                 * uncalibrated -- the rotated o_proj reads only the int8 pair. */
+                CHECK(!in(o.writes, (rad_buf)b_h(b, "attn_out")));
             }
             const RecOp* og = q_gemm_of(b, "blk.0.attn_output");
             REQUIRE(og != nullptr);
@@ -1764,10 +1766,12 @@ TEST(museglimmer_ct_serves_an_iq8r_trunk) {
                     CHECK(near(pflt(&o, "eps"), 1e-5, 1e-9));
                     REQUIRE_EQ(o.reads.size(), (size_t)1);          /* the stream, no residual */
                     CHECK_EQ(o.reads[0], (rad_buf)b_h(b, "x"));
-                    REQUIRE_EQ(o.writes.size(), (size_t)3);
+                    /* GLIMMER-PF-03: the BF16 h shadow write is dropped when
+                     * uncalibrated -- every consumer reads the int8 pair. */
+                    REQUIRE_EQ(o.writes.size(), (size_t)2);
                     CHECK_EQ(o.writes[0], hq);
                     CHECK_EQ(o.writes[1], hs);
-                    CHECK_EQ(o.writes[2], (rad_buf)b_h(b, "h"));
+                    CHECK(!in(o.writes, (rad_buf)b_h(b, "h")));
                     if (norms == 0) CHECK_EQ((int64_t)o.w[0], w_attn_norm);
                     if (norms == 1) CHECK_EQ((int64_t)o.w[0], w_ffn_norm);
                     ++norms;
@@ -1789,7 +1793,8 @@ TEST(museglimmer_ct_serves_an_iq8r_trunk) {
                     CHECK(in(o.reads, (rad_buf)b_h(b, "attn_out")));
                     CHECK(in(o.writes, aq));
                     CHECK(in(o.writes, as));
-                    CHECK(in(o.writes, (rad_buf)b_h(b, "attn_out")));
+                    /* GLIMMER-PF-03: BF16 attn_out shadow write dropped when uncalibrated. */
+                    CHECK(!in(o.writes, (rad_buf)b_h(b, "attn_out")));
                 }
             }
             CHECK_EQ(norms, 16);
@@ -1887,7 +1892,8 @@ TEST(museglimmer_ct_iq8r_fuses_sandwich_junctions) {
     CHECK_EQ(count_issued(isf, "rmsnorm_had_quant_i8g"), 16);
     CHECK_EQ(count_issued(isf, "all_reduce"), 17);
 
-    /* World 4 fuses decode/verify heights (<= 32) and falls back to unfused above 32. */
+    /* World 4 fuses decode/verify heights (<= 32) and, GLIMMER-PF-01, runs larger T as
+     * fixed 256-row windows of the same fused op instead of falling back to unfused ops. */
     MetaKV mk4 = muse_meta_iq8r();
     RadModelMeta mm4 = *mk4.meta();
     mm4.n_head = 128; mm4.n_head_kv = 8; mm4.n_ff = 19968;
@@ -1919,9 +1925,11 @@ TEST(museglimmer_ct_iq8r_fuses_sandwich_junctions) {
     auto k4_pre = kit(b4, {}, { 200 });
     auto v4_pre = step_checked(b4, k4_pre.get(), 0, 4);
     const std::vector<std::string> is4p = issued_ops(b4, *v4_pre[0]);
-    CHECK_EQ(count_issued(is4p, "ar_rmsnorm_post_had_quant_i8g"), 0);
-    CHECK_EQ(count_issued(is4p, "rmsnorm_had_quant_i8g"), 16);
-    CHECK_EQ(count_issued(is4p, "all_reduce"), 17);
+    /* T=200 is one 256-row window: all 15 junctions fuse, only the final norm
+     * stays unfused, and only the 2 junction all-reduces remain. */
+    CHECK_EQ(count_issued(is4p, "ar_rmsnorm_post_had_quant_i8g"), 15);
+    CHECK_EQ(count_issued(is4p, "rmsnorm_had_quant_i8g"), 1);
+    CHECK_EQ(count_issued(is4p, "all_reduce"), 2);
 }
 
 /* Where no loaded library declares the rotating norm or the rotating gated product (the CPU
