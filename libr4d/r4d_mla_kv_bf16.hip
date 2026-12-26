@@ -222,7 +222,32 @@ __device__ __forceinline__ void kvp_body(const uint16_t* __restrict__ x,
         if (c + 2 < NCH) load(a0, b0, c + 2);
         step(a1, b1);
     }
-    if constexpr (S > 1) {
+    if constexpr (S > 1 && MB > 4) {
+        /* MB=8 publishes two four-tile slices, so its partials take 16 KiB rather than exactly
+         * filling the 32 KiB occupancy wall. Wave r % 4 and the ascending quarter sum are unchanged. */
+        constexpr int MP = 4;
+        __shared__ float part[S][MP][32][8];
+#pragma unroll
+        for (int rb = 0; rb < MB; rb += MP) {
+#pragma unroll
+            for (int r = 0; r < MP; ++r)
+#pragma unroll
+                for (int e = 0; e < 8; ++e) part[wave][r][lane][e] = acc[0][rb + r][e];
+            __syncthreads();
+#pragma unroll
+            for (int r = 0; r < MP; ++r) {
+                if ((rb + r) % S != wave) continue;
+#pragma unroll
+                for (int e = 0; e < 8; ++e) {
+                    float v = part[0][r][lane][e];
+#pragma unroll
+                    for (int q = 1; q < S; ++q) v += part[q][r][lane][e];
+                    acc[0][rb + r][e] = v;
+                }
+            }
+            if (rb + MP < MB) __syncthreads();
+        }
+    } else if constexpr (S > 1) {
         /* the partial sums through LDS; wave r % 4 adds and stores token tile r */
         __shared__ float part[S][MB][32][8];
 #pragma unroll
@@ -339,18 +364,20 @@ __global__ __launch_bounds__(ABSORB ? NW * 32 : kvp_threads(false)) void kv_proj
 // ---------------------------------------------------------------- the staged expansion
 // kvp_body's expand re-reads the tokens' latent block: each of a head's 16 column-tile workgroups
 // loads the same 64 tokens x 512 (64 KiB) as B fragments from global. This workgroup is sixteen
-// waves, four column tiles x the four contraction quarters, and the 64 tokens' 512 values are
-// loaded once into LDS (64 KiB, the quarter's 128 values a token side by side), so a head's block is
-// read 4 times a call rather than 16. Every wave then runs kvp_body's expand as it is: the same
-// weight fragments, the token fragments the same 16 bytes (from LDS, not global), one WMMA chain
-// of eight steps ascending a quarter, the quarters added in order ((p0 + p1) + p2) + p3 in f32 and
-// one rounding at the store (then the gate's product), so the bytes are kvp_body's at every M.
+// waves, four column tiles x the four contraction quarters. It streams the latent in four contiguous
+// 128-column chunks through 16 KiB of LDS, so a head's block is still read 4 times a call rather than
+// 16. Each wave runs kvp_body's expand when its quarter is resident: the same weight fragments, the
+// token fragments the same 16 bytes (from LDS, not global), one WMMA chain of eight steps ascending
+// a quarter, the quarters added in order ((p0 + p1) + p2) + p3 in f32 and one rounding at the store
+// (then the gate's product), so the bytes are kvp_body's at every M.
 // Only the aligned, unchained form with four token tiles (the prefill heights): the others stay on
 // kvp_body.
-// The LDS row of a token is its quarter's sixteen 16-byte pieces, the piece p at position p ^ (token
-// % 16): the 16 lanes of a fragment load name 16 tokens, and without the XOR they would all hit the
-// one bank group. The partial sums reuse the staging's bytes after a barrier.
+// The LDS row of a token is the resident quarter's sixteen 16-byte pieces, the piece p at position
+// p ^ (token % 16): the 16 lanes of a fragment load name 16 tokens, and without the XOR they would
+// all hit the one bank group. After the final stage's reads, one column tile's partial sums overlay
+// the staging; four ordered reduction slices keep that overlay within the same 16 KiB.
 constexpr int kXsCT = 4, kXsMB = 4, kXsTok = 16 * kXsMB, kXsThreads = 32 * kXsCT * 4;
+constexpr int kXsKC = 128, kXsChunks = kLatent / kXsKC, kXsPieces = kXsKC / 8;
 
 template <bool GATE>
 __global__ __launch_bounds__(kXsThreads) void kv_expand_staged(
@@ -358,9 +385,10 @@ __global__ __launch_bounds__(kXsThreads) void kv_expand_staged(
     uint16_t* __restrict__ y, KvProjectMeta m) {
     constexpr int S = 4, K = kLatent / S, KS = K / 16, KC = kvp_chunk<false, kXsMB, 1>(), NCH = KS / KC;
     static_assert(KS % (2 * KC) == 0, "chunks in pairs");
-    static_assert(kLatent / 8 == 64 && K / 8 == 16, "a token's 64 pieces: 16 a quarter");
+    static_assert(kXsChunks == S && kXsKC == K, "one contiguous latent quarter per stage");
+    static_assert(kLatent / 8 == 64 && kXsPieces == 16, "a token's 64 pieces: 16 a stage");
     static_assert(sizeof(v8s) == 16, "16-byte pieces");
-    __shared__ v8s xs[S][kXsTok][16];   /* 64 KiB; the partial sums overlay it */
+    __shared__ v8s xs[kXsTok][kXsPieces];  /* 16 KiB; one column tile's partials overlay it */
     const int lane = threadIdx.x & 31, wave = threadIdx.x >> 5, head = blockIdx.y;
     const int quarter = wave & 3, ct = wave >> 2;
     const int o0 = ((int)blockIdx.x * kXsCT + ct) * 16, t0 = (int)blockIdx.z * kXsTok, kq = quarter * K;
@@ -375,13 +403,13 @@ __global__ __launch_bounds__(kXsThreads) void kv_expand_staged(
 #pragma unroll
         for (int q = 0; q < KC; ++q) a[q] = kvp_wfrag<false, true>(wb, m.wp, o0, 16 * (c * KC + q), lane);
     };
-    /* the token fragments of step (c * KC + q): piece 2 step + lane / 16 of the token's quarter */
+    /* The token fragments of step (c * KC + q) in the currently staged latent quarter. */
     auto xload = [&](v8s (&b)[KC][kXsMB], int c) {
 #pragma unroll
         for (int q = 0; q < KC; ++q)
 #pragma unroll
             for (int r = 0; r < kXsMB; ++r)
-                b[q][r] = xs[quarter][16 * r + (lane & 15)][(2 * (c * KC + q) + (lane >> 4)) ^ (lane & 15)];
+                b[q][r] = xs[16 * r + (lane & 15)][(2 * (c * KC + q) + (lane >> 4)) ^ (lane & 15)];
     };
     auto step = [&](const v8s (&a)[KC], const v8s (&b)[KC][kXsMB]) {
 #pragma unroll
@@ -389,61 +417,79 @@ __global__ __launch_bounds__(kXsThreads) void kv_expand_staged(
 #pragma unroll
             for (int r = 0; r < kXsMB; ++r) acc[r] = kvp_wmma(a[q], b[q][r], acc[r]);
     };
-    wload(a0, 0);   /* in flight while the block is staged */
-    /* 4096 pieces (token t, piece c of its 64), eight a thread, a token's 1 KiB read in a run; a
-     * token past M reads the last row, whose column is never stored */
-#pragma unroll
-    for (int i = 0; i < 8; ++i) {
-        const int idx = (int)threadIdx.x + kXsThreads * i, t = idx >> 6, c = idx & 63;
-        const int tg = min(t0 + t, m.rows - 1);
-        xs[c >> 4][t][(c & 15) ^ (t & 15)] = *(const v8s*)(x + (long)tg * m.xr + (long)head * m.xh + 8 * c);
-    }
-    __syncthreads();
-    xload(b0, 0);
+    wload(a0, 0);   /* in flight while the first quarter is staged */
+    /* Stream [0,128), [128,256), [256,384), [384,512). A wave computes only its own quarter,
+     * retaining MB=4 weight reuse and the original eight ascending WMMA steps. Every thread enters
+     * every stage and barrier; a token past M reads the last row, whose column is never stored. */
 #pragma unroll 1
-    for (int c = 0; c < NCH; c += 2) {
-        wload(a1, c + 1);
-        xload(b1, c + 1);
-        step(a0, b0);
-        if (c + 2 < NCH) {
-            wload(a0, c + 2);
-            xload(b0, c + 2);
+    for (int chunk = 0; chunk < kXsChunks; ++chunk) {
+#pragma unroll
+        for (int i = 0; i < kXsTok * kXsPieces / kXsThreads; ++i) {
+            const int idx = (int)threadIdx.x + kXsThreads * i, t = idx >> 4, p = idx & 15;
+            const int c = chunk * kXsPieces + p, tg = min(t0 + t, m.rows - 1);
+            xs[t][p ^ (t & 15)] =
+                *(const v8s*)(x + (long)tg * m.xr + (long)head * m.xh + 8 * c);
         }
-        step(a1, b1);
+        __syncthreads();
+        if (quarter == chunk) {
+            xload(b0, 0);
+#pragma unroll 1
+            for (int c = 0; c < NCH; c += 2) {
+                wload(a1, c + 1);
+                xload(b1, c + 1);
+                step(a0, b0);
+                if (c + 2 < NCH) {
+                    wload(a0, c + 2);
+                    xload(b0, c + 2);
+                }
+                step(a1, b1);
+            }
+        }
+        if (chunk + 1 < kXsChunks) __syncthreads();  /* all reads precede the next overwrite */
     }
-    __syncthreads();   /* every wave's last fragment read is behind this: the partial sums reuse xs */
-    float(&part)[S][kXsCT][kXsMB][32][8] = *(float(*)[S][kXsCT][kXsMB][32][8])(&xs[0][0][0]);
-    static_assert(sizeof(part) <= sizeof(xs), "the partial sums fit the staging");
+    __syncthreads();   /* the final quarter's reads precede the partial-sum overlay */
+    using Part = float[S][kXsMB][32][8];
+    Part& part = *reinterpret_cast<Part*>(&xs[0][0]);
+    static_assert(sizeof(Part) == sizeof(xs), "one column tile's partial sums exactly overlay a stage");
+    /* A full four-column-tile partial array would still be 64 KiB. Reduce one column tile at a
+     * time in the same 16 KiB, retaining wave `quarter`'s token tile and ascending quarter sum. */
+#pragma unroll 1
+    for (int ct0 = 0; ct0 < kXsCT; ++ct0) {
+        if (ct == ct0)
 #pragma unroll
-    for (int r = 0; r < kXsMB; ++r)
+            for (int r = 0; r < kXsMB; ++r)
 #pragma unroll
-        for (int e = 0; e < 8; ++e) part[quarter][ct][r][lane][e] = acc[r][e];
-    __syncthreads();
-    /* wave `quarter` adds and stores token tile `quarter` of its column tile, as kvp_body's r % S */
-    const int r = quarter;
-    const long t = t0 + 16 * r + (lane & 15);
-    if (t >= m.rows) return;
-    const int c = o0 + 8 * (lane >> 4);
-    uint16_t o[8];
+                for (int e = 0; e < 8; ++e) part[quarter][r][lane][e] = acc[r][e];
+        __syncthreads();
+        if (ct == ct0) {
+            const int r = quarter;
+            const long t = t0 + 16 * r + (lane & 15);
+            if (t < m.rows) {
+                const int c = o0 + 8 * (lane >> 4);
+                uint16_t o[8];
 #pragma unroll
-    for (int e = 0; e < 8; ++e) {
-        float v = part[0][ct][r][lane][e];
+                for (int e = 0; e < 8; ++e) {
+                    float v = part[0][r][lane][e];
 #pragma unroll
-        for (int q = 1; q < S; ++q) v += part[q][ct][r][lane][e];
-        o[e] = f32_to_bf16(v);
+                    for (int q = 1; q < S; ++q) v += part[q][r][lane][e];
+                    o[e] = f32_to_bf16(v);
+                }
+                if constexpr (GATE) {
+                    const v8s gv = kvp_ld8<true>(g + t * m.gr + (long)head * kVd + c);
+#pragma unroll
+                    for (int e = 0; e < 8; ++e)
+                        o[e] = f32_to_bf16(bf16_to_f32(o[e]) * kvp_sigmoid(bf16_to_f32((uint16_t)gv[e])));
+                }
+                uint4 v;
+                v.x = (uint32_t)o[0] | (uint32_t)o[1] << 16;
+                v.y = (uint32_t)o[2] | (uint32_t)o[3] << 16;
+                v.z = (uint32_t)o[4] | (uint32_t)o[5] << 16;
+                v.w = (uint32_t)o[6] | (uint32_t)o[7] << 16;
+                *(uint4*)(y + t * m.yr + (long)head * m.yh + c) = v;
+            }
+        }
+        if (ct0 + 1 < kXsCT) __syncthreads();
     }
-    if constexpr (GATE) {
-        const v8s gv = kvp_ld8<true>(g + t * m.gr + (long)head * kVd + c);
-#pragma unroll
-        for (int e = 0; e < 8; ++e)
-            o[e] = f32_to_bf16(bf16_to_f32(o[e]) * kvp_sigmoid(bf16_to_f32((uint16_t)gv[e])));
-    }
-    uint4 v;
-    v.x = (uint32_t)o[0] | (uint32_t)o[1] << 16;
-    v.y = (uint32_t)o[2] | (uint32_t)o[3] << 16;
-    v.z = (uint32_t)o[4] | (uint32_t)o[5] << 16;
-    v.w = (uint32_t)o[6] | (uint32_t)o[7] << 16;
-    *(uint4*)(y + t * m.yr + (long)head * m.yh + c) = v;
 }
 
 template <bool GATE>
@@ -476,6 +522,7 @@ struct KvQuantMeta {
 constexpr int kQG = 128;          // the quantiser's group: the rotation width and the scale's
 constexpr int kQTiles = kQG / 16; // column tiles of a group
 constexpr int kQThreads = 32 * kQTiles * 4;   // 8 tiles x 4 quarters of the contraction = 1024
+constexpr int kQHalf = kQTiles / 2;
 
 template <int MB, class CH>
 __device__ __forceinline__ void kvq_body(const uint16_t* __restrict__ x, const uint16_t* __restrict__ w,
@@ -488,8 +535,8 @@ __device__ __forceinline__ void kvq_body(const uint16_t* __restrict__ x, const u
         if constexpr (CH::on) r4d_chain_wait_vec();
         return;  // a head the cliff pad launched (r4d_cliff_rows)
     }
-    __shared__ float part[S][kQTiles][32][8];
-    __shared__ uint16_t ag[16][kQG];
+    __shared__ float part[S][kQHalf][32][8];  /* two column-tile halves: 16 KiB */
+    __shared__ uint16_t ag[16][kQG];          /* the gated group: 4 KiB */
     const int lane = threadIdx.x & 31, wave = threadIdx.x >> 5, head = blockIdx.y;
     const int ct = wave % kQTiles, quarter = wave / kQTiles;
     const int o0 = (int)blockIdx.x * kQG + ct * 16, t0 = (int)blockIdx.z * (16 * MB), kq = quarter * K;
@@ -555,40 +602,47 @@ __device__ __forceinline__ void kvq_body(const uint16_t* __restrict__ x, const u
         if (c + 2 < NCH) load(a0, b0, c + 2);
         step(a1, b1);
     }
-#pragma unroll
+#pragma unroll 1
     for (int r = 0; r < MB; ++r) {
-        if (r > 0) __syncthreads();
         const int tr0 = t0 + 16 * r;
+        /* Keep all accumulators in registers, but publish only four column tiles at a time. The
+         * second half reuses part after the first half's readers have passed a barrier. ag keeps
+         * the complete group, so the rotation and its operation order are unchanged. */
+#pragma unroll 1
+        for (int half = 0; half < 2; ++half) {
+            const int ctl = ct % kQHalf;
+            if (ct / kQHalf == half)
 #pragma unroll
-        for (int e = 0; e < 8; ++e) part[quarter][ct][lane][e] = acc[r][e];
-        __syncthreads();
-        if (quarter == 0) {
-            // lane l holds token tr0 + l % 16 at the group's columns 16 ct + 8 (l / 16) + e
-            const int tt = lane & 15;
-            const long t = tr0 + tt;
-            const int cg = ct * 16 + 8 * (lane >> 4);
-            const v8s gv = kvp_ld8<true>(g + min(t, (long)m.rows - 1) * m.gr + (long)head * kVd +
-                                         (long)blockIdx.x * kQG + cg);
-            uint16_t o[8];
+                for (int e = 0; e < 8; ++e) part[quarter][ctl][lane][e] = acc[r][e];
+            __syncthreads();
+            if (quarter == 0 && ct / kQHalf == half) {
+                // lane l holds token tr0 + l % 16 at the group's columns 16 ct + 8 (l / 16) + e
+                const int tt = lane & 15;
+                const long t = tr0 + tt;
+                const int cg = ct * 16 + 8 * (lane >> 4);
+                const v8s gv = kvp_ld8<true>(g + min(t, (long)m.rows - 1) * m.gr + (long)head * kVd +
+                                             (long)blockIdx.x * kQG + cg);
+                uint16_t o[8];
 #pragma unroll
-            for (int e = 0; e < 8; ++e) {
-                float v = part[0][ct][lane][e];
+                for (int e = 0; e < 8; ++e) {
+                    float v = part[0][ctl][lane][e];
 #pragma unroll
-                for (int qq = 1; qq < S; ++qq) v += part[qq][ct][lane][e];
-                o[e] = f32_to_bf16(v);
-                o[e] = f32_to_bf16(bf16_to_f32(o[e]) * kvp_sigmoid(bf16_to_f32((uint16_t)gv[e])));
-                ag[tt][cg + e] = o[e];
+                    for (int qq = 1; qq < S; ++qq) v += part[qq][ctl][lane][e];
+                    o[e] = f32_to_bf16(v);
+                    o[e] = f32_to_bf16(bf16_to_f32(o[e]) * kvp_sigmoid(bf16_to_f32((uint16_t)gv[e])));
+                    ag[tt][cg + e] = o[e];
+                }
+                if (y && t < m.rows) {
+                    uint4 v;
+                    v.x = (uint32_t)o[0] | (uint32_t)o[1] << 16;
+                    v.y = (uint32_t)o[2] | (uint32_t)o[3] << 16;
+                    v.z = (uint32_t)o[4] | (uint32_t)o[5] << 16;
+                    v.w = (uint32_t)o[6] | (uint32_t)o[7] << 16;
+                    *(uint4*)(y + t * m.yr + (long)head * kVd + (long)blockIdx.x * kQG + cg) = v;
+                }
             }
-            if (y && t < m.rows) {
-                uint4 v;
-                v.x = (uint32_t)o[0] | (uint32_t)o[1] << 16;
-                v.y = (uint32_t)o[2] | (uint32_t)o[3] << 16;
-                v.z = (uint32_t)o[4] | (uint32_t)o[5] << 16;
-                v.w = (uint32_t)o[6] | (uint32_t)o[7] << 16;
-                *(uint4*)(y + t * m.yr + (long)head * kVd + (long)blockIdx.x * kQG + cg) = v;
-            }
+            __syncthreads();
         }
-        __syncthreads();
         if (wave < 16) {
             const long t = tr0 + wave;
             if (t < m.rows) {
@@ -604,6 +658,7 @@ __device__ __forceinline__ void kvq_body(const uint16_t* __restrict__ x, const u
                     q8_pack4<true>(v[0], v[1], v[2], v[3], 1.0f / s);
             }
         }
+        if (r + 1 < MB) __syncthreads();  /* quantisation reads ag before the next token tile */
     }
 }
 
@@ -827,7 +882,7 @@ extern "C" int r4d_rad_mla_expand_gate_had_quant_i8g(const RadArgs* a, RadStream
     const KvQuantMeta m{ (long)xr, (long)w->stride[0], (long)gr, (long)qr, (long)sr, (long)yr, (int)M,
                          (int)h };
     /* At prefill heights (M > 64), MB=4 shares kv_b across 64 tokens per block (4x less
-     * weight HBM traffic) while reusing the same 36 KiB LDS across token tiles. */
+     * weight HBM traffic) while reusing the same 20 KiB LDS across token tiles. */
     if (M > 64) {
         const unsigned zt4 = (unsigned)((M + 63) / 64);
         const dim3 grid4(kVd / kQG, r4d_cliff_rows((unsigned)h, (unsigned)(kVd / kQG) * zt4,
