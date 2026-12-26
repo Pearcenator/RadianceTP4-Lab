@@ -536,12 +536,14 @@ int TierExec::copy_runs(const std::vector<TierJob*>& order, size_t first, int64_
                 if (t.groups.empty()) {
                     if (entry_bytes_ > 0)
                         st = rad_memcpy_async(dst, dev, run * entry_bytes_, stream_);
-                } else if (t.dec_rank != device_) {
+                } else if (t.arena->rank_device(t.dec_rank) != device_) {
                     /* Cross-card peer target: keep rad_memcpy_2d_async, one blit kernel per
                      * (group, layer) for the whole run. A peer slab locates as kDevPeer, so a
                      * segment list would fall back to one a_memcpy_async launch per row -- up
-                     * to `run` times more launches than the 2-D form. Decode ranks are 1:1 with
-                     * devices (engine_disagg), so dec_rank != device_ is exactly the peer case. */
+                     * to `run` times more launches than the 2-D form. Compare the slab's
+                     * physical device ordinal, not dec_rank: dec_rank is a rank index and
+                     * --devices may be non-zero-based (rank 0 on device 1 pushing to
+                     * dec_rank 1 is a peer, not local). */
                     for (const P2PPush::Group& g : t.groups) {
                         const int64_t width = g.slice_bytes > 0 ? g.slice_bytes : g.dec_layer_bytes;
                         if (width <= 0 || g.n_layers <= 0) continue;

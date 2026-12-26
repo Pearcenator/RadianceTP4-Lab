@@ -6976,7 +6976,8 @@ TEST(an_asymmetric_slice_restore_lands_head_sub_slices_byte_identical) {
  * this pins the byte layout and the untouched-bytes guard, not the launch shape). With
  * `partial`, only the middle of each fragment crosses; the slab is pre-filled 0xEE so a
  * pitch/slice error writing outside the slice is caught. */
-static void p2p_push_case(int dec_rank, bool partial) {
+static void p2p_push_case(int device, int dec_rank, bool partial,
+                          const std::vector<int>& devices = {0, 0}) {
     if (!device_is_host()) SKIP("the tier transfer needs the host backend (%s here)", device_backend_name());
     Registry reg;
     REQUIRE_EQ(reg.load_plugin(rows_plugin(), 0), RAD_OK);
@@ -6989,7 +6990,7 @@ static void p2p_push_case(int dec_rank, bool partial) {
     CHECK_OK(t.configure(tier_config(1 << 20, 1024)));
     TierExec x;
     REQUIRE_EQ(x.configure(&reg, &f.kv, &t, cg, /*max_batch=*/2, /*max_copy=*/64,
-                           /*max_chain=*/64, /*leader=*/true, /*device=*/0, /*slot_off=*/0,
+                           /*max_chain=*/64, /*leader=*/true, /*device=*/device, /*slot_off=*/0,
                            /*shared=*/nullptr), RAD_OK);
     const int64_t entry = x.entry_bytes();
     REQUIRE(entry > 0);
@@ -7001,7 +7002,9 @@ static void p2p_push_case(int dec_rank, bool partial) {
     REQUIRE_EQ(hit[0].size(), 4u);
     fill(f, 0);
     P2PParcelArena arena;
-    REQUIRE_EQ(arena.open({0, 0}, {entry, entry}, entry * 4), RAD_OK);
+    REQUIRE_EQ(arena.open(devices, {entry, entry}, entry * 4), RAD_OK);
+    for (size_t r = 0; r < devices.size(); ++r) CHECK_EQ(arena.rank_device((int)r), devices[r]);
+    CHECK_EQ(arena.rank_device((int)devices.size()), -1);
     REQUIRE(arena.enabled());
     for (int i = 0; i < 4; ++i)
         std::memset(arena.rank_at(dec_rank, i), 0xEE, (size_t)entry);
@@ -7062,10 +7065,17 @@ static void p2p_push_case(int dec_rank, bool partial) {
     rad_stream_destroy(compute);
 }
 TEST(a_grouped_p2p_push_to_a_local_slab_lands_partial_slices_byte_identical) {
-    p2p_push_case(0, /*partial=*/true);
+    p2p_push_case(0, 0, /*partial=*/true);
 }
 TEST(a_grouped_p2p_push_to_a_peer_slab_lands_byte_identical) {
-    p2p_push_case(1, /*partial=*/true);
+    p2p_push_case(0, 1, /*partial=*/true);
+}
+/* Non-zero-based --devices {1, 2}: rank 0 lives on device 1, so dec_rank 1 (device 2) is a
+ * peer even though 1 == device_. The predicate must use rank_device(), not dec_rank; needs
+ * RADIANCE_HOST_DEVICES>=3 to present devices 1 and 2. */
+TEST(a_p2p_push_with_non_zero_based_devices_stays_peer_on_dec_rank_1) {
+    if (rad_dev_count() < 3) SKIP("needs RADIANCE_HOST_DEVICES>=3 for devices {1, 2}");
+    p2p_push_case(1, 1, /*partial=*/true, {1, 2});
 }
 /* An asymmetric piece wider than the producer slot pitch is refused before any copy: the
  * restore fails and the pool rows keep their 0xEE fill (no scatter ran). */
