@@ -131,11 +131,15 @@ int chains(void* stream);
  * kernel arguments in VRAM and leaving rad_dev_chain_enabled() intact for lane-0 prefetching. */
 bool chain_env_off();
 
-/* Live doorbell/HDP batching cap from RADIANCE_AQL_BATCH, read on every call so tests and
- * operators can A/B it without a restart: 0 (unset, "0", or any invalid value) disables
- * batching and keeps the one-packet-per-doorbell path; 1..64 batches up to that many
- * dispatches into a single host_writes_out + write-index + doorbell announcement. */
+/* Live doorbell/HDP batching cap from RADIANCE_AQL_BATCH, parsed once and cached in a
+ * relaxed atomic (one atomic load per dispatch, never getenv() on the hot path): 0
+ * (unset, "0", or any invalid value) disables batching and keeps the one-packet-per-doorbell
+ * path; 1..64 batches up to that many dispatches into a single host_writes_out +
+ * write-index + doorbell announcement. */
 uint32_t aql_batch_cap();
+/* Test-only: invalidate the cached cap so the next aql_batch_cap() re-parses the
+ * environment. Tests call this after setenv()/unsetenv(); production never does. */
+void aql_test_reload_batch_cap();
 /* Number of batch flushes that announced at least one pending packet (tests/device_test.cpp). */
 uint64_t aql_batch_flush_count();
 /* Packets announced by batch flushes (tests prove a flush covered more than one packet). */

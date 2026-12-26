@@ -3387,10 +3387,12 @@ struct BatchEnv {
         if (const char* cur = std::getenv("RADIANCE_AQL_BATCH")) { had = true; saved = cur; }
         if (v) setenv("RADIANCE_AQL_BATCH", v, 1);
         else unsetenv("RADIANCE_AQL_BATCH");
+        rad::aql::aql_test_reload_batch_cap();  /* the cap is cached: re-parse after setenv */
     }
     ~BatchEnv() {
         if (had) setenv("RADIANCE_AQL_BATCH", saved.c_str(), 1);
         else unsetenv("RADIANCE_AQL_BATCH");
+        rad::aql::aql_test_reload_batch_cap();
     }
 };
 

@@ -1495,10 +1495,9 @@ inline void host_writes_out(Stream* s) {
 }
 
 /* aql_batch_cap() (rad::aql, defined below with the other test hooks) parses
- * RADIANCE_AQL_BATCH: 0/unset/invalid disables live batching (the historic per-packet
- * doorbell path); 1..64 batches up to that many dispatch announcements. Re-read on
- * every call (not cached) so a test or operator can toggle it without restarting the
- * process; the cost is one getenv on the dispatch path. */
+ * RADIANCE_AQL_BATCH once into a relaxed atomic cache: 0/unset/invalid disables live
+ * batching (the historic per-packet doorbell path); 1..64 batches up to that many
+ * dispatch announcements. dispatch() reads the cache once per call. */
 std::atomic<uint64_t> g_batch_flushes{0};
 std::atomic<uint64_t> g_batch_packets{0};
 
@@ -1845,9 +1844,12 @@ int dispatch(Stream* s, const KernelRec* k, dim3 g, dim3 b, void** args, size_t 
 
     s->lock();
     sync_profiler(s);
+    /* Read the (cached) cap ONCE per dispatch: the pre-reserve check and the batch
+     * decision below share it, so the hot path pays one relaxed atomic load, never
+     * getenv()/strtol(). */
+    const uint32_t cap = aql_batch_cap();
     /* A cap lowered since the last dispatch may already be exceeded: announce first. */
-    if (const uint32_t cap0 = aql_batch_cap(); cap0 != 0 && s->pend_count >= cap0)
-        flush_pending_locked(s);
+    if (cap != 0 && s->pend_count >= cap) flush_pending_locked(s);
     uint64_t idx = 0;
     const int rc = reserve(s, &idx);
     if (rc < 0) { s->unlock(); return rc; }
@@ -1905,7 +1907,6 @@ int dispatch(Stream* s, const KernelRec* k, dim3 g, dim3 b, void** args, size_t 
      * unless the ring or the host asked for this one. */
     const uint16_t hdr = header(HSA_PACKET_TYPE_KERNEL_DISPATCH,
                                 bare && !keep && !asked ? HSA_FENCE_SCOPE_NONE : acq, rel, keep);
-    const uint32_t cap = aql_batch_cap();
     /* Immediate announcement: batching off; a peer collective (announce before any dependent
      * chained packet, peer_inflight set below); a ride (its completion signal must be on an
      * announced packet); a system-scope fence; or an unbarred packet that would reach
@@ -6662,14 +6663,28 @@ bool chain_env_off() {
     return off;
 }
 
+/* Parsed RADIANCE_AQL_BATCH, cached: -1 = uninitialized. The hot path reads this with
+ * memory_order_relaxed only -- getenv()/strtol() run once on first use (or after the
+ * test-only reload hook), so default-OFF dispatch pays one atomic load, not two env
+ * parses. Production never reloads: the cap is fixed for the process lifetime. */
+std::atomic<int> g_batch_cap{-1};
 uint32_t aql_batch_cap() {
+    int c = g_batch_cap.load(std::memory_order_relaxed);
+    if (c >= 0) return (uint32_t)c;
     const char* e = std::getenv("RADIANCE_AQL_BATCH");
-    if (!e || !*e) return 0;
-    char* end = nullptr;
-    const long v = std::strtol(e, &end, 10);
-    if (end == e || !end || *end != '\0' || v < 1 || v > (long)kAqlBatchMax) return 0;
+    int v = 0;
+    if (e && *e) {
+        char* end = nullptr;
+        const long n = std::strtol(e, &end, 10);
+        if (end != e && end && *end == '\0' && n >= 1 && n <= (long)kAqlBatchMax) v = (int)n;
+    }
+    /* Benign race: two first-callers may both parse; both store the same value. */
+    g_batch_cap.store(v, std::memory_order_relaxed);
     return (uint32_t)v;
 }
+/* Test-only: drop the cached cap so the next aql_batch_cap() re-parses the environment.
+ * Tests call this after setenv()/unsetenv(); production code never does. */
+void aql_test_reload_batch_cap() { g_batch_cap.store(-1, std::memory_order_relaxed); }
 uint64_t aql_batch_flush_count() { return g_batch_flushes.load(std::memory_order_relaxed); }
 uint64_t aql_batch_packet_count() { return g_batch_packets.load(std::memory_order_relaxed); }
 int64_t aql_batch_pending(void* stream) {
@@ -7174,6 +7189,7 @@ int chain_marks(void*, unsigned*, unsigned) { return RAD_E_UNSUPPORTED; }
 int chains(void*) { return 0; }
 bool chain_env_off() { return false; }
 uint32_t aql_batch_cap() { return 0; }
+void aql_test_reload_batch_cap() {}
 uint64_t aql_batch_flush_count() { return 0; }
 uint64_t aql_batch_packet_count() { return 0; }
 int64_t aql_batch_pending(void*) { return -1; }
