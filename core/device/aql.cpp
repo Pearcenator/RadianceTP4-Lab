@@ -1730,6 +1730,13 @@ int barrier(Stream* s, hsa_signal_t dep, hsa_signal_t done, int acq, int rel,
     return RAD_OK;
 }
 
+/* Live-dispatch doorbell batching is deliberately NOT done here (scout Finding #1 audit):
+ * publish() is called under the stream lock, after reserve() (which may wait on the read index),
+ * and its header/fence/chain/peer decisions depend on per-packet state evaluated at this point.
+ * Deferring the ring would have to flush HDP + store the header before any reserve wait, event
+ * record, ride attach, barrier, or tape cut, and would change the packet-announcement contract
+ * callers rely on. Tape playback already batches (kPlayRing); a live batching path needs a
+ * dedicated design + silicon A/B before it is safe. */
 int dispatch(Stream* s, const KernelRec* k, dim3 g, dim3 b, void** args, size_t shm, uint8_t fence) {
     const uint64_t gx = (uint64_t)g.x * b.x, gy = (uint64_t)g.y * b.y, gz = (uint64_t)g.z * b.z;
     if (!gx || !gy || !gz) return RAD_OK;
@@ -1801,9 +1808,13 @@ int dispatch(Stream* s, const KernelRec* k, dim3 g, dim3 b, void** args, size_t 
      * peer collective (so downstream spinning blocks cannot starve a collective waiting on peers),
      * or once `unbarred` reaches kChainUnbarredMax so reserve() never wraps onto a live kernarg
      * slot. */
-    const bool strict_chain = aql_strict_chain_room(s);
+    /* Anti-starvation: while a peer collective may be running on this queue, a chained packet
+     * keeps its barrier bit unconditionally. The old card_shared()/claim gate could miss this
+     * when a second engine used the card without a claim counted, or claims were released early;
+     * peer_inflight is set per-queue from the collective launch itself (t_peer), so gating on it
+     * alone is both sufficient and free when no peer collective is in flight. */
     const bool keep = !(chain && s->prev_chained && !s->plain_inflight && !p->completion_signal.handle &&
-                        !(s->peer_inflight && strict_chain) && s->unbarred < kChainUnbarredMax);
+                        !s->peer_inflight && s->unbarred < kChainUnbarredMax);
     /* Without the bit, a kernel that acquires for itself takes none from the packet processor,
      * unless the ring or the host asked for this one. */
     publish(s, idx,
@@ -1834,8 +1845,10 @@ constexpr int kPlayRing = 64;
  * copy), so the next played packet keeps its barrier bit: the overlap analysis only proved it
  * independent of the recorded packets before it. A queue not in the list is treated the same. */
 struct PlayLeft { uint32_t q = UINT32_MAX; uint64_t wr = 0; };
-constexpr int kPlayLeft = 8;
-thread_local PlayLeft t_left[kPlayLeft];
+/* Direct-indexed by queue slot (id % kMaxQueues), keyed by the full generation-stamped id:
+ * a slot taken again under a new generation has a different id, so a stale entry never matches
+ * and moved() conservatively reports foreign. No scan, no modulo collision between queues. */
+thread_local PlayLeft t_left[kMaxQueues];
 
 /* A dispatch played under RADIANCE_AQL_STAMP (see "dispatch timestamps"). `sig` goes in as the
  * stamp's own signal and comes out as the packet's completion signal, which is a record's or a
@@ -1865,20 +1878,15 @@ struct PlayRun {
     void end() {
         if (!s) return;
         ring();
-        int i = 0, empty = -1;
-        while (i < kPlayLeft && t_left[i].q != s->id) {
-            if (t_left[i].q == UINT32_MAX && empty < 0) empty = i;
-            ++i;
-        }
-        if (i == kPlayLeft) i = empty >= 0 ? empty : (int)(s->id % kPlayLeft);
-        t_left[i] = PlayLeft{ s->id, s->wr };
+        t_left[s->id % kMaxQueues] = PlayLeft{ s->id, s->wr };
         s->unlock();
         s = nullptr;
     }
     static bool moved(const Stream* q) {
-        for (int i = 0; i < kPlayLeft; ++i)
-            if (t_left[i].q == q->id) return t_left[i].wr != q->wr;
-        return true;
+        const PlayLeft& e = t_left[q->id % kMaxQueues];
+        /* Miss (never played, or the slot now holds a different generation) is foreign: the
+         * overlap analysis only proved independence from packets this thread played. */
+        return e.q != q->id || e.wr != q->wr;
     }
     /* `done`, when set, is the packet's completion signal and `rel_min` its minimum release
      * scope, for a record riding on this dispatch (see a_tape_play). */
@@ -1955,11 +1963,11 @@ struct PlayRun {
          * start early (it touched nothing in flight) adds nothing to the counter, so a chained
          * kernel that reads its output and sits behind a chained one (a cache read beside a
          * collective, say) would wait for the chained blocks only. */
-        const bool strict_chain = aql_strict_chain_room(s);
         if (chain && s->prev_chained && !s->plain_inflight && !foreign && !done.handle) ordered = false;
-        /* Keep a barrier behind a peer collective on shared cards (or when
-         * RADIANCE_AQL_CHAIN_ROOM=1) so downstream spinning blocks cannot starve it. */
-        if (chain && s->peer_inflight && strict_chain) ordered = true;
+        /* Keep a barrier behind a peer collective (unconditional on peer_inflight, as in
+         * dispatch()) so downstream spinning blocks cannot starve it, regardless of
+         * card-claim bookkeeping. */
+        if (chain && s->peer_inflight) ordered = true;
         if (s->unbarred >= kChainUnbarredMax) ordered = true;
         if (stamp) {
             stamp->ordered = ordered;
@@ -2141,9 +2149,13 @@ struct LocHit {
     uint64_t  owner = 0;        /* the owning card's agent handle; 0 for host memory */
     uint64_t  gen = 0;
 };
-constexpr int kLocWays = 16;
+/* Page-bucketed cache: bucket = (page_number & (kLocWays-1)). locate() checks exactly one bucket
+ * (containment + generation), so it is O(1) for interior addresses too. loc_keep replicates an
+ * entry into every bucket its pages map to (all buckets when the range spans >= kLocWays pages);
+ * collisions simply evict, which only costs a slow-path miss, never a wrong answer, because a
+ * hit still requires gen match and lo <= a < hi. */
+constexpr int kLocWays = 64;
 thread_local LocHit t_loc[kLocWays];
-thread_local unsigned t_loc_next = 0;
 std::atomic<uint64_t> g_loc_gen{1};
 
 /* Invalidates every thread's cache. */
@@ -2151,12 +2163,19 @@ void loc_forget() { g_loc_gen.fetch_add(1, std::memory_order_acq_rel); }
 
 void loc_keep(const void* host_base, size_t bytes, intptr_t shift, uint64_t owner, uint64_t gen) {
     if (!host_base || !bytes) return;
-    LocHit& h = t_loc[t_loc_next++ % kLocWays];
-    h.lo = (uintptr_t)host_base;
-    h.hi = h.lo + bytes;
-    h.shift = shift;
-    h.owner = owner;
-    h.gen = gen;
+    const uintptr_t lo = (uintptr_t)host_base;
+    const uintptr_t hi = lo + bytes;
+    const uintptr_t first_page = lo >> 12, last_page = (hi - 1) >> 12;
+    const uintptr_t span = last_page - first_page + 1;
+    auto fill = [&](uintptr_t page) {
+        LocHit& h = t_loc[page & (kLocWays - 1)];
+        h.lo = lo; h.hi = hi; h.shift = shift; h.owner = owner; h.gen = gen;
+    };
+    if (span >= (uintptr_t)kLocWays) {
+        for (int i = 0; i < kLocWays; ++i) fill((uintptr_t)i);
+    } else {
+        for (uintptr_t p = first_page; p <= last_page; ++p) fill(p);
+    }
 }
 
 /* Host ranges this backend pinned itself (see "pinned host memory, in pieces"), ordered by base
@@ -2169,25 +2188,54 @@ struct Pinned {
 };
 std::mutex g_pinned_mu;
 std::map<uintptr_t, Pinned> g_pinned;
+/* Generation bumped (under g_pinned_mu) on every pin/unpin mutation. Each thread keeps a
+ * generation-stamped, sorted snapshot built under the mutex; the hot path binary-searches it
+ * lock-free whenever its stamp matches the current generation, and only rebuilds (taking the
+ * mutex) after a pin/unpin invalidated it. A snapshot is never used past its generation, so it
+ * cannot answer for a range that was unpinned or a range pinned after it was built. */
+std::atomic<uint64_t> g_pinned_gen{1};
+void pinned_bump_locked() { g_pinned_gen.fetch_add(1, std::memory_order_acq_rel); }
+struct PinnedRange { uintptr_t lo; int64_t len; };
+thread_local std::vector<PinnedRange> t_pinned_snap;
+thread_local uint64_t t_pinned_gen = 0;
+thread_local bool t_pinned_loaded = false;
+
+bool pinned_range_snapshot(const void* p, uintptr_t* lo, int64_t* len) {
+    /* Snapshot-only lookup: false when stale/unloaded, so callers can distinguish a cache miss
+     * from a definitive "not pinned" (test hook pinned_range_from_snapshot). */
+    if (!t_pinned_loaded || t_pinned_gen != g_pinned_gen.load(std::memory_order_acquire)) return false;
+    const uintptr_t a = (uintptr_t)p;
+    auto it = std::upper_bound(t_pinned_snap.begin(), t_pinned_snap.end(), a,
+                               [](uintptr_t v, const PinnedRange& r) { return v < r.lo; });
+    if (it == t_pinned_snap.begin()) return false;
+    --it;
+    if (a - it->lo >= (uintptr_t)it->len) return false;
+    if (lo) *lo = it->lo;
+    if (len) *len = it->len;
+    return true;
+}
 
 bool pinned_range(const void* p, uintptr_t* lo, int64_t* len) {
-    const uintptr_t a = (uintptr_t)p;
-    std::lock_guard<std::mutex> lk(g_pinned_mu);
-    auto it = g_pinned.upper_bound(a);
-    if (it == g_pinned.begin()) return false;
-    --it;
-    if (a - it->first >= (uintptr_t)it->second.len) return false;
-    if (lo) *lo = it->first;
-    if (len) *len = it->second.len;
-    return true;
+    if (pinned_range_snapshot(p, lo, len)) return true;
+    /* Miss or stale snapshot: rebuild from the authoritative map under the mutex, stamp it with
+     * the generation read under the same lock, then answer from the fresh snapshot. */
+    {
+        std::lock_guard<std::mutex> lk(g_pinned_mu);
+        t_pinned_snap.clear();
+        t_pinned_snap.reserve(g_pinned.size());
+        for (const auto& kv : g_pinned) t_pinned_snap.push_back(PinnedRange{ kv.first, kv.second.len });
+        t_pinned_gen = g_pinned_gen.load(std::memory_order_relaxed);
+        t_pinned_loaded = true;
+    }
+    return pinned_range_snapshot(p, lo, len);
 }
 
 Loc locate(const void* p, const Stream* s, const void** gpu) {
     *gpu = p;
     const uintptr_t a = (uintptr_t)p;
     const uint64_t gen = g_loc_gen.load(std::memory_order_acquire);
-    for (const LocHit& h : t_loc) {
-        if (h.gen != gen || a - h.lo >= h.hi - h.lo) continue;
+    const LocHit& h = t_loc[(a >> 12) & (kLocWays - 1)];
+    if (h.gen == gen && a >= h.lo && a - h.lo < h.hi - h.lo) {
         *gpu = (const void*)(a + (uintptr_t)h.shift);
         if (!h.owner) return kHost;
         return h.owner == s->agent.handle ? kDevLocal : kDevPeer;
@@ -2618,6 +2666,11 @@ struct Sig {
      * time (a stage list's completion), and either may get past its poll first. */
     std::atomic<const DmaQueue*> poll_q[2] = {nullptr, nullptr};
     std::atomic<uint32_t>        poll_list[2] = {0u, 0u};
+    /* Handed out (sig_get) vs retired (sig_retire). Guards against a stale/double retire
+     * pushing the same Sig into retiring twice (which sig_free would then hand out twice).
+     * `gen` counts handouts so tests can prove a reused signal is a new generation. */
+    std::atomic<bool> in_use{false};
+    uint64_t          gen = 0;
 };
 
 struct SigPool {
@@ -2648,6 +2701,7 @@ void set_mark(Sig* g, const DmaQueue* q, uint32_t k) {
  * (`poll_q`). Reused then, its next user's 1 would be what that wait sees, and the wait would
  * hang behind work that waits for it. */
 bool reusable(const Sig* g) {
+    if (g->in_use.load(std::memory_order_acquire)) return false;
     if (g->stamped || g->host_waiters.load(std::memory_order_acquire) > 0 ||
         hsa_signal_load_relaxed(g->h) != 0)
         return false;
@@ -2702,10 +2756,14 @@ Sig* sig_get(bool irq) {
     if (!p.free[irq].empty()) {
         Sig* g = p.free[irq].back();
         p.free[irq].pop_back();
+        g->in_use.store(true, std::memory_order_release);
+        ++g->gen;
         return g;
     }
     auto g = std::make_unique<Sig>();
     g->irq = irq;
+    g->in_use.store(true, std::memory_order_relaxed);
+    ++g->gen;
     const hsa_status_t st = irq ? hsa_signal_create(0, 0, nullptr, &g->h)
                                 : hsa_amd_signal_create(0, 0, nullptr, HSA_AMD_SIGNAL_AMD_GPU_ONLY, &g->h);
     /* An interrupt signal without a KFD event is kept: host_wait polls it (see there). */
@@ -2724,6 +2782,11 @@ void stamp_hold(hsa_signal_t h, bool on) {
 }
 
 void sig_retire(Sig* g) {
+    if (!g) return;
+    /* Exactly-once: a second retire of the same handout (stale token, double release) is a
+     * no-op instead of queueing the Sig twice for reuse. Callers add any waiter before this
+     * call, so the exchange cannot make a signal reusable while a waiter is unrecorded. */
+    if (!g->in_use.exchange(false, std::memory_order_acq_rel)) return;
     SigPool& p = pool();
     std::lock_guard<std::mutex> lk(p.mu);
     p.retiring.push_back(g);
@@ -5922,6 +5985,7 @@ void* pin_whole(int64_t bytes, const std::vector<hsa_agent_t>& cards) {
     char* const p = (char*)(((uintptr_t)q + (uintptr_t)align - 1) & ~((uintptr_t)align - 1));
     std::lock_guard<std::mutex> lk(g_pinned_mu);
     g_pinned.emplace((uintptr_t)p, Pinned{len, q, -1});
+    pinned_bump_locked();
     return p;
 }
 
@@ -6083,6 +6147,7 @@ void* pin_pieces(int64_t bytes) {
     warn_if_locked_pages_move(len);
     std::lock_guard<std::mutex> lk(g_pinned_mu);
     g_pinned.emplace((uintptr_t)p, Pinned{len, nullptr, target_node});
+    pinned_bump_locked();
     return p;
 }
 
@@ -6136,6 +6201,7 @@ void* pin_pieces_file(int64_t bytes, int fd, int64_t foff) {
     }
     std::lock_guard<std::mutex> lk(g_pinned_mu);
     g_pinned.emplace((uintptr_t)p, Pinned{len, nullptr, target_node});
+    pinned_bump_locked();
     return p;
 }
 
@@ -6151,6 +6217,7 @@ void unpin_pieces(void* p) {
         }
         r = it->second;
         g_pinned.erase(it);
+        pinned_bump_locked();
     }
     if (r.pool) {
         const hsa_status_t st = hsa_amd_memory_pool_free(r.pool);
@@ -6278,6 +6345,7 @@ bool pin_job_join(void* p, bool* had) {
     if (ok) {
         std::lock_guard<std::mutex> lk(g_pinned_mu);
         g_pinned.emplace((uintptr_t)job->p, Pinned{job->len, nullptr, job->target_node});
+        pinned_bump_locked();
     } else {
         device_set_error("%s", why.c_str());
         loc_forget();
@@ -6362,6 +6430,29 @@ bool ride_reusable(void* token) {
     if (!g) return false;
     std::lock_guard<std::mutex> lk(pool().mu);
     return reusable(g);
+}
+
+uint64_t ride_generation(void* token) {
+    Sig* g = static_cast<Sig*>(token);
+    return g ? g->gen : 0;
+}
+
+bool ride_in_use(void* token) {
+    Sig* g = static_cast<Sig*>(token);
+    return g && g->in_use.load(std::memory_order_acquire);
+}
+
+bool pinned_range_from_snapshot(const void* p, uintptr_t* lo, int64_t* len) {
+    return pinned_range_snapshot(p, lo, len);
+}
+
+uint64_t pinned_generation() { return g_pinned_gen.load(std::memory_order_acquire); }
+
+bool loc_cache_probe(const void* p) {
+    const uintptr_t a = (uintptr_t)p;
+    const LocHit& h = t_loc[(a >> 12) & (kLocWays - 1)];
+    return h.gen == g_loc_gen.load(std::memory_order_acquire) && a >= h.lo &&
+           a - h.lo < h.hi - h.lo;
 }
 
 int64_t signals_made() {
@@ -6873,6 +6964,11 @@ void set_profiling_enabled(bool) {}
 bool profiling_enabled() { return false; }
 void stamps_at_exit() {}   /* nothing was ever stamped: nothing to drain */
 bool ride_reusable(void*) { return false; }
+uint64_t ride_generation(void*) { return 0; }
+bool ride_in_use(void*) { return false; }
+bool pinned_range_from_snapshot(const void*, uintptr_t*, int64_t*) { return false; }
+uint64_t pinned_generation() { return 0; }
+bool loc_cache_probe(const void*) { return false; }
 int64_t signals_made() { return 0; }
 int chain_probe(void*, unsigned*, unsigned*, unsigned, unsigned) { return RAD_E_UNSUPPORTED; }
 int chain_marks(void*, unsigned*, unsigned) { return RAD_E_UNSUPPORTED; }

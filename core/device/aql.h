@@ -82,6 +82,20 @@ bool profiling_enabled();
 
 /* Whether the signal behind a rad_ride token could be handed out again now (tests/device_test.cpp). */
 bool ride_reusable(void* token);
+/* Handout generation of a ride token's signal (increments on every sig_get reuse; 0 if the
+ * token is not a live Sig). Tests use it to prove a recycled signal is a new generation. */
+uint64_t ride_generation(void* token);
+/* Whether a ride token's signal is currently handed out (not yet retired). */
+bool ride_in_use(void* token);
+/* Whether `p` lies in a pinned range, answered from the current thread's generation-stamped
+ * lock-free snapshot only (false when the snapshot is stale or unloaded). Tests use it to
+ * prove pin/unpin invalidations are observed without taking g_pinned_mu. */
+bool pinned_range_from_snapshot(const void* p, uintptr_t* lo, int64_t* len);
+/* Current pinned-range generation (bumped on every pin/unpin). */
+uint64_t pinned_generation();
+/* Whether `p` is covered by this thread's generation-current LocHit page-bucket entry
+ * (side-effect free). */
+bool loc_cache_probe(const void* p);
 /* Signals the pool has ever made, live or free: bounded under a workload that recycles them. */
 int64_t signals_made();
 /* Whether rad_memcpy_list_event gives card `ord`'s lists to its DMA engine rather than the stream
