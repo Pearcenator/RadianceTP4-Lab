@@ -3292,6 +3292,39 @@ static const RadOpSchema kMlaRowNormRopeStoreSchema = {
     "In-place rmsnorm on row[0:latent], GPT-J/IMRoPE rotary on row[latent:latent+rope_dim], "
     "and paged latent KV store (bf16 row or WHT128-rotated i8 row) in one launch."
 };
+static const RadParamSpec kQSplitRopeParams[] = {
+    { "M", RAD_P_INT, RAD_REQUIRED, 0 },
+    { "n_head", RAD_P_INT, RAD_REQUIRED, 0 },
+    { "nope_dim", RAD_P_INT, RAD_REQUIRED, 0 },
+    { "rotary_dim", RAD_P_INT, RAD_REQUIRED, 0 },
+    { "theta", RAD_P_F64, RAD_REQUIRED, 0 },
+    { "scale", RAD_P_F64, RAD_REQUIRED, 0 },
+    { "mode", RAD_P_STR, RAD_REQUIRED, 0 },
+    { "sections", RAD_P_STR, RAD_OPTIONAL, 0 },
+    { "yarn_factor", RAD_P_F64, RAD_OPTIONAL, 0 },
+    { "yarn_low", RAD_P_F64, RAD_OPTIONAL, 0 },
+    { "yarn_high", RAD_P_F64, RAD_OPTIONAL, 0 },
+    { "yarn_magnitude", RAD_P_F64, RAD_OPTIONAL, 0 },
+    { "llama3_factor", RAD_P_F64, RAD_OPTIONAL, 0 },
+    { "llama3_low", RAD_P_F64, RAD_OPTIONAL, 0 },
+    { "llama3_high", RAD_P_F64, RAD_OPTIONAL, 0 },
+    { "llama3_orig", RAD_P_F64, RAD_OPTIONAL, 0 },
+};
+static const RadOperandSpec kQSplitRopeOperands[] = {
+    { "q", RAD_OPD_IN, 0 },
+    { "pos", RAD_OPD_IN, 0 },
+    { "q_nope", RAD_OPD_OUT, 0 },
+    { "q_rope", RAD_OPD_OUT, 0 },
+};
+static const RadOpSchema kQSplitRopeSchema = {
+    "q_split_rope",
+    kQSplitRopeParams,
+    (int)(sizeof(kQSplitRopeParams) / sizeof(kQSplitRopeParams[0])),
+    kQSplitRopeOperands,
+    (int)(sizeof(kQSplitRopeOperands) / sizeof(kQSplitRopeOperands[0])),
+    "Split q [M, H*(nope_dim+rotary_dim)] into q_nope [M, H*nope_dim] (a copy) and q_rope "
+    "[M, H*rotary_dim] (GPT-J/IMRoPE rotary, interleaved pairs), one launch; pos [M] for gptj, "
+    "[3, M] for imrope_gptj with three sections."};
 static int r4d_shape_mla_row_norm_rope_store(const RadParam* p, int n_p, int operand,
                                              RadOpdDesc* out) {
     const int64_t M  = rad_param_geti(p, n_p, "M", 0);
@@ -3334,6 +3367,10 @@ static const RadConstraint cAttnKvSink[] = {
 };
 static const RadConstraint cDflySel[] = { C_GE("M", 1), C_GE("blocks_in", 1), C_GE("blocks", 1),
                                           C_GE("ratio", 1), C_GE("seqs", 1) };
+static const RadConstraint cQSplitRope[] = { C_GE("M", 1), C_GE("n_head", 1), C_LE("n_head", 65535),
+                                             C_GE("nope_dim", 1), C_GE("rotary_dim", 2),
+                                             C_DIV("rotary_dim", 2),
+                                             C_IN("mode", "gptj imrope_gptj") };
 static const RadConstraint cEngramGate[] = { C_GE("M", 1), C_GE("n", 1), C_GE("hc", 1),
                                              C_LE("hc", 8), C_IN("dtype", "bf16") };
 static const RadConstraint cEngramGateIhcAttn[] = {
@@ -6845,6 +6882,14 @@ ROW_DEV_NOTUNE("conv3d_ndhwc_bf16", "conv3d_ndhwc", "conv",
   RAD_DOMAIN_DEVICE, R4D_PRIO_ONLY, ROW(cDflySel), NOTUNE,
   nullptr, nullptr, r4d_rad_dfly_sel, nullptr, nullptr, nullptr,
   r4d_shape_dfly_sel },
+{ "q_split_rope_bf16", "q_split_rope", "attn",
+  "split q_b's [M, H*(N+RO)] output into q_nope [M, H*N] and the rotary q_rope [M, H*RO] in one "
+  "launch (the two copies and the rope of the fallback, byte-identical)",
+  "any M, H 1..65535, N >= 1, even RO >= 2; bf16 q/q_nope/q_rope, i32/u32 pos [M] or [3, M]",
+  "bf16 in and out; pos [M] for gptj, [3, M] for imrope_gptj with three sections",
+  RAD_DOMAIN_DEVICE, R4D_PRIO_ONLY, ROW(cQSplitRope), NOTUNE,
+  nullptr, nullptr, r4d_rad_q_split_rope, nullptr, nullptr, nullptr,
+  r4d_shape_q_split_rope },
 { "engram_ids_i32", "engram_ids", "vocab", "Engram's hash ids and mask, one thread a (row, head)",
   "ngram 2..8, heads a multiple of ngram-1; ids i32 or i64",
   "i32 tokens, positions, map, state and mask; i64 multipliers, vocabulary sizes and offsets",
@@ -7078,7 +7123,8 @@ static const std::vector<const RadOpSchema*>& plugin_schemas(void) {
         std::vector<RadKernelInfo> canon;
         canon.reserve((size_t)total);
         for (int i = 0; i < total; ++i)
-            if (std::strcmp(kKernels[i].op, "mla_row_norm_rope_store") != 0)
+            if (std::strcmp(kKernels[i].op, "mla_row_norm_rope_store") != 0 &&
+                std::strcmp(kKernels[i].op, "q_split_rope") != 0)
                 canon.push_back(kKernels[i]);
         const RadKernelSchemaSubset sub =
             rad_build_kernel_schema_subset(canon.data(), (int)canon.size());
@@ -7086,6 +7132,7 @@ static const std::vector<const RadOpSchema*>& plugin_schemas(void) {
         out.reserve((size_t)sub.count + 1);
         for (int i = 0; i < sub.count; ++i) out.push_back(sub.items[i]);
         out.push_back(&kMlaRowNormRopeStoreSchema);
+        out.push_back(&kQSplitRopeSchema);
         return out;
     }();
     return all;
@@ -7468,7 +7515,7 @@ extern "C" int rad_kernel_chain(int i) {
         "engram_gate_bf16", "engram_norm_bf16", "engram_ids_i32",
         "qsa_work_pool_tail_bf16", "qsa_norm_work_pool_tail_bf16",
         "qsa_norm_work_pool_tail_fp8", "qsa_norm_work_pool_tail_i8",
-        "idx_score_bf16", "dfly_sel_i32", "gate_mul_bf16", "had_quant_act_i8g",
+        "idx_score_bf16", "dfly_sel_i32", "q_split_rope_bf16", "gate_mul_bf16", "had_quant_act_i8g",
         "dspark_walk_step_f32",
 };
     for (const char* p : kChained)
