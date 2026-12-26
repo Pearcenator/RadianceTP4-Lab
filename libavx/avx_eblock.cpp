@@ -333,14 +333,14 @@ bool verify_once_enabled() {
  * first 16 bytes of block 0 and of the exception area when present. Pointer
  * identity alone is not a generation token: a freed buffer remapped at the
  * same address with an identical header would otherwise hit stale entries. */
-u64 verify_fingerprint(const u8* hd, const u8* codes, const u8* exc) {
+u64 verify_fingerprint(const u8* hd, const u8* codes, const u8* exc, u64 exc_bytes) {
     u64 h = 14695981039346656037ull;
     auto mix = [&](const u8* p, size_t n) {
         for (size_t i = 0; i < n; ++i) { h ^= p[i]; h *= 1099511628211ull; }
     };
     mix(hd, KTQ_EBLOCK_HEADER_BYTES);
     mix(codes, 16);
-    if (exc) mix(exc, 16);
+    if (exc && exc_bytes >= 1) mix(exc, (size_t)std::min<u64>(16, exc_bytes));
     return h;
 }
 struct VerifyKey {
@@ -425,7 +425,10 @@ int gather(const RadArgs* a) {
     const unsigned most = std::max(1u, std::min(8u, hw / (unsigned)std::max(1, a->world_size)));
     const unsigned threads = threads_for(M, g.ne, most);
     const VerifyKey vkey{ cd->data, ex->data, h.rows, h.width,
-                          verify_fingerprint((const u8*)hd->data, (const u8*)cd->data, (const u8*)ex->data) };
+                          verify_once_enabled() ? verify_fingerprint((const u8*)hd->data, (const u8*)cd->data,
+                                                                     (const u8*)ex->data,
+                                                                     (u64)h.exc_cap * (h.width + 4))
+                                                : 0 };
 
     const bool held = g_ram.load(std::memory_order_relaxed) &&
                       Helper::get().hold(cd->data, h.rows * t.row_bytes);
