@@ -332,9 +332,12 @@ extern "C" int r4d_ar_ihc_junction_4rank(long peer_scratch0, long peer_scratch1,
         peers.flags[i] = (unsigned int*)pf[i];
         peers.rank[i] = i < rank ? i : i + 1;
     }
-    int nb = nblocks < 1 ? 1 : nblocks;
-    if (nb > M) nb = M;
-    if (nb > R4D_AR_WIDE_MAX_BLOCKS) nb = R4D_AR_WIDE_MAX_BLOCKS;
+    /* Pinned (authoritative): nb is a pure function of M alone -- the `nblocks` argument is
+     * ignored, so no per-rank tuning/env variance can make ranks launch different grids.
+     * r4d_ar_seq_take increments only blocks that run; a divergent nb is a permanent hang. */
+    (void)nblocks;
+    int nb = M < R4D_AR_WIDE_MAX_BLOCKS ? M : R4D_AR_WIDE_MAX_BLOCKS;
+    if (nb < 1) nb = 1;
     nb = arij_off_cliff(nb);
     try {
         const long slot_bytes = 2L * WS * slot_stride16 * 16;
