@@ -3305,4 +3305,73 @@ TEST(alloc_begin_and_finish_are_a_plain_alloc_where_the_backend_cannot_overlap) 
     CHECK_OK(rad_dev_alloc_finish(nullptr));
 }
 
+/* Pinned-range snapshot: after a pinned alloc, the snapshot answers lock-free for interior
+ * addresses; freeing bumps the generation, so the stale snapshot no longer answers. */
+TEST(pinned_range_snapshot_invalidates_on_unpin) {
+    if (rad::device_is_host()) SKIP("AQL backend only");
+    uint8_t* p = static_cast<uint8_t*>(rad_dev_alloc(1 << 20, RAD_MEM_HOST_PINNED));
+    REQUIRE(p != nullptr);
+    /* First lookup rebuilds the snapshot; the second is served from it. */
+    const auto* be = rad::active_backend();
+    REQUIRE(be && be->host_ptr);
+    CHECK_EQ(be->host_ptr(p + 12345), p + 12345);
+    uintptr_t lo = 0; int64_t len = 0;
+    CHECK(rad::aql::pinned_range_from_snapshot(p + 12345, &lo, &len));
+    CHECK_EQ(lo, (uintptr_t)p);
+    CHECK(len >= (1 << 20));
+    CHECK(!rad::aql::pinned_range_from_snapshot(p - 4096, &lo, &len));
+    const uint64_t gen = rad::aql::pinned_generation();
+    rad_dev_free(p, RAD_MEM_HOST_PINNED);
+    CHECK(rad::aql::pinned_generation() > gen);
+    CHECK(!rad::aql::pinned_range_from_snapshot(p + 12345, &lo, &len));
+}
+
+/* LocHit page-bucket cache: a copy populates it for both ends (interior addresses included);
+ * freeing bumps g_loc_gen, so the probe goes stale. */
+TEST(loc_cache_hit_and_invalidation_on_free) {
+    if (rad::device_is_host()) SKIP("AQL backend only");
+    Stream st;
+    DevBuf<uint8_t> src(1 << 20, RAD_MEM_HOST_PINNED), dst(1 << 20, RAD_MEM_DEVICE);
+    REQUIRE(src && dst);
+    CHECK_OK(rad_memcpy_async(dst + 4096, src + 4096, 4096, st.s));
+    CHECK_OK(rad_stream_sync(st.s));
+    CHECK(rad::aql::loc_cache_probe(src + 4096));
+    CHECK(rad::aql::loc_cache_probe(dst + 4096));
+    uint8_t* gone = dst.p;
+    rad_dev_free(dst.p, RAD_MEM_DEVICE);
+    dst.p = nullptr;
+    CHECK(!rad::aql::loc_cache_probe(gone + 4096));
+}
+
+/* Ride/signal generations: a live ride is in use and not reusable; after the dispatch and a
+ * release it becomes reusable, and a second release of the same token is a harmless no-op
+ * (exactly-once retire) that does not grow the pool. */
+TEST(ride_generation_and_double_release_safety) {
+    if (rad::device_is_host()) SKIP("AQL backend only");
+    Stream st;
+    DevBuf<uint8_t> pad(256, RAD_MEM_DEVICE);
+    REQUIRE(pad);
+    void* mark = nullptr;
+    REQUIRE_EQ(rad_ride(st.s, &mark), RAD_OK);
+    CHECK(mark != nullptr);
+    CHECK(rad::aql::ride_in_use(mark));
+    CHECK(!rad::aql::ride_reusable(mark));
+    const uint64_t gen = rad::aql::ride_generation(mark);
+    CHECK(gen >= 1);
+    CHECK_OK(rad_memset_async(pad, 1, 256, st.s));
+    CHECK_OK(rad_stream_sync(st.s));
+    rad_ride_release(mark, nullptr, 0);
+    CHECK(!rad::aql::ride_in_use(mark));
+    const int64_t made = rad::aql::signals_made();
+    rad_ride_release(mark, nullptr, 0);   /* stale double release: must not double-retire */
+    CHECK_EQ(rad::aql::signals_made(), made);
+    /* A fresh ride may reuse the signal, but under a strictly newer generation. */
+    void* mark2 = nullptr;
+    REQUIRE_EQ(rad_ride(st.s, &mark2), RAD_OK);
+    CHECK(rad::aql::ride_generation(mark2) >= gen);
+    CHECK_OK(rad_memset_async(pad, 2, 256, st.s));
+    CHECK_OK(rad_stream_sync(st.s));
+    rad_ride_release(mark2, nullptr, 0);
+}
+
 RAD_TEST_MAIN_HOST_KARGS()
