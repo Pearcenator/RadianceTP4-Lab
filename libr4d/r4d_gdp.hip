@@ -40,6 +40,7 @@
 #include "r4d_keyed.h"
 #include "r4d_q8.h"
 
+#include <cstdlib>
 #include <map>
 #include <mutex>
 #include <tuple>
@@ -3974,6 +3975,541 @@ struct alignas(16) ScanSmem32_16w {
 static_assert(sizeof(ScanSmem32_16w<3>) <= 65536, "ScanSmem32_16w<3> must fit 64 KiB max/WG");
 static_assert(sizeof(ScanSmem32_16w<4>) <= 65536, "ScanSmem32_16w<4> must fit 64 KiB max/WG");
 
+// ========================================================================================
+// 8-wave (256-thread) 32-row-slice scan: the <=31,232 B LDS redesign of the 16-wave kernel.
+// Same algebra and ascending WMMA accumulation order as r4d_gdp_scan_v32_16w_kernel; only the
+// LDS layout and staging schedule change:
+//
+//   * K is staged in two 32-step halves (pitch 128, XOR-16B-chunk swizzle) into a union with
+//     X^T (32 x 64, pitch 64, same swizzle). R partials for a wave's single tile stay in
+//     registers across the second K-half reload, so X is written only after both K halves are
+//     dead; phase 3 reloads K in the same two ascending halves, accumulating Sl across both
+//     before the single St += Sl, exactly as the 16-wave kernel does over all four ks groups.
+//   * The entering-state bf16 pair and queries (pitch 128) union with the phase-2 Tw/Pt/U'
+//     struct. Tw blocks keep their packed triangular layout at unpadded pitches 16/32/48/64
+//     (B0/B1/B3 swizzled, B2 plain pitch 48); Pt0 at pitch 48 (HN=3) / 64 (HN=4, swizzled);
+//     Pt1 and U' at pitch 64, swizzled. Phase-2 union: 23,040 B (HN=3) / 22,784 B (HN=4).
+//   * Each wave owns two state tiles (st_kt = 2*(w>>1), +1; st_et = w&1). Phase 1: waves 0-3
+//     compute R tiles for steps 0-31, waves 4-7 for steps 32-63. q.H0 and Pt run on waves 0-3
+//     (qh kept in registers across the Tw tile, which every wave computes first).
+//
+// Exact sizes: kx union 8,192 B + phase union 23,040 B = 31,232 B (HN=3), 30,976 B (HN=4).
+// The XOR swizzle permutes only 16-byte chunks within a row (chunk ^ (row & (chunks-1)));
+// every store and fragment load applies the same permutation, so the logical matrices are
+// bit-identical to the padded-pitch layout. HN=3's 48-wide rows (Tw B2, Pt0) stay unswizzled:
+// their row stride is 24 banks, a 4-way conflict on that fragment only, against 16-way for
+// pitch 128/64 unswizzled. All barriers are workgroup-wide and every wave reaches each one
+// (inactive waves skip only the tile compute, never a barrier).
+__device__ __forceinline__ int gdp_swz_col(int row, int col, int chunks) {
+  return (((col >> 3) ^ (row & (chunks - 1))) << 3) | (col & 7);
+}
+// WMMA fragment from a swizzled row: two uint2 loads at logical cols `col` and `col+8`.
+__device__ __forceinline__ v8bf fragS(const char* sb, unsigned base, int row, int col, int pitch) {
+  const int chunks = pitch >> 3;
+  const uint2* p0 = (const uint2*)(sb + base + (unsigned)((row * pitch + gdp_swz_col(row, col, chunks)) * 2));
+  const uint2* p1 = (const uint2*)(sb + base + (unsigned)((row * pitch + gdp_swz_col(row, col + 8, chunks)) * 2));
+  union { uint2 w[2]; v8bf f; } u;
+  u.w[0] = *p0; u.w[1] = *p1;
+  return u.f;
+}
+// Plain-pitch fragment (same layout as fragO, row/col form).
+__device__ __forceinline__ v8bf fragP(const char* sb, unsigned base, int row, int col, int pitch) {
+  const uint2* pw = (const uint2*)(sb + base + (unsigned)((row * pitch + col) * 2));
+  union { uint2 w[2]; v8bf f; } u;
+  u.w[0] = pw[0]; u.w[1] = pw[2];
+  return u.f;
+}
+// Store one uint4 (8 shorts) at logical (row, col), chunk-swizzled.
+__device__ __forceinline__ void st_u4_swz(unsigned short* base, int row, int col, int pitch, r4d_u32x4 v) {
+  st_u4_u2(base + row * pitch + gdp_swz_col(row, col, pitch >> 3), v);
+}
+// split8_v8f_u2 into a swizzled row at logical col (two uint2s, cols col and col+4).
+__device__ __forceinline__ void split8_swz(v8f v, unsigned short* h, unsigned short* l,
+                                           int row, int col, int pitch) {
+  uint32_t h0, h1, h2, h3, l0, l1, l2, l3;
+  split2_u32(v[0], v[1], h0, l0);
+  split2_u32(v[2], v[3], h1, l1);
+  split2_u32(v[4], v[5], h2, l2);
+  split2_u32(v[6], v[7], h3, l3);
+  const int chunks = pitch >> 3;
+  *(uint2*)(h + row * pitch + gdp_swz_col(row, col, chunks)) = make_uint2(h0, h1);
+  *(uint2*)(h + row * pitch + gdp_swz_col(row, col + 4, chunks)) = make_uint2(h2, h3);
+  *(uint2*)(l + row * pitch + gdp_swz_col(row, col, chunks)) = make_uint2(l0, l1);
+  *(uint2*)(l + row * pitch + gdp_swz_col(row, col + 4, chunks)) = make_uint2(l2, l3);
+}
+// fragTO_b32 over a swizzled pitch-128 kr: rows row0..row0+3 at logical col 4*hi, each row
+// chunk-swizzled independently, then the same perm/DPP exchange as fragTO_b32.
+__device__ __forceinline__ v8bf fragTO_swz(const char* sb, unsigned base, int row0, int col, bool odd) {
+  uint32_t d[4];
+#pragma unroll
+  for (int i = 0; i < 4; ++i) {
+    const int r = row0 + i;
+    d[i] = *(const uint32_t*)(sb + base + (unsigned)((r * 128 + gdp_swz_col(r, col, 16)) * 2));
+  }
+  const uint32_t a0 = __builtin_amdgcn_perm(d[1], d[0], 0x05040100u);
+  const uint32_t b0 = __builtin_amdgcn_perm(d[1], d[0], 0x07060302u);
+  const uint32_t a1 = __builtin_amdgcn_perm(d[3], d[2], 0x05040100u);
+  const uint32_t b1 = __builtin_amdgcn_perm(d[3], d[2], 0x07060302u);
+  const uint32_t s0 = odd ? a0 : b0;
+  const uint32_t s1 = odd ? a1 : b1;
+  const uint32_t r0 = r4d_xor_lane_u32<1>(s0);
+  const uint32_t r1 = r4d_xor_lane_u32<1>(s1);
+  const r4d_u32x4 w = { odd ? r0 : a0, odd ? r1 : a1, odd ? b0 : r0, odd ? b1 : r1 };
+  return __builtin_bit_cast(v8bf, w);
+}
+// gdp_mma_pair_k over swizzled/plain rows: A at (rowA, 4*hi + ks*16), B at (rowB, 4*hi + ks*16).
+template <int KSTEPS, bool ASWZ, bool BSWZ>
+__device__ __forceinline__ void gdp_mma_pair_kS(
+    const char* sb, unsigned baseAh, unsigned baseAl, int rowA, int hi, int pitchA,
+    unsigned baseBh, unsigned baseBl, int rowB, int pitchB,
+    v8f& a0, v8f& a1, v8f& a2) {
+  LDSOPAQUE(baseAh); LDSOPAQUE(baseAl); LDSOPAQUE(baseBh); LDSOPAQUE(baseBl);
+  sched_barrier();
+#pragma unroll
+  for (int ks = 0; ks < KSTEPS; ++ks) {
+    const int col = 4 * hi + ks * 16;
+    const v8bf ah = ASWZ ? fragS(sb, baseAh, rowA, col, pitchA) : fragP(sb, baseAh, rowA, col, pitchA);
+    const v8bf al = ASWZ ? fragS(sb, baseAl, rowA, col, pitchA) : fragP(sb, baseAl, rowA, col, pitchA);
+    const v8bf bh = BSWZ ? fragS(sb, baseBh, rowB, col, pitchB) : fragP(sb, baseBh, rowB, col, pitchB);
+    const v8bf bl = BSWZ ? fragS(sb, baseBl, rowB, col, pitchB) : fragP(sb, baseBl, rowB, col, pitchB);
+    a0 = mma(ah, bh, a0);
+    a1 = mma(ah, bl, a1);
+    a2 = mma(al, bh, a2);
+  }
+  if constexpr (KSTEPS == 4) {
+    __builtin_amdgcn_sched_group_barrier(0x100, 8, 0);
+    __builtin_amdgcn_sched_group_barrier(0x008, 6, 0);
+    __builtin_amdgcn_sched_group_barrier(0x100, 8, 0);
+    __builtin_amdgcn_sched_group_barrier(0x008, 6, 0);
+  } else if constexpr (KSTEPS == 3) {
+    __builtin_amdgcn_sched_group_barrier(0x100, 8, 0);
+    __builtin_amdgcn_sched_group_barrier(0x008, 6, 0);
+    __builtin_amdgcn_sched_group_barrier(0x100, 4, 0);
+    __builtin_amdgcn_sched_group_barrier(0x008, 3, 0);
+  } else if constexpr (KSTEPS == 2) {
+    __builtin_amdgcn_sched_group_barrier(0x100, 8, 0);
+    __builtin_amdgcn_sched_group_barrier(0x008, 6, 0);
+  } else {
+    __builtin_amdgcn_sched_group_barrier(0x100, 4, 0);
+    __builtin_amdgcn_sched_group_barrier(0x008, 3, 0);
+  }
+  sched_barrier();
+}
+
+template <int HN>
+struct alignas(16) ScanSmem32_8w {
+  static_assert(HN == 3 || HN == 4, "8-wave GVS=32 scan supports HN=3 and HN=4");
+  static constexpr int kPt0K = (HN == 3) ? 3 : 4;
+  static constexpr int kPt0P = kPt0K * 16;               // 48 (HN=3) or 64 (HN=4), unpadded
+  static constexpr int kPt1R = (HN == 3) ? 6 : 1;
+  static constexpr int kMaxQ = (GCL + HN - 1) / HN;
+  static constexpr int kTwB0 = 0, kTwB1 = 256, kTwB2 = 768, kTwB3 = 1536, kTwTot = 2560;
+  static constexpr int kTwChunks = 32 + 64 + 96 + 128;   // uint4s per Tw plane (320)
+  union {
+    unsigned short kr[32][128];                            // K half, pitch 128, swizzled
+    struct { unsigned short xh[32][64], xl[32][64]; } x;   // X^T, pitch 64, swizzled
+  } kx;
+  alignas(16) union {
+    struct {
+      unsigned short hi[GVS][128], lo[GVS][128], qr[kMaxQ][128];  // pitch 128, swizzled
+      float egr[GCL], egq[kMaxQ], egl;
+    } p1;
+    struct {
+      unsigned short twh[kTwTot], twl[kTwTot];
+      unsigned short pt0h[16][kPt0P], pt0l[16][kPt0P];
+      unsigned short pt1h[kPt1R][64], pt1l[kPt1R][64];
+      unsigned short uhi[GVS][64], ulo[GVS][64];
+    } p2;
+  } y;
+};
+static_assert(sizeof(ScanSmem32_8w<3>) == 31232, "ScanSmem32_8w<3> must be exactly 31,232 B");
+static_assert(sizeof(ScanSmem32_8w<4>) == 30976, "ScanSmem32_8w<4> must be exactly 30,976 B");
+
+template <int HN>
+__device__ __noinline__ void gdp_stage_tw_pt_8w(ScanSmem32_8w<HN>& sm, GdpArgs g, GdpScr sc,
+                                                int tid, int c0, int b0, int h, int steps,
+                                                long srow0) {
+  constexpr int kPt0P = ScanSmem32_8w<HN>::kPt0P;
+  const r4d_u32x4 z4 = { 0u, 0u, 0u, 0u };
+  const int Lc = steps - c0 < GCL ? steps - c0 : GCL;
+  const int c0_div = divn_c<HN>(c0);
+  const int qbase = HN - 1 - (c0 - c0_div * HN);
+  const int qtok0 = b0 + c0_div;
+  const int nq = divn_c<HN>(Lc - 1 - qbase) + 1;
+  const unsigned short* twb = sc.tw + (srow0 + c0) * 128;
+  const unsigned short* ptb = sc.pt + ((long)h * sc.T + qtok0) * 128;
+  constexpr int kTwLds[4] = { ScanSmem32_8w<HN>::kTwB0, ScanSmem32_8w<HN>::kTwB1,
+                              ScanSmem32_8w<HN>::kTwB2, ScanSmem32_8w<HN>::kTwB3 };
+  constexpr int kTwPitch[4] = { 16, 32, 48, 64 };
+  constexpr int kTwChunks[4] = { 2, 4, 6, 8 };
+  constexpr int kTwCum[4] = { 0, 32, 96, 192 };   // uint4s per plane before each block
+  constexpr int kPt0Chunks = kPt0P / 8;
+  constexpr int kPt0Total = 16 * kPt0Chunks * 2;
+  constexpr int kTotal = 640 + kPt0Total + (HN == 3 ? 96 : 0);
+#pragma unroll 1
+  for (int k = 0; k < 4; ++k) {
+    const int idx = tid + k * 256;
+    if (idx >= kTotal) break;
+    if (idx < 640) {
+      // Tw plane 0 (hi) [0,320), plane 1 (lo) [320,640).
+      const int plane = idx >= 320, sub = idx - plane * 320;
+      int b = 0;
+      if (sub >= 192) b = 3;
+      else if (sub >= 96) b = 2;
+      else if (sub >= 32) b = 1;
+      const int row = (sub - kTwCum[b]) / kTwChunks[b], chunk = (sub - kTwCum[b]) % kTwChunks[b];
+      // Global Tw (prep packer): per-row hi/lo interleaved; B2 hi chunks >=2 sit in B2b.
+      int gb = b == 0 ? 0 : b == 1 ? 512 : b == 2 ? (plane ? 2048 : 1536) : 3072;
+      int gs = b == 0 ? 32 : b == 1 ? 64 : b == 2 ? (plane ? 64 : 32) : 128;
+      int go = plane ? (b == 0 ? 16 : b == 1 ? 32 : b == 2 ? 16 : 64) : 0;
+      if (b == 2 && !plane && chunk >= 2) { gb = 2048; gs = 64; go = -16; }
+      const int goff = gb + row * gs + go + chunk * 8;
+      const r4d_u32x4 v = row < Lc ? *(const r4d_u32x4*)(twb + goff) : z4;
+      unsigned short* dst = (plane ? &sm.y.p2.twl[0] : &sm.y.p2.twh[0]) + kTwLds[b] +
+                            row * kTwPitch[b] +
+                            (b == 2 ? chunk * 8 : gdp_swz_col(row, chunk * 8, kTwChunks[b]));
+      st_u4_u2(dst, v);
+    } else if (idx < 640 + kPt0Total) {
+      const int sub = idx - 640, per_row = kPt0Chunks * 2;
+      const int rq = sub / per_row, rem = sub % per_row;
+      const int plane = rem / kPt0Chunks, chunk = rem % kPt0Chunks;
+      const int grow = HN == 3 ? 96 : 128;
+      const r4d_u32x4 v = rq < nq
+                              ? *(const r4d_u32x4*)(ptb + rq * grow + (plane ? kPt0P : 0) + chunk * 8)
+                              : z4;
+      unsigned short* dst = (plane ? &sm.y.p2.pt0l[0][0] : &sm.y.p2.pt0h[0][0]) + rq * kPt0P +
+                            (HN == 4 ? gdp_swz_col(rq, chunk * 8, 8) : chunk * 8);
+      st_u4_u2(dst, v);
+    } else if constexpr (HN == 3) {
+      const int sub = idx - 640 - kPt0Total;
+      const int rq = sub >> 4, rem = sub & 15;
+      const int plane = rem >> 3, chunk = rem & 7;
+      const r4d_u32x4 v = (rq + 16 < nq)
+                              ? *(const r4d_u32x4*)(ptb + 1536 + rq * 128 + (plane ? 64 : 0) + chunk * 8)
+                              : z4;
+      unsigned short* dst = (plane ? &sm.y.p2.pt1l[0][0] : &sm.y.p2.pt1h[0][0]) + rq * 64 +
+                            gdp_swz_col(rq, chunk * 8, 8);
+      st_u4_u2(dst, v);
+    }
+  }
+}
+
+template <int HN>
+__global__ __launch_bounds__(256) R4D_WAVES(4) void r4d_gdp_scan_v32_8w_kernel(GdpArgs g, GdpScr sc) {
+  __shared__ ScanSmem32_8w<HN> sm;
+  constexpr int kPt0K = ScanSmem32_8w<HN>::kPt0K;
+  constexpr int kPt0P = ScanSmem32_8w<HN>::kPt0P;
+  constexpr int kMaxQ = ScanSmem32_8w<HN>::kMaxQ;
+  const char* const sbase = (const char*)&sm;
+  const int h = blockIdx.x, sl = blockIdx.y, s = blockIdx.z;
+  const int tid = threadIdx.x, w = tid >> 5, lane = tid & 31, lo = lane & 15, hi = lane >> 4;
+  const int b0 = g.cu[s], e0 = g.cu[s + 1];
+  if (e0 <= b0 || g.iw < 1) return;
+  const int slot = g.sidx[(long)s * g.is0];
+  if (slot < 0) {
+    for (int idx = tid; idx < (e0 - b0) * GVS; idx += 256)
+      g.o[(long)(b0 + idx / GVS) * g.op + (long)h * g.V + sl * GVS + idx % GVS] = 0;
+    return;
+  }
+  if (slot >= g.slots) return;
+  const bool warm = !g.init || g.init[s] != 0;
+  const long sbase_st = (long)slot * g.ss0 + (long)h * g.ss1;
+
+  // Two state tiles per wave: st_kt = 2*(w>>1), +1; st_et = w&1.
+  v8f St[2];
+#pragma unroll
+  for (int t = 0; t < 2; ++t) {
+    const int st_kt = 2 * (w >> 1) + t, st_et = w & 1;
+    const int e = sl * GVS + st_et * 16 + lo, d0 = st_kt * 16 + 8 * hi;
+    if (warm) {
+      const float* sp = g.state + sbase_st + (long)e * GKD + d0;
+      const float4 a = *(const float4*)sp, b = *(const float4*)(sp + 4);
+      St[t][0] = a.x; St[t][1] = a.y; St[t][2] = a.z; St[t][3] = a.w;
+      St[t][4] = b.x; St[t][5] = b.y; St[t][6] = b.z; St[t][7] = b.w;
+    } else {
+#pragma unroll
+      for (int r = 0; r < 8; ++r) St[t][r] = 0.f;
+    }
+  }
+
+  const int steps = (e0 - b0) * HN;
+  const long srow0 = (long)h * sc.S + (long)b0 * HN;
+  const r4d_u32x4 z4 = { 0u, 0u, 0u, 0u };
+  r4d_u32x4 pk0 = z4, pk1 = z4, pq0 = z4;
+  r4d_u32x4 pv0 = z4, pv1 = z4;
+  float pe = 0.f;
+  const int kr0 = tid >> 4, kpart = tid & 15;
+  const int mt = w >> 1, nt = w & 1;
+
+  auto fetch_p1 = [&](int c0) __attribute__((always_inline)) {
+    const int Lc = steps - c0 < GCL ? steps - c0 : GCL;
+    const int c0_div = divn_c<HN>(c0);
+    const int qbase = HN - 1 - (c0 - c0_div * HN);
+    const int qtok0 = b0 + c0_div;
+    const int nq = divn_c<HN>(Lc - 1 - qbase) + 1;
+    pq0 = (kr0 < kMaxQ && kr0 < nq)
+              ? *(const r4d_u32x4*)(g.q + (long)(qtok0 + kr0) * g.qp + (long)h * GKD + kpart * 8)
+              : z4;
+    pe = 0.f;
+    if (tid < GCL) {
+      if (tid < Lc) pe = sc.fac[srow0 + c0 + tid].x;
+    } else if (tid < GCL + kMaxQ) {
+      const int qi = tid - GCL;
+      if (qi < nq) pe = sc.eq[(long)h * sc.T + qtok0 + qi];
+    } else if (tid == GCL + kMaxQ) {
+      pe = sc.fac[srow0 + c0].y;
+    }
+  };
+  auto fetch_k = [&](int c0, int half) __attribute__((always_inline)) {
+    const int Lc = steps - c0 < GCL ? steps - c0 : GCL;
+    auto load_k = [&](int row) -> r4d_u32x4 {
+      const int stp = half * 32 + row;
+      if (stp >= Lc) return z4;
+      const int tq = divn_c<HN>(c0 + stp);
+      return *(const r4d_u32x4*)(g.k + (long)(b0 + tq) * g.kp +
+                                 (long)(h * HN + (c0 + stp - tq * HN)) * GKD + kpart * 8);
+    };
+    pk0 = load_k(kr0);
+    pk1 = load_k(kr0 + 16);
+  };
+  auto fetch_v = [&](int c0, int half) __attribute__((always_inline)) {
+    const int Lc = steps - c0 < GCL ? steps - c0 : GCL;
+    const int vi0 = (mt & 1) * 16 + 8 * hi;   // step within this half
+    const int stp0 = half * 32 + vi0;
+    int tq = divn_c<HN>(c0 + stp0), j = c0 + stp0 - tq * HN;
+    const unsigned short* vb =
+        g.v + (long)(b0 + tq) * g.vp + (long)h * HN * g.V + sl * GVS + nt * 16 + lo;
+#pragma unroll
+    for (int r = 0; r < 4; ++r) {
+      pv0[r] = stp0 + r < Lc ? ldg_u16(vb + j * g.V) : 0u;
+      if (++j == HN) { j = 0; vb += g.vp; }
+    }
+#pragma unroll
+    for (int r = 0; r < 4; ++r) {
+      pv1[r] = stp0 + 4 + r < Lc ? ldg_u16(vb + j * g.V) : 0u;
+      if (++j == HN) { j = 0; vb += g.vp; }
+    }
+  };
+  fetch_p1(0);
+  fetch_k(0, 0);
+  for (int c0 = 0; c0 < steps; c0 += GCL) {
+    // Stage p1 (state pair, queries, gates) and K half 0.
+#pragma unroll
+    for (int t = 0; t < 2; ++t) {
+      const int st_kt = 2 * (w >> 1) + t, st_et = w & 1;
+      split8_swz(St[t], &sm.y.p1.hi[0][0], &sm.y.p1.lo[0][0], st_et * 16 + lo,
+                 st_kt * 16 + 8 * hi, 128);
+    }
+    if (kr0 < kMaxQ) st_u4_swz(&sm.y.p1.qr[0][0], kr0, kpart * 8, 128, pq0);
+    if (tid < GCL) sm.y.p1.egr[tid] = pe;
+    else if (tid < GCL + kMaxQ) sm.y.p1.egq[tid - GCL] = pe;
+    else if (tid == GCL + kMaxQ) sm.y.p1.egl = pe;
+    st_u4_swz(&sm.kx.kr[0][0], kr0, kpart * 8, 128, pk0);
+    st_u4_swz(&sm.kx.kr[0][0], kr0 + 16, kpart * 8, 128, pk1);
+    lds_barrier();                                            // (1) p1, kr half 0 ready
+    const float el = __builtin_bit_cast(
+        float, __builtin_amdgcn_readfirstlane(__builtin_bit_cast(int, sm.y.p1.egl)));
+    // Phase 1, half 0: R tiles mt 0-1 (waves 0-3). Result kept in registers.
+    v8f xv = {};
+    if (mt < 2) {
+      fetch_v(c0, 0);
+      unsigned oKr = (unsigned)((const char*)&sm.kx.kr[0][0] - sbase);
+      unsigned oHi = (unsigned)((const char*)&sm.y.p1.hi[0][0] - sbase);
+      unsigned oLo = (unsigned)((const char*)&sm.y.p1.lo[0][0] - sbase);
+      LDSOPAQUE(oKr); LDSOPAQUE(oHi); LDSOPAQUE(oLo);
+      v8f acc = {}, acl = {};
+      sched_barrier();
+#pragma unroll
+      for (int ks = 0; ks < GKD / 16; ++ks) {
+        const v8bf a = fragS(sbase, oKr, mt * 16 + lo, 4 * hi + ks * 16, 128);
+        acc = mma(a, fragS(sbase, oHi, nt * 16 + lo, 4 * hi + ks * 16, 128), acc);
+        acl = mma(a, fragS(sbase, oLo, nt * 16 + lo, 4 * hi + ks * 16, 128), acl);
+      }
+      sched_barrier();
+      acc += acl;
+      const int i0 = mt * 16 + 8 * hi;
+#pragma unroll
+      for (int r = 0; r < 4; ++r) {
+        xv[r] = bf16w_lo(pv0[r]) - sm.y.p1.egr[i0 + r] * acc[r];
+        xv[4 + r] = bf16w_lo(pv1[r]) - sm.y.p1.egr[i0 + 4 + r] * acc[4 + r];
+      }
+    }
+    lds_barrier();                                            // half 0 reads done; kr reusable
+    fetch_k(c0, 1);
+    st_u4_swz(&sm.kx.kr[0][0], kr0, kpart * 8, 128, pk0);
+    st_u4_swz(&sm.kx.kr[0][0], kr0 + 16, kpart * 8, 128, pk1);
+    lds_barrier();                                            // (2) kr half 1 ready
+    if (mt >= 2) {
+      fetch_v(c0, 1);
+      unsigned oKr = (unsigned)((const char*)&sm.kx.kr[0][0] - sbase);
+      unsigned oHi = (unsigned)((const char*)&sm.y.p1.hi[0][0] - sbase);
+      unsigned oLo = (unsigned)((const char*)&sm.y.p1.lo[0][0] - sbase);
+      LDSOPAQUE(oKr); LDSOPAQUE(oHi); LDSOPAQUE(oLo);
+      v8f acc = {}, acl = {};
+      sched_barrier();
+#pragma unroll
+      for (int ks = 0; ks < GKD / 16; ++ks) {
+        const v8bf a = fragS(sbase, oKr, (mt & 1) * 16 + lo, 4 * hi + ks * 16, 128);
+        acc = mma(a, fragS(sbase, oHi, nt * 16 + lo, 4 * hi + ks * 16, 128), acc);
+        acl = mma(a, fragS(sbase, oLo, nt * 16 + lo, 4 * hi + ks * 16, 128), acl);
+      }
+      sched_barrier();
+      acc += acl;
+      const int i0 = mt * 16 + 8 * hi;
+#pragma unroll
+      for (int r = 0; r < 4; ++r) {
+        xv[r] = bf16w_lo(pv0[r]) - sm.y.p1.egr[i0 + r] * acc[r];
+        xv[4 + r] = bf16w_lo(pv1[r]) - sm.y.p1.egr[i0 + 4 + r] * acc[4 + r];
+      }
+    }
+    lds_barrier();                                            // all half-1 K reads done; kx reusable
+    // Both K halves dead: X^T into the kx union.
+    split8_swz(xv, &sm.kx.x.xh[0][0], &sm.kx.x.xl[0][0], nt * 16 + lo, mt * 16 + 8 * hi, 64);
+    lds_barrier();                                            // (3) X ready; p1 still live for q.H0
+    // q.H0 on waves 0-3 (qh kept in registers across Tw).
+    v8f qh = {};
+    if (w < 4) {
+      const int mq = w >> 1;
+      const int q_lo = (HN == 3 && mq == 1 && lo >= 6) ? 5 : lo;
+      unsigned oHi = (unsigned)((const char*)&sm.y.p1.hi[0][0] - sbase);
+      unsigned oLo = (unsigned)((const char*)&sm.y.p1.lo[0][0] - sbase);
+      unsigned oQr = (unsigned)((const char*)&sm.y.p1.qr[0][0] - sbase);
+      LDSOPAQUE(oHi); LDSOPAQUE(oLo); LDSOPAQUE(oQr);
+      v8f qhl = {};
+      sched_barrier();
+#pragma unroll
+      for (int ks = 0; ks < GKD / 16; ++ks) {
+        const v8bf b = fragS(sbase, oQr, mq * 16 + q_lo, 4 * hi + ks * 16, 128);
+        qh = mma(fragS(sbase, oHi, nt * 16 + lo, 4 * hi + ks * 16, 128), b, qh);
+        qhl = mma(fragS(sbase, oLo, nt * 16 + lo, 4 * hi + ks * 16, 128), b, qhl);
+      }
+      sched_barrier();
+      qh += qhl;
+      const float eq = sm.y.p1.egq[mq * 16 + q_lo];
+#pragma unroll
+      for (int r = 0; r < 8; ++r) qh[r] *= eq;
+    }
+    lds_barrier();                                            // (4) p1 dead; stage Tw/Pt
+    gdp_stage_tw_pt_8w<HN>(sm, g, sc, tid, c0, b0, h, steps, srow0);
+    lds_barrier();                                            // (5) Tw/Pt ready
+    // Phase 2: Tw x -> U'^T (all waves), then Pt x -> output (waves 0-3, qh in registers).
+    {
+      const int tw_mi = w >> 1, et = w & 1, e = et * 16 + lo;
+      const int tw_off = tw_mi == 0 ? ScanSmem32_8w<HN>::kTwB0 : tw_mi == 1 ? ScanSmem32_8w<HN>::kTwB1
+                                     : tw_mi == 2 ? ScanSmem32_8w<HN>::kTwB2 : ScanSmem32_8w<HN>::kTwB3;
+      const int tw_pitch = tw_mi == 0 ? 16 : tw_mi == 1 ? 32 : tw_mi == 2 ? 48 : 64;
+      unsigned oAh = (unsigned)((const char*)&sm.y.p2.twh[0] - sbase) + (unsigned)(tw_off * 2);
+      unsigned oAl = (unsigned)((const char*)&sm.y.p2.twl[0] - sbase) + (unsigned)(tw_off * 2);
+      unsigned oBh = (unsigned)((const char*)&sm.kx.x.xh[0][0] - sbase);
+      unsigned oBl = (unsigned)((const char*)&sm.kx.x.xl[0][0] - sbase);
+      v8f a0 = {}, a1 = {}, a2 = {};
+      if (tw_mi == 3)      gdp_mma_pair_kS<4, true, true>(sbase, oAh, oAl, lo, hi, tw_pitch, oBh, oBl, e, 64, a0, a1, a2);
+      else if (tw_mi == 2) gdp_mma_pair_kS<3, false, true>(sbase, oAh, oAl, lo, hi, tw_pitch, oBh, oBl, e, 64, a0, a1, a2);
+      else if (tw_mi == 1) gdp_mma_pair_kS<2, true, true>(sbase, oAh, oAl, lo, hi, tw_pitch, oBh, oBl, e, 64, a0, a1, a2);
+      else                 gdp_mma_pair_kS<1, true, true>(sbase, oAh, oAl, lo, hi, tw_pitch, oBh, oBl, e, 64, a0, a1, a2);
+      split8_swz(a0 + (a1 + a2), &sm.y.p2.uhi[0][0], &sm.y.p2.ulo[0][0], e, tw_mi * 16 + 8 * hi, 64);
+    }
+    if (w < 4) {
+      const int mq = w >> 1;
+      const int Lc = steps - c0 < GCL ? steps - c0 : GCL;
+      const int c0_div = divn_c<HN>(c0);
+      const int qbase = HN - 1 - (c0 - c0_div * HN);
+      const int qtok0 = b0 + c0_div;
+      const int nq = divn_c<HN>(Lc - 1 - qbase) + 1;
+      const int q_off = mq * 16;
+      if (q_off < nq) {
+        unsigned oAh = (unsigned)((const char*)&sm.kx.x.xh[0][0] - sbase);
+        unsigned oAl = (unsigned)((const char*)&sm.kx.x.xl[0][0] - sbase);
+        v8f oa = qh, o1 = {}, o2 = {};
+        if (mq == 0) {
+          unsigned oBh = (unsigned)((const char*)&sm.y.p2.pt0h[0][0] - sbase);
+          unsigned oBl = (unsigned)((const char*)&sm.y.p2.pt0l[0][0] - sbase);
+          gdp_mma_pair_kS<kPt0K, HN == 4, true>(sbase, oAh, oAl, nt * 16 + lo, hi, 64,
+                                                oBh, oBl, lo, kPt0P, oa, o1, o2);
+        } else if constexpr (HN == 3) {
+          const int lo_c = (lo >= 6) ? 5 : lo;
+          unsigned oBh = (unsigned)((const char*)&sm.y.p2.pt1h[0][0] - sbase);
+          unsigned oBl = (unsigned)((const char*)&sm.y.p2.pt1l[0][0] - sbase);
+          gdp_mma_pair_kS<4, true, true>(sbase, oAh, oAl, nt * 16 + lo, hi, 64,
+                                         oBh, oBl, lo_c, 64, oa, o1, o2);
+        }
+        oa += o1 + o2;
+        const int qi = q_off + lo;
+        if (qi < nq) {
+          unsigned short* dst =
+              g.o + (long)(qtok0 + qi) * g.op + (long)h * g.V + sl * GVS + nt * 16 + 8 * hi;
+          if (g.o_aligned) {
+            *(r4d_u32x4*)dst = r4d_u32x4{
+                bf16x2_rne_nan(oa[0], oa[1]), bf16x2_rne_nan(oa[2], oa[3]),
+                bf16x2_rne_nan(oa[4], oa[5]), bf16x2_rne_nan(oa[6], oa[7]),
+            };
+          } else {
+#pragma unroll
+            for (int r = 0; r < 8; ++r) dst[r] = (unsigned short)(bf16_hi_rne_nan(oa[r]) >> 16);
+          }
+        }
+      }
+    }
+    lds_barrier();                                            // (6) U'^T ready; X/Tw/Pt dead for kx
+    // Phase 3: state update, two ascending K halves, Sl accumulated across both.
+    {
+#pragma unroll
+      for (int t = 0; t < 2; ++t)
+#pragma unroll
+        for (int r = 0; r < 8; ++r) St[t][r] *= el;
+      v8f Sl[2] = {};
+      fetch_k(c0, 0);
+      st_u4_swz(&sm.kx.kr[0][0], kr0, kpart * 8, 128, pk0);
+      st_u4_swz(&sm.kx.kr[0][0], kr0 + 16, kpart * 8, 128, pk1);
+      lds_barrier();                                            // kr half 0 ready
+#pragma unroll
+      for (int half = 0; half < 2; ++half) {
+        if (half == 1) {
+          lds_barrier();                                      // half 0 reads done; kr reusable
+          fetch_k(c0, 1);
+          st_u4_swz(&sm.kx.kr[0][0], kr0, kpart * 8, 128, pk0);
+          st_u4_swz(&sm.kx.kr[0][0], kr0 + 16, kpart * 8, 128, pk1);
+          lds_barrier();                                      // kr half 1 ready
+        }
+        const bool odd = (lo & 1) != 0;
+        const int kr_row0 = 4 * hi + (odd ? 8 : 0);
+        unsigned oKr = (unsigned)((const char*)&sm.kx.kr[0][0] - sbase);
+        unsigned oUh = (unsigned)((const char*)&sm.y.p2.uhi[0][0] - sbase);
+        unsigned oUl = (unsigned)((const char*)&sm.y.p2.ulo[0][0] - sbase);
+        LDSOPAQUE(oKr); LDSOPAQUE(oUh); LDSOPAQUE(oUl);
+        sched_barrier();
+#pragma unroll
+        for (int t = 0; t < 2; ++t) {
+          const int st_kt = 2 * (w >> 1) + t, st_et = w & 1;
+#pragma unroll 1
+          for (int ks_rel = 0; ks_rel < 2; ++ks_rel) {
+            const int ks = half * 2 + ks_rel;   // ascending: 0,1 then 2,3
+            const v8bf a = fragTO_swz(sbase, oKr, kr_row0 + ks_rel * 16, st_kt * 16 + (lo & ~1), odd);
+            St[t] = mma(a, fragS(sbase, oUh, st_et * 16 + lo, 4 * hi + ks * 16, 64), St[t]);
+            Sl[t] = mma(a, fragS(sbase, oUl, st_et * 16 + lo, 4 * hi + ks * 16, 64), Sl[t]);
+          }
+        }
+        sched_barrier();
+      }
+#pragma unroll
+      for (int t = 0; t < 2; ++t) St[t] += Sl[t];
+    }
+    if (c0 + GCL < steps) {
+      lds_barrier();
+      fetch_p1(c0 + GCL);
+      fetch_k(c0 + GCL, 0);
+    }
+  }
+#pragma unroll
+  for (int t = 0; t < 2; ++t) {
+    const int st_kt = 2 * (w >> 1) + t, st_et = w & 1;
+    const int e = sl * GVS + st_et * 16 + lo, d0 = st_kt * 16 + 8 * hi;
+    float* sp = g.state + sbase_st + (long)e * GKD + d0;
+    *(float4*)sp = make_float4(St[t][0], St[t][1], St[t][2], St[t][3]);
+    *(float4*)(sp + 4) = make_float4(St[t][4], St[t][5], St[t][6], St[t][7]);
+  }
+}
+
 template <int HN>
 __global__ __launch_bounds__(512) R4D_WAVES(4) void r4d_gdp_scan_v32_16w_kernel(GdpArgs g, GdpScr sc) {
   __shared__ ScanSmem32_16w<HN> sm;
@@ -4719,11 +5255,23 @@ int gdp_launch(const RadArgs* a, RadStream s, bool chunk) {
       if (g.cw && g.in_x) {
         // fused scan already launched above
       } else if (nh_tot_scan <= 16 && V == 64 && (n == 3 || n == 4)) {
+        // Default: the 8-wave <=31,232 B LDS variant (2 WG/CU). R4D_GDP_V32_16W=1 restores the
+        // 16-wave 64 KiB kernel (extra K reload + barriers in the 8-wave form could lose on
+        // very low-occupancy grids where the 16-wave form's single WG/WGP is already saturated;
+        // the toggle lets silicon benchmarks decide per deployment).
+        const char* e16 = std::getenv("R4D_GDP_V32_16W");
+        const bool force16w = e16 && e16[0] && e16[0] != '0';
         const dim3 grid32((unsigned)H, (unsigned)(V / GVS), (unsigned)N);
-        if (n == 3)
-          hipLaunchKernelGGL((r4d_gdp_scan_v32_16w_kernel<3>), grid32, dim3(512), 0, (hipStream_t)s, g, sc);
-        else
-          hipLaunchKernelGGL((r4d_gdp_scan_v32_16w_kernel<4>), grid32, dim3(512), 0, (hipStream_t)s, g, sc);
+        if (force16w) {
+          if (n == 3)
+            hipLaunchKernelGGL((r4d_gdp_scan_v32_16w_kernel<3>), grid32, dim3(512), 0, (hipStream_t)s, g, sc);
+          else
+            hipLaunchKernelGGL((r4d_gdp_scan_v32_16w_kernel<4>), grid32, dim3(512), 0, (hipStream_t)s, g, sc);
+        } else if (n == 3) {
+          hipLaunchKernelGGL((r4d_gdp_scan_v32_8w_kernel<3>), grid32, dim3(256), 0, (hipStream_t)s, g, sc);
+        } else {
+          hipLaunchKernelGGL((r4d_gdp_scan_v32_8w_kernel<4>), grid32, dim3(256), 0, (hipStream_t)s, g, sc);
+        }
       } else if (nh_tot_scan <= nh_lim && V == 64) {
         const dim3 grid16((unsigned)H, (unsigned)(V / GVS16), (unsigned)N);
         if (n == 3)
