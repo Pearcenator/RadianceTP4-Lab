@@ -33,13 +33,26 @@ using std::max;
 // drops O_KRAW (K is widened a fragment at a time), which leaves exactly the full layers' set.
 #define B_OPT  20207163
 
-// Split law at sixteen waves (a verify of 9 to 16 rows): about 64 workgroups, one round at two
-// sixteen-wave workgroups a WGP on a 32-WGP card. The window bounds the walk (2048 keys, 129 tiles
-// at a 16-row verify), so more segments buy a shorter walk at the cost of more partials to write
-// and merge: at 32 segments a segment walks five tiles and the merge reads 26 live partials a row
-// (3.5 MB at 16 rows x 32 heads), at 64 three tiles and 43 partials (5.8 MB). Fewer rows keep the
-// windowed legs' law (r4d_decode_splits_win). RADIANCE_R4D_WIN_SPLITS=N (1..64, read once a
-// process) pins the count for timing runs; a tuned `splits` still wins over both.
+// Split law at sixteen waves (a verify of 9 to 16 rows): 64 workgroups total, one round on the
+// 64-CU gfx1201 (one 16-wave workgroup a CU; VGPR use leaves no room for a second resident
+// workgroup, so more workgroups only queue a second round at twice the partial traffic). The
+// window bounds the walk (2048 keys, 129 tiles at a 16-row verify), so more segments buy a
+// shorter walk at the cost of more partials to write and merge: 32 segments at 16 rows x 32 heads
+// is 3.5 MB of partials, 64 is 5.8 MB. The count is chosen divisor-clean (below) so every
+// launched segment is live: a plain `64 / units` cap left trailing segments empty -- at c=1,
+// 32 segments of ceil(129/32)=5 tiles cover only 26 segments, the last six workgroups returning
+// early and the merge reading 26 partials. Fewer rows keep the windowed legs' law
+// (r4d_decode_splits_win). RADIANCE_R4D_WIN_SPLITS=N (1..64, read once a process) pins the count
+// for timing runs; a tuned `splits` still wins over both.
+//
+// Window + split-KV safety (decode, unlike the prefill kernel's static_assert(!SPLIT || !WIN)):
+// the body partitions tiles from the window floor tb = wlo0 / TILE (row 0's first window tile),
+// so a segment never reads below the window; per-row masking (kbase >= wlo, kbase <= klimit)
+// intersects each segment with the row's own [pos - window + 1, pos]. A segment with no live key
+// for a row still writes a partial: m = -3.0e38f, l = 0, zero accumulator, which the merge
+// treats as weight 0 (mm <= -3.0e38f) and drops from the LSE sum (tot > 0 guard) -- no NaN/Inf.
+// The merge reads exactly ceil(neff / tps) segments, the same set the kernel writes; a shallow
+// context (neff < span tiles) leaves trailing segments unwritten but also unread.
 static constexpr int kG16wMaxSplits = 64;   // the vectorised merge's limit
 
 static int g16w_env_splits() {
@@ -68,8 +81,15 @@ static inline int r4d_decode_splits_g16w(const R4DArgs* a) {
                     ? a->window + a->q_len : a->max_ctx;
     const int tiles = (span + B_TILE - 1) / B_TILE;
     const int units = std::max(1, a->kv_heads * a->num_seqs);
-    int s = std::max(1, 64 / units);
-    if (s > tiles / 2) s = tiles / 2;
+    if (tiles < 2) return 1;
+    // Divisor-clean: pick the tiles-per-segment tps (at least 2, so a segment always has work)
+    // that brings the segment count closest to the 64-workgroup target without exceeding it,
+    // then take s = ceil(tiles / tps). Every segment then starts below ntl for a full window
+    // span, and the merge's ceil(neff / tps) count matches the kernel's written set.
+    const int target = std::max(1, 64 / units);
+    int tps = (tiles + target - 1) / target;
+    if (tps < 2) tps = 2;
+    int s = (tiles + tps - 1) / tps;
     if (s > kG16wMaxSplits) s = kG16wMaxSplits;
     return s < 1 ? 1 : s;
 }

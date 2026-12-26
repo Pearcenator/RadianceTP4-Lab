@@ -368,8 +368,8 @@ Router selection, token/expert dispatch, grouped GEMMs, scatter/gather and heat 
 | `router_sigmoid_group_topk_scatter` | `M`(range) `n_expert` `n_local`/opt `top_k` `n_group` `topk_group` `norm` `route_scale`:f64 `dtype` `expert_base`/opt `protect`:str/opt | `logits`, `bias`w → `ids`, `weights`, `sorted_tok`, `expert_offset`, `expert_count`, `gate`?, `inverse`? |
 | `router_ernie_topk` | `M`(range) `n_expert` `top_k` `norm` `dtype` | `logits`, `bias`w, `scale`w → `ids`, `weights` |
 | `router_ernie_topk_scatter` | `M`(range) `n_expert` `n_local`/opt `top_k` `norm` `dtype` `expert_base`/opt `protect`:str/opt | `logits`, `bias`w, `scale`w → `ids`, `weights`, `sorted_tok`, `expert_offset`, `expert_count`, `inverse`? |
-| `router_sigmoid_topk_scatter` | `M`(range) `n_expert` `n_local`/opt `top_k` `norm` `route_scale`:f64 `dtype` `expert_base`/opt `protect`:str/opt `logit_bias`/opt | `logits`, `bias`w → `ids`, `weights`, `sorted_tok`, `expert_offset`, `expert_count`, `gate`?, `inverse`? |
-| `router_sigmoid_gemm_topk_scatter` | `M`(range) `K` `n_expert` `n_local`/opt `top_k` `norm` `route_scale`:f64 `dtype` `expert_base`/opt `protect`:str/opt `logit_bias`/opt | `a`, `b`w, `bias`w? → `logits`, `ids`, `weights`, `sorted_tok`, `expert_offset`, `expert_count`, `inverse`? |
+| `router_sigmoid_topk_scatter` | `M`(range) `n_expert` `n_local`/opt `top_k` `norm` `route_scale`:f64 `dtype` `expert_base`/opt `protect`:str/opt `logit_bias`/opt `score`:str/opt | `logits`, `bias`w → `ids`, `weights`, `sorted_tok`, `expert_offset`, `expert_count`, `gate`?, `inverse`? |
+| `router_sigmoid_gemm_topk_scatter` | `M`(range) `K` `n_expert` `n_local`/opt `top_k` `norm` `route_scale`:f64 `dtype` `expert_base`/opt `protect`:str/opt `logit_bias`/opt `score`:str/opt | `a`, `b`w, `bias`w? → `logits`, `ids`, `weights`, `sorted_tok`, `expert_offset`, `expert_count`, `inverse`? |
 | `moe_scatter_inv` | `M`(range) `n_expert` `top_k` `expert_base`/opt `protect`:str/opt | `expert_ids` → `sorted_tok`, `expert_offset`, `expert_count`, `inverse` |
 | `moe_gather_inv` | `M`(range) `n` `top_k` `dtype` `act`:str/opt | `y_expert`, `expert_w`, `inverse`, `shared`?, `shared_gate`? → `y` |
 | `moe_gather` | `M`(range) `n` `top_k` `dtype` `act`:str/opt | `y_expert`, `expert_w`, `sorted_tok`, `shared`?, `shared_gate`? → `y` |
@@ -378,7 +378,7 @@ Router selection, token/expert dispatch, grouped GEMMs, scatter/gather and heat 
 | `row_topk_merge` | `M` `R` `world_size` `dtype` | `gathered` → `idx`, `val` |
 | `pair_argmax` | `M`(range) `n` `dtype` | `pairs` → `idx`, `val`? |
 | `logit_rerank` | `M`(range) `R` `n_vocab` `n_embd` `vocab_off`/opt `dtype` | `x`, `head`w, `idx_in` → `idx`, `val`, `pairs`? |
-| `moe_gemm_q` | `M`(range) `N` `K` `n_expert` `top_k` `group` `a_order` `dtype` `N_odd`/opt `K_odd`/opt `parts`/opt `a_group`/opt `dot_wide`/opt `no_zero_tail`/opt | `a`, `a_scale`?, `w`wt, `w_scale`wt, `sorted_tok`, `expert_offset`, `w_odd`wt, `w_odd_scale`wt → `y`, `split`? |
+| `moe_gemm_q` | `M`(range) `N` `K` `n_expert` `top_k` `group` `a_order` `dtype` `N_odd`/opt `K_odd`/opt `parts`/opt `a_group`/opt `dot_wide`/opt `no_zero_tail`/opt `skip_tail`/opt `relu2`/opt `limit`:f64/opt `round`/opt | `a`, `a_scale`?, `w`wt, `w_scale`wt, `sorted_tok`, `expert_offset`, `w_odd`wt, `w_odd_scale`wt → `y`, `split`?, `q`?, `q_scale`? |
 | `moe_gemm_q_mod4` | `M`(range) `N` `K` `n_expert` `top_k` `group` `a_order` `dtype` `N_1`/opt `K_1`/opt `N_2`/opt `K_2`/opt `N_3`/opt `K_3`/opt `parts`/opt `a_group`/opt `dot_wide`/opt | `a`, `a_scale`?, `w`wt, `w_scale`wt, `sorted_tok`, `expert_offset`, `w_1`wt, `w_1_scale`wt, `w_2`wt, `w_2_scale`wt, `w_3`wt, `w_3_scale`wt → `y`, `split`? |
 | `moe_gemm_q_relu2_fp8` | `M`(range) `N` `K` `n_expert` `top_k` `group` `a_order` `dtype` `N_odd`/opt `K_odd`/opt `parts`/opt `a_group`/opt `dot_wide`/opt `no_zero_tail`/opt `limit`:f64 `round`/opt `out_group`/opt `ue8m0`/opt | `a`, `a_scale`?, `w`wt, `w_scale`wt, `sorted_tok`, `expert_offset`, `w_odd`wt, `w_odd_scale`wt → `q`, `q_scale`, `split`? |
 | `moe_gemm_q_sparse6` | `M`(range) `N` `K` `n_expert` `top_k` `group` `a_order` `dtype` `parts`/opt `a_group`/opt `skip_mod6` | `a`, `a_scale`?, `w`wt, `w_scale`wt, `sorted_tok`, `expert_offset` → `y`, `split`? |
@@ -417,7 +417,7 @@ Tensor-parallel all-reduce (exact and lossy `wht6`), all-gather, reduce-scatter 
 | `all_reduce2` | `world_size` `numel`(range) `n1` `n2` `dtype` `exact` | `x`:inout, `x2`:inout |
 | `all_gather` | `world_size` `numel` `dtype` `row`/opt | `x` → `y` |
 | `ar_rmsnorm_quant_fp8` | `M` `n` `eps`:f64 `group` `world_size` `dtype` `wadd`:f64/opt `wire`/opt | `x`:inout, `residual`:inout?, `w`w → `q`, `scale`, `out_bf16`? |
-| `ar_rmsnorm` | `M` `n` `eps`:f64 `world_size` `dtype` `wadd`:f64/opt | `x`:inout, `residual`:inout?, `w`w → `y` |
+| `ar_rmsnorm` | `M` `n` `eps`:f64 `world_size` `dtype` `wadd`:f64/opt | `x`:inout, `residual`:inout?, `w`w → `y` (two-rank, or four-rank wide one-shot at `world_size` 4, `n` ≤ 16384, exact wire only) |
 | `ar_sandwich_rmsnorm` | `M` `n` `eps`:f64 `world_size` `dtype` `wadd`:f64/opt | `x`:inout, `residual`:inout?, `w`w → `y`; `w_post`w?, `scalar`w? |
 | `ar_rmsnorm_had_quant_i8g` | `M` `n` `eps`:f64 `group` `world_size` `dtype` `wadd`:f64/opt `wire`/opt `overlap`/opt | `x`:inout, `residual`:inout?, `w`w → `q`, `scale`, `out_bf16`? |
 | `ar_rmsnorm_post_had_quant_i8g` | `M` `n` `eps`:f64 `post_eps`:f64 `group` `world_size` `dtype` `wadd`:f64/opt `wire`/opt `sp`/opt | `x`:inout, `residual`:inout, `w`w → `q`, `scale`, `out_bf16`?; `w_post`w |
@@ -436,7 +436,7 @@ Token/n-gram/PLE embeddings, tied/sharded LM heads and vocab-parallel logit redu
 |---|---|---|
 | `embed_lookup` | `M`(range) `n_embd` `n_vocab` `dtype` `vocab_offset`/opt `wscale`:f64/opt `mult`:f64/opt | `tokens`, `wte`w → `x` |
 | `embed_lookup_eblock` | `M`(range) `n_embd` `n_vocab` `dtype`/opt `vocab_offset`/opt | `tokens`, `codes`w, `header`w, `exc`w → `x`, `ahead`? |
-| `embed_lookup_planes` | `M`(range) `n_embd` `n_vocab` `group` `dtype` `vocab_offset`/opt `mult`:f64/opt | `tokens`, `codes`w, `scale`w, `table`w? → `x` |
+| `embed_lookup_planes` | `M`(range) `n_embd` `n_vocab` `group` `dtype` `vocab_offset`/opt `mult`:f64/opt `code_dtype`/opt `scale_dtype`/opt | `tokens`, `codes`w, `scale`w, `table`w? → `x` |
 | `embed_lookup_q` | `M`(range) `n_embd` `n_vocab` `dtype` `vocab_offset`/opt `wscale`:f64/opt | `tokens`, `wte`w, `scale`w? → `x`, `ahead`? |
 | `logits_gemm` | `M`(range) `n_vocab` `n_embd` `dtype` | `x`, `lm_head`w → `logits` |
 | `logits_gemm_vocab` | `M`(range) `n_vocab` `n_embd` `dtype` `vocab_offset` `rows0` `rows1`/opt `rows2`/opt `rows3`/opt | `x`, `w0`w, `s0`w, `ids0`w, `w1`w?, `s1`w?, `ids1`w?, `w2`w?, `s2`w?, `ids2`w?, `w3`w?, `s3`w?, `ids3`w?, `vrow`w → `logits` |

@@ -2875,6 +2875,112 @@ struct CvRun {
 
 }  // namespace
 
+/* The Engram table as DeepSeek-V4.1-Flash-1214 ships it: fp8_e4m3 codes with an e8m0 scale
+ * per 32, read in place by embed_lookup_planes. The declare names the stored planes
+ * (code_dtype/scale_dtype) so the shape hook describes the real dtypes instead of the
+ * historical i8/bf16 defaults, and the views carry the plane dtypes and group geometry. An
+ * i8/bf16 affine table declares exactly as before: no code_dtype/scale_dtype anywhere. */
+TEST(ds41_engram_e4m3_e8m0_planes_name_their_plane_dtypes) {
+    for (bool fp8 : { true, false }) {
+        Ds41Meta dm(2, false, false, 3, /*engram=*/true);
+        RadBuilder b;
+        b.kv_block = 2;
+        ds41_encs(b);
+        const RadEncoding ple = fp8 ? rad_enc_affine(RAD_F8E4M3, RAD_E8M0, 1, 32)
+                                    : rad_enc_affine(RAD_I8, RAD_BF16, 1, 32);
+        b.encs.insert(b.encs.begin(), { "per_layer_token_embd.weight", ple });
+        const RadBuildCtx build = ds41_ctx(RAD_BF16, 0, 1);
+        int rc = RAD_OK;
+        const std::string err = stderr_of([&] { rc = deepseek41::declare(&b, &dm.meta, &build); });
+        if (rc != RAD_OK) std::fprintf(stderr, "%s", err.c_str());
+        REQUIRE_EQ(rc, RAD_OK);
+        const RecWeight* codes = find_w(b, "per_layer_token_embd.weight");
+        const RecWeight* scale = find_w(b, "per_layer_token_embd.scale");
+        REQUIRE(codes != nullptr && scale != nullptr);
+        CHECK_EQ(codes->d.dtype, fp8 ? (uint32_t)RAD_F8E4M3 : (uint32_t)RAD_I8);
+        CHECK_EQ(scale->d.dtype, fp8 ? (uint32_t)RAD_E8M0 : (uint32_t)RAD_BF16);
+        CHECK_EQ(codes->d.shape[0], (int64_t)64);  /* ple.head_vocab_sizes: 4 x 16 */
+        CHECK_EQ(codes->d.shape[1], (int64_t)32);  /* embedding_length_per_layer_input */
+        CHECK_EQ(scale->d.shape[0], (int64_t)64);
+        CHECK_EQ(scale->d.shape[1], (int64_t)1);   /* 32 / group 32 */
+        int planes = 0;
+        for (const auto& o : b.ops) {
+            if (o.op != "embed_lookup_planes") continue;
+            ++planes;
+            CHECK_EQ(pint(&o, "group"), (long long)32);
+            CHECK_EQ(pint(&o, "n_embd"), (long long)32);
+            CHECK_EQ(pint(&o, "n_vocab"), (long long)64);
+            CHECK_EQ(pstr(&o, "dtype"), "bf16");
+            CHECK_EQ(pstr(&o, "code_dtype"), fp8 ? "fp8_e4m3" : "<absent>");
+            CHECK_EQ(pstr(&o, "scale_dtype"), fp8 ? "e8m0" : "<absent>");
+        }
+        CHECK_EQ(planes, 1);  /* one Engram layer (layer 1) */
+    }
+}
+
+/* Engram's gate writes h0 in place (no e_back cast back to h0): every stream_gate_add backend
+ * computes each row/stream's gate from all of h before writing any of out. The HOST->device
+ * e_copy (gather rows -> m.embd) stays: the gather's rows are host domain, the GEMM's are not. */
+TEST(ds41_engram_gate_writes_h0_in_place_and_keeps_host_to_device_copy) {
+    Ds41Meta dm(2, false, false, 3, /*engram=*/true);
+    RadBuilder b;
+    b.kv_block = 2;
+    ds41_encs(b);
+    const RadBuildCtx build = ds41_ctx(RAD_BF16, 0, 1);
+    int rc = RAD_OK;
+    const std::string err = stderr_of([&] { rc = deepseek41::declare(&b, &dm.meta, &build); });
+    if (rc != RAD_OK) std::fprintf(stderr, "%s", err.c_str());
+    REQUIRE_EQ(rc, RAD_OK);
+    const auto& m = *deepseek41::models[0];
+    int gates = 0, copies = 0;
+    for (const auto& o : b.ops) {
+        if (o.op == "stream_gate_add") {
+            ++gates;
+            CHECK(std::find(o.reads.begin(), o.reads.end(), m.h0) != o.reads.end());
+            CHECK(std::find(o.writes.begin(), o.writes.end(), m.h0) != o.writes.end());
+            CHECK(std::find(o.writes.begin(), o.writes.end(), m.h1) == o.writes.end());
+        }
+        if (o.op == "cast" && o.writes.size() == 1 && o.writes[0] == m.embd) {
+            ++copies;  /* e_copy: HOST rows -> device m.embd */
+            CHECK(o.reads.size() == 1 && o.reads[0] != m.embd);
+        }
+    }
+    CHECK_EQ(gates, 1);
+    CHECK_EQ(copies, 1);
+    /* No cast copies h1 back to h0 anywhere (the old e_back). */
+    for (const auto& o : b.ops)
+        if (o.op == "cast")
+            CHECK(!(o.reads.size() == 1 && o.reads[0] == m.h1 && o.writes.size() == 1 && o.writes[0] == m.h0));
+    /* Steps still validate: the in-place gate issues against the declared op. */
+    StepRun s(0, 1, 64, false, true);
+    REQUIRE_EQ(s.rc, RAD_OK);
+    CHECK(steps_ok(s.steps));
+}
+
+/* dspark-walk declares the LDS-staged walk (form 1); the kernel falls back to form 0 past
+ * rank 256 with identical bits, so declaring 1 unconditionally is safe for every markov rank. */
+TEST(ds41_dspark_walk_declares_form_1) {
+    Ds41Meta dm(2, false, /*dspark=*/true, 3, /*engram=*/false, /*stages=*/1, /*block=*/3);
+    RadBuilder b;
+    b.kv_block = 2;
+    ds41_encs(b);
+    RadBuildCtx build = ds41_ctx(RAD_BF16, 0, 2);
+    build.dspark_walk = true;
+    build.max_spec = 3;
+    int rc = RAD_OK;
+    const std::string err = stderr_of([&] { rc = deepseek41::declare(&b, &dm.meta, &build); });
+    if (rc != RAD_OK) std::fprintf(stderr, "%s", err.c_str());
+    REQUIRE_EQ(rc, RAD_OK);
+    int steps = 0;
+    for (const auto& o : b.ops) {
+        if (o.op != "dspark_walk_step") continue;
+        ++steps;
+        CHECK_EQ(pint(&o, "form"), 1LL);
+        CHECK_EQ(pint(&o, "rank"), 32LL);  /* Ds41Meta's markov_rank */
+    }
+    CHECK_EQ(steps, 4);  /* block + 1 steps on world > 1 */
+}
+
 /* GLP's hc_fold_pre_engram site (core/cvec.cpp, read_glp), on one rank and on each of three. A
  * vector that is loaded but not asked for changes no issued op: every step issues the stock
  * program, op for op. A steered step issues one hc_project_mean after each steered layer's post

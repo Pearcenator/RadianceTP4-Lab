@@ -28844,12 +28844,13 @@ static void moe_dec_variants(const Plugin& pl, const RadKernelInfo* row, RadArgs
     }
 }
 
-/* The run-aligned form's two column tiles on the down projection, byte for byte. Where the sorted
- * operand, one part and every class's width in whole 256-column tiles let the rule take the
- * 256-column tile, the 128-column tile (r4d_moe_gemm_pin_down_tile 1) must write the same bytes.
- * Each launch records its two dispatches (the run map, then the GEMM): the rule and the 256 pin
- * must dispatch one GEMM and the 128 pin another. Where the 256-column tile does not fit, its pin is refused. `base` is the
- * aligned form's bytes under the rule, already checked against the host.
+/* The run-aligned form's column tiles on the down projection, byte for byte. The 256-column
+ * (NTL=16) tile is retired: its stage is 40-46 KiB of LDS, over the 32 KiB occupancy bound, so
+ * r4d_moe_gemm_pin_down_tile 2 is refused on EVERY shape, including the wide shapes that
+ * formerly took it. Wide shapes now take the 128-column tile under both the rule (pin 0) and
+ * pin 1: each launch records its two dispatches (the run map, then the GEMM), the rule and the
+ * pin must dispatch the same GEMM, and both must write the rule's bytes. `base` is the aligned
+ * form's bytes under the rule, already checked against the host.
  *
  * Past 512 experts there is no aligned launch (the map holds kMaxExpert + 1 offsets), so such a
  * shape is skipped. */
@@ -28901,9 +28902,9 @@ static void moe_aligned_down_tile(const Plugin& pl, const RadKernelInfo* row, Ra
            rc == RAD_E_UNSUPPORTED, "rc=" + std::to_string(rc));
         return;
     }
-    const void* fn[3] = {};
-    std::vector<uint16_t> got[3];
-    for (int pin = 0; pin < 3; ++pin) {
+    const void* fn[2] = {};
+    std::vector<uint16_t> got[2];
+    for (int pin = 0; pin < 2; ++pin) {
         const int rc = launch(pin, &got[pin], &fn[pin]);
         if (rc != RAD_OK || !fn[pin]) {
             restore();
@@ -28913,23 +28914,24 @@ static void moe_aligned_down_tile(const Plugin& pl, const RadKernelInfo* row, Ra
             return;
         }
     }
+    const int rc2 = launch(2, nullptr, nullptr);
     restore();
-    if (fn[0] != fn[2] || fn[1] == fn[2]) {
+    ok((head + ", the retired 256-column down tile is refused").c_str(),
+       rc2 == RAD_E_UNSUPPORTED, "rc=" + std::to_string(rc2));
+    if (fn[0] != fn[1]) {
         ok((head + ", column tiles").c_str(), false,
-           std::string("the rule ") + (fn[0] == fn[2] ? "dispatches" : "does not dispatch") +
-               " the 256-column GEMM; the 128 pin " +
-               (fn[1] == fn[2] ? "dispatches it too" : "dispatches another"));
+           "the rule and the 128 pin dispatch different GEMMs; both must take the 128-column tile");
         return;
     }
     struct Var { int pin; const char* name; };
-    static const Var kVar[] = { { 1, "the 128-column down tile" },
-                                { 2, "the 256-column down tile, pinned" } };
+    static const Var kVar[] = { { 0, "the rule (128-column down tile)" },
+                                { 1, "the 128-column down tile, pinned" } };
     for (const Var& v : kVar) {
         int64_t diff = 0;
         for (size_t i = 0; i < elems; ++i) diff += got[v.pin][i] != base[i];
         ok((head + ", " + v.name).c_str(), diff == 0,
            std::to_string(diff) + " of " + std::to_string(elems) +
-               " elements differ from the rule's 256-column tile");
+               " elements differ from the rule's 128-column tile");
     }
 }
 

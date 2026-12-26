@@ -321,6 +321,16 @@ public:
     int             set_lane(int lane);
     /* Builds the second stream and its events on first use; free when no lane is asked for. */
     int             lane_init();
+    /* Tears the second lane down between steps: drains it, drops every recorded pass that
+     * used it, bumps lane1_epoch_ (mixed into pass_key, so no pre-release tape can ever be
+     * replayed on the destroyed stream), then destroys lane_ev_[0..1] and the prio-1 lane1_
+     * stream. Refuses (RAD_E_STATE) while lane 1 has unjoined work, while on lane 1, or while
+     * recording a pass. Idempotent: a no-op when lane 1 is not built. run_step calls it after
+     * kLane1IdleReleaseSteps consecutive decode-only steps with no lane-1 use, so a long decode
+     * run does not pay for a prefill-only lane; lane_init() rebuilds it on the next prefill. */
+    int             lane1_release();
+    uint64_t        lane1_epoch() const { return lane1_epoch_; }
+    bool            lane1_active() const { return lane1_ != nullptr; }
     /* Order `to` behind everything already issued on `from` (event record + stream wait). The
      * host does not block and neither stream is drained. */
     int             lane_join(int from, int to);
@@ -970,6 +980,15 @@ private:
      * an op outside the second lane's window (Ctx::issue_body). */
     bool      lane1_pending_ = false;
     bool      lane1_used_    = false;   /* any op issued on lane 1 since the last lane_join(1, 0) */
+    /* Monotonic incarnation counter for lane 1, bumped by lane1_release(). Mixed into
+     * pass_key() so a tape recorded against a destroyed hipStream_t can never be keyed,
+     * found, or replayed after the lane is rebuilt. */
+    uint64_t  lane1_epoch_ = 0;
+    /* Consecutive decode-only steps (RAD_PHASE_DECODE) completed without lane-1 use,
+     * judged by the pre-join lane1_used_ / lane1_pending_ flags (lane_join(1, 0) clears
+     * them); lane1_release() fires at the threshold. */
+    static constexpr int kLane1IdleReleaseSteps = 8;
+    int       lane1_idle_decode_ = 0;
     /* The last device op on each lane that touched host-domain memory. A host op runs at issue on
      * this thread and must be ordered behind every earlier device op that touched the host arena;
      * on each lane those complete no later than the last one. So a device op with a host-domain

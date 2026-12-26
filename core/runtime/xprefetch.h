@@ -38,6 +38,14 @@ constexpr int kXpGroups   = 3;
 constexpr int kXpMaxRows  = 16;   /* decode passes; a wider pass makes no prediction */
 constexpr int kXpMaxK     = 16;
 constexpr int kXpMaxNe    = 512;
+constexpr int kXpMaxEmbd  = 8192;  /* widest router input xp_logits serves (5632 Flash, 6656, 8192) */
+/* RadPrefetchNext.sigmoid / xp_plan `sig` encoding: 0 softmax, 1 sigmoid with the correction
+ * bias added to the sigmoid score (router_bias_space "score"), 2 sigmoid_logit with the bias
+ * added to the raw logit for ranking and the unbiased sigmoid(logit) as the score
+ * (router_bias_space "logit"). Producers set 2 only for a sigmoid_logit router. */
+constexpr int kXpSigSoftmax = 0;
+constexpr int kXpSigScore   = 1;
+constexpr int kXpSigLogit   = 2;
 constexpr int kXpMaxPools = 16;
 constexpr int kXpParts    = 4;    /* the weights one expert's unit is made of */
 constexpr int kXpTabs     = 2;    /* the weight tables one weight may be read through */
@@ -143,7 +151,7 @@ extern "C" int rad_xp_plan_launch(const float* logits, uint32_t rows, uint32_t n
                                   void** const* map, const int32_t* place, const int32_t* cnt,
                                   rad::XpPools pools, uint64_t ring, uint64_t ring_stride, rad::XpRec* rec,
                                   int32_t* nrec, rad::XpBox* box, uint32_t seq, rad::XpStats* stats,
-                                  int sig, const float* bias, void* stream);
+                                  int sig, const float* bias, void* stream); /* sig: kXpSig* above */
 extern "C" int rad_xp_logits_f32_launch(const uint16_t* h, const float* w, float* logits, uint32_t rows,
                                         uint32_t n_embd, uint32_t ne, void* stream);
 extern "C" int rad_xp_step_launch(const rad::XpRec* rrec, const int32_t* rn, const rad::XpRec* prec,

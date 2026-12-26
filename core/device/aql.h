@@ -82,6 +82,20 @@ bool profiling_enabled();
 
 /* Whether the signal behind a rad_ride token could be handed out again now (tests/device_test.cpp). */
 bool ride_reusable(void* token);
+/* Handout generation of a ride token's signal (increments on every sig_get reuse; 0 if the
+ * token is not a live Sig). Tests use it to prove a recycled signal is a new generation. */
+uint64_t ride_generation(void* token);
+/* Whether a ride token's signal is currently handed out (not yet retired). */
+bool ride_in_use(void* token);
+/* Whether `p` lies in a pinned range, answered from the current thread's generation-stamped
+ * lock-free snapshot only (false when the snapshot is stale or unloaded). Tests use it to
+ * prove pin/unpin invalidations are observed without taking g_pinned_mu. */
+bool pinned_range_from_snapshot(const void* p, uintptr_t* lo, int64_t* len);
+/* Current pinned-range generation (bumped on every pin/unpin). */
+uint64_t pinned_generation();
+/* Whether `p` is covered by this thread's generation-current LocHit page-bucket entry
+ * (side-effect free). */
+bool loc_cache_probe(const void* p);
 /* Signals the pool has ever made, live or free: bounded under a workload that recycles them. */
 int64_t signals_made();
 /* Whether rad_memcpy_list_event gives card `ord`'s lists to its DMA engine rather than the stream
@@ -116,6 +130,23 @@ int chains(void* stream);
 /* Whether RADIANCE_AQL_CHAIN=0 disabled chained launches at the AQL stream layer while keeping
  * kernel arguments in VRAM and leaving rad_dev_chain_enabled() intact for lane-0 prefetching. */
 bool chain_env_off();
+
+/* Live doorbell/HDP batching cap from RADIANCE_AQL_BATCH, parsed once and cached in a
+ * relaxed atomic (one atomic load per dispatch, never getenv() on the hot path): 0
+ * (unset, "0", or any invalid value) disables batching and keeps the one-packet-per-doorbell
+ * path; 1..64 batches up to that many dispatches into a single host_writes_out +
+ * write-index + doorbell announcement. */
+uint32_t aql_batch_cap();
+/* Test-only: invalidate the cached cap so the next aql_batch_cap() re-parses the
+ * environment. Tests call this after setenv()/unsetenv(); production never does. */
+void aql_test_reload_batch_cap();
+/* Number of batch flushes that announced at least one pending packet (tests/device_test.cpp). */
+uint64_t aql_batch_flush_count();
+/* Packets announced by batch flushes (tests prove a flush covered more than one packet). */
+uint64_t aql_batch_packet_count();
+/* Packets written to `stream` but not yet announced (0 when batching is off); -1 if not a
+ * stream of this backend. */
+int64_t aql_batch_pending(void* stream);
 
 /* Non-null reason when every AQL device disables chaining by default (host-memory kargs or
  * low-CU guard without RADIANCE_AQL_HOST_CHAIN=1). */

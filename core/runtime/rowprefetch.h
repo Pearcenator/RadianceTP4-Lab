@@ -128,6 +128,20 @@ static const int     kRowAheadSample = 64;
  * (mincore). False on the first page out, an id dtype it cannot read, or a failed mincore. */
 bool row_pages_resident(const RowPrefetch& rp, const RadTensor& ids, int64_t m, const RadTensor* t);
 
+/* Dynamic residency gate (DS41-EA-01): true when at least 99% of the pages of
+ * kRowAheadGateSample rows spread evenly over ids [0, m) are resident (mincore), so the
+ * caller may bypass every MADV_WILLNEED hint for this gather. The verdict is cached for
+ * kRowAheadGateRecheck calls while warm and re-sampled periodically thereafter, so a table
+ * evicted from the page cache (cold boot, RAM pressure) re-arms the hints automatically.
+ * No static MemAvailable/table-size test is used: that would wrongly disable warming on a
+ * cold-boot NVMe table that fits in RAM but is not yet resident. State is thread-local, so
+ * each rank's (and each async worker's) gate tracks its own call stream. False when no
+ * sampled page could be checked. */
+static const int    kRowAheadGateSample  = 128;
+static const int    kRowAheadGateRecheck = 32;
+static const double kRowAheadGateWarmFrac = 0.99;
+bool row_residency_warm(const RowPrefetch& rp, const RadTensor& ids, int64_t m, const RadTensor* t);
+
 /* One helper thread that runs a read-ahead beside its kernel: start() hands it the ids and tables
  * and returns at once; finish(), called when the kernel has returned, stops the walk at the next
  * run, waits until the helper no longer reads the ids, and returns the pages it asked for. The

@@ -568,7 +568,8 @@ constexpr uint32_t kSplitThinCap = 64u;
 constexpr uint32_t f8_waves(bool full, uint32_t nt, uint32_t mw, uint32_t fk, bool i8,
                             bool gated = false) {
     if (mw == 1u) return nt == 1u ? 8u : nt == 2u ? 4u : nt == 3u ? 3u : 2u;
-    if (mw == 2u) return nt == 1u ? 12u : nt == 2u ? 8u : nt == 3u ? 5u : 4u;
+    // FK >= 128 at MW 2 / NT 1 spilled 1-8 at the 12-wave (96 VGPR) pin; 10 waves leaves 120.
+    if (mw == 2u) return nt == 1u ? (fk >= 128u ? 10u : 12u) : nt == 2u ? 8u : nt == 3u ? 5u : 4u;
     if (!i8) {
         if (fk == 128u)
             return nt == 1u ? 16u : nt == 2u ? (full ? 16u : 12u) : nt == 3u ? 10u
@@ -695,18 +696,13 @@ __device__ __forceinline__ void gemm_fp8a8_body(
     // One K tile ahead in registers: the load for tile c0+FK is issued before tile c0's WMMA and
     // consumed after it, hiding memory latency under arithmetic. `sk` is the same column for every
     // pass, so only row existence varies per pass.
-    const bool k_live = Full || (kbeg + sk + kSeg <= cols);
     /* `pf` is read straight from registers by the mma loop, so its prefetch goes to `pfn` and the
      * loop foot rotates them; prefetching into `pf` would overwrite the current tile (a bug hidden
      * whenever split-K gives a block only one K iteration). */
-    Stage8 pb[kBP];
+    // B is loaded straight into LDS at the loop head (one Stage8 at a time), not held in a
+    // pb[kBP] register array: at FK 256 / NT 4 that array alone was 16 Stage8 = 128 VGPR and
+    // spilled 131. A fragments keep the one-tile-ahead pf/pfn prefetch (only kAF Stage8).
     Stage8 pf[kAF], pfn[kAF];
-#pragma unroll
-    for (uint32_t p = 0; p < kBP; ++p) {
-        const uint32_t r = sn + p * kRPP;
-        pb[p] = stage8_load(bsrc + (size_t)p * kRPP * b_ld + kbeg,
-                            k_live && r < FN && (Full || (n0 + r) < nb));
-    }
 #pragma unroll
     for (uint32_t p = 0; p < kAF; ++p) {
         const uint32_t st = kbeg / r4d_fp8::kSuperK + p;
@@ -772,10 +768,15 @@ __device__ __forceinline__ void gemm_fp8a8_body(
     const uint32_t bl0 = wn + frag_c(lane);
 
     for (uint32_t c0 = kbeg; c0 < kend; c0 += FK) {
+        const bool live = Full || (c0 + sk + kSeg <= cols);
 #pragma unroll
         for (uint32_t p = 0; p < kBP; ++p) {
             const uint32_t r = sn + p * kRPP;
-            if (r < FN) stage8_store<FK>(s_b, r, sk, pb[p]);
+            if (r < FN) {
+                const Stage8 cur = stage8_load(bsrc + (size_t)p * kRPP * b_ld + c0,
+                                               live && (Full || (n0 + r) < nb));
+                stage8_store<FK>(s_b, r, sk, cur);
+            }
         }
 #pragma unroll
         for (uint32_t r = 0; r < kWSPer; ++r)
@@ -784,22 +785,29 @@ __device__ __forceinline__ void gemm_fp8a8_body(
         for (uint32_t r = 0; r < kASPer; ++r)
             if (tid + r * MW * kWave < kAS) s_as[tid + r * MW * kWave] = qas[r];
         __syncthreads();
+        if constexpr (FK == 256u) {
+            if (c0 != kbeg) {  // first tile's pf was loaded before the loop
+#pragma unroll
+                for (uint32_t p = 0; p < kAF; ++p) {
+                    const uint32_t st = c0 / r4d_fp8::kSuperK + p;
+                    pf[p] = stage8_load(
+                        afrag + (size_t)(arow * ksuper + st) * r4d_fp8::kTileBytes,
+                        alive && st < ksuper);
+                }
+            }
+        }
         const uint32_t c1 = c0 + FK;
         if (c1 < kend) {
-            const bool live = Full || (c1 + sk + kSeg <= cols);
+            // FK 256 keeps no pfn: its 4 Stage8 (32 VGPR) pushed the NT 4 / MW 1 tile over.
+            // pf is loaded at the next loop head instead; other FK keep the one-ahead prefetch.
+            if constexpr (FK != 256u) {
 #pragma unroll
-            for (uint32_t p = 0; p < kBP; ++p) {
-                const uint32_t r = sn + p * kRPP;
-                if (r < FN)
-                    pb[p] = stage8_load(bsrc + (size_t)p * kRPP * b_ld + c1,
-                                        live && (Full || (n0 + r) < nb));
-            }
-#pragma unroll
-            for (uint32_t p = 0; p < kAF; ++p) {
-                const uint32_t st = c1 / r4d_fp8::kSuperK + p;
-                pfn[p] = stage8_load(
-                    afrag + (size_t)(arow * ksuper + st) * r4d_fp8::kTileBytes,
-                    alive && st < ksuper);
+                for (uint32_t p = 0; p < kAF; ++p) {
+                    const uint32_t st = c1 / r4d_fp8::kSuperK + p;
+                    pfn[p] = stage8_load(
+                        afrag + (size_t)(arow * ksuper + st) * r4d_fp8::kTileBytes,
+                        alive && st < ksuper);
+                }
             }
             load_q(c1);
         }
@@ -865,9 +873,11 @@ __device__ __forceinline__ void gemm_fp8a8_body(
             }
         }
         // Wait until every wave has finished reading before the tile and its scales are
-        // overwritten. The prefetched fragments become current.
+        // overwritten. The prefetched fragments become current (except FK 256, loaded above).
+        if constexpr (FK != 256u) {
 #pragma unroll
-        for (uint32_t p = 0; p < kAF; ++p) pf[p] = pfn[p];
+            for (uint32_t p = 0; p < kAF; ++p) pf[p] = pfn[p];
+        }
         __syncthreads();
     }
 

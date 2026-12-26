@@ -46,10 +46,11 @@ extern "C" void r4d_attn_dims(int* head_dim, int* gqa, int* block_size, int* max
 }
 
 // ---- prefill ---------------------------------------------------------------------------------
-// LDS at head_dim 256, 16-bit K and V: sK = TILE*264*2, sV = 256*(TILE+8)*2. TILE 64 would need
-// 68096 B > 65536, so TILE is 48.
+// LDS at head_dim 256, 16-bit K and V: sK = TILE*264*2, sV = 256*(TILE+8)*2. TILE 48 needs
+// 54016 B (> 32768, one WG/CU) and spills up to 164; TILE 32 still needs 37376 B. TILE 16 needs
+// 20736 B (< 32768, two WGs/CU) and MT = 1, so the K/V fragment live ranges collapse.
 #define P_NWARPS 24
-#define P_TILE   48
+#define P_TILE   16
 // K prefetch 2, not 4: four fragments in flight make the m-tile loop spill at six waves per SIMD
 // (36-48 bytes per lane, ~4% of the prefill). At 2 the spill is 20 bytes, outside the WMMA groups.
 #define P_OPT    (3954187 | O_KLATE)

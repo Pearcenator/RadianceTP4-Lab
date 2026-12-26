@@ -4,8 +4,14 @@
 // rmsnorm_ihc_junction`, which is itself the five unfused ops' bytes.
 //
 //   * A block owns whole rows (the junction's norms close over a row), the partition of
-//     ar_rmsnorm_quant_i8 (r4d_rmsnorm_quant_i8.hip), whose transport this copies: at two ranks the
-//     one-shot's per-block handshake, the double-buffered slot, the device-resident sequence and the
+//     ar_rmsnorm_quant_i8 (r4d_rmsnorm_quant_i8.hip), whose transport this copies. At four ranks
+//     the grid is capped at R4D_AR_WIDE_MAX_BLOCKS (64), so aggregate M up to 128 is two rows a
+//     block on the same one-shot handshake, slot (sized for the declared M*n bound) and LDS
+//     budget -- no two-shot tail is needed; the junction body and the fold are per-row and
+//     per-word, so 65..128 rows are byte-identical to the <=64 form. M > 128 is refused here and
+//     falls back in the caller to add + standalone all_reduce + rmsnorm_ihc_junction. At two
+//     ranks the one-shot's per-block handshake, the double-buffered slot, the device-resident
+//     sequence and the
 //     push check (r4d_ar_seq.h), so the instance (r4d_rad_ar_ln_init's, keyed {M_hi * n}) is shared
 //     with the standalone all_reduce of the same bound; at four the wide family's one-shot
 //     (r4d_ar_wide.h), as ar_rmsnorm_quant_i8_4rank and ar_hc_write_4rank ride it.
@@ -18,7 +24,8 @@
 //     junction then reads it.
 //
 // The fold reads every source of a word before it stores it, by the thread that pushed it; no peer
-// reads this rank's `a`, so in place is safe. 512 threads a block; LDS n bf16 + about 1 KiB.
+// reads this rank's `a`, so in place is safe. 512 threads a block; LDS lds_rows*n bf16 (1 row at
+// M<=128 for hc<=4, up to 2 for hc=8 at M=128) + about 1 KiB static, clamped to 32 KiB total.
 #include "r4d.h"
 #include "r4d_args.h"
 #include "r4d_emit.h"
@@ -75,11 +82,18 @@ __device__ __forceinline__ int4 arij_fold2(const int4 a, const int4 b) {
 
 // The four-rank fold of a word (fold_word8, r4d_rmsnorm_quant_i8.hip): fp32 from 0.0f, the sources
 // in ascending rank, one rounding through bf16_hi_rne_nan.
+// Sources computed on demand (own `a`, else my_base slot for rank r) instead of a src4[]
+// pointer array: a runtime-indexed pointer array is local-memory scratch, and keeping all WS
+// sources live across the fold was the SGPR pressure behind the spilling rows.
 template <int WS>
-__device__ __forceinline__ int4 arij_foldN(const int4* const* src4, size_t k) {
+__device__ __forceinline__ int4 arij_foldN(const int4* a4, const int4* my_base, int parity,
+                                           int slot_stride16, int rank, size_t k) {
     int4 v[WS];
 #pragma unroll
-    for (int r = 0; r < WS; ++r) v[r] = src4[r][k];
+    for (int r = 0; r < WS; ++r) {
+        const int4* srcr = (r == rank) ? a4 : my_base + ((size_t)parity * WS + r) * (size_t)slot_stride16;
+        v[r] = srcr[k];
+    }
     float acc[8];
 #pragma unroll
     for (int j = 0; j < 8; ++j) acc[j] = 0.0f;
@@ -113,7 +127,7 @@ __device__ __forceinline__ int4 arij_add(const int4 a, const uint16_t* b) {
 // `fn` matrix is shared across B rows (75% less L2 traffic at B=4). Per-row arithmetic is identical.
 template <int HC, bool POST, bool TAIL>
 __device__ __forceinline__ void arij_rows(JuncLds<HC, POST>& L, uint16_t* ybuf, uint16_t* a,
-                                          JuncRow r, int r0, int r1, uint64_t pp, uint64_t hp,
+                                          const JuncRow& r, int r0, int r1, uint64_t pp, uint64_t hp,
                                           uint64_t xnp, uint64_t yp, uint64_t xp, int lds_rows) {
     const uint32_t n = r.n, wpr = n / 8u, t = threadIdx.x;
     int row = r0;
@@ -248,19 +262,31 @@ __global__ __launch_bounds__(kThreads) void ar_ihc_junction_4rank_kernel(
     int rank, int drain, int acq, int pub, long long* gate, unsigned int* gate_ctr, int lds_rows) {
     constexpr int WS = 4, NPEERS = WS - 1;
     if (CH::on) r4d_chain_flush_scalar();
-    R4DArWidePeers<int4, NPEERS> peers;
+    // Stage peers in LDS: the local R4DArWidePeers copy (72 B private) and its runtime-indexed
+    // rank[] in the handshake were the scratch/spill source. Wake + handshake below read LDS.
+    __shared__ int4* s_scratch[NPEERS];
+    __shared__ unsigned int* s_flags[NPEERS];
+    __shared__ int s_rank[NPEERS];
+    if (threadIdx.x == 0) {
 #pragma unroll
-    for (int p = 0; p < NPEERS; ++p) {
-        peers.scratch[p] = pa.scratch[p];
-        peers.flags[p] = pa.flags[p];
-        peers.rank[p] = pa.rank[p];
+        for (int p = 0; p < NPEERS; ++p) {
+            s_scratch[p] = pa.scratch[p];
+            s_flags[p] = pa.flags[p];
+            s_rank[p] = pa.rank[p];
+        }
     }
-    r4d_ar_wide_link_wake<WS>(peers);
+    __syncthreads();
+    if (threadIdx.x == 0) {
+#pragma unroll
+        for (int p = 0; p < NPEERS; ++p)
+            __hip_atomic_store(&s_flags[p][(size_t)(WS + 2) * R4D_AR_WIDE_MAX_BLOCKS], (unsigned int)blockIdx.x,
+                               __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_SYSTEM);
+    }
     if (CH::on) r4d_chain_wait();
     R4D_DYN_LDS(uint4, jbuf);
     __shared__ JuncLds<HC, POST> L;
     __shared__ unsigned int s_seq, s_slot;
-    const int bk = (int)blockIdx.x, nb = (int)gridDim.x, tid = (int)threadIdx.x;
+    const int bk = (int)blockIdx.x, nb = (int)gridDim.x, tid = (int)threadIdx.x;  // staging above used threadIdx.x/blockIdx.x directly
     const int r0 = (int)(((long)bk * M) / nb), r1 = (int)(((long)(bk + 1) * M) / nb);
     const int wpr = (int)(r.n >> 3);
     const int k0 = r0 * wpr, k1 = r1 * wpr;
@@ -270,10 +296,6 @@ __global__ __launch_bounds__(kThreads) void ar_ihc_junction_4rank_kernel(
     r4d_ar_seq_take(seq_ctrs, R4D_AR_WIDE_MAX_BLOCKS, s_seq, s_slot);
     const unsigned int s = s_seq;
     const int parity = (int)s_slot;
-    int4* ps[NPEERS];
-#pragma unroll
-    for (int p = 0; p < NPEERS; ++p)
-        ps[p] = peers.scratch[p] + ((size_t)parity * WS + rank) * (size_t)slot_stride16;
     for (int k = k0 + tid; k < k1; k += kThreads) {
         int4 v = a4[k];
         if (ADD) {
@@ -282,17 +304,50 @@ __global__ __launch_bounds__(kThreads) void ar_ihc_junction_4rank_kernel(
             a4[k] = v;
         }
 #pragma unroll
-        for (int p = 0; p < NPEERS; ++p) ps[p][k] = v;
+        for (int p = 0; p < NPEERS; ++p)
+            (s_scratch[p] + ((size_t)parity * WS + rank) * (size_t)slot_stride16)[k] = v;
     }
-    r4d_ar_handshake_lds<WS>(peers, my_flags, bk, rank, 2u * s, drain, acq, pub);
+    // r4d_ar_handshake_lds inlined over the LDS peer table (identical drain/barrier/publish/
+    // desync-trap semantics; rank[] read as an LDS scalar load, not a local array).
+#if defined(__GFX12__)
+    if (drain == 1) __threadfence_system();
+    else asm volatile("s_wait_storecnt 0x0" ::: "memory");
+#else
+    if (drain == 1) __threadfence_system();
+    else asm volatile("s_waitcnt vmcnt(0)" ::: "memory");
+#endif
+    r4d_lds_barrier();
+    if (tid == 0) {
+        if (drain == 2) __threadfence_system();
+        if (pub) {
+            __builtin_amdgcn_fence(__ATOMIC_RELEASE, "");
+#pragma unroll
+            for (int p = 0; p < NPEERS; ++p)
+                r4d_ar_store_sys_rlx(&s_flags[p][(size_t)bk * WS + rank], 2u * s);
+        } else {
+#pragma unroll
+            for (int p = 0; p < NPEERS; ++p)
+                r4d_ar_store_sys_rel(&s_flags[p][(size_t)bk * WS + rank], 2u * s);
+        }
+    }
+    if (tid < NPEERS) {
+        const unsigned int* f = &my_flags[(size_t)bk * WS + s_rank[tid]];
+        unsigned long long z = 0;
+        unsigned long long t0 = 0;
+        for (;;) {
+            const unsigned int flag = r4d_ar_load_sys_rlx(f);
+            if ((int)(flag - 2u * s) > 2) __builtin_trap();
+            if ((int)(flag - 2u * s) >= 0) break;
+            __builtin_amdgcn_s_sleep(2);
+            if (r4d_ar_spin_tick(z, t0)) __builtin_trap();
+        }
+    }
+    r4d_lds_barrier();
+    r4d_ar_acquire(acq);
     r4d_ar_link_landed(gate, gate_word, gate_ctr, (unsigned int)nb, (unsigned int)tid);
 
-    const int4* src4[WS];
-#pragma unroll
-    for (int q = 0; q < WS; ++q)
-        src4[q] = q == rank ? (const int4*)a4
-                            : my_base + ((size_t)parity * WS + q) * (size_t)slot_stride16;
-    for (int k = k0 + tid; k < k1; k += kThreads) a4[k] = arij_foldN<WS>(src4, (size_t)k);
+    for (int k = k0 + tid; k < k1; k += kThreads)
+        a4[k] = arij_foldN<WS>((const int4*)a4, my_base, parity, slot_stride16, rank, (size_t)k);
     __syncthreads();
     arij_rows<HC, POST, TAIL>(L, (uint16_t*)jbuf, a, r, r0, r1, pp, hp, xnp, yp, xp, lds_rows);
     if (CH::on) r4d_chain_done();
@@ -321,7 +376,8 @@ extern "C" int r4d_ar_ihc_junction_4rank(long peer_scratch0, long peer_scratch1,
     const long pf[NPEERS] = { peer_flags0, peer_flags1, peer_flags2 };
     if (!my_scratch || !my_flags || !seq_ctrs) return -1;
     if (rank < 0 || rank >= WS) return -1;
-    if (j.ap != (long long)j.r.n) return -2;
+    if (j.ap != (long long)j.r.n || !j.r.n) return -2;
+    if (j.M < 1 || j.M > 128) return -6;   /* the audited one-shot bound (see header) */
     if ((long)j.M * j.r.n / 8 > slot_stride16) return -7;
     const int M = (int)j.M;
     ArijPeers peers;
@@ -334,9 +390,12 @@ extern "C" int r4d_ar_ihc_junction_4rank(long peer_scratch0, long peer_scratch1,
         peers.flags[i] = (unsigned int*)pf[idx];
         peers.rank[i] = d;
     }
-    int nb = nblocks < 1 ? 1 : nblocks;
-    if (nb > M) nb = M;
-    if (nb > R4D_AR_WIDE_MAX_BLOCKS) nb = R4D_AR_WIDE_MAX_BLOCKS;
+    /* Pinned (authoritative): nb is a pure function of M alone -- the `nblocks` argument is
+     * ignored, so no per-rank tuning/env variance can make ranks launch different grids.
+     * r4d_ar_seq_take increments only blocks that run; a divergent nb is a permanent hang. */
+    (void)nblocks;
+    int nb = M < R4D_AR_WIDE_MAX_BLOCKS ? M : R4D_AR_WIDE_MAX_BLOCKS;
+    if (nb < 1) nb = 1;
     nb = arij_off_cliff(nb);
     try {
         const long slot_bytes = 2L * WS * slot_stride16 * 16;
@@ -358,7 +417,14 @@ extern "C" int r4d_ar_ihc_junction_4rank(long peer_scratch0, long peer_scratch1,
     const bool ch = chain != 0;
     const bool add = j.b != nullptr;
     const int want_b = (j.hc <= 4) ? 4 : 2;
-    const int lds_rows = (j.tail && M >= nb * want_b && j.r.n <= 6144u) ? want_b : 1;
+    int lds_rows = (j.tail && M >= nb * want_b && j.r.n <= 6144u) ? want_b : 1;
+    /* Dynamic LDS plus the static JuncLds/peer-table allowance (max 1424 B in the res table)
+     * must stay inside 32 KiB: clamp a batched row count that would not. A clamped count below
+     * want_b only drops the batched path in arij_rows (single-row loop, same bytes). */
+    if (lds_rows > 1) {
+        const uint32_t budget_rows = (32768u - 2048u) / (2u * j.r.n);
+        if (budget_rows < (uint32_t)lds_rows) lds_rows = budget_rows ? (int)budget_rows : 1;
+    }
     const uint32_t lds = j.r.n * 2u * (uint32_t)lds_rows;
 #define R4D_ARIJ4_K(HC_, PO_, TA_, AD_, CH_)                                                       \
     R4D_EMIT((RadStream)stream, (ar_ihc_junction_4rank_kernel<HC_, PO_, TA_, AD_, CH_>),          \

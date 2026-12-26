@@ -79,8 +79,10 @@ struct Head {
 __global__ __launch_bounds__(kWave) void vocab_quant_kernel(const uint16_t* __restrict__ X,
                                                             uint32_t x_ld, int8_t* __restrict__ XH,
                                                             int8_t* __restrict__ XL,
-                                                            float* __restrict__ XS, uint32_t K) {
-    const uint32_t m = blockIdx.x, kb = blockIdx.y, lane = threadIdx.x;
+                                                            float* __restrict__ XS, uint32_t K,
+                                                            uint32_t gx) {
+    const uint32_t lin = __builtin_amdgcn_readfirstlane((int)blockIdx.x);
+    const uint32_t m = lin / gx, kb = lin % gx, lane = threadIdx.x;
     const uint32_t nkb = K / kBlock;
     const uint2 raw = *(const uint2*)(X + (size_t)m * x_ld + kb * kBlock + 4u * lane);
     float v[4] = { __uint_as_float(raw.x << 16), __uint_as_float(raw.x & 0xFFFF0000u),
@@ -195,7 +197,11 @@ struct Lds {
 };
 
 template <class F, uint32_t NT, uint32_t MW, bool STAGE>
-__device__ __forceinline__ void vocab_tile(const Head& h, const Cls& cl, uint32_t bx,
+/* Scalar fields only: taking Head/Cls by reference let the compiler spill the struct
+ * copies (local memory) at NT>=3. Pointers/ints live in SGPR/VGPR instead. */
+__device__ __forceinline__ void vocab_tile(const uint8_t* w_ptr, const uint8_t* s_ptr,
+                                           const int32_t* ids, uint32_t N, uint32_t row0,
+                                           uint32_t nkb, int32_t off, uint32_t n_vocab, uint32_t bx,
                                            const int8_t* __restrict__ XH,
                                            const int8_t* __restrict__ XL,
                                            const float* __restrict__ XS, float* __restrict__ out,
@@ -206,24 +212,33 @@ __device__ __forceinline__ void vocab_tile(const Head& h, const Cls& cl, uint32_
                   "a computed trellis, one scale a row");
     constexpr uint32_t FK = kFK, FN = NT * 16, kU = FK / kBlock;
     const uint32_t tid = threadIdx.x, lane = tid & (kWave - 1), wave = tid / kWave;
-    const uint32_t K = h.nkb * kBlock;
+    const uint32_t K = nkb * kBlock;
 
     Ctx c{};
-    c.W = cl.W;
-    c.S = cl.S;
-    c.N = cl.N;
-    c.nkb = h.nkb;
+    c.W = w_ptr;
+    c.S = s_ptr;
+    c.N = N;
+    c.nkb = nkb;
     c.run_tiles = 256u / 16u;
     uint8_t* const tr = s_tr + wave * kTrBytes;
 
-    const uint32_t m0 = bx * MW * 16u, n0 = blockIdx.y * FN;
+    const uint32_t m0 = bx * MW * 16u, n0 = 0u;  /* grid y == 1: one NT tile set per pass */
     const uint32_t wrow0 = m0 + wave * 16u;
     const uint32_t arow = wrow0 / 16u;
-    const bool alive = wrow0 < cl.N;
+    const bool alive = wrow0 < N;
 
-    f8v raw[NT], acc[NT];
+    /* NT in outer chunks of kOC across the whole K loop: acc[NT] (64 VGPR at NT=4)
+     * live across every k0/kU unit pushed NT>=3 over the 256-VGPR cap (705 spills
+     * at NT=4). Only kOC accumulators are live now; the weight unit is decoded once
+     * per chunk (twice at NT=4) and only this chunk's X rows are staged. The fold
+     * and epilogue per (token, block) are unchanged, so the bits are identical. */
+    constexpr uint32_t kOC = NT > 2u ? 2u : NT;
+#pragma unroll 1
+    for (uint32_t j0 = 0; j0 < NT; j0 += kOC) {
+    const uint32_t jend = j0 + kOC < NT ? j0 + kOC : NT;
+    f8v acc[kOC];
 #pragma unroll
-    for (uint32_t j = 0; j < NT; ++j) { raw[j] = acc_zero(); acc[j] = acc_zero(); }
+    for (uint32_t jj = 0; jj < kOC; ++jj) acc[jj] = acc_zero();
 
     /* Staging: kTPR threads a token row of a chunk, both planes. */
     constexpr uint32_t kSeg = 32, kTPR = FK / kSeg, kRPP = (MW * kWave) / kTPR;
@@ -233,91 +248,90 @@ __device__ __forceinline__ void vocab_tile(const Head& h, const Cls& cl, uint32_
     const uint8_t* const hsrc = (const uint8_t*)XH + (size_t)(n0 + sn) * K + sk;
     const uint8_t* const lsrc = (const uint8_t*)XL + (size_t)(n0 + sn) * K + sk;
 
-    Stage8 ph[kBP], pl[kBP];
-#pragma unroll
-    for (uint32_t p = 0; p < kBP; ++p) {
-        const uint32_t r = sn + p * kRPP;
-        const bool live = r < FN && n0 + r < nb;
-        ph[p] = stage8_load(hsrc + (size_t)p * kRPP * K, live);
-        pl[p] = stage8_load(lsrc + (size_t)p * kRPP * K, live);
-    }
-    typename D::Raw pf[kU], pfn[kU];
-#pragma unroll
-    for (uint32_t p = 0; p < kU; ++p) pf[p] = D::fetch(c.W, c.nkb, arow, p, lane, alive);
+    /* Weight units stream one at a time: a pf/pfn double buffer held 4 Raw (up to 18 VGPR
+     * each at B=7) live across the whole chunk and spilled at NT>=2. One Raw at a time
+     * keeps the chunk's live set to acc + one chunk of raw (below). Staging likewise loads
+     * only the current chunk: holding the next chunk's ph/pl across the MMA loop cost
+     * 32 more VGPRs than the load latency it hid. */
     /* the computed code's A and B, after its 2^16 values (kept for the unrelayout) */
     constexpr Form fm{ F::KIND, F::B, F::LV, F::L, F::LRB, F::SC, 0 };
     const uint32_t* const ab = (const uint32_t*)(c.W + aux_off(fm, c.N, (int64_t)K));
     const uint32_t mA = ab[0], mB = ab[1];
 
     for (uint32_t k0 = 0; k0 < K; k0 += FK) {
+        /* Load and store one p at a time: holding ph/pl[kBP] (32 VGPR at kBP=2) live
+         * across the staging loop pushed NT>=3 over the 256-VGPR cap. One Stage8 pair
+         * (16 VGPR) is enough; the barrier still separates staging from the MMA loop. */
 #pragma unroll
         for (uint32_t p = 0; p < kBP; ++p) {
             const uint32_t r = sn + p * kRPP;
-            if (r < FN) {
-                stage8_store<FK>(s_bh, r, sk, ph[p]);
-                stage8_store<FK>(s_bl, r, sk, pl[p]);
+            const bool in_chunk = r >= j0 * 16u && r < jend * 16u;
+            const bool live = in_chunk && n0 + r < nb;
+            const Stage8 ph = stage8_load(hsrc + (size_t)p * kRPP * K + k0, live);
+            const Stage8 pl = stage8_load(lsrc + (size_t)p * kRPP * K + k0, live);
+            if (in_chunk) {
+                stage8_store<FK>(s_bh, r, sk, ph);
+                stage8_store<FK>(s_bl, r, sk, pl);
             }
         }
         __syncthreads();
-        const uint32_t k1 = k0 + FK;
-        if (k1 < K) {
-#pragma unroll
-            for (uint32_t p = 0; p < kBP; ++p) {
-                const uint32_t r = sn + p * kRPP;
-                const bool live = r < FN && n0 + r < nb;
-                if (r < FN) {
-                    ph[p] = stage8_load(hsrc + (size_t)p * kRPP * K + k1, live);
-                    pl[p] = stage8_load(lsrc + (size_t)p * kRPP * K + k1, live);
-                }
-            }
-#pragma unroll
-            for (uint32_t p = 0; p < kU; ++p) pfn[p] = D::fetch(c.W, c.nkb, arow, k1 / kBlock + p, lane, alive);
-        }
 
+        /* One outer chunk: the weight is decoded and fragged once per unit, hi+lo
+         * run for this chunk only. The fold stays one exact int32->f32 fmaf per
+         * (token, block) as before. */
+        constexpr uint32_t kChunk = kOC;
 #pragma unroll
         for (uint32_t p = 0; p < kU; ++p) {
             const uint32_t kb = k0 / kBlock + p;
+            const typename D::Raw pf = D::fetch(c.W, c.nkb, arow, kb, lane, alive);
             uint32_t w[16];
-            D::rows(pf[p], mA, mB, w);
+            D::rows(pf, mA, mB, w);
             Stage8 a8[2];
             frag(w, tr, lane, a8);
-            /* hi: 128 times its sum, exactly, in the accumulator; then lo on top */
-#pragma unroll
-            for (uint32_t kk = 0; kk < kBlock / kK; ++kk) {
-                const uint32_t ks = p * kBlock + kk * kK;
-                const i2v af = frag_of(a8[kk / 4u], kk % 4u);
-#pragma unroll
-                for (uint32_t j = 0; j < NT; ++j)
-                    raw[j] = mma_i8(af, frag<FK>(s_bh, j * 16, ks, lane), raw[j]);
-            }
-#pragma unroll
-            for (uint32_t j = 0; j < NT; ++j)
-#pragma unroll
-                for (uint32_t t = 0; t < 8; ++t)
-                    raw[j][t] = __int_as_float(__float_as_int(raw[j][t]) << 7);
-#pragma unroll
-            for (uint32_t kk = 0; kk < kBlock / kK; ++kk) {
-                const uint32_t ks = p * kBlock + kk * kK;
-                const i2v af = frag_of(a8[kk / 4u], kk % 4u);
-#pragma unroll
-                for (uint32_t j = 0; j < NT; ++j)
-                    raw[j] = mma_i8(af, frag<FK>(s_bl, j * 16, ks, lane), raw[j]);
-            }
-            /* the block's factor (shared by every row) times each token's activation scale */
             const float f = alive ? fold_f32<F>(c, wrow0, kb) : 0.0f;
+            {  /* this outer chunk only; tail chunk (NT=3, j0=2) has one phantom jj:
+                 * guard every use so j never reaches NT (no acc write past kOC, no
+                 * LDS row past the chunk). j0/jj are unrolled constants. */
+                f8v raw[kChunk];
 #pragma unroll
-            for (uint32_t j = 0; j < NT; ++j) {
-                const uint32_t tok = brow0 + j * 16;
-                const float ws = tok < nb ? f * XS[(size_t)tok * h.nkb + kb] : 0.0f;
+                for (uint32_t jj = 0; jj < kChunk; ++jj) raw[jj] = acc_zero();
+                /* hi: 128 times its sum, exactly, in the accumulator; then lo on top */
 #pragma unroll
-                for (uint32_t t = 0; t < 8; ++t) {
-                    acc[j][t] = fmaf(acc_i32(raw[j][t]), ws, acc[j][t]);
-                    raw[j][t] = 0.0f;
+                for (uint32_t kk = 0; kk < kBlock / kK; ++kk) {
+                    const uint32_t ks = p * kBlock + kk * kK;
+                    const i2v af = frag_of(a8[kk / 4u], kk % 4u);
+#pragma unroll
+                    for (uint32_t jj = 0; jj < kChunk; ++jj)
+                        if (j0 + jj < NT)
+                            raw[jj] = mma_i8(af, frag<FK>(s_bh, (j0 + jj) * 16, ks, lane), raw[jj]);
+                }
+#pragma unroll
+                for (uint32_t jj = 0; jj < kChunk; ++jj)
+                    if (j0 + jj < NT)
+#pragma unroll
+                        for (uint32_t t = 0; t < 8; ++t)
+                            raw[jj][t] = __int_as_float(__float_as_int(raw[jj][t]) << 7);
+#pragma unroll
+                for (uint32_t kk = 0; kk < kBlock / kK; ++kk) {
+                    const uint32_t ks = p * kBlock + kk * kK;
+                    const i2v af = frag_of(a8[kk / 4u], kk % 4u);
+#pragma unroll
+                    for (uint32_t jj = 0; jj < kChunk; ++jj)
+                        if (j0 + jj < NT)
+                            raw[jj] = mma_i8(af, frag<FK>(s_bl, (j0 + jj) * 16, ks, lane), raw[jj]);
+                }
+#pragma unroll
+                for (uint32_t jj = 0; jj < kChunk; ++jj) {
+                    if (j0 + jj >= NT) continue;
+                    const uint32_t j = j0 + jj;
+                    const uint32_t tok = brow0 + j * 16;
+                    const float ws = tok < nb ? f * XS[(size_t)tok * nkb + kb] : 0.0f;
+#pragma unroll
+                    for (uint32_t t = 0; t < 8; ++t)
+                        acc[jj][t] = fmaf(acc_i32(raw[jj][t]), ws, acc[jj][t]);
                 }
             }
         }
-#pragma unroll
-        for (uint32_t p = 0; p < kU; ++p) pf[p] = pfn[p];
         __syncthreads();
     }
 
@@ -325,34 +339,37 @@ __device__ __forceinline__ void vocab_tile(const Head& h, const Cls& cl, uint32_
      * row scales and ids are two 16-byte loads each. STAGE: the logits go to the staging plane in
      * the classes' row order, `c_ld` (the pass's tokens rounded up to four) a row, a wave's rows
      * then a few consecutive lines; else each goes to its id. */
-    if (!alive) return;
+    if (!alive) continue;
     const uint32_t r0 = wrow0 + acc_row(lane, 0);
-    const float4 sa = *(const float4*)((const float*)cl.S + r0), sb = *(const float4*)((const float*)cl.S + r0 + 4);
+    const float4 sa = *(const float4*)((const float*)s_ptr + r0), sb = *(const float4*)((const float*)s_ptr + r0 + 4);
     const float rs[8] = { sa.x, sa.y, sa.z, sa.w, sb.x, sb.y, sb.z, sb.w };
     if constexpr (STAGE) {
 #pragma unroll
-        for (uint32_t j = 0; j < NT; ++j) {
-            const uint32_t tok = brow0 + j * 16;
+        for (uint32_t jj = 0; jj < kOC; ++jj) {
+            if (j0 + jj >= NT) continue;
+            const uint32_t tok = brow0 + (j0 + jj) * 16;
             if (tok >= nb) continue;
-            float* const o = out + (size_t)(cl.row0 + r0) * c_ld + tok;
+            float* const o = out + (size_t)(row0 + r0) * c_ld + tok;
 #pragma unroll
-            for (uint32_t t = 0; t < 8; ++t) o[(size_t)t * c_ld] = acc[j][t] * rs[t];
+            for (uint32_t t = 0; t < 8; ++t) o[(size_t)t * c_ld] = acc[jj][t] * rs[t];
         }
     } else {
-        const int4 ia = *(const int4*)(cl.ids + r0), ib = *(const int4*)(cl.ids + r0 + 4);
+        const int4 ia = *(const int4*)(ids + r0), ib = *(const int4*)(ids + r0 + 4);
         const int32_t id[8] = { ia.x, ia.y, ia.z, ia.w, ib.x, ib.y, ib.z, ib.w };
 #pragma unroll
-        for (uint32_t j = 0; j < NT; ++j) {
-            const uint32_t tok = brow0 + j * 16;
+        for (uint32_t jj = 0; jj < kOC; ++jj) {
+            if (j0 + jj >= NT) continue;
+            const uint32_t tok = brow0 + (j0 + jj) * 16;
             if (tok >= nb) continue;
             float* const o = out + (size_t)tok * c_ld;
 #pragma unroll
             for (uint32_t t = 0; t < 8; ++t) {
-                const uint32_t v = (uint32_t)(id[t] - h.off);
-                if (v < h.n_vocab) o[v] = acc[j][t] * rs[t];
+                const uint32_t v = (uint32_t)(id[t] - off);
+                if (v < n_vocab) o[v] = acc[jj][t] * rs[t];
             }
         }
     }
+    }  // j0 outer chunk
 }
 
 template <uint32_t B>
@@ -363,7 +380,7 @@ using VF = FormT<kTrellisMad, B, 0, 16, 0, kRowF32>;
 
 /* Six waves a SIMD: 4 and 8 measure within 2% of it at every width (M = 1 .. 64). */
 template <uint32_t NT, uint32_t MW, bool STAGE>
-__global__ __launch_bounds__(MW * kWave) R4D_WAVES(6)
+__global__ __launch_bounds__(MW * kWave) R4D_WAVES(4)
 void vocab_tile_kernel(Head h, const int8_t* __restrict__ XH, const int8_t* __restrict__ XL,
                        const float* __restrict__ XS, float* __restrict__ out, uint32_t c_ld,
                        uint32_t nb) {
@@ -372,14 +389,20 @@ void vocab_tile_kernel(Head h, const int8_t* __restrict__ XH, const int8_t* __re
     __shared__ __attribute__((aligned(16))) uint8_t s_tr[MW * kTrBytes];
     /* the block's class: the last whose first block is at or below this one (uniform), copied
      * at constant indices so the argument block is never indexed at run time */
-    Cls cl = h.c[0];
+    /* Extract only the selected class's scalar fields (uniform, constant indices). */
+    const uint8_t* w_ptr = h.c[0].W; const uint8_t* s_ptr = h.c[0].S;
+    const int32_t* ids = h.c[0].ids; uint32_t N = h.c[0].N, row0 = h.c[0].row0;
+    uint32_t blk0 = h.c[0].blk0, bits = h.c[0].bits;
 #pragma unroll
     for (uint32_t i = 1; i < kMaxClass; ++i)
-        if (i < h.n && blockIdx.x >= h.c[i].blk0) cl = h.c[i];
-    const uint32_t bx = blockIdx.x - cl.blk0;
-    switch (cl.bits) {
+        if (i < h.n && blockIdx.x >= h.c[i].blk0) {
+            w_ptr = h.c[i].W; s_ptr = h.c[i].S; ids = h.c[i].ids; N = h.c[i].N;
+            row0 = h.c[i].row0; blk0 = h.c[i].blk0; bits = h.c[i].bits;
+        }
+    const uint32_t bx = blockIdx.x - blk0;
+    switch (bits) {
 #define R4D_VOCAB_CASE(b)                                                                         \
-        case b: vocab_tile<VF<b>, NT, MW, STAGE>(h, cl, bx, XH, XL, XS, out, c_ld, nb, s_bh, s_bl, s_tr); \
+        case b: vocab_tile<VF<b>, NT, MW, STAGE>(w_ptr, s_ptr, ids, N, row0, h.nkb, h.off, h.n_vocab, bx, XH, XL, XS, out, c_ld, nb, s_bh, s_bl, s_tr); \
             break;
         R4D_VOCAB_BITS(R4D_VOCAB_CASE)
 #undef R4D_VOCAB_CASE
@@ -505,8 +528,9 @@ extern "C" int r4d_rad_logits_gemm_vocab(const RadArgs* a, RadStream s) {
         blocks += c.N / (kMW * 16u);
     }
 
-    if (R4D_EMIT(s, vocab_quant_kernel, dim3((uint32_t)M, (uint32_t)nkb), dim3(kWave), 0,
-                 (const uint16_t*)g.x->data, (uint32_t)K, xh, xl, xs, (uint32_t)K) != RAD_OK)
+    if (R4D_EMIT(s, vocab_quant_kernel, dim3((uint32_t)M * (uint32_t)nkb), dim3(kWave), 0,
+                 (const uint16_t*)g.x->data, (uint32_t)K, xh, xl, xs, (uint32_t)K,
+                 (uint32_t)nkb) != RAD_OK)
         return R4D_NO(RAD_E_DEVICE);
     for (long long t0 = 0; t0 < M; t0 += kPassTok) {
         const uint32_t nb = (uint32_t)std::min<long long>(kPassTok, M - t0);

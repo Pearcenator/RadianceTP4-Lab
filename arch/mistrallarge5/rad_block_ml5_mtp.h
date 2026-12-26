@@ -260,16 +260,29 @@ struct Ml5Mtp {
                          { hidden }, { concat.q8, concat.s8 });
             if (!op_prev || !op_embed || !op_hn_q) return RAD_E_INVAL;
         } else {
-            if (g.world == 2 && (E & 7) == 0 && rad_op_declared(b, "ar_rmsnorm") != 0) {
-                op_en_ar = rw(b, RAD_OP(b, "ar_rmsnorm",
-                                        RAD_PARAMS(RAD_RANGE("M", 1, T), RAD_INT("n", E),
-                                                   RAD_F64("eps", g.eps),
-                                                   RAD_INT("world_size", g.world),
-                                                   RAD_STR("dtype", "bf16"), RAD_F64("wadd", 0.0)),
-                                        RAD_WEIGHTS(en)),
+            if ((g.world == 2 || (g.world == 4 && g.wire_exact && E <= 16384)) && (E & 7) == 0 &&
+                rad_op_declared(b, "ar_rmsnorm") != 0) {
+                /* TP4 rides the four-rank wide one-shot ar_rmsnorm row; if it is not
+                 * selectable (e.g. no P2P), fall through to embed_ar + op_en below. */
+                op_en_ar = rw(b, g.world == 4
+                                  ? RAD_OP_OPT(b, "ar_rmsnorm",
+                                               RAD_PARAMS(RAD_RANGE("M", 1, T), RAD_INT("n", E),
+                                                          RAD_F64("eps", g.eps),
+                                                          RAD_INT("world_size", g.world),
+                                                          RAD_STR("dtype", "bf16"),
+                                                          RAD_F64("wadd", 0.0)),
+                                               RAD_WEIGHTS(en))
+                                  : RAD_OP(b, "ar_rmsnorm",
+                                           RAD_PARAMS(RAD_RANGE("M", 1, T), RAD_INT("n", E),
+                                                      RAD_F64("eps", g.eps),
+                                                      RAD_INT("world_size", g.world),
+                                                      RAD_STR("dtype", "bf16"),
+                                                      RAD_F64("wadd", 0.0)),
+                                           RAD_WEIGHTS(en)),
                               { embedding }, { embedding, concat.x });
-                if (!op_en_ar) return RAD_E_INVAL;
-            } else {
+                if (!op_en_ar && g.world == 2) return RAD_E_INVAL;
+            }
+            if (!op_en_ar) {
                 if (g.world > 1 && !decl_embed_ar()) return RAD_E_INVAL;
                 op_en = rmsnorm(b, en, embedding, concat.x);
                 if (!op_en) return RAD_E_INVAL;

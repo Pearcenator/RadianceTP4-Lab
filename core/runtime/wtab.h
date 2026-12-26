@@ -18,7 +18,13 @@ namespace rad {
  * the AQL backend's 768 bytes), and within the kernel's one 64-thread workgroup. A staged prefill
  * chunk patches every routed GEMM's tables, four to eight tables an op (Ctx::wtab_flush gathers
  * them): at 24 writes a Flash-Next chunk at two ranks took two dispatches a GEMM where 40 take
- * one. */
+ * one.
+ *
+ * 40 is an ABI ceiling, not a tuning knob: the patch travels by value as the kernel's argument
+ * block (8 + 16*n bytes: 648 at 40, inside the backend's 768-byte argument slot, and the kernel
+ * is one 64-thread workgroup). Raising it to 128 would need a 2056-byte argument block and a
+ * 128-thread kernel, so batches past 40 are split and chained instead (Mover::dma_batch, via
+ * rad_xp_after behind the arming patch), never widened. */
 constexpr int kWtabPatch = 40;
 
 struct WtabPatch {
@@ -27,6 +33,7 @@ struct WtabPatch {
     void**   dst[kWtabPatch] = {};
     void*    val[kWtabPatch] = {};
 };
+static_assert(sizeof(WtabPatch) <= 768, "wtab patch argument block exceeds the 768-byte slot");
 
 /* Enqueue `p` on `s`. Under the host backend, whose device memory is host memory, the writes
  * happen here once `s` has run everything issued before them. */

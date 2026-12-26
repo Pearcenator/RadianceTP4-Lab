@@ -2731,6 +2731,34 @@ std::vector<std::vector<std::string>> proposals(const std::string& log, size_t n
     return out;
 }
 
+/* The block drafter's prelude ordering under the nonblocking defaults: the strict sync-law
+ * escape hatch (RADIANCE_DS41_DEPTH_NOSYNC=0) and the default (unset) must both draft and
+ * produce identical greedy tokens. Runs the DFlash2 block drafter on the tiny 31B with the
+ * same startup flags as the prefix-hit test below. */
+TEST(a_block_drafter_depth_nosync_default_matches_the_sync_law_escape_hatch) {
+    REQUIRE(world().ok);
+    const std::vector<int32_t> prompt = prompt_ids(71, 200);
+    json strict, nosync;
+    {
+        Server s;
+        REQUIRE(s.start(world().g31_df2, { "--num-speculative-tokens", "7",
+                                           "--max-num-seqs", "4", "-v" },
+                        { "RADIANCE_DS41_DEPTH_NOSYNC=0" }));
+        strict = post(s.port, "/completion", completion(prompt, 24));
+        CHECK_EQ(s.stop(), 0);
+        CHECK(!proposals(s.output(), 1).empty());
+    }
+    {
+        Server s;
+        REQUIRE(s.start(world().g31_df2, { "--num-speculative-tokens", "7",
+                                           "--max-num-seqs", "4", "-v" }));
+        nosync = post(s.port, "/completion", completion(prompt, 24));
+        CHECK_EQ(s.stop(), 0);
+        CHECK(!proposals(s.output(), 1).empty());
+    }
+    CHECK(tokens_of(strict) == tokens_of(nosync));
+}
+
 /* A block drafter after a prefix hit, on the tiny 31B with its DFlash2 drafter: a follow-up turn
  * and a repeat of a prompt each resume from the window snapshot taken at the earlier prompt's tail,
  * and add fewer tokens than the drafter's 64-token window. The drafter's window rides in that

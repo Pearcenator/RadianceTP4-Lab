@@ -736,6 +736,20 @@ __global__ __launch_bounds__(512) void r4dchain_rmsnorm_quant_direct(R4D_RQD_PAR
     rmsnorm_quant_direct_body<WF32, RES, SUB>(R4D_RQD_ARGS);
     r4d_chain_done();
 }
+/* Wide rows (4096 < n <= 8192, e.g. n=6656): one block still owns one row with
+ * n/256 waves (<= 32, <= 1024 threads). The body folds the sum of squares over
+ * kR4dSumLanes' 256-lane partition exactly as at <= 4096 (only the first 8 waves
+ * fold d_ss; the rest emit from registers), so bits are unchanged. */
+template <bool WF32, bool RES, uint32_t SUB>
+__global__ __launch_bounds__(1024) void rmsnorm_quant_direct_wide_kernel(R4D_RQD_PARAMS) {
+    rmsnorm_quant_direct_body<WF32, RES, SUB>(R4D_RQD_ARGS);
+}
+template <bool WF32, bool RES, uint32_t SUB>
+__global__ __launch_bounds__(1024) void r4dchain_rmsnorm_quant_direct_wide(R4D_RQD_PARAMS) {
+    r4d_chain_wait_vec();
+    rmsnorm_quant_direct_body<WF32, RES, SUB>(R4D_RQD_ARGS);
+    r4d_chain_done();
+}
 #undef R4D_RQD_ARGS
 #undef R4D_RQD_PARAMS
 
@@ -1402,6 +1416,7 @@ __device__ __forceinline__ void fq_archk_publish_nw(
             arq_store_rel(&peer_flags[b], seq);
         }
     }
+    r4d_chain_flush_scalar();  // post-fence K$ invalidate: scalar Kargs re-reads below must not serve stale K$ entries
 }
 
 template <uint32_t THR>
@@ -1432,6 +1447,7 @@ __device__ __forceinline__ void fq_archk_publish(
             arq_store_rel(&peer_flags[b], seq);
         }
     }
+    r4d_chain_flush_scalar();  // post-fence K$ invalidate: scalar Kargs re-reads below must not serve stale K$ entries
 }
 
 // Push-check verification loop using DPP wave reduction and LDS-only barriers on the common first
@@ -1463,7 +1479,7 @@ __device__ __forceinline__ void fq_archk_wait_nw(
             s_ok = ok ? 1u : 0u;
         }
         r4d_lds_barrier();
-        if (s_ok) return;
+        if (s_ok) { r4d_chain_flush_scalar(); return; }  // post-acquire K$ invalidate before scalar Kargs re-reads
         r4d_lds_barrier();
         __builtin_amdgcn_fence(__ATOMIC_ACQUIRE, "");
         __builtin_amdgcn_s_sleep(2);
@@ -1499,7 +1515,7 @@ __device__ __forceinline__ void fq_archk_wait(
             s_ok = ok ? 1u : 0u;
         }
         r4d_lds_barrier();
-        if (s_ok) return;
+        if (s_ok) { r4d_chain_flush_scalar(); return; }  // post-acquire K$ invalidate before scalar Kargs re-reads
         r4d_lds_barrier();
         __builtin_amdgcn_fence(__ATOMIC_ACQUIRE, "");
         __builtin_amdgcn_s_sleep(2);
@@ -3120,6 +3136,10 @@ static_assert(sizeof(FqGatherArKargs) <= RAD_CHAIN_KARG_OFF,
 typedef const __attribute__((address_space(4))) FqGatherArKargs FqGatherArKargsKarg;
 using FqGatherKarg = FqGatherArKargsKarg*;
 __device__ __forceinline__ FqGatherKarg fq_gather_karg() {
+    // Kernarg fields are re-read through the returned pointer after peer handshakes
+    // (global_inv) whose fences do not invalidate the scalar data cache: flush K$
+    // first so no re-read serves a stale entry (chain_scalar_audit).
+    r4d_chain_flush_scalar();
     FqGatherKarg p = (FqGatherKarg)__builtin_amdgcn_kernarg_segment_ptr();
 #if defined(__HIP_DEVICE_COMPILE__)
     asm volatile("" : "+s"(p));
@@ -4523,6 +4543,7 @@ __global__ __launch_bounds__(THR) void ar_rmsnorm_had_quant_i8g_wide_kernel(
         }
         r4d_ar_handshake_lds<WS>(peers, Kw->my_flags, b, Kw->rank, 2u * s_seq, Kw->drain, Kw->acq,
                                  Kw->pub);
+                                 r4d_chain_flush_scalar();  // post-peer-acquire K$ invalidate: scalar Kargs re-reads below must not serve stale K$ entries
         r4d_ar_link_landed(Kw->gate, (tid == 0u) ? s_gate_word : 0LL, Kw->gate_ctr,
                            (unsigned int)nb, tid);
     }
@@ -4747,6 +4768,7 @@ __global__ __launch_bounds__(THR) void ar_rmsnorm_post_had_quant_i8g_wide_kernel
     }
 
     r4d_ar_handshake_lds<WS>(peers, my_flags, b, rank, 2u * sq, drain, acq, pub);
+    r4d_chain_flush_scalar();  // post-peer-acquire K$ invalidate: scalar Kargs re-reads below must not serve stale K$ entries
     r4d_ar_link_landed(gate, gate_word, gate_ctr, (unsigned int)nb, tid);
 
     const int4* src4[WS];
@@ -4818,6 +4840,7 @@ __device__ __forceinline__ void ar_rmsnorm_post_had_quant_i8g_tail_body(
             for (int k = w0 + tid; k < lim; k += nt) dst[k] = src[k];
         }
         r4d_ar_handshake_lds<WS>(peers, my_flags, b, rank, 2u * sq - 1u, drain, acq, pub);
+        r4d_chain_flush_scalar();  // post-peer-acquire K$ invalidate: scalar Kargs re-reads below must not serve stale K$ entries
         const int4* src[WS];
 #pragma unroll
         for (int r = 0; r < WS; ++r)
@@ -4832,6 +4855,7 @@ __device__ __forceinline__ void ar_rmsnorm_post_had_quant_i8g_tail_body(
             for (int p = 0; p < NPEERS; ++p) pa[p][sh_max + k] = o;
         }
         r4d_ar_handshake_lds<WS>(peers, my_flags, b, rank, 2u * sq, drain, acq, pub);
+        r4d_chain_flush_scalar();  // post-peer-acquire K$ invalidate: scalar Kargs re-reads below must not serve stale K$ entries
         r4d_ar_link_landed(gate, gate_word, gate_ctr, (unsigned int)nbt, (unsigned int)tid);
         for (int p = 0; p < NPEERS; ++p) {
             const int owner = peers.rank[p];
@@ -4852,11 +4876,11 @@ __device__ __forceinline__ void ar_rmsnorm_post_had_quant_i8g_tail_body(
 
     const int row = b - nbt;
     if (tid == 0) {
-        unsigned long long z = 0;
+        unsigned long long z = 0, t0 = 0;
         while (__hip_atomic_load(&tail[0], __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_AGENT) <
                (unsigned int)nbt) {
             __builtin_amdgcn_s_sleep(1);
-            if (++z > R4D_AR_SPIN_MAX) __builtin_trap();
+            if (r4d_ar_spin_tick(z, t0)) __builtin_trap();
         }
     }
     __syncthreads();
@@ -4948,6 +4972,7 @@ __device__ __forceinline__ void ar_rmsnorm_post_had_quant_i8g_sp_body(
         for (int k = (int)tid; k < n16; k += (int)THR) dst[k] = src[k];
     }
     r4d_ar_handshake_lds<WS>(peers, my_flags, b, rank, 2u * sq - 1u, drain, acq, pub);
+    r4d_chain_flush_scalar();  // post-peer-acquire K$ invalidate: scalar Kargs re-reads below must not serve stale K$ entries
 
     if (b < R4D_PHSP_NR(rank)) {
         const int row = R4D_PHSP_R0(rank) + b;
@@ -4993,6 +5018,7 @@ __device__ __forceinline__ void ar_rmsnorm_post_had_quant_i8g_sp_body(
     }
 
     r4d_ar_handshake_lds<WS>(peers, my_flags, b, rank, 2u * sq, drain, acq, pub);
+    r4d_chain_flush_scalar();  // post-peer-acquire K$ invalidate: scalar Kargs re-reads below must not serve stale K$ entries
     r4d_ar_link_landed(gate, gate_word, gate_ctr, (unsigned int)gridDim.x, tid);
 
     for (int p = 0; p < NPEERS; ++p) {
@@ -5080,7 +5106,7 @@ static int rmsnorm_quant_launch(long x, long res, long w, long y, long q, long s
     if (!s_ld) s_ld = nkb;
 
     const bool ch = chain && hi8 && M <= 64;
-    const bool direct_ok = hi8 && (n >= 256) && (n <= 4096) && ((n % 256) == 0) &&
+    const bool direct_ok = hi8 && (n >= 256) && (n <= 8192) && ((n % 256) == 0) &&
         (((uintptr_t)x & 15u) == 0u) && ((x_ld & 7) == 0) &&
         (!res || ((((uintptr_t)res & 15u) == 0u) && ((r_ld & 7) == 0)));
     if (direct_ok) {
@@ -5095,7 +5121,9 @@ static int rmsnorm_quant_launch(long x, long res, long w, long y, long q, long s
                    wadd, (uint32_t)x_ld, (uint32_t)r_ld, (uint32_t)y_ld, (uint32_t)q_ld,        \
                    (uint32_t)s_ld)
 #define R4D_RQD_C(wf, rs, SUB)                                                                  \
-    do { if (ch) R4D_RQD_K((r4dchain_rmsnorm_quant_direct<wf, rs, SUB>));                       \
+    do { if (n > 4096) { if (ch) R4D_RQD_K((r4dchain_rmsnorm_quant_direct_wide<wf, rs, SUB>));   \
+         else R4D_RQD_K((rmsnorm_quant_direct_wide_kernel<wf, rs, SUB>)); }                      \
+         else if (ch) R4D_RQD_K((r4dchain_rmsnorm_quant_direct<wf, rs, SUB>));                   \
          else R4D_RQD_K((rmsnorm_quant_direct_kernel<wf, rs, SUB>)); } while (0)
 #define R4D_RQD(wf, rs)                                                                         \
     do { if (wide) R4D_RQD_C(wf, rs, 2u); else R4D_RQD_C(wf, rs, 1u); } while (0)
@@ -5979,6 +6007,222 @@ extern "C" int r4d_ar_rmsnorm_had_quant_i8g_4rank(
     return hipGetLastError() == hipSuccess ? 0 : -4;
 }
 
+// Four-rank exact one-shot all-reduce + optional residual add + RMS norm into a bf16 output, no
+// quantiser (ar_rmsnorm at world_size 4, the TP4 MTP head's form). Same wide transport, ascending-
+// rank fp32 fold and bf16 rounding as ar_rmsnorm_had_quant_i8g_wide_kernel, and the same
+// residual-add-into-`res` + norm-from-the-stored-row epilogue as the two-rank ar_rmsnorm_bf16:
+// the folded bf16 sum lands in `x` and in LDS, the residual add rounds and stores into `res`, and
+// norm_quant_row<..., QZ=false> reads the stored row -- byte-identical to exact all_reduce + add +
+// rmsnorm. LDS is one bf16 row (n <= 16384), so the row stays on chip.
+template <bool WF32, bool RES, uint32_t THR, int WS, class CH = R4dUnchained>
+__global__ __launch_bounds__(THR) void ar_rmsnorm_bf16_wide_kernel(FqArWideKargs<WS> K_arg) {
+    (void)K_arg;
+    constexpr int NPEERS = WS - 1;
+    if (CH::on) r4d_chain_flush_scalar();
+    {
+        const auto Kw0 = fq_ar_wide_karg<WS>();
+        R4DArWidePeers<int4, NPEERS> wake_peers;
+#pragma unroll
+        for (int p = 0; p < NPEERS; ++p) {
+            wake_peers.scratch[p] = Kw0->peers.scratch[p];
+            wake_peers.flags[p]   = Kw0->peers.flags[p];
+            wake_peers.rank[p]    = Kw0->peers.rank[p];
+        }
+        r4d_ar_wide_link_wake<WS>(wake_peers);
+    }
+    if (CH::on) r4d_chain_wait();
+    extern __shared__ uint16_t rowbuf[];
+    __shared__ alignas(16) float lds[THR / kWave];
+    __shared__ unsigned int s_seq, s_slot;
+    __shared__ long long s_gate_word;
+    const int b = (int)blockIdx.x, nb = (int)gridDim.x;
+    const uint32_t tid = threadIdx.x;
+
+    using KargPtr = typename FqArWideKargTraits<WS>::Ptr;
+    int r0, r1;
+    {
+        const KargPtr K0 = fq_ar_wide_karg<WS>();
+        const long long gw = r4d_ar_link_word(K0->gate, tid);
+        if (tid == 0u) s_gate_word = gw;
+        r0 = (int)(((long)b * K0->M) / nb);
+        r1 = (int)(((long)(b + 1) * K0->M) / nb);
+        r4d_ar_seq_take(K0->seq_ctrs, R4D_AR_WIDE_MAX_BLOCKS, s_seq, s_slot);
+    }
+
+    {
+        const KargPtr Kp = fq_ar_wide_karg<WS>();
+        const int parity = (int)s_slot;
+        const int rank = Kp->rank;
+        const int slot_stride16 = Kp->slot_stride16;
+        int4* ps[NPEERS];
+#pragma unroll
+        for (int p = 0; p < NPEERS; ++p)
+            ps[p] = Kp->peers.scratch[p] + ((size_t)parity * WS + rank) * (size_t)slot_stride16;
+        const int wpr = (int)(Kp->n >> 3);
+        const int4* const in4 = (const int4*)Kp->x;
+        for (int k = r0 * wpr + (int)tid; k < r1 * wpr; k += (int)THR) {
+            const int4 v = in4[k];
+#pragma unroll
+            for (int p = 0; p < NPEERS; ++p) ps[p][k] = v;
+        }
+    }
+
+    {
+        const KargPtr Kw = fq_ar_wide_karg<WS>();
+        R4DArWidePeers<int4, NPEERS> peers;
+#pragma unroll
+        for (int p = 0; p < NPEERS; ++p) {
+            peers.scratch[p] = Kw->peers.scratch[p];
+            peers.flags[p]   = Kw->peers.flags[p];
+            peers.rank[p]    = Kw->peers.rank[p];
+        }
+        r4d_ar_handshake_lds<WS>(peers, Kw->my_flags, b, Kw->rank, 2u * s_seq, Kw->drain, Kw->acq,
+                                 Kw->pub);
+        r4d_chain_flush_scalar();  // post-peer-acquire K$ invalidate: scalar Kargs re-reads below must not serve stale K$ entries
+        r4d_ar_link_landed(Kw->gate, (tid == 0u) ? s_gate_word : 0LL, Kw->gate_ctr,
+                           (unsigned int)nb, tid);
+    }
+
+    {
+        const KargPtr Kr = fq_ar_wide_karg<WS>();
+        const int parity = (int)s_slot;
+        const int rank = Kr->rank;
+        const int slot_stride16 = Kr->slot_stride16;
+        uint16_t* const x = Kr->x;
+        uint16_t* const res = Kr->res;
+        const void* const w = Kr->w;
+        uint16_t* const y = Kr->y;
+        const uint32_t n = Kr->n, nkb = Kr->nkb;
+        const float eps = Kr->eps, wadd = Kr->wadd;
+        const uint32_t r_ld = Kr->r_ld, y_ld = Kr->y_ld;
+        const int wpr = (int)(n >> 3);
+
+        const int4* src4[WS];
+#pragma unroll
+        for (int r = 0; r < WS; ++r)
+            src4[r] = r == rank ? (const int4*)x
+                                : Kr->my_base + ((size_t)parity * WS + r) * (size_t)slot_stride16;
+
+        for (int row = r0; row < r1; ++row) {
+            uint16_t* __restrict__ xr = x + (size_t)row * n;
+            uint16_t* __restrict__ rr = RES ? res + (size_t)row * r_ld : nullptr;
+            for (int k = (int)tid; k < wpr; k += (int)THR) {
+                const int4 folded = fq_fold_word8<WS>(src4, (size_t)row * wpr + k);
+                ((int4*)xr)[k] = folded;
+                ((int4*)rowbuf)[k] = folded;
+            }
+            __syncthreads();
+            if constexpr (RES) {
+                for (uint32_t i = tid; i < n; i += THR) {
+                    const uint16_t h = f2bf(bf2f(rr[i]) + bf2f(rowbuf[i]));
+                    rr[i] = h;
+                    rowbuf[i] = h;
+                }
+                __syncthreads();
+            }
+            const float ss = lanes_sumsq(rowbuf, n);
+            const float rs = rsqrtf(block_sum<THR / kWave>(ss, lds) / (float)n + eps);
+            norm_quant_row<WF32, THR, false, 1, false>(
+                rowbuf, w, y + (size_t)row * y_ld, nullptr, nullptr, 0, n, nkb, rs, wadd);
+            if (row + 1 < r1) __syncthreads();
+        }
+    }
+    if (CH::on) r4d_chain_done();
+}
+
+extern "C" int r4d_ar_rmsnorm_4rank(
+    long peer_scratch0, long peer_scratch1, long peer_scratch2,
+    long peer_flags0, long peer_flags1, long peer_flags2,
+    long my_scratch, long my_flags, long seq_ctrs, long slot_stride16,
+    long x, long res, long w, long y,
+    int M, int n, float eps, float wadd, int w_f32,
+    int r_ld, int y_ld,
+    int rank, long stream, int nblocks, int drain, int acq, int pub,
+    long gate, long gate_ctr, int chain) {
+    constexpr int WS = 4, NPEERS = WS - 1;
+    const long ps[NPEERS] = { peer_scratch0, peer_scratch1, peer_scratch2 };
+    const long pf[NPEERS] = { peer_flags0, peer_flags1, peer_flags2 };
+    if (!x || !w || !y) return -1;
+    if (!my_scratch || !my_flags || !seq_ctrs) return -1;
+    if (gate && !gate_ctr) return -1;
+    if (rank < 0 || rank >= WS) return -1;
+    if (M <= 0 || n <= 0) return -2;
+    if (n % 8) return -3;
+    if ((size_t)n * sizeof(uint16_t) > 32 * 1024) return -6;  /* one LDS row, <= 32 KiB */
+    if ((long)M * n / 8 > slot_stride16) return -7;
+    if (!r_ld) r_ld = n;
+    if (!y_ld) y_ld = n;
+    const int nkb = (n + 127) / 128;
+
+    R4DArWidePeers<int4, NPEERS> peers{};
+    if (!r4d_ar_fill_peers_staggered<WS>(ps, pf, rank, peers)) return -1;
+    int nb = nblocks < 1 ? 1 : nblocks;
+    if (nb > M) nb = M;
+    if (nb > R4D_AR_WIDE_MAX_BLOCKS) nb = R4D_AR_WIDE_MAX_BLOCKS;
+    try {
+        const long slot_bytes = 2L * WS * slot_stride16 * 16;
+        const long flag_bytes = (long)nb * WS * (long)sizeof(unsigned int);
+        const long wake_bytes =
+            ((long)(WS + 2) * R4D_AR_WIDE_MAX_BLOCKS + 1) * (long)sizeof(unsigned int);
+        r4d_ar_check_extent(my_scratch, slot_bytes, "ar_rmsnorm_4rank", "my_scratch");
+        r4d_ar_check_extent(my_flags, flag_bytes, "ar_rmsnorm_4rank", "my_flags");
+        r4d_ar_check_extent(seq_ctrs, 2L * R4D_AR_WIDE_MAX_BLOCKS * (long)sizeof(unsigned int),
+                            "ar_rmsnorm_4rank", "seq_ctrs");
+        for (int i = 0; i < NPEERS; ++i) {
+            r4d_ar_check_extent(ps[i], slot_bytes, "ar_rmsnorm_4rank", "peer scratch");
+            r4d_ar_check_extent(pf[i], flag_bytes, "ar_rmsnorm_4rank", "peer flags");
+            r4d_ar_check_extent(pf[i], wake_bytes, "ar_rmsnorm_4rank", "peer flags (wake word)");
+        }
+    } catch (...) {
+        return -8;
+    }
+
+    FqArWideKargs<WS> K;
+    std::memset(&K, 0, sizeof(K));
+    K.peers         = peers;
+    K.x             = (uint16_t*)x;
+    K.res           = (uint16_t*)res;
+    K.w             = (const void*)w;
+    K.y             = (uint16_t*)y;
+    K.my_base       = (const int4*)my_scratch;
+    K.my_flags      = (unsigned int*)my_flags;
+    K.seq_ctrs      = (unsigned int*)seq_ctrs;
+    K.gate          = (long long*)gate;
+    K.gate_ctr      = (unsigned int*)gate_ctr;
+    K.M             = M;
+    K.n             = (uint32_t)n;
+    K.nkb           = (uint32_t)nkb;
+    K.eps           = eps;
+    K.wadd          = wadd;
+    K.r_ld          = (uint32_t)r_ld;
+    K.y_ld          = (uint32_t)y_ld;
+    K.slot_stride16 = (int)slot_stride16;
+    K.rank          = rank;
+    K.drain         = drain;
+    K.acq           = acq;
+    K.pub           = pub;
+
+    const int thr = (n <= 2048) ? 256 : r4d_act_threads(M, n);
+    if (thr != 256 && thr != 512 && thr != 1024) return -6;
+    const size_t lds_bytes = (size_t)n * sizeof(uint16_t);
+#define R4D_AR4_L(WF, RS, T, CH)                                                                   \
+    R4D_EMIT((hipStream_t)stream, (ar_rmsnorm_bf16_wide_kernel<WF, RS, T, WS, CH>),                \
+             dim3((uint32_t)nb), dim3(T), lds_bytes, K)
+#define R4D_AR4_C(WF, RS, T)                                                                       \
+    do { if (chain) R4D_AR4_L(WF, RS, T, r4dchain);                                                \
+         else       R4D_AR4_L(WF, RS, T, R4dUnchained); } while (0)
+#define R4D_AR4_T(WF, RS)                                                                          \
+    do { if (thr == 256)      R4D_AR4_C(WF, RS, 256);                                              \
+         else if (thr == 512) R4D_AR4_C(WF, RS, 512);                                             \
+         else                 R4D_AR4_C(WF, RS, 1024); } while (0)
+    if (w_f32) { if (res) R4D_AR4_T(true, true);  else R4D_AR4_T(true, false); }
+    else       { if (res) R4D_AR4_T(false, true); else R4D_AR4_T(false, false); }
+#undef R4D_AR4_T
+#undef R4D_AR4_C
+#undef R4D_AR4_L
+    return hipGetLastError() == hipSuccess ? 0 : -4;
+}
+
 extern "C" int r4d_ar_rmsnorm_post_had_quant_i8g_2rank(
     long peer_scratch, long my_scratch, long peer_flags, long my_flags, long seq_ctrs,
     long slot_stride16, long x, long res, long w, long wp, long y, long q, long s,
@@ -6091,7 +6335,9 @@ extern "C" int r4d_ar_rmsnorm_post_had_quant_i8g_4rank(
     // int8 q + f32 scale (+ residual when sp==2). Requires no bf16 output `y`.
     // For M=17..64, use thr=512 so 2 blocks/WGP fit within 40 KiB LDS.
     const int thr_sp = (M >= 17 && M <= 64 && thr == 1024) ? 512 : thr;
-    if (sp > 0 && !y && (thr_sp == 512 || thr_sp == 1024) && q_ld % 16 == 0 &&
+    /* THR=256 covers prefill windows of 256 rows (r4d_act_threads(256, n)); the
+     * split body is width-generic (lds[THR/kWave]) and kR4dSumLanes is untouched. */
+    if (sp > 0 && !y && (thr_sp == 256 || thr_sp == 512 || thr_sp == 1024) && q_ld % 16 == 0 &&
         (sp != 2 || r_ld % 8 == 0)) {
         const int nbs = (M + WS - 1) / WS;
         const int n16 = n / 8, c16 = n / 16, sc16 = (nkb * 4 + 15) / 16;
@@ -6118,7 +6364,9 @@ extern "C" int r4d_ar_rmsnorm_post_had_quant_i8g_4rank(
                                (int)slot_stride16, rank, drain, acq, pub, (long long*)gate,        \
                                (unsigned int*)gate_ctr)
 #define R4D_ARPHSP_S(WF, SUB)                                                                      \
-            do { if (thr_sp == 1024) R4D_ARPHSP_L(WF, 1024, SUB); else R4D_ARPHSP_L(WF, 512, SUB); } while (0)
+            do { if (thr_sp == 1024) R4D_ARPHSP_L(WF, 1024, SUB);                                   \
+                 else if (thr_sp == 512) R4D_ARPHSP_L(WF, 512, SUB);                                \
+                 else R4D_ARPHSP_L(WF, 256, SUB); } while (0)
 #define R4D_ARPHSP_W(WF) do { if (wide) R4D_ARPHSP_S(WF, 2u); else R4D_ARPHSP_S(WF, 1u); } while (0)
             if (w_f32) R4D_ARPHSP_W(true);
             else       R4D_ARPHSP_W(false);

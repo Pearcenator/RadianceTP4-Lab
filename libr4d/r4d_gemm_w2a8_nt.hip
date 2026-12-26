@@ -84,6 +84,36 @@ __device__ __forceinline__ v8i w2_mmai(v2i a, v2i b, v8i c) {
     const unsigned* __restrict__ Wq, const unsigned* __restrict__ Ws,                           \
     const float* __restrict__ Asum, __hip_bfloat16* __restrict__ C, int M, int K, int N,        \
     int WV, int SK
+// One (row, column-tile, group) fold: integer group accumulation, then the two-FMA
+// scale/zp correction into acc. Identical arithmetic/order to the original inline form.
+template <bool NT>
+__device__ __forceinline__ void w2a8_fold_group(r4d_w2_ga2 pa, r4d_w2_gw4 pw, r4d_w2_gu1 ps,
+                                                int g, const float asum[8], v8f& acc) {
+  const unsigned sz = ps[(size_t)g * 16];
+  const float sc = __half2float(__ushort_as_half((unsigned short)(sz & 0xFFFFu)));
+  const float nz = __half2float(__ushort_as_half((unsigned short)(sz >> 16)));
+  const float scz = -sc * (64.f * (-nz - 1024.f));
+  const size_t o = (size_t)g * WAVE32;
+  const uint4v wv = NT ? __builtin_nontemporal_load(&pw[o]) : pw[o];
+  v8i g_acc;
+#pragma unroll
+  for (int d = 0; d < 4; d++) {
+    v2i bf[2];
+    w2_dequant(wv[d], bf[0], bf[1]);
+#pragma unroll
+    for (int h = 0; h < 2; h++) {
+      const int u = 2 * d + h;
+      const v2i afrag = w2_fragA(pa, u);
+      g_acc = (u == 0) ? w2_mmai(afrag, bf[h], (v8i)(0)) : w2_mmai(afrag, bf[h], g_acc);
+    }
+  }
+#pragma unroll
+  for (int e = 0; e < 8; e++) {
+    float a = fmaf((float)g_acc[e], sc, acc[e]);
+    acc[e] = fmaf(asum[e], scz, a);
+  }
+}
+
 template <int MT, int NPW, bool NT>
 __device__ __forceinline__ void r4d_gemm_w2a8_nt_body(R4D_GEMM_W2A8_NT_PARAMS) {
   extern __shared__ float redw2[];
@@ -100,141 +130,119 @@ __device__ __forceinline__ void r4d_gemm_w2a8_nt_body(R4D_GEMM_W2A8_NT_PARAMS) {
   const int kbase = ksplit * Ks;
   const int Mpad = ((M + 15) / 16) * 16;
 
-  v8f acc[NPW][MT];
-#pragma unroll
-  for (int j = 0; j < NPW; j++)
-#pragma unroll
-    for (int i = 0; i < MT; i++) acc[j][i] = (v8f)(0.f);
-
-  if (n0 < N) {
-    r4d_w2_ga2 pa[MT];
-#pragma unroll
-    for (int i = 0; i < MT; i++) {
-      int r = (mt0 + i) * 16 + (lane & 15);
-      r = r < M - 1 ? r : M - 1;
-      pa[i] = (r4d_w2_ga2)(const uint2v*)(A + (size_t)r * K + kbase + 8 * (lane >> 4));
-    }
-
-    const int kpb = K / R4D_GEMM_W2A8_KPB;
-    const int nsz = K / R4D_GEMM_W2A8_GROUP;
-    r4d_w2_gw4 pw[NPW];
-    r4d_w2_gu1 ps[NPW];
-    const int ntlast = N / 16 - 1;
+  // NPW-outer for SK==1, i-outer for SK>1: only acc[MT] (SK==1) or one acc (SK>1) is
+  // live, never acc[NPW][MT] (128 VGPRs). W/A re-read per tile/row from L2; pa reset
+  // from pa0 per tile; every fold uses w2a8_fold_group in the original group order.
+  const int kpb = K / R4D_GEMM_W2A8_KPB;
+  const int nsz = K / R4D_GEMM_W2A8_GROUP;
+  const int ntlast = N / 16 - 1;
+  if (SK == 1) {
 #pragma unroll
     for (int j = 0; j < NPW; j++) {
       const int t = (nt0 + j) < ntlast ? (nt0 + j) : ntlast;
-      pw[j] = (r4d_w2_gw4)(const uint4v*)(Wq) +
-              (size_t)(t * kpb + kbase / R4D_GEMM_W2A8_KPB) * WAVE32 + lane;
-      ps[j] = (r4d_w2_gu1)(const unsigned*)(Ws) +
-              (size_t)(t * nsz + kbase / R4D_GEMM_W2A8_GROUP) * 16 + (lane & 15);
-    }
-
-    // No next-group weight prefetch: four more VGPRs per column tile on a kernel at 214 costs a wave
-    // per SIMD, which loses more latency cover than the prefetch gains (likewise in w4a8_nt_m64).
-    for (int g = 0; g < groups; g++) {
-      // Two f32 FMAs, sc*g_acc and (-sc*z64)*asum, rather than fmaf(g_acc - z64*asum, sc, acc),
-      // which compiles to v_mul + v_sub + v_fma_mix per element. This saves an instruction and
-      // pairs as VOPD; the scale is converted to f32 once per group.
-      float sc[NPW], scz[NPW];
+      const r4d_w2_gw4 pw = (r4d_w2_gw4)(const uint4v*)(Wq) +
+                            (size_t)(t * kpb + kbase / R4D_GEMM_W2A8_KPB) * WAVE32 + lane;
+      const r4d_w2_gu1 ps = (r4d_w2_gu1)(const unsigned*)(Ws) +
+                            (size_t)(t * nsz + kbase / R4D_GEMM_W2A8_GROUP) * 16 + (lane & 15);
+      v8f acc[MT];
 #pragma unroll
-      for (int j = 0; j < NPW; j++) {
-        const unsigned sz = ps[j][(size_t)g * 16];
-        sc[j] = __half2float(__ushort_as_half((unsigned short)(sz & 0xFFFFu)));
-        const float nz = __half2float(__ushort_as_half((unsigned short)(sz >> 16)));
-        scz[j] = -sc[j] * (64.f * (-nz - 1024.f));
-      }
-      // Element e of tile i at this lane is output row (mt0+i)*16 + 8*(lane>>4) + e, so a lane's
-      // eight rows are contiguous at a fixed group; hence Asum is [G][Mpad].
-      float asum[MT][8];
-      {
-        const size_t gi = (size_t)(kbase / R4D_GEMM_W2A8_GROUP + g) * Mpad;
+      for (int i = 0; i < MT; i++) acc[i] = (v8f)(0.f);
+      if (n0 < N) {
+        r4d_w2_ga2 pa[MT];
 #pragma unroll
         for (int i = 0; i < MT; i++) {
-          // Clamped: MB may exceed the row tiles, and an unclamped read could fault.
-          int rb = (mt0 + i) * 16 + 8 * (lane >> 4);
-          rb = rb < Mpad - 8 ? rb : Mpad - 8;
-          const v4f* pv = (const v4f*)(Asum + gi + rb);
-          const v4f v0 = pv[0], v1 = pv[1];
-#pragma unroll
-          for (int e = 0; e < 4; e++) {
-            asum[i][e] = v0[e];
-            asum[i][e + 4] = v1[e];
-          }
+          int r = (mt0 + i) * 16 + (lane & 15);
+          r = r < M - 1 ? r : M - 1;
+          pa[i] = (r4d_w2_ga2)(const uint2v*)(A + (size_t)r * K + kbase + 8 * (lane >> 4));
         }
-      }
-
-      uint4v wv[NPW];
+        for (int g = 0; g < groups; g++) {
+          // Element e of tile i at this lane is output row (mt0+i)*16 + 8*(lane>>4) + e,
+          // so a lane's eight rows are contiguous at a fixed group; Asum is [G][Mpad].
+          float asum[MT][8];
+          {
+            const size_t gi = (size_t)(kbase / R4D_GEMM_W2A8_GROUP + g) * Mpad;
 #pragma unroll
-      for (int j = 0; j < NPW; j++) {
-        const size_t o = (size_t)g * WAVE32;
-        wv[j] = NT ? __builtin_nontemporal_load(&pw[j][o]) : pw[j][o];
-      }
-
-      v8i g_acc[NPW][MT];
+            for (int i = 0; i < MT; i++) {
+              // Clamped: MB may exceed the row tiles, an unclamped read could fault.
+              int rb = (mt0 + i) * 16 + 8 * (lane >> 4);
+              rb = rb < Mpad - 8 ? rb : Mpad - 8;
+              const v4f* pv = (const v4f*)(Asum + gi + rb);
+              const v4f v0 = pv[0], v1 = pv[1];
 #pragma unroll
-      for (int d = 0; d < 4; d++) {
-        v2i bf[NPW][2];
+              for (int e = 0; e < 4; e++) {
+                asum[i][e] = v0[e];
+                asum[i][e + 4] = v1[e];
+              }
+            }
+          }
 #pragma unroll
-        for (int j = 0; j < NPW; j++) w2_dequant(wv[j][d], bf[j][0], bf[j][1]);
+          for (int i = 0; i < MT; i++) w2a8_fold_group<NT>(pa[i], pw, ps, g, asum[i], acc[i]);
 #pragma unroll
-        for (int h = 0; h < 2; h++) {
-          const int u = 2 * d + h;
-          v2i afrag[MT];
-#pragma unroll
-          for (int i = 0; i < MT; i++) afrag[i] = w2_fragA(pa[i], u);
-#pragma unroll
-          for (int j = 0; j < NPW; j++)
-#pragma unroll
-            for (int i = 0; i < MT; i++)
-              g_acc[j][i] = (u == 0) ? w2_mmai(afrag[i], bf[j][h], (v8i)(0))
-                                     : w2_mmai(afrag[i], bf[j][h], g_acc[j][i]);
+          for (int i = 0; i < MT; i++) pa[i] += R4D_GEMM_W2A8_GROUP / 8;
         }
       }
 #pragma unroll
-      for (int j = 0; j < NPW; j++)
+      for (int i = 0; i < MT; i++) {
+        const int mbase = (mt0 + i) * 16 + 8 * (lane >> 4);
 #pragma unroll
-        for (int i = 0; i < MT; i++)
-#pragma unroll
-          for (int e = 0; e < 8; e++) {
-            float a = fmaf((float)g_acc[j][i][e], sc[j], acc[j][i][e]);
-            acc[j][i][e] = fmaf(asum[i][e], scz[j], a);
-          }
-#pragma unroll
-      for (int i = 0; i < MT; i++) pa[i] += R4D_GEMM_W2A8_GROUP / 8;
-    }
-  }
-
-  if (SK == 1) {
-#pragma unroll
-    for (int i = 0; i < MT; i++) {
-      const int mbase = (mt0 + i) * 16 + 8 * (lane >> 4);
-#pragma unroll
-      for (int e = 0; e < 8; e++) {
-        const int m = mbase + e;
-        if (m < M) {
-          const float scale = Ascale[m] * 0.015625f;
-#pragma unroll
-          for (int j = 0; j < NPW; j++) {
-            const int n = (nt0 + j) * 16 + (lane & 15);
-            if (n < N) C[(size_t)m * N + n] = (__hip_bfloat16)(acc[j][i][e] * scale);
-          }
+        for (int e = 0; e < 8; e++) {
+          const int m = mbase + e;
+          const int n = (nt0 + j) * 16 + (lane & 15);
+          if (m < M && n < N) C[(size_t)m * N + n] = (__hip_bfloat16)(acc[i][e] * Ascale[m] * 0.015625f);
         }
       }
     }
     return;
   }
-
-  const int nthreads = WV * SK * WAVE32;
+  // SK>1: one row at a time; write all NPW tiles for the row, barrier, reduce the row,
+  // exactly as before (the reduction buffer holds one row's tiles at a time).
 #pragma unroll
   for (int i = 0; i < MT; i++) {
     if (i > 0) lds_barrier();
+    if (n0 < N) {
+      int r = (mt0 + i) * 16 + (lane & 15);
+      r = r < M - 1 ? r : M - 1;
+      const r4d_w2_ga2 pa0 = (r4d_w2_ga2)(const uint2v*)(A + (size_t)r * K + kbase + 8 * (lane >> 4));
 #pragma unroll
-    for (int j = 0; j < NPW; j++) {
-      const int slot = ((col_local * NPW + j) * SK + ksplit) * 256;
+      for (int j = 0; j < NPW; j++) {
+        const int t = (nt0 + j) < ntlast ? (nt0 + j) : ntlast;
+        const r4d_w2_gw4 pw = (r4d_w2_gw4)(const uint4v*)(Wq) +
+                              (size_t)(t * kpb + kbase / R4D_GEMM_W2A8_KPB) * WAVE32 + lane;
+        const r4d_w2_gu1 ps = (r4d_w2_gu1)(const unsigned*)(Ws) +
+                              (size_t)(t * nsz + kbase / R4D_GEMM_W2A8_GROUP) * 16 + (lane & 15);
+        v8f acc = (v8f)(0.f);
+        r4d_w2_ga2 pa = pa0;
+        for (int g = 0; g < groups; g++) {
+          float asum[8];
+          {
+            const size_t gi = (size_t)(kbase / R4D_GEMM_W2A8_GROUP + g) * Mpad;
+            int rb = (mt0 + i) * 16 + 8 * (lane >> 4);
+            rb = rb < Mpad - 8 ? rb : Mpad - 8;
+            const v4f* pv = (const v4f*)(Asum + gi + rb);
+            const v4f v0 = pv[0], v1 = pv[1];
 #pragma unroll
-      for (int e = 0; e < 8; e++) redw2[slot + e * WAVE32 + lane] = acc[j][i][e];
+            for (int e = 0; e < 4; e++) {
+              asum[e] = v0[e];
+              asum[e + 4] = v1[e];
+            }
+          }
+          w2a8_fold_group<NT>(pa, pw, ps, g, asum, acc);
+          pa += R4D_GEMM_W2A8_GROUP / 8;
+        }
+        const int slot = ((col_local * NPW + j) * SK + ksplit) * 256;
+#pragma unroll
+        for (int e = 0; e < 8; e++) redw2[slot + e * WAVE32 + lane] = acc[e];
+      }
+    } else {
+#pragma unroll
+      for (int j = 0; j < NPW; j++) {
+        const int slot = ((col_local * NPW + j) * SK + ksplit) * 256;
+#pragma unroll
+        for (int e = 0; e < 8; e++) redw2[slot + e * WAVE32 + lane] = 0.f;
+      }
     }
     lds_barrier();
+    const int nthreads = WV * SK * WAVE32;
     for (int idx = tid; idx < ncols * 256; idx += nthreads) {
       const int col = idx >> 8, off = idx & 255;
       const int l = off & 31;

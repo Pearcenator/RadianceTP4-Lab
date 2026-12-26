@@ -2347,7 +2347,9 @@ static int moe_gemm_q_classes(const RadParam* p, int n_p, int operand, const cha
     cls(0);
     o.idx_u({ M * k }, M * k).t_idx({ ne + 1 }, M * k + 1, -1, (uint32_t)RAD_OPD_F_IDX_PREFIX);
     for (int q = 1; q < ncls; ++q) cls(q);
-    return o.t(D, { M * k, N }).skip().finish(op, operand, out);
+    o.t(D, { M * k, N }).skip();
+    if (ncls == 2) o.skip().skip();
+    return o.finish(op, operand, out);
 }
 
 SHAPE_FN(moe_gemm_q) {
@@ -2458,7 +2460,7 @@ static int moe_gemm_w4_shape(const RadParam* p, int n_p, int operand, uint32_t a
         .t((uint32_t)RAD_I4, { ne0, N0, K0 }).bf16({ ne0, N0, K0 / 128 }).idx_u({ M * k }, M * k)
         .t_idx({ ne + 1 }, M * k + 1, -1, (uint32_t)RAD_OPD_F_IDX_PREFIX)
         .t((uint32_t)RAD_I4, { ne1, N1, K1 }).bf16({ ne1, N1, K1 / 128 })
-        .bf16({ M * k, N }).skip().finish("moe_gemm_q", operand, out);
+        .bf16({ M * k, N }).skip().skip().skip().finish("moe_gemm_q", operand, out);
 }
 SHAPE_FN(moe_gemm_w4a8) { return moe_gemm_w4_shape(p, n_p, operand, (uint32_t)RAD_I8, out); }
 SHAPE_FN(moe_gemm_w4a4) { return moe_gemm_w4_shape(p, n_p, operand, (uint32_t)RAD_I4, out); }

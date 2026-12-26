@@ -144,6 +144,18 @@ const RecWeight* find_w_local(const RadBuilder& b, const std::string& name) {
     return nullptr;
 }
 
+const RecBuf* find_buf_local(const RadBuilder& b, const std::string& name) {
+    for (const RecBuf& buf : b.bufs)
+        if (buf.name == name) return &buf;
+    return nullptr;
+}
+
+rad_buf buf_handle(const RadBuilder& b, const std::string& name) {
+    for (size_t i = 0; i < b.bufs.size(); ++i)
+        if (b.bufs[i].name == name) return (rad_buf)(i + 1);
+    return 0;
+}
+
 int count_dfly_rmsnorm_with_eps(const RadBuilder& b, double want_eps) {
     int n = 0;
     for (const RecOp& o : b.ops) {
@@ -718,6 +730,146 @@ TEST(hyv4flash_dfly21_numerical_parity_tp1_and_tp4) {
         float eps_diff = 0.0f;
         for (int i = 0; i < E; ++i) eps_diff = std::max(eps_diff, std::fabs(n5[i] - n6[i]));
         CHECK(eps_diff > 1e-4f);
+    }
+}
+
+TEST(hyv4flash_dfly21_q_split_rope_single_launch_and_fallback) {
+    MetaKV mk = hy41_dfly21_meta();
+    auto count_ops = [](const RadBuilder& b, const char* name) {
+        int n = 0;
+        for (const RecOp& o : b.ops)
+            if (o.op == name) ++n;
+        return n;
+    };
+    /* Fused: one q_split_rope per draft layer, no q-side `rope` (the key's stays), and the
+     * step issues the fused op once a layer with `rope_pos` omitted from the attention. */
+    {
+        RadBuilder b;
+        RadBuildCtx ctx = hy4_ctx(0, 1, 7);
+        REQUIRE_EQ(hyv4flash::declare(&b, mk.meta(), &ctx), RAD_OK);
+        const auto& df = hyv4flash::models[0]->df;
+        REQUIRE(df.served);
+        CHECK_EQ(count_ops(b, "q_split_rope"), 2);
+        /* The fused input is a flat rank-2 view; q_nope/q_rope were already rank 2. */
+        const RecBuf* qf = find_buf_local(b, "dfly.q_flat");
+        const RecBuf* q3 = find_buf_local(b, "dfly.q");
+        const RecBuf* qn = find_buf_local(b, "dfly.q_nope");
+        const RecBuf* qr = find_buf_local(b, "dfly.q_rope");
+        REQUIRE(qf && q3 && qn && qr);
+        CHECK_EQ(qf->d.rank, 2u);
+        CHECK_EQ(qf->d.shape[0], df.Md);
+        CHECK_EQ(qf->d.shape[1], 4 * (16 + 16));
+        CHECK_EQ(q3->d.rank, 3u);  /* the fallback's per-head slices keep their view */
+        CHECK_EQ(q3->d.shape[1], 4);
+        CHECK_EQ(q3->d.shape[2], 16 + 16);
+        CHECK_EQ(qn->d.rank, 2u);
+        CHECK_EQ(qn->d.shape[1], 4 * 16);
+        CHECK_EQ(qr->d.rank, 2u);
+        CHECK_EQ(qr->d.shape[1], 4 * 16);
+        const rad_buf qf_h = buf_handle(b, "dfly.q_flat");
+        const rad_buf qn_h = buf_handle(b, "dfly.q_nope");
+        const rad_buf qr_h = buf_handle(b, "dfly.q_rope");
+        for (const auto& d : df.lay) {
+            REQUIRE(d.op_qsplit != 0);
+            CHECK_EQ(d.op_qn, (rad_op)0);
+            CHECK_EQ(d.op_qr, (rad_op)0);
+            CHECK_EQ(d.op_q_rope, (rad_op)0);
+            CHECK_EQ(d.q_b_out, qf_h);
+            const RecOp* o = b.op_of(d.op_qsplit);
+            REQUIRE(o);
+            CHECK_EQ(pint(o, "n_head"), 4);
+            CHECK_EQ(pint(o, "nope_dim"), 16);
+            CHECK_EQ(pint(o, "rotary_dim"), 16);
+            CHECK(std::find(o->reads.begin(), o->reads.end(), qf_h) != o->reads.end());
+        }
+        DraftHarness h(b, sparse_kv_handle(b), 1, 7);
+        hyv4flash::step(&h.ctx, &h.batch);
+        CHECK(h.ctx.step_fail.empty());
+        int n_qsplit = 0, n_attn = 0, n_attn_with_pos = 0;
+        for (const RecIssue& is : h.ctx.issues) {
+            const RecOp* o = b.op_of(is.op);
+            REQUIRE(o);
+            if (o->op == "q_split_rope") {
+                ++n_qsplit;
+                /* Issued as {q_flat, pos, q_nope, q_rope}, all full-width rank-2 views. */
+                REQUIRE(is.opd.size() == 4);
+                CHECK_EQ(is.opd[0].handle, qf_h);
+                CHECK_EQ(is.opd[0].rows, (int64_t)7);
+                CHECK_EQ(is.opd[0].cols, (int64_t)0);
+                CHECK_EQ(is.opd[0].offset, (int64_t)0);
+                CHECK_EQ(is.opd[2].handle, qn_h);
+                CHECK_EQ(is.opd[3].handle, qr_h);
+            }
+            if (o->op == "mla_attn_sel_sink") {
+                ++n_attn;
+                if (is.opd.size() > 7) ++n_attn_with_pos;  /* 7 + optional rope_pos */
+            }
+        }
+        CHECK_EQ(n_qsplit, 2);
+        CHECK_EQ(n_attn, 2);
+        CHECK_EQ(n_attn_with_pos, 0);
+    }
+    /* Fallback: q_split_rope undeclared -> the two copies plus the q-side `rope` declare, and
+     * the attention keeps `rope_pos`. */
+    {
+        RadBuilder b;
+        b.undeclared.insert("q_split_rope");
+        RadBuildCtx ctx = hy4_ctx(0, 1, 7);
+        REQUIRE_EQ(hyv4flash::declare(&b, mk.meta(), &ctx), RAD_OK);
+        const auto& df = hyv4flash::models[0]->df;
+        REQUIRE(df.served);
+        CHECK_EQ(count_ops(b, "q_split_rope"), 0);
+        const RecBuf* q3 = find_buf_local(b, "dfly.q");
+        REQUIRE(q3);
+        CHECK_EQ(q3->d.rank, 3u);
+        const rad_buf q_h = buf_handle(b, "dfly.q");
+        for (const auto& d : df.lay) {
+            CHECK_EQ(d.op_qsplit, (rad_op)0);
+            CHECK_EQ(d.q_b_out, q_h);
+            REQUIRE(d.op_qn != 0 && d.op_qr != 0 && d.op_q_rope != 0);
+        }
+        DraftHarness h(b, sparse_kv_handle(b), 1, 7);
+        hyv4flash::step(&h.ctx, &h.batch);
+        CHECK(h.ctx.step_fail.empty());
+        int n_attn_with_pos = 0;
+        for (const RecIssue& is : h.ctx.issues) {
+            const RecOp* o = b.op_of(is.op);
+            REQUIRE(o);
+            if (o->op == "mla_attn_sel_sink" && is.opd.size() > 7) ++n_attn_with_pos;
+        }
+        CHECK_EQ(n_attn_with_pos, 2);
+    }
+}
+
+/* The four-rank AR+iHC junction's fused bound: kjRows4 = 128, so aggregate M=65..128 (c=8..16
+ * DFly2.1 depth-5 verify) stays on the one-shot ar_rmsnorm_ihc_junction and only M>128 falls
+ * back to add + all_reduce + rmsnorm_ihc_junction in Junction::step. The bound is the declared
+ * M range (the ArInst slot is sized for it), so assert it at both the helper and the declare. */
+TEST(hyv4flash_junction_ar_rows_cap128) {
+    CHECK_EQ(hyv4flash::junction_ar_rows(4, 1), 1);
+    CHECK_EQ(hyv4flash::junction_ar_rows(4, 64), 64);
+    CHECK_EQ(hyv4flash::junction_ar_rows(4, 65), 65);
+    CHECK_EQ(hyv4flash::junction_ar_rows(4, 128), 128);
+    CHECK_EQ(hyv4flash::junction_ar_rows(4, 129), 128);
+    CHECK_EQ(hyv4flash::junction_ar_rows(4, 4096), 128);
+    CHECK_EQ(hyv4flash::junction_ar_rows(1, 128), 0);
+    CHECK_EQ(hyv4flash::junction_ar_rows(2, 128), 0);
+    CHECK_EQ(hyv4flash::junction_ar_rows(3, 128), 0);
+    for (int64_t max_tok : { 64, 65, 128, 129, 256 }) {
+        RadBuilder b;
+        RadBuildCtx ctx = hy4_ctx(1, 4, 7, max_tok);
+        REQUIRE_EQ(hyv4flash::declare(&b, hy41_dfly21_meta().meta(), &ctx), RAD_OK);
+        int n_ar = 0;
+        for (const RecOp& o : b.ops) {
+            if (o.op != "ar_rmsnorm_ihc_junction") continue;
+            ++n_ar;
+            const RecParam* m = param(&o, "M");
+            REQUIRE(m);
+            CHECK_EQ(m->ival, 1);
+            CHECK_EQ(m->ihi, max_tok < 128 ? max_tok : 128);
+            CHECK_EQ(pint(&o, "world_size"), 4);
+        }
+        CHECK(n_ar > 0);
     }
 }
 
