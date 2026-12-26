@@ -2918,6 +2918,69 @@ TEST(ds41_engram_e4m3_e8m0_planes_name_their_plane_dtypes) {
     }
 }
 
+/* Engram's gate writes h0 in place (no e_back cast back to h0): every stream_gate_add backend
+ * computes each row/stream's gate from all of h before writing any of out. The HOST->device
+ * e_copy (gather rows -> m.embd) stays: the gather's rows are host domain, the GEMM's are not. */
+TEST(ds41_engram_gate_writes_h0_in_place_and_keeps_host_to_device_copy) {
+    Ds41Meta dm(2, false, false, 3, /*engram=*/true);
+    RadBuilder b;
+    b.kv_block = 2;
+    ds41_encs(b);
+    const RadBuildCtx build = ds41_ctx(RAD_BF16, 0, 1);
+    int rc = RAD_OK;
+    const std::string err = stderr_of([&] { rc = deepseek41::declare(&b, &dm.meta, &build); });
+    if (rc != RAD_OK) std::fprintf(stderr, "%s", err.c_str());
+    REQUIRE_EQ(rc, RAD_OK);
+    const auto& m = *deepseek41::models[0];
+    int gates = 0, copies = 0;
+    for (const auto& o : b.ops) {
+        if (o.op == "stream_gate_add") {
+            ++gates;
+            CHECK(std::find(o.reads.begin(), o.reads.end(), m.h0) != o.reads.end());
+            CHECK(std::find(o.writes.begin(), o.writes.end(), m.h0) != o.writes.end());
+            CHECK(std::find(o.writes.begin(), o.writes.end(), m.h1) == o.writes.end());
+        }
+        if (o.op == "cast" && o.writes.size() == 1 && o.writes[0] == m.embd) {
+            ++copies;  /* e_copy: HOST rows -> device m.embd */
+            CHECK(o.reads.size() == 1 && o.reads[0] != m.embd);
+        }
+    }
+    CHECK_EQ(gates, 1);
+    CHECK_EQ(copies, 1);
+    /* No cast copies h1 back to h0 anywhere (the old e_back). */
+    for (const auto& o : b.ops)
+        if (o.op == "cast")
+            CHECK(!(o.reads.size() == 1 && o.reads[0] == m.h1 && o.writes.size() == 1 && o.writes[0] == m.h0));
+    /* Steps still validate: the in-place gate issues against the declared op. */
+    StepRun s(0, 1, 64, false, true);
+    REQUIRE_EQ(s.rc, RAD_OK);
+    CHECK(steps_ok(s.steps));
+}
+
+/* dspark-walk declares the LDS-staged walk (form 1); the kernel falls back to form 0 past
+ * rank 256 with identical bits, so declaring 1 unconditionally is safe for every markov rank. */
+TEST(ds41_dspark_walk_declares_form_1) {
+    Ds41Meta dm(2, false, /*dspark=*/true, 3, /*engram=*/false, /*stages=*/1, /*block=*/3);
+    RadBuilder b;
+    b.kv_block = 2;
+    ds41_encs(b);
+    RadBuildCtx build = ds41_ctx(RAD_BF16, 0, 2);
+    build.dspark_walk = true;
+    build.max_spec = 3;
+    int rc = RAD_OK;
+    const std::string err = stderr_of([&] { rc = deepseek41::declare(&b, &dm.meta, &build); });
+    if (rc != RAD_OK) std::fprintf(stderr, "%s", err.c_str());
+    REQUIRE_EQ(rc, RAD_OK);
+    int steps = 0;
+    for (const auto& o : b.ops) {
+        if (o.op != "dspark_walk_step") continue;
+        ++steps;
+        CHECK_EQ(pint(&o, "form"), 1LL);
+        CHECK_EQ(pint(&o, "rank"), 32LL);  /* Ds41Meta's markov_rank */
+    }
+    CHECK_EQ(steps, 4);  /* block + 1 steps on world > 1 */
+}
+
 /* GLP's hc_fold_pre_engram site (core/cvec.cpp, read_glp), on one rank and on each of three. A
  * vector that is loaded but not asked for changes no issued op: every step issues the stock
  * program, op for op. A steered step issues one hc_project_mean after each steered layer's post
