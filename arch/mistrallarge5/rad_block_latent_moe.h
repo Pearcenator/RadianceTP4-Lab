@@ -614,7 +614,13 @@ struct NemoChonkMoe {
         /* Ungated: the first GEMM is local expert_ff wide, not twice it. Skip the bf16 activation
          * plane when relu2_clamped_quant_fp8 is available (the MXFP4 experts read only eff.q/s,
          * so an unused eff.x would otherwise stay pinned across the entire arena lifetime). */
+        /* ML5-06 PR2 fused w1 epilogue (moe_gemm_iqr `relu2` launch arg) writes eff.q/s
+         * directly for decode runs <= 2; `egu` is ALWAYS allocated: runs > 2 and prefill
+         * fall back to the BF16 tile path, which writes `egu`. Never drop it here.
+         * (Wiring relu2/q/s into MoeQ::declare's op[0]/gq_exp lives in rad_block_moe_q.h.) */
+        m->egu = 0;
         m->egu = decl_b(b, nm.f("%s", egu_name), RAD_BF16, { slots, eff_w });
+        if (!m->egu) return RAD_E_INVAL;
         m->eff = ActQ{};
         const bool need_eff_x = c.calib ||
                                 !(s.clamp > 0.0 &&
@@ -626,7 +632,6 @@ struct NemoChonkMoe {
             m->eff.x = decl_b(b, nm.f("%s", eff_name), RAD_BF16, { slots, eff_w });
             if (!m->eff.x) return RAD_E_INVAL;
         }
-        if (!m->egu) return RAD_E_INVAL;
         return decl_exp_act(m->eff, eff_name, eff_w, slots);
     }
 
