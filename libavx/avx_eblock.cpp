@@ -30,6 +30,7 @@ namespace {
 
 using ktq_eblock::Table;
 using ktq_eblock::u16;
+using ktq_eblock::u32;
 using ktq_eblock::u64;
 using ktq_eblock::u8;
 
