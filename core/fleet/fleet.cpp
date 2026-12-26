@@ -292,13 +292,14 @@ constexpr int     kKeepQueues     = 4;
 static_assert(kMaxQueuesAhead == 24, "config.cpp bounds memory.queue-reserve at 24, this ceiling");
 
 /* `more` queues opened on card `c` beside the `idle` it keeps; how many were. A stream takes a
- * kept queue before it opens one, so the kept ones are held while the new ones are opened. */
+ * kept queue before it opens one, so the kept ones are held while the new ones are opened.
+ * Reserve lane 0 (normal) and lane 1 (high) consecutively for alternating pipe placement. */
 int open_queues(int c, int more, int idle) {
     const int was = dev_current();
     if (more <= 0 || rad_dev_set(c) < 0) return 0;
     std::vector<RadStream> st((size_t)(more + idle), nullptr);
     size_t made = 0;
-    while (made < st.size() && rad_stream_create(&st[made], 0) == RAD_OK) ++made;
+    while (made < st.size() && rad_stream_create(&st[made], (made == 1) ? 1 : 0) == RAD_OK) ++made;
     const int opened = std::max((int)made - idle, 0);
     if (made < st.size())
         RAD_WARN("fleet: card %d opened %d of %d queues ahead of its streams (%s)", c, opened, more,

@@ -722,7 +722,7 @@ struct Stream {
     hsa_signal_t    ride{};                   /* rad_ride: the next dispatch's completion signal */
     uint8_t         link_hold = 0;            /* rad_link_hold: 0=none, 1=owns card gate, 2=shared/secondary */
     bool            agent_only = false;       /* rad_xp_stream_create: never a system-scope acquire */
-    bool            high = false;             /* created or last reused at high priority */
+    bool            high = false;             /* hardware priority, fixed at creation */
     bool            profiler = false;         /* HSA CP profiling enabled on `q` */
     std::atomic<int> gates{0};                /* closed gates (rad_stream_gate) on this queue */
     std::atomic<int> fault{0};
@@ -801,11 +801,11 @@ uint32_t                  g_queue_gen[kMaxQueues];
  * another computes on the card, so a model's queues outlive it here and the next engine on that
  * card takes them over. A kept queue holds its context save area on the card, about 41 MiB on an
  * R9700 (24 of them 0.99 GiB, measured). The queues of a card are destroyed at process exit, and
- * where the caller answers for nothing computing on the card (a_stream_trim). One oldest-first
- * pool per card; priority is updated on reuse via hsa_amd_queue_set_priority so a high-priority
- * caller reuses an existing queue instead of opening an extra one and breaking pipe order.
+ * where the caller answers for nothing computing on the card (a_stream_trim). Take the oldest
+ * spare of the requested priority or open a new queue. Changing priority on a used queue can
+ * make MES unmap and remap it, defeating the point of keeping spares.
  *
- * Handed out oldest first. The firmware puts a card's queues on its pipes in the order they were
+ * The fleet reserves normal then high. The firmware puts queues on pipes in the order they were
  * created, alternating; an engine's two compute lanes on one pipe run ~50% slower in decode than on
  * two (2x R9700 under MES, read from the driver's queue table: slow if and only if lane 0 and lane 1
  * shared a pipe, 119 of 119 requests). Bring-up keeps queues in an order where the newest two share
@@ -2537,12 +2537,18 @@ int a_stream_create(RadStream* out, int high_priority) {
         return RAD_E_DEVICE;
     }
     const Dev& d = G().dev[(size_t)ord];
+    const bool want_high = high_priority != 0;
     if (ord < kMaxDevices) {
         Stream* r = nullptr;
         {
             std::lock_guard<std::mutex> lk(g_spare_mu);
             auto& v = g_spare[ord];
-            if (!v.empty()) { r = v.front(); v.erase(v.begin()); }
+            for (auto it = v.begin(); it != v.end(); ++it) {
+                if ((*it)->high != want_high) continue;
+                r = *it;
+                v.erase(it);
+                break;
+            }
         }
         if (r) {
             while (r->drain_refs.load(std::memory_order_acquire) > 0)
@@ -2567,12 +2573,6 @@ int a_stream_create(RadStream* out, int high_priority) {
                 r->pend_has_hdp = false;
                 r->ride.handle = 0;
                 r->link_hold = 0;
-                const bool want_high = high_priority != 0;
-                if (r->high != want_high &&
-                    hsa_amd_queue_set_priority(r->q, want_high ? HSA_AMD_QUEUE_PRIORITY_HIGH
-                                                               : HSA_AMD_QUEUE_PRIORITY_NORMAL) == HSA_STATUS_SUCCESS) {
-                    r->high = want_high;
-                }
                 *reinterpret_cast<volatile uint64_t*>(r->chain_ctr) = 0;
                 *reinterpret_cast<volatile uint32_t*>(r->chain_ctr + 32) = 0;
                 host_writes_out(r);
@@ -2635,7 +2635,7 @@ int a_stream_create(RadStream* out, int high_priority) {
     auto s = std::make_unique<Stream>();
     s->ord = ord;
     s->owner.store(rad::engine_owner(), std::memory_order_relaxed);
-    s->high = high_priority != 0;
+    s->high = false;
     s->agent = d.agent;
     s->id = stream_id;
     if (hsa_queue_create(d.agent, kQueuePackets, HSA_QUEUE_TYPE_SINGLE, on_queue_error, s.get(),
@@ -2655,7 +2655,8 @@ int a_stream_create(RadStream* out, int high_priority) {
         hsa_amd_profiling_set_profiler_enabled(s->q, 1);
         s->profiler = true;
     }
-    if (high_priority) hsa_amd_queue_set_priority(s->q, HSA_AMD_QUEUE_PRIORITY_HIGH);
+    if (want_high && hsa_amd_queue_set_priority(s->q, HSA_AMD_QUEUE_PRIORITY_HIGH) == HSA_STATUS_SUCCESS)
+        s->high = true;
     void* ka = nullptr;
     hsa_amd_memory_pool_t kpool = d.host_kargs ? G().host_fine : d.vram;
     hsa_agent_t kpeer = d.host_kargs ? d.agent : G().cpu;
@@ -5069,6 +5070,8 @@ int a_cards_claim(const int* cards, int n, int on) {
      * kind that is destroyed, a faulted one, is skipped. */
     std::vector<Stream*> queues;
     {
+        /* Pin each live queue before it can move through the spare pool to a new owner. */
+        std::lock_guard<std::mutex> spare_lk(g_spare_mu);
         std::lock_guard<std::mutex> lk(G().streams_mu);
         for (Stream* s : G().streams) {
             if (!card_shared(s) || s->fault.load(std::memory_order_acquire) != 0 ||
@@ -5130,7 +5133,7 @@ void* a_link_gate(RadStream rs) {
     return g ? (void*)(uintptr_t)(g->handle + offsetof(amd_signal_t, value)) : nullptr;
 }
 
-int a_memset_async(void* dst, int value, int64_t bytes, RadStream rs) {
+static int a_memset_async_impl(void* dst, int value, int64_t bytes, RadStream rs, bool allow_chain) {
     Stream* s = ours(rs);
     if (!s) { device_set_error("rad_memset_async: not a stream of this backend"); return RAD_E_INVAL; }
     if (bytes < 0) {
@@ -5148,9 +5151,13 @@ int a_memset_async(void* dst, int value, int64_t bytes, RadStream rs) {
         return RAD_E_UNSUPPORTED;
     }
     set_next_fence(ld != kDevLocal ? kFenceReleaseSystem : 0);
-    const int rc = rad_aql_blit_fill((void*)gd, value, (uint64_t)bytes, s);
+    const int rc = rad_aql_blit_fill((void*)gd, value, (uint64_t)bytes, s, allow_chain);
     set_next_fence(0);
     return rc < 0 ? RAD_E_DEVICE : RAD_OK;
+}
+
+int a_memset_async(void* dst, int value, int64_t bytes, RadStream rs) {
+    return a_memset_async_impl(dst, value, bytes, rs, /*allow_chain=*/true);
 }
 
 /* ---- VRAM: the room check.
@@ -7165,9 +7172,8 @@ hipError_t hipMemsetAsync(void* dst, int value, size_t bytes, hipStream_t st) {
  * them: extra hardware queues that make the card time-slice, so every kernel pays a switch and a
  * rank's two lanes stop overlapping.
  *
- * The fill runs on the first queue this process made on the device (the owning rank's compute
- * stream) and is waited for. A device with no queue yet (a peer's buffers set up before its rank
- * starts) gets a temporary one for the call. Never recorded into a tape: it runs once. */
+ * The temporary stream is drained immediately, so there is no work to chain the fill to.
+ * Never recorded into a tape: it runs once. */
 hipError_t hipMemset(void* dst, int value, size_t bytes) {
     if (!G().ok) return real().memset_sync ? real().memset_sync(dst, value, bytes) : hipErrorNotSupported;
     int dev = -1;
@@ -7176,7 +7182,7 @@ hipError_t hipMemset(void* dst, int value, size_t bytes) {
     if (rad_stream_create(&own, 0) < 0) return ret(hipErrorOutOfMemory);
     Stream* s = ours(own);
     ++t_tape_pause;
-    int rc = rad_memset_async(dst, value, (int64_t)bytes, own);
+    int rc = rad::a_memset_async_impl(dst, value, (int64_t)bytes, own, /*allow_chain=*/false);
     if (rc >= 0) rc = stream_drain(s);
     --t_tape_pause;
     rad_stream_destroy(own);
