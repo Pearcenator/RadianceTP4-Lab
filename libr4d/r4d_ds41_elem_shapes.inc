@@ -115,7 +115,14 @@ extern "C" int r4d_shape_router_scored_topk(const RadParam* p, int n_p, int oper
     R4D_PICK(l);
 }
 
-/* The planes as a host tool draws them: i8 codes (no table), a scale per `group` of a row. */
+/* The planes as a host tool draws them: codes (i8 by default), a scale per `group` of a row.
+ * `code_dtype` / `scale_dtype` name the stored planes (DeepSeek-V4.1-Flash-1214's Engram ships
+ * fp8_e4m3 codes with an e8m0 scale per 32); omitted, they keep the historical i8 / `dtype`
+ * description. The allowed sets mirror embed_planes_body's: codes i8, u8, i4, u4 or fp8_e4m3
+ * (4-bit codes are a bit stream along the row, so the extent stays `ne` logical elements),
+ * scales any float plane (f32, f16, bf16, fp8_e4m3, e8m0), and `x` bf16, which the kernel
+ * writes as such. A table is never drawn here, as in ref_shapes: it is legal only beside u8/u4
+ * codes, and the body refuses it beside i8, i4 and fp8_e4m3 codes. */
 extern "C" int r4d_shape_embed_lookup_planes(const RadParam* p, int n_p, int operand,
                                              RadOpdDesc* out) {
     const int64_t M = pi(p, n_p, "M");
@@ -123,10 +130,28 @@ extern "C" int r4d_shape_embed_lookup_planes(const RadParam* p, int n_p, int ope
     const int64_t G = pi(p, n_p, "group"), vo = pi(p, n_p, "vocab_offset", 0);
     if (M <= 0 || ne <= 0 || nv <= 0 || G <= 0 || ne % G || vo < 0) return RAD_E_UNSUPPORTED;
     const uint32_t D = dt_act(p, n_p, "dtype");
+    if (D != (uint32_t)RAD_BF16) return RAD_E_UNSUPPORTED;
+    uint32_t CD = (uint32_t)RAD_I8, SD = D;
+    const RadParam* cp = rad_param_find(p, n_p, "code_dtype");
+    if (cp) {
+        if (cp->kind != RAD_P_STR) return RAD_E_UNSUPPORTED;
+        CD = dt_of(cp->sval);
+        if (CD != (uint32_t)RAD_I8 && CD != (uint32_t)RAD_U8 && CD != (uint32_t)RAD_I4 &&
+            CD != (uint32_t)RAD_U4 && CD != (uint32_t)RAD_F8E4M3)
+            return RAD_E_UNSUPPORTED;
+    }
+    const RadParam* sp = rad_param_find(p, n_p, "scale_dtype");
+    if (sp) {
+        if (sp->kind != RAD_P_STR) return RAD_E_UNSUPPORTED;
+        SD = dt_of(sp->sval);
+        if (SD != (uint32_t)RAD_F32 && SD != (uint32_t)RAD_F16 && SD != (uint32_t)RAD_BF16 &&
+            SD != (uint32_t)RAD_F8E4M3 && SD != (uint32_t)RAD_E8M0)
+            return RAD_E_UNSUPPORTED;
+    }
     const RadOpdDesc l[] = {
         opd_idx(M, 0, vo + nv),            /* tokens */
-        opd((uint32_t)RAD_I8, nv, ne),     /* codes */
-        opd(D, nv, ne / G),                /* scale */
+        opd(CD, nv, ne),                   /* codes */
+        opd(SD, nv, ne / G),               /* scale */
         opd_none(),                        /* table: optional */
         opd(D, M, ne),                     /* x */
     };

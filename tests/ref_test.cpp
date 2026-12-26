@@ -1440,6 +1440,25 @@ TEST(embed_lookup_planes_reads_e4m3_codes_as_their_bf16_cast) {
     CHECK_EQ(run("embed_lookup_planes", A().t(tok).t(codes).t(scale).t(tab).t(y).i("M", M)
                                             .i("n_embd", E).i("n_vocab", V).i("group", G)
                                             .s("dtype", "bf16")), RAD_E_DTYPE);
+    /* The two NaN codes (0x7f, 0xff) come out NaN, and a scale byte of 0 (2^-127) keeps the
+     * product's rounding: the largest code under it, and the smallest subnormal code under it
+     * (a subnormal f32 product, rounded once to bf16). */
+    const int64_t V2 = 2, E2 = 64, G2 = 32, M2 = 2;
+    std::vector<uint8_t> cb2((size_t)(V2 * E2), 0x01), sb2((size_t)(V2 * E2 / G2), 0);
+    cb2[0] = 0x7f; cb2[1] = 0xff; cb2[2] = 0x7e;
+    T codes2(RAD_F8E4M3, {V2, E2}); codes2.raw(cb2);
+    T scale2(RAD_E8M0, {V2, E2 / G2}); scale2.raw(sb2);
+    T tok2(RAD_I32, {M2}); tok2.n({0, 1});
+    T y2(RAD_BF16, {M2, E2});
+    REQUIRE_EQ(run("embed_lookup_planes", A().t(tok2).t(codes2).t(scale2).tnull().t(y2).i("M", M2)
+                                          .i("n_embd", E2).i("n_vocab", V2).i("group", G2)
+                                          .s("dtype", "bf16")), RAD_OK);
+    CHECK(std::isnan(y2.at(0)));
+    CHECK(std::isnan(y2.at(1)));
+    CHECK_EQ(y2.at(2), rad_bf16_to_f32(rad_f32_to_bf16(rad_fp8e4m3_to_f32(0x7e) *
+                                                        std::ldexp(1.0f, -127))));
+    CHECK_EQ(y2.at(3), rad_bf16_to_f32(rad_f32_to_bf16(rad_fp8e4m3_to_f32(0x01) *
+                                                        std::ldexp(1.0f, -127))));
 }
 
 TEST(manifold_sinkhorn_first_pass_and_epsilon_are_distinct) {
