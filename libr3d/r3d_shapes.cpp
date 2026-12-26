@@ -41,6 +41,8 @@
 #include "../kernelcommon/rad_gpu_shapes.h"
 #include "rad_kv_fp8.h"
 
+#include <algorithm>
+
 namespace {
 
 using rad_gpu_shapes::opd;

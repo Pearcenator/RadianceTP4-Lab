@@ -997,6 +997,8 @@ private:
         int                      rc = RAD_OK;
         int64_t                  pages = 0;
         RowPrefetchScratch       sc;
+        void*                    scratch = nullptr;
+        int64_t                  scratch_bytes = 0;
         /* Job parameters copied on submit; executed on the persistent worker thread. */
         const RadTensor*         tp = nullptr;
         RowPrefetch              rp{};

@@ -3780,6 +3780,19 @@ long long RAD_AR_FN(ar_park)(long long group) {
     std::lock_guard<std::mutex> lk(g_cache_mu);
     int prev_dev = -1;
     const bool have_prev = (hipGetDevice(&prev_dev) == hipSuccess && prev_dev >= 0);
+    /* Pre-validate device switches across all eligible slots so a single hipSetDevice failure
+     * cannot half-park the group (which would make ar_restore return RAD_E_STATE). */
+    for (CacheSlot& s : g_cache) {
+        if (s.key.group != group || !s.in || s.in->parked) continue;
+        ArInst* in = s.in;
+        if (!in->scratch_bytes && !in->locpack_bytes && !in->stage_bytes &&
+            (in->host || !in->my_scratch) && !in->locpack && !in->my_stage)
+            continue;
+        if (in->dev >= 0 && hipSetDevice(in->dev) != hipSuccess) {
+            if (have_prev) (void)hipSetDevice(prev_dev);
+            return 0;
+        }
+    }
     long long freed = 0;
     for (CacheSlot& s : g_cache) {
         if (s.key.group != group || !s.in || s.in->parked) continue;

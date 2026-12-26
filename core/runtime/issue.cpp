@@ -1227,6 +1227,9 @@ int Ctx::issue_body(rad_op h, const RadOperand* opd, int n_opd, int64_t n) {
         th.h = h;
         th.launch = ip.launch;
         th.args = ip.args;
+        /* Resolve host scratch at replay/async time so growing host_scratch_ never leaves a
+         * dangling pointer in a recorded tape (nor shares one buffer across async workers). */
+        th.args.scratch = nullptr;
         th.n = n;
         th.drain = host_join_drains(opd, n_opd);
         /* RAD_STR("host_async","1"): a play runs this host op on a thread from the pass's last
@@ -1613,54 +1616,76 @@ int Ctx::async_record_events(RadStream s0, RadStream s1, bool lane1) {
 }
 
 int Ctx::async_start(const TapeHost& th, RadStream ls, bool lane1) {
-    const int idx = (int)async_used_++;
-    if (async_used_ > async_.size()) {
-        auto slot = std::make_unique<HostAsync>();
-        HostAsync* A = slot.get();
-        A->sc.reserve(4096);
-        A->th = std::thread([this, A]() {
-            /* Bind this rank's GPU ordinal once on the persistent worker thread so HIP event
-             * waits and any device queries target device_ rather than HIP's default device 0. */
-            (void)rad_dev_set(device_);
-            std::unique_lock<std::mutex> lk(A->mu);
-            for (;;) {
-                A->cv.wait(lk, [&] { return A->busy || A->stop; });
-                if (A->stop && !A->busy) break;
-                const RadTensor*  tp = A->tp;
-                const RowPrefetch rp = A->rp;
-                const int64_t     n  = A->n;
-                const RadLaunchFn lf = A->lf;
-                RadArgs           args = A->args;
-                RadEvent          e0 = A->e0;
-                RadEvent          e1 = A->e1;
-                RadStream         lst = A->ls;
-                lk.unlock();
+    const int idx = (int)async_used_;
+    if (async_used_ >= async_.size()) {
+        bool pushed = false;
+        try {
+            auto slot = std::make_unique<HostAsync>();
+            HostAsync* A = slot.get();
+            A->sc.reserve(4096);
+            async_.push_back(std::move(slot));
+            pushed = true;
+            A->th = std::thread([this, A]() {
+                /* Bind this rank's GPU ordinal once on the persistent worker thread so HIP event
+                 * waits and any device queries target device_ rather than HIP's default device 0. */
+                const int dev_rc = rad_dev_set(device_);
+                std::unique_lock<std::mutex> lk(A->mu);
+                for (;;) {
+                    A->cv.wait(lk, [&] { return A->busy || A->stop; });
+                    if (A->stop && !A->busy) break;
+                    const RadTensor*  tp = A->tp;
+                    const RowPrefetch rp = A->rp;
+                    const int64_t     n  = A->n;
+                    const RadLaunchFn lf = A->lf;
+                    RadArgs           args = A->args;
+                    RadEvent          e0 = A->e0;
+                    RadEvent          e1 = A->e1;
+                    RadStream         lst = A->ls;
+                    lk.unlock();
 
-                int rc = RAD_OK;
-                int64_t pages = 0;
-                if (e0) rc = rad_event_sync(e0);
-                if (rc >= 0 && e1) rc = rad_event_sync(e1);
-                if (rc >= 0 && rp.n > 0 && tp[0].data) {
-                    const int64_t have = rad_tensor_numel(&tp[0]);
-                    const int64_t m = have > 0 && have < n ? have : n;
-                    const int64_t pg = row_prefetch(rp, tp[0], m, tp, &A->sc);
-                    if (pg > 0) pages += pg;
-                }
-                if (rc >= 0 && rp.ahead_buf >= 0) ahead_run(rp, tp);
-                if (rc >= 0) {
-                    args.t = tp;
-                    rc = lf(&args, lst);
-                }
+                    int rc = dev_rc;
+                    int64_t pages = 0;
+                    if (rc >= 0 && e0) rc = rad_event_sync(e0);
+                    if (rc >= 0 && e1) rc = rad_event_sync(e1);
+                    if (rc >= 0 && rp.n > 0 && tp[0].data) {
+                        const int64_t have = rad_tensor_numel(&tp[0]);
+                        const int64_t m = have > 0 && have < n ? have : n;
+                        const int64_t pg = row_prefetch(rp, tp[0], m, tp, &A->sc);
+                        if (pg > 0) pages += pg;
+                    }
+                    if (rc >= 0 && rp.ahead_buf >= 0) ahead_run(rp, tp);
+                    if (rc >= 0 && args.scratch_bytes > 0) {
+                        if (!A->scratch || args.scratch_bytes > A->scratch_bytes) {
+                            void* p = ::operator new((size_t)args.scratch_bytes,
+                                                     std::align_val_t{4096}, std::nothrow);
+                            if (!p) {
+                                rc = RAD_E_NOMEM;
+                            } else {
+                                if (A->scratch) ::operator delete(A->scratch, std::align_val_t{4096});
+                                A->scratch = p;
+                                A->scratch_bytes = args.scratch_bytes;
+                            }
+                        }
+                        if (rc >= 0) args.scratch = A->scratch;
+                    }
+                    if (rc >= 0) {
+                        args.t = tp;
+                        rc = lf(&args, lst);
+                    }
 
-                lk.lock();
-                A->rc = rc;
-                A->pages = pages;
-                A->busy = false;
-                A->cv.notify_one();
-            }
-        });
-        async_.push_back(std::move(slot));
+                    lk.lock();
+                    A->rc = rc;
+                    A->pages = pages;
+                    A->busy = false;
+                    A->cv.notify_one();
+                }
+            });
+        } catch (...) {
+            if (pushed) async_.pop_back();
+            return RAD_E_NOMEM;
+        }
     }
+    ++async_used_;
     HostAsync* A = async_[(size_t)idx].get();
     {
         std::lock_guard<std::mutex> lk(A->mu);
@@ -1731,6 +1756,11 @@ void Ctx::async_shutdown() {
         }
         a->cv.notify_one();
         if (a->th.joinable()) a->th.join();
+        if (a->scratch) {
+            ::operator delete(a->scratch, std::align_val_t{4096});
+            a->scratch = nullptr;
+            a->scratch_bytes = 0;
+        }
     }
     async_.clear();
 }
