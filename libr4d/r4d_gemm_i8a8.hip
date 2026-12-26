@@ -1011,6 +1011,47 @@ __device__ __forceinline__ void gemm_i8_kpar2_accum(
         }
 #pragma unroll
         for (uint32_t j = 0u; j < NT; ++j) { out0[j] = acc_zero(); out1[j] = acc_zero(); }
+        if constexpr (NT == 1u) {
+            /* NT=1: single bq buffer and one raw per tile at a time, mirroring the SINGLE form
+             * (130 VGPR, 0-spill) but looping groups. The double-buffered step2_ug2 below
+             * keeps both tiles' raw + both abuf stages + bq[2] live and spills 70 at the
+             * 256-VGPR cap. */
+            if constexpr (CH::on) r4d_chain_wait_vec();
+            for (uint32_t g = kw_id; g < ngrp; g += KW) {
+                const uint32_t u0 = g * 2u, u1 = u0 + 1u;
+                Stage8 a0[2], a1[2];
+                r4d_u32x4 bq[4];
+                float asc;
+                aload(abase0, u0, a0);
+                const r4d_u32x4 q0 = saload(sabase0, g);
+                aload(abase1, u0, a1);
+                const r4d_u32x4 q1 = saload(sabase1, g);
+                bload(0u, u0, bq);
+                asc = *(const float*)((const uint8_t*)(Sb + g) + xsoff[0]);
+                f8v r0 = rb_first<1>(), r1 = rb_first<1>();
+                i2v bf[8];
+                kpar_unpack_b(bq, h, bf);
+#pragma unroll
+                for (uint32_t ks = 0u; ks < 8u; ++ks)
+                    r0 = mma_i8(frag_of(a0[ks >> 2], ks & 3u), bf[ks], r0);
+#pragma unroll
+                for (uint32_t ks = 0u; ks < 8u; ++ks)
+                    r1 = mma_i8(frag_of(a1[ks >> 2], ks & 3u), bf[ks], r1);
+                aload(abase0, u1, a0);
+                aload(abase1, u1, a1);
+                bload(0u, u1, bq);
+                kpar_unpack_b(bq, h, bf);
+#pragma unroll
+                for (uint32_t ks = 0u; ks < 8u; ++ks)
+                    r0 = mma_i8(frag_of(a0[ks >> 2], ks & 3u), bf[ks], r0);
+                kpar_fold_128<false>(out0[0], r0, q0, asc);
+#pragma unroll
+                for (uint32_t ks = 0u; ks < 8u; ++ks)
+                    r1 = mma_i8(frag_of(a1[ks >> 2], ks & 3u), bf[ks], r1);
+                kpar_fold_128<false>(out1[0], r1, q1, asc);
+            }
+            return;
+        }
         Stage8 abuf[2][2];
         r4d_u32x4 bq[2][4];
         r4d_u32x4 qbuf[2];
@@ -2414,7 +2455,7 @@ __global__ void splitk_reduce_kernel(const float* __restrict__ ws, uint16_t* __r
 }
 
 template <int RB = 0, uint32_t SB = kBlock>
-__global__ __launch_bounds__(kPWaves * kWave) R4D_WAVES(6)
+__global__ __launch_bounds__(kPWaves * kWave) R4D_WAVES((SB == 256u || RB == 8) ? 5u : 6u)
 void gemm_8a8_prefill_kernel(const uint8_t* __restrict__ A, const float* __restrict__ Sa,
                              const uint8_t* __restrict__ W, const uint16_t* __restrict__ Sw,
                              uint16_t* __restrict__ C, uint32_t M, uint32_t K, uint32_t N,
@@ -2901,6 +2942,9 @@ static int gemm_8a8_tiled(long a, long ascale, long wq, long ws, long c, int M, 
     const int nkb = (K + (int)SB - 1) / (int)SB;
     if (!sa_ld) sa_ld = nkb;
     if (!sw_ld) sw_ld = nkb;
+    /* A pitch below the logical row extent makes every staged read alias earlier rows (and, for
+     * sw_ld, the scale plane); refuse rather than launch a kernel on corrupted strides. */
+    if (a_ld < K || sa_ld < nkb || sw_ld < nkb) return -7;
 
     const uint32_t m_blks = ((uint32_t)M + kPBM - 1u) / kPBM;
     const uint32_t n_blks = (uint32_t)N / kPBN;
