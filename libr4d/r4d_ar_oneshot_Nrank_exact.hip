@@ -23,6 +23,16 @@
 #include <stdexcept>
 #include <string>
 
+// Scalar-cache half of the peer acquire r4d_ar_handshake_lds ends with: its fence invalidates
+// the vector caches only, while the reduce behind it may re-read kernel-argument fields through
+// the scalar data cache. Empty K$ behind the fence (as r4d_chain_acquire does) so no scalar
+// load can serve a stale value. Once per handshake, not per word.
+__device__ __forceinline__ void r4d_oneshot_scalar_inv() {
+#if defined(__GFX12__)
+  asm volatile("s_dcache_inv\n\ts_wait_kmcnt 0x0" ::: "memory");
+#endif
+}
+
 // src[] is pre-ordered by global rank with our own entry pointing at the local input, so the
 // accumulate order is identical on every rank and there is no branch here.
 template <typename T, int LANES, int WS>
@@ -125,6 +135,7 @@ __global__ void r4d_ar_oneshot_wide_exact_kernel(
   // its (parity, source) slot, the handshake keeps any rank at most one AR ahead, and the caller
   // sizes the stride for the largest family in the mix, so neighbouring ARs never overlap.
   r4d_ar_handshake_lds<WS>(peers, my_flags, b, rank, 2u * s, drain, acq, pub);
+  r4d_oneshot_scalar_inv();
   // Every peer's push for this launch has landed and my own retired behind its flag store, so
   // the link is free for the reduce: the last block here ends the engine's hold (r4d_ar_seq.h).
   r4d_ar_link_landed(gate, gate_word, gate_ctr, (unsigned int)nb, (unsigned int)tid);
@@ -213,6 +224,7 @@ __global__ void r4d_ar_hc_write_wide_kernel(
   }
 
   r4d_ar_handshake_lds<WS>(peers, my_flags, b, rank, 2u * s, drain, acq, pub);
+  r4d_oneshot_scalar_inv();
   // The two-rank fused write's release, at width: the reduce and the hc write behind it are
   // local VRAM traffic, so the last block here ends the engine's hold (r4d_ar_seq.h).
   r4d_ar_link_landed(gate, gate_word, gate_ctr, (unsigned int)nb, (unsigned int)tid);
@@ -314,6 +326,7 @@ __global__ void r4d_ar_gather_hc_write_wide_kernel(
   }
 
   r4d_ar_handshake_lds<WS>(peers, my_flags, b, rank, 2u * s, drain, acq, pub);
+  r4d_oneshot_scalar_inv();
   // As in the kernel this is the gather form of: from the handshake on, the reduce and the
   // write are local, so the last block here ends the engine's hold (r4d_ar_seq.h).
   r4d_ar_link_landed(gate, gate_word, gate_ctr, (unsigned int)nb, (unsigned int)tid);
@@ -437,6 +450,7 @@ __global__ void r4d_ar_hc_write_wide_reg_kernel(
       peers.scratch[p][((size_t)parity * WS + rank) * (size_t)slot_stride16 + k] = v;
   }
   r4d_ar_handshake_lds<WS>(peers, my_flags, b, rank, 2u * s, drain, acq, pub);
+  r4d_oneshot_scalar_inv();
   r4d_ar_link_landed(gate, gate_word, gate_ctr, (unsigned int)nb, (unsigned int)tid);
 
   if (live)
@@ -511,6 +525,7 @@ __global__ void r4d_ar_gather_hc_write_wide_reg_kernel(
       peers.scratch[p][((size_t)parity * WS + rank) * (size_t)slot_stride16 + k] = v;
   }
   r4d_ar_handshake_lds<WS>(peers, my_flags, b, rank, 2u * s, drain, acq, pub);
+  r4d_oneshot_scalar_inv();
   r4d_ar_link_landed(gate, gate_word, gate_ctr, (unsigned int)nb, (unsigned int)tid);
 
   if (live)
@@ -1021,6 +1036,7 @@ __global__ void r4d_ar_wres_write_wide_kernel(
   }
 
   r4d_ar_handshake_lds<WS>(peers, my_flags, b, rank, 2u * s, drain, acq, pub);
+  r4d_oneshot_scalar_inv();
   r4d_ar_link_landed(gate, gate_word, gate_ctr, (unsigned int)nb, (unsigned int)tid);
 
   const int4* src[WS];

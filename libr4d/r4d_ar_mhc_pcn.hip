@@ -92,6 +92,16 @@ __device__ __forceinline__ void pcn_ar_publish_lds(const R4DArWidePeers<S, NPEER
     }
 }
 
+// Scalar-cache half of a peer acquire: r4d_ar_acquire's fence invalidates the vector caches
+// only, while the rows read behind a handshake / tail wait may be loaded through the scalar
+// data cache. Empty K$ behind the fence (as r4d_chain_acquire does for the chained wait) so no
+// scalar load can serve a peer's pre-handshake value. Once per handshake, not per row.
+__device__ __forceinline__ void pcn_ar_scalar_inv() {
+#if defined(__GFX12__)
+    asm volatile("s_dcache_inv\n\ts_wait_kmcnt 0x0" ::: "memory");
+#endif
+}
+
 template <int WS, typename S, int NPEERS>
 __device__ __forceinline__ void pcn_ar_await_lds(const R4DArWidePeers<S, NPEERS>& peers,
                                                  unsigned int* __restrict__ my_flags, int b,
@@ -107,6 +117,7 @@ __device__ __forceinline__ void pcn_ar_await_lds(const R4DArWidePeers<S, NPEERS>
     }
     r4d_lds_barrier();
     r4d_ar_acquire(acq);
+    pcn_ar_scalar_inv();
 }
 
 template <int WS>
@@ -385,6 +396,7 @@ __device__ __forceinline__ void mhc_ti8_collect(
         }
     }
     r4d_ar_handshake<WS>(peers, my_flags, b, rank, 2u * s - 1u, drain, acq, pub);
+    pcn_ar_scalar_inv();
 
     const size_t my_off = (size_t)(rank * gbase + (rank < grem ? rank : grem)) * TI8_GROUP;
     const __hip_bfloat16* const my_in = (const __hip_bfloat16*)x + my_off;
@@ -430,6 +442,7 @@ __device__ __forceinline__ void mhc_ti8_collect(
         ti8_store8(my_out + (size_t)k * TI8_EPL, v2);
     }
     r4d_ar_handshake<WS>(peers, my_flags, b, rank, 2u * s, drain, acq, pub);
+    pcn_ar_scalar_inv();
     r4d_ar_link_landed(gate, gate_word, gate_ctr, (unsigned int)nbt, (unsigned int)tid);
 
     for (int p = 0; p < NPEERS; ++p) {
@@ -553,6 +566,7 @@ __device__ __forceinline__ void ar_mhc_pcn_tail_body(
         }
         r4d_lds_barrier();
         __builtin_amdgcn_fence(__ATOMIC_ACQUIRE, "agent");
+        pcn_ar_scalar_inv();
         for (int row = b - nbt; row < M; row += ep) {
             ar_mhc_pcn_row<WF32, THR, HCM>(
                 x + (size_t)row * n, h + (long)row * hp, post + (long)row * ptp,
@@ -617,6 +631,7 @@ __device__ __forceinline__ void ar_mhc_pcn_tail_ti8_body(
         }
         __syncthreads();
         __builtin_amdgcn_fence(__ATOMIC_ACQUIRE, "agent");
+        pcn_ar_scalar_inv();
         for (int row = b - nbt; row < M; row += ep) {
             ar_mhc_pcn_row<WF32, THR, HCM>(
                 x + (size_t)row * n, h + (long)row * hp, post + (long)row * ptp,
@@ -1089,6 +1104,7 @@ __device__ __forceinline__ void ar_mhc_pcn_hq_tail_body(
         }
         r4d_lds_barrier();
         __builtin_amdgcn_fence(__ATOMIC_ACQUIRE, "agent");
+        pcn_ar_scalar_inv();
         for (int row = b - nbt; row < M; row += ep) {
             ar_mhc_pcn_hq_row<WF32, THR, HCM>(
                 x + (size_t)row * n, h + (long)row * hp, post + (long)row * ptp,
@@ -1525,6 +1541,7 @@ __device__ __forceinline__ void post_epilogue_wait_and_write(
     }
     r4d_lds_barrier();
     __builtin_amdgcn_fence(__ATOMIC_ACQUIRE, "agent");
+    pcn_ar_scalar_inv();
 
     const int wpr = (int)(n >> 3);
     for (int row = b - nbt; row < M; row += ep) {
