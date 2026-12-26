@@ -4,6 +4,12 @@
 // recompute_w_u_fwd + chunk_gated_delta_rule_fwd_h + chunk_fwd_o: the recurrent state stays in
 // WMMA accumulators across the chunk loop, so h / w / u / v_new never touch HBM.
 //
+// The logical chunk remains 64 rows. Each workgroup evaluates it as two physical 32-row phases;
+// BT below is only the K/A staging tile, not the recurrence boundary. In particular, both halves
+// use the same incoming state, W and V' cover all 64 rows, decay is applied once, and the state
+// reduction consumes source rows 0..63 in order. A plain BT=64 -> BT=32 grid change would instead
+// reset g and update the state twice, which is not equivalent for the C=64 A matrix contract.
+//
 // Invariant: every decay factor formed is <= 1. The intra-chunk gate span reaches 558 nats on
 // real Qwen3.8 prefill activations, so splitting the exponent about a per-chunk reference c
 // (e^{g_i-c} * e^{c-g_j}) overflows fp32 on one side and underflows on the other for any c.
@@ -27,50 +33,33 @@
 // Barriers are lds_barrier(): __syncthreads() fences all address spaces, so the barrier after the
 // global O store would wait on s_wait_storecnt_dscnt 0x0.
 
-#define BT   64
-#define KD  128
-#define VD  128
-#define BV   64                 // V per workgroup; also halves the Q@K^T redundancy
-#define KP  132                 // row pitch of the [.][KD] buffers, in shorts
-#define AP   68                 // row pitch of the [.][BT] buffers, in shorts
-#define WP  AP
-// Waves per workgroup. The [4 token][4 v] tile grid is fixed by BT and BV, so 8 waves carry two
-// tiles each. The kernel is at 242 VGPRs; one more live address spills.
-#define NW    8
-#define NTHR (NW * 32)
-#define NTV   2                 // n tiles per wave in the main / V' / O loops
-// A wave's slice of the 8 k-tile x 4 v-tile state grid is 2 x 2. 1 x 4 halves the transposed-K
-// reads (fragT) but is ~20% slower: holding four V' fragments live costs more than they save.
+#define BT   32                 // physical token tile; two of these form one logical chunk
+#define LC   64                 // logical decay / A-matrix / state-update chunk (public ABI)
+#define KD   128
+#define VD   128
+#define BV   32                 // V per workgroup
+#define KP   132                // row pitch of the [.][KD] buffers, in shorts
+#define AP   36                 // row pitch of the physical [BT] score buffer, in shorts
+#define WP   68                 // W and V' span all LC logical tokens
+#define DP   WP
+// Four waves own the four (2 token tiles) x (2 V tiles) output positions. The state grid is
+// (K/16) x (BV/16) = 8 x 2; each wave owns two adjacent K tiles and both V tiles.
+#define NW    4
+#define NTHR  (NW * 32)
 #define SKT   2
 #define SVT   2
-#define NST (SKT * SVT)         // state tiles per wave
+#define NST   (SKT * SVT)
 
 struct Smem {
-  unsigned short k[BT][KP];     // A: K   /  B: K^T for P=Q@K^T
-  unsigned short A[BT][AP];     // B-source for sA (written as [i][j])
-  unsigned short S[BV][KP];     // B: state, V-major (matches FLA's [V,K] layout)
-  unsigned short W[BV][WP];     // B: W (transposed)
-  unsigned short D[BV][AP];     // staged V as [token][v]; then V' as [v][token].
-                                // V dies in the W update; V' is written after barrier (2).
-  float ge[BT], gv[BT], gg[BT], bt[BT];   // gv = gs, gg = raw g
+  unsigned short k[BT][KP];     // physical K tile / K^T for P=Q@K^T
+  unsigned short A[BT][AP];     // physical sA tile, written as [i][j]
+  unsigned short S[BV][KP];     // incoming state, V-major
+  unsigned short W[BV][WP];     // full logical-chunk W, transposed as [v][token]
+  unsigned short D[BV][DP];     // V staged flat as [token][v], then full V' as [v][token]
+  float ge[LC], gv[LC], gg[LC], bt[LC];   // gv = gs, gg = raw g
 };
+static_assert(sizeof(Smem) == 28928, "GDN C64/BT32 shared-memory budget");
 
-// Choices measured against their alternatives on gfx1201, kept so they are not undone:
-//   - LDS rows in the main loop are opaque 32-bit byte offsets (fragO), global q / A fragments a
-//     32-bit offset off a uniform base (fragGo). The V' / O / state loops keep plain pointers:
-//     offsets there spill at 8 waves.
-//   - k and v are staged eight shorts per lane (global_load_b128), issued as a block before the
-//     main loop: interleaving them into it is ~5% slower.
-//   - The V' loop's A fragments are not preloaded: 16 more live VGPRs cost ~16%.
-//   - Every bf16 pack rounds (f2bf4). Truncating W, sA and V' is ~2% faster but roughly triples
-//     the fp64-oracle error, since they feed the recurrence.
-#define SB 2                    // k steps per sched group in the V' and O += loops
-#define SS 1                    // k steps per sched group in the state update
-// LDS reads and WMMAs per main-loop k step, for the sched groups: one A fragment (K row mt) shared
-// by every tile, plus S and K per n tile, one ds_load_2addr_b64 each (fragP). These must match the
-// loop exactly; a wrong count schedules worse than no pattern.
-#define MLDS (1 + 2 * NTV)
-#define MWMA (3 * NTV)
 // byte offset of buffer[base + lo][4*hi] from the base of the shared block
 #define ROWO(buf, pitch, base) \
   ((unsigned)((const char*)&(buf)[0][0] - (const char*)&s) + \
@@ -87,7 +76,7 @@ template <> struct cs_state<1>     { using T = _Float16; };
 // so the common both-present form has no runtime test). As in libref, no initial state starts from
 // zero and no final state stores nothing.
 template <int SDT, bool H0 = true, bool HT = true>
-__global__ __launch_bounds__(NTHR) __attribute__((amdgpu_waves_per_eu(1, 6)))
+__global__ __launch_bounds__(NTHR, 2)
 void r4d_gdn_chunk_scan_kernel(
     const unsigned short* __restrict__ q, const unsigned short* __restrict__ k,
     const unsigned short* __restrict__ v, const unsigned short* __restrict__ Amat,
@@ -108,54 +97,54 @@ void r4d_gdn_chunk_scan_kernel(
   const long si = sidx ? (long)sidx[(size_t)nq * sidx_stride] : (long)nq;
   if (si < 0) return;                                        // a padded row owns no state
   const size_t st_base = (size_t)si * st_slot + (size_t)hv * st_head;
-  const int nchunk = (te - tb + BT - 1) / BT;
+  const int nchunk = (te - tb + LC - 1) / LC;
   const int lo = lane & 15, hi = lane >> 4;
 
-  const int mt = w >> 1, ntb = (w & 1) * 2;                 // [BT][BV]: 2 tiles/wave
-  // The state accumulator is held transposed, C[m=k-dim][n=v]. A and B fragments share a lane
-  // layout, so swapping the state update's operands is free, and k-dim becomes the per-lane
-  // contiguous axis: the per-chunk writeback to s.S is four 8-short stores instead of 32 scalar.
-  const int kt0 = (w >> 1) * 2, vt0 = (w & 1) * 2;           // 2 x 2
+  const int mt = w >> 1, nt = w & 1;       // one [16 token][16 v] output tile per wave
+  // The state accumulator is held transposed, C[m=k-dim][n=v]. Each wave owns K tiles 2*w and
+  // 2*w+1 and both V tiles, covering the 8 x 2 state grid exactly once.
+  const int kt0 = 2 * w, vt0 = 0;
 
 #define PFW 8                   // shorts staged per lane per step
 #define PFZERO (r4d_u32x4){0u, 0u, 0u, 0u}
 #define NKB (BT * KD / (NTHR * PFW))
 #define NVB (BT * BV / (NTHR * PFW))
-  r4d_u32x4 kb[NKB], vb[NVB];
-  // Staging index, split into a wave-uniform row and a loop-invariant lane column. As
-  // `i = tid*4 + u*NTHR*4; r = i>>7` the row looks divergent to LLVM and each load costs ~13
-  // instructions of 64-bit address math; readfirstlane makes the row provably uniform (SALU).
-  // Identities (exact, since u*NTHR*4 is a multiple of both 128 and 64):
-  //   k: r = (tid>>5) + NW*u          c = (tid*4) & 127
-  //   v: r = 2*(tid>>5) + vh + 2*NW*u  c = (tid*4) & 63   vh = (tid>>4) & 1
-  const int wu = __builtin_amdgcn_readfirstlane(tid >> 5);
+#define KRU (NTHR / (KD / PFW))
+#define VRU (NTHR / (BV / PFW))
   const int kc = (tid * PFW) & (KD - 1), vc = (tid * PFW) & (BV - 1);
-  const int kr0 = 2 * wu + ((tid >> 4) & 1), vr0 = 4 * wu + ((tid >> 3) & 3);
-#define KRU (2 * NW)
-#define VRU (4 * NW)
-  // Do not change: staged rows past the chunk end are zeroed, not clamped to the last live row
-  // (~4% faster). A clamp looks harmless (beta and gv are 0 there, the tril mask drops padding j,
-  // the O store is guarded), yet with it any prompt whose trailing chunk is not a multiple of 16
-  // tokens returns one repeated token. Zeroing k alone fixes it, so the leak is through some
-  // consumer of s.k whose path is not yet understood.
+  const int kr0 = tid / (KD / PFW), vr0 = tid / (BV / PFW);
+  // Do not change: staged rows past the chunk end are zeroed, not clamped to the last live row.
+  // Zeroing also keeps absent physical halves from contributing to the logical-C64 recurrence.
 #define PFSTORE(dst, val)                                                            \
   do {                                                                               \
     unsigned short* dp_ = (dst);                                                     \
     *(uint2*)dp_ = make_uint2((val).x, (val).y);                                      \
     *(uint2*)(dp_ + 4) = make_uint2((val).z, (val).w);                                \
   } while (0)
-#define PREFETCH(CH)                                                                 \
+#define STAGE_K(PH)                                                                  \
   {                                                                                  \
-    const int pc0 = tb + (CH) * BT, pnv = min(BT, te - pc0);                         \
-    const unsigned short* kb_ = k + ((size_t)pc0 * Hg + hq) * KD;                   \
-    const unsigned short* vb_ = v + ((size_t)pc0 * H + hv) * VD + v0;               \
+    const int pc0_ = c0 + (PH) * BT;                                                 \
+    const int pnv_ = max(0, min(BT, nval - (PH) * BT));                              \
+    const unsigned short* kb_ = k + ((size_t)pc0_ * Hg + hq) * KD;                   \
     _Pragma("unroll") for (int u = 0; u < NKB; ++u) {                                \
       const int r = kr0 + KRU * u;                                                   \
-      kb[u] = r < pnv ? *(const r4d_u32x4*)(kb_ + (unsigned)(r * (Hg * KD)) + kc) : PFZERO; \
+      const r4d_u32x4 x = r < pnv_                                                  \
+          ? *(const r4d_u32x4*)(kb_ + (unsigned)(r * (Hg * KD)) + kc) : PFZERO;       \
+      PFSTORE(&s.k[r][kc], x);                                                       \
     }                                                                                \
+  }
+#define STAGE_V(PH)                                                                  \
+  {                                                                                  \
+    const int pc0_ = c0 + (PH) * BT;                                                 \
+    const int pnv_ = max(0, min(BT, nval - (PH) * BT));                              \
+    const unsigned short* vb_ = v + ((size_t)pc0_ * H + hv) * VD + v0;               \
     _Pragma("unroll") for (int u = 0; u < NVB; ++u) {                                \
       const int r = vr0 + VRU * u;                                                   \
-      vb[u] = r < pnv ? *(const r4d_u32x4*)(vb_ + (unsigned)(r * (H * VD)) + vc) : PFZERO; \
+      const r4d_u32x4 x = r < pnv_                                                  \
+          ? *(const r4d_u32x4*)(vb_ + (unsigned)(r * (H * VD)) + vc) : PFZERO;       \
+      /* V uses a compact [LC][BV] view of D. Its 2048 shorts fit D's 32*68 shorts; */ \
+      /* the barrier after both W phases proves every V read retired before V' reuse. */ \
+      PFSTORE(&(&s.D[0][0])[(PH * BT + r) * BV + vc], x);                            \
     }                                                                                \
   }
 
@@ -194,258 +183,199 @@ void r4d_gdn_chunk_scan_kernel(
   }
   SWRITE();
   lds_barrier();
-  PREFETCH(0);
 
   const char* const sbase = (const char*)&s;
   // scale goes inside the score exponent, exp(g_i + log(scale) - g_j), saving eight multiplies
   // per tile.
   const float lgs = __logf(scale);
   for (int ci = 0; ci < nchunk; ++ci) {
-    const int c0 = tb + ci * BT, nval = min(BT, te - c0);
+    const int c0 = tb + ci * LC, nval = min(LC, te - c0);
     const int lim = nval - 1;
     const unsigned short* qg = q + ((size_t)c0 * Hg + hq) * KD;
-    const unsigned short* ag = Amat + ((size_t)c0 * H + hv) * BT;
-    const size_t qrs = (size_t)Hg * KD, ars = (size_t)H * BT;
+    const unsigned short* ag = Amat + ((size_t)c0 * H + hv) * LC;
+    const size_t qrs = (size_t)Hg * KD, ars = (size_t)H * LC;
     const float gl = gcs[(size_t)(c0 + lim) * H + hv];
+    v8f O[2];                    // one initial-state output accumulator per physical half
 
-    // Issued before the staging store so the LDS writes cover their latency. Only waves 0-1
-    // (tid < BT) run this; the others wait at (1).
-    float ggr = 0.f, btr = 0.f;
-    if (tid < BT) {
-      bool ok = tid < nval;
-      ggr = ok ? gcs[(size_t)(c0 + tid) * H + hv] : 0.f;
-      btr = ok ? beta[(size_t)(c0 + tid) * H + hv] : 0.f;
-    }
-    { // consume the previous iteration's prefetch, issued a whole chunk of compute ago
+    // Form W for all 64 rows and Q@S for both halves while S is still the incoming state.
+    // D initially holds compact [token][v] V; W is full [v][token]. Every wave reaches both
+    // barriers in each half, including an absent or partial second half.
 #pragma unroll
-      for (int u = 0; u < NKB; ++u) PFSTORE(&s.k[kr0 + KRU * u][kc], kb[u]);
-#pragma unroll
-      for (int u = 0; u < NVB; ++u) PFSTORE(&s.D[vr0 + VRU * u][vc], vb[u]);
-    }
-    if (tid < BT) {
-      bool ok = tid < nval;
-      s.bt[tid] = btr;
-      s.ge[tid] = __expf(ggr);
-      // g is a within-chunk cumsum of log-sigmoid gates, so it is non-increasing and gl is its
-      // minimum: gl - ggr <= 0, and gs underflowing to 0 is correct.
-      // A padding row gets gl, not 0: it is scored against live j with very negative g_j, and
-      // g_i = 0 would give exp(+400) = inf in s.A. With gl (the chunk minimum) the exponent
-      // stays in (0, scale]. The row is discarded anyway (O store is guarded).
-      s.gg[tid] = ok ? ggr : gl;
-      s.gv[tid] = ok ? __expf(gl - ggr) : 0.f;                           // gs
-    }
-    lds_barrier();                                           // (1)
-    PREFETCH(min(ci + 1, nchunk - 1));       // issue only; consumed next iteration
-
-    // ---- U = K@S, O^T = S@Q^T and P^T = K@Q^T share the q and k fragments.
-    // Tiles above the diagonal (A is unit lower triangular, sA is masked) are computed anyway:
-    // skipping them is 2.4% slower, since some wave still carries two tiles, so the barrier
-    // arrival does not move, and the guards stop fragment loads batching ahead of the WMMAs.
-    v8f O[NTV], u[NTV], p[NTV];
-#pragma unroll
-    for (int i = 0; i < NTV; ++i) { O[i] = (v8f){}; u[i] = (v8f){}; p[i] = (v8f){}; }
-    {
-      const char* sb = sbase;
-      unsigned oSn[NTV], okn[NTV];
-      unsigned okm = ROWO(s.k, KP, mt * 16);
-      LDSOPAQUE(okm);
-#pragma unroll
-      for (int i = 0; i < NTV; ++i) {
-        oSn[i] = ROWO(s.S, KP, (ntb + i) * 16);
-        okn[i] = ROWO(s.k, KP, (ntb + i) * 16);
-        LDSOPAQUE(oSn[i]); LDSOPAQUE(okn[i]);
+    for (int ph = 0; ph < 2; ++ph) {
+      STAGE_K(ph);
+      STAGE_V(ph);
+      if (tid < BT) {
+        const int tok = ph * BT + tid;
+        const bool ok = tid < nval - ph * BT;
+        const float ggr = ok ? gcs[(size_t)(c0 + tok) * H + hv] : 0.f;
+        const float btr = ok ? beta[(size_t)(c0 + tok) * H + hv] : 0.f;
+        s.bt[tok] = btr;
+        s.ge[tok] = __expf(ggr);
+        // Padding receives gl, not zero, so its score exponent cannot overflow. Its output is
+        // discarded and gv=0 removes its state contribution.
+        s.gg[tok] = ok ? ggr : gl;
+        s.gv[tok] = ok ? __expf(gl - ggr) : 0.f;
       }
-#define pSnf(i, ko) fragO(sb, oSn[i] + (ko) * 2u)
-#define pkmf(ko)    fragO(sb, okm + (ko) * 2u)
-#define pknf(i, ko) fragO(sb, okn[i] + (ko) * 2u)
-      const unsigned qo = rowGo((unsigned)qrs, mt * 16, lim, lane);
-#define pqf(ko) fragGo(qg, qo + (ko))
+      lds_barrier();                                           // staged K/V/gates visible
+      {
+        v8f u = (v8f){}, qs = (v8f){};
+        unsigned oSn = ROWO(s.S, KP, nt * 16);
+        unsigned okm = ROWO(s.k, KP, mt * 16);
+        LDSOPAQUE(oSn); LDSOPAQUE(okm);
+        const unsigned qo = rowGo((unsigned)qrs, ph * BT + mt * 16, lim, lane);
+#pragma clang loop unroll(disable)
+        for (int sk = 0; sk < KD / 16; ++sk) {
+          const int ko = sk * 16;
+          const v8bf ak = fragO(sbase, okm + ko * 2u);
+          const v8bf b = fragO(sbase, oSn + ko * 2u);
+          const v8bf aq = fragGo(qg, qo + ko);
+          u = mma(ak, b, u);
+          qs = mma(b, aq, qs);                // Q@incoming-S, transposed as [v][token]
+        }
+        O[ph] = qs;
+        const float g = scale * s.ge[ph * BT + mt * 16 + lo];
 #pragma unroll
-      for (int sk = 0; sk < KD / 16; ++sk) {
+        for (int e = 0; e < 8; ++e) O[ph][e] *= g;
+
+        // W = beta * (V - ge*U), rounded to bf16 exactly as in the C64 kernel.
+        float wa[8];
+#pragma unroll
+        for (int e = 0; e < 8; ++e) {
+          const int tok = ph * BT + mt * 16 + 8 * hi + e;
+          const float f = s.bt[tok], ge = s.ge[tok];
+          const float vv = bf2f((&s.D[0][0])[tok * BV + nt * 16 + lo]);
+          wa[e] = f * (vv - ge * u[e]);
+        }
+        unsigned short* wp = &s.W[nt * 16 + lo][ph * BT + mt * 16 + 8 * hi];
+        *(uint2*)wp       = f2bf4(wa[0], wa[1], wa[2], wa[3]);
+        *(uint2*)(wp + 4) = f2bf4(wa[4], wa[5], wa[6], wa[7]);
+      }
+      lds_barrier();                                           // K reusable; all W/V reads done
+    }
+
+    // V' = A @ W over the full logical 64-row reduction. The two physical output halves write
+    // disjoint token columns of D; no state update has occurred, so both still use incoming S.
+#pragma unroll
+    for (int ph = 0; ph < 2; ++ph) {
+      v8f d = (v8f){};
+      const unsigned ao = rowGo((unsigned)ars, ph * BT + mt * 16, lim, lane);
+      const unsigned short* pwn = rowP(&s.W[0][0], WP, nt * 16, lane);
+#pragma clang loop unroll(disable)
+      for (int sk = 0; sk < LC / 16; ++sk) {
         const int ko = sk * 16;
-        v8bf ak = pkmf(ko), aq = pqf(ko);
+        const v8bf a = fragGo(ag, ao + ko);
+        d = mma(a, fragP(pwn + ko), d);
+      }
+      unsigned short* dp = &s.D[nt * 16 + lo][ph * BT + mt * 16 + 8 * hi];
+      *(uint2*)dp       = f2bf4(d[0], d[1], d[2], d[3]);
+      *(uint2*)(dp + 4) = f2bf4(d[4], d[5], d[6], d[7]);
+    }
+    lds_barrier();                                             // full logical V' visible
+
+    // The incoming-state products are complete, so decay the register state exactly once.
+    const float ec = __expf(gl);
 #pragma unroll
-        for (int i = 0; i < NTV; ++i) {
-          v8bf b = pSnf(i, ko);
-          u[i] = mma(ak, b, u[i]);
-          O[i] = mma(b, aq, O[i]);                     // O^T: m = v-tile, n = token-tile
-          p[i] = mma(pknf(i, ko), aq, p[i]);           // P^T: m = j
+    for (int t = 0; t < NST; ++t)
+#pragma unroll
+      for (int e = 0; e < 8; ++e) St[t][e] *= ec;
+
+    // Consume source halves in ascending order. For each source half, form sA and update both
+    // output halves before scaling K and applying that half's state reduction. Thus every O
+    // accumulator sees j=0..63 in the original order, and every St tile sees the same order too.
+#pragma unroll
+    for (int sj = 0; sj < 2; ++sj) {
+      STAGE_K(sj);
+      lds_barrier();                                           // raw K visible
+#pragma unroll
+      for (int ph = 0; ph < 2; ++ph) {
+        // P^T = K_source @ Q_output^T, followed by the logical-C64 tril/decay mask.
+        v8f p = (v8f){};
+        unsigned okn = ROWO(s.k, KP, nt * 16);
+        LDSOPAQUE(okn);
+        const unsigned qo = rowGo((unsigned)qrs, ph * BT + mt * 16, lim, lane);
+#pragma clang loop unroll(disable)
+        for (int sk = 0; sk < KD / 16; ++sk) {
+          const int ko = sk * 16;
+          const v8bf ak = fragO(sbase, okn + ko * 2u);
+          const v8bf aq = fragGo(qg, qo + ko);
+          p = mma(ak, aq, p);
+        }
+        {
+          const int ii = mt * 16 + lo;
+          const int gi = ph * BT + ii;
+          const float gis = s.gg[gi] + lgs;
+          const int j0 = nt * 16 + 8 * hi;
+          float a[8];
+#pragma unroll
+          for (int e = 0; e < 8; ++e) {
+            const int gj = sj * BT + j0 + e;
+            a[e] = (gj <= gi) ? p[e] * __expf(gis - s.gg[gj]) : 0.f;
+          }
+          *(uint2*)&s.A[ii][j0]     = f2bf4(a[0], a[1], a[2], a[3]);
+          *(uint2*)&s.A[ii][j0 + 4] = f2bf4(a[4], a[5], a[6], a[7]);
+        }
+        lds_barrier();                                         // physical sA visible
+        {
+          const unsigned short* pA = rowP(&s.A[0][0], AP, mt * 16, lane);
+          const unsigned short* pdn = rowP(&s.D[0][0], DP, nt * 16, lane) + sj * BT;
+#pragma unroll
+          for (int sk = 0; sk < BT / 16; ++sk) {
+            const int ko = sk * 16;
+            const v8bf b = fragP(pA + ko);
+            O[ph] = mma(fragP(pdn + ko), b, O[ph]);
+          }
+        }
+        lds_barrier();                                         // sA/K reads retired
+      }
+
+      // K <- gs*K in place, now that every raw-K score read for this source half has retired.
+#pragma unroll
+      for (int u = 0; u < BT * (KD / 4) / NTHR; ++u) {
+        const int idx = tid + u * NTHR;
+        const int t = idx / (KD / 4), c = (idx % (KD / 4)) * 4;
+        const float f = s.gv[sj * BT + t];
+        unsigned short* kp = &s.k[t][c];
+        *(uint2*)kp = f2bf4(bf2f(kp[0]) * f, bf2f(kp[1]) * f,
+                             bf2f(kp[2]) * f, bf2f(kp[3]) * f);
+      }
+      lds_barrier();                                           // decayed K visible
+      {
+        const unsigned short* pvn[SVT];
+#pragma unroll
+        for (int j = 0; j < SVT; ++j)
+          pvn[j] = rowP(&s.D[0][0], DP, (vt0 + j) * 16, lane) + sj * BT;
+#pragma unroll
+        for (int sk = 0; sk < BT / 16; ++sk) {
+          v8bf bv[SVT];
+#pragma unroll
+          for (int j = 0; j < SVT; ++j) bv[j] = fragP(pvn[j] + sk * 16);
+#pragma unroll
+          for (int ki = 0; ki < SKT; ++ki) {
+            const v8bf ak = fragT(&s.k[0][0], KP, (kt0 + ki) * 16, sk * 16, lane);
+#pragma unroll
+            for (int j = 0; j < SVT; ++j)
+              St[ki * SVT + j] = mma(ak, bv[j], St[ki * SVT + j]);
+          }
         }
       }
-      // Issue one k step's LDS reads against the previous step's WMMAs (per step: 5 LDS
-      // fragments, 1 global q fragment = 2 loads, 6 WMMA). Otherwise the scheduler sinks each
-      // read onto its consumer and every WMMA waits on a full s_wait_dscnt 0x0 drain.
-      // GRAN k steps per group. Coarser is better: the group barrier pins the order at every
-      // boundary, and a per-step pattern over-constrains a loop the scheduler can interleave.
-#define GRAN 2
-#pragma unroll
-      for (int i = 0; i < KD / (16 * GRAN); ++i) {
-        __builtin_amdgcn_sched_group_barrier(0x020, 2 * GRAN, 0);
-        __builtin_amdgcn_sched_group_barrier(0x100, MLDS * GRAN, 0);
-        __builtin_amdgcn_sched_group_barrier(0x008, MWMA * GRAN, 0);
-      }
-    }
-    {
-      float g = scale * s.ge[mt * 16 + lo];             // token index is constant per lane
-#pragma unroll
-      for (int i = 0; i < NTV; ++i)
-#pragma unroll
-        for (int e = 0; e < 8; ++e) O[i][e] *= g;
-    }
-    // W = beta * (V - ge*U)   (beta folded here: (A*beta_col)@W == A@(beta_row*W))
-    {
-      float wa[NTV][8];
-#pragma unroll
-      for (int e = 0; e < 8; ++e) {           // beta / ge read once for both tiles
-        const int tok = mt * 16 + 8 * hi + e;
-        const float f = s.bt[tok], g = s.ge[tok];
-#pragma unroll
-        for (int i = 0; i < NTV; ++i)
-          wa[i][e] = f * (bf2f(s.D[tok][(ntb + i) * 16 + lo]) - g * u[i][e]);
-      }
-#pragma unroll
-      for (int i = 0; i < NTV; ++i) {
-        unsigned short* wp = &s.W[(ntb + i) * 16 + lo][mt * 16 + 8 * hi];
-        *(uint2*)wp       = f2bf4(wa[i][0], wa[i][1], wa[i][2], wa[i][3]);
-        *(uint2*)(wp + 4) = f2bf4(wa[i][4], wa[i][5], wa[i][6], wa[i][7]);
-      }
-    }
-    // sA = scale * e^{g_i-g_j} * tril(P). Row ii is constant per lane and the eight g_j are
-    // uniform per 16 lanes: eight broadcast LDS reads, v_sub and v_exp per tile (log(scale) is
-    // in the exponent). Where kept, g_i - g_j <= 0, so the exp cannot overflow.
-    {
-      const int ii = mt * 16 + lo;
-      const float gis = s.gg[ii] + lgs;
-#pragma unroll
-      for (int i = 0; i < NTV; ++i) {
-        const int j0 = (ntb + i) * 16 + 8 * hi;
-        float a[8];
-#pragma unroll
-        for (int e = 0; e < 8; ++e)
-          a[e] = (j0 + e <= ii) ? p[i][e] * __expf(gis - s.gg[j0 + e]) : 0.f;
-        *(uint2*)&s.A[ii][j0]     = f2bf4(a[0], a[1], a[2], a[3]);
-        *(uint2*)&s.A[ii][j0 + 4] = f2bf4(a[4], a[5], a[6], a[7]);
-      }
-    }
-    lds_barrier();                                           // (2)
-
-    // ---- V' = gv * (A @ W)  -> D (transposed store is one contiguous pair of dwords)
-    {
-      v8f d[NTV];
-#pragma unroll
-      for (int i = 0; i < NTV; ++i) d[i] = (v8f){};
-      const unsigned ao = rowGo((unsigned)ars, mt * 16, lim, lane);
-#define paf(ko) fragGo(ag, ao + (ko))
-      const unsigned short* pwn[NTV];
-#pragma unroll
-      for (int i = 0; i < NTV; ++i) pwn[i] = rowP(&s.W[0][0], WP, (ntb + i) * 16, lane);
-#define pwnf(i, ko) fragP(pwn[i] + (ko))
-#pragma unroll
-      for (int sk = 0; sk < BT / 16; ++sk) {
-        const int ko = sk * 16;
-        v8bf a = paf(ko);
-#pragma unroll
-        for (int i = 0; i < NTV; ++i) d[i] = mma(a, pwnf(i, ko), d[i]);
-      }
-      // Per group: SB steps x (1 global A fragment, NTV LDS, NTV WMMA).
-#pragma unroll
-      for (int i = 0; i < BT / (16 * SB); ++i) {
-        __builtin_amdgcn_sched_group_barrier(0x020, 2 * SB, 0);
-        __builtin_amdgcn_sched_group_barrier(0x100, NTV * SB, 0);
-        __builtin_amdgcn_sched_group_barrier(0x008, NTV * SB, 0);
-      }
-#pragma unroll
-      for (int i = 0; i < NTV; ++i) {
-        unsigned short* dp = &s.D[(ntb + i) * 16 + lo][mt * 16 + 8 * hi];
-        *(uint2*)dp       = f2bf4(d[i][0], d[i][1], d[i][2], d[i][3]);
-        *(uint2*)(dp + 4) = f2bf4(d[i][4], d[i][5], d[i][6], d[i][7]);
-      }
-    }
-    // K <- gs * K in place, for the state's V'^T @ K: (diag(gs) V')^T K == V'^T (diag(gs) K),
-    // and K is otherwise dead. All raw-K reads (U, P) retired before barrier (2); s.k is
-    // restaged next chunk; barrier (3) publishes the scaled K. A decayed copy of V' would need
-    // an extra barrier, since s.S is the only free buffer and SWRITE races the state matmul.
-#pragma unroll
-    for (int u = 0; u < BT * (KD / 4) / NTHR; ++u) {
-      const int idx = tid + u * NTHR;
-      const int t = idx / (KD / 4), c = (idx % (KD / 4)) * 4;
-      const float f = s.gv[t];
-      unsigned short* kp = &s.k[t][c];
-      *(uint2*)kp = f2bf4(bf2f(kp[0]) * f, bf2f(kp[1]) * f,
-                           bf2f(kp[2]) * f, bf2f(kp[3]) * f);
-    }
-    lds_barrier();                                           // (3)
-
-    // ---- O += sA @ V' ; store.  V' also feeds the state update, unchanged.
-    {
-      const unsigned short* pA = rowP(&s.A[0][0], AP, mt * 16, lane);
-      const unsigned short* pdn[NTV];
-#pragma unroll
-      for (int i = 0; i < NTV; ++i) pdn[i] = rowP(&s.D[0][0], AP, (ntb + i) * 16, lane);
-#define pAf(ko)     fragP(pA + (ko))
-#define pdnf(i, ko) fragP(pdn[i] + (ko))
-#pragma unroll
-      for (int sk = 0; sk < BT / 16; ++sk) {
-        const int ko = sk * 16;
-        v8bf b = pAf(ko);
-#pragma unroll
-        for (int i = 0; i < NTV; ++i) O[i] = mma(pdnf(i, ko), b, O[i]);
-      }
-      // Per group: SB steps x (1 + NTV LDS fragments, NTV WMMA).
-#pragma unroll
-      for (int i = 0; i < BT / (16 * SB); ++i) {
-        __builtin_amdgcn_sched_group_barrier(0x100, (1 + NTV) * SB, 0);
-        __builtin_amdgcn_sched_group_barrier(0x008, NTV * SB, 0);
-      }
-    }
-    {
-      int tok = mt * 16 + lo;
-      if (tok < nval) {
-        unsigned short* op = o + ((size_t)(c0 + tok) * H + hv) * VD + v0;
-#pragma unroll
-        for (int i = 0; i < NTV; ++i) {
-          unsigned short* q2 = op + (ntb + i) * 16 + 8 * hi;
-          *(uint2*)q2       = f2bf4(O[i][0], O[i][1], O[i][2], O[i][3]);
-          *(uint2*)(q2 + 4) = f2bf4(O[i][4], O[i][5], O[i][6], O[i][7]);
-        }
-      }
+      lds_barrier();                                           // K reusable / state complete
     }
 
-    // ---- S = e^{gl} * S + V'^T @ (gs*K)   (B needs K as [dim][token] -> strided fragT)
-    {
-      const float ec = __expf(gl);            // gl <= 0: no lam, the decay is already on K
-#pragma unroll
-      for (int t = 0; t < NST; ++t)
-#pragma unroll
-        for (int e = 0; e < 8; ++e) St[t][e] *= ec;
-      const unsigned short* pvn[SVT];
-#pragma unroll
-      for (int j = 0; j < SVT; ++j) pvn[j] = rowP(&s.D[0][0], AP, (vt0 + j) * 16, lane);
-#define pvnf(j, ko) fragP(pvn[j] + (ko))
-#pragma unroll
-      for (int sk = 0; sk < BT / 16; ++sk) {
-        v8bf bv[SVT];
-#pragma unroll
-        for (int j = 0; j < SVT; ++j) bv[j] = pvnf(j, sk * 16);
-#pragma unroll
-        for (int ki = 0; ki < SKT; ++ki) {
-          v8bf ak = fragT(&s.k[0][0], KP, (kt0 + ki) * 16, sk * 16, lane);  // K^T: m = k-dim
-#pragma unroll
-          for (int j = 0; j < SVT; ++j)
-            St[ki * SVT + j] = mma(ak, bv[j], St[ki * SVT + j]);
-        }
-      }
-      // Per group: SS steps x (SKT fragT of 8 scalar reads each + SVT fragP, NST WMMA).
-#pragma unroll
-      for (int i = 0; i < BT / (16 * SS); ++i) {
-        __builtin_amdgcn_sched_group_barrier(0x100, (8 * SKT + SVT) * SS, 0);
-        __builtin_amdgcn_sched_group_barrier(0x008, NST * SS, 0);
-      }
-    }
-    // No barrier needed: s.S aliases nothing, and barrier (2) proves every wave finished its
-    // U/O reads of s.S this chunk.
+    // Publish the once-updated logical-C64 state for the next chunk's U and Q@S products.
     SWRITE();
-    lds_barrier();                                           // (4)
+    lds_barrier();
+    {
+#pragma unroll
+      for (int ph = 0; ph < 2; ++ph) {
+        const int tok = ph * BT + mt * 16 + lo;
+        if (tok < nval) {
+          unsigned short* op = o + ((size_t)(c0 + tok) * H + hv) * VD + v0;
+          unsigned short* q2 = op + nt * 16 + 8 * hi;
+          *(uint2*)q2       = f2bf4(O[ph][0], O[ph][1], O[ph][2], O[ph][3]);
+          *(uint2*)(q2 + 4) = f2bf4(O[ph][4], O[ph][5], O[ph][6], O[ph][7]);
+        }
+      }
+    }
   }
 
   if constexpr (!HT) return;
@@ -475,7 +405,7 @@ extern "C" int r4d_gdn_chunk_scan_k128_v128_c64_bf16_sidx(
     long state_head_stride,
     int N, int H, int Hg, int K, int V, int bt, float scale, int state_fp16, void* stream)
 {
-  if (K != KD || V != VD || bt != BT) return -1;
+  if (K != KD || V != VD || bt != LC) return -1;
   // hq = hv / (H / Hg) truncates: H not a multiple of Hg would silently map v heads to the wrong
   // k heads. Refused with -2, as in the kkt_solve and recurrent_update siblings.
   if (Hg <= 0 || H % Hg) return -2;
@@ -517,7 +447,7 @@ extern "C" int r4d_gdn_chunk_scan_k128_v128_c64_bf16(
 extern "C" void r4d_gdn_dims(int* head_k, int* head_v, int* chunk) {
   if (head_k) *head_k = KD;
   if (head_v) *head_v = VD;
-  if (chunk)  *chunk  = BT;
+  if (chunk)  *chunk  = LC;
 }
 
 // ============================================================== the plugin ABI entry points
