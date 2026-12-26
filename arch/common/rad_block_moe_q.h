@@ -2183,6 +2183,15 @@ inline int MoeQ::declare(RadBuilder* b, Names& nm, const Geom& geom, int l,
                 if (!dtype || std::strcmp(dtype, "i8a8h") != 0) { all_fused = false; break; }
                 const int64_t w0 = co.w_local > 0 ? co.w_local : wq[0];
                 const int64_t w1 = co.w_local > 0 ? co.w_local : wq[1];
+                /* Decode-band guard: the kernel only fuses when 2*T <= 3*n_expert
+                 * (T = rows*top_k, n_expert = co.len); at the step guard's rows <= 2
+                 * that is 4*top_k <= 3*co.len. Outside the band the kernel takes the
+                 * prefill path, writing BF16 egu only and leaving cq/cs stale -- so a
+                 * small cohort must fall back to op[0] + gq_exp, never skip gq_exp.
+                 * Class widths are 128-aligned for the fused 128-group epilogue. */
+                if (4 * c.top_k > 3 * co.len || (w0 & 127) || (w1 & 127)) {
+                    all_fused = false; break;
+                }
                 const std::vector<rad_weight> tab = tables(co, w_gu, w_gus);
                 const RadParam pf[] = { RAD_RANGE("M", 1, c.rows), RAD_INT("N", gu * w0),
                                         RAD_INT("K", g.n_embd), RAD_INT("n_expert", co.len),
