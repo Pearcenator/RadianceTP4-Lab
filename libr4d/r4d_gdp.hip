@@ -4039,12 +4039,12 @@ __device__ __forceinline__ void split8_swz(v8f v, unsigned short* h, unsigned sh
 }
 // fragTO_b32 over a swizzled pitch-128 kr: rows row0..row0+3 at logical col 4*hi, each row
 // chunk-swizzled independently, then the same perm/DPP exchange as fragTO_b32.
-__device__ __forceinline__ v8bf fragTO_swz(const char* sb, unsigned base, int row0, int hi, bool odd) {
+__device__ __forceinline__ v8bf fragTO_swz(const char* sb, unsigned base, int row0, int col, bool odd) {
   uint32_t d[4];
 #pragma unroll
   for (int i = 0; i < 4; ++i) {
     const int r = row0 + i;
-    d[i] = *(const uint32_t*)(sb + base + (unsigned)((r * 128 + gdp_swz_col(r, 4 * hi, 16)) * 2));
+    d[i] = *(const uint32_t*)(sb + base + (unsigned)((r * 128 + gdp_swz_col(r, col, 16)) * 2));
   }
   const uint32_t a0 = __builtin_amdgcn_perm(d[1], d[0], 0x05040100u);
   const uint32_t b0 = __builtin_amdgcn_perm(d[1], d[0], 0x07060302u);
@@ -4140,7 +4140,6 @@ __device__ __noinline__ void gdp_stage_tw_pt_8w(ScanSmem32_8w<HN>& sm, GdpArgs g
   const unsigned short* ptb = sc.pt + ((long)h * sc.T + qtok0) * 128;
   constexpr int kTwLds[4] = { ScanSmem32_8w<HN>::kTwB0, ScanSmem32_8w<HN>::kTwB1,
                               ScanSmem32_8w<HN>::kTwB2, ScanSmem32_8w<HN>::kTwB3 };
-  constexpr int kTwGbl[4] = { 0, 320, 896, 1728 };
   constexpr int kTwPitch[4] = { 16, 32, 48, 64 };
   constexpr int kTwChunks[4] = { 2, 4, 6, 8 };
   constexpr int kTwCum[4] = { 0, 32, 96, 192 };   // uint4s per plane before each block
@@ -4159,7 +4158,13 @@ __device__ __noinline__ void gdp_stage_tw_pt_8w(ScanSmem32_8w<HN>& sm, GdpArgs g
       else if (sub >= 96) b = 2;
       else if (sub >= 32) b = 1;
       const int row = (sub - kTwCum[b]) / kTwChunks[b], chunk = (sub - kTwCum[b]) % kTwChunks[b];
-      const r4d_u32x4 v = row < Lc ? *(const r4d_u32x4*)(twb + kTwGbl[b] + row * kTwPitch[b] + chunk * 8) : z4;
+      // Global Tw (prep packer): per-row hi/lo interleaved; B2 hi chunks >=2 sit in B2b.
+      int gb = b == 0 ? 0 : b == 1 ? 512 : b == 2 ? (plane ? 2048 : 1536) : 3072;
+      int gs = b == 0 ? 32 : b == 1 ? 64 : b == 2 ? (plane ? 64 : 32) : 128;
+      int go = plane ? (b == 0 ? 16 : b == 1 ? 32 : b == 2 ? 16 : 64) : 0;
+      if (b == 2 && !plane && chunk >= 2) { gb = 2048; gs = 64; go = -16; }
+      const int goff = gb + row * gs + go + chunk * 8;
+      const r4d_u32x4 v = row < Lc ? *(const r4d_u32x4*)(twb + goff) : z4;
       unsigned short* dst = (plane ? &sm.y.p2.twl[0] : &sm.y.p2.twh[0]) + kTwLds[b] +
                             row * kTwPitch[b] +
                             (b == 2 ? chunk * 8 : gdp_swz_col(row, chunk * 8, kTwChunks[b]));
@@ -4190,7 +4195,7 @@ __device__ __noinline__ void gdp_stage_tw_pt_8w(ScanSmem32_8w<HN>& sm, GdpArgs g
 }
 
 template <int HN>
-__global__ __launch_bounds__(256) R4D_WAVES(HN == 3 ? 2 : 4) void r4d_gdp_scan_v32_8w_kernel(GdpArgs g, GdpScr sc) {
+__global__ __launch_bounds__(256) R4D_WAVES(4) void r4d_gdp_scan_v32_8w_kernel(GdpArgs g, GdpScr sc) {
   __shared__ ScanSmem32_8w<HN> sm;
   constexpr int kPt0K = ScanSmem32_8w<HN>::kPt0K;
   constexpr int kPt0P = ScanSmem32_8w<HN>::kPt0P;
@@ -4344,7 +4349,7 @@ __global__ __launch_bounds__(256) R4D_WAVES(HN == 3 ? 2 : 4) void r4d_gdp_scan_v
       sched_barrier();
 #pragma unroll
       for (int ks = 0; ks < GKD / 16; ++ks) {
-        const v8bf a = fragS(sbase, oKr, mt * 16 + lo, 4 * hi + ks * 16, 128);
+        const v8bf a = fragS(sbase, oKr, (mt & 1) * 16 + lo, 4 * hi + ks * 16, 128);
         acc = mma(a, fragS(sbase, oHi, nt * 16 + lo, 4 * hi + ks * 16, 128), acc);
         acl = mma(a, fragS(sbase, oLo, nt * 16 + lo, 4 * hi + ks * 16, 128), acl);
       }
@@ -4357,6 +4362,7 @@ __global__ __launch_bounds__(256) R4D_WAVES(HN == 3 ? 2 : 4) void r4d_gdp_scan_v
         xv[4 + r] = bf16w_lo(pv1[r]) - sm.y.p1.egr[i0 + 4 + r] * acc[4 + r];
       }
     }
+    lds_barrier();                                            // all half-1 K reads done; kx reusable
     // Both K halves dead: X^T into the kx union.
     split8_swz(xv, &sm.kx.x.xh[0][0], &sm.kx.x.xl[0][0], nt * 16 + lo, mt * 16 + 8 * hi, 64);
     lds_barrier();                                            // (3) X ready; p1 still live for q.H0
@@ -4475,11 +4481,10 @@ __global__ __launch_bounds__(256) R4D_WAVES(HN == 3 ? 2 : 4) void r4d_gdp_scan_v
 #pragma unroll
         for (int t = 0; t < 2; ++t) {
           const int st_kt = 2 * (w >> 1) + t, st_et = w & 1;
-          (void)st_kt;
-#pragma unroll
+#pragma unroll 1
           for (int ks_rel = 0; ks_rel < 2; ++ks_rel) {
             const int ks = half * 2 + ks_rel;   // ascending: 0,1 then 2,3
-            const v8bf a = fragTO_swz(sbase, oKr, kr_row0 + ks_rel * 16, hi, odd);
+            const v8bf a = fragTO_swz(sbase, oKr, kr_row0 + ks_rel * 16, st_kt * 16 + (lo & ~1), odd);
             St[t] = mma(a, fragS(sbase, oUh, st_et * 16 + lo, 4 * hi + ks * 16, 64), St[t]);
             Sl[t] = mma(a, fragS(sbase, oUl, st_et * 16 + lo, 4 * hi + ks * 16, 64), Sl[t]);
           }
