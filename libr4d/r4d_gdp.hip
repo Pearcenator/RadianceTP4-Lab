@@ -3137,8 +3137,10 @@ __global__ __launch_bounds__(256) void r4d_gdp_scan_kernel(GdpArgs g, GdpScr sc)
     if constexpr (FUSE) {
       if (qrow < kMaxQ && qrow < nq) {
         pq0 = gdp_conv4(g, g.q, g.qp, h * GKD + qpart * 8, c0_div + qrow, b0, cslot, warm);
+        __asm__ volatile("" : "+v"(pq0) : : "memory");
         pq1 = gdp_conv4(g, g.q, g.qp, h * GKD + 64 + qpart * 8, c0_div + qrow, b0, cslot, warm);
       }
+      __asm__ volatile("" : "+v"(pq0), "+v"(pq1) : : "memory");
     } else if (qrow < kMaxQ && qrow < nq) {
       const unsigned short* qp = g.q + (long)(qtok0 + qrow) * g.qp + (long)h * GKD + qpart * 8;
       pq0 = *(const r4d_u32x4*)qp;
@@ -3722,13 +3724,13 @@ __global__ __launch_bounds__(256) R4D_WAVES(HN >= 3 ? 6 : 4) void r4d_gdp_scan_v
       const int d0 = w * 16 + 8 * hi;
       split8_v8f_u2(St, &sm.y.p1.hi[lo][d0], &sm.y.p1.lo[lo][d0]);
     }
-    st_u4_u2(&sm.kr[kr0 + 0 ][kpart * 8], pk0);
-    st_u4_u2(&sm.kr[kr0 + 16][kpart * 8], pk1);
-    st_u4_u2(&sm.kr[kr0 + 32][kpart * 8], pk2);
-    st_u4_u2(&sm.kr[kr0 + 48][kpart * 8], pk3);
-    if (HN < 4 || qrow < 16) {
-      st_u4_u2(&sm.y.p1.qr[qrow][0 + qpart * 8], pq0);
-      st_u4_u2(&sm.y.p1.qr[qrow][64 + qpart * 8], pq1);
+      st_u4_u2(&sm.kr[kr0 + 0 ][kpart * 8], pk0);
+      st_u4_u2(&sm.kr[kr0 + 16][kpart * 8], pk1);
+      st_u4_u2(&sm.kr[kr0 + 32][kpart * 8], pk2);
+      st_u4_u2(&sm.kr[kr0 + 48][kpart * 8], pk3);
+      if (HN < 4 || qrow < 16) {
+        st_u4_u2(&sm.y.p1.qr[qrow][0 + qpart * 8], pq0);
+        st_u4_u2(&sm.y.p1.qr[qrow][64 + qpart * 8], pq1);
     }
     if (tid < GCL) sm.y.p1.egr[tid] = pe;
     else if (tid < GCL + GQR) sm.y.p1.egq[tid - GCL] = pe;
