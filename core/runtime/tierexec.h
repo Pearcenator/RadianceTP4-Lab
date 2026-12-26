@@ -274,6 +274,14 @@ private:
     void warn_once(const char* what, int st);
     int  run_rows(const Resolved& r, bool scatter, const GroupInfo& gi, int64_t layer,
                   void* stage_base, const int32_t* d_idx, int64_t n_jobs);
+    /* One launch for every layer of a group whose staging entry is exactly its layers
+     * (the sole non-zero group: entry_bytes == n_layers * frag, off == 0). The pool is
+     * already dense (layer_stride == n_blocks * frag), so a flattened index
+     * l*n_blocks + block addresses every layer through the same uniform-stride row op,
+     * and the staging rows are contiguous in the same (job, layer) order. Same op
+     * schema as run_rows; only the operand extents and the index layout change. */
+    int  run_rows_fused(const Resolved& r, bool scatter, const GroupInfo& gi,
+                        void* stage_base, const int32_t* d_idx, int64_t n_jobs);
     /* One strided copy per window per run of consecutive arena slots, `n` entries starting at job
      * `first` of `order`. To host when `out` (the replicated window from the leader only), from
      * host otherwise. */
@@ -328,6 +336,17 @@ private:
     static constexpr int kRing = 4;
     int32_t*  idx_host_ = nullptr;  /* pinned: copy region, then kRing restore regions */
     int32_t*  idx_dev_ = nullptr;
+    /* Multi-layer fusion (run_rows_fused): set when exactly one non-zero group moves,
+     * so a staging entry is that group's layers end to end. fused_gi_ is its gi_ slot;
+     * the fused index buffers hold max(max_copy_, max_chain_) * n_layers entries. */
+    bool      fused_ = false;
+    size_t    fused_gi_ = 0;
+    int32_t*  fused_host_ = nullptr;  /* pinned */
+    int32_t*  fused_dev_ = nullptr;
+    /* Host rows run synchronously in-thread, so a stream drain is needed only once per
+     * run of async work ahead of them (a copy, an index upload, an event wait), not
+     * before every per-layer launch. Set whenever async work is enqueued on stream_. */
+    bool      stream_dirty_ = true;
     int64_t   copy_idx_ = 0;        /* entries a copy region holds, per group */
     int64_t   chain_idx_ = 0;       /* entries a restore region holds, per group */
     RadEvent  ring_ev_[kRing] = {};
