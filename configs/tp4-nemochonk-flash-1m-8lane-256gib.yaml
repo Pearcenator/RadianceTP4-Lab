@@ -2,8 +2,8 @@
 # 8-lane long-context TP4 preset for NemoChonk-Flash-422B-A24B-Preview
 # (165.60 GiB IQ3R-Pruned GPTQ). Uses Candidate 1B SDSA FP8 KV streaming with
 # `mtp-fp8-kv: "on"` (single 13-layer FP8 core KV group) and 1.5M shared host-mirror
-# tokens. Pair with `RAD_NEMO_SHARED_MIRROR=1 RAD_NEMO_INDEX_SHARD=1 RADIANCE_NEMO_WARM_KV=1`
-# to cut the TP4 host mirror 4x and shard SDSA index keys across all 4 cards.
+# tokens. Pair with `RAD_NEMO_SHARED_MIRROR=1 RADIANCE_NEMO_WARM_KV=1` to cut the TP4
+# host mirror 4x (19.5 GiB shared vs 78 GiB replicated) with selective warm-ring eviction.
 # Edit `model:` and `draft-vocab:` paths before starting.
 server:
   host: 127.0.0.1

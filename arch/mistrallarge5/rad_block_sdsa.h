@@ -264,12 +264,18 @@ struct Sdsa {
                                  "index, and at least 256 batched tokens\n");
             return RAD_E_UNSUPPORTED;
         }
-        if ((w->striped || w->shared || w->distributed) &&
+        if ((w->striped || w->distributed) &&
             (g.world != 4 || g.rank < 0 || g.rank >= 4 || idx_heads != kIdxHeads ||
              g.n_embd != kEmbd || heads_all != kHeads || g.max_ctx != 262144 ||
-             !g.wire_exact || (w->shared && g.kv_resident <= 0))) {
-            std::fprintf(stderr, "mistrallarge5: TP4 index/mirror options require Nano, exact TP4, "
-                                 "262144-token context, and --kv-streaming for mirror sharing\n");
+             !g.wire_exact)) {
+            std::fprintf(stderr, "mistrallarge5: TP4 index shard/distributed options require Nano, "
+                                 "exact TP4, and 262144-token context\n");
+            return RAD_E_UNSUPPORTED;
+        }
+        if (w->shared &&
+            (g.world != 4 || g.rank < 0 || g.rank >= 4 || !g.wire_exact || g.kv_resident <= 0)) {
+            std::fprintf(stderr, "mistrallarge5: RAD_NEMO_SHARED_MIRROR requires exact TP4 and "
+                                 "--kv-streaming\n");
             return RAD_E_UNSUPPORTED;
         }
         if (w->distributed) {
@@ -436,9 +442,9 @@ struct Sdsa {
          * block-granular kv_resolve's ids. */
         const bool stream_core =
             cfg.stream_ok && g.kv_resident > 0 && rad_op_declared(b, "kv_store_streamed") != 0;
-        if ((w.striped || w.shared || w.distributed) && idx_heads != kIdxHeads) {
-            std::fprintf(stderr, "mistrallarge5: TP4 index/mirror options require four index "
-                                 "heads on every layer, including MTP\n");
+        if ((w.striped || w.distributed) && idx_heads != kIdxHeads) {
+            std::fprintf(stderr, "mistrallarge5: TP4 index shard/distributed options require four "
+                                 "index heads on every layer, including MTP\n");
             return RAD_E_UNSUPPORTED;
         }
         if (w.shared && (!stream_core || !cfg.fp8_kv)) {

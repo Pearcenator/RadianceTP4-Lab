@@ -2056,7 +2056,8 @@ __device__ __forceinline__ void dsa_token_score8_reg_body() {
                 float sv[4];
 #pragma unroll
                 for (int ct = 0; ct < 4; ++ct) {
-                    float val = dsa_relu(acc[rt][ct][0]) * c0.x;
+                    float val = 0.0f;
+                    val += dsa_relu(acc[rt][ct][0]) * c0.x;
                     val += dsa_relu(acc[rt][ct][1]) * c0.y;
                     val += dsa_relu(acc[rt][ct][2]) * c0.z;
                     val += dsa_relu(acc[rt][ct][3]) * c0.w;
@@ -2097,7 +2098,8 @@ __device__ __forceinline__ void dsa_token_score8_reg_body() {
 #pragma unroll
             for (int ct = 0; ct < 4; ++ct) {
                 const int tok = t0 + ct * 16 + col;
-                float val = dsa_relu(acc[rt][ct][0]) * c0.x;
+                float val = 0.0f;
+                val += dsa_relu(acc[rt][ct][0]) * c0.x;
                 val += dsa_relu(acc[rt][ct][1]) * c0.y;
                 val += dsa_relu(acc[rt][ct][2]) * c0.z;
                 val += dsa_relu(acc[rt][ct][3]) * c0.w;
