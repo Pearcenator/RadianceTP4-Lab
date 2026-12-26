@@ -177,13 +177,20 @@ void r4d_attn_prefill_kernel(const R4DArgs a)
     constexpr int VSOFF = I8 ? 2 * HEAD_DIM + 2 : I4R ? KSOFF + 2
                         : K6 ? HEAD_DIM * 21 / 16 : HEAD_DIM * 3 / 2;
     constexpr int KHOFF = HEAD_DIM, VHOFF = HEAD_DIM + HEAD_DIM / 4;
-    constexpr int GPREV = ((OPT & O_GPREV) && !V4 && !KVP) ? 1 : 0;
+    // Measured H256/TILE16 forms that benefit from shorter Q/V live ranges. Other geometries and
+    // the GQA6 forms that regressed retain their original schedule and code generation.
+    constexpr int H256TUNE = HEAD_DIM == 256 && TILE == 16 &&
+                             (BS == 4 || (!KVP && !(OPT & O_PSPLIT)));
+    // Next-tile prefetch pushes the tuned forms into local-memory scratch, so fetch each tile in
+    // its own staging phase instead. Untuned forms retain the original prefetch bit-for-bit.
+    constexpr int GPREV = (!H256TUNE && (OPT & O_GPREV) && !V4 && !KVP) ? 1 : 0;
     constexpr int LDSB  = ((OPT & O_LDSB) && !(KVP && (OPT & O_PSPLIT))) ? 1 : 0;
     constexpr int KWIDE = (OPT & O_KWIDE) ? 1 : 0;
     // fp8_v4 takes none of the three (KLATE, the assume, the scale pack): they gain at 100k but lose
     // 3-7 % at 25k and 50k.
     constexpr int OLDV4 = V4 && !K6;
-    constexpr int KLATE = ((OPT & O_KLATE) && KWIDE && !KVP && !OLDV4) ? 1 : 0;
+    constexpr int KLATE = (!H256TUNE && (OPT & O_KLATE) && KWIDE && !KVP && !OLDV4) ? 1 : 0;
+    constexpr int V4PREV = V4 && !H256TUNE;
     constexpr int QK8   = ((OPT & O_QK8) && !KVP) ? 1 : 0;
     constexpr int PV8   = ((OPT & O_PV8) && !KVP) ? 1 : 0;
     static_assert(!(OPT & (O_QK8 | O_PV8)) || !KVP,
@@ -225,8 +232,12 @@ void r4d_attn_prefill_kernel(const R4DArgs a)
     static_assert((!QK8 && !PV8) || CTG, "the 8-bit fragment maps are written for CONTIG");
 
     constexpr int KSTR8 = HEAD_DIM + 8, VSTR8 = TILE + 8;
+    // At H256/MT=1, reuse one 128-column V tile for the lower and upper PV fragments.  QK and
+    // softmax still run once; the two PV ranges retain their original ascending accumulator order.
+    constexpr int VHALF = H256TUNE && MT == 1 && BS == 4;
+    constexpr int VDIM  = VHALF ? HEAD_DIM / 2 : HEAD_DIM;
     __shared__ uint16_t sK[QK8 ? (TILE * KSTR8 + 1) / 2 : TILE * KSTR];
-    __shared__ uint16_t sV16[PV8 ? (HEAD_DIM * VSTR8 + 1) / 2 : HEAD_DIM * VSTR];
+    __shared__ uint16_t sV16[PV8 ? (VDIM * VSTR8 + 1) / 2 : VDIM * VSTR];
     uint8_t* const sK8 = (uint8_t*)sK;
     uint8_t* const sV8 = (uint8_t*)sV16;
 
@@ -279,7 +290,7 @@ void r4d_attn_prefill_kernel(const R4DArgs a)
 
     frag16 qf[NKS];
     v2i32_r4d qf8[QK8 ? NKS : 1];
-    {
+    auto loadQ = [&]() {
         const uint16_t* qp = (const uint16_t*)a.q
                            + ((size_t)(qoff + qrow) * a.q_heads + qhead) * HEAD_DIM;
         if (I4R && (a.i4r_rot & 1)) {
@@ -296,6 +307,40 @@ void r4d_attn_prefill_kernel(const R4DArgs a)
         #pragma unroll
         for (int t = 0; t < NKS; ++t) {
             // CONTIG reads the 8 dims as one run; the split map takes them 4+4.
+            const uint2 l0 = *(const uint2*)(qp + 16 * t + (CTG ? 8 * h : 4 * h));
+            const uint2 h0 = *(const uint2*)(qp + 16 * t + (CTG ? 8 * h + 4 : 8 + 4 * h));
+            if constexpr (QK8) {
+                const float m_ = FOLDQ ? mul : 1.0f;
+                #define R4D_QB(w) __builtin_bit_cast(float, (w) << 16) * m_, \
+                                  __builtin_bit_cast(float, (w) & 0xffff0000u) * m_
+                qf8[t] = (v2i32_r4d){(int)pk_fp8x4(R4D_QB(l0.x), R4D_QB(l0.y)),
+                                     (int)pk_fp8x4(R4D_QB(h0.x), R4D_QB(h0.y))};
+                #undef R4D_QB
+            } else {
+                qf[t] = D::mk(make_uint2(r4d_qcvt<D, FOLDQ, F16>(l0.x, mul),
+                                         r4d_qcvt<D, FOLDQ, F16>(l0.y, mul)),
+                              make_uint2(r4d_qcvt<D, FOLDQ, F16>(h0.x, mul),
+                                         r4d_qcvt<D, FOLDQ, F16>(h0.y, mul)));
+            }
+        }
+        }
+    };
+    // H256 reloads Q at each tile so its fragments can die after QK instead of staying live across
+    // PV and V staging. H128 retains the original inline one-time load.
+    if constexpr (!H256TUNE) {
+        const uint16_t* qp = (const uint16_t*)a.q
+                           + ((size_t)(qoff + qrow) * a.q_heads + qhead) * HEAD_DIM;
+        if (I4R && (a.i4r_rot & 1)) {
+            static_assert(!I4R || CTG, "the query's rotation reads the contiguous map");
+            static_assert(!I4R || F16, "the rotated query is packed f16");
+            uint32_t qw[16][4];
+            r4d_i4r::rot256_frag_pk(qp, lane, FOLDQ ? mul : 1.0f, qw);
+            #pragma unroll
+            for (int t = 0; t < NKS; ++t)
+                qf[t] = D::mk(make_uint2(qw[t][0], qw[t][1]), make_uint2(qw[t][2], qw[t][3]));
+        } else {
+        #pragma unroll
+        for (int t = 0; t < NKS; ++t) {
             const uint2 l0 = *(const uint2*)(qp + 16 * t + (CTG ? 8 * h : 4 * h));
             const uint2 h0 = *(const uint2*)(qp + 16 * t + (CTG ? 8 * h + 4 : 8 + 4 * h));
             if constexpr (QK8) {
@@ -373,13 +418,14 @@ void r4d_attn_prefill_kernel(const R4DArgs a)
         return m < 0;
     };
     uint32_t v4c[U4][I8 ? 4 : 2], v4s[U4][2], v4h[R6 ? U4 : 1][2];
-    auto fetchV4_impl = [&](auto check_miss_tag, int k0, const int* blks) {
+    auto fetchV4_impl = [&](auto check_miss_tag, int k0, const int* blks, int half) {
         constexpr bool CHECK_MISS = decltype(check_miss_tag)::value;
         #pragma unroll
         for (int r = 0; r < U4; ++r) {
             const int u = tid + r * NTHR;
             if (NP4 % NTHR == 0 || u < NP4) {
                 const int kp = u % (TILE / 2), o = u / (TILE / 2);
+                if (VHALF && half >= 0 && (o < HEAD_DIM / 16 ? 0 : 1) != half) continue;
                 uint32_t sc[2];
                 #pragma unroll
                 for (int j = 0; j < 2; ++j) {
@@ -418,14 +464,14 @@ void r4d_attn_prefill_kernel(const R4DArgs a)
     };
     /* A wave-uniform missing-page test keeps the common tile path straight-line (no per-key
      * branch/join forcing load waits between prefetches inside the unrolled loop). */
-    auto fetchV4 = [&](int k0, const int* blks) {
+    auto fetchV4 = [&](int k0, const int* blks, int half = -1) {
         if constexpr (BTS) {
             if (__builtin_expect(!tile_has_miss(blks), 1))
-                fetchV4_impl(std::false_type{}, k0, blks);
+                fetchV4_impl(std::false_type{}, k0, blks, half);
             else
-                fetchV4_impl(std::true_type{}, k0, blks);
+                fetchV4_impl(std::true_type{}, k0, blks, half);
         } else {
-            fetchV4_impl(std::true_type{}, k0, blks);
+            fetchV4_impl(std::true_type{}, k0, blks, half);
         }
     };
     // i6r: a key's nibble word `c` and chunk word `hb` as offset-binary bytes, even dims of the
@@ -435,13 +481,14 @@ void r4d_attn_prefill_kernel(const R4DArgs a)
         const uint32_t p = od ? (half ? hb >> 2 : hb << 2) : (half ? hb : hb << 4);
         return (n | (p & 0x30303030u)) ^ 0x20202020u;
     };
-    auto storeV4 = [&]() {
+    auto storeV4 = [&](int half = -1) {
         typedef _Float16 h2 __attribute__((ext_vector_type(2)));
         #pragma unroll
         for (int r = 0; r < U4; ++r) {
             const int u = tid + r * NTHR;
             if (NP4 % NTHR == 0 || u < NP4) {
                 const int kp = u % (TILE / 2), o = u / (TILE / 2);
+                if (VHALF && half >= 0 && (o < HEAD_DIM / 16 ? 0 : 1) != half) continue;
                 // Codes are two's complement nibbles; ^ 8 makes them offset binary (value + 8). i8:
                 // bytes, ^ 0x80; `n` is a key's dims 0-3 of the octet and `m` its dims 4-7.
                 const uint32_t n0 = I8 ? v4c[r][0] ^ 0x80808080u
@@ -461,8 +508,9 @@ void r4d_attn_prefill_kernel(const R4DArgs a)
                 // i6r's u runs to 63, less 544.
                 constexpr float VB = I8 ? 1152.0f : R6 ? 544.0f : I4R ? 520.0f : 1032.0f;
                 const h2 bias = { (_Float16)VB, (_Float16)VB };
-                uint16_t* dst = &sV16[(o * 8) * VSTR + 2 * kp];
-                uint8_t* dst8 = &sV8[(o * 8) * VSTR8 + 2 * kp];
+                const int os = VHALF && half > 0 ? o - HEAD_DIM / 16 : o;
+                uint16_t* dst = &sV16[(os * 8) * VSTR + 2 * kp];
+                uint8_t* dst8 = &sV8[(os * 8) * VSTR8 + 2 * kp];
                 #pragma unroll
                 for (int b = 0; b < 4; ++b) {
                     // Byte b of the first key's word low, of the second key's word in the high half:
@@ -579,7 +627,7 @@ void r4d_attn_prefill_kernel(const R4DArgs a)
         }
     };
 
-    auto fetchV = [&](int k0, const int* blks) {
+    auto fetchV = [&](int k0, const int* blks, int half = -1) {
         #pragma unroll
         for (int r = 0; r < VREGS; ++r) {
             const int idx = warp + r * NWARPS;
@@ -595,14 +643,17 @@ void r4d_attn_prefill_kernel(const R4DArgs a)
                                + (size_t)(kk % BS) * ROWB + HEAD_DIM + d0;
                 const void* p = KVP ? (const void*)((const uint16_t*)a.kv + o)
                                     : (const void*)((const uint8_t*)a.kv + o);
-                // The transpose load is a wave-wide exchange: every lane takes part. A missing
-                // page's key is masked below, so its lane zeroes the loaded value.
+                // The transpose load is a wave-wide exchange: every lane takes part, including
+                // lanes whose store belongs to the other V half. A missing page's key is masked
+                // below, so its lane zeroes the loaded value.
                 r4d_u32x4 vt = __builtin_bit_cast(r4d_u32x4, load_tr_b128(p));
                 if (blk_c < 0) vt = (r4d_u32x4){0u, 0u, 0u, 0u};
+                if (VHALF && half >= 0 && (d0 < HEAD_DIM / 2 ? 0 : 1) != half) continue;
+                const int ds = VHALF && half > 0 ? d0 - HEAD_DIM / 2 : d0;
                 if constexpr (GPREV) {
                     vreg[r] = vt;
                 } else if constexpr (KVP) {
-                    uint16_t* dst = &sV16[(d0 + vj) * VSTR + kg * 8];
+                    uint16_t* dst = &sV16[(ds + vj) * VSTR + kg * 8];
                     *(uint2*)(dst)     = make_uint2(D::from_bf16w(vt.x), D::from_bf16w(vt.y));
                     *(uint2*)(dst + 4) = make_uint2(D::from_bf16w(vt.z), D::from_bf16w(vt.w));
                 } else {
@@ -610,14 +661,14 @@ void r4d_attn_prefill_kernel(const R4DArgs a)
                     const uint32_t lo0 = byte_gather(vt.x, vt.y, 0), lo1 = byte_gather(vt.z, vt.w, 0);
                     const uint32_t hi0 = byte_gather(vt.x, vt.y, 1), hi1 = byte_gather(vt.z, vt.w, 1);
                     if constexpr (PV8) {
-                        *(uint2*)(&sV8[(d0 + 2 * vj)     * VSTR8 + kg * 8]) = make_uint2(lo0, lo1);
-                        *(uint2*)(&sV8[(d0 + 2 * vj + 1) * VSTR8 + kg * 8]) = make_uint2(hi0, hi1);
+                        *(uint2*)(&sV8[(ds + 2 * vj)     * VSTR8 + kg * 8]) = make_uint2(lo0, lo1);
+                        *(uint2*)(&sV8[(ds + 2 * vj + 1) * VSTR8 + kg * 8]) = make_uint2(hi0, hi1);
                     } else {
                         uint32_t wl[4], wh[4];
                         fp8x8_to_16x4w<D>(make_uint2(lo0, lo1), wl);
                         fp8x8_to_16x4w<D>(make_uint2(hi0, hi1), wh);
-                        uint16_t* a0 = &sV16[(d0 + 2 * vj)     * VSTR + kg * 8];
-                        uint16_t* a1 = &sV16[(d0 + 2 * vj + 1) * VSTR + kg * 8];
+                        uint16_t* a0 = &sV16[(ds + 2 * vj)     * VSTR + kg * 8];
+                        uint16_t* a1 = &sV16[(ds + 2 * vj + 1) * VSTR + kg * 8];
                         *(uint2*)(a0)     = make_uint2(wl[0], wl[1]);
                         *(uint2*)(a0 + 4) = make_uint2(wl[2], wl[3]);
                         *(uint2*)(a1)     = make_uint2(wh[0], wh[1]);
@@ -710,6 +761,16 @@ void r4d_attn_prefill_kernel(const R4DArgs a)
         }
     };
 
+    auto stageV = [&](int k0, const int* blks, int half) {
+        if constexpr (V4) {
+            if (!V4PREV) fetchV4(k0, blks, half);
+            storeV4(half);
+        } else {
+            if (!GPREV) fetchV(k0, blks, half);
+            storeV();
+        }
+    };
+
     // Tile ti's block-table entries are loaded during tile ti-1, off the KV address chain.
     // A multi-block tile can run past the sequence's last block (on the last row, past the end of
     // the table). Keys are clamped to ctx - 1, so entries past lastb are never used; only tiles
@@ -731,7 +792,7 @@ void r4d_attn_prefill_kernel(const R4DArgs a)
     if (ntiles > tstart) {
         if (BTS) load_bt(tstart * NB, blk);
         if (GPREV) fetchV(tstart * TILE, blk);
-        if (V4) fetchV4(tstart * TILE, blk);
+        if (V4PREV) fetchV4(tstart * TILE, blk);
         if (KLATE) fetchK(tstart * TILE, blk);
     }
 
@@ -744,14 +805,16 @@ void r4d_attn_prefill_kernel(const R4DArgs a)
         }
         if (LDSB) lds_barrier(); else __syncthreads();
         if (!KLATE) fetchK(k0, blk);
-        // V first: already in registers.
-        if constexpr (V4) { storeV4(); } else { if (!GPREV) fetchV(k0, blk); storeV(); }
+        // V first: already in registers when prefetch is enabled, otherwise fetched in this phase.
+        // H256/MT=1 starts with the lower 128 columns; the upper half is staged between PV ranges.
+        stageV(k0, blk, VHALF ? 0 : -1);
         storeK();
         if (LDSB) lds_barrier(); else __syncthreads();
         // Issue the next tile's V loads before the WMMAs below; they are consumed after the next
         // barrier.
         if (GPREV && ti + 1 < ntiles) fetchV(k0 + TILE, blkn);
-        if (V4 && ti + 1 < ntiles) fetchV4(k0 + TILE, blkn);
+        if (V4PREV && ti + 1 < ntiles) fetchV4(k0 + TILE, blkn);
+        if constexpr (H256TUNE) loadQ();
 
         #pragma unroll 1
         for (int mt = 0; mt < MT; ++mt) {
@@ -852,10 +915,20 @@ void r4d_attn_prefill_kernel(const R4DArgs a)
                 const uint8_t* vbase8 = &sV8[c * VSTR8 + mt * 16 + 8 * h];
                 #pragma unroll
                 for (int g = 0; g < NKS; g += PF) {
+                    if constexpr (VHALF) {
+                        if (g == NKS / 2) {
+                            if (LDSB) lds_barrier(); else __syncthreads();
+                            stageV(k0, blk, 1);
+                            if (LDSB) lds_barrier(); else __syncthreads();
+                        }
+                    }
                     v2i32_r4d vb8[PF];
                     #pragma unroll
-                    for (int j = 0; j < PF; ++j)
-                        vb8[j] = *(const v2i32_r4d*)(vbase8 + (size_t)(g + j) * 16 * VSTR8);
+                    for (int j = 0; j < PF; ++j) {
+                        const size_t vo = (size_t)(g + j) * 16 * VSTR8
+                                        - (VHALF && g + j >= NKS / 2 ? (HEAD_DIM / 2) * VSTR8 : 0);
+                        vb8[j] = *(const v2i32_r4d*)(vbase8 + vo);
+                    }
                     if (SGB) sched_barrier();
                     #pragma unroll
                     for (int j = 0; j < PF; ++j)
@@ -885,10 +958,18 @@ void r4d_attn_prefill_kernel(const R4DArgs a)
                 const uint16_t* vbase = &sV16[c * VSTR + mt * 16] + (CTG ? 8 * h : 0);
                 #pragma unroll
                 for (int g = 0; g < NKS; g += PF) {
+                    if constexpr (VHALF) {
+                        if (g == NKS / 2) {
+                            if (LDSB) lds_barrier(); else __syncthreads();
+                            stageV(k0, blk, 1);
+                            if (LDSB) lds_barrier(); else __syncthreads();
+                        }
+                    }
                     frag16 vb[PF];
                     #pragma unroll
                     for (int j = 0; j < PF; ++j) {
-                        const uint16_t* vp = vbase + (g + j) * 16 * VSTR;
+                        const uint16_t* vp = vbase + (g + j) * 16 * VSTR
+                                           - (VHALF && g + j >= NKS / 2 ? (HEAD_DIM / 2) * VSTR : 0);
                         if (CTG) {
                             const uint4 u = *(const uint4*)vp;
                             vb[j] = D::mk(make_uint2(u.x, u.y), make_uint2(u.z, u.w));
