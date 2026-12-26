@@ -804,9 +804,23 @@ static void fast_adapt(const PlannerInput& in, Plan* p, std::vector<int64_t>* ca
         RAD_INFO("placement: --expert-fast-adapt left off (no routed trunk layers)");
         return;
     }
+    /* Guard against width-split (every rank holds all experts) and non-3-rate multi-width
+     * models before enabling fast_adapt, so credit_cap and decay are never miscalibrated. */
+    if (per >= m.n_expert) {
+        RAD_INFO("placement: --expert-fast-adapt left off (width-split: %lld == %d experts a rank)",
+                 (long long)per, m.n_expert);
+        return;
+    }
+    if (trunk.size() != 3 || draft.size() != 1 || trunk.count(*draft.begin())) {
+        RAD_INFO("placement: --expert-fast-adapt left off (expected 3 trunk classes + 1 draft class, "
+                 "got %zu + %zu)", trunk.size(), draft.size());
+        return;
+    }
     p->adapt_trunk_layers = (int32_t)m.n_layers;
+    p->adapt_top_k_local = (float)m.n_expert_used * ((float)per / (float)m.n_expert);
     RAD_INFO("placement: --expert-fast-adapt, short history on %d trunk layers, "
-             "%lld experts a rank", p->adapt_trunk_layers, (long long)per);
+             "%lld experts a rank (top_k_local %.2f)",
+             p->adapt_trunk_layers, (long long)per, (double)p->adapt_top_k_local);
 
     /* Extra space for the larger, more frequently used experts in a three-rate model. The pilot
      * measured p95 counts of busy slots at 7/14/4/0 on a rank whose 40 layers held 896 narrow,
@@ -819,7 +833,6 @@ static void fast_adapt(const PlannerInput& in, Plan* p, std::vector<int64_t>* ca
      * the nearest slot and never raised above the default. No dependency on the byte stride, the
      * declaration order or the expert ids, and no assumption about how the ranks deal the rates:
      * the published 1214 file is 144/204/36 a layer, not the 35/55/10 the pilot's container had. */
-    if (trunk.size() != 3 || draft.size() != 1 || trunk.count(*draft.begin())) return;
     std::vector<int32_t> cls(trunk.begin(), trunk.end());
     std::sort(cls.begin(), cls.end(), [p](int32_t a, int32_t b) {
         return p->classes[(size_t)a].stride < p->classes[(size_t)b].stride;

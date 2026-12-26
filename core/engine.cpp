@@ -1864,10 +1864,8 @@ int Engine::issue_ahead(const RadBatch** out) {
      * and drafts. */
     RAD_TRY(advance_all(ADV_TRUNK, 0, false));
     RAD_TRY(prepare_release(nb));
-    /* All ranks are parked, and mark_step_end has enqueued the prior step's
-     * final event. Give in-flight copies time to land before the next model
-     * snapshot. This host wait is a pacing decision. Only Mover::retire can
-     * establish that a particular copy is ready on a particular rank. */
+    /* Zero-sync EarlyTiering: trigger kIssueEarlyModel only when at least one in-flight
+     * Promote/Admit DMA copy has already landed (never block issue_ahead on step_end_). */
     const bool early = cfg_.expert_early_promote && !embedding_ &&
         EarlyTiering::eligible(*nb, cfg_.tp) &&
         std::all_of(ranks_.begin(), ranks_.end(), [](const auto& rank) {
@@ -1875,9 +1873,8 @@ int Engine::issue_ahead(const RadBatch** out) {
                                        rank->heat.enabled(), rank->mover.dma_active());
         }) &&
         std::any_of(ranks_.begin(), ranks_.end(), [](const auto& rank) {
-            return rank->mover.in_flight() > 0;
+            return rank->mover.any_promote_ready();
         });
-    if (early) RAD_TRY(rad_event_sync(step_end_));
     issue_what_.store(early ? kIssueEarlyModel : kIssueModel, std::memory_order_release);
     step_batch_.store(nb, std::memory_order_release);
     barrier_->arrive_and_wait();

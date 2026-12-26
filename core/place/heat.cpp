@@ -183,7 +183,7 @@ int HeatEngine::init(const Plan& plan, const HeatParams& params) {
         params_.decay = 0.95f;
         params_.hysteresis = 1.20f;
         params_.min_gain = 1.00f;
-        params_.credit_cap = 12.0f;
+        params_.credit_cap = std::max(12.0f, 8.0f * plan.adapt_top_k_local);
 
         /* Four verification rows at top six, or three draft passes at top three. Seed
          * four steps of history in the same local numbering used by the planner. Only

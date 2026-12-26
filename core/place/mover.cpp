@@ -1454,6 +1454,7 @@ int Mover::stage_file_units(const std::vector<int32_t>& units, char* dst, int64_
                 m.slab_slot = slot;
                 m.pool_slot = -1;
                 ++copying_[(size_t)u];
+                ++active_promotes_;
                 us.slab_slot = slot;
                 us.hot = true;
                 heat_->set_busy(u, true);
@@ -2401,6 +2402,7 @@ int Mover::promote_to(int32_t unit, int64_t slot) {
     m.state = Move::State::Copying;
     m.unit = unit;
     ++copying_[(size_t)unit];
+    ++active_promotes_;
     stats_.h2d_bytes += (uint64_t)us.bytes;
     return RAD_OK;
 }
@@ -3336,7 +3338,10 @@ int Mover::reclaim(int lender, int64_t amount, HeatEngine* heat) {
         if (m.frees_slab()) slab_give(cp, m.slab_slot);
         if (heat && m.kind != Move::Kind::Stage && m.kind != Move::Kind::Release)
             heat->set_busy(m.unit, false);
-        if (m.state == Move::State::Copying) --copying_[(size_t)m.unit];
+        if (m.state == Move::State::Copying) {
+            --copying_[(size_t)m.unit];
+            if (m.kind == Move::Kind::Promote || m.kind == Move::Kind::Admit) --active_promotes_;
+        }
         m.clear();
     }
     /* Release any pooled lent strip above the loan that is now idle (including ones claimed
@@ -3704,6 +3709,7 @@ int Mover::retire(HeatEngine* heat) {
         landed = m.ev;
 
         --copying_[(size_t)m.unit];
+        if (m.kind == Move::Kind::Promote || m.kind == Move::Kind::Admit) --active_promotes_;
         UnitState& us = unit_[(size_t)m.unit];
         /* The copy has landed: a parked copy of the slot made while it ran is stale too. */
         {

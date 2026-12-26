@@ -1165,7 +1165,8 @@ int moe_iqr_launch(const RadArgs* a, RadStream stream, int ncls) {
                                                  (uint32_t)dcap, g.map, skip_tail, g.chain);
             if (rc != RAD_OK) return rc;
             g.dec_map = true;
-            g.gx = (uint32_t)dcap;
+            const long long dmax = skip_tail ? T : (T + (T + kRows - 1) / kRows);
+            g.gx = (uint32_t)std::min<long long>(dcap, dmax);
             g.mode |= 64u;
         } else {
             g.map = nullptr;
@@ -1195,7 +1196,7 @@ int moe_iqr_launch(const RadArgs* a, RadStream stream, int ncls) {
         const long long capp = split_on ? pack_cap_split(T, n_expert) : pack_cap(T, n_expert);
         static const bool u1_pack10 = []() {
             const char* e = getenv("RADIANCE_DS41_U1_PACK10");
-            return e && e[0] == '1';
+            return !e || e[0] != '0';
         }();
         const bool low = low_pack_form(fm.bits, fm.L);
         const bool low_ok = u1_pack10

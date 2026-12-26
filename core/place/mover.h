@@ -536,6 +536,18 @@ public:
             if (m.state == Move::State::Copying) ++n;
         return n;
     }
+    /* Zero-sync EarlyTiering probe: true iff at least one in-flight Promote/Admit DMA event has
+     * already completed (rad_event_query == 1). O(1) fast path when active_promotes_ == 0. */
+    bool any_promote_ready() const {
+        if (active_promotes_ <= 0) return false;
+        for (const Move& m : moves_) {
+            if (m.state == Move::State::Copying &&
+                (m.kind == Move::Kind::Promote || m.kind == Move::Kind::Admit) &&
+                m.ev && rad_event_query(m.ev) == 1)
+                return true;
+        }
+        return false;
+    }
     /* Whether transfer_stream() is currently sharing the compute stream. */
     bool shares_compute_stream() const { return mover_shared_; }
 
@@ -1168,6 +1180,7 @@ private:
      * records. The prefill stager asks about every pooled unit it stages, and the record count
      * grows with the move budget. */
     std::vector<uint16_t>   copying_;
+    int64_t                 active_promotes_ = 0;
     /* balance()'s drop candidates, (heat, unit), kept between calls so a step allocates nothing. */
     std::vector<std::pair<float, int32_t>> drop_cand_;
     /* Running means of swaps proposed a step (swap_demand), globally for shared arenas and per

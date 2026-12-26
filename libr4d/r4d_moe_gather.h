@@ -52,7 +52,15 @@ __device__ __forceinline__ float gather_mac(float wj, float x, float acc) {
     ye, ew, inv, y, M, n, top_k, ye_ld, ew_ld, y_ld, sorted, T, sh, sg, sh_ld, sg_ld, sig
 template <uint32_t NTHR, bool F32, uint32_t TOPK = 0, uint32_t COLS = 1>
 __device__ __forceinline__ void gather_body(R4D_MG_PARAMS, int32_t* s_i, float* s_w) {
-    const uint32_t t = blockIdx.x;
+    const uint32_t stride_c = (COLS == 1) ? NTHR : (NTHR * COLS);
+    const uint32_t gy = (n + stride_c - 1u) / stride_c;
+#if defined(__HIP_DEVICE_COMPILE__)
+    const uint32_t bid = __builtin_amdgcn_readfirstlane(blockIdx.x);
+#else
+    const uint32_t bid = blockIdx.x;
+#endif
+    const uint32_t t = bid / gy;
+    const uint32_t by = bid - t * gy;
     if (t >= M) return;
     const uint32_t k = TOPK ? TOPK : top_k;
     const bool cached = k <= kGatherSlots;
@@ -83,7 +91,8 @@ __device__ __forceinline__ void gather_body(R4D_MG_PARAMS, int32_t* s_i, float* 
         __syncthreads();
     }
     if constexpr (COLS == 1) {
-        for (uint32_t c = blockIdx.y * NTHR + threadIdx.x; c < n; c += NTHR * gridDim.y) {
+        const uint32_t c = by * NTHR + threadIdx.x;
+        if (c < n) {
             float acc = 0.0f;
             for (uint32_t j = 0; j < k; ++j) {
                 const int32_t i = cached ? s_i[j] : inv[t * k + j];
@@ -92,17 +101,21 @@ __device__ __forceinline__ void gather_body(R4D_MG_PARAMS, int32_t* s_i, float* 
                 acc = gather_mac<F32>(wj, bf16_to_f32(ye[(size_t)i * ye_ld + c]), acc);
             }
             const uint16_t g = f32_to_bf16(acc);
-            if (!sh) { y[(size_t)t * y_ld + c] = g; continue; }
-            /* The shared arm, folded with the unfused pair's two narrows: `scale_rows` reads the
-             * gather as bf16 and narrows its own product before adding. */
-            const uint16_t p = f32_to_bf16(bf16_to_f32(sh[(size_t)t * sh_ld + c]) * gate);
-            y[(size_t)t * y_ld + c] = f32_to_bf16(bf16_to_f32(p) + bf16_to_f32(g));
+            if (!sh) {
+                y[(size_t)t * y_ld + c] = g;
+            } else {
+                /* The shared arm, folded with the unfused pair's two narrows: `scale_rows` reads the
+                 * gather as bf16 and narrows its own product before adding. */
+                const uint16_t p = f32_to_bf16(bf16_to_f32(sh[(size_t)t * sh_ld + c]) * gate);
+                y[(size_t)t * y_ld + c] = f32_to_bf16(bf16_to_f32(p) + bf16_to_f32(g));
+            }
         }
     } else {
         static_assert(COLS == kGatherCols && COLS == 8, "the eight-column form is a uint4");
         static_assert(TOPK != 0, "the eight-column form has top_k fixed at compile time");
         const uint32_t ng = n / COLS;
-        for (uint32_t g = blockIdx.y * NTHR + threadIdx.x; g < ng; g += NTHR * gridDim.y) {
+        const uint32_t g = by * NTHR + threadIdx.x;
+        if (g < ng) {
             const uint32_t c = g * COLS;
             bool  lv[TOPK];
             float wj[TOPK];
@@ -155,6 +168,18 @@ __global__ __launch_bounds__(NTHR) void gather_kernel(R4D_MG_PARAMS) {
     gather_body<NTHR, F32>(R4D_MG_ARGS, s_i, s_w);
 }
 template <uint32_t NTHR, bool F32 = false>
+__global__ __launch_bounds__(NTHR) void gather_kernel3(R4D_MG_PARAMS) {
+    __shared__ int32_t s_i[kGatherSlots];
+    __shared__ float   s_w[kGatherSlots];
+    gather_body<NTHR, F32, 3, kGatherCols>(R4D_MG_ARGS, s_i, s_w);
+}
+template <uint32_t NTHR, bool F32 = false>
+__global__ __launch_bounds__(NTHR) void gather_kernel6(R4D_MG_PARAMS) {
+    __shared__ int32_t s_i[kGatherSlots];
+    __shared__ float   s_w[kGatherSlots];
+    gather_body<NTHR, F32, 6, kGatherCols>(R4D_MG_ARGS, s_i, s_w);
+}
+template <uint32_t NTHR, bool F32 = false>
 __global__ __launch_bounds__(NTHR) void gather_kernel8(R4D_MG_PARAMS) {
     __shared__ int32_t s_i[kGatherSlots];
     __shared__ float   s_w[kGatherSlots];
@@ -179,6 +204,22 @@ __global__ __launch_bounds__(NTHR) void r4dchain_moe_gather(R4D_MG_PARAMS) {
     __shared__ float   s_w[kGatherSlots];
     r4d_chain_wait();
     gather_body<NTHR, F32>(R4D_MG_ARGS, s_i, s_w);
+    r4d_chain_done();
+}
+template <uint32_t NTHR, bool F32 = false>
+__global__ __launch_bounds__(NTHR) void r4dchain_moe_gather3(R4D_MG_PARAMS) {
+    __shared__ int32_t s_i[kGatherSlots];
+    __shared__ float   s_w[kGatherSlots];
+    r4d_chain_wait();
+    gather_body<NTHR, F32, 3, kGatherCols>(R4D_MG_ARGS, s_i, s_w);
+    r4d_chain_done();
+}
+template <uint32_t NTHR, bool F32 = false>
+__global__ __launch_bounds__(NTHR) void r4dchain_moe_gather6(R4D_MG_PARAMS) {
+    __shared__ int32_t s_i[kGatherSlots];
+    __shared__ float   s_w[kGatherSlots];
+    r4d_chain_wait();
+    gather_body<NTHR, F32, 6, kGatherCols>(R4D_MG_ARGS, s_i, s_w);
     r4d_chain_done();
 }
 template <uint32_t NTHR, bool F32 = false>

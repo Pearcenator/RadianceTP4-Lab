@@ -559,14 +559,8 @@ static void ar_wide_launch(const long* peer_scratch, const long* peer_flags, lon
   if (nt > 1024) nt = 1024;
 
   R4DArWidePeers<int4, NPEERS> peers{};
-  for (int i = 0; i < NPEERS; ++i) {
-    if (!peer_scratch[i] || !peer_flags[i])
-      throw std::runtime_error("all_reduce: null peer scratch/flag pointer at index " +
-                               std::to_string(i));
-    peers.scratch[i] = (int4*)peer_scratch[i];
-    peers.flags[i] = (unsigned int*)peer_flags[i];
-    peers.rank[i] = (i < (int)rank) ? i : i + 1;
-  }
+  if (!r4d_ar_fill_peers_staggered<WS>(peer_scratch, peer_flags, (int)rank, peers))
+    throw std::runtime_error("all_reduce: null peer scratch/flag pointer");
 
   // Checked against the allocations: scratch backs 2*WS slots of the stride, flags one word per
   // (block, source rank), seq a handshake and a parity word per block of capacity (r4d_ar_seq.h).
@@ -727,14 +721,8 @@ static void ar_hc_write_wide_launch(const long* peer_scratch, const long* peer_f
   if (nt > 1024) nt = 1024;
 
   R4DArWidePeers<int4, NPEERS> peers{};
-  for (int i = 0; i < NPEERS; ++i) {
-    if (!peer_scratch[i] || !peer_flags[i])
-      throw std::runtime_error("ar_hc_write: null peer scratch/flag pointer at index " +
-                               std::to_string(i));
-    peers.scratch[i] = (int4*)peer_scratch[i];
-    peers.flags[i] = (unsigned int*)peer_flags[i];
-    peers.rank[i] = (i < (int)rank) ? i : i + 1;
-  }
+  if (!r4d_ar_fill_peers_staggered<WS>(peer_scratch, peer_flags, (int)rank, peers))
+    throw std::runtime_error("ar_hc_write: null peer scratch/flag pointer");
 
   const long slot_bytes = 2L * WS * (long)slot_stride16 * 16;
   const long flag_bytes = (long)nb * WS * (long)sizeof(unsigned int);
@@ -747,13 +735,13 @@ static void ar_hc_write_wide_launch(const long* peer_scratch, const long* peer_f
     r4d_ar_check_extent(peer_flags[i], flag_bytes, "ar_hc_write", "peer flags");
   }
 
-  /* The register form's wake word, behind the flags and the check words (r4d_ar_entry.hip). */
+  /* The wake word behind the flags and check words (r4d_ar_entry.hip). */
   const long wake_bytes = ((long)(WS + 2) * R4D_AR_WIDE_MAX_BLOCKS + 1) * (long)sizeof(unsigned int);
+  for (int i = 0; i < NPEERS; ++i)
+    r4d_ar_check_extent(peer_flags[i], wake_bytes, "ar_hc_write", "peer flags (wake word)");
 
   hipStream_t st = (hipStream_t)stream_i;
   if (ar4_reg_fits(reg, n16, nb, nt, hc)) {
-    for (int i = 0; i < NPEERS; ++i)
-      r4d_ar_check_extent(peer_flags[i], wake_bytes, "ar_hc_write", "peer flags (wake word)");
 #define R4D_ARHW4R(CH_)                                                                         \
     r4d_ar_hc_write_wide_reg_kernel<WS, CH_><<<nb, nt, 0, st>>>(                                \
         (int4*)y, peers, (const int4*)my_scratch, (unsigned int*)my_flags,                     \
@@ -858,14 +846,8 @@ static void ar_gather_hc_write_wide_launch(
   if (nt > 1024) nt = 1024;
 
   R4DArWidePeers<int4, NPEERS> peers{};
-  for (int i = 0; i < NPEERS; ++i) {
-    if (!peer_scratch[i] || !peer_flags[i])
-      throw std::runtime_error("ar_gather_hc_write: null peer scratch/flag pointer at index " +
-                               std::to_string(i));
-    peers.scratch[i] = (int4*)peer_scratch[i];
-    peers.flags[i] = (unsigned int*)peer_flags[i];
-    peers.rank[i] = (i < (int)rank) ? i : i + 1;
-  }
+  if (!r4d_ar_fill_peers_staggered<WS>(peer_scratch, peer_flags, (int)rank, peers))
+    throw std::runtime_error("ar_gather_hc_write: null peer scratch/flag pointer");
 
   const long slot_bytes = 2L * WS * (long)slot_stride16 * 16;
   const long flag_bytes = (long)nb * WS * (long)sizeof(unsigned int);
@@ -890,6 +872,12 @@ static void ar_gather_hc_write_wide_launch(
   G.ye_ld = ye_ld; G.ew_ld = ew_ld; G.sh_ld = sh_ld; G.sg_ld = sg_ld;
   G.top_k = (int)top_k; G.T = (int)(M * top_k); G.sig = (int)sig;
 
+  const long wake_bytes =
+      ((long)(WS + 2) * R4D_AR_WIDE_MAX_BLOCKS + 1) * (long)sizeof(unsigned int);
+  for (int i = 0; i < NPEERS; ++i)
+    r4d_ar_check_extent(peer_flags[i], wake_bytes, "ar_gather_hc_write",
+                        "peer flags (wake word)");
+
   hipStream_t st = (hipStream_t)stream_i;
   /* The inverse table's two launches stay plain; the table form has a chained form and, at one
    * word a thread, a register form. */
@@ -906,11 +894,6 @@ static void ar_gather_hc_write_wide_launch(
     return;
   }
   if (ar4_reg_fits(reg, n16, nb, nt, hc)) {
-    const long wake_bytes =
-        ((long)(WS + 2) * R4D_AR_WIDE_MAX_BLOCKS + 1) * (long)sizeof(unsigned int);
-    for (int i = 0; i < NPEERS; ++i)
-      r4d_ar_check_extent(peer_flags[i], wake_bytes, "ar_gather_hc_write",
-                          "peer flags (wake word)");
 #define R4D_ARGHW4R(CH_)                                                                        \
     r4d_ar_gather_hc_write_wide_reg_kernel<WS, CH_><<<nb, nt, 0, st>>>(                         \
         (int4*)y, peers, (const int4*)my_scratch, (unsigned int*)my_flags,                     \
@@ -1104,13 +1087,8 @@ extern "C" void r4d_ar_wres_write_4rank_oneshot(
   const long ps_arr[3] = { peer_scratch0, peer_scratch1, peer_scratch2 };
   const long pf_arr[3] = { peer_flags0, peer_flags1, peer_flags2 };
   R4DArWidePeers<int4, NPEERS> peers{};
-  for (int i = 0; i < NPEERS; ++i) {
-    if (!ps_arr[i] || !pf_arr[i])
-      throw std::runtime_error("ar_wres_write_4rank_oneshot: null peer scratch/flag pointer");
-    peers.scratch[i] = (int4*)ps_arr[i];
-    peers.flags[i]   = (unsigned int*)pf_arr[i];
-    peers.rank[i]    = (i < (int)rank) ? i : i + 1;
-  }
+  if (!r4d_ar_fill_peers_staggered<WS>(ps_arr, pf_arr, (int)rank, peers))
+    throw std::runtime_error("ar_wres_write_4rank_oneshot: null peer scratch/flag pointer");
 
   const long slot_bytes = 2L * WS * slot_stride16 * 16;
   const long flag_bytes = (long)nb * WS * (long)sizeof(unsigned int);

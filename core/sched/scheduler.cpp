@@ -923,17 +923,19 @@ void Scheduler::conf_resolve(SchedReq& s, const Request& r) {
     const int64_t have = (int64_t)r.output.size();
     for (DraftConfSeq::Pend& p : s.conf.pend) {
         if (p.base < 0) continue;
-        while (p.next < p.np && p.base + p.next < have) {
+        const int32_t lim = p.coupled ? std::min(p.np, p.k_verified) : p.np;
+        while (p.next < lim && p.base + p.next < have) {
             const bool hit = r.output[(size_t)(p.base + p.next)] == p.tok[p.next];
             conf_.score(p.next, (double)p.z[p.next], hit);
             ++p.next;
-            if (!hit) { p.next = p.np; break; }
+            if (!hit) { p.next = lim; break; }
         }
-        if (p.next >= p.np) p.base = -1;
+        if (p.next >= lim) p.base = -1;
     }
 }
 
-void Scheduler::conf_note(uint64_t id, const int32_t* tokens, const float* z, int np) {
+void Scheduler::conf_note(uint64_t id, const int32_t* tokens, const float* z, int np,
+                          int k_verified, bool coupled) {
     std::lock_guard<std::mutex> lk(mu_);
     if (!conf_on_) return;
     auto it = by_id_.find(id);
@@ -942,7 +944,7 @@ void Scheduler::conf_note(uint64_t id, const int32_t* tokens, const float* z, in
     if (!s.req || s.req->state != ReqState::Running) return;
     /* Draft 0 is the token after the one the output ends in (the anchor the drafter started from;
      * the commit that emitted it ran before this call). */
-    s.conf.note((int64_t)s.req->output.size(), tokens, z, np);
+    s.conf.note((int64_t)s.req->output.size(), tokens, z, np, k_verified, coupled);
 }
 
 void Scheduler::conf_choose(const ConfRow* rows, int n, int* k_out) {
