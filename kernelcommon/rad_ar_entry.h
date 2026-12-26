@@ -2816,6 +2816,87 @@ extern "C" int RAD_AR_FN(rad_ar_rmsnorm)(const RadArgs* a, RadStream s) {
 #endif
 }
 
+#if RAD_AR_EXTENDED
+/* ar_rmsnorm at four ranks (r4d_fused_quant.hip's ar_rmsnorm_bf16_wide_kernel): the same
+ * operands and rounding as the two-rank form, on the wide one-shot transport -- the TP4 MTP
+ * head's form. Exact wire only, bf16 only, x unpitched; the instance is the four-rank wide
+ * family's (ar_hc_wide_win_init), windowed like ar_rmsnorm_had_quant_i8g_4rank. */
+extern "C" int RAD_AR_FN(ar_rmsnorm_4rank)(
+    long peer_scratch0, long peer_scratch1, long peer_scratch2,
+    long peer_flags0, long peer_flags1, long peer_flags2,
+    long my_scratch, long my_flags, long seq_ctrs, long slot_stride16,
+    long x, long res, long w, long y,
+    int M, int n, float eps, float wadd, int w_f32, int r_ld, int y_ld,
+    int rank, long stream, int nblocks, int drain, int acq, int pub,
+    long gate, long gate_ctr, int chain);
+
+extern "C" int RAD_AR_FN(rad_ar_rmsnorm_4rank)(const RadArgs* a, RadStream s) {
+    traffic_uncounted_rank();
+    const ArInst* in = (const ArInst*)(a ? a->instance : nullptr);
+    if (!in) return RAD_E_STATE;
+    if (in->world != 4) return RAD_E_SHAPE;
+    if (in->dtype != 0) return RAD_E_DTYPE;
+
+    const RadTensor* x  = RAD_AR_FN(opt)(a, AN_X);
+    const RadTensor* rs = RAD_AR_FN(opt)(a, AN_RESID);
+    const RadTensor* w  = RAD_AR_FN(opt)(a, AN_W);
+    const RadTensor* y  = RAD_AR_FN(opt)(a, AN_Y);
+    if (!x || !w || !y) return RAD_E_INVAL;
+    if (!RAD_AR_FN(contig)(w)) return RAD_E_STRIDE;
+    if (x->rank != 2 || y->rank != 2) return RAD_E_SHAPE;
+    const long long M = x->shape[0], K = x->shape[1];
+    if (M < 1 || K < 1 || M * K > in->max_numel) return RAD_E_SHAPE;
+    if (K % 8) return RAD_E_SHAPE;
+    if (K > 16384) return RAD_E_SHAPE;   /* one bf16 row in <= 32 KiB LDS */
+    if (RAD_AR_FN(numel)(w) != K) return RAD_E_SHAPE;
+    if (w->dtype != RAD_F32 && w->dtype != RAD_BF16) return RAD_E_DTYPE;
+    if (y->shape[0] != M || y->shape[1] != K) return RAD_E_SHAPE;
+    if (rs && (rs->rank != 2 || rs->shape[0] != M || rs->shape[1] != K)) return RAD_E_SHAPE;
+    const long long xp = RAD_AR_FN(row_pitch)(x), yp = RAD_AR_FN(row_pitch)(y);
+    const long long rp = rs ? RAD_AR_FN(row_pitch)(rs) : 0;
+    if (xp < 0 || yp < 0 || rp < 0) return RAD_E_STRIDE;
+    if (xp != K) return RAD_E_STRIDE;
+    if (RAD_AR_FN(geti_or)(a, "wire", 0) != 0) return RAD_E_UNSUPPORTED;
+    const float eps  = (float)RAD_AR_FN(getf)(a, "eps", 1e-6);
+    const float wadd = (float)RAD_AR_FN(getf)(a, "wadd", 0.0);
+
+    RAD_AR_CFG_T cfgv;
+    RAD_AR_FN(cfg_ar)(a, &cfgv);
+    int nblocks = cfgv.nblocks > 0 ? cfgv.nblocks : (int)M;
+    if (cfgv.nblocks <= 0 && nblocks > 8) nblocks = 8;
+    if (nblocks > in->max_blocks) nblocks = in->max_blocks;
+    if (nblocks < 1) nblocks = 1;
+
+    const long gate = link_gate(a), early = in->host ? 0L : gate;
+    const long wcap = in->window;
+    if (wcap <= 0) return RAD_E_SHAPE;
+    long rows_w = M;
+    if (M * K > wcap) { rows_w = wcap / K; if (rows_w < 1) return RAD_E_SHAPE; }
+    for (long r0 = 0; r0 < M; r0 += rows_w) {
+        const long long mm = M - r0 < rows_w ? M - r0 : rows_w;
+        int nbw = nblocks;
+        if (nbw > (int)mm) nbw = (int)mm;
+        if (nbw < 1) nbw = 1;
+        const long ew = (r0 + mm < M) ? 0L : early;
+        const int e = RAD_AR_FN(ar_rmsnorm_4rank)(
+            in->peer_scratch[0], in->peer_scratch[1], in->peer_scratch[2],
+            in->peer_flags[0], in->peer_flags[1], in->peer_flags[2],
+            in->my_scratch, in->my_flags, in->my_seq, in->slot16,
+            RAD_AR_FN(addr)(x) + r0 * K * 2,
+            rs ? RAD_AR_FN(addr)(rs) + r0 * rp * rad_dtype_bytes(rs->dtype, 1) : 0L,
+            RAD_AR_FN(addr)(w),
+            RAD_AR_FN(addr)(y) + r0 * yp * rad_dtype_bytes(y->dtype, 1),
+            (int)mm, (int)K, eps, wadd, w->dtype == RAD_F32, (int)rp, (int)yp,
+            (int)in->rank, (long)(uintptr_t)s, nbw, cfgv.drain, cfgv.acq, cfgv.pub, ew,
+            ew ? in->gate_ctr : 0L,
+            (RAD_AR_FN(geti_or)(a, "chain", 0) != 0 && mm <= 64) ? 1 : 0);
+        if (e != 0) return RAD_E_SHAPE;
+        if (ew) return RAD_LINK_ENDED;
+    }
+    return RAD_OK;
+}
+#endif
+
 /* The all-reduce and the sandwich-norm junction after it, int8 out: exact `all_reduce` of `x`, then
  * `rmsnorm_quant_i8` (post-norm of the reduced x, residual add, scalar, norm and the per-row int8
  * quantiser the w4a8 skinny GEMM reads). Operands are rmsnorm_quant_i8's with `x` inout, since the
