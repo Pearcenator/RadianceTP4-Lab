@@ -194,6 +194,7 @@ __device__ __forceinline__ uint4 ds_cache16(const void* p, unsigned off, bool pa
 
 /* A latent key's 16-byte piece pc (columns 8 pc .. 8 pc + 7) as bf16 words: the row's own bytes,
  * or (f8, an E4M3 entry at p) widened. With a branch: for the forms that may load under one. */
+__device__ __forceinline__ uint4 ds_win_8(const uint16_t* p, int chunk);
 template <bool LF8>
 __device__ __forceinline__ uint4 ds_kpiece(const uint16_t* p, int pc, bool f8, bool packed, bool wf8 = false) {
     if (wf8 && !f8) return ds_win_8(p, pc);
