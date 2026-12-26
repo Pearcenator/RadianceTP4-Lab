@@ -31,7 +31,7 @@
 
 /* Collective abort latch, implemented in core/runtime/issue.cpp (Wave 9 asymmetric-skip guard). */
 namespace rad {
-void collective_abort_bind(std::atomic<uint64_t>* latch);
+std::atomic<uint64_t>* collective_abort_bind(std::atomic<uint64_t>* latch);
 void collective_abort_set(int step, int st);
 int  collective_abort_get(int step);
 }

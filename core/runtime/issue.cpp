@@ -51,7 +51,11 @@ inline uint64_t abort_pack(int step, int st) {
 }
 }  /* namespace */
 
-void collective_abort_bind(std::atomic<uint64_t>* latch) { t_collective_abort_ = latch; }
+std::atomic<uint64_t>* collective_abort_bind(std::atomic<uint64_t>* latch) {
+    std::atomic<uint64_t>* prev = t_collective_abort_;
+    t_collective_abort_ = latch;
+    return prev;
+}
 
 void collective_abort_set(int step, int st) {
     if (st >= 0) return;

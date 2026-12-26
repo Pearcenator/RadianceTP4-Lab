@@ -57,9 +57,20 @@
 namespace rad {
 
 /* Collective abort latch, implemented in runtime/issue.cpp (Fix #2 asymmetric-skip guard). */
-void collective_abort_bind(std::atomic<uint64_t>* latch);
+std::atomic<uint64_t>* collective_abort_bind(std::atomic<uint64_t>* latch);
 void collective_abort_set(int step, int st);
 int  collective_abort_get(int step);
+
+/* Restores the previous thread-local latch pointer on scope exit, so a thread that served an
+ * Engine never keeps a dangling pointer to Engine::collective_abort_ after destruction. */
+struct CollectiveAbortScope {
+    std::atomic<uint64_t>* prev;
+    explicit CollectiveAbortScope(std::atomic<uint64_t>* p)
+        : prev(collective_abort_bind(p)) {}
+    ~CollectiveAbortScope() { (void)collective_abort_bind(prev); }
+    CollectiveAbortScope(const CollectiveAbortScope&) = delete;
+    CollectiveAbortScope& operator=(const CollectiveAbortScope&) = delete;
+};
 
 /* Fair FIFO per-card step/remap gate: every GPU step (TP=1 and TP>=2) and every TpCardPause
  * acquires its cards' gates exclusively in ascending card order. Serializing per-card GPU steps
@@ -1699,8 +1710,9 @@ void Engine::xstats_close() {
 void Engine::rank_loop(int index) {
     EarlyTiering tiering;
     Rank& r = *ranks_[(size_t)index];
-    /* This rank thread shares this Engine's latch; another Engine's threads keep their own. */
-    collective_abort_bind(&collective_abort_);
+    /* This rank thread shares this Engine's latch; another Engine's threads keep their own.
+     * The scope restores the caller thread's previous binding when the rank exits. */
+    CollectiveAbortScope abort_scope(&collective_abort_);
     if (r.ctx.bind_thread() < 0) {
         RAD_ERR("rank %d: could not bind its device", index);
         collective_abort_set(0, RAD_E_DEVICE);
@@ -4443,8 +4455,9 @@ int Engine::serve(std::unique_ptr<StallWatch> watch) {
         RAD_ERR("serve: start() has not run, or stopped at --debug-graph");
         return RAD_E_STATE;
     }
-    /* The stepper thread (this one) uses this Engine's latch; rank threads bind it on entry. */
-    collective_abort_bind(&collective_abort_);
+    /* This caller thread uses this Engine's latch while serve runs; the scope restores its
+     * previous binding on exit so no dangling pointer survives Engine destruction. */
+    CollectiveAbortScope abort_scope(&collective_abort_);
     embedding_ = ranks_[0]->program.pooled_buf != RAD_NULL_HANDLE;
     const bool audio_gen = ranks_[0]->program.is_audio_generator();
     const bool video_gen = ranks_[0]->program.is_video_generator();
@@ -4777,6 +4790,7 @@ int Engine::serve(std::unique_ptr<StallWatch> watch) {
     std::atomic<bool> stepped{false};
     std::thread stepper([this, &stepped] {
         EngineScope es(owner_, cfg_.served_model_name.c_str());
+        CollectiveAbortScope abort_scope(&collective_abort_);
         if (gen_) gen_loop(); else step_loop();
         /* Abort the barrier only after the step/gen loop has finished its last step and joined
          * all rank threads, so ranks are guaranteed parked at the release barrier rather than
