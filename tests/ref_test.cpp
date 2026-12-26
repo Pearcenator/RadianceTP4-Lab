@@ -30,6 +30,7 @@
 #include "gdp_golden.h"
 #include "sdsa_golden.h"   /* tests/gen/mk_sdsa_golden.py */
 #include "anima_er_golden.h"   /* ComfyUI-derived beta schedule + er_sde / euler_ancestral goldens */
+#include "../kernelcommon/ktq_eblock_codec.h"  /* ktq_eblock Table / AVX2 decode, bit-exact oracle */
 
 #include <algorithm>
 #include <cmath>
@@ -262,6 +263,61 @@ void check_eq_i(const T& y, std::initializer_list<int64_t> want, int64_t off = 0
 }
 
 }  /* namespace */
+
+
+TEST(ktq_eblock_avx2_decode_is_bit_exact_vs_scalar_and_original) {
+    using namespace ktq_eblock;
+    /* Pack blocks with engram::pack_block (scalar oracle path) for several widths,
+     * decode via Table::row (AVX2 dispatch when available) and via scalar
+     * engram::decode_rec; both must reproduce the original BF16 bits exactly,
+     * including escape-heavy exponent draws. */
+    for (u32 W : {48u, 64u, 128u, 256u, 512u}) {
+        const u32 nblk = 3, rows = nblk * KTQ_EBLOCK_ROWS;
+        std::vector<u16> src((size_t)rows * W);
+        uint32_t st = 0x1234567u + W;
+        for (auto& v : src) {
+            st = st * 1664525u + 1013904223u;
+            const u32 r = st >> 8;
+            const u8 e = (u8)((r % 13 == 0) ? (r >> 5) : 120 + (r % 8)); /* mostly stage-covered, some escapes */
+            v = u16(((r & 0x80) << 8) | ((r & 0x7f)) | ((u32)e << 7));
+        }
+        std::vector<u16> hist_src(src);
+        u64 hist[256] = {};
+        for (u16 v : src) ++hist[v >> 7];
+        u8 tab[12]; choose_tab(hist, tab);
+        Header h; h.width = W; std::memcpy(h.tab, tab, 12); h.rows = rows; h.rows_done = rows;
+        h.exceptions = 0; h.exc_cap = 1024;
+        u8 hdr[KTQ_EBLOCK_HEADER_BYTES]; header_write(h, hdr);
+        Header rh; if (header_read(hdr, &rh) != RAD_OK) { CHECK(false); return; }
+        const Geom g = geom_of(W, KTQ_EBLOCK_ROWS, tab);
+        const engram::Ranks rk(g);
+        std::vector<u8> codes((size_t)rows * ktq_eblock_row_bytes(W), 0);
+        std::vector<u8> exc((size_t)h.exc_cap * (W + 4), 0);
+        for (u32 b = 0; b < nblk; ++b) {
+            u8* blk = codes.data() + (size_t)b * KTQ_EBLOCK_ROWS * ktq_eblock_row_bytes(W);
+            const int spilled = engram::pack_block(g, rk, src.data() + (size_t)b * KTQ_EBLOCK_ROWS * W,
+                                                   KTQ_EBLOCK_ROWS, blk);
+            (void)spilled; /* spilled rows need exception vectors; skip those rows below */
+            seal_block(blk, (u64)KTQ_EBLOCK_ROWS * ktq_eblock_row_bytes(W));
+        }
+        Table t(rh, codes.data(), exc.data(), rows);
+        for (u32 r = 0; r < rows; ++r) {
+            if (!t.block_ok(r / KTQ_EBLOCK_ROWS)) { CHECK(false); break; }
+            const u32 i = r % KTQ_EBLOCK_ROWS;
+            /* exception rows: dir byte 0 -> Table::row goes through exception(); with
+             * an empty exc area it must fail, and the scalar path must agree. */
+            const u8* blk = t.block(r / KTQ_EBLOCK_ROWS);
+            const bool is_exc = !blk[engram::dir_offset(t.geom(r / KTQ_EBLOCK_ROWS)) + i];
+            u16 got[KTQ_EBLOCK_MAX_WIDTH] = {}, want[KTQ_EBLOCK_MAX_WIDTH] = {};
+            const bool ok_avx = t.row(r, got);
+            const bool ok_scalar = engram::decode_row(t.geom(r / KTQ_EBLOCK_ROWS), blk, i, nullptr, 0, want);
+            if (is_exc) { CHECK_EQ(ok_avx, false); CHECK_EQ(ok_scalar, false); continue; }
+            CHECK(ok_avx); CHECK(ok_scalar);
+            CHECK(std::memcmp(got, want, W * 2) == 0);
+            CHECK(std::memcmp(got, src.data() + (size_t)r * W, W * 2) == 0);
+        }
+    }
+}
 
 TEST(manifold_read_uses_whole_stream_rms_and_unaveraged_pre_mix) {
     T h(RAD_F32, {1, 2}); h.f({1, 3});
