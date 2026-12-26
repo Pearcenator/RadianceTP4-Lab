@@ -3122,6 +3122,10 @@ static_assert(sizeof(FqGatherArKargs) <= RAD_CHAIN_KARG_OFF,
 typedef const __attribute__((address_space(4))) FqGatherArKargs FqGatherArKargsKarg;
 using FqGatherKarg = FqGatherArKargsKarg*;
 __device__ __forceinline__ FqGatherKarg fq_gather_karg() {
+    // Kernarg fields are re-read through the returned pointer after peer handshakes
+    // (global_inv) whose fences do not invalidate the scalar data cache: flush K$
+    // first so no re-read serves a stale entry (chain_scalar_audit).
+    r4d_chain_flush_scalar();
     FqGatherKarg p = (FqGatherKarg)__builtin_amdgcn_kernarg_segment_ptr();
 #if defined(__HIP_DEVICE_COMPILE__)
     asm volatile("" : "+s"(p));
