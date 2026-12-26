@@ -2853,7 +2853,12 @@ static int gemm_i8a8_nt_m16_emit(long a, long ascale, long wq, long ws, long c,
             if (emit_rc != RAD_OK || hipGetLastError() != hipSuccess) return -6;
             return 0;
         }
-        const int kw8_lim = (M <= 8) ? 3072 : 2048;
+        /* KW=8 window: M <= 16 (NT=1, one 16-token tile) to N = 3072 for every M, not only
+         * M <= 8. The KW=8 kernels stride scale groups (g += KW), so any ngrp >= 8 is legal
+         * (SINGLE only when ngrp == 8); M = 9..16 at N = 2049..3072 previously fell to KW=4
+         * solely for having one more row. No shape gate on K/N multiples is added or removed:
+         * the N % 16 and K % grp guards above still bound the launch. */
+        const int kw8_lim = 3072;
         if (wide) {
             if (M <= 16 && N <= kw8_lim && ngrp >= 8u) {
                 if (ngrp == 8u) R4D_I8K(8u, 256u, 1u, true);
@@ -3393,7 +3398,9 @@ extern "C" int r4d_rad_gemm_i8a8_relu2_had_i8g(const RadArgs* a, RadStream strea
     }
     uint32_t kw = 1u;
     if (wide) {
-        const long long kw8_lim = (M <= 8) ? 3072 : 2048;
+        /* Same M <= 16 / N <= 3072 KW=8 window as gemm_i8a8_nt_m16_emit above, so the fused
+         * gate_up and the unfused linear keep the same KW law at M = 9..16, N = 2049..3072. */
+        const long long kw8_lim = 3072;
         if (M <= 16 && N <= kw8_lim && ngrp >= 8u) kw = 8u;
         else if (ngrp >= 4u) kw = 4u;
         else if (ngrp >= 2u) kw = 2u;
@@ -3549,7 +3556,9 @@ extern "C" int r4d_rad_gemm_i8a8_multi(const RadArgs* a, RadStream stream) {
     do { if (ngrp >= 4u)      R4D_I8M_NT(4u, sb_, false);                                      \
          else if (ngrp >= 2u) R4D_I8M_NT(2u, sb_, false);                                      \
          else                 R4D_I8M_NT(1u, sb_, false); } while (0)
-    const uint32_t kw8_lim = (M <= 8) ? 3072u : 2048u;
+    /* Same M <= 16 / N <= 3072 KW=8 window as the single-launch emit above (multi's
+     * any_pitched_y / blocks <= 160 gate is unchanged and still bounds this branch). */
+    const uint32_t kw8_lim = 3072u;
     if (wide) {
         if ((any_pitched_y || blocks <= 160u) && M <= 16 && max_N <= kw8_lim && ngrp >= 8u) {
             R4D_I8M_CH(8u, 256u, 1u, false);
