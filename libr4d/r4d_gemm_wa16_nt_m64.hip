@@ -173,16 +173,20 @@ __global__ __launch_bounds__(1024) void r4d_gemm_wa16_nt_m64_kernel(
   constexpr int bpg = WPolicy::kGroup / WPolicy::kKpb;
 
   for (int i0 = 0; i0 < MT; i0 += CI) {
+   // Last MT chunk may be short (e.g. MT=3, CI=2 -> final chunk has 1
+   // row); nci is block-uniform, so every thread still reaches
+   // __syncthreads() in lockstep and no phantom i>=MT row is computed.
+   const int nci = MT - i0 < CI ? MT - i0 : CI;
    for (int c0 = 0; c0 < NPW; c0 += CNP) {
     v8f acc[CNP][CI];
 #pragma unroll
     for (int j = 0; j < CNP; j++)
 #pragma unroll
-      for (int i = 0; i < CI; i++) acc[j][i] = (v8f)(0.f);
+      for (int i = 0; i < nci; i++) acc[j][i] = (v8f)(0.f);
 
     r4d_gu2 pa[CI];
 #pragma unroll
-    for (int i = 0; i < CI; i++)
+    for (int i = 0; i < nci; i++)
       pa[i] = (r4d_gu2)(const unsigned long long*)(
           A + rowGo((unsigned)lda, (mt0 + i0 + i) * 16, M - 1, lane) + (unsigned)kbase);
 
@@ -215,7 +219,7 @@ __global__ __launch_bounds__(1024) void r4d_gemm_wa16_nt_m64_kernel(
           const int u = b * WPolicy::kStepsPerBlk + s;
           v8h afrag[CI];
 #pragma unroll
-          for (int i = 0; i < CI; i++) {
+          for (int i = 0; i < nci; i++) {
             if constexpr (WPolicy::kAllowBf) afrag[i] = fragA_maybe_bf(pa[i], u, bf);
             else                             afrag[i] = fragA_f16(pa[i], u);
           }
@@ -223,7 +227,7 @@ __global__ __launch_bounds__(1024) void r4d_gemm_wa16_nt_m64_kernel(
           for (int j = 0; j < CNP; j++) {
             const v8h bfrag = WPolicy::dequant(wv[j], hv[j], s, nz[j]);
 #pragma unroll
-            for (int i = 0; i < CI; i++)
+            for (int i = 0; i < nci; i++)
               g_acc[j][i] = u == 0 ? mmah(afrag[i], bfrag, (v8f)(0.f))
                                    : mmah(afrag[i], bfrag, g_acc[j][i]);
           }
@@ -232,12 +236,12 @@ __global__ __launch_bounds__(1024) void r4d_gemm_wa16_nt_m64_kernel(
 #pragma unroll
       for (int j = 0; j < CNP; j++)
 #pragma unroll
-        for (int i = 0; i < CI; i++)
+        for (int i = 0; i < nci; i++)
 #pragma unroll
           for (int e = 0; e < (ONE ? 1 : 8); e++)
             acc[j][i][e] = fmaf(g_acc[j][i][e], sc[j], acc[j][i][e]);
 #pragma unroll
-      for (int i = 0; i < CI; i++) pa[i] += (WPolicy::kGroup / 16) * 4;
+      for (int i = 0; i < nci; i++) pa[i] += (WPolicy::kGroup / 16) * 4;
     }
 
     if constexpr (ONE) {
@@ -269,7 +273,7 @@ __global__ __launch_bounds__(1024) void r4d_gemm_wa16_nt_m64_kernel(
     }
 
 #pragma unroll
-    for (int ii = 0; ii < CI; ii++) {
+    for (int ii = 0; ii < nci; ii++) {
       const int i = i0 + ii;
       __syncthreads();
 #pragma unroll
