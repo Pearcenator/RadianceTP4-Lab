@@ -2390,6 +2390,12 @@ static const RadConstraint cArRmsNorm[] = {
     C_DIV("n", 8), C_IN("dtype", "bf16"), C_EQ("world_size", 2),
     C_P2P,
 };
+/* The four-rank wide one-shot form: one bf16 row in LDS (n <= 16384), exact wire only -- the
+ * init refuses wire != 0 and the entry re-checks it. */
+static const RadConstraint cArRmsNorm4[] = {
+    C_DIV("n", 8), C_LE("n", 16384), C_IN("dtype", "bf16"), C_EQ("world_size", 4),
+    C_P2P,
+};
 /* The rotated int8 twins: `n DIV 128`, since a rotation block cannot straddle the end of a row
  * (which also gives the all-reduce's 16B words). */
 static const RadConstraint cArRmsNormHadQuantI8g[] = {
@@ -3292,6 +3298,39 @@ static const RadOpSchema kMlaRowNormRopeStoreSchema = {
     "In-place rmsnorm on row[0:latent], GPT-J/IMRoPE rotary on row[latent:latent+rope_dim], "
     "and paged latent KV store (bf16 row or WHT128-rotated i8 row) in one launch."
 };
+static const RadParamSpec kQSplitRopeParams[] = {
+    { "M", RAD_P_INT, RAD_REQUIRED, 0 },
+    { "n_head", RAD_P_INT, RAD_REQUIRED, 0 },
+    { "nope_dim", RAD_P_INT, RAD_REQUIRED, 0 },
+    { "rotary_dim", RAD_P_INT, RAD_REQUIRED, 0 },
+    { "theta", RAD_P_F64, RAD_REQUIRED, 0 },
+    { "scale", RAD_P_F64, RAD_REQUIRED, 0 },
+    { "mode", RAD_P_STR, RAD_REQUIRED, 0 },
+    { "sections", RAD_P_STR, RAD_OPTIONAL, 0 },
+    { "yarn_factor", RAD_P_F64, RAD_OPTIONAL, 0 },
+    { "yarn_low", RAD_P_F64, RAD_OPTIONAL, 0 },
+    { "yarn_high", RAD_P_F64, RAD_OPTIONAL, 0 },
+    { "yarn_magnitude", RAD_P_F64, RAD_OPTIONAL, 0 },
+    { "llama3_factor", RAD_P_F64, RAD_OPTIONAL, 0 },
+    { "llama3_low", RAD_P_F64, RAD_OPTIONAL, 0 },
+    { "llama3_high", RAD_P_F64, RAD_OPTIONAL, 0 },
+    { "llama3_orig", RAD_P_F64, RAD_OPTIONAL, 0 },
+};
+static const RadOperandSpec kQSplitRopeOperands[] = {
+    { "q", RAD_OPD_IN, 0 },
+    { "pos", RAD_OPD_IN, 0 },
+    { "q_nope", RAD_OPD_OUT, 0 },
+    { "q_rope", RAD_OPD_OUT, 0 },
+};
+static const RadOpSchema kQSplitRopeSchema = {
+    "q_split_rope",
+    kQSplitRopeParams,
+    (int)(sizeof(kQSplitRopeParams) / sizeof(kQSplitRopeParams[0])),
+    kQSplitRopeOperands,
+    (int)(sizeof(kQSplitRopeOperands) / sizeof(kQSplitRopeOperands[0])),
+    "Split q [M, H*(nope_dim+rotary_dim)] into q_nope [M, H*nope_dim] (a copy) and q_rope "
+    "[M, H*rotary_dim] (GPT-J/IMRoPE rotary, interleaved pairs), one launch; pos [M] for gptj, "
+    "[3, M] for imrope_gptj with three sections."};
 static int r4d_shape_mla_row_norm_rope_store(const RadParam* p, int n_p, int operand,
                                              RadOpdDesc* out) {
     const int64_t M  = rad_param_geti(p, n_p, "M", 0);
@@ -3334,6 +3373,10 @@ static const RadConstraint cAttnKvSink[] = {
 };
 static const RadConstraint cDflySel[] = { C_GE("M", 1), C_GE("blocks_in", 1), C_GE("blocks", 1),
                                           C_GE("ratio", 1), C_GE("seqs", 1) };
+static const RadConstraint cQSplitRope[] = { C_GE("M", 1), C_GE("n_head", 1), C_LE("n_head", 65535),
+                                             C_GE("nope_dim", 1), C_GE("rotary_dim", 2),
+                                             C_DIV("rotary_dim", 2),
+                                             C_IN("mode", "gptj imrope_gptj") };
 static const RadConstraint cEngramGate[] = { C_GE("M", 1), C_GE("n", 1), C_GE("hc", 1),
                                              C_LE("hc", 8), C_IN("dtype", "bf16") };
 static const RadConstraint cEngramGateIhcAttn[] = {
@@ -3886,13 +3929,13 @@ ROW_DEV_NOTUNE("attn_prefill_h128_gqa8w_i8", "attn_paged", "attn",
     D_18,
     "head_dim 128, 8 queries per kv head, paged block 16, varlen, window >= 1 from the launch argument",
     D_2,
-    R4D_PRIO_ATTN_PREFILL, cAttnPrefillH128Gqa8wI8, r4d_rad_attn_prefill_h128_gqa8w_i8, nullptr, nullptr, nullptr, nullptr),
+    R4D_PRIO_ATTN_PREFILL, cAttnPrefillH128Gqa8wI8, r4d_rad_attn_prefill_h128_gqa8w_i8, r4d_rad_attn_prefill_h128_gqa8w_i8_scratch, nullptr, nullptr, nullptr, nullptr, nullptr, RAD_KERNEL_CAP_DYNAMIC_PREFILL_SPLIT),
 
 ROW_DEV_NOTUNE("attn_prefill_h128_gqa8w_bf16kv", "attn_paged", "attn",
     D_18,
     "head_dim 128, 8 queries per kv head, paged block 16, varlen, window >= 1 from the launch argument",
     "bf16 query, bf16 kv cache, bf16 out",
-    R4D_PRIO_ATTN_PREFILL, cAttnPrefillH128Gqa8wBf16, r4d_rad_attn_prefill_h128_gqa8w_bf16, nullptr, nullptr, nullptr, r4d_shape_attn_paged),
+    R4D_PRIO_ATTN_PREFILL, cAttnPrefillH128Gqa8wBf16, r4d_rad_attn_prefill_h128_gqa8w_bf16, r4d_rad_attn_prefill_h128_gqa8w_bf16_scratch, nullptr, nullptr, r4d_shape_attn_paged, nullptr, nullptr, RAD_KERNEL_CAP_DYNAMIC_PREFILL_SPLIT),
 
 ROW_DEV("attn_decode_h128_gqa8w_i8", "attn_paged", "attn",
     D_20,
@@ -6345,6 +6388,12 @@ ROW_DEV("ar_rmsnorm_bf16", "ar_rmsnorm", "norm",
     "bf16 in and out; the reduced sum rounded to bf16 as the standalone exact all-reduce stores it, the residual add rounded and stored as `add` does, and the norm taken of the stored row at rmsnorm_bf16's width -- byte-identical to all_reduce + add + rmsnorm",
     R4D_PRIO_ONLY, cArRmsNorm, ROW(tAr), nullptr, r4d_rad_ar_ln_init, r4d_rad_ar_fini, r4d_rad_ar_rmsnorm, nullptr, nullptr, nullptr, r4d_shape_ar_rmsnorm, nullptr, r4d_fuse_ar_rmsnorm),
 
+ROW_DEV("ar_rmsnorm_bf16_4rank", "ar_rmsnorm", "norm",
+    "the four-rank exact one-shot all-reduce and the residual add and RMS norm that always follow it, in one kernel, into a bf16 output: the four-rank form of ar_rmsnorm_bf16, for the TP4 MTP head",
+    "exactly 4 ranks, all peer-accessible; n a multiple of 8 (n <= 16384, one bf16 row in LDS) and x unpitched, because x is the message and a block pushes its rows as 16B words; the exact wire only; a block owns whole ROWS, so the block count is clamped to M; the residual may be null, y may not; wide transport; cudagraph-safe",
+    "bf16 in and out; ascending-rank fp32 fold rounded to bf16 as the standalone exact all-reduce stores it, the residual add rounded and stored as `add` does, and the norm taken of the stored row at rmsnorm_bf16's width -- byte-identical to all_reduce + add + rmsnorm",
+    R4D_PRIO_ONLY, cArRmsNorm4, ROW(tAr), nullptr, r4d_rad_ar_hc_wide_win_init, r4d_rad_ar_fini, r4d_rad_ar_rmsnorm_4rank, nullptr, nullptr, nullptr, r4d_shape_ar_rmsnorm, nullptr, r4d_fuse_ar_rmsnorm),
+
 ROW_DEV("ar_rmsnorm_had_quant_i8g", "ar_rmsnorm_had_quant_i8g", "quant",
     "the two-rank all-reduce and the residual add, RMS norm, 128-wide Hadamard and per-(row, 128) int8 quantisation that always follow it, in one kernel; the all-reduce's output is never read back",
     "exactly 2 ranks; n a multiple of 128 (a rotation block cannot straddle a row) and x unpitched; group 128; a block owns whole ROWS, so the block count is clamped to M; either wire, chosen by `wire` -- the rotated 6-bit payload pads a row's partial last 512-element chunk; residual and out_bf16 may be null",
@@ -6794,7 +6843,8 @@ ROW_DEV_NOTUNE("conv3d_ndhwc_bf16", "conv3d_ndhwc", "conv",
 { "ar_rmsnorm_ihc_junction_4rank", "ar_rmsnorm_ihc_junction", "norm",
   "the four-rank exact one-shot all-reduce of a block's output and the iHC junction after it in "
   "one kernel, on the wide family's transport; a block owns whole rows",
-  "exactly 4 ranks, all peer-accessible; a unpitched; hc 2, 4 or 8; exact wire; one-shot: decode heights",
+  "exactly 4 ranks, all peer-accessible; a unpitched; hc 2, 4 or 8; exact wire; one-shot: "
+  "decode/verify heights M <= 128 (grid capped at 64 blocks, whole rows per block)",
   "bf16 activations, f32 gains and tables; byte-identical to [add_bf16,] all_reduce and rmsnorm_ihc_junction",
   RAD_DOMAIN_DEVICE, R4D_PRIO_ONLY, ROW(cArIhcJunction4), ROW(tAr), nullptr,
   r4d_rad_ar_hc_wide_init, r4d_rad_ar_fini, r4d_rad_ar_rmsnorm_ihc_junction_4rank, nullptr,
@@ -6845,6 +6895,14 @@ ROW_DEV_NOTUNE("conv3d_ndhwc_bf16", "conv3d_ndhwc", "conv",
   RAD_DOMAIN_DEVICE, R4D_PRIO_ONLY, ROW(cDflySel), NOTUNE,
   nullptr, nullptr, r4d_rad_dfly_sel, nullptr, nullptr, nullptr,
   r4d_shape_dfly_sel },
+{ "q_split_rope_bf16", "q_split_rope", "attn",
+  "split q_b's [M, H*(N+RO)] output into q_nope [M, H*N] and the rotary q_rope [M, H*RO] in one "
+  "launch (the two copies and the rope of the fallback, byte-identical)",
+  "any M, H 1..65535, N >= 1, even RO >= 2; bf16 q/q_nope/q_rope, i32/u32 pos [M] or [3, M]",
+  "bf16 in and out; pos [M] for gptj, [3, M] for imrope_gptj with three sections",
+  RAD_DOMAIN_DEVICE, R4D_PRIO_ONLY, ROW(cQSplitRope), NOTUNE,
+  nullptr, nullptr, r4d_rad_q_split_rope, nullptr, nullptr, nullptr,
+  r4d_shape_q_split_rope },
 { "engram_ids_i32", "engram_ids", "vocab", "Engram's hash ids and mask, one thread a (row, head)",
   "ngram 2..8, heads a multiple of ngram-1; ids i32 or i64",
   "i32 tokens, positions, map, state and mask; i64 multipliers, vocabulary sizes and offsets",
@@ -7078,7 +7136,8 @@ static const std::vector<const RadOpSchema*>& plugin_schemas(void) {
         std::vector<RadKernelInfo> canon;
         canon.reserve((size_t)total);
         for (int i = 0; i < total; ++i)
-            if (std::strcmp(kKernels[i].op, "mla_row_norm_rope_store") != 0)
+            if (std::strcmp(kKernels[i].op, "mla_row_norm_rope_store") != 0 &&
+                std::strcmp(kKernels[i].op, "q_split_rope") != 0)
                 canon.push_back(kKernels[i]);
         const RadKernelSchemaSubset sub =
             rad_build_kernel_schema_subset(canon.data(), (int)canon.size());
@@ -7086,6 +7145,7 @@ static const std::vector<const RadOpSchema*>& plugin_schemas(void) {
         out.reserve((size_t)sub.count + 1);
         for (int i = 0; i < sub.count; ++i) out.push_back(sub.items[i]);
         out.push_back(&kMlaRowNormRopeStoreSchema);
+        out.push_back(&kQSplitRopeSchema);
         return out;
     }();
     return all;
@@ -7270,8 +7330,9 @@ extern "C" int rad_kernel_chain(int i) {
         "ar_rmsnorm_had_quant_i8g", "ar_rmsnorm_had_quant_iq8r",
         "ar_rmsnorm_had_quant_i8g_4rank", "ar_rmsnorm_had_quant_iq8r_4rank",
         "ar_rmsnorm_post_had_quant_iq8r", "ar_rmsnorm_post_had_quant_iq8r_4rank",
-        /* ...and its bf16 form (no quantiser) for the bf16 blocks' fold, at the same width */
-        "ar_rmsnorm_bf16",
+        /* ...and its bf16 form (no quantiser) for the bf16 blocks' fold, at the same width;
+         * the four-rank wide form chains too (M <= 64 in its entry) */
+        "ar_rmsnorm_bf16", "ar_rmsnorm_bf16_4rank",
         "ar_mhc_post_collapse_rmsnorm_4rank", "ar_mhc_post_collapse_rmsnorm_4rank_ti8",
         "ar_mhc_post_3rank", "ar_mhc_post_4rank", "ar_mhc_post_4rank_ti8",
         "ar_mhc_post_collapse_rmsnorm_3rank", "ar_mhc_post_collapse_rmsnorm_6rank",
@@ -7468,7 +7529,7 @@ extern "C" int rad_kernel_chain(int i) {
         "engram_gate_bf16", "engram_norm_bf16", "engram_ids_i32",
         "qsa_work_pool_tail_bf16", "qsa_norm_work_pool_tail_bf16",
         "qsa_norm_work_pool_tail_fp8", "qsa_norm_work_pool_tail_i8",
-        "idx_score_bf16", "dfly_sel_i32", "gate_mul_bf16", "had_quant_act_i8g",
+        "idx_score_bf16", "dfly_sel_i32", "q_split_rope_bf16", "gate_mul_bf16", "had_quant_act_i8g",
         "dspark_walk_step_f32",
 };
     for (const char* p : kChained)
@@ -7579,7 +7640,7 @@ extern "C" int rad_kernel_collective(int i) {
         r4d_rad_ar_wres_write_read_had_quant_i8g_4rank,
         r4d_rad_ar_rmsnorm_had_quant_i8g, r4d_rad_ar_gather_rmsnorm_had_quant_i8g,
         r4d_rad_ar_oneshot_4rank_exact, r4d_rad_ar_oneshot2_4rank_exact,
-        r4d_rad_ar_rmsnorm_had_quant_i8g_4rank, r4d_rad_ar_rmsnorm_post_had_quant_i8g_4rank, r4d_rad_ar_twoshot_4rank_exact,
+        r4d_rad_ar_rmsnorm_had_quant_i8g_4rank, r4d_rad_ar_rmsnorm_post_had_quant_i8g_4rank, r4d_rad_ar_rmsnorm_4rank, r4d_rad_ar_twoshot_4rank_exact,
         r4d_rad_ar_wres_write_read_rmsnorm_4rank, r4d_rad_ar_wres_write_read_rmsnorm_had_quant_i8g_4rank,
         r4d_rad_ar_twoshot_4rank_ti8, r4d_rad_ar_gather_4rank,
         r4d_rad_ar_hc_write_4rank, r4d_rad_ar_gather_hc_write_4rank,

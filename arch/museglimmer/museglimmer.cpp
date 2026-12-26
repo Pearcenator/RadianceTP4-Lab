@@ -77,7 +77,14 @@ struct MuseJunction {
     rad_op     op = 0;
     rad_op     op_sp = 0;
     int64_t    hi = 0;
-    int64_t    sp_lo = 4, sp_hi = 64;
+    int64_t    sp_lo = 4, sp_hi = 64;  /* sp_lo: RADIANCE_GLIMMER_SP_LO override, default 4 */
+    /* Windowed prefill form: rows above sp_hi run as fixed win_rows slices of op_sp. The
+     * split kernel launches ceil(win_rows / world) blocks (R4D_AR_WIDE_MAX_BLOCKS = 64
+     * caps a window at 256 rows), and every junction partitions T identically, so the
+     * reduce-scatter / all-gather row ownership matches rank for rank. Each window fits
+     * the TP4 16 MiB slot_cap (need <= slot_stride16), so no extra VRAM. */
+    int64_t    win_rows = 256;
+    int64_t    n_embd = 0;
     rad_buf    x = 0, res = 0, q8 = 0, s8 = 0;
     rad_weight w = 0, wp = 0;
 
@@ -85,6 +92,26 @@ struct MuseJunction {
                 rad_weight w_, rad_weight wp_, const ActQ& into, int64_t max_rows,
                 bool full_res = false, bool allow_sp = false) {
         x = x_; res = res_; w = w_; wp = wp_; q8 = into.q8; s8 = into.s8;
+        n_embd = g.n_embd;
+        /* Cached env override for the sp form's low end (default 4, unchanged: sp saves
+         * 3x PCIe). Reparsed only when the env string itself changes, so repeated
+         * declares with the same value are free and an A/B can set it before declare. */
+        {
+            static std::string last_env;
+            static int64_t cached_lo = 4;
+            const char* ev = std::getenv("RADIANCE_GLIMMER_SP_LO");
+            const std::string cur = ev ? ev : "";
+            if (cur != last_env) {
+                last_env = cur;
+                cached_lo = 4;
+                if (!cur.empty()) {
+                    char* end = nullptr;
+                    const long v = std::strtol(cur.c_str(), &end, 10);
+                    if (end && *end == '\0' && v >= 1 && v <= 64) cached_lo = v;
+                }
+            }
+            sp_lo = cached_lo;
+        }
         if (!x || !res || !w || !wp || !q8 || !s8 || max_rows < 1) return RAD_OK;
         const int64_t band = std::min<int64_t>(g.max_tok, max_rows);
         if (!rad_op_declared(b, "ar_rmsnorm_post_had_quant_i8g")) return RAD_OK;
@@ -105,7 +132,11 @@ struct MuseJunction {
         rad_op_writes(b, op, wr, 4);
         hi = band;
         if (allow_sp && g.world == 4 && g.max_tok >= sp_lo) {
-            const int64_t top = std::min<int64_t>(g.max_tok, sp_hi);
+            /* Declare op_sp only up to one window (win_rows = 256): covers decode and c1..c16
+             * verify in one launch (zero multi-window P2P barrier storms). Large prefill chunks
+             * (T > 256, e.g. 8192) fall back cleanly to single-collective twoshot AR + rmsnorm
+             * (live R9700 bisect showed 32 sequential 256-row windows regressed 21K PP). */
+            const int64_t top = std::min<int64_t>(g.max_tok, win_rows);
             const RadParam ps[] = {
                 RAD_RANGE("M", 1, top), RAD_INT("n", g.n_embd),
                 RAD_F64("eps", g.eps), RAD_F64("post_eps", post_eps),
@@ -119,14 +150,19 @@ struct MuseJunction {
                 rad_op_reads(b, op_sp, rd, 2);
                 rad_op_writes(b, op_sp, wr, 4);
                 sp_hi = top;
+                hi = top;
             }
         }
         return RAD_OK;
     }
     bool fits(int64_t T) const { return op && T >= 1 && T <= hi; }
     void step(RadCtx* c, int64_t T) const {
-        const rad_op o = (op_sp && T >= sp_lo && T <= sp_hi) ? op_sp : op;
-        RAD_ISSUE_N(c, o, T, brows(x, T), brows(res, T), RAD_W(w), brows(q8, T), brows(s8, T),
+        if (op_sp && T >= sp_lo && T <= sp_hi) {
+            RAD_ISSUE_N(c, op_sp, T, brows(x, T), brows(res, T), RAD_W(w), brows(q8, T),
+                        brows(s8, T), RAD_NONE, RAD_W(wp));
+            return;
+        }
+        RAD_ISSUE_N(c, op, T, brows(x, T), brows(res, T), RAD_W(w), brows(q8, T), brows(s8, T),
                     RAD_NONE, RAD_W(wp));
     }
 };
@@ -653,7 +689,11 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
         /* A rotated layer can fuse the centered norm and its int8 pair into one pass; the pass
          * also writes the bf16 row a plain bf16 q, gate, k or v reads. */
         if ((lay.rot & kRotIn) && m.a_h.q8_fed)
-            RAD_ARCH_TRY(lay.nq_attn.declare(b, gn, lay.w_norm, m.b_x, m.a_h, g.n_embd));
+            /* The BF16 shadow a_h.x is read only by a plain bf16 in-projection or by
+             * the calibration taps; all-rotated, uncalibrated layers drop its writes. */
+            RAD_ARCH_TRY(lay.nq_attn.declare(b, gn, lay.w_norm, m.b_x, m.a_h, g.n_embd, 0, 0,
+                                             kArNone,
+                                             m.calib.records(l) || (lay.rot & kRotIn) != kRotIn));
         else
             lay.op_norm = rw(b, RAD_OP(b, "rmsnorm",
                                 RAD_PARAMS(RAD_RANGE("M", 1, g.max_tok), RAD_INT("n", g.n_embd),
@@ -832,13 +872,19 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
          * BF16 gate below, and a rotated o_proj without it quantises the product itself. */
         if ((lay.rot & kRotO) && m.rotated_i8 && !std::strcmp(g.dtype, "bf16") &&
             q_dim % m.rot_group == 0 && rad_op_declared(b, "gate_had_quant_i8g"))
+            /* The BF16 b_attn write is dropped: the rotated o_proj reads the int8 pair
+             * and nothing else reads the product (calibration's cs_o tap excepted, which
+             * keeps the write). */
             lay.op_gate_hq = rw(b, RAD_OP_OPT(b, "gate_had_quant_i8g",
                                   RAD_PARAMS(RAD_RANGE("M", 1, g.max_tok), RAD_INT("n", q_dim),
                                              RAD_INT("group", m.rot_group),
                                              RAD_STR("dtype", g.dtype), RAD_STR("act", "sigmoid")),
                                   RAD_NOWEIGHTS),
                                  {m.b_gate, m.b_attn},
-                                 {m.a_attn.q8, m.a_attn.s8, m.b_attn});
+                                 m.calib.records(l)
+                                     ? std::initializer_list<rad_buf>{m.a_attn.q8, m.a_attn.s8,
+                                                                      m.b_attn}
+                                     : std::initializer_list<rad_buf>{m.a_attn.q8, m.a_attn.s8});
         /* out = attn * sigmoid(gate): fused act_mul when declared, otherwise sigmoid + mul. */
         if (!lay.op_gate_hq && rad_op_declared(b, "act_mul")) {
             lay.op_gate_mul = rw(b, RAD_OP_OPT(b, "act_mul",
@@ -888,7 +934,9 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
 
         /* ---- the feed-forward, the same double norm. A rotated gate/up can fuse the norm and pair. */
         if ((lay.rot & kRotGU) && m.a_h.q8_fed)
-            RAD_ARCH_TRY(lay.nq_ffn.declare(b, gn, lay.w_fnorm, m.b_x, m.a_h, g.n_embd));
+            RAD_ARCH_TRY(lay.nq_ffn.declare(b, gn, lay.w_fnorm, m.b_x, m.a_h, g.n_embd, 0, 0,
+                                             kArNone,
+                                             m.calib.records(l) || (lay.rot & kRotGU) == 0));
         else
             lay.op_fnorm = rw(b, RAD_OP(b, "rmsnorm",
                                   RAD_PARAMS(RAD_RANGE("M", 1, g.max_tok), RAD_INT("n", g.n_embd),
@@ -1251,17 +1299,26 @@ static void step(RadCtx* c, const RadBatch* batch) {
         }
         skip_attn_norm = false;
         if (l.cs_in >= 0) m.calib.tap(c, (size_t)l.cs_in, T);
-        if (l.op_qgkv_multi && T <= 64) {
-            RAD_ISSUE_N(c, l.op_qgkv_multi, T,
-                        brows(m.a_h.q8, T), brows(m.a_h.s8, T),
-                        RAD_NONE, RAD_NONE, RAD_NONE, RAD_NONE,
-                        RAD_W(l.rq.w), RAD_W(l.rq.ws),
-                        RAD_W(l.rgate.w), RAD_W(l.rgate.ws),
-                        RAD_W(l.rk.w), RAD_W(l.rk.ws),
-                        RAD_W(l.rv.w), RAD_W(l.rv.ws),
-                        RAD_NONE, RAD_NONE,
-                        brows(m.b_q, T), brows(m.b_gate, T),
-                        brows(m.b_k, T), brows(m.b_v, T), RAD_NONE);
+        /* Chunked at the kernel's M<=64 cap (r4d_gemm_i8a8.hip:3131,3350): T in (64,256]
+         * (c8-c16 verify) issues <=64-row brow_slice chunks with pitches n_embd,
+         * n_embd/rot_group, q_dim, kv_dim -- bit-identical per slice. Above 256 the
+         * standalone prefill tiles (M>64) are intentionally better, so fall back. */
+        if (l.op_qgkv_multi && T <= 256) {
+            const int64_t qd = m.g.q_dim(), kvd = m.g.kv_dim();
+            for (int64_t off = 0; off < T; off += 64) {
+                const int64_t n = std::min<int64_t>(64, T - off);
+                RAD_ISSUE_N(c, l.op_qgkv_multi, n,
+                            brow_slice(m.a_h.q8, off, n, m.g.n_embd),
+                            brow_slice(m.a_h.s8, off, n, m.g.n_embd / m.rot_group),
+                            RAD_NONE, RAD_NONE, RAD_NONE, RAD_NONE,
+                            RAD_W(l.rq.w), RAD_W(l.rq.ws),
+                            RAD_W(l.rgate.w), RAD_W(l.rgate.ws),
+                            RAD_W(l.rk.w), RAD_W(l.rk.ws),
+                            RAD_W(l.rv.w), RAD_W(l.rv.ws),
+                            RAD_NONE, RAD_NONE,
+                            brow_slice(m.b_q, off, n, qd), brow_slice(m.b_gate, off, n, qd),
+                            brow_slice(m.b_k, off, n, kvd), brow_slice(m.b_v, off, n, kvd), RAD_NONE);
+            }
         } else {
             if (l.rot & kRotQ) l.rq.step(c, m.a_h, m.b_q, T);          else l.lq.step(c, m.b_h, m.b_q, T);
             if (l.rot & kRotGate) l.rgate.step(c, m.a_h, m.b_gate, T); else l.lgate.step(c, m.b_h, m.b_gate, T);
@@ -1316,7 +1373,8 @@ static void step(RadCtx* c, const RadBatch* batch) {
         }
         if (l.op_gate_hq) {
             RAD_ISSUE_N(c, l.op_gate_hq, T, brows(m.b_gate, T), brows(m.b_attn, T),
-                        brows(m.a_attn.q8, T), brows(m.a_attn.s8, T), brows(m.b_attn, T));
+                        brows(m.a_attn.q8, T), brows(m.a_attn.s8, T),
+                        m.calib.records((int64_t)li) ? brows(m.b_attn, T) : RAD_NONE);
         } else if (l.op_gate_mul) {
             RAD_ISSUE(c, l.op_gate_mul, brows(m.b_gate, T), brows(m.b_attn, T), brows(m.b_attn, T));
         } else {
@@ -1338,10 +1396,18 @@ static void step(RadCtx* c, const RadBatch* batch) {
             else RAD_ISSUE(c, l.op_fnorm, brows(m.b_x, T), RAD_W(l.w_fnorm), brows(m.b_h, T));
         }
         if (l.cs_mlp >= 0) m.calib.tap(c, (size_t)l.cs_mlp, T);
-        if (l.op_gu_gated && T <= l.gu_gated_rows) {
-            RAD_ISSUE_N(c, l.op_gu_gated, T, brows(m.a_h.q8, T), brows(m.a_h.s8, T),
-                        RAD_W(l.rgu.w), RAD_W(l.rgu.ws),
-                        brows(m.a_ffn.q8, T), brows(m.a_ffn.s8, T));
+        /* Same M<=64 chunking for the gated gate_up: chunks of gu_gated_rows (<=64)
+         * with pitches n_embd, n_embd/rot_group, n_ff, n_ff/rot_group, T<=256 only. */
+        if (l.op_gu_gated && l.gu_gated_rows > 0 && T <= 256) {
+            for (int64_t off = 0; off < T; off += l.gu_gated_rows) {
+                const int64_t n = std::min<int64_t>(l.gu_gated_rows, T - off);
+                RAD_ISSUE_N(c, l.op_gu_gated, n,
+                            brow_slice(m.a_h.q8, off, n, m.g.n_embd),
+                            brow_slice(m.a_h.s8, off, n, m.g.n_embd / m.rot_group),
+                            RAD_W(l.rgu.w), RAD_W(l.rgu.ws),
+                            brow_slice(m.a_ffn.q8, off, n, m.g.n_ff),
+                            brow_slice(m.a_ffn.s8, off, n, m.g.n_ff / m.rot_group));
+            }
         } else {
             if (l.rot & kRotGU) l.rgu.step(c, m.a_h, m.b_gu, T);
             else                l.lgu.step(c, m.b_h, m.b_gu, T);

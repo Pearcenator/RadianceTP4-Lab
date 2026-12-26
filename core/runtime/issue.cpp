@@ -26,8 +26,54 @@
 #include "wtab.h"
 
 #include <cstring>
+#include <atomic>
 
 namespace rad {
+
+/* Collective abort latch (Fix #2, Wave 9): one packed atomic per step epoch. A TP step is issued
+ * concurrently on one thread per rank; if any rank refuses or aborts an op mid-step, that rank
+ * stops issuing the rest (step_status_ < 0) while its peers would keep going and launch later
+ * collectives on the shared ArInst, advancing seq_ctrs/my_flags asymmetrically. The latch stops
+ * every peer from launching any further collective in that step. Packed as (epoch << 32) | status
+ * so a new step's epoch makes a previous step's error invisible without a clear barrier, and the
+ * steady-state cost is one relaxed/acquire atomic load per collective launch only. */
+namespace {
+/* Fallback latch for standalone Ctx users (unit tests without an Engine). An Engine binds its own
+ * member latch on its stepper thread and on each rank thread, so two Engines in one process never
+ * share or overwrite each other's abort state. */
+std::atomic<uint64_t> g_collective_abort_{0};
+thread_local std::atomic<uint64_t>* t_collective_abort_ = nullptr;
+inline std::atomic<uint64_t>& abort_latch() {
+    return t_collective_abort_ ? *t_collective_abort_ : g_collective_abort_;
+}
+inline uint64_t abort_pack(int step, int st) {
+    return ((uint64_t)(uint32_t)step << 32) | (uint64_t)(uint32_t)st;
+}
+}  /* namespace */
+
+std::atomic<uint64_t>* collective_abort_bind(std::atomic<uint64_t>* latch) {
+    std::atomic<uint64_t>* prev = t_collective_abort_;
+    t_collective_abort_ = latch;
+    return prev;
+}
+
+void collective_abort_set(int step, int st) {
+    if (st >= 0) return;
+    const uint64_t want = abort_pack(step, st);
+    std::atomic<uint64_t>& l = abort_latch();
+    uint64_t cur = l.load(std::memory_order_acquire);
+    for (;;) {
+        if ((int32_t)(cur >> 32) == step && (int32_t)(uint32_t)cur < 0) return; /* keep the first error */
+        if (l.compare_exchange_weak(cur, want, std::memory_order_acq_rel,
+                                    std::memory_order_acquire)) return;
+    }
+}
+
+int collective_abort_get(int step) {
+    const uint64_t v = abort_latch().load(std::memory_order_acquire);
+    if ((int32_t)(v >> 32) != step) return RAD_OK;
+    return (int32_t)(uint32_t)v;
+}
 
 /* Column slice: `cols` narrows the last dimension and leaves every stride alone, so the declared
  * width stays the row pitch. This reads a fused projection without a copy (q and the attention
@@ -1250,6 +1296,22 @@ int Ctx::issue_body(rad_op h, const RadOperand* opd, int n_opd, int64_t n) {
     if (host_paused) tape_pause(true);
     const int rec0 = rec_ && !host_paused ? tape_mark() : 0;
 
+    /* Asymmetric-skip guard: a collective may launch only while every TP rank's step is healthy.
+     * Once any rank aborts this step, every rank skips its remaining collectives, so the shared
+     * ArInst's seq_ctrs/my_flags advance on all ranks or on none. */
+    if (p.collective && dom == RAD_DOMAIN_DEVICE && world_size_ > 1) {
+        const int ab = collective_abort_get(batch_ ? batch_->step : 0);
+        if (ab < 0) {
+            if (step_status_ >= 0) {
+                step_fail_ = fmt("rank %d: collective op '%s' skipped because another rank aborted "
+                                 "step %d (%s)", rank_, p.info->op.c_str(),
+                                 batch_ ? batch_->step : 0, rad_strerror(ab));
+                step_status_ = ab;
+            }
+            return step_status_;
+        }
+    }
+
     /* In a staged pass a collective holds the card's link; the stager's copy lists yield meanwhile
      * (see rad_link_hold). Taken after every wait this op's operands put on the stream, so nothing
      * between hold and release can wait on a weight stuck behind a yielding list. */
@@ -1514,8 +1576,17 @@ void Ctx::row_prefetch_plan(const RadArgs& a, const RadOperand* opd, int n_opd, 
 
 void Ctx::row_prefetch_run(const RowPrefetch& rp, const RadTensor* t, int64_t n) {
     ahead_run(rp, t);
+    /* Rank 0 only (DS41-EA-01): all ranks share one OS page cache and one mapping, so
+     * hints from one rank warm the pages for all four. Rank 0 owns device 0. */
+    if (device_ != 0) return;
     const int64_t have = rad_tensor_numel(&t[0]);
     const int64_t m = have > 0 && have < n ? have : n;
+    if (m > 0 && rp.n > 0 && t[0].data && m * rp.n <= 4096 && row_residency_warm(rp, t[0], m, t)) {
+        /* >=99% resident: bypass all MADV_WILLNEED hints for this gather. The gate
+         * re-samples periodically and re-arms automatically if residency drops. */
+        ++rowpf_calls_;
+        return;
+    }
     if (m > 0 && rp.n > 0 && m * rp.n > kRowAheadInline && t[0].data &&
         row_pages_resident(rp, t[0], m, t)) {
         /* Long and its sampled rows resident: beside the kernel (rowprefetch.h);
@@ -1538,10 +1609,12 @@ void Ctx::row_prefetch_run(const RowPrefetch& rp, const RadTensor* t, int64_t n)
  * it; the walk outlives the issue and is stopped by async_drain() at the end of the pass, before
  * anything may write those ids again. */
 void Ctx::ahead_run(const RowPrefetch& rp, const RadTensor* t) {
+    if (device_ != 0) return;   /* rank 0 only: shared OS page cache (DS41-EA-01) */
     if (rp.ahead_buf < 0 || rp.ahead_rows <= 0) return;
     const RadTensor& id = buf_tmpl_[(size_t)rp.ahead_buf];
     const int64_t m = rp.ahead_rows;
     if (m <= 0 || !id.data) return;
+    if (rp.n > 0 && row_residency_warm(rp, id, m, t)) return;   /* already resident */
     RowPrefetch r = rp;
     r.ahead_buf = -1;
     std::lock_guard<std::mutex> lk(ahead_mu_);
@@ -1647,11 +1720,13 @@ int Ctx::async_start(const TapeHost& th, RadStream ls, bool lane1) {
                     int64_t pages = 0;
                     if (rc >= 0 && e0) rc = rad_event_sync(e0);
                     if (rc >= 0 && e1) rc = rad_event_sync(e1);
-                    if (rc >= 0 && rp.n > 0 && tp[0].data) {
+                    if (rc >= 0 && rp.n > 0 && tp[0].data && device_ == 0) {
                         const int64_t have = rad_tensor_numel(&tp[0]);
                         const int64_t m = have > 0 && have < n ? have : n;
-                        const int64_t pg = row_prefetch(rp, tp[0], m, tp, &A->sc);
-                        if (pg > 0) pages += pg;
+                        if (!(m > 0 && m * rp.n <= 4096 && row_residency_warm(rp, tp[0], m, tp))) {
+                            const int64_t pg = row_prefetch(rp, tp[0], m, tp, &A->sc);
+                            if (pg > 0) pages += pg;
+                        }
                     }
                     if (rc >= 0 && rp.ahead_buf >= 0) ahead_run(rp, tp);
                     if (rc >= 0 && args.scratch_bytes > 0) {
@@ -1794,6 +1869,25 @@ void Ctx::live_pass_done() {
     ahead_ids_ = 0;
 }
 
+/* How long the step path waits for a gather-ahead worker before falling back, in ms.
+ * Default 0 (nonblocking): a busy slot falls straight through to the synchronous gather,
+ * whose launch writes the live `out` tensor directly -- never the worker's slot buffer -- so
+ * the fallback is bit-identical and cannot race the worker. The old 50 ms cap turned a
+ * lagging worker into a 50 ms upd-p99 spike on every chunk it trailed. RADIANCE_ENGRAM_AHEAD_WAIT_MS
+ * restores a bounded wait (clamped to [0, 50] ms) for deployments that prefer hit rate over
+ * tail latency. Parsed once; the step path pays one load. */
+static int ga_wait_ms() {
+    static const int ms = [] {
+        const char* v = std::getenv("RADIANCE_ENGRAM_AHEAD_WAIT_MS");
+        if (!v || !*v) return 0;
+        char* end = nullptr;
+        const long x = std::strtol(v, &end, 10);
+        if (end == v || x < 0) return 0;
+        return x > 50 ? 50 : (int)x;
+    }();
+    return ms;
+}
+
 int Ctx::gather_ahead_find(rad_op h) const {
     if (!gather_ahead_) return -1;
     for (size_t i = 0; i < gather_ahead_->slots.size(); ++i)
@@ -1870,10 +1964,18 @@ bool Ctx::gather_ahead_try(int si, const RadTensor* t, int n_t, int64_t n) {
     int rc = RAD_E_INVAL;
     {
         std::unique_lock<std::mutex> lk(st.mu);
-        st.cv.wait(lk, [&] { return !s.busy; });
-        have = s.have;
-        ahead_m = s.ahead_m;
-        rc = s.rc;
+        /* Nonblocking by default (ga_wait_ms): a slot whose worker is still gathering
+         * (or stuck) must not starve the step path -- fall through to the synchronous
+         * kernel, which writes the live `out` tensor, never s.rows. Safety: !busy is
+         * published under st.mu only after the worker's launch returns, so observing
+         * !busy here (under the same mutex) happens-after the worker's last write to
+         * s.rows/s.ids; and only this step thread enqueues new jobs, so no worker can
+         * start writing the slot again until gather_ahead_schedule() re-checks !busy. */
+        if (st.cv.wait_for(lk, std::chrono::milliseconds(ga_wait_ms()), [&] { return !s.busy; })) {
+            have = s.have;
+            ahead_m = s.ahead_m;
+            rc = s.rc;
+        }
     }
     bool matched = false;
     if (have && rc == RAD_OK && n > 0) {
@@ -1896,12 +1998,42 @@ bool Ctx::gather_ahead_try(int si, const RadTensor* t, int n_t, int64_t n) {
                             if (i == out_i) continue;
                             if (!ga_tensor_same(s.fixed[i], t[i])) ok = false;
                         }
-                        for (int64_t m = 0; m < M && ok; ++m) {
-                            int64_t id = 0;
-                            if (!row_id_at(tok, m, &id) || id != s.ids[(size_t)m]) ok = false;
+                        /* Fast path: contiguous ids compare without row_id_at()'s
+                         * per-element rank loop of modulo/divisions (98,304 of them
+                         * on a 64K prefill chunk). I64 uses std::memcmp; I32 walks
+                         * the int32_t array directly against the stored int64 ids. */
+                        bool fast = false;
+                        if (tok.rank == 1 && tok.stride[0] == 1) {
+                            if (tok.dtype == RAD_I64) {
+                                ok = std::memcmp(tok.data, s.ids.data(),
+                                                 (size_t)M * sizeof(int64_t)) == 0;
+                                fast = true;
+                            } else if (tok.dtype == RAD_I32) {
+                                const int32_t* p = (const int32_t*)tok.data;
+                                for (int64_t m = 0; m < M; ++m)
+                                    if ((int64_t)p[m] != s.ids[(size_t)m]) { ok = false; break; }
+                                fast = true;
+                            }
+                        }
+                        if (!fast) {
+                            for (int64_t m = 0; m < M && ok; ++m) {
+                                int64_t id = 0;
+                                if (!row_id_at(tok, m, &id) || id != s.ids[(size_t)m]) ok = false;
+                            }
                         }
                         if (ok) {
-                            std::memcpy(out.data, s.rows.data(), (size_t)M * (size_t)row_bytes);
+                            const size_t total = (size_t)M * (size_t)row_bytes;
+                            const unsigned char* src = s.rows.data();
+                            unsigned char* dst = (unsigned char*)out.data;
+                            if (total >= (1u << 20)) {
+#pragma omp parallel for schedule(static)
+                                for (int64_t m = 0; m < M; ++m)
+                                    std::memcpy(dst + (size_t)m * (size_t)row_bytes,
+                                                src + (size_t)m * (size_t)row_bytes,
+                                                (size_t)row_bytes);
+                            } else {
+                                std::memcpy(dst, src, total);
+                            }
                             matched = true;
                         }
                     }
@@ -1998,7 +2130,12 @@ void Ctx::gather_ahead_schedule(rad_op h, const RadArgs& a, RadLaunchFn launch, 
     GatherAheadSlot& s = st.slots[(size_t)si];
     {
         std::unique_lock<std::mutex> lk(st.mu);
-        st.cv.wait(lk, [&] { return !s.busy; });
+        /* Nonblocking by default (ga_wait_ms): a busy slot must not starve a mixed
+         * batch's step path; the next chunk's schedule retries once it drains.
+         * On timeout return WITHOUT touching the slot: the worker still owns
+         * s.rows/s.ids (busy is cleared only under st.mu after its launch returns),
+         * so resizing/filling them here would race its writes. */
+        if (!st.cv.wait_for(lk, std::chrono::milliseconds(ga_wait_ms()), [&] { return !s.busy; })) return;
     }
     s.ids.resize((size_t)M_a);
     for (int64_t m = 0; m < M_a; ++m) {

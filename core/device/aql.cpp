@@ -95,11 +95,13 @@ void stamp_hold(hsa_signal_t h, bool on);
 }
 
 namespace aql {
+uint32_t aql_batch_cap();  /* RADIANCE_AQL_BATCH parser, defined with the test hooks */
 namespace {
 
 constexpr uint64_t kStreamMagic = 0x5241442d41514c53ull;   /* "RAD-AQLS" */
 constexpr uint64_t kEventMagic  = 0x5241442d41514c45ull;   /* "RAD-AQLE" */
 constexpr uint64_t kTapeMagic   = 0x5241442d41514c54ull;   /* "RAD-AQLT" */
+constexpr uint32_t kAqlBatchMax = 64;   /* RADIANCE_AQL_BATCH hard cap */
 constexpr uint32_t kQueuePackets = 4096;
 constexpr uint32_t kKargSlot     = 1024;
 constexpr uint32_t kKargMax      = kKargSlot - 256;
@@ -758,6 +760,18 @@ struct Stream {
     /* Whether a collective's packet may still be running: one published since the last packet
      * whose barrier bit held it behind everything before (see "collectives on a shared card"). */
     bool            peer_inflight = false;
+    /* Live doorbell/HDP batching (RADIANCE_AQL_BATCH): packets whose body and argument slot are
+     * written but whose header/write-index/doorbell announcement is deferred. Only the header
+     * word is withheld -- the packet processor cannot consume a packet the write index has not
+     * reached, so the body is invisible until flush_pending_locked() announces it. s->wr still
+     * advances at body-write time, so reserve()/a_gate_room()/a_ride_release() see the true
+     * written count. All fields touched only under lock(). */
+    uint32_t        pend_count = 0;                 /* packets in the pending batch */
+    uint64_t        pend_first = 0;                 /* idx of the first pending packet */
+    uint64_t        pend_last = 0;                  /* idx of the last pending packet */
+    bool            pend_has_hdp = false;           /* a pending packet wrote a VRAM karg slot */
+    uint16_t        pend_header[kAqlBatchMax] = {}; /* deferred header word per pending packet */
+    uint16_t        pend_setup[kAqlBatchMax] = {};  /* deferred setup word per pending packet */
 
     void lock() {
         while (busy.exchange(true, std::memory_order_acquire))
@@ -830,6 +844,9 @@ std::unordered_map<int, StuckRec> g_stuck;
 std::atomic<uint64_t>             g_fault_at{0};
 
 void report_running(int card);
+/* Pending-batch announcement helpers, defined with publish() below. Caller holds s->lock(). */
+inline void flush_pending_locked(Stream* s);
+inline void drop_pending_locked(Stream* s);
 
 /* A queue the runtime stopped stays stopped, and `faulted` ends every wait in the process, so
  * nothing can serve after this: the report, then the exit a GPU memory fault takes. */
@@ -837,6 +854,10 @@ void on_queue_error(hsa_status_t st, hsa_queue_t*, void* data) {
     Stream* s = static_cast<Stream*>(data);
     const char* m = nullptr;
     hsa_status_string(st, &m);
+    /* Drop any pending batch: a faulted queue must never be rung with a doorbell. */
+    s->lock();
+    drop_pending_locked(s);
+    s->unlock();
     s->fault.store((int)st, std::memory_order_release);
     uint64_t none = 0;
     g_fault_at.compare_exchange_strong(none, rad_mono_ns(), std::memory_order_acq_rel);
@@ -956,18 +977,33 @@ void dump_queues(const char* where) {
                 }
             } else if (type == HSA_PACKET_TYPE_BARRIER_AND) {
                 auto* b = reinterpret_cast<hsa_barrier_and_packet_t*>(p);
-                what = "barrier-and";
+                /* Print every dep slot (null handles included) and the completion signal's
+                 * handle, so a dep-less fence (all dep handles 0, done still armed at 1) is
+                 * distinguishable from an un-signaled cross-queue dependency -- the Dec-26
+                 * rank-0 wedge was the former, and the old dump hid the null deps. Also decode
+                 * the acquire/release fence scopes from the packet header. */
+                what = fmt("barrier-and acq=%d rel=%d", (h >> HSA_PACKET_HEADER_SCACQUIRE_FENCE_SCOPE) & 0x7,
+                           (h >> HSA_PACKET_HEADER_SCRELEASE_FENCE_SCOPE) & 0x7);
                 for (int i = 0; i < 5; ++i)
-                    if (b->dep_signal[i].handle)
-                        what += fmt(" dep[%d]=%" PRId64, i, (int64_t)hsa_signal_load_relaxed(b->dep_signal[i]));
-                if (b->completion_signal.handle)
-                    what += fmt(" done=%" PRId64, (int64_t)hsa_signal_load_relaxed(b->completion_signal));
+                    what += b->dep_signal[i].handle
+                                ? fmt(" dep[%d]=h%" PRIx64 ":%" PRId64, i,
+                                      (uint64_t)(uintptr_t)b->dep_signal[i].handle,
+                                      (int64_t)hsa_signal_load_relaxed(b->dep_signal[i]))
+                                : fmt(" dep[%d]=null", i);
+                what += b->completion_signal.handle
+                            ? fmt(" done=h%" PRIx64 ":%" PRId64, (uint64_t)(uintptr_t)b->completion_signal.handle,
+                                  (int64_t)hsa_signal_load_relaxed(b->completion_signal))
+                            : " done=null";
             } else {
                 what = fmt("packet type %d", type);
             }
         }
-        RAD_ERR("  device %d queue %p: written %" PRIu64 ", read %" PRIu64 " -> %s", s->ord,
-                (void*)s->q, wr, rd, what.c_str());
+        /* Stream id + priority identify which logical stream this queue is (dump order alone
+         * does not: g_spare reuse reshuffles it). The first-created stream per card is the
+         * rank's primary compute stream (ctx.cpp); later, drained streams are lane-1 / xp /
+         * mover-maintenance queues. */
+        RAD_ERR("  device %d queue %p stream %u%s: written %" PRIu64 ", read %" PRIu64 " -> %s", s->ord,
+                (void*)s->q, s->id, s->high ? " high" : "", wr, rd, what.c_str());
     }
     if (g_dump_lanes) g_dump_lanes();
 }
@@ -1130,8 +1166,28 @@ void report_running(int card) {
             auto it = g_names.find(p->kernel_object);
             name = it != g_names.end() ? it->second : fmt("%#" PRIx64, p->kernel_object);
         }
-        RAD_ERR("device %d: queue %p packet %" PRIu64 " (of %" PRIu64 " written) ran kernel %s", card,
-                (void*)s->q, rd, wr, name.c_str());
+        RAD_ERR("device %d: queue %p packet %" PRIu64 " (of %" PRIu64 " written, %" PRIu64
+                " in flight) ran kernel %s", card, (void*)s->q, rd, wr, wr - rd, name.c_str());
+        /* The faulting packet need not be the read-index one: host lookahead can leave
+         * thousands of packets queued behind it. Name a bounded window of successors so
+         * attribution does not silently blame the read-index packet. */
+        {
+            std::lock_guard<std::mutex> nl(g_names_mu);
+            for (uint64_t j = rd + 1; j < wr && j <= rd + 8; ++j) {
+                auto* q = static_cast<hsa_kernel_dispatch_packet_t*>(s->q->base_address) +
+                          (j & s->mask);
+                const uint16_t qh = __atomic_load_n(&q->header, __ATOMIC_ACQUIRE);
+                const int qt = (qh >> HSA_PACKET_HEADER_TYPE) & 0xff;
+                if (qt == HSA_PACKET_TYPE_KERNEL_DISPATCH) {
+                    auto it = g_names.find(q->kernel_object);
+                    RAD_ERR("  next packet %" PRIu64 ": kernel %s", j,
+                            it != g_names.end() ? it->second.c_str()
+                                                : fmt("%#" PRIx64, q->kernel_object).c_str());
+                } else {
+                    RAD_ERR("  next packet %" PRIu64 ": type %d", j, qt);
+                }
+            }
+        }
         const uint64_t* ka = static_cast<const uint64_t*>(p->kernarg_address);
         if (!ka) continue;
         std::lock_guard<std::mutex> lk(g_alloc_mu);
@@ -1153,17 +1209,62 @@ std::atomic<bool> g_stuck_watch{false};
  * wait. Without the exit a hung device left the process up for good: /health answered 503, a
  * SIGTERM could not drain a thread blocked in the driver, and a restart policy had nothing to
  * act on. */
+/* True when some live queue holds exactly one packet (written 1, read 0): the very first
+ * packet of a fresh queue was never retired. During bringup that is not a slow load -- the
+ * CP never fetched packet 1, which means the card's MES/CP state is wedged (it survives
+ * process restart; only a host GPU reset clears it). */
+bool first_packet_wedged() {
+    std::lock_guard<std::mutex> lk(G().streams_mu);
+    for (Stream* s : G().streams) {
+        if (hsa_queue_load_write_index_relaxed(s->q) == 1 &&
+            hsa_queue_load_read_index_relaxed(s->q) == 0)
+            return true;
+    }
+    return false;
+}
+
+/* Best-effort abort signalling before fatal(): release any pending rad_ride signal so SDMA
+ * lists / waiters blocked on it unblock, and mark stuck queues faulted so host waits fail
+ * fast instead of parking in the driver. Queues are deliberately NOT destroyed here --
+ * hsa_queue_destroy while packets are in flight is what g_spare exists to avoid, and a
+ * destroy cannot un-wedge a CP that never fetched the packet. */
+void attempt_queue_abort() {
+    std::lock_guard<std::mutex> lk(G().streams_mu);
+    for (Stream* s : G().streams) {
+        if (hsa_queue_load_read_index_relaxed(s->q) <
+            hsa_queue_load_write_index_relaxed(s->q)) {
+            std::lock_guard<Stream> qlk(*s);
+            drop_pending_locked(s);  /* never ring a stuck queue with a pending doorbell */
+            if (s->ride.handle) {
+                hsa_signal_store_screlease(s->ride, 0);
+                s->ride.handle = 0;
+            }
+            s->fault.store(1, std::memory_order_release);
+        }
+    }
+}
+
 void stuck_watch() {
     for (;;) {
         std::this_thread::sleep_for(std::chrono::seconds(1));
         const int64_t ms = stuck_ms();
         const int64_t limit = rad::dev_stuck_exit_ms.load(std::memory_order_relaxed);
-        /* The load phase is exempt (device.h): a verdict standing before the first engine
-         * finished bringup is a slow load, not a hang, and killing on it trades a patient
-         * start for a crash loop. The dumps and the log line still fire, so an operator
-         * watching a stuck load sees the queue state. */
+        /* Bringup fast-fail: a first packet that never retires for 15 s is a wedged card, not
+         * a slow load. The old exemption left this hanging forever (stuck-exit unarmed) and
+         * every restart re-hung at packet 1 until a host reboot. Fail loudly and say so. */
+        if (!rad::dev_engine_ready.load(std::memory_order_acquire) && ms >= 15000 &&
+            first_packet_wedged()) {
+            dump_queues("the device");
+            attempt_queue_abort();
+            fatal("the device has not retired its first packet in 15 s during bringup "
+                  "(written 1, read 0): the card is wedged in firmware and a process restart "
+                  "will not clear it -- a host GPU reset is required");
+        }
+        /* The load phase is otherwise exempt (device.h): a verdict standing before the first
+         * engine finished bringup is a slow load, not a hang. The dumps still fire. */
         if (limit > 0 && ms >= limit && rad::dev_engine_ready.load(std::memory_order_acquire)) {
             dump_queues("the device");
+            attempt_queue_abort();
             fatal("the device has advanced nothing for %lld s (the queue dumps above name the "
                   "packets it is stuck on); exiting so a restart can bring the server back",
                   (long long)(ms / 1000));
@@ -1321,10 +1422,23 @@ inline void full_nap() {
     nanosleep(&ts, nullptr);
 }
 
+/* Defined with publish() below: announce pending packets. Caller holds s->lock(). */
+inline void flush_pending_locked(Stream* s);
+inline void drop_pending_locked(Stream* s);
+
 inline int reserve(Stream* s, uint64_t* out) {
     const uint64_t idx = s->wr;
     const uint64_t size = s->mask + 1;
     if (idx + kReserveMargin - s->rd > size) {
+        /* The ring is full: announce pending packets BEFORE waiting on the read index.
+         * The packet processor only consumes announced packets, so waiting with a
+         * pending batch unannounced could wait forever (deadlock). Flushing first lets
+         * the read index advance; if it now fits, no wait is needed. */
+        if (s->pend_count != 0) {
+            flush_pending_locked(s);
+            s->rd = hsa_queue_load_read_index_scacquire(s->q);
+            if (idx + kReserveMargin - s->rd <= size) { *out = idx; return RAD_OK; }
+        }
         Stall st("a full queue", s->owner.load(std::memory_order_acquire));
         for (;;) {
             s->rd = hsa_queue_load_read_index_scacquire(s->q);
@@ -1380,14 +1494,54 @@ inline void host_writes_out(Stream* s) {
     }
 }
 
-inline void publish(Stream* s, uint64_t idx, uint16_t header, uint16_t setup,
-                    bool flush_hdp = true) {
-    s->wr = idx + 1;
-    if (flush_hdp) host_writes_out(s);  /* the argument slot, in VRAM before the header */
+/* aql_batch_cap() (rad::aql, defined below with the other test hooks) parses
+ * RADIANCE_AQL_BATCH once into a relaxed atomic cache: 0/unset/invalid disables live
+ * batching (the historic per-packet doorbell path); 1..64 batches up to that many
+ * dispatch announcements. dispatch() reads the cache once per call. */
+std::atomic<uint64_t> g_batch_flushes{0};
+std::atomic<uint64_t> g_batch_packets{0};
+
+/* Release-store only the header word of the packet at `idx`. The body was written earlier;
+ * this store is what makes the packet visible to the packet processor, and it must come
+ * after every host write the packet reads (host_writes_out) and before the write-index
+ * store that announces it. */
+inline void store_header(Stream* s, uint64_t idx, uint16_t header, uint16_t setup) {
     __atomic_store_n(reinterpret_cast<uint32_t*>(
                          static_cast<hsa_kernel_dispatch_packet_t*>(s->q->base_address) +
                          (idx & s->mask)),
                      (uint32_t)header | ((uint32_t)setup << 16), __ATOMIC_RELEASE);
+}
+
+/* Announce every pending packet on `s`, in index order. Caller holds s->lock(). Two phases:
+ * (1) one host_writes_out() covering every pending argument slot (all slot bytes were
+ * written before this flush), then (2) release-store all headers, one write-index SC store
+ * to last_idx+1, and one doorbell on last_idx. No-op when nothing is pending, so every
+ * flush site can call it unconditionally. */
+inline void flush_pending_locked(Stream* s) {
+    if (s->pend_count == 0) return;
+    if (s->pend_has_hdp) host_writes_out(s);
+    for (uint32_t i = 0; i < s->pend_count; ++i)
+        store_header(s, s->pend_first + i, s->pend_header[i], s->pend_setup[i]);
+    hsa_queue_store_write_index_screlease(s->q, s->pend_last + 1);
+    hsa_signal_store_relaxed(s->q->doorbell_signal, (hsa_signal_value_t)s->pend_last);
+    g_batch_flushes.fetch_add(1, std::memory_order_relaxed);
+    g_batch_packets.fetch_add(s->pend_count, std::memory_order_relaxed);
+    s->pend_count = 0;
+    s->pend_has_hdp = false;
+}
+
+/* Drop a pending batch without announcing it: a faulted queue must never be rung. Caller
+ * holds s->lock(). */
+inline void drop_pending_locked(Stream* s) {
+    s->pend_count = 0;
+    s->pend_has_hdp = false;
+}
+
+inline void publish(Stream* s, uint64_t idx, uint16_t header, uint16_t setup,
+                    bool flush_hdp = true) {
+    s->wr = idx + 1;
+    if (flush_hdp) host_writes_out(s);  /* the argument slot, in VRAM before the header */
+    store_header(s, idx, header, setup);
     hsa_queue_store_write_index_screlease(s->q, idx + 1);
     hsa_signal_store_relaxed(s->q->doorbell_signal, (hsa_signal_value_t)idx);
 }
@@ -1629,6 +1783,10 @@ int barrier(Stream* s, hsa_signal_t dep, hsa_signal_t done, int acq, int rel,
             uint64_t* out_idx = nullptr) {
     s->lock();
     sync_profiler(s);
+    /* Announce pending dispatches first: a barrier/event/gate packet must be ordered
+     * behind them, and a signal it completes must not fire before they have run. This
+     * covers every barrier caller (events, gates, rides, DMA lists, stream_drain). */
+    flush_pending_locked(s);
     uint64_t idx = 0;
     const int rc = reserve(s, &idx);
     if (rc < 0) { s->unlock(); return rc; }
@@ -1656,6 +1814,16 @@ int barrier(Stream* s, hsa_signal_t dep, hsa_signal_t done, int acq, int rel,
     return RAD_OK;
 }
 
+/* Live-dispatch doorbell/HDP batching (RADIANCE_AQL_BATCH, default OFF): the packet body and
+ * argument slot are written exactly as before under Stream::lock(); only the announcement
+ * (header store, write-index SC store, doorbell) is deferred into a per-stream pending
+ * batch, announced by flush_pending_locked() with one host_writes_out for all slots. Header,
+ * fence, chain and peer decisions are still computed per packet at dispatch time and
+ * stored in the pending entry, so batching changes only when the packet processor is told
+ * about packets, never what the packets say. Flush-before-wait in reserve() and flush
+ * inside barrier() (events/gates/rides/DMA/stream_drain) keep every observer from ever
+ * waiting on unannounced work; peer, ride, system-fence and unbarred-boundary dispatches
+ * announce immediately. */
 int dispatch(Stream* s, const KernelRec* k, dim3 g, dim3 b, void** args, size_t shm, uint8_t fence) {
     const uint64_t gx = (uint64_t)g.x * b.x, gy = (uint64_t)g.y * b.y, gz = (uint64_t)g.z * b.z;
     if (!gx || !gy || !gz) return RAD_OK;
@@ -1681,6 +1849,12 @@ int dispatch(Stream* s, const KernelRec* k, dim3 g, dim3 b, void** args, size_t 
 
     s->lock();
     sync_profiler(s);
+    /* Read the (cached) cap ONCE per dispatch: the pre-reserve check and the batch
+     * decision below share it, so the hot path pays one relaxed atomic load, never
+     * getenv()/strtol(). */
+    const uint32_t cap = aql_batch_cap();
+    /* A cap lowered since the last dispatch may already be exceeded: announce first. */
+    if (cap != 0 && s->pend_count >= cap) flush_pending_locked(s);
     uint64_t idx = 0;
     const int rc = reserve(s, &idx);
     if (rc < 0) { s->unlock(); return rc; }
@@ -1727,16 +1901,38 @@ int dispatch(Stream* s, const KernelRec* k, dim3 g, dim3 b, void** args, size_t 
      * peer collective (so downstream spinning blocks cannot starve a collective waiting on peers),
      * or once `unbarred` reaches kChainUnbarredMax so reserve() never wraps onto a live kernarg
      * slot. */
-    const bool strict_chain = aql_strict_chain_room(s);
+    /* Anti-starvation: while a peer collective may be running on this queue, a chained packet
+     * keeps its barrier bit unconditionally. The old card_shared()/claim gate could miss this
+     * when a second engine used the card without a claim counted, or claims were released early;
+     * peer_inflight is set per-queue from the collective launch itself (t_peer), so gating on it
+     * alone is both sufficient and free when no peer collective is in flight. */
     const bool keep = !(chain && s->prev_chained && !s->plain_inflight && !p->completion_signal.handle &&
-                        !(s->peer_inflight && strict_chain) && s->unbarred < kChainUnbarredMax);
+                        !s->peer_inflight && s->unbarred < kChainUnbarredMax);
     /* Without the bit, a kernel that acquires for itself takes none from the packet processor,
      * unless the ring or the host asked for this one. */
     const uint64_t nblk = chain ? blocks_of(p) : 0u;
-    publish(s, idx,
-            header(HSA_PACKET_TYPE_KERNEL_DISPATCH,
-                   bare && !keep && !asked ? HSA_FENCE_SCOPE_NONE : acq, rel, keep),
-            setup);
+    const uint16_t hdr = header(HSA_PACKET_TYPE_KERNEL_DISPATCH,
+                                bare && !keep && !asked ? HSA_FENCE_SCOPE_NONE : acq, rel, keep);
+    /* Immediate announcement: batching off; a peer collective (announce before any dependent
+     * chained packet, peer_inflight set below); a ride (its completion signal must be on an
+     * announced packet); a system-scope fence; or an unbarred packet that would reach
+     * kChainUnbarredMax (the boundary packet announces, keeping the reserve() proof). */
+    const bool immediate = cap == 0 || t_peer || has_ride ||
+                           (fence & (kFenceAcquireSystem | kFenceReleaseSystem)) != 0 ||
+                           (!keep && s->unbarred + 1u >= kChainUnbarredMax);
+    if (immediate) {
+        flush_pending_locked(s);  /* announce earlier packets before this one */
+        publish(s, idx, hdr, setup);
+    } else {
+        /* Defer only the announcement: advance wr now so reserve()/gate_room/ride_release
+         * see the written count, and keep the header/setup for flush_pending_locked(). */
+        s->wr = idx + 1;
+        if (s->pend_count == 0) { s->pend_first = idx; s->pend_has_hdp = true; }
+        s->pend_header[s->pend_count] = hdr;
+        s->pend_setup[s->pend_count] = setup;
+        s->pend_last = idx;
+        if (++s->pend_count >= cap) flush_pending_locked(s);  /* threshold flush */
+    }
     s->chain_frontier = s->chain_issued;
     s->frontier_open = !keep;
     s->chain_issued += nblk;
@@ -1761,8 +1957,10 @@ constexpr int kPlayRing = 64;
  * copy), so the next played packet keeps its barrier bit: the overlap analysis only proved it
  * independent of the recorded packets before it. A queue not in the list is treated the same. */
 struct PlayLeft { uint32_t q = UINT32_MAX; uint64_t wr = 0; };
-constexpr int kPlayLeft = 8;
-thread_local PlayLeft t_left[kPlayLeft];
+/* Direct-indexed by queue slot (id % kMaxQueues), keyed by the full generation-stamped id:
+ * a slot taken again under a new generation has a different id, so a stale entry never matches
+ * and moved() conservatively reports foreign. No scan, no modulo collision between queues. */
+thread_local PlayLeft t_left[kMaxQueues];
 
 /* A dispatch played under RADIANCE_AQL_STAMP (see "dispatch timestamps"). `sig` goes in as the
  * stamp's own signal and comes out as the packet's completion signal, which is a record's or a
@@ -1798,21 +1996,17 @@ struct PlayRun {
     }
     void end() {
         if (!s) return;
+        flush_pending_locked(s);  /* live pending precedes played packets on this queue */
         ring();
-        int i = 0, empty = -1;
-        while (i < kPlayLeft && t_left[i].q != s->id) {
-            if (t_left[i].q == UINT32_MAX && empty < 0) empty = i;
-            ++i;
-        }
-        if (i == kPlayLeft) i = empty >= 0 ? empty : (int)(s->id % kPlayLeft);
-        t_left[i] = PlayLeft{ s->id, s->wr };
+        t_left[s->id % kMaxQueues] = PlayLeft{ s->id, s->wr };
         s->unlock();
         s = nullptr;
     }
     static bool moved(const Stream* q) {
-        for (int i = 0; i < kPlayLeft; ++i)
-            if (t_left[i].q == q->id) return t_left[i].wr != q->wr;
-        return true;
+        const PlayLeft& e = t_left[q->id % kMaxQueues];
+        /* Miss (never played, or the slot now holds a different generation) is foreign: the
+         * overlap analysis only proved independence from packets this thread played. */
+        return e.q != q->id || e.wr != q->wr;
     }
     /* `done`, when set, is the packet's completion signal and `rel_min` its minimum release
      * scope, for a record riding on this dispatch (see a_tape_play). */
@@ -1823,6 +2017,7 @@ struct PlayRun {
             s = r.s;
             s->lock();
             sync_profiler(s);
+            flush_pending_locked(s);  /* play starts behind announced live work only */
             foreign = moved(s);
         }
         const uint64_t idx = s->wr;
@@ -1889,11 +2084,11 @@ struct PlayRun {
          * start early (it touched nothing in flight) adds nothing to the counter, so a chained
          * kernel that reads its output and sits behind a chained one (a cache read beside a
          * collective, say) would wait for the chained blocks only. */
-        const bool strict_chain = aql_strict_chain_room(s);
         if (chain && s->prev_chained && !s->plain_inflight && !foreign && !done.handle) ordered = false;
-        /* Keep a barrier behind a peer collective on shared cards (or when
-         * RADIANCE_AQL_CHAIN_ROOM=1) so downstream spinning blocks cannot starve it. */
-        if (chain && s->peer_inflight && strict_chain) ordered = true;
+        /* Keep a barrier behind a peer collective (unconditional on peer_inflight, as in
+         * dispatch()) so downstream spinning blocks cannot starve it, regardless of
+         * card-claim bookkeeping. */
+        if (chain && s->peer_inflight) ordered = true;
         if (s->unbarred >= kChainUnbarredMax) ordered = true;
         if (stamp) {
             stamp->ordered = ordered;
@@ -1925,6 +2120,38 @@ struct PlayRun {
         return RAD_OK;
     }
 };
+
+/* Announce pending batches on every live stream of card `ord` (DMA-list entry points name a
+ * card, not a stream, but a list that polls a signal must not outrun unannounced dispatches
+ * that could complete it). Snapshots under streams_mu, then locks each Stream in turn --
+ * the same streams_mu -> Stream::lock() order as everywhere else, never reversed. */
+void flush_card_pending(int ord) {
+    std::vector<Stream*> qs;
+    {
+        std::lock_guard<std::mutex> lk(G().streams_mu);
+        for (Stream* s : G().streams)
+            if (s->ord == ord && !s->in_spare.load(std::memory_order_acquire)) qs.push_back(s);
+    }
+    for (Stream* s : qs) {
+        s->lock();
+        flush_pending_locked(s);
+        s->unlock();
+    }
+}
+
+/* Announce pending batches on each distinct stream in `streams` (tape begin/end marks). */
+void flush_streams_pending(const std::vector<Stream*>& streams) {
+    std::vector<Stream*> seen;
+    for (Stream* s : streams) {
+        bool dup = false;
+        for (Stream* p : seen) dup = dup || p == s;
+        if (dup) continue;
+        seen.push_back(s);
+        s->lock();
+        flush_pending_locked(s);
+        s->unlock();
+    }
+}
 
 /* One interrupt signal per thread for synchronous waits (see "host waits"). A signal is only
  * waited on by the thread that armed it, so two threads waiting on one queue do not share. */
@@ -2076,9 +2303,13 @@ struct LocHit {
     uint64_t  owner = 0;        /* the owning card's agent handle; 0 for host memory */
     uint64_t  gen = 0;
 };
-constexpr int kLocWays = 16;
+/* Page-bucketed cache: bucket = (page_number & (kLocWays-1)). locate() checks exactly one bucket
+ * (containment + generation), so it is O(1) for interior addresses too. loc_keep replicates an
+ * entry into every bucket its pages map to (all buckets when the range spans >= kLocWays pages);
+ * collisions simply evict, which only costs a slow-path miss, never a wrong answer, because a
+ * hit still requires gen match and lo <= a < hi. */
+constexpr int kLocWays = 64;
 thread_local LocHit t_loc[kLocWays];
-thread_local unsigned t_loc_next = 0;
 std::atomic<uint64_t> g_loc_gen{1};
 
 /* Invalidates every thread's cache. */
@@ -2086,12 +2317,19 @@ void loc_forget() { g_loc_gen.fetch_add(1, std::memory_order_acq_rel); }
 
 void loc_keep(const void* host_base, size_t bytes, intptr_t shift, uint64_t owner, uint64_t gen) {
     if (!host_base || !bytes) return;
-    LocHit& h = t_loc[t_loc_next++ % kLocWays];
-    h.lo = (uintptr_t)host_base;
-    h.hi = h.lo + bytes;
-    h.shift = shift;
-    h.owner = owner;
-    h.gen = gen;
+    const uintptr_t lo = (uintptr_t)host_base;
+    const uintptr_t hi = lo + bytes;
+    const uintptr_t first_page = lo >> 12, last_page = (hi - 1) >> 12;
+    const uintptr_t span = last_page - first_page + 1;
+    auto fill = [&](uintptr_t page) {
+        LocHit& h = t_loc[page & (kLocWays - 1)];
+        h.lo = lo; h.hi = hi; h.shift = shift; h.owner = owner; h.gen = gen;
+    };
+    if (span >= (uintptr_t)kLocWays) {
+        for (int i = 0; i < kLocWays; ++i) fill((uintptr_t)i);
+    } else {
+        for (uintptr_t p = first_page; p <= last_page; ++p) fill(p);
+    }
 }
 
 /* Host ranges this backend pinned itself (see "pinned host memory, in pieces"), ordered by base
@@ -2104,25 +2342,54 @@ struct Pinned {
 };
 std::mutex g_pinned_mu;
 std::map<uintptr_t, Pinned> g_pinned;
+/* Generation bumped (under g_pinned_mu) on every pin/unpin mutation. Each thread keeps a
+ * generation-stamped, sorted snapshot built under the mutex; the hot path binary-searches it
+ * lock-free whenever its stamp matches the current generation, and only rebuilds (taking the
+ * mutex) after a pin/unpin invalidated it. A snapshot is never used past its generation, so it
+ * cannot answer for a range that was unpinned or a range pinned after it was built. */
+std::atomic<uint64_t> g_pinned_gen{1};
+void pinned_bump_locked() { g_pinned_gen.fetch_add(1, std::memory_order_acq_rel); }
+struct PinnedRange { uintptr_t lo; int64_t len; };
+thread_local std::vector<PinnedRange> t_pinned_snap;
+thread_local uint64_t t_pinned_gen = 0;
+thread_local bool t_pinned_loaded = false;
+
+bool pinned_range_snapshot(const void* p, uintptr_t* lo, int64_t* len) {
+    /* Snapshot-only lookup: false when stale/unloaded, so callers can distinguish a cache miss
+     * from a definitive "not pinned" (test hook pinned_range_from_snapshot). */
+    if (!t_pinned_loaded || t_pinned_gen != g_pinned_gen.load(std::memory_order_acquire)) return false;
+    const uintptr_t a = (uintptr_t)p;
+    auto it = std::upper_bound(t_pinned_snap.begin(), t_pinned_snap.end(), a,
+                               [](uintptr_t v, const PinnedRange& r) { return v < r.lo; });
+    if (it == t_pinned_snap.begin()) return false;
+    --it;
+    if (a - it->lo >= (uintptr_t)it->len) return false;
+    if (lo) *lo = it->lo;
+    if (len) *len = it->len;
+    return true;
+}
 
 bool pinned_range(const void* p, uintptr_t* lo, int64_t* len) {
-    const uintptr_t a = (uintptr_t)p;
-    std::lock_guard<std::mutex> lk(g_pinned_mu);
-    auto it = g_pinned.upper_bound(a);
-    if (it == g_pinned.begin()) return false;
-    --it;
-    if (a - it->first >= (uintptr_t)it->second.len) return false;
-    if (lo) *lo = it->first;
-    if (len) *len = it->second.len;
-    return true;
+    if (pinned_range_snapshot(p, lo, len)) return true;
+    /* Miss or stale snapshot: rebuild from the authoritative map under the mutex, stamp it with
+     * the generation read under the same lock, then answer from the fresh snapshot. */
+    {
+        std::lock_guard<std::mutex> lk(g_pinned_mu);
+        t_pinned_snap.clear();
+        t_pinned_snap.reserve(g_pinned.size());
+        for (const auto& kv : g_pinned) t_pinned_snap.push_back(PinnedRange{ kv.first, kv.second.len });
+        t_pinned_gen = g_pinned_gen.load(std::memory_order_relaxed);
+        t_pinned_loaded = true;
+    }
+    return pinned_range_snapshot(p, lo, len);
 }
 
 Loc locate(const void* p, const Stream* s, const void** gpu) {
     *gpu = p;
     const uintptr_t a = (uintptr_t)p;
     const uint64_t gen = g_loc_gen.load(std::memory_order_acquire);
-    for (const LocHit& h : t_loc) {
-        if (h.gen != gen || a - h.lo >= h.hi - h.lo) continue;
+    const LocHit& h = t_loc[(a >> 12) & (kLocWays - 1)];
+    if (h.gen == gen && a >= h.lo && a - h.lo < h.hi - h.lo) {
         *gpu = (const void*)(a + (uintptr_t)h.shift);
         if (!h.owner) return kHost;
         return h.owner == s->agent.handle ? kDevLocal : kDevPeer;
@@ -2268,6 +2535,8 @@ int a_stream_create(RadStream* out, int high_priority) {
                 r->unbarred = 0;
                 r->plain_inflight = false;
                 r->peer_inflight = false;
+                r->pend_count = 0;
+                r->pend_has_hdp = false;
                 r->ride.handle = 0;
                 r->link_hold = 0;
                 const bool want_high = high_priority != 0;
@@ -2439,6 +2708,10 @@ void a_stream_destroy(RadStream rs) {
         s->gates.load(std::memory_order_acquire) == 0) {
         {
             std::lock_guard<Stream> qlk(*s);
+            /* stream_drain above already flushed and waited; clear defensively so a
+             * reused spare never inherits a stale pending batch. */
+            s->pend_count = 0;
+            s->pend_has_hdp = false;
             s->owner.store(-1, std::memory_order_release);
             s->ride.handle = 0;
         }
@@ -2555,6 +2828,11 @@ struct Sig {
      * time (a stage list's completion), and either may get past its poll first. */
     std::atomic<const DmaQueue*> poll_q[2] = {nullptr, nullptr};
     std::atomic<uint32_t>        poll_list[2] = {0u, 0u};
+    /* Handed out (sig_get) vs retired (sig_retire). Guards against a stale/double retire
+     * pushing the same Sig into retiring twice (which sig_free would then hand out twice).
+     * `gen` counts handouts so tests can prove a reused signal is a new generation. */
+    std::atomic<bool> in_use{false};
+    uint64_t          gen = 0;
 };
 
 struct SigPool {
@@ -2585,6 +2863,7 @@ void set_mark(Sig* g, const DmaQueue* q, uint32_t k) {
  * (`poll_q`). Reused then, its next user's 1 would be what that wait sees, and the wait would
  * hang behind work that waits for it. */
 bool reusable(const Sig* g) {
+    if (g->in_use.load(std::memory_order_acquire)) return false;
     if (g->stamped || g->host_waiters.load(std::memory_order_acquire) > 0 ||
         hsa_signal_load_relaxed(g->h) != 0)
         return false;
@@ -2639,10 +2918,14 @@ Sig* sig_get(bool irq) {
     if (!p.free[irq].empty()) {
         Sig* g = p.free[irq].back();
         p.free[irq].pop_back();
+        g->in_use.store(true, std::memory_order_release);
+        ++g->gen;
         return g;
     }
     auto g = std::make_unique<Sig>();
     g->irq = irq;
+    g->in_use.store(true, std::memory_order_relaxed);
+    ++g->gen;
     const hsa_status_t st = irq ? hsa_signal_create(0, 0, nullptr, &g->h)
                                 : hsa_amd_signal_create(0, 0, nullptr, HSA_AMD_SIGNAL_AMD_GPU_ONLY, &g->h);
     /* An interrupt signal without a KFD event is kept: host_wait polls it (see there). */
@@ -2661,6 +2944,11 @@ void stamp_hold(hsa_signal_t h, bool on) {
 }
 
 void sig_retire(Sig* g) {
+    if (!g) return;
+    /* Exactly-once: a second retire of the same handout (stale token, double release) is a
+     * no-op instead of queueing the Sig twice for reuse. Callers add any waiter before this
+     * call, so the exchange cannot make a signal reusable while a waiter is unrecorded. */
+    if (!g->in_use.exchange(false, std::memory_order_acq_rel)) return;
     SigPool& p = pool();
     std::lock_guard<std::mutex> lk(p.mu);
     p.retiring.push_back(g);
@@ -2880,7 +3168,16 @@ int a_tape_begin(void) {
     return t_tape ? RAD_OK : RAD_E_NOMEM;
 }
 
-int a_tape_mark(void) { return t_tape ? (int)t_tape->rec.size() : RAD_E_STATE; }
+int a_tape_mark(void) {
+    if (!t_tape) return RAD_E_STATE;
+    /* A tape cut (Ctx::tape_cut) splits the pass at this mark: announce pending dispatches
+     * on every recorded stream first so the cut never separates a dispatch from its
+     * announcement. */
+    std::vector<Stream*> qs;
+    for (const TapeRec& r : t_tape->rec) if (r.s) qs.push_back(r.s);
+    flush_streams_pending(qs);
+    return (int)t_tape->rec.size();
+}
 
 void a_tape_pause(int on) {
     if (on) ++t_tape_pause;
@@ -2894,6 +3191,11 @@ RadTape a_tape_end(int keep) {
     Tape* t = t_tape;
     t_tape = nullptr;
     t_tape_pause = 0;
+    if (t) {  /* announce every recorded stream's pending dispatches before the tape closes */
+        std::vector<Stream*> qs;
+        for (const TapeRec& r : t->rec) if (r.s) qs.push_back(r.s);
+        flush_streams_pending(qs);
+    }
     tape_reap();
     if (!t) return nullptr;
     if (!keep) { tape_free(t); return nullptr; }
@@ -4051,6 +4353,9 @@ int a_ride(RadStream rs, void** token) {
     if (!g) return RAD_E_DEVICE;
     hsa_signal_silent_store_relaxed(g->h, 1);
     s->lock();
+    /* Announce pending dispatches first: the ride attaches to the NEXT dispatch, and a
+     * pending batch must be announced before any new ride is armed on the stream. */
+    flush_pending_locked(s);
     const bool busy = s->ride.handle != 0;
     if (!busy) s->ride = g->h;
     s->unlock();
@@ -4079,6 +4384,8 @@ void a_ride_release(void* token, RadStream after, int64_t packets) {
     if (!g) return;
     if (Stream* s = ours(after)) {
         s->lock();
+        /* Announce first so the recorded waiter index names announced packets. */
+        flush_pending_locked(s);
         g->waiters.emplace_back(s->id, s->wr + (uint64_t)std::max<int64_t>(packets, 0));
         s->unlock();
     } else if (!after && packets < 0) {
@@ -4135,6 +4442,10 @@ int a_stream_gate(RadStream rs, void** out) {
 int a_gate_open(void* p) {
     Gate* gt = static_cast<Gate*>(p);
     if (!gt || gt->magic != kGateMagic) return RAD_E_INVAL;
+    /* Announce pending dispatches before releasing the gate the barrier waited on. */
+    gt->s->lock();
+    flush_pending_locked(gt->s);
+    gt->s->unlock();
     hsa_signal_store_screlease(gt->g->h, 0);
     gt->s->gates.fetch_sub(1, std::memory_order_acq_rel);
     sig_retire(gt->g);
@@ -4149,6 +4460,9 @@ int64_t a_gate_room(RadStream rs) {
     Stream* s = ours(rs);
     if (!s) return 0;
     s->lock();
+    /* Announce first: room is computed against announced packets, and flushing lets the
+     * read index catch up so the caller does not see phantom fullness. */
+    flush_pending_locked(s);
     const uint64_t rd = hsa_queue_load_read_index_scacquire(s->q);
     const int64_t cap = (int64_t)(rd + s->mask + 1) - (int64_t)kReserveMargin - (int64_t)s->wr;
     const int64_t lap = s->last_sys_acq + (int64_t)(kQueuePackets / 2) - (int64_t)s->wr;
@@ -4165,6 +4479,8 @@ int a_xp_list(int ord, void* mark, int n, const uint64_t* src, const uint64_t* d
         device_set_error("rad_xp_list: invalid argument");
         return RAD_E_INVAL;
     }
+    /* A list polling a mark must not outrun unannounced dispatches on the card. */
+    flush_card_pending(ord);
     DmaQueue* dq = xp_queue(ord);
     if (!dq) return RAD_E_UNSUPPORTED;
     Sig* in = (Sig*)mark;
@@ -4252,6 +4568,11 @@ int a_event_dma(RadEvent re, RadStream rs, uint32_t** word) {
     if (!e || !s) { device_set_error("rad_event_dma: null or foreign argument"); return RAD_E_INVAL; }
     Sig* g = sig_get(e->host);
     if (!g) { device_set_error("rad_event_dma: no signal could be made"); return RAD_E_DEVICE; }
+    /* Announce pending dispatches before handing the word to a DMA list: the list's poll
+     * must observe stream work in order, and the stream must not be left unannounced. */
+    s->lock();
+    flush_pending_locked(s);
+    s->unlock();
     hsa_signal_silent_store_relaxed(g->h, 1);
     g->agent = s->agent;
     g->dma = true;
@@ -4545,6 +4866,7 @@ int a_memcpy_list_event(const RadCopySeg* segs, int n, unsigned flags, const Rad
         if (ld == kPageable || ls == kPageable || ld == kDevPeer || ls == kDevPeer) return RAD_E_UNSUPPORTED;
         dma.push_back(DmaCopy{&g, (uint64_t)(uintptr_t)gd, (uint64_t)(uintptr_t)gs});
     }
+    flush_card_pending(s->ord);  /* polled events must not outrun unannounced dispatches */
     DmaQueue* dq = dma_queue(s->ord);
     if (!dq || !dq->fin) return RAD_E_UNSUPPORTED;
     /* `fin[i]` completes `done[i]`. */
@@ -4621,6 +4943,7 @@ int a_xp_after(int ord, RadEvent re) {
         return RAD_E_INVAL;
     }
     if (capturing()) return RAD_E_UNSUPPORTED;
+    flush_card_pending(ord);  /* the poll must not outrun unannounced dispatches */
     DmaQueue* dq = xp_queue(ord);
     if (!dq || !dq->fin) return RAD_E_UNSUPPORTED;
     std::lock_guard<std::mutex> lk(dq->mu);
@@ -5861,6 +6184,7 @@ void* pin_whole(int64_t bytes, const std::vector<hsa_agent_t>& cards) {
     char* const p = (char*)(((uintptr_t)q + (uintptr_t)align - 1) & ~((uintptr_t)align - 1));
     std::lock_guard<std::mutex> lk(g_pinned_mu);
     g_pinned.emplace((uintptr_t)p, Pinned{len, q, -1});
+    pinned_bump_locked();
     return p;
 }
 
@@ -6025,6 +6349,7 @@ void* pin_pieces(int64_t bytes) {
     warn_if_locked_pages_move(len);
     std::lock_guard<std::mutex> lk(g_pinned_mu);
     g_pinned.emplace((uintptr_t)p, Pinned{len, nullptr, target_node});
+    pinned_bump_locked();
     return p;
 }
 
@@ -6078,6 +6403,7 @@ void* pin_pieces_file(int64_t bytes, int fd, int64_t foff) {
     }
     std::lock_guard<std::mutex> lk(g_pinned_mu);
     g_pinned.emplace((uintptr_t)p, Pinned{len, nullptr, target_node});
+    pinned_bump_locked();
     return p;
 }
 
@@ -6093,6 +6419,7 @@ void unpin_pieces(void* p) {
         }
         r = it->second;
         g_pinned.erase(it);
+        pinned_bump_locked();
     }
     if (r.pool) {
         const hsa_status_t st = hsa_amd_memory_pool_free(r.pool);
@@ -6220,6 +6547,7 @@ bool pin_job_join(void* p, bool* had) {
     if (ok) {
         std::lock_guard<std::mutex> lk(g_pinned_mu);
         g_pinned.emplace((uintptr_t)job->p, Pinned{job->len, nullptr, job->target_node});
+        pinned_bump_locked();
     } else {
         device_set_error("%s", why.c_str());
         loc_forget();
@@ -6306,6 +6634,29 @@ bool ride_reusable(void* token) {
     return reusable(g);
 }
 
+uint64_t ride_generation(void* token) {
+    Sig* g = static_cast<Sig*>(token);
+    return g ? g->gen : 0;
+}
+
+bool ride_in_use(void* token) {
+    Sig* g = static_cast<Sig*>(token);
+    return g && g->in_use.load(std::memory_order_acquire);
+}
+
+bool pinned_range_from_snapshot(const void* p, uintptr_t* lo, int64_t* len) {
+    return pinned_range_snapshot(p, lo, len);
+}
+
+uint64_t pinned_generation() { return g_pinned_gen.load(std::memory_order_acquire); }
+
+bool loc_cache_probe(const void* p) {
+    const uintptr_t a = (uintptr_t)p;
+    const LocHit& h = t_loc[(a >> 12) & (kLocWays - 1)];
+    return h.gen == g_loc_gen.load(std::memory_order_acquire) && a >= h.lo &&
+           a - h.lo < h.hi - h.lo;
+}
+
 int64_t signals_made() {
     std::lock_guard<std::mutex> lk(pool().mu);
     return (int64_t)pool().by_handle.size();
@@ -6331,6 +6682,39 @@ bool chain_env_off() {
         return e && e[0] == '0' && e[1] == '\0';
     }();
     return off;
+}
+
+/* Parsed RADIANCE_AQL_BATCH, cached: -1 = uninitialized. The hot path reads this with
+ * memory_order_relaxed only -- getenv()/strtol() run once on first use (or after the
+ * test-only reload hook), so default-OFF dispatch pays one atomic load, not two env
+ * parses. Production never reloads: the cap is fixed for the process lifetime. */
+std::atomic<int> g_batch_cap{-1};
+uint32_t aql_batch_cap() {
+    int c = g_batch_cap.load(std::memory_order_relaxed);
+    if (c >= 0) return (uint32_t)c;
+    const char* e = std::getenv("RADIANCE_AQL_BATCH");
+    int v = 0;
+    if (e && *e) {
+        char* end = nullptr;
+        const long n = std::strtol(e, &end, 10);
+        if (end != e && end && *end == '\0' && n >= 1 && n <= (long)kAqlBatchMax) v = (int)n;
+    }
+    /* Benign race: two first-callers may both parse; both store the same value. */
+    g_batch_cap.store(v, std::memory_order_relaxed);
+    return (uint32_t)v;
+}
+/* Test-only: drop the cached cap so the next aql_batch_cap() re-parses the environment.
+ * Tests call this after setenv()/unsetenv(); production code never does. */
+void aql_test_reload_batch_cap() { g_batch_cap.store(-1, std::memory_order_relaxed); }
+uint64_t aql_batch_flush_count() { return g_batch_flushes.load(std::memory_order_relaxed); }
+uint64_t aql_batch_packet_count() { return g_batch_packets.load(std::memory_order_relaxed); }
+int64_t aql_batch_pending(void* stream) {
+    Stream* s = ours(stream);
+    if (!s) return -1;
+    s->lock();
+    const int64_t n = (int64_t)s->pend_count;
+    s->unlock();
+    return n;
 }
 
 const char* chain_blocked_why() {
@@ -6815,11 +7199,21 @@ void set_profiling_enabled(bool) {}
 bool profiling_enabled() { return false; }
 void stamps_at_exit() {}   /* nothing was ever stamped: nothing to drain */
 bool ride_reusable(void*) { return false; }
+uint64_t ride_generation(void*) { return 0; }
+bool ride_in_use(void*) { return false; }
+bool pinned_range_from_snapshot(const void*, uintptr_t*, int64_t*) { return false; }
+uint64_t pinned_generation() { return 0; }
+bool loc_cache_probe(const void*) { return false; }
 int64_t signals_made() { return 0; }
 int chain_probe(void*, unsigned*, unsigned*, unsigned, unsigned) { return RAD_E_UNSUPPORTED; }
 int chain_marks(void*, unsigned*, unsigned) { return RAD_E_UNSUPPORTED; }
 int chains(void*) { return 0; }
 bool chain_env_off() { return false; }
+uint32_t aql_batch_cap() { return 0; }
+void aql_test_reload_batch_cap() {}
+uint64_t aql_batch_flush_count() { return 0; }
+uint64_t aql_batch_packet_count() { return 0; }
+int64_t aql_batch_pending(void*) { return -1; }
 const char* chain_blocked_why() { return nullptr; }
 int chain_asks(void*, const void*, void*, uint64_t, unsigned*, unsigned) { return RAD_E_UNSUPPORTED; }
 bool copy_lists_on_engine(int) { return false; }

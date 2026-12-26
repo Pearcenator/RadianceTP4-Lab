@@ -1905,10 +1905,16 @@ int router_scored_vl_body(const RadArgs* a, RadStream stream) {
 #define DS_EMBED_PLANES_PARAMS                                                                     \
     const int32_t* tok, long ts, const uint8_t* codes, long rb, uint32_t cdt, const void* scale,   \
     uint32_t sdt, long sp, long ss, const void* table, uint32_t tdt, uint16_t* x, long xp, int E,  \
-    int G, long V, long voff, float mult, long M
-__device__ __forceinline__ void embed_planes_run(DS_EMBED_PLANES_PARAMS) {
+    int G, long V, long voff, float mult, long M, int vec4
+/* One code per column, per-thread invariants (group, byte/nibble position) hoisted out of the
+ * row loop. The scale index and code byte still depend on the row's id, so they stay inside. */
+__device__ __forceinline__ void embed_planes_scalar(DS_EMBED_PLANES_PARAMS) {
     const int i = blockIdx.x * 256 + threadIdx.x;
     if (i >= E) return;
+    const bool four = (cdt == RAD_U4 || cdt == RAD_I4);
+    const long soff = (long)(i / G) * ss;
+    const int byte_i = four ? (i >> 1) : i;
+    const int shift = four ? ((i & 1) * 4) : 0;
     for (long m = blockIdx.y; m < M; m += gridDim.y) {
         const long id = (long)tok[m * ts] - voff;
         float val = 0.0f;
@@ -1916,25 +1922,73 @@ __device__ __forceinline__ void embed_planes_run(DS_EMBED_PLANES_PARAMS) {
             const uint8_t* row = codes + id * rb;
             int code;
             if (cdt == RAD_I8) {
-                code = (int)(int8_t)row[i];
-            } else if (cdt == RAD_U8 || cdt == RAD_F8E4M3) {
-                code = (int)row[i];
+                code = (int)(int8_t)row[byte_i];
+            } else if (!four) {
+                code = (int)row[byte_i];
             } else {
-                const int u = (row[i >> 1] >> ((i & 1) * 4)) & 15;
+                const int u = (row[byte_i] >> shift) & 15;
                 code = cdt == RAD_I4 ? (u ^ 8) - 8 : u;
             }
             const float v = table ? ds_ld(tdt, table, code)
                 : cdt == RAD_F8E4M3 ? ds_e4m3((uint32_t)code) : (float)code;
-            val = v * ds_ld(sdt, scale, id * sp + (long)(i / G) * ss) * mult;
+            val = v * ds_ld(sdt, scale, id * sp + soff) * mult;
         }
         x[m * xp + i] = ds_bf16(val);
     }
+}
+/* Four columns per thread: one uint32 (8-bit codes) or uint16 (4-bit codes) load for the code
+ * bytes, one uint64 store for the four bf16 outputs. Only entered when the host checked E%4==0,
+ * row/output alignment (rb, xp, bases), so the wide accesses are always in bounds and aligned.
+ * Per-column arithmetic (table/e4m3 decode, scale, mult, ds_bf16 rounding) is unchanged. */
+__device__ __forceinline__ void embed_planes_vec4(DS_EMBED_PLANES_PARAMS) {
+    const int i = (blockIdx.x * 256 + threadIdx.x) * 4;
+    if (i >= E) return;
+    const bool four = (cdt == RAD_U4 || cdt == RAD_I4);
+    for (long m = blockIdx.y; m < M; m += gridDim.y) {
+        const long id = (long)tok[m * ts] - voff;
+        uint64_t packed = 0;
+        if (id >= 0 && id < V) {
+            const uint8_t* row = codes + id * rb;
+            uint32_t words[4] = {0, 0, 0, 0};
+            if (four) {
+                const uint16_t w = *(const uint16_t*)(row + (i >> 1));
+                words[0] = w & 15u; words[1] = (w >> 4) & 15u;
+                words[2] = (w >> 8) & 15u; words[3] = (w >> 12) & 15u;
+                if (cdt == RAD_I4) {
+                    for (int e = 0; e < 4; ++e) words[e] = (int32_t)((words[e] ^ 8u) - 8u);
+                }
+            } else {
+                const uint32_t w = *(const uint32_t*)(row + i);
+                if (cdt == RAD_I8) {
+                    for (int e = 0; e < 4; ++e)
+                        words[e] = (int32_t)(int8_t)((w >> (8 * e)) & 0xffu);
+                } else {
+                    for (int e = 0; e < 4; ++e) words[e] = (w >> (8 * e)) & 0xffu;
+                }
+            }
+#pragma unroll
+            for (int e = 0; e < 4; ++e) {
+                const int col = i + e;
+                const float v = table ? ds_ld(tdt, table, (int)words[e])
+                    : cdt == RAD_F8E4M3 ? ds_e4m3(words[e]) : (float)words[e];
+                const float val = v * ds_ld(sdt, scale, id * sp + (long)(col / G) * ss) * mult;
+                packed |= (uint64_t)ds_bf16(val) << (16 * e);
+            }
+        }
+        *(uint64_t*)(x + m * xp + i) = packed;
+    }
+}
+__device__ __forceinline__ void embed_planes_run(DS_EMBED_PLANES_PARAMS) {
+    if (vec4) embed_planes_vec4(tok, ts, codes, rb, cdt, scale, sdt, sp, ss, table, tdt, x, xp, E, G,
+        V, voff, mult, M, vec4);
+    else embed_planes_scalar(tok, ts, codes, rb, cdt, scale, sdt, sp, ss, table, tdt, x, xp, E, G,
+        V, voff, mult, M, vec4);
 }
 template <class CH>
 __global__ __launch_bounds__(256) void embed_planes_kernel(DS_EMBED_PLANES_PARAMS) {
     if (CH::on) r4d_chain_wait_vec();
     embed_planes_run(tok, ts, codes, rb, cdt, scale, sdt, sp, ss, table, tdt, x, xp, E, G, V, voff,
-        mult, M);
+        mult, M, vec4);
     if (CH::on) r4d_chain_done();
 }
 #undef DS_EMBED_PLANES_PARAMS
@@ -1984,12 +2038,19 @@ int embed_planes_body(const RadArgs* a, RadStream stream) {
     }
     long ts;
     if (rad_tensor_numel(&tok) < M || !lin_step(tok, &ts)) return R4D_NO(RAD_E_SHAPE);
+    /* vec4: E%4==0, codes rows 4-byte (8-bit) or 2-byte (4-bit) aligned, output rows 8-byte
+     * aligned (xp even, x 8-byte aligned). Alignment of the bases is host-checked here. */
+    const bool vec4 = rb > 0 && (E % 4 == 0) &&
+                      ((cdt == RAD_U4 || cdt == RAD_I4) ? (rb % 2 == 0) : (rb % 4 == 0)) &&
+                      (xp % 2 == 0) &&
+                      (((uintptr_t)cd.data & ((cdt == RAD_U4 || cdt == RAD_I4) ? 1u : 3u)) == 0) &&
+                      (((uintptr_t)x.data & 7u) == 0);
     return R4D_CH_EMIT(ds_chain(a, M), stream, embed_planes_kernel<CH>,
-                       dim3((unsigned)((E + 255) / 256), grid_rows(M)), dim3(256), 0,
+                       dim3((unsigned)((vec4 ? (E / 4) : E) + 255) / 256, grid_rows(M)), dim3(256), 0,
                        (const int32_t*)tok.data, ts, (const uint8_t*)cd.data, rb, cdt,
                        (const void*)sc.data, sc.dtype, (long)sc.stride[0], (long)sc.stride[1],
                        tab ? (const void*)tb.data : nullptr, tab ? tb.dtype : 0u,
-                       (uint16_t*)x.data, xp, (int)E, (int)G, V, voff, mult, M);
+                       (uint16_t*)x.data, xp, (int)E, (int)G, V, voff, mult, M, vec4 ? 1 : 0);
 }
 
 /* ==================================================================== fused chains
@@ -2365,13 +2426,17 @@ __device__ __forceinline__ void post_collapse_norm_run(DS_POST_COLLAPSE_NORM_PAR
     float ss = 0.0f;
 #pragma unroll 1
     for (uint32_t i0 = threadIdx.x; i0 < n; i0 += (uint32_t)kFzCols * THR) {
-        uint32_t hv[kFzCols][HCM], xi[kFzCols];
+        // Convert each stream value once (exact bf16->f32 shift) instead of HCM times in the
+        // k-loop below; same 4 bytes per slot, bit-identical arithmetic.
+        float hv[kFzCols][HCM];
+        float xf[kFzCols];
 #pragma unroll
         for (int c = 0; c < kFzCols; ++c) {
             const uint32_t i = min(i0 + (uint32_t)c * THR, n - 1);
 #pragma unroll
-            for (int j = 0; j < HCM; ++j) hv[c][j] = hr[(long)(j < hc ? j : hc - 1) * n + i];
-            xi[c] = xir[i];
+            for (int j = 0; j < HCM; ++j)
+                hv[c][j] = bf16_to_f32(hr[(long)(j < hc ? j : hc - 1) * n + i]);
+            xf[c] = bf16_to_f32(xir[i]);
             gv[c] = WF32 ? ((const float*)w)[i] : bf16_to_f32(((const uint16_t*)w)[i]);
         }
 #pragma unroll
@@ -2384,8 +2449,8 @@ __device__ __forceinline__ void post_collapse_norm_run(DS_POST_COLLAPSE_NORM_PAR
                 float u = 0;
 #pragma unroll
                 for (int j = 0; j < HCM; ++j)
-                    if (j < hc) u += cb[j][k] * bf16_to_f32((uint16_t)hv[c][j]);
-                u += pk[k] * bf16_to_f32((uint16_t)xi[c]);
+                    if (j < hc) u += cb[j][k] * hv[c][j];
+                u += pk[k] * xf[c];
                 const uint16_t o = f32_to_bf16(u);
                 if (i < n) orow[(long)k * n + i] = o;
                 v += pj[k] * ds_bf(o);
@@ -2560,20 +2625,22 @@ __device__ __forceinline__ void post_collapse_norm_hq_run(DS_POST_COLLAPSE_NORM_
     float ss = 0.0f;
 #pragma unroll 1
     for (uint32_t i0 = threadIdx.x; i0 < n; i0 += (uint32_t)kFzCols * THR) {
-        uint32_t xi[kFzCols];
-        uint32_t hv[kFzCols][HCM];
+        // Convert each stream value once (exact bf16->f32 shift) instead of HCM times in the
+        // k-loop below; same 4 bytes per slot, bit-identical arithmetic.
+        float hv[kFzCols][HCM];
+        float xf[kFzCols];
 #pragma unroll
         for (int c = 0; c < kFzCols; ++c) {
             const uint32_t i = min(i0 + (uint32_t)c * THR, n - 1);
-            xi[c] = xir[i];
 #pragma unroll
-            for (int j = 0; j < HCM; ++j) hv[c][j] = hr[(long)(j < hc ? j : hc - 1) * n + i];
+            for (int j = 0; j < HCM; ++j)
+                hv[c][j] = bf16_to_f32(hr[(long)(j < hc ? j : hc - 1) * n + i]);
+            xf[c] = bf16_to_f32(xir[i]);
             gv[c] = WF32 ? ((const float*)w)[i] : bf16_to_f32(((const uint16_t*)w)[i]);
         }
 #pragma unroll
         for (int c = 0; c < kFzCols; ++c) {
             const uint32_t i = i0 + (uint32_t)c * THR;
-            const float xf = bf16_to_f32((uint16_t)xi[c]);
             float vc = 0;
 #pragma unroll
             for (int k = 0; k < HCM; ++k)
@@ -2581,8 +2648,8 @@ __device__ __forceinline__ void post_collapse_norm_hq_run(DS_POST_COLLAPSE_NORM_
                     float acc = 0;
 #pragma unroll
                     for (int j = 0; j < HCM; ++j)
-                        if (j < hc) acc += cjk[j][k] * bf16_to_f32((uint16_t)hv[c][j]);
-                    acc += pok[k] * xf;
+                        if (j < hc) acc += cjk[j][k] * hv[c][j];
+                    acc += pok[k] * xf[c];
                     const uint16_t ob = f32_to_bf16(acc);
                     if (i < n) outr[(long)k * n + i] = ob;
                     vc += pk[k] * ds_bf(ob);

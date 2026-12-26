@@ -164,7 +164,9 @@ int64_t r4d_rad_attn_decode_h128_gqa2w_scratch(const RadArgs*);
 /* A DFlash2 drafter's sliding window (r4d_attn_paged_h128_gqa8w.hip): head_dim 128, 8 queries per
  * KV head, window >= 1. */
 int     r4d_rad_attn_prefill_h128_gqa8w_i8  (const RadArgs*, RadStream);
+int64_t r4d_rad_attn_prefill_h128_gqa8w_i8_scratch(const RadArgs*);
 int     r4d_rad_attn_prefill_h128_gqa8w_bf16 (const RadArgs*, RadStream);
+int64_t r4d_rad_attn_prefill_h128_gqa8w_bf16_scratch(const RadArgs*);
 int     r4d_rad_attn_decode_h128_gqa8w_i8   (const RadArgs*, RadStream);
 int64_t r4d_rad_attn_decode_h128_gqa8w_i8_scratch(const RadArgs*);
 int     r4d_rad_attn_decode_h128_gqa8w_bf16  (const RadArgs*, RadStream);
@@ -610,6 +612,7 @@ int  r4d_rad_ar_ln_init(const RadParam*, int, int rank, int world, void** out);
 int  r4d_rad_ar_ln_had_quant_i8(const RadArgs*, RadStream);
 int  r4d_rad_ar_rmsnorm_quant_fp8(const RadArgs*, RadStream);
 int  r4d_rad_ar_rmsnorm(const RadArgs*, RadStream);
+int  r4d_rad_ar_rmsnorm_4rank(const RadArgs*, RadStream);
 int  r4d_rad_ar_rmsnorm_had_quant_i8g(const RadArgs*, RadStream);
 int  r4d_rad_ar_rmsnorm_had_quant_i8g_4rank(const RadArgs*, RadStream);
 int  r4d_rad_ar_gather_rmsnorm_had_quant_i8g(const RadArgs*, RadStream);
@@ -1208,8 +1211,10 @@ int64_t r4d_rad_mla_attn_sel_sink_scratch(const RadArgs*);
 int r4d_rad_mla_attn_sel_sink(const RadArgs*, RadStream);
 int r4d_rad_attn_kv_sink_h256(const RadArgs*, RadStream);
 int r4d_rad_dfly_sel(const RadArgs*, RadStream);
+int r4d_rad_q_split_rope(const RadArgs*, RadStream);
 int r4d_shape_attn_kv_sink(const RadParam*, int, int, RadOpdDesc*);
 int r4d_shape_dfly_sel(const RadParam*, int, int, RadOpdDesc*);
+int r4d_shape_q_split_rope(const RadParam*, int, int, RadOpdDesc*);
 int r4d_shape_engram_gate(const RadParam*, int, int, RadOpdDesc*);
 int r4d_shape_engram_gate_ihc_attn(const RadParam*, int, int, RadOpdDesc*);
 int r4d_shape_engram_ids(const RadParam*, int, int, RadOpdDesc*);

@@ -15,10 +15,13 @@
 // tests/r4d_emu compare them):
 //  - per row (decode heights): a workgroup is four waves on 64 consecutive keys of one row, grid
 //    (M, ceil(columns / 64)). Every (row, group) reads its 256-byte key and the row's query again.
-//  - row-tiled (prefill, M >= kTileRows): a workgroup is eight waves on 16 rows x 128 keys, grid
-//    (ceil(M / 16), ceil(columns / 128)). A wave keeps its 16 keys' fragments in registers across
-//    the rows and reloads them only where the rows' sequence changes; the rows' queries are staged
-//    in LDS eight at a time. About 48 bytes a (row, group) in place of 512 at a long prefill.
+//  - row-tiled (prefill, M >= kSmallTileRows): a workgroup is eight waves on 8 or 16 rows x
+//    128 keys, grid (ceil(M / rows), ceil(columns / 128)). A wave keeps its 16 keys' fragments in
+//    registers across the rows and reloads them only where the rows' sequence changes; the rows'
+//    queries are staged in LDS four (small form, M >= 16) or eight (large form, M >= kTileRows)
+//    at a time. The small form's LDS is 17,472 B < 32 KiB, so a CU can hold two workgroups;
+//    the large form (34,880 B) is kept for long prefills. About 48 bytes a (row, group) in
+//    place of 512 at a long prefill.
 // In both a wave whose keys all lie past its row's `nc` stores -inf without loading or multiplying.
 // Rows do not interact, so a row's bytes are independent of M, of the form and of the other rows.
 //
@@ -58,7 +61,10 @@ constexpr int kTWaves  = 8;
 constexpr int kTKeys   = kTWaves * 16;  /* keys a workgroup */
 constexpr int kTQP     = kN + 8;        /* a head's LDS pitch (shorts): the 32 lanes' 8-byte reads
                                            fall on distinct banks; a multiple of 4 for fragP */
-constexpr int kTileRows = 256;          /* the launcher's rule: tiled from this many rows */
+constexpr int kTileRows = 256;          /* the launcher's rule: the 16-row form from here */
+constexpr int kSmallTileRows = 16;      /* the launcher's rule: the 8-row form from here */
+constexpr int kSTRows = 8;              /* small form: rows a workgroup */
+constexpr int kSTStage = 4;             /* small form: rows staged in LDS at once */
 
 int g_idx_score_form = 0;   /* r4d_idx_score_pin_form */
 
@@ -165,25 +171,29 @@ __device__ __forceinline__ void idx_score_body(IDX_SCORE_PARAMS, const IdxScoreM
     if (half == 0 && b < out_cols) out[(size_t)m * out_ld + b] = ok ? total : -INFINITY;
 }
 
-/* The row-tiled form. No wave returns early: all reach the staging barriers. */
+/* The row-tiled form. No wave returns early: all reach the staging barriers. Rows and Stage
+ * only change how many rows a workgroup / LDS stage covers; the per-row fragment, WMMA and
+ * head-sum order is identical, so every form scores bit-exactly the same. */
+template <int Rows, int Stage, int Waves>
 __device__ __forceinline__ void idx_tile_body(IDX_SCORE_PARAMS, int M) {
-    __shared__ unsigned short qs[kTStage * kHeads * kTQP];
-    __shared__ int sh_seq[kTRows];
+    constexpr int TKeys = Waves * 16;
+    __shared__ unsigned short qs[Stage * kHeads * kTQP];
+    __shared__ int sh_seq[Rows];
 
     const int t = threadIdx.x, lane = t & (kWave - 1), wave = t >> 5;
     const int half = lane >> 4, col = lane & 15;
-    const int m0 = (int)blockIdx.x * kTRows;
-    const int b0 = (int)blockIdx.y * kTKeys + wave * 16, b = b0 + col;
-    if (t < kTRows) sh_seq[t] = m0 + t < M ? idx_seq_of(cu, nseq, m0 + t) : -1;
+    const int m0 = (int)blockIdx.x * Rows;
+    const int b0 = (int)blockIdx.y * TKeys + wave * 16, b = b0 + col;
+    if (t < Rows) sh_seq[t] = m0 + t < M ? idx_seq_of(cu, nseq, m0 + t) : -1;
 
     /* The keys of the sequence last loaded (kseq), wave-uniform. */
     int kseq = INT_MIN, nlive = 0;
     bool ok = false;
     v8bf kf[kKS];
     constexpr int kRowWords = kHeads * kN / 4;   /* 8-byte words a row's query */
-    for (int r0 = 0; r0 < kTRows && m0 + r0 < M; r0 += kTStage) {
+    for (int r0 = 0; r0 < Rows && m0 + r0 < M; r0 += Stage) {
         __syncthreads();   /* the previous stage read; sh_seq written */
-        for (int i = t; i < kTStage * kRowWords; i += kTWaves * kWave) {
+        for (int i = t; i < Stage * kRowWords; i += Waves * kWave) {
             const int r = i / kRowWords, e = (i % kRowWords) * 4;
             if (m0 + r0 + r < M)
                 *(uint2*)&qs[(r * kHeads + e / kN) * kTQP + e % kN] =
@@ -191,7 +201,7 @@ __device__ __forceinline__ void idx_tile_body(IDX_SCORE_PARAMS, int M) {
         }
         __syncthreads();
         if (b0 >= out_cols) continue;    /* wave-uniform */
-        for (int r = 0; r < kTStage && m0 + r0 + r < M; ++r) {
+        for (int r = 0; r < Stage && m0 + r0 + r < M; ++r) {
             const int m = m0 + r0 + r, seq = sh_seq[r0 + r];
             if (seq != kseq) {
                 kseq = seq;
@@ -236,12 +246,12 @@ void idx_score_kernel(IDX_SCORE_PARAMS) {
     if (CH::on) r4d_chain_done();
 }
 
-template <class CH>
-__global__ __launch_bounds__(kTWaves * kWave)
+template <class CH, int Rows = kTRows, int Stage = kTStage, int Waves = kTWaves>
+__global__ __launch_bounds__(Waves * kWave)
 void idx_score_tile_kernel(IDX_SCORE_PARAMS, int M) {
     if (CH::on) r4d_chain_wait();
-    idx_tile_body(q, gate, key, bt, cu, nc, out, nseq, cols, out_cols, pages, q_ld, gate_ld,
-                  key_ld, bt_ld, out_ld, wscale, M);
+    idx_tile_body<Rows, Stage, Waves>(q, gate, key, bt, cu, nc, out, nseq, cols, out_cols, pages,
+                                      q_ld, gate_ld, key_ld, bt_ld, out_ld, wscale, M);
     if (CH::on) r4d_chain_done();
 }
 #undef IDX_SCORE_PARAMS
@@ -250,7 +260,8 @@ void idx_score_tile_kernel(IDX_SCORE_PARAMS, int M) {
 
 // ============================================================== the plugin ABI entry point
 
-// Test hook (r4d.h): 0 the launcher's rule, 1 the per-row form, 2 the row-tiled form.
+// Test hook (r4d.h): 0 the launcher's rule, 1 the per-row form, 2 the 16-row row-tiled form,
+// 3 the small 8-row / 4-stage row-tiled form.
 extern "C" void r4d_idx_score_pin_form(int form) { g_idx_score_form = form; }
 
 enum { IS_Q = 0, IS_GATE = 1, IS_K = 2, IS_BT = 3, IS_CU = 4, IS_NC = 5, IS_SCORE = 6 };
@@ -318,21 +329,27 @@ extern "C" int r4d_rad_idx_score(const RadArgs* a, RadStream stream) {
     if (out_cols > (1ll << 20) || !r4d_i32_ok(cols)) return R4D_NO(RAD_E_SHAPE);
     const float wscale = (float)(std::pow((double)H, -0.5) * std::pow((double)n, -0.5));
     const bool chain = r4d_geti_or(a, "chain", 0) != 0;
-    const bool tiled = g_idx_score_form == 2 || (g_idx_score_form == 0 && M >= kTileRows);
+    const bool large = g_idx_score_form == 2 || (g_idx_score_form == 0 && M >= kTileRows);
+    const bool small = !large && (g_idx_score_form == 3 ||
+                                  (g_idx_score_form == 0 && M >= kSmallTileRows));
 #define R4D_ISC_ARGS                                                                            \
     (const unsigned short*)r4d_p(q), (const unsigned short*)r4d_p(g),                           \
         (const unsigned short*)r4d_p(k), (const int32_t*)r4d_p(bt), (const int32_t*)r4d_p(cu),  \
         (const int32_t*)r4d_p(nc), (float*)r4d_wp(o), (int)nseq, (int)cols, (int)out_cols,      \
         (int)pages, (long)q->stride[0], (long)g->stride[0], (long)key_ld, (long)bt->stride[0],  \
         (long)o->stride[0], wscale
-    if (tiled) {
-        const dim3 grid((unsigned)((M + kTRows - 1) / kTRows),
+    if (large || small) {
+        const int rows = large ? kTRows : kSTRows;
+        const dim3 grid((unsigned)((M + rows - 1) / rows),
                         (unsigned)((out_cols + kTKeys - 1) / kTKeys));
-#define R4D_ISC(CH_)                                                                            \
-    R4D_EMIT(stream, (idx_score_tile_kernel<CH_>), grid, dim3(kTWaves * kWave), 0, R4D_ISC_ARGS, \
-             (int)M)
-        return chain ? R4D_ISC(r4dchain) : R4D_ISC(R4dUnchained);
-#undef R4D_ISC
+#define R4D_IST(CH_, ROWS_, STAGE_)                                                             \
+    R4D_EMIT(stream, (idx_score_tile_kernel<CH_, ROWS_, STAGE_, kTWaves>), grid,                \
+             dim3(kTWaves * kWave), 0, R4D_ISC_ARGS, (int)M)
+        return chain ? (large ? R4D_IST(r4dchain, kTRows, kTStage)
+                              : R4D_IST(r4dchain, kSTRows, kSTStage))
+                     : (large ? R4D_IST(R4dUnchained, kTRows, kTStage)
+                              : R4D_IST(R4dUnchained, kSTRows, kSTStage));
+#undef R4D_IST
     }
     const unsigned gy = (unsigned)((out_cols + kKeysWg - 1) / kKeysWg);
 #define R4D_ISC(CH_)                                                                            \

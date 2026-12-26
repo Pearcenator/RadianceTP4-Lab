@@ -235,6 +235,15 @@ public:
     int logprobs_for(int64_t row, int32_t token, TokenLogprobs* out) const;
     /* Whether `sample_logprobs` resolved; what the server advertises as logprobs support. */
     bool has_logprobs() const { return op_logprobs_ != RAD_NULL_HANDLE; }
+    /* Cumulative counts of plane uploads and candidate-cut issues in run(), for tests and
+     * diagnostics: a skipped upload means the device plane already held the exact bytes (the
+     * immutable greedy staging, or a plane no issued stage reads this step). */
+    struct RunStats {
+        int64_t params_uploaded = 0, params_skipped = 0;
+        int64_t late_uploaded = 0, couple_uploaded = 0, trav_uploaded = 0;
+        int64_t topp_issued = 0, minp_issued = 0, typical_issued = 0, xtc_issued = 0;
+    };
+    const RunStats& run_stats() const { return run_stats_; }
     const SamplerConfig& config() const { return cfg_; }
 
     /* The rows the last build_step or build_greedy staged, as `run` uploads them; lets the
@@ -387,6 +396,13 @@ private:
      * can observe a later build. */
     DeviceSampleParams* greedy_stage_ = nullptr;
     bool                greedy_ready_ = false;
+    /* The greedy staging last uploaded to buf_params_, when the device plane is known to hold
+     * exactly it: greedy rows are identical and never mutated after greedy_ready_, and every
+     * build_step (whose upload overwrites the plane) clears this. Same-stream ordering makes
+     * reusing the previous upload safe. */
+    const DeviceSampleParams* params_cached_stage_ = nullptr;
+    int64_t                   params_cached_n_ = -1;
+    RunStats run_stats_{};
     const DeviceSampleParams* cur_stage_ = nullptr;   /* what the last build staged */
     int32_t*            hist_stage_   = nullptr;
     uint8_t*            brk_stage_    = nullptr;

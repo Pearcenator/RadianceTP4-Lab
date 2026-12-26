@@ -19881,7 +19881,8 @@ TEST(dflash2_fuses_i8a8h_multi_gemm_up_to_16_rows_and_falls_back) {
             CHECK_EQ(count_issued(qops, "gemm_nt_q"), 2 * L + 1);  /* o, down + draft_head */
         }
 
-        /* M = 72 (nine 8-row sequences): exceeds kMultiMaxM (64), falls back on both passes. */
+        /* M = 72 (nine 8-row sequences): exceeds kMultiMaxM (64); context K+V and query Q+K+V stay
+         * on gemm_nt_q_multi via 64-row brow_slice chunking (2 chunks/layer), while gate_up falls back. */
         {
             const auto ver = kit(b, std::vector<int>(9, 8), {});
             const auto ctxp = context_pass(b, *ver);
@@ -19890,11 +19891,11 @@ TEST(dflash2_fuses_i8a8h_multi_gemm_up_to_16_rows_and_falls_back) {
             CHECK_PASSES(b, v);
             const std::vector<std::string> cops = issued_ops(b, *v[1]);
             const std::vector<std::string> qops = issued_ops(b, *v[2]);
-            CHECK_EQ(count_issued(cops, "gemm_nt_q_multi"), 0);
-            CHECK_EQ(count_issued(cops, "gemm_nt_q"), 1 + 2 * L);
-            CHECK_EQ(count_issued(qops, "gemm_nt_q_multi"), 0);
+            CHECK_EQ(count_issued(cops, "gemm_nt_q_multi"), 2 * L);
+            CHECK_EQ(count_issued(cops, "gemm_nt_q"), 1);
+            CHECK_EQ(count_issued(qops, "gemm_nt_q_multi"), 2 * L);
             CHECK_EQ(count_issued(qops, "gemm_nt_q_gated"), 0);
-            CHECK_EQ(count_issued(qops, "gemm_nt_q"), 6 * L + 1);
+            CHECK_EQ(count_issued(qops, "gemm_nt_q"), 3 * L + 1);
         }
     }
 

@@ -1080,11 +1080,16 @@ static int declare_mtp(RadBuilder* b, Model& m, const RadModelMeta* meta, const 
                                     m.mtp.nm.ckpt("%s.attention", Ml5Mtp::kPre), hc,
                                     m.mtp_sdsa_cfg));
     RAD_ARCH_TRY(m.mtp.declare_join(b, fuse_sdsa_ar));
-    /* The head sums routed + shared itself (one stream, no wide write to do it). At TP2 on the
-     * exact wire with ar_rmsnorm available, leave the TP-sharded routed + shared reduction to
-     * Ml5Mtp::step_head so combine + ar_rmsnorm replaces add + all_reduce + add_rmsnorm; when
-     * fc2 is not column-sharded, NemoChonkMoe keeps its own shared reduction and combine. */
-    const bool can_ar_head = g.world == 2 && g.wire_exact && (g.n_embd & 7) == 0 &&
+    /* The head sums routed + shared itself (one stream, no wide write to do it). At TP2 or TP4
+     * on the exact wire with ar_rmsnorm available (the two-rank row, or the four-rank wide
+     * one-shot row at world 4, n <= 16384), leave the TP-sharded routed + shared reduction to
+     * Ml5Mtp::step_head so combine + ar_rmsnorm replaces add + all_reduce + add_rmsnorm -- one
+     * launch and one collective drain saved per MTP round. Calibration keeps its own path, and
+     * non-exact wires, widths outside the rows' bounds and worlds other than 2/4 keep the
+     * standalone reduction; when fc2 is not column-sharded, NemoChonkMoe keeps its own shared
+     * reduction and combine. */
+    const bool can_ar_head = !m.mtp_calib && (g.world == 2 || g.world == 4) && g.wire_exact &&
+                             (g.n_embd & 7) == 0 && g.n_embd <= 16384 &&
                              rad_op_declared(b, "ar_rmsnorm") != 0;
     NemoChonkMoe::Config mc = m.mtp_moe_cfg;
     mc.combine = true;
@@ -1599,6 +1604,23 @@ static void ml5_dump_append(const char* name, const void* hdr, size_t hlen,
     std::fclose(fp);
 }
 
+/* Wait only for the dump copies just enqueued, not for the whole stream: an event recorded
+ * behind them completes when those copies land, so the host may read the host buffers on its
+ * strength without draining anything issued after the copies. Falls back to a stream sync if
+ * the event cannot be made. Only dump paths (RADIANCE_ML5_MTP_DUMP) ever call this; normal
+ * inference issues no dump copies and no wait. */
+static bool ml5_dump_wait(RadStream s) {
+    RadEvent ev = nullptr;
+    if (rad_event_create(&ev) < 0) return rad_stream_sync(s) == 0;
+    if (rad_event_record(ev, s) < 0) {
+        rad_event_destroy(ev);
+        return rad_stream_sync(s) == 0;
+    }
+    const int rc = rad_event_sync(ev);
+    rad_event_destroy(ev);
+    return rc == 0;
+}
+
 /* One draft pass (RadBatch::draft_pass): a history pass (< 0) over every row of the trunk step,
  * its MoE and head at the proposal rows, or round r > 1 at one row a sequence. */
 static void draft_pass(RadCtx* c, Model& m, const RadBatch* batch) {
@@ -1654,7 +1676,7 @@ static void draft_pass(RadCtx* c, Model& m, const RadBatch* batch) {
         if (p_cat && p_hid) {
             ok = ok && rad_memcpy_async(h_concat.data(), p_cat, T * 2 * E * 2, rad_stream(c)) == 0;
             ok = ok && rad_memcpy_async(h_mtp.data(), p_hid, L * E * 2, rad_stream(c)) == 0;
-            if (ok && rad_stream_sync(rad_stream(c)) == 0) {
+            if (ok && ml5_dump_wait(rad_stream(c))) {
                 for (int64_t j = 0; j < L; ++j) {
                     const int64_t r = std::clamp<int64_t>(h_rows[(size_t)j], 0, T - 1);
                     std::memcpy(h_eh.data() + (size_t)(j * 2 * E),
@@ -1713,6 +1735,33 @@ static void step(RadCtx* c, const RadBatch* batch) {
                             l.moe.moe.glm_router.projection, T);
         /* The previous write and both reads of a shortcut block see the block input. */
         l.mix_junc.step(c, T);
+        /* Router-before-mixer expert prefetch (TRACK 2A): on a shortcut-MoE block mix_junc has
+         * just written m.route (shortcut_moe_pre_norm over the block input) -- this layer's own
+         * router input, exact, before the mixer starts. Feed it to the existing expert-prefetch
+         * machinery with THIS layer's own descriptor (l.moe.moe.xp) instead of the next layer's:
+         * xp_logits/xp_plan re-apply this layer's router to its exact input, so the selection is
+         * the router's own (zero misprediction, unlike the next-layer prediction MoeQ::pass
+         * makes from a proxy input). The descriptor is built only where xp_plan's arithmetic
+         * matches the router's (sigmoid, score-space bias, or softmax; no VL variant), so the
+         * gate below is the exactness proof. rad_expert_prefetch_mark releases the DMA on the
+         * mixer's first dispatch, so cold host-RAM experts DMA into the prefetch ring on the
+         * existing SDMA DMA queue (no second AQL queue, no ABI change) during the 80-250 us
+         * mixer window; MoeQ::pass's rad_expert_prefetch_step then patches this layer's weight
+         * tables before its GEMMs, and only where the copies have landed. No-ops where xp_ is
+         * off (no expert_tiered placement), the descriptor is absent, T > 16, or the core's own
+         * gates refuse the width (xp_predict_run: n_embd <= 4096) -- Flash 422B (5632, logit-
+         * space bias) needs the core xp hooks flagged on the swarm board to fire. Disable with
+         * RADIANCE_ML5_ROUTER_PREFETCH=0. */
+        static const bool router_prefetch_on = [] {
+            const char* e = std::getenv("RADIANCE_ML5_ROUTER_PREFETCH");
+            return !e || !*e || std::strcmp(e, "0") != 0;
+        }();
+        if (router_prefetch_on && batch->phase == RAD_PHASE_DECODE && l.bl.ffn == 'E' &&
+            T > 0 && T <= 16 && m.route.x && l.moe.moe.xp.n_parts > 0 &&
+            l.moe.moe.xp.n_expert > 0 && l.moe.moe.xp.top_k > 0) {
+            (void)rad_expert_prefetch(c, &l.moe.moe.xp, m.route.x, 0, T, E);
+            (void)rad_expert_prefetch_mark(c);
+        }
         if (m.have_df && li > 0) {
             for (int ti = 0; ti < m.n_taps; ++ti)
                 if (m.tap_block[ti] == (int)(li - 1))
@@ -1800,7 +1849,7 @@ static void step(RadCtx* c, const RadBatch* batch) {
         void* p_fin = rad_buf_ptr(c, m.final_hidden);
         if (p_fin) {
             ok = ok && rad_memcpy_async(h_fin.data(), p_fin, T * E * 2, rad_stream(c)) == 0;
-            if (ok && rad_stream_sync(rad_stream(c)) == 0) {
+            if (ok && ml5_dump_wait(rad_stream(c))) {
                 struct { uint32_t magic; int32_t step; uint32_t E, T, n_out; } hdr = {
                     0x314B5254u, (int32_t)batch->step, (uint32_t)E, (uint32_t)T, (uint32_t)batch->n_out
                 };

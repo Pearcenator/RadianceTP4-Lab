@@ -105,6 +105,24 @@ __device__ __forceinline__ bool r4d_ar_seq_behind(unsigned int flag, unsigned in
 #define R4D_ARCHK_SALT 0x6C8E9CF5u
 // wall_clock64 ticks (100 MHz): 2 s. A push that never lands is a lockstep fault, so the reader traps.
 #define R4D_ARCHK_DEADLINE 200000000ull
+// Wall-clock deadline for peer-flag / tail-counter spins (wall_clock64 ticks at
+// 100 MHz on gfx1201): 4 s. A poll-count deadline is meaningless over P2P PCIe:
+// 1e8 polls at ~0.5-2 us each outlives the 60 s host stuck-exit, so the host
+// kills the process while waves still spin and MES stays dirty. 4 s is 15x
+// inside stuck-exit yet far above any legitimate prefill-skew latency.
+// r4d_ar_spin_tick() is lazy: it only reads wall_clock64() once, after the
+// 64th consecutive miss, and then every 64 polls, so a spin that succeeds on
+// the first poll pays zero clock reads. Call it once per missed poll, in
+// place of `if (++z > R4D_AR_SPIN_MAX) __builtin_trap();`.
+#define R4D_AR_SPIN_DEADLINE 400000000ull
+__device__ __forceinline__ bool r4d_ar_spin_tick(unsigned long long& z,
+                                                  unsigned long long& t0) {
+  ++z;
+  if ((z & 63ull) != 0ull) return false;
+  const unsigned long long now = wall_clock64();
+  if (t0 == 0ull) { t0 = now; return false; }
+  return now - t0 > R4D_AR_SPIN_DEADLINE;
+}
 #define R4D_ARCHK_U16 0x80000000u    // index space of 16-bit fields (wire scales), apart from dwords
 
 // MurmurHash3's finalizer over (value, index): every bit of the value reaches every bit of the term,

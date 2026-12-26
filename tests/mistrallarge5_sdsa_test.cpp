@@ -663,4 +663,172 @@ TEST(sdsa_streamed_cache_only_pass_writes_mirror_only) {
     CHECK_EQ(idx, 1);
 }
 
+static int count_issued(const std::vector<std::string>& ops, const char* name) {
+    int n = 0;
+    for (const auto& o : ops) n += o == name;
+    return n;
+}
+
+/* TP4 row-shard at decode/verify heights (T >= 4, below the old 128 gate): each rank scores
+ * only its R = shard_run_rows(T) rows into slots_part, then both all_gathers run on every
+ * rank. Ranks past T (rn == 0) skip q-norm/iq/gate/score/select but still gather, so the
+ * collective stays in lockstep; T == 3 stays unsharded. */
+TEST(sdsa_row_shard_tp4_small_T) {
+    for (int rank = 0; rank < 4; ++rank) {
+        const Geom g = sdsa_geom(false, 4, rank, 16);
+        auto x = build(g, false);
+        REQUIRE(x);
+        Built& B = *x;
+        CHECK(B.blk[0].op_gather_slots != 0 && B.blk[0].op_gather_len != 0);
+        const RecBuf* sp = find_b(B.b, "sdsa.slots_part");
+        REQUIRE(sp);
+        CHECK_EQ(sp->d.shape[0], 4);  /* shard_run_rows(16) */
+        CHECK_EQ(sp->d.shape[1], 2048);
+        CHECK_EQ(find_b(B.b, "sdsa.slots")->d.shape[0], 16);  /* 4 * R */
+        const int64_t R = Sdsa::shard_run_rows(16);
+        auto expect = [&](int64_t T) {
+            const int64_t rn = std::max<int64_t>(0, std::min(R, T - (int64_t)rank * R));
+            std::vector<std::string> ops;
+            run_step(B, {}, {(int)T}, T, &ops, 2500);
+            CHECK_EQ(count_issued(ops, "all_gather"), 4);        /* both, per layer */
+            CHECK_EQ(count_issued(ops, "dsa_token_score"), rn > 0 ? 2 : 0);
+            CHECK_EQ(count_issued(ops, "dsa_token_select"), rn > 0 ? 2 : 0);
+            CHECK_EQ(count_issued(ops, "layernorm"), rn > 0 ? 2 : 0);
+            CHECK_EQ(count_issued(ops, "dsa_index_store"), 2);   /* full-T on every rank */
+            CHECK_EQ(count_issued(ops, "kv_store"), 2);
+        };
+        expect(4);   /* rank 0: rn=4; ranks 1..3: rn=0, gathers only */
+        expect(5);   /* rank 1: rn=1; ranks 2..3: rn=0 */
+        expect(16);  /* every rank: rn=4 */
+        std::vector<std::string> ops3;
+        run_step(B, {}, {3}, 3, &ops3, 2500);  /* below the threshold: unsharded */
+        CHECK_EQ(count_issued(ops3, "all_gather"), 0);
+        CHECK_EQ(count_issued(ops3, "dsa_token_score"), 2);
+    }
+}
+
+/* S > 1 sharded steps need op_row_iota/op_cu_sub for ranks with r0 > 0; an rn == 0 rank
+ * issues neither, but still issues both all_gathers. */
+TEST(sdsa_row_shard_tp4_multiseq_iota) {
+    {
+        auto x = build(sdsa_geom(false, 4, 1, 16), false);
+        REQUIRE(x);
+        std::vector<std::string> ops;
+        run_step(*x, {}, {3, 2}, 5, &ops, 2500);  /* rank 1: r0=4, rn=1 */
+        CHECK_EQ(count_issued(ops, "iota"), 2);
+        CHECK_EQ(count_issued(ops, "sub_i32"), 2);
+        CHECK_EQ(count_issued(ops, "dsa_token_score"), 2);
+        CHECK_EQ(count_issued(ops, "all_gather"), 4);
+    }
+    {
+        auto x = build(sdsa_geom(false, 4, 3, 16), false);
+        REQUIRE(x);
+        std::vector<std::string> ops;
+        run_step(*x, {}, {3, 2}, 5, &ops, 2500);  /* rank 3: r0=12, rn=0 */
+        CHECK_EQ(count_issued(ops, "iota"), 0);
+        CHECK_EQ(count_issued(ops, "sub_i32"), 0);
+        CHECK_EQ(count_issued(ops, "dsa_token_score"), 0);
+        CHECK_EQ(count_issued(ops, "all_gather"), 4);
+    }
+}
+
+/* RADIANCE_DSA_ROW_SHARD=0 (and a raised RADIANCE_DSA_ROW_SHARD_MIN) keep declare unsharded
+ * and bit-identical to the pre-shard graph. */
+TEST(sdsa_row_shard_env_off) {
+    setenv("RADIANCE_DSA_ROW_SHARD", "0", 1);
+    auto x = build(sdsa_geom(false, 4, 0, 16), false);
+    unsetenv("RADIANCE_DSA_ROW_SHARD");
+    REQUIRE(x);
+    CHECK_EQ((int)x->blk[0].op_gather_slots, 0);
+    CHECK(find_b(x->b, "sdsa.slots_part") == nullptr);
+    std::vector<std::string> ops;
+    run_step(*x, {}, {4}, 4, &ops, 2500);
+    CHECK_EQ(count_issued(ops, "all_gather"), 0);
+    CHECK_EQ(count_issued(ops, "dsa_token_score"), 2);
+    setenv("RADIANCE_DSA_ROW_SHARD_MIN", "128", 1);
+    auto y = build(sdsa_geom(false, 4, 0, 16), false);
+    unsetenv("RADIANCE_DSA_ROW_SHARD_MIN");
+    REQUIRE(y);
+    CHECK_EQ((int)y->blk[0].op_gather_slots, 0);
+}
+
+/* step_history_pruned launch reduction: by default the pruned gate costs a bf16 gather_rows
+ * (sel_kw) plus a cast; RADIANCE_SDSA_PRUNE_FUSED_GATE folds the cast into dsa_index_store
+ * (as step() does) and gathers the S proposal rows out of w.gate in one f32 gather_rows,
+ * one launch fewer per layer, with no cast issued. Declare hashes change under the env, so
+ * it is opt-in; the default graph is untouched. */
+void run_pruned_history(Built& B, std::vector<std::string>* ops_out, rad_buf* score_gate_handle) {
+    auto his = kit(B.b, {}, std::vector<int>(4, 4), 2500);
+    his->b.draft_pass = -1;
+    his->b.n_draft_out = his->b.n_seq;
+    his->b.draft_out_ids = his->dout.data();
+    std::vector<std::vector<int32_t>> tables;
+    set_group_pitches(B, his.get(), tables);
+    RadCtx c;
+    c.b = &B.b;
+    c.batch = &his->b;
+    B.in.issue(&c, his->b.n_tok);
+    CHECK(B.blk[0].can_prune_history(&his->b));
+    B.blk[0].step_history_pruned(&c, &his->b);
+    B.blk[1].step_history_pruned(&c, &his->b);
+    CHECK(c.step_fail.empty());
+    CHECK_LINT(B.b, &c);
+    check_schemas(B.b, c);
+    if (ops_out) *ops_out = issued_ops(B.b, c);
+    if (score_gate_handle) {
+        *score_gate_handle = 0;
+        for (const auto& is : c.issues) {
+            const RecOp* o = B.b.op_of(is.op);
+            if (o && o->op == "dsa_token_score") { *score_gate_handle = is.opd[2].handle; break; }
+        }
+    }
+}
+
+TEST(sdsa_pruned_history_default_gate_pair) {
+    Sdsa::Config cfg{};
+    cfg.prune_history = true;
+    auto x = build(sdsa_geom(false), false, cfg);
+    REQUIRE(x);
+    Built& B = *x;
+    CHECK_EQ((int)B.blk[0].op_sel_gate, 0);
+    CHECK(!B.blk[0].prune_fused_gate);
+    CHECK(find_b(B.b, "blk.5.sdsa.gate_pruned") == nullptr);
+    std::vector<std::string> ops;
+    run_pruned_history(B, &ops, nullptr);
+    /* Indexed mode (live_cols > 2048): score/select run once per layer on S rows, and the
+     * gate still costs sel_kw gather + cast per layer. */
+    CHECK_EQ(count_issued(ops, "dsa_token_score"), 2);
+    CHECK_EQ(count_issued(ops, "cast"), 2);
+    CHECK_EQ(count_issued(ops, "gather_rows"), 6);  /* sel_in, sel_kw, sel_q per layer */
+}
+
+TEST(sdsa_pruned_history_fused_gate_env) {
+    setenv("RADIANCE_SDSA_PRUNE_FUSED_GATE", "1", 1);
+    Sdsa::Config cfg{};
+    cfg.prune_history = true;
+    auto x = build(sdsa_geom(false), false, cfg);
+    unsetenv("RADIANCE_SDSA_PRUNE_FUSED_GATE");
+    REQUIRE(x);
+    Built& B = *x;
+    CHECK(B.blk[0].prune_fused_gate && B.blk[0].op_sel_gate != 0);
+    const RecBuf* gp = find_b(B.b, "blk.5.sdsa.gate_pruned");
+    REQUIRE(gp);
+    CHECK_EQ(gp->d.dtype, (uint32_t)RAD_F32);
+    CHECK_EQ(gp->d.shape[0], 8);
+    CHECK_EQ(gp->d.shape[1], 4);
+    std::vector<std::string> ops;
+    rad_buf gate_handle = 0;
+    run_pruned_history(B, &ops, &gate_handle);
+    CHECK_EQ(count_issued(ops, "dsa_token_score"), 2);
+    CHECK_EQ(count_issued(ops, "cast"), 0);  /* fused into dsa_index_store */
+    CHECK_EQ(count_issued(ops, "gather_rows"), 6);  /* sel_in, sel_gate, sel_q per layer */
+    CHECK_EQ(gate_handle, B.blk[0].gate_pruned);
+    /* Opt-out keeps the default graph. */
+    setenv("RADIANCE_SDSA_PRUNE_FUSED_GATE", "0", 1);
+    auto y = build(sdsa_geom(false), false, cfg);
+    unsetenv("RADIANCE_SDSA_PRUNE_FUSED_GATE");
+    REQUIRE(y);
+    CHECK_EQ((int)y->blk[0].op_sel_gate, 0);
+}
+
 RAD_TEST_MAIN()

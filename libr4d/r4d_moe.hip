@@ -814,9 +814,9 @@ struct MoeTab { uint32_t v[4]; };
  * Waves per SIMD (R4D_WAVES), as tuned: ES prefill 9-11 (5 at FK 256, register-bound), aligned
  * 9-12, uniform grid 8-9. Unconstrained, LLVM 24 spends ~30 more VGPRs on the aligned split-K form
  * for one to three fewer waves (16-52% slower prefill tiles). */
-constexpr uint32_t moe_waves(uint32_t ntl, int w4, bool es, bool al, uint32_t fk, bool rs) {
+constexpr uint32_t moe_waves(uint32_t mt, uint32_t ntl, int w4, bool es, bool al, uint32_t fk, bool rs) {
     return es ? (fk == 256u ? 5u : w4 == 0 ? (rs ? 10u : 11u) : w4 == 1 ? 11u : w4 == 3 ? 9u : 10u)
-         : al ? (ntl == 16u ? (w4 == 1 ? 12u : 9u) : ntl == 8u ? (w4 <= 1 ? 10u : 9u) : 9u)
+         : al ? (ntl == 16u ? (w4 == 1 ? 12u : 9u) : ntl == 8u ? (mt >= 4u ? 8u : w4 <= 1 ? 10u : 9u) : 9u)
               : (w4 <= 1 ? 9u : 8u);
 }
 
@@ -1619,7 +1619,7 @@ __device__ __forceinline__ void moe_gemm_q_body(R4D_MOEGQ_PARAMS) {
  * its last write. */
 template <uint32_t MT, uint32_t NTL, uint32_t WGM, uint32_t WGN, int W4, bool ES, bool AL, bool SK,
           uint32_t FK, bool UW, bool RS, bool I8, class CH>
-__global__ __launch_bounds__(WGM * WGN * kWave) R4D_WAVES(moe_waves(NTL, W4, ES, AL, FK, RS))
+__global__ __launch_bounds__(WGM * WGN * kWave) R4D_WAVES(moe_waves(MT, NTL, W4, ES, AL, FK, RS))
 void moe_gemm_q_kernel(R4D_MOEGQ_PARAMS) {
     if (CH::on) r4d_chain_wait();
     moe_gemm_q_body<MT, NTL, WGM, WGN, W4, ES, AL, SK, FK, UW, RS, I8>(
@@ -3911,10 +3911,13 @@ __global__ __launch_bounds__(256) void moe_blockmap_kernel(
  * three to match byte for byte. */
 static int g_moe_prefill_form = 0;
 /* The aligned form's column tile, pinnable for tests: 0 the launcher's rule, 1 never the down
- * projection's 256-column tile (use 128 or 64), 2 the 256-column tile (refused where the shape
- * cannot take it or the launch is not aligned). r4d_selftest compares them byte for byte. */
+ * projection's 256-column tile (use 128 or 64), 2 the 256-column tile, retired: its NTL=16 stage
+ * (FN x lds_pitch<kFK>() = 256 x 136 B, plus the activation stage) is 40-46 KiB of LDS, over the
+ * 32 KiB that halves a CU's resident workgroups on gfx1201. The 128-column tile (NTL=8) runs the
+ * same per-wave share (two 16-column tiles a wave) and the same M tiles, so every element's
+ * arithmetic is unchanged; pin 2 is therefore refused on every shape. */
 static int g_moe_down_tile_pin = 0;
-/* The 256-column down tile's rows a block: 32 over sixteen waves of one 16-row M tile and two column
+/* The wide down tile's rows a block (128 columns, eight waves): 32 of one 16-row M tile and two column
  * tiles each, or 64 over the same sixteen waves of two M tiles each (MT 4, WGM 2). The 64-row block
  * stages its run's weight tile once for twice the rows and runs twice the WMMA steps between two
  * barriers, with half the blocks; each element is the 32-row block's sum, a wave's second M tile
@@ -4236,20 +4239,18 @@ static int moe_gemm_launch(const RadArgs* a, RadStream stream, int ncls = 2) {
         /* The 128-column tile where no column tile straddles two parts of the weight. */
         const bool wide_n = (N / parts) % kPrefillCols == 0;
         const unsigned nyw = (unsigned)(N / kPrefillCols);
-        /* The down projection's 256-column tile: the sorted operand, one part, a w4 weight with
-         * per-row scales and every class's width whole tiles take 256 columns over sixteen waves
-         * instead of 128 over eight. Each wave's share is unchanged, so every element is the same
-         * sum; the wider block stages the activation and run prologue once for twice the columns.
-         * Other shapes keep the 128- or 64-column tile. */
+        /* The down projection's wide shape (sorted operand, one part, a w4 weight with per-row
+         * scales, every class's width whole 256-column tiles) formerly took a 256-column tile;
+         * it now takes the 128-column tile twice (grid y doubled, per-wave share unchanged),
+         * keeping LDS under 32 KiB. The wide shape still selects the M-tile rule below. */
         bool dn_wide = (W4 != 0 || I8) && a_sorted && parts == 1 &&
                        N % (2 * kPrefillCols) == 0;
         for (int q = 0; q < ncls; ++q) dn_wide = dn_wide && Nc[q] % (2 * kPrefillCols) == 0;
         const int tpin = g_moe_down_tile_pin;
         if (tpin < 0 || tpin > 2) return R4D_NO(RAD_E_INVAL);
-        if (tpin == 2 && (!map || !dn_wide)) return R4D_NO(RAD_E_UNSUPPORTED);
-        if (tpin == 1) dn_wide = false;
-        /* The 256-column tile's M tiles a block (r4d_moe_down_mt); the 64-row block's map has fewer
-         * entries than the scratch holds. */
+        if (tpin == 2) return R4D_NO(RAD_E_UNSUPPORTED);   /* 256-column tile retired (LDS) */
+        /* The 128-column tile's M tiles a block (r4d_moe_down_mt); the 64-row block's map has
+         * fewer entries than the scratch holds. */
         int dmt = 2;
         if constexpr (W4 == 2 && I8) { if (map && dn_wide) dmt = r4d_moe_down_mt(T, n_expert); }
         const long long dfm = dmt * 16;
@@ -4298,24 +4299,15 @@ static int moe_gemm_launch(const RadArgs* a, RadStream stream, int ncls = 2) {
                                (uint32_t)dfm, (uint32_t)dcap, map, skip_tail);
             if (emit_rc != RAD_OK) return emit_rc;
             /* Every aligned instantiation uses UW and issues its first pass at the map read (see
-             * the early-weight note at the kernel). */
-            if (dn_wide && dmt == 4) {
+             * the early-weight note at the kernel). The 128-column tile (NTL=8, WGN=4) for every
+             * wide shape: the former 256-column tile's NTL=16 stage is 40-46 KiB of LDS, over the
+             * 32 KiB occupancy bound, and each wave's share (two 16-column tiles) is unchanged,
+             * so every element's arithmetic is bit-identical. dmt==4 (64 rows, only W4==2&&I8)
+             * keeps the same 8 waves; its LDS is 27,648 B. */
+            if (wide_n && dmt == 4) {
                 if constexpr (W4 == 2 && I8)
-                    emit_rc = R4D_EMIT(stream, (moe_gemm_q_kernel<4, 2 * kPrefillCols / 16, 2, 8, W4, false, true, true, kFK, true, false, I8, R4dUnchained>),
-                               dim3((unsigned)dcap, (unsigned)(N / (2 * kPrefillCols))),
-                               dim3(16 * kWave), 0,
-                               (const uint8_t*)Aq->data, (const float*)As->data, ce, co, c2, c3,
-                               (const int32_t*)sorted->data, (const int32_t*)off->data,
-                               (uint16_t*)Y->data, (const uint32_t*)map,
-                               (uint32_t)T, (uint32_t)N, (uint32_t)n_expert, (uint32_t)top_k,
-                               (uint32_t)a_ld, (uint32_t)as_ld, (uint32_t)y_ld, mode, tabv);
-            } else if (dn_wide) {
-                /* Only a weight with a scale per row takes it (dn_wide is false otherwise); the
-                 * block-fp8 instantiation would not compile, its scale being per 128x128 tile. */
-                if constexpr (W4 != 0 || I8)
-                    emit_rc = R4D_EMIT(stream, (moe_gemm_q_kernel<kPrefillRows / 16, 2 * kPrefillCols / 16, 2, 8, W4, false, true, true, kFK, true, false, I8, R4dUnchained>),
-                               dim3((unsigned)cap, (unsigned)(N / (2 * kPrefillCols))),
-                               dim3(16 * kWave), 0,
+                    emit_rc = R4D_EMIT(stream, (moe_gemm_q_kernel<4, kPrefillCols / 16, 2, 4, W4, false, true, true, kFK, true, false, I8, R4dUnchained>),
+                               dim3((unsigned)dcap, nyw), dim3(8 * kWave), 0,
                                (const uint8_t*)Aq->data, (const float*)As->data, ce, co, c2, c3,
                                (const int32_t*)sorted->data, (const int32_t*)off->data,
                                (uint16_t*)Y->data, (const uint32_t*)map,
@@ -4323,7 +4315,7 @@ static int moe_gemm_launch(const RadArgs* a, RadStream stream, int ncls = 2) {
                                (uint32_t)a_ld, (uint32_t)as_ld, (uint32_t)y_ld, mode, tabv);
             } else if (wide_n) {
                 emit_rc = R4D_EMIT(stream, (moe_gemm_q_kernel<kPrefillRows / 16, kPrefillCols / 16, 2, 4, W4, false, true, true, kFK, true, false, I8, R4dUnchained>),
-                               dim3((unsigned)cap, nyw), dim3(8 * kWave), 0,
+                               dim3((unsigned)dcap, nyw), dim3(8 * kWave), 0,
                                (const uint8_t*)Aq->data, (const float*)As->data, ce, co, c2, c3,
                                (const int32_t*)sorted->data, (const int32_t*)off->data,
                                (uint16_t*)Y->data, (const uint32_t*)map,

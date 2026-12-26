@@ -15,9 +15,13 @@
 #include "engram_codec.h"
 #include "ktq_eblock.h"
 
+#include <algorithm>
 #include <array>
 #include <cstdint>
 #include <cstring>
+#if defined(__x86_64__)
+#include <immintrin.h>
+#endif
 
 namespace ktq_eblock {
 
@@ -93,6 +97,105 @@ inline u32 check_of(const u8* p, size_t n) {
 #endif
     return check_soft(p, n);
 }
+
+/* AVX2 fast path for a normal (non-exception) record: stage-0 digit expansion via
+ * _mm256_shuffle_epi8 and the final BF16 reconstruction vectorized 32 lanes at a
+ * time. Escape stages keep the scalar pool walk (data-dependent cursor), as in
+ * engram::decode_rec. Bit-exact: same digit order, same bounds checks, same
+ * final formula. Only called when __builtin_cpu_supports("avx2"); the scalar
+ * path remains the fallback. */
+#if defined(__x86_64__)
+__attribute__((target("avx2"))) inline bool decode_rec_avx2(const Geom& g, const u8* rec,
+                                                            const u8* tail, u32 i, u16* dst) {
+    const u32 W = g.width;
+    if (i >= g.rows_per_block) return false;
+    const u8* digits = rec + W;
+    const u8 d = tail[i];
+    if (!d) return false;  /* exception rows go through the scalar path */
+    if (engram::load32(digits) == engram::kExceptionWord) return false;
+    const engram::i64 at = engram::i64(i) * g.step + d - 1 - g.slack;
+    if (at < 0 || at > engram::i64(g.pool_digits)) return false;
+    const int lim = int(std::min<engram::i64>(g.max_extra, engram::i64(g.pool_digits) - at));
+    const u8* pool = tail + g.rows_per_block;
+    u8 ex[engram::kMaxWidth];
+    u16 pos[engram::kMaxWidth];
+    int n = 0;
+    /* Stage 0: expand 16 values at a time. Replicate each digit byte 4x, shift
+     * out its two-bit digits, then shuffle the 3-entry stage table. */
+    {
+        __m256i lookup = _mm256_setr_epi8(
+            (char)g.tab[0], (char)g.tab[1], (char)g.tab[2], (char)0xff,
+            (char)g.tab[0], (char)g.tab[1], (char)g.tab[2], (char)0xff,
+            (char)g.tab[0], (char)g.tab[1], (char)g.tab[2], (char)0xff,
+            (char)g.tab[0], (char)g.tab[1], (char)g.tab[2], (char)0xff,
+            (char)g.tab[0], (char)g.tab[1], (char)g.tab[2], (char)0xff,
+            (char)g.tab[0], (char)g.tab[1], (char)g.tab[2], (char)0xff,
+            (char)g.tab[0], (char)g.tab[1], (char)g.tab[2], (char)0xff,
+            (char)g.tab[0], (char)g.tab[1], (char)g.tab[2], (char)0xff);
+        __m256i rep = _mm256_setr_epi8(
+            0, 0, 0, 0, 1, 1, 1, 1, 2, 2, 2, 2, 3, 3, 3, 3,
+            0, 0, 0, 0, 1, 1, 1, 1, 2, 2, 2, 2, 3, 3, 3, 3);
+        const __m256i mask3 = _mm256_set1_epi32(3);
+        const __m256i sel1 = _mm256_setr_epi32(0, -1, 0, 0, 0, -1, 0, 0);
+        const __m256i sel2 = _mm256_setr_epi32(0, 0, -1, 0, 0, 0, -1, 0);
+        const __m256i sel3 = _mm256_setr_epi32(0, 0, 0, -1, 0, 0, 0, -1);
+        for (u32 base = 0; base < W; base += 8) {
+            __m128i dg = _mm_loadl_epi64((const __m128i*)(digits + base / 4));
+            __m256i v = _mm256_set_m128i(dg, dg);
+            __m256i repl = _mm256_shuffle_epi8(v, rep);
+            __m256i b = _mm256_cvtepu8_epi32(_mm256_castsi256_si128(repl));
+            __m256i d0 = _mm256_and_si256(b, mask3);
+            __m256i d1 = _mm256_and_si256(_mm256_srli_epi32(b, 2), mask3);
+            __m256i d2 = _mm256_and_si256(_mm256_srli_epi32(b, 4), mask3);
+            __m256i d3 = _mm256_and_si256(_mm256_srli_epi32(b, 6), mask3);
+            __m256i idx32 = _mm256_blendv_epi8(_mm256_blendv_epi8(
+                _mm256_blendv_epi8(d0, d1, sel1), d2, sel2), d3, sel3);
+            __m128i lo = _mm256_castsi256_si128(_mm256_packs_epi32(idx32, _mm256_setzero_si256()));
+            __m128i hi = _mm256_castsi256_si128(_mm256_packs_epi32(
+                _mm256_castsi128_si256(_mm256_extracti128_si256(idx32, 1)), _mm256_setzero_si256()));
+            __m128i packed = _mm_packs_epi16(lo, hi);   /* bytes 0-3: lanes 0-3, 8-11: lanes 4-7 */
+            __m128i idx = _mm_shuffle_epi8(packed, _mm_setr_epi8(0, 1, 2, 3, 8, 9, 10, 11, 0, 0, 0, 0, 0, 0, 0, 0));
+            __m128i expv = _mm_shuffle_epi8(_mm256_castsi256_si128(lookup), idx);
+            _mm_storel_epi64((__m128i*)(ex + base), expv);
+        }
+    }
+    for (u32 j = 0; j < W; ++j) {
+        const u32 c = (digits[j >> 2] >> ((j & 3) * 2)) & 3u;
+        pos[n] = u16(j);
+        n += c == 3;
+    }
+    int cur = 0;
+    for (int s = 1; s <= 2; ++s) {
+        if (cur + n > lim) return false;
+        int next = 0;
+        for (int j = 0; j < n; ++j, ++cur) {
+            const u32 c = engram::digit_at(pool, at + cur);
+            ex[pos[j]] = g.tab[3 * s + (c & 3)];
+            pos[next] = pos[j];
+            next += c == 3;
+        }
+        n = next;
+    }
+    if (cur + 4 * n > lim) return false;
+    for (int j = 0; j < n; ++j, cur += 4) {
+        u32 v = 0;
+        for (int k = 0; k < 4; ++k) v |= engram::digit_at(pool, at + cur + k) << (2 * k);
+        ex[pos[j]] = u8(v);
+    }
+    /* Final reconstruction, 32 lanes: dst = ((rec&128)<<8) | (rec&127) | (ex<<7). */
+    const __m256i m128 = _mm256_set1_epi16(0x0080);
+    const __m256i m127 = _mm256_set1_epi16(0x007f);
+    for (u32 base = 0; base < W; base += 16) {
+        __m256i r = _mm256_cvtepu8_epi16(_mm_loadu_si128((const __m128i*)(rec + base)));
+        __m256i e = _mm256_cvtepu8_epi16(_mm_loadu_si128((const __m128i*)(ex + base)));
+        __m256i out = _mm256_or_si256(_mm256_and_si256(r, m127),
+                                      _mm256_or_si256(_mm256_slli_epi16(_mm256_and_si256(r, m128), 8),
+                                                      _mm256_slli_epi16(e, 7)));
+        _mm256_storeu_si256((__m256i*)(dst + base), out);
+    }
+    return true;
+}
+#endif
 
 /* ------------------------------------------------------------------ geometry */
 /* A block of `rows` rows of `width` values is rows * ktq_eblock_row_bytes(width) bytes. A row's
@@ -214,6 +317,16 @@ struct Table {
         const Geom& g = geom(k);
         const u8* b = block(k);
         if (!b[engram::dir_offset(g) + i]) return exception(g, b + i * engram::record_bytes(g), dst);
+#if defined(__x86_64__)
+        static const bool avx2 = __builtin_cpu_supports("avx2");
+        if (avx2) {
+            const u8* rec = b + u64(i) * engram::record_bytes(g);
+            if (decode_rec_avx2(g, rec, b + engram::dir_offset(g), i, dst)) return true;
+            /* decode_rec_avx2 returns false only for the same malformed
+             * conditions as the scalar path; fall through to it so any
+             * divergence is reported, never silently accepted. */
+        }
+#endif
         return engram::decode_row(g, b, i, nullptr, 0, dst);
     }
 

@@ -127,7 +127,6 @@ __global__ __launch_bounds__(THR) void r4d_ar_ln_had_quant_i8_kernel(
     int M, int K, int slot_stride16, int drain, int acq,
     float eps, float wadd, float rnorm, unsigned int nbw, long stage) {
   constexpr int VPL = HAD / 32, NW = THR / 32;
-  constexpr int MAXB = R4D_ARN_MAXVALS / VPL;
   extern __shared__ float lds[];
   // One staging slice per owned row on the compressed wire (the exact wire needs one, since the
   // norm reads rows from memory). The compressed wire must reduce first; staging all rows makes
@@ -364,10 +363,8 @@ __global__ __launch_bounds__(THR) void r4d_ar_ln_had_quant_i8_kernel(
     const __hip_bfloat16* p = P + (size_t)row * K;
     __hip_bfloat16* res = RES ? RES + (size_t)row * K : nullptr;
     (void)x; (void)p;
-    float u[WOUT ? MAXB : 1][VPL];
     float ss = 0.f, m = 0.f;
-    int nbk = 0;
-    for (int blk = wave; blk < nblk; blk += NW, nbk++) {
+    for (int blk = wave; blk < nblk; blk += NW) {
       const int base = blk * HAD + lane * VPL;
       float v[VPL];
 #pragma unroll
@@ -390,7 +387,6 @@ __global__ __launch_bounds__(THR) void r4d_ar_ln_had_quant_i8_kernel(
         }
         ss += t * t;
         v[j] = t * (__bfloat162float(Wg[base + j]) + wadd);
-        if (WOUT) u[nbk][j] = v[j];
       }
       r4d_fwht_wave<HAD>(v, lane);
 #pragma unroll
@@ -412,12 +408,15 @@ __global__ __launch_bounds__(THR) void r4d_ar_ln_had_quant_i8_kernel(
     if (tid == 0) S[row] = m * inv_rms * rnorm / 127.f;
 
     if (WOUT) {
-      nbk = 0;
-      for (int blk = wave; blk < nblk; blk += NW, nbk++) {
+      // rl already holds this row's post-FWHT values (written above, ordered by the
+      // __syncthreads after the red[] reduction), so re-reading it here is bit-identical to
+      // keeping a per-block register copy and avoids a runtime-indexed u[MAXB][VPL] array,
+      // which the compiler placed in local memory (304/272 B private segment, WOUT only).
+      for (int blk = wave; blk < nblk; blk += NW) {
         const int base = blk * HAD + lane * VPL;
 #pragma unroll
         for (int j = 0; j < VPL; j++)
-          OUTB[(size_t)row * K + base + j] = __float2bfloat16(u[nbk][j] * inv_rms);
+          OUTB[(size_t)row * K + base + j] = __float2bfloat16(rl[base + j] * inv_rms);
       }
     }
 

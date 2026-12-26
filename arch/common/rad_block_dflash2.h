@@ -300,7 +300,12 @@ struct Dflash2 {
     rad_op op_cfc = 0, op_cnorm = 0, op_cnorm_q = 0, op_crope = 0, op_cstore = 0, op_cstore_full = 0;
     rad_op op_cgath = 0;   /* the split fc's all-gather */
     rad_op op_ck[MAX_LAYERS] = {}, op_cv[MAX_LAYERS] = {}, op_cknorm[MAX_LAYERS] = {};
-    /* Plain rotated int8 (i8a8h, group 128) projections in one K-parallel launch at M <= 16. */
+    /* Plain rotated int8 (i8a8h, group 128) projections in one K-parallel launch. The
+     * gemm_nt_q_multi kernel itself caps M at 64 (r4d_gemm_i8a8.hip), so a pass with T > 64
+     * issues the multi op in kMultiMaxM-row brow_slice chunks instead of falling back to
+     * separate per-projection GEMMs: each chunk is one launch per slice set, still 2 fewer
+     * launches per layer than the unfused path, and every chunk stays inside the declared
+     * RAD_RANGE("M", 1, min(rows, kMultiMaxM)) band and the buffer extents. */
     rad_op op_ckv_multi[MAX_LAYERS] = {};
     static constexpr int64_t kMultiMaxM = 64;
     /* The k norm, the k rotary and the cache store as one launch a layer (qkv_norm_rope_kv_store
@@ -1324,14 +1329,23 @@ inline void Dflash2::context(RadCtx* c, const RadBatch* batch) const {
 
     for (int64_t l = 0; l < g.n_layer; ++l) {
         const int i = (int)l;
-        if (op_ckv_multi[i] && T <= kMultiMaxM) {
-            RAD_ISSUE_N(c, op_ckv_multi[i], T,
-                        brows(w.cq, T), brows(w.cs, T),
-                        RAD_NONE, RAD_NONE, RAD_NONE, RAD_NONE,
-                        RAD_W(w_k[i].w), RAD_W(w_k[i].s),
-                        RAD_W(w_v[i].w), RAD_W(w_v[i].s),
-                        RAD_NONE, RAD_NONE, RAD_NONE, RAD_NONE, RAD_NONE, RAD_NONE,
-                        brows(w.ck, T), brows(w.cv, T), RAD_NONE, RAD_NONE, RAD_NONE);
+        if (op_ckv_multi[i]) {
+            /* Chunked at kMultiMaxM rows: T > 64 keeps the fused K+V path. Scale pitch is
+             * n_embd / qgr (multi_ok requires n_embd % qgr == 0); ck/cv pitch is kvd. */
+            const int64_t kvd = kv_dim();
+            const int64_t qgr = cfg.act_i8 ? cfg.act_g8 : (int64_t)RAD_SCALE_GROUP;
+            for (int64_t off = 0; off < T; off += kMultiMaxM) {
+                const int64_t n = std::min(kMultiMaxM, T - off);
+                RAD_ISSUE_N(c, op_ckv_multi[i], n,
+                            brow_slice(w.cq, off, n, g.n_embd),
+                            brow_slice(w.cs, off, n, g.n_embd / qgr),
+                            RAD_NONE, RAD_NONE, RAD_NONE, RAD_NONE,
+                            RAD_W(w_k[i].w), RAD_W(w_k[i].s),
+                            RAD_W(w_v[i].w), RAD_W(w_v[i].s),
+                            RAD_NONE, RAD_NONE, RAD_NONE, RAD_NONE, RAD_NONE, RAD_NONE,
+                            brow_slice(w.ck, off, n, kvd),
+                            brow_slice(w.cv, off, n, kvd), RAD_NONE, RAD_NONE, RAD_NONE);
+            }
         } else {
             RAD_ISSUE_N(c, op_ck[i], T, brows(w.cq, T), brows(w.cs, T),
                         RAD_W(w_k[i].w), RAD_W(w_k[i].s), brows(w.ck, T), RAD_NONE, w_k[i].bref());
@@ -1430,15 +1444,25 @@ inline void Dflash2::step(RadCtx* c, const RadBatch* batch) const {
                         wrow_slice(w_acb[i], 0, 1, cfg.taps * g.n_embd), brows(conv_out, T));
             RAD_ISSUE_N(c, op_qh2, T, brows(conv_out, T), brows(w.h2q, T), brows(w.h2s, T));
         }
-        if (op_qkv_multi[i] && T <= kMultiMaxM) {
-            RAD_ISSUE_N(c, op_qkv_multi[i], T,
-                        brows(w.h2q, T), brows(w.h2s, T),
-                        RAD_NONE, RAD_NONE, RAD_NONE, RAD_NONE,
-                        RAD_W(w_q[i].w), RAD_W(w_q[i].s),
-                        RAD_W(w_k[i].w), RAD_W(w_k[i].s),
-                        RAD_W(w_v[i].w), RAD_W(w_v[i].s),
-                        RAD_NONE, RAD_NONE, RAD_NONE, RAD_NONE,
-                        brows(w.q, T), brows(w.k, T), brows(w.v, T), RAD_NONE, RAD_NONE);
+        if (op_qkv_multi[i]) {
+            /* Chunked at kMultiMaxM rows: T > 64 (c >= 17 at block 4) keeps the fused
+             * Q+K+V path. Scale pitch is n_embd / qgr; q pitch is qd, k/v pitch is kvd. */
+            const int64_t qd = q_dim(), kvd = kv_dim();
+            const int64_t qgr = cfg.act_i8 ? cfg.act_g8 : (int64_t)RAD_SCALE_GROUP;
+            for (int64_t off = 0; off < T; off += kMultiMaxM) {
+                const int64_t n = std::min(kMultiMaxM, T - off);
+                RAD_ISSUE_N(c, op_qkv_multi[i], n,
+                            brow_slice(w.h2q, off, n, g.n_embd),
+                            brow_slice(w.h2s, off, n, g.n_embd / qgr),
+                            RAD_NONE, RAD_NONE, RAD_NONE, RAD_NONE,
+                            RAD_W(w_q[i].w), RAD_W(w_q[i].s),
+                            RAD_W(w_k[i].w), RAD_W(w_k[i].s),
+                            RAD_W(w_v[i].w), RAD_W(w_v[i].s),
+                            RAD_NONE, RAD_NONE, RAD_NONE, RAD_NONE,
+                            brow_slice(w.q, off, n, qd),
+                            brow_slice(w.k, off, n, kvd),
+                            brow_slice(w.v, off, n, kvd), RAD_NONE, RAD_NONE);
+            }
         } else {
             RAD_ISSUE_N(c, op_qp[i], T, brows(w.h2q, T), brows(w.h2s, T),
                         RAD_W(w_q[i].w), RAD_W(w_q[i].s), brows(w.q, T), RAD_NONE, w_q[i].bref());

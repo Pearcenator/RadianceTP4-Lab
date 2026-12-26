@@ -268,6 +268,7 @@ __device__ __forceinline__ void qsa_work_pool_tail_body(QSA_FRONT_PARAMS) {
             }
             __syncthreads();
             if (s_last) {
+                r4d_chain_flush_scalar();  // post-acquire K$ invalidate after done_ctr ACQ_REL before cu/sidx/pos scalar reads
                 if (c == 0)
                     __hip_atomic_store(done_ctr, 0u, __ATOMIC_RELEASE, __HIP_MEMORY_SCOPE_AGENT);
                 for (int s = 0; s < seqs && s < kMaxSeq; ++s) {
@@ -298,6 +299,7 @@ template <int GPW, bool IMROPE, bool FP8, bool NORM, bool FULL_TAIL, class CH>
 __global__ __launch_bounds__(kThreads)
 void qsa_work_pool_tail_kernel(QSA_FRONT_PARAMS) {
     if (CH::on) r4d_chain_wait();
+    if (CH::on) r4d_chain_flush_scalar();  // post-acquire K$ invalidate before scalar arg re-reads
     qsa_work_pool_tail_body<GPW, IMROPE, FP8, NORM, FULL_TAIL>(
         k, pos, cu, state, sidx, bt, wv, wg, ape, gain, rope, page, bpos, nc, cache, key_gain,
         done_ctr, T, n, ratio, ring, seqs, slots, W, rd, eps, theta, sec_h, sec_w, k_ld, s_slot,

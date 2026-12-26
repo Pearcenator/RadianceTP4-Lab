@@ -22,4 +22,6 @@
  * (sixteen rows a tile behind eight stager waves). */
 #define G8_USEL_GEOMS(X) X(0, 8, 0) X(1, 24, 8)
 
+// TILE 16 (as h256/gqa6): head_dim 256 prefill LDS 54016 -> 20736 B, MT = 1.
+#define G8_P_TILE 16
 #include "r4d_attn_paged_gqa8.hip"

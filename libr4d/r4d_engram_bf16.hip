@@ -297,7 +297,7 @@ __device__ __forceinline__ void engram_norm_body(
     if (job >= (uint64_t)M * heads) return;
     const uint64_t m = job / heads, hd = job % heads;
     const uint16_t* __restrict__ er = e + m * ep + hd * n;
-    constexpr uint32_t kNormReg = 16;
+    constexpr uint32_t kNormReg = 32;  // covers n <= 1024/wave in registers (was 16 / 512)
     float ev[kNormReg];
     float sq = 0.0f;
     uint32_t k = 0;
@@ -365,6 +365,14 @@ __device__ __forceinline__ void engram_gate_body(
     const uint16_t* __restrict__ vr = val + row * vp;
     uint16_t* __restrict__ hr = h + row * hp;
 
+    // Register cache for n <= kEgThreads (one element per thread): the first pass's val/key/h
+    // values are reused by the dot pass and the scalar update instead of re-reading the
+    // host-PCIe buffers twice more. bf16->f32 is exact, so cached floats are bit-identical.
+    // The vec (8/thread) update path is unaffected (cache1 false there).
+    const bool cache1 = (n <= kEgThreads && !vec && HC >= 8);  // HC=8 only: cache cost repaid there
+    float cv = 0.0f, ckv[HC], chv[HC];
+#pragma unroll
+    for (int c = 0; c < HC; ++c) { ckv[c] = 0.0f; chv[c] = 0.0f; }
     // The squares: val, then key and h of each stream.
     float s1[K1];
 #pragma unroll
@@ -372,10 +380,12 @@ __device__ __forceinline__ void engram_gate_body(
     for (uint32_t i = t; i < n; i += kEgThreads) {
         const float v = bf16_to_f32(vr[i]);
         s1[0] += v * v;
+        if (cache1) cv = v;
 #pragma unroll
         for (int c = 0; c < HC; ++c) {
             const float kv = bf16_to_f32(kr[(uint32_t)c * n + i]);
             const float hv = bf16_to_f32(hr[(uint32_t)c * n + i]);
+            if (cache1) { ckv[c] = kv; chv[c] = hv; }
             s1[1 + 2 * c] += kv * kv;
             s1[2 + 2 * c] += hv * hv;
         }
@@ -397,8 +407,8 @@ __device__ __forceinline__ void engram_gate_body(
 #pragma unroll
         for (int c = 0; c < HC; ++c) {
             const uint32_t j = (uint32_t)c * n + i;
-            const float kn = eg_w(wk, j) * bf16_to_f32(kr[j]) * ik[c];
-            const float qn = eg_w(wq, j) * bf16_to_f32(hr[j]) * iq[c];
+            const float kn = eg_w(wk, j) * (cache1 ? ckv[c] : bf16_to_f32(kr[j])) * ik[c];
+            const float qn = eg_w(wq, j) * (cache1 ? chv[c] : bf16_to_f32(hr[j])) * iq[c];
             dot[c] += kn * qn;
         }
     }
@@ -441,13 +451,13 @@ __device__ __forceinline__ void engram_gate_body(
         }
     }
     for (uint32_t i = n8 + t; i < n; i += kEgThreads) {
-        const float mn = eg_w(wv, i) * bf16_to_f32(vr[i]) * inv_val;
+        const float mn = eg_w(wv, i) * (cache1 ? cv : bf16_to_f32(vr[i])) * inv_val;
 #pragma unroll
         for (int c = 0; c < HC; ++c) {
             const uint32_t j = (uint32_t)c * n + i;
             const float upd = bf16_to_f32(f32_to_bf16(
                 __fadd_rn(__fmul_rn(gate[c], mn), __fmul_rn(eg_w(wb, j), mn))));
-            hr[j] = f32_to_bf16(__fadd_rn(bf16_to_f32(hr[j]), upd));
+            hr[j] = f32_to_bf16(__fadd_rn(cache1 ? chv[c] : bf16_to_f32(hr[j]), upd));
         }
     }
 }

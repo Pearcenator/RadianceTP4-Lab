@@ -157,7 +157,8 @@ __device__ inline void sam_attn_body(
     const int* __restrict__ cu, const uint16_t* __restrict__ rh,
     const uint16_t* __restrict__ rw, int rh_rows, int rw_rows,
     int q_ld, int k_ld, int v_ld, int o_ld, int nhead, int gh, int gw, int th, int tw,
-    int seq, int head, int ty, int tx, int row_lo, int row_hi, float scale) {
+    int seq, int head, int ty, int tx, int row_lo, int row_hi, float scale,
+    float* wr_sh) {  // [jw][thread], only when tw > 16 && tw <= 64
     // The caller supplies the (segment, tile, head) block coordinates: the windowed kernel reads
     // them from blockIdx.x's window-tile layout, the global one from its query-tile layout.
     const int s0 = cu[seq];
@@ -195,15 +196,17 @@ __device__ inline void sam_attn_body(
          * count as the q.k dots rather than gh times it; the array is spilled to local memory
          * when the compiler runs out of registers, which is still far cheaper than the dot. */
         float wr[16];
-        float wr_all[64];
         const bool wr_hoist = tw <= 16;
         const bool wr_wide  = !wr_hoist && tw <= 64;
-        if (wr_hoist)
+        if (wr_hoist) {
+#pragma unroll
             for (int jw = 0; jw < tw; ++jw)
                 wr[jw] = tab_dot<HD>(rw, rw_rows, 2 * tw - 1, lw - jw + tw - 1, qf);
-        else if (wr_wide)
+        } else if (wr_wide) {
             for (int jw = 0; jw < tw; ++jw)
-                wr_all[jw] = tab_dot<HD>(rw, rw_rows, 2 * tw - 1, lw - jw + tw - 1, qf);
+                wr_sh[jw * kThreads + (int)threadIdx.x] =
+                    tab_dot<HD>(rw, rw_rows, 2 * tw - 1, lw - jw + tw - 1, qf);
+        }
 
         for (int jh = 0; jh < th; ++jh) {
             const float hr = tab_dot<HD>(rh, rh_rows, 2 * th - 1, lh - jh + th - 1, qf);
@@ -212,7 +215,7 @@ __device__ inline void sam_attn_body(
             const bool hreal = kh < gh;
             for (int jw = 0; jw < tw; ++jw) {
                 float s = hr + (wr_hoist ? wr[jw]
-                                         : (wr_wide ? wr_all[jw]
+                                         : (wr_wide ? wr_sh[jw * kThreads + (int)threadIdx.x]
                                                     : tab_dot<HD>(rw, rw_rows, 2 * tw - 1,
                                                                   lw - jw + tw - 1, qf)));
 
@@ -264,12 +267,19 @@ __global__ __launch_bounds__(kThreads) void sam_attn_kernel(
     const int tx   = b % ntw;   b /= ntw;
     const int ty   = b % nth;   b /= nth;
     const int seq  = b;
+    /* Wide-tile w rel-pos dots in LDS, transposed [jw][thread]: a runtime-indexed
+     * register array would spill to private memory, and a [thread][jw] layout
+     * would hit one bank from all 128 threads at once. Each thread owns only
+     * its own column, so no barrier is needed. 64 * 128 * 4 = 32768 B. */
+    __shared__ float wr_sh[64 * kThreads];
     if (vec_rows)
         sam_attn_body<HD, true>(gq, gk, gv, go, cu, rh, rw, rh_rows, rw_rows, q_ld, k_ld, v_ld,
-                                o_ld, nhead, gh, gw, th, tw, seq, head, ty, tx, 0, th * tw, scale);
+                                o_ld, nhead, gh, gw, th, tw, seq, head, ty, tx, 0, th * tw, scale,
+                                wr_sh);
     else
         sam_attn_body<HD, false>(gq, gk, gv, go, cu, rh, rw, rh_rows, rw_rows, q_ld, k_ld, v_ld,
-                                 o_ld, nhead, gh, gw, th, tw, seq, head, ty, tx, 0, th * tw, scale);
+                                 o_ld, nhead, gh, gw, th, tw, seq, head, ty, tx, 0, th * tw, scale,
+                                 wr_sh);
 }
 
 /* The global path (window 0) is one tile over the whole segment, so the kernel above would launch
@@ -292,12 +302,13 @@ __global__ __launch_bounds__(kThreads) void sam_attn_qtile_kernel(
     const int keys = gh * gw;
     const int lo   = qblk * qrows;
     const int hi   = keys < lo + qrows ? keys : lo + qrows;
+    __shared__ float wr_sh[64 * kThreads];
     if (vec_rows)
         sam_attn_body<HD, true>(gq, gk, gv, go, cu, rh, rw, rh_rows, rw_rows, q_ld, k_ld, v_ld,
-                                o_ld, nhead, gh, gw, gh, gw, seq, head, 0, 0, lo, hi, scale);
+                                o_ld, nhead, gh, gw, gh, gw, seq, head, 0, 0, lo, hi, scale, wr_sh);
     else
         sam_attn_body<HD, false>(gq, gk, gv, go, cu, rh, rw, rh_rows, rw_rows, q_ld, k_ld, v_ld,
-                                 o_ld, nhead, gh, gw, gh, gw, seq, head, 0, 0, lo, hi, scale);
+                                 o_ld, nhead, gh, gw, gh, gw, seq, head, 0, 0, lo, hi, scale, wr_sh);
 }
 
 int launch_sam_attn(const uint16_t* q, const uint16_t* k, const uint16_t* v, uint16_t* o,

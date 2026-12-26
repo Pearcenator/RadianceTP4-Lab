@@ -15,6 +15,7 @@
 #include "place/mover.h"
 #include "place/stager.h"
 #include "place/planner.h"
+#include "runtime/wtab.h"
 #include "runtime/xprefetch.h"
 
 #include <dirent.h>
@@ -6990,6 +6991,59 @@ TEST(mixed_four_width_pins_hot_classes_and_pools_two_spilled_in_byte_arena) {
     HeatEngine h;
     CHECK_OK(h.init(plan, HeatParams{}));
     REQUIRE(h.enabled());
+}
+
+/* dma_batch word-ownership invariant (hy41 wedge fix): on every refusal / RAD_E_FULL path,
+ * dma_batch completes armed-but-unhanded words itself and reports *words == took, so
+ * rad_event_dma never leaves an unowned completion word at 1 for dma_wait_on_stream() /
+ * retire() to hang on. The accounting helper is pure; the GPU path is exercised by the
+ * mover's card tests. */
+TEST(dma_unhanded_count_never_leaks_armed_words) {
+    CHECK_EQ(Mover::dma_unhanded_count(0, 0), 0);
+    CHECK_EQ(Mover::dma_unhanded_count(4, 4), 0);   /* all handed: nothing to complete */
+    CHECK_EQ(Mover::dma_unhanded_count(4, 0), 4);   /* refusal before any list: all armed */
+    CHECK_EQ(Mover::dma_unhanded_count(8, 3), 5);   /* RAD_E_FULL after 3 lists */
+    CHECK_EQ(Mover::dma_unhanded_count(2, 5), 0);   /* took > armed is impossible; clamp */
+    CHECK_EQ(Mover::dma_unhanded_count(-1, 0), 0);
+    /* Partial-arm failure: rad_event_dma fails at i with only `armed` words armed (k may be
+     * larger); completion must cover exactly [0, armed), never [0, k) -- completing an
+     * unarmed event returns RAD_E_STATE and would fatal() a recoverable refusal. */
+    CHECK_EQ(Mover::dma_unhanded_count(0, 0), 0);   /* failed on first arm: nothing armed */
+    CHECK_EQ(Mover::dma_unhanded_count(1, 0), 1);   /* failed at i=1: only event 0 armed */
+    CHECK_EQ(Mover::dma_unhanded_count(2, 0), 2);   /* failed at i=2 of k=8: events 0..1 only */
+    CHECK_EQ(Mover::dma_unhanded_count(3, 1), 2);   /* partial arm + one list handed */
+}
+
+/* dma_batch chaining (>40 swaps/step): a second batch whose predecessor's patch dispatch has
+ * not run yet gets RAD_E_STATE from rad_ride, and chains behind its own arming patch via
+ * rad_xp_after instead of falling back to compute-stream copies. Only that refusal chains;
+ * other errors fall back unarmed. Segment coalescing is deliberately absent: a rad_xp_list
+ * writes a single `done` word, so merging moves would leave their other events uncompleted. */
+TEST(dma_chain_only_on_busy_ride) {
+    CHECK(Mover::dma_chain_after_ride(RAD_E_STATE));
+    CHECK(!Mover::dma_chain_after_ride(RAD_OK));
+    CHECK(!Mover::dma_chain_after_ride(RAD_E_DEVICE));
+    CHECK(!Mover::dma_chain_after_ride(RAD_E_FULL));
+    CHECK(!Mover::dma_chain_after_ride(RAD_E_INVAL));
+}
+
+/* The patch-width ABI ceiling: 40 writes fit the 768-byte argument slot and one 64-thread
+ * workgroup; 128 would not (2056 bytes). Batches past 40 split and chain (above), never widen. */
+TEST(wtab_patch_width_is_the_abi_ceiling) {
+    CHECK_EQ(rad::kWtabPatch, 40);
+    CHECK(sizeof(rad::WtabPatch) <= 768);
+    CHECK_EQ(sizeof(rad::WtabPatch), 8 + 16 * rad::kWtabPatch);
+}
+
+/* Lead gate: a signalled ring slot re-records without a host wait; a pending slot defers its
+ * record for one dispatch (never re-record over a pending record) and waits on the next. */
+TEST(lead_gate_defers_once_then_waits) {
+    using LG = Mover::LeadGate;
+    CHECK_EQ(Mover::lead_gate_action(false, 0, false), LG::kRecord);  /* ring filling */
+    CHECK_EQ(Mover::lead_gate_action(true, 1, false), LG::kRecord);   /* signalled: no sync */
+    CHECK_EQ(Mover::lead_gate_action(true, 1, true), LG::kRecord);    /* signalled after defer */
+    CHECK_EQ(Mover::lead_gate_action(true, 0, false), LG::kDefer);    /* pending: one slack */
+    CHECK_EQ(Mover::lead_gate_action(true, 0, true), LG::kSyncThenRecord);
 }
 
 RAD_TEST_MAIN()

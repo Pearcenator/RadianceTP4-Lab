@@ -10,6 +10,7 @@
 #include "r4d_chain.h"
 #include "r4d_ihc.h"
 #include "r4d_ar_wres_i8g.h"
+#include "r4d_ar_wide.h"  /* R4D_AR_WIDE_MAX_BLOCKS: the junction grid cap */
 
 #define RAD_AR_PFX      r4d
 #define RAD_AR_UPFX     R4D
@@ -36,10 +37,11 @@ extern "C" int r4d_rad_ar_rmsnorm_ihc_junction_4rank(const RadArgs* a, RadStream
     if (j.M * (long long)j.r.n > in->max_numel) return RAD_E_SHAPE;
     R4dArCfg cfgv;
     r4d_cfg_ar(a, &cfgv);
-    int nb = cfgv.nblocks > 0 ? cfgv.nblocks : (int)j.M;
-    if (nb > (int)j.M) nb = (int)j.M;
-    if (nb > 256) nb = 256;
-    if (nb > in->max_blocks) nb = in->max_blocks;
+    /* Pinned: nb is a pure function of M (the launcher re-derives the same value and applies
+     * arij_off_cliff). Per-rank tuned cfgv.nblocks / in->max_blocks must never enter the grid:
+     * r4d_ar_seq_take advances only blocks that actually run, so a rank launching a different
+     * nb leaves blocks waiting on counters that will never advance (Dec-25 Hy4.1f desync). */
+    int nb = (int)j.M < R4D_AR_WIDE_MAX_BLOCKS ? (int)j.M : R4D_AR_WIDE_MAX_BLOCKS;
     if (nb < 1) nb = 1;
     const int chain = r4d_geti_or(a, "chain", 0) != 0 && j.M <= 64 ? 1 : 0;
     const long gate = link_gate(a), early = in->host ? 0L : gate;

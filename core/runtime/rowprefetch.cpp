@@ -92,6 +92,52 @@ bool row_pages_resident(const RowPrefetch& rp, const RadTensor& ids, int64_t m, 
     return true;
 }
 
+bool row_residency_warm(const RowPrefetch& rp, const RadTensor& ids, int64_t m, const RadTensor* t) {
+    if (rp.n <= 0 || m <= 0 || !ids.data) return false;
+    /* Keyed 8-slot direct-mapped cache: a verdict for one table must never
+     * suppress hints for a different (cold) table. Key mixes every table
+     * base + row_bytes, plus rows/voff. */
+    struct Gate { uint64_t key = 0; bool valid = false, warm = false; int since_check = 0; };
+    uint64_t key = (uint64_t)(uint32_t)rp.rows * 0x9e3779b97f4a7c15ULL ^
+                   (uint64_t)(uint32_t)rp.voff;
+    for (int k = 0; k < rp.n; ++k) {
+        key ^= (uint64_t)(uintptr_t)t[rp.opd[k]].data + 0x9e3779b97f4a7c15ULL + (key << 6) + (key >> 2);
+        key ^= (uint64_t)(uint32_t)rp.row_bytes[k] * 0x100000001b3ULL;
+    }
+    thread_local Gate gates[8];
+    Gate& gate = gates[key & 7u];
+    if (gate.valid && gate.key == key) {
+        if (gate.warm && ++gate.since_check < kRowAheadGateRecheck) return true;
+        gate.since_check = 0;
+    } else {
+        gate.key = key; gate.valid = true; gate.warm = false; gate.since_check = 0;
+    }
+    const int64_t pg = row_prefetch_page();
+    const uintptr_t mask = ~(uintptr_t)(pg - 1);
+    const int64_t S = m < kRowAheadGateSample ? m : kRowAheadGateSample;
+    int64_t checked = 0, resident = 0;
+    for (int64_t j = 0; j < S; ++j) {
+        int64_t id;
+        if (!row_id_at(ids, (2 * j + 1) * m / (2 * S), &id)) return false;
+        id -= rp.voff;
+        if (id < 0 || id >= rp.rows) continue;
+        for (int k = 0; k < rp.n; ++k) {
+            const uint8_t* base = (const uint8_t*)t[rp.opd[k]].data;
+            if (!base || rp.row_bytes[k] <= 0) continue;
+            const uintptr_t a = (uintptr_t)(base + id * rp.row_bytes[k]);
+            for (const uintptr_t p : { a & mask, (a + (uintptr_t)rp.row_bytes[k] - 1) & mask }) {
+                unsigned char v = 0;
+                if (::mincore((void*)p, (size_t)pg, &v) != 0) return false;
+                ++checked;
+                resident += (v & 1) != 0;
+            }
+        }
+    }
+    if (checked == 0) { gate.warm = false; return false; }
+    gate.warm = (double)resident / (double)checked >= kRowAheadGateWarmFrac;
+    return gate.warm;
+}
+
 RowPrefetchWorker::~RowPrefetchWorker() {
     if (!th_.joinable()) return;
     stop_.store(true, std::memory_order_relaxed);

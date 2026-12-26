@@ -54,6 +54,14 @@ struct SchedReq {
                                   * the wait for admission (GUIDE); this excludes it. */
     int64_t  preempted_us = 0;   /* when this state became Preempted; 0 otherwise. Bounds the
                                   * whole-recompute admission wait (--preempt-wait-ms). */
+    /* Hysteresis for mid-prefill preemptions: consecutive preemptions while the prompt was still
+     * unprefilled, and the free FULL-group room (Scheduler::free_room_blocks) at the last one.
+     * A stalled request is not re-admitted beside other runners until the room strictly
+     * improves over that, so a pool that merely re-fits its first chunk cannot throw it back
+     * to zero on the next step. Cleared by a preemption at or past the prompt's end, by
+     * admission on an idle engine, or by overdue forcing. */
+    int32_t  preempt_stall = 0;
+    int64_t  preempt_room_blocks = 0;
 
     /* The drafter's proposal for the next step, and the conv-window read cursor a rejection
      * moves rather than rolls back (§10). */
@@ -1247,6 +1255,15 @@ private:
     bool    step_open_ = false;
     /* The step just committed: its sequences' committed length and liveness, in plan order. */
     std::vector<CommittedSeq> committed_;
+    /* Flat open-addressing index seq -> index into committed_, sized at init (power of two,
+     * >= 2 * max_seqs) and cleared by resetting the slots committed_push used this commit, so
+     * commit() allocates nothing on the step path. First entry wins on a duplicate seq, as the
+     * old linear scan did; a full table falls back to that scan in committed_seq(). */
+    std::vector<uint64_t> committed_ix_keys_;
+    std::vector<int32_t>  committed_ix_vals_;   /* -1: empty */
+    std::vector<size_t>   committed_ix_used_;   /* slots to reset on the next commit */
+    void committed_push(CommittedSeq c);
+    void committed_ix_reset();
     /* The single-sequence decode floor (rad::DecodeFloor), fed by step_finished. */
     DecodeFloor decode_floor_;
 
@@ -1347,6 +1364,9 @@ private:
      * false means no eviction can make the room, so the gate would refuse whatever it reclaims. */
     bool fresh_prefill_could_fit(const SchedReq& s) const;
     bool preempt_wait_overdue(const SchedReq& s) const;
+    /* Free blocks summed over the FULL paged groups (the room preempted_can_prefill counts
+     * against, cache-only blocks excluded): the hysteresis baseline for a mid-prefill stall. */
+    int64_t free_room_blocks() const;
     /* Give blocks back from the prefix cache until the pool has headroom again, sparing
      * `spare`'s first `spare_tokens` when provided (post-publish reserve trim). */
     void trim_prefix_cache(const Request* spare = nullptr, int64_t spare_tokens = 0);

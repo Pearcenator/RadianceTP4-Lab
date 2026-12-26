@@ -225,6 +225,13 @@ struct ArInst {
 
 /* A parameter that may be declared as a range: init gets one band's frozen geometry, and buffers
  * are sized for the band's upper bound. */
+bool param_present(const RadParam* p, int n_p, const char* k) {
+    if (!p || !k) return false;
+    for (int i = 0; i < n_p; ++i)
+        if (std::strcmp(p[i].key, k) == 0) return true;
+    return false;
+}
+
 long long pgeti_hi(const RadParam* p, int n_p, const char* k, long long dflt) {
     if (!p || !k) return dflt;
     for (int i = 0; i < n_p; ++i) {
@@ -802,13 +809,19 @@ struct CacheKey {
     long long numel;
     int       host;
     int       whole;
+    /* Instance-kind discriminator: 0 = generic wide one-shot, 1 = ar_rmsnorm_ihc_junction_4rank.
+     * The junction takes its sequence once per launch on the shared 64*E wide instance and
+     * handshakes on flag 2*s; a DFly/windowed-wide op with the same {M_hi*n} bound must never
+     * share its seq_ctrs/flags/scratch, or per-block counters can diverge across ranks (the
+     * Dec-25 Hy4.1f hang). Default 0 keeps every existing construction generic. */
+    int       kind = 0;
     bool operator==(const CacheKey& o) const {
 #if RAD_AR_EXTENDED
         return group == o.group && rank == o.rank && world == o.world && dtype == o.dtype &&
-               numel == o.numel && host == o.host && whole == o.whole;
+               numel == o.numel && host == o.host && whole == o.whole && kind == o.kind;
 #else
         return rank == o.rank && world == o.world && dtype == o.dtype && numel == o.numel &&
-               host == o.host && whole == o.whole;
+               host == o.host && whole == o.whole && kind == o.kind;
 #endif
     }
 };
@@ -878,7 +891,7 @@ int acquire_at_least(const CacheKey& k, ArInst** out, int row_window = 0, int mo
         for (CacheSlot& s : g_cache)
             if (s.key.group == k.group && s.key.rank == k.rank && s.key.world == k.world &&
                 s.key.dtype == k.dtype && s.key.host == k.host && s.key.whole == k.whole &&
-                s.key.numel >= k.numel && s.in) {
+                s.key.kind == k.kind && s.key.numel >= k.numel && s.in) {
                 ++s.refs;
                 *out = s.in;
                 return RAD_OK;
@@ -988,7 +1001,7 @@ extern "C" int RAD_AR_FN(rad_ar_win_host_init)(const RadParam* p, int n_p, int r
 /* The fused all-reduce + norm declares `M` (range) and `n` instead of `numel`; the bound is
  * M * n, over the same world and buffers. */
 static int ar_mn_acquire(const RadParam* p, int n_p, int rank, int world, int host, int row_window,
-                         void** out) {
+                         void** out, int kind = 0) {
     const long long M = pgeti_hi(p, n_p, "M", 0);
     const long long K = pgeti_hi(p, n_p, "n", 0);
     if (M <= 0 || K <= 0) return RAD_E_INVAL;
@@ -997,10 +1010,10 @@ static int ar_mn_acquire(const RadParam* p, int n_p, int rank, int world, int ho
     const ArSlotGates g = ar_gates(p, n_p, row_window);
 #if RAD_AR_EXTENDED
     const long long group = pgeti_hi(p, n_p, "tp_group", 0);
-    int rc = acquire(CacheKey{ group, rank, world, 0 /* bf16 */, M * K, host, g.whole }, &in,
+    int rc = acquire(CacheKey{ group, rank, world, 0 /* bf16 */, M * K, host, g.whole, kind }, &in,
                      g.row_window, g.model_window);
 #else
-    int rc = acquire(CacheKey{ rank, world, 0 /* bf16 */, M * K, host, g.whole }, &in,
+    int rc = acquire(CacheKey{ rank, world, 0 /* bf16 */, M * K, host, g.whole, kind }, &in,
                      g.row_window, g.model_window);
 #endif
     if (rc != RAD_OK) return rc;
@@ -1053,7 +1066,12 @@ static int ar_hc_wide_init(const RadParam* p, int n_p, int rank, int world, int 
     if (world != 4 && world != 6) return RAD_E_SHAPE;   /* the peer bundles: four, and six (TP6) */
     if (pgeti_hi(p, n_p, "wire", 0) != 0) return RAD_E_UNSUPPORTED;
 
-    return ar_mn_acquire(p, n_p, rank, world, host, row_window, out);
+    /* Junction discriminator: ar_rmsnorm_ihc_junction_4rank is the only hc_wide_init caller whose
+     * declare carries both `ihc_eps` and `tail` (its schema, kRadSp_ar_ihc_junc); no DFly or
+     * windowed-wide op declares either. Give it its own instance kind so it can never share
+     * seq_ctrs/flags/scratch with a same-bound wide op. */
+    const int kind = (param_present(p, n_p, "ihc_eps") && param_present(p, n_p, "tail")) ? 1 : 0;
+    return ar_mn_acquire(p, n_p, rank, world, host, row_window, out, kind);
 }
 
 #if RAD_AR_EXTENDED
@@ -2798,6 +2816,87 @@ extern "C" int RAD_AR_FN(rad_ar_rmsnorm)(const RadArgs* a, RadStream s) {
 #endif
 }
 
+#if RAD_AR_EXTENDED
+/* ar_rmsnorm at four ranks (r4d_fused_quant.hip's ar_rmsnorm_bf16_wide_kernel): the same
+ * operands and rounding as the two-rank form, on the wide one-shot transport -- the TP4 MTP
+ * head's form. Exact wire only, bf16 only, x unpitched; the instance is the four-rank wide
+ * family's (ar_hc_wide_win_init), windowed like ar_rmsnorm_had_quant_i8g_4rank. */
+extern "C" int RAD_AR_FN(ar_rmsnorm_4rank)(
+    long peer_scratch0, long peer_scratch1, long peer_scratch2,
+    long peer_flags0, long peer_flags1, long peer_flags2,
+    long my_scratch, long my_flags, long seq_ctrs, long slot_stride16,
+    long x, long res, long w, long y,
+    int M, int n, float eps, float wadd, int w_f32, int r_ld, int y_ld,
+    int rank, long stream, int nblocks, int drain, int acq, int pub,
+    long gate, long gate_ctr, int chain);
+
+extern "C" int RAD_AR_FN(rad_ar_rmsnorm_4rank)(const RadArgs* a, RadStream s) {
+    traffic_uncounted_rank();
+    const ArInst* in = (const ArInst*)(a ? a->instance : nullptr);
+    if (!in) return RAD_E_STATE;
+    if (in->world != 4) return RAD_E_SHAPE;
+    if (in->dtype != 0) return RAD_E_DTYPE;
+
+    const RadTensor* x  = RAD_AR_FN(opt)(a, AN_X);
+    const RadTensor* rs = RAD_AR_FN(opt)(a, AN_RESID);
+    const RadTensor* w  = RAD_AR_FN(opt)(a, AN_W);
+    const RadTensor* y  = RAD_AR_FN(opt)(a, AN_Y);
+    if (!x || !w || !y) return RAD_E_INVAL;
+    if (!RAD_AR_FN(contig)(w)) return RAD_E_STRIDE;
+    if (x->rank != 2 || y->rank != 2) return RAD_E_SHAPE;
+    const long long M = x->shape[0], K = x->shape[1];
+    if (M < 1 || K < 1 || M * K > in->max_numel) return RAD_E_SHAPE;
+    if (K % 8) return RAD_E_SHAPE;
+    if (K > 16384) return RAD_E_SHAPE;   /* one bf16 row in <= 32 KiB LDS */
+    if (RAD_AR_FN(numel)(w) != K) return RAD_E_SHAPE;
+    if (w->dtype != RAD_F32 && w->dtype != RAD_BF16) return RAD_E_DTYPE;
+    if (y->shape[0] != M || y->shape[1] != K) return RAD_E_SHAPE;
+    if (rs && (rs->rank != 2 || rs->shape[0] != M || rs->shape[1] != K)) return RAD_E_SHAPE;
+    const long long xp = RAD_AR_FN(row_pitch)(x), yp = RAD_AR_FN(row_pitch)(y);
+    const long long rp = rs ? RAD_AR_FN(row_pitch)(rs) : 0;
+    if (xp < 0 || yp < 0 || rp < 0) return RAD_E_STRIDE;
+    if (xp != K) return RAD_E_STRIDE;
+    if (RAD_AR_FN(geti_or)(a, "wire", 0) != 0) return RAD_E_UNSUPPORTED;
+    const float eps  = (float)RAD_AR_FN(getf)(a, "eps", 1e-6);
+    const float wadd = (float)RAD_AR_FN(getf)(a, "wadd", 0.0);
+
+    RAD_AR_CFG_T cfgv;
+    RAD_AR_FN(cfg_ar)(a, &cfgv);
+    int nblocks = cfgv.nblocks > 0 ? cfgv.nblocks : (int)M;
+    if (cfgv.nblocks <= 0 && nblocks > 8) nblocks = 8;
+    if (nblocks > in->max_blocks) nblocks = in->max_blocks;
+    if (nblocks < 1) nblocks = 1;
+
+    const long gate = link_gate(a), early = in->host ? 0L : gate;
+    const long wcap = in->window;
+    if (wcap <= 0) return RAD_E_SHAPE;
+    long rows_w = M;
+    if (M * K > wcap) { rows_w = wcap / K; if (rows_w < 1) return RAD_E_SHAPE; }
+    for (long r0 = 0; r0 < M; r0 += rows_w) {
+        const long long mm = M - r0 < rows_w ? M - r0 : rows_w;
+        int nbw = nblocks;
+        if (nbw > (int)mm) nbw = (int)mm;
+        if (nbw < 1) nbw = 1;
+        const long ew = (r0 + mm < M) ? 0L : early;
+        const int e = RAD_AR_FN(ar_rmsnorm_4rank)(
+            in->peer_scratch[0], in->peer_scratch[1], in->peer_scratch[2],
+            in->peer_flags[0], in->peer_flags[1], in->peer_flags[2],
+            in->my_scratch, in->my_flags, in->my_seq, in->slot16,
+            RAD_AR_FN(addr)(x) + r0 * K * 2,
+            rs ? RAD_AR_FN(addr)(rs) + r0 * rp * rad_dtype_bytes(rs->dtype, 1) : 0L,
+            RAD_AR_FN(addr)(w),
+            RAD_AR_FN(addr)(y) + r0 * yp * rad_dtype_bytes(y->dtype, 1),
+            (int)mm, (int)K, eps, wadd, w->dtype == RAD_F32, (int)rp, (int)yp,
+            (int)in->rank, (long)(uintptr_t)s, nbw, cfgv.drain, cfgv.acq, cfgv.pub, ew,
+            ew ? in->gate_ctr : 0L,
+            (RAD_AR_FN(geti_or)(a, "chain", 0) != 0 && mm <= 64) ? 1 : 0);
+        if (e != 0) return RAD_E_SHAPE;
+        if (ew) return RAD_LINK_ENDED;
+    }
+    return RAD_OK;
+}
+#endif
+
 /* The all-reduce and the sandwich-norm junction after it, int8 out: exact `all_reduce` of `x`, then
  * `rmsnorm_quant_i8` (post-norm of the reduced x, residual add, scalar, norm and the per-row int8
  * quantiser the w4a8 skinny GEMM reads). Operands are rmsnorm_quant_i8's with `x` inout, since the
@@ -3978,7 +4077,8 @@ extern "C" int RAD_AR_FN(ar_row_decl_ok)(RadInitFn init, RadLaunchFn launch) {
            launch == RAD_AR_FN(rad_ar_rmsnorm_post_had_quant_i8g_4rank) ||
            launch == RAD_AR_FN(rad_ar_rmsnorm_quant_i8) ||
            launch == RAD_AR_FN(rad_ar_rmsnorm_quant_i8g) ||
-           launch == RAD_AR_FN(rad_ar_rmsnorm_quant_i8_4rank);
+           launch == RAD_AR_FN(rad_ar_rmsnorm_quant_i8_4rank) ||
+           launch == RAD_AR_FN(rad_ar_rmsnorm_4rank);
 }
 #endif
 

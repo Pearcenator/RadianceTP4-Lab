@@ -279,6 +279,39 @@ TEST(mistrallarge5_declares_and_steps_lint_clean) {
         }
 }
 
+/* With RADIANCE_ML5_MTP_DUMP set, a trunk step still writes trunk_hidden.bin (header + token
+ * ids + out ids + final hidden, byte layout unchanged); the wait is event-scoped in
+ * ml5_dump_wait. Unset, the same step writes nothing. */
+TEST(mistrallarge5_trunk_dump_writes_only_when_env_set) {
+    Chonk f;
+    char tmpl[] = "/tmp/ml5_dump_test_XXXXXX";
+    REQUIRE(::mkdtemp(tmpl) != nullptr);
+    const std::string dir = tmpl;
+    const std::string path = dir + "/trunk_hidden.bin";
+    RadBuilder b;
+    native_encs(b);
+    const RadBuildCtx ctx = build_ctx(0, 1);
+    REQUIRE_EQ(mistrallarge5::declare(&b, f.meta(), &ctx), RAD_OK);
+    auto trunk = kit(b, { 1, 1 }, { 8 });
+    const int64_t T = trunk->b.n_tok, n_out = trunk->b.n_out;
+    REQUIRE(T > 0 && n_out > 0);
+    ::setenv("RADIANCE_ML5_MTP_DUMP", dir.c_str(), 1);
+    auto v = run_passes(b, mistrallarge5::step, { trunk.get() }, 0, 1);
+    ::unsetenv("RADIANCE_ML5_MTP_DUMP");
+    CHECK(steps_ok(v));
+    std::ifstream in(path, std::ios::binary | std::ios::ate);
+    REQUIRE(in.good());
+    /* Header: magic, step, E, T, n_out (20 bytes). Then ids and the bf16 hidden rows. */
+    CHECK_EQ((int64_t)in.tellg(), (int64_t)20 + T * 4 + n_out * 4 + T * 3072 * 2);
+    in.close();
+    ::remove(path.c_str());
+    auto v2 = run_passes(b, mistrallarge5::step, { trunk.get() }, 0, 1);
+    CHECK(steps_ok(v2));
+    std::ifstream absent(path, std::ios::binary);
+    CHECK(!absent.good());
+    ::rmdir(dir.c_str());
+}
+
 /* A library without ar_wres_write_read_rmsnorm (an older TP4 build, or a partial plugin) leaves
  * the graph valid: the 7 reduced junctions drop back to all_reduce + local wres_write_read_rmsnorm
  * instead of issuing an undeclared op. */
@@ -341,7 +374,10 @@ TEST(mistrallarge5_takes_checkpoints_inside_a_prefill_step) {
         CHECK_PASSES(b, v);
         const auto is = issued_ops(b, *v[0]);
         CHECK_EQ(count_issued(is, "gdp_chunk"), n_gdp);
-        CHECK_EQ(count_issued(is, "ple_conv"), n_gdp);
+        /* Fused prefill (RADIANCE_ML5_GDP_FUSE_CONV=1) computes conv + [a | b] inside
+         * gdp_chunk's prep/scan, so no ple_conv runs; otherwise one per mixer. */
+        const char* fe = std::getenv("RADIANCE_ML5_GDP_FUSE_CONV");
+        CHECK_EQ(count_issued(is, "ple_conv"), (fe && !std::strcmp(fe, "1")) ? 0 : n_gdp);
         CHECK(v[0]->snaps.empty());
     }
     {
@@ -1079,7 +1115,13 @@ TEST(mistrallarge5_mtp_fusions_and_multiseq_pruning) {
                 CHECK(m.mtp_moe.op_ar_ln != 0);
                 CHECK(m.mtp_moe.ar_ln_rows > 0 && m.mtp_moe.ar_ln_rows <= 64);
                 CHECK(m.mtp.fuse_sdsa_ar && m.mtp.op_ar_ffn != 0);
-                CHECK_EQ(m.mtp.op_ar_head, (rad_op)0);
+                /* TP4 exact wire: the head folds the MoE reduction into ar_rmsnorm (the
+                 * four-rank wide one-shot row), like TP2 -- no separate add_rmsnorm. The
+                 * branch2 combine is present only when the MoE did not already combine
+                 * locally (combined_out), so assert the fused head, not the combine. */
+                CHECK(m.mtp_moe.needs_reduce());
+                CHECK(m.mtp.op_ar_head != 0);
+                CHECK(m.mtp.op_moe_combine != 0 || m.mtp_moe.combined_out());
             } else {
                 CHECK_EQ(m.mtp.op_en_ar_q, (rad_op)0);
                 CHECK(m.mtp.op_en_q != 0);
@@ -1099,10 +1141,12 @@ TEST(mistrallarge5_mtp_fusions_and_multiseq_pruning) {
             const auto is_r2 = issued_ops(b, *v1[2]);
             CHECK_EQ(count_issued(is_h4, "iota"), 1);
             CHECK_EQ(count_issued(is_h4, "sub_i32"), 1);
-            if (world == 2) {
+            if (world == 2 || world == 4) {
                 CHECK_EQ(count_issued(is_r2, "all_reduce"), 0);
                 CHECK_EQ(count_issued(is_r2, "ar_rmsnorm"), 1);
-                CHECK_EQ(count_issued(is_r2, "ar_rmsnorm_had_quant_i8g"), 2);
+                /* TP4's round also runs the 4-rank en_ar_q + ar_ffn + hn_q had-quant
+                 * forms; TP2 runs two of them. */
+                CHECK_EQ(count_issued(is_r2, "ar_rmsnorm_had_quant_i8g"), world == 4 ? 3 : 2);
             }
 
             /* 2. Multi-seq pruned history in long-context indexed mode (live_cols=2560 > 2048). */
@@ -1157,6 +1201,51 @@ TEST(mistrallarge5_mtp_fusions_and_multiseq_pruning) {
                                  rank, world);
             CHECK_PASSES(b, v6);
         }
+}
+
+/* TP4 MTP head fallback: on a non-exact (lossy) wire the four-rank ar_rmsnorm row is not
+ * selected, so the MoE keeps its own reduction and the head falls back to the standalone
+ * add_rmsnorm / add+norm path -- no op_ar_head, no needs_reduce. */
+TEST(mistrallarge5_mtp_tp4_head_falls_back_on_lossy_wire) {
+    Chonk f;
+    RadBuilder b;
+    native_encs(b);
+    RadBuildCtx ctx = build_ctx(0, 4);
+    ctx.max_spec = 3;
+    ctx.max_ctx = 4096;
+    ctx.max_seqs = 8;
+    ctx.tp_wire_lossy = 1;
+    REQUIRE_EQ(mistrallarge5::declare(&b, f.meta(), &ctx), RAD_OK);
+    const auto& m = *mistrallarge5::models[0];
+    REQUIRE(m.have_mtp);
+    CHECK_EQ(m.mtp.op_ar_head, (rad_op)0);
+    CHECK(!m.mtp_moe.needs_reduce());
+    CHECK(m.mtp.op_final_norm != 0 || m.mtp.op_final != 0);
+}
+
+/* TP4 bf16 (non-q8) MTP inputs: the embedding reduction folds into the four-rank ar_rmsnorm
+ * (op_en_ar) on the exact wire, replacing op_embed_ar + op_en; on a lossy wire it falls back. */
+TEST(mistrallarge5_mtp_tp4_en_ar_fusion_and_lossy_fallback) {
+    for (int lossy : { 0, 1 }) {
+        Chonk f;
+        RadBuilder b;
+        native_encs(b);
+        RadBuildCtx ctx = build_ctx(0, 4);
+        ctx.max_spec = 3;
+        ctx.max_ctx = 4096;
+        ctx.max_seqs = 8;
+        ctx.tp_wire_lossy = lossy;
+        REQUIRE_EQ(mistrallarge5::declare(&b, f.meta(), &ctx), RAD_OK);
+        const auto& m = *mistrallarge5::models[0];
+        REQUIRE(m.have_mtp);
+        if (lossy) {
+            CHECK_EQ(m.mtp.op_en_ar, (rad_op)0);
+            CHECK(m.mtp.op_embed_ar != 0 && m.mtp.op_en != 0);
+        } else {
+            CHECK(m.mtp.op_en_ar != 0);
+            CHECK_EQ(m.mtp.op_embed_ar, (rad_op)0);
+        }
+    }
 }
 
 /* Mistral 5 Flash 422B: 92 sublayers / 52 blocks (40 GDP, 12 SDSA, 4 dense, 36 shortcut MoE),
@@ -1228,6 +1317,11 @@ TEST(mistrallarge5_reads_flash_schedule_and_declares_sequential_mtp) {
             for (const RecOp& o : b.ops) {
                 if (o.op == "router_scored_topk")
                     CHECK_EQ(pstr(&o, "score"), std::string("sigmoid_logit"));
+                if (o.op == "router_sigmoid_topk_scatter" ||
+                    o.op == "router_sigmoid_gemm_topk_scatter") {
+                    CHECK_EQ(pint(&o, "logit_bias"), 1);
+                    CHECK(param(&o, "score") == nullptr);
+                }
                 if (o.op == "dsa_token_score")
                     CHECK_EQ(pint(&o, "heads"), 8);
                 if (o.op == "gdp_update" || o.op == "gdp_chunk")

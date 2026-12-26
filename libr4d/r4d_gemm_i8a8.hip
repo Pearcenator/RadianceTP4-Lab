@@ -543,6 +543,18 @@ inline bool i8_kpar_chain_ok(bool asked, int64_t M, uint32_t /*nblk*/, uint32_t 
                              uint32_t /*lds_bytes*/ = 0u) {
     return asked && r4d_chain_rows_ok(M);
 }
+
+/* Kill-switch for the SB=256 kpar2 NT=1 wide-decode path below: RADIANCE_I8_SB256_KPAR2=0
+ * restores the single-tile gemm_i8_kpar_kernel<...,256u,...> dispatch for A/B benchmarking.
+ * Any other value (including unset) leaves the kpar2 path enabled. Cached: the env is read
+ * once per process, like the other dispatch pins. */
+inline bool i8_sb256_kpar2_enabled() {
+    static const bool on = [] {
+        const char* v = std::getenv("RADIANCE_I8_SB256_KPAR2");
+        return !(v && v[0] == '0' && v[1] == '\0');
+    }();
+    return on;
+}
 typedef uint32_t r4d_u32x4_a8 __attribute__((ext_vector_type(4), aligned(8)));
 
 /* Unpack four 16-byte activation loads (h=0 owns even 16-K steps, h=1 owns odd 16-K steps) into
@@ -604,20 +616,29 @@ __device__ __forceinline__ void kpar_fold_128(f8v& dst, const f8v& raw, const r4
  * SINGLE drops the next-group double buffers when each wave owns exactly one scale group). Targets
  * are rounded to multiples achievable at the block's wave count on a 4-SIMD WGP. */
 constexpr uint32_t kpar_waves(uint32_t sb, uint32_t nt, uint32_t kw = 4u, bool single = false) {
-    if (single) return nt == 1u ? 12u : nt <= 3u ? 9u : (sb == 256u ? 5u : 6u);
-    if (kw == 8u) return nt <= 2u ? 10u : 5u;
+    if (single) return nt == 1u ? 12u : nt == 2u ? 9u : nt == 3u ? 7u : (sb == 256u ? 5u : 6u);
+    /* v5 zero-spill sweep: the double-buffered (non-SINGLE) forms carry the next group's
+     * operand/scale buffers live, so at waves 8-10 they spilled 2-28 rows each. Capping
+     * NT<=3 at 6-8 waves gives them the VGPR headroom (still 0 scratch) without touching
+     * the SINGLE forms, which fit at the higher pins. */
+    if (kw == 8u) return nt == 1u ? 8u : nt == 2u ? 6u : 5u;
     if (sb == kBlock)
-        return nt <= 2u ? 10u : 5u;
-    return nt == 1u ? 10u : nt == 2u ? (kw == 1u ? 8u : 9u) : nt == 3u ? 8u : 7u;
+        return nt == 1u ? 8u : nt == 2u ? 6u : 5u;
+    /* KW=1 SB=256 NT=2: one wave owns both 128-K units x 2 token tiles double-buffered;
+     * still spilled 4-12 at waves 6, so this exact form runs at 5. */
+    if (kw == 1u && nt == 2u) return 5u;
+    return nt == 1u ? 8u : nt == 2u ? 6u : nt == 3u ? 6u : 7u;
 }
 
 /* Waves per SIMD for paired 2-tile-per-wave K-parallel blocks (gemm_i8_kpar2_kernel). */
 constexpr uint32_t kpar2_waves(uint32_t kw, uint32_t nt, uint32_t sb = kBlock) {
-    if (sb == 256u) return 6u;
+    if (sb == 256u) return 6u;  /* wired SB=256 kpar2 NT=1 dispatcher: 0/0, untouched */
     if (kw >= 24u) return 6u;
     if (kw >= 16u) return nt <= 2u ? 8u : 6u;
-    if (kw >= 12u) return nt == 1u ? 9u : 6u;
-    if (kw == 8u && nt == 1u) return 8u;
+    /* v5 zero-spill sweep: KW 8/12 non-SINGLE forms spilled up to 40 (240 VGPR at waves 6,
+     * 168-192 at waves 8-9). Cap NT=1 at 6 and NT=2 at 5 waves; SINGLE forms only gain headroom. */
+    if (kw >= 12u) return nt == 1u ? 6u : 4u;
+    if (kw == 8u) return nt == 1u ? 6u : 4u;
     return 6u;
 }
 
@@ -1011,6 +1032,47 @@ __device__ __forceinline__ void gemm_i8_kpar2_accum(
         }
 #pragma unroll
         for (uint32_t j = 0u; j < NT; ++j) { out0[j] = acc_zero(); out1[j] = acc_zero(); }
+        if constexpr (NT == 1u) {
+            /* NT=1: single bq buffer and one raw per tile at a time, mirroring the SINGLE form
+             * (130 VGPR, 0-spill) but looping groups. The double-buffered step2_ug2 below
+             * keeps both tiles' raw + both abuf stages + bq[2] live and spills 70 at the
+             * 256-VGPR cap. */
+            if constexpr (CH::on) r4d_chain_wait_vec();
+            for (uint32_t g = kw_id; g < ngrp; g += KW) {
+                const uint32_t u0 = g * 2u, u1 = u0 + 1u;
+                Stage8 a0[2], a1[2];
+                r4d_u32x4 bq[4];
+                float asc;
+                aload(abase0, u0, a0);
+                const r4d_u32x4 q0 = saload(sabase0, g);
+                aload(abase1, u0, a1);
+                const r4d_u32x4 q1 = saload(sabase1, g);
+                bload(0u, u0, bq);
+                asc = *(const float*)((const uint8_t*)(Sb + g) + xsoff[0]);
+                f8v r0 = rb_first<1>(), r1 = rb_first<1>();
+                i2v bf[8];
+                kpar_unpack_b(bq, h, bf);
+#pragma unroll
+                for (uint32_t ks = 0u; ks < 8u; ++ks)
+                    r0 = mma_i8(frag_of(a0[ks >> 2], ks & 3u), bf[ks], r0);
+#pragma unroll
+                for (uint32_t ks = 0u; ks < 8u; ++ks)
+                    r1 = mma_i8(frag_of(a1[ks >> 2], ks & 3u), bf[ks], r1);
+                aload(abase0, u1, a0);
+                aload(abase1, u1, a1);
+                bload(0u, u1, bq);
+                kpar_unpack_b(bq, h, bf);
+#pragma unroll
+                for (uint32_t ks = 0u; ks < 8u; ++ks)
+                    r0 = mma_i8(frag_of(a0[ks >> 2], ks & 3u), bf[ks], r0);
+                kpar_fold_128<false>(out0[0], r0, q0, asc);
+#pragma unroll
+                for (uint32_t ks = 0u; ks < 8u; ++ks)
+                    r1 = mma_i8(frag_of(a1[ks >> 2], ks & 3u), bf[ks], r1);
+                kpar_fold_128<false>(out1[0], r1, q1, asc);
+            }
+            return;
+        }
         Stage8 abuf[2][2];
         r4d_u32x4 bq[2][4];
         r4d_u32x4 qbuf[2];
@@ -1127,6 +1189,46 @@ __device__ __forceinline__ void gemm_i8_kpar2_accum(
     for (uint32_t j = 0u; j < NT; ++j) {
         out0[j] = acc_zero();
         out1[j] = acc_zero();
+    }
+
+    if constexpr (NT == 2u) {
+        /* v5 zero-spill sweep: the double-buffered step2 below keeps both tiles' next-group
+         * abuf + bq + qbuf + asbuf live alongside two raw accumulators and spills 25 at the
+         * 256-VGPR cap (waves cannot help: 256 is the gfx1201 hardware ceiling). This
+         * streaming form folds each group before loading the next, keeping one abuf set
+         * and a 2-deep bq ping-pong live. Fold order per wave is unchanged (groups
+         * ascending, raw folded into out immediately), so the math is bit-identical. */
+        bool first = true;
+        for (uint32_t g = kw_id; g < ngrp; g += KW) {
+            Stage8 a0[2], a1[2];
+            r4d_u32x4 bq[2][4];
+            float asc[NT];
+            aload(abase0, g, a0);
+            const r4d_u32x4 q0 = saload(sabase0, g);
+            aload(abase1, g, a1);
+            const r4d_u32x4 q1 = saload(sabase1, g);
+            if constexpr (CH::on) { if (first) r4d_chain_wait_vec(); }
+            first = false;
+            bload(0u, g, bq[0]);
+            sbload(g, asc);
+#pragma unroll
+            for (uint32_t j = 0u; j < NT; ++j) {
+                if (j + 1u < NT) bload(j + 1u, g, bq[(j + 1u) & 1u]);
+                i2v bf[8];
+                kpar_unpack_b(bq[j & 1u], h, bf);
+                f8v r0 = rb_first<1>();
+#pragma unroll
+                for (uint32_t ks = 0u; ks < 8u; ++ks)
+                    r0 = mma_i8(frag_of(a0[ks >> 2], ks & 3u), bf[ks], r0);
+                kpar_fold_128<false>(out0[j], r0, q0, asc[j]);
+                f8v r1 = rb_first<1>();
+#pragma unroll
+                for (uint32_t ks = 0u; ks < 8u; ++ks)
+                    r1 = mma_i8(frag_of(a1[ks >> 2], ks & 3u), bf[ks], r1);
+                kpar_fold_128<false>(out1[j], r1, q1, asc[j]);
+            }
+        }
+        return;
     }
 
     Stage8 abuf[2][2];
@@ -1313,7 +1415,7 @@ void gemm_i8_kpar_kernel(R4D_I8KPAR_PARAMS) {
  * cutting dispatch and chain atomics 8x. The launch pads to whole 8-tile groups (N a multiple of
  * 128) so every wave owns a valid tile; unchained cliff padding returns at block entry. */
 template <uint32_t SB, uint32_t NT, uint32_t WPB, class CH>
-__global__ __launch_bounds__(WPB * kWave) R4D_WAVES(8)
+__global__ __launch_bounds__(WPB * kWave) R4D_WAVES(5)
 void gemm_i8_kpar_pack_kernel(R4D_I8KPAR_PARAMS) {
     if constexpr (!CH::on) {
         if (blockIdx.x >= (((rows >> 4) + WPB - 1u) / WPB)) return;
@@ -1968,8 +2070,16 @@ void gemm_i8_kpar2_quant_fp8_single_kernel(
  * SB-column group (8th for SB=128, 16th for SB=256) runs batched r4d_fwht_wave<128> +
  * q8_pack4<true> into `(Q, S)` (for SB=256, rotating each 128-wide half independently under one
  * shared scale per 256 columns, matching relu2_clamped_had_quant_iq8r). */
+/* v5 zero-spill sweep: the relu2/had epilogue (FWHT + quant pack) adds live state over the
+ * plain kpar body, so even SINGLE forms spilled 4-18 rows at waves 9-12. Cap this kernel
+ * at NT=1:8 / NT=2:6 / NT>=3:6 waves; the plain kpar pins above are unaffected. */
+constexpr uint32_t relu2_kpar_waves(uint32_t sb, uint32_t nt, uint32_t kw, bool single) {
+    const uint32_t w = (kw == 1u && nt == 2u && sb == kBlock) ? 8u : kpar_waves(sb, nt, kw, single);
+    const uint32_t cap = nt == 1u ? 8u : 6u;
+    return w < cap ? w : cap;
+}
 template <uint32_t KW, uint32_t SB, uint32_t NT, bool SINGLE, class CH>
-__global__ __launch_bounds__(KW * kWave) R4D_WAVES((KW == 1u && NT == 2u && SB == kBlock) ? 8u : kpar_waves(SB, NT, KW, SINGLE))
+__global__ __launch_bounds__(KW * kWave) R4D_WAVES(relu2_kpar_waves(SB, NT, KW, SINGLE))
 void gemm_i8_kpar_relu2_had_i8g_kernel(
     const uint8_t* __restrict__ Ap, const uint16_t* __restrict__ Sa,
     const int8_t* __restrict__ Bp, const float* __restrict__ Sb,
@@ -2712,7 +2822,43 @@ static int gemm_i8a8_nt_m16_emit(long a, long ascale, long wq, long ws, long c,
             R4D_I8K_PK_E(sb_, nt_, sg_, R4dUnchained,                                        \
                          dim3(r4d_cliff_rows(nb_pk_, 1u, 8u)));                             \
 } while (0)
-        const int kw8_lim = (M <= 8) ? 3072 : 2048;
+        /* Wide (g256) decode at M <= 16: pair two 16-row weight tiles per wave with the
+         * SB=256 kpar2 kernel (NT=1 only; NT>=2 keeps the single-tile path below, whose
+         * SB=256 epilogue is the proven form for two token tiles). Grid is N/32, so N must
+         * be a multiple of 32; KW follows the SB=128 kpar2 branch (SINGLE exactly when
+         * KW == ngrp). Chain/unchained selection mirrors R4D_I8K2_E above. */
+        if (wide && i8_sb256_kpar2_enabled() && knt == 1u && N >= 2048 && (N % 32) == 0 &&
+            ngrp >= 8u) {
+            const uint32_t nblk2 = (uint32_t)N / 32u;
+#define R4D_I8K2_256_C(kw_, sg_, ch_, gr_)                                                   \
+            emit_rc = R4D_EMIT(stream, (gemm_i8_kpar2_kernel<kw_, 1u, sg_, ch_, 256u>),      \
+                               gr_, dim3((kw_) * kWave), 0,                                   \
+                               (const uint8_t*)wq, (const uint16_t*)ws,                        \
+                               (const int8_t*)a, (const float*)ascale, (uint16_t*)c,           \
+                               (uint32_t)N, (uint32_t)K, (uint32_t)M,                          \
+                               (uint32_t)a_ld, (uint32_t)sa_ld)
+#define R4D_I8K2_256(kw_, sg_) do {                                                          \
+            if (i8_kpar_chain_ok(chain, M, nblk2, kw_))                                      \
+                R4D_I8K2_256_C(kw_, sg_, r4dchain, dim3(nblk2));                             \
+            else                                                                             \
+                R4D_I8K2_256_C(kw_, sg_, R4dUnchained,                                        \
+                               dim3(r4d_cliff_rows(nblk2, 1u, kw_)));                         \
+} while (0)
+            if (ngrp == 12u)           R4D_I8K2_256(12u, true);
+            else if ((ngrp % 12u) == 0u) R4D_I8K2_256(12u, false);
+            else if (ngrp == 8u)       R4D_I8K2_256(8u, true);
+            else                       R4D_I8K2_256(8u, false);
+#undef R4D_I8K2_256
+#undef R4D_I8K2_256_C
+            if (emit_rc != RAD_OK || hipGetLastError() != hipSuccess) return -6;
+            return 0;
+        }
+        /* KW=8 window: M <= 16 (NT=1, one 16-token tile) to N = 3072 for every M, not only
+         * M <= 8. The KW=8 kernels stride scale groups (g += KW), so any ngrp >= 8 is legal
+         * (SINGLE only when ngrp == 8); M = 9..16 at N = 2049..3072 previously fell to KW=4
+         * solely for having one more row. No shape gate on K/N multiples is added or removed:
+         * the N % 16 and K % grp guards above still bound the launch. */
+        const int kw8_lim = 3072;
         if (wide) {
             if (M <= 16 && N <= kw8_lim && ngrp >= 8u) {
                 if (ngrp == 8u) R4D_I8K(8u, 256u, 1u, true);
@@ -2901,6 +3047,9 @@ static int gemm_8a8_tiled(long a, long ascale, long wq, long ws, long c, int M, 
     const int nkb = (K + (int)SB - 1) / (int)SB;
     if (!sa_ld) sa_ld = nkb;
     if (!sw_ld) sw_ld = nkb;
+    /* A pitch below the logical row extent makes every staged read alias earlier rows (and, for
+     * sw_ld, the scale plane); refuse rather than launch a kernel on corrupted strides. */
+    if (a_ld < K || sa_ld < nkb || sw_ld < nkb) return -7;
 
     const uint32_t m_blks = ((uint32_t)M + kPBM - 1u) / kPBM;
     const uint32_t n_blks = (uint32_t)N / kPBN;
@@ -3249,7 +3398,9 @@ extern "C" int r4d_rad_gemm_i8a8_relu2_had_i8g(const RadArgs* a, RadStream strea
     }
     uint32_t kw = 1u;
     if (wide) {
-        const long long kw8_lim = (M <= 8) ? 3072 : 2048;
+        /* Same M <= 16 / N <= 3072 KW=8 window as gemm_i8a8_nt_m16_emit above, so the fused
+         * gate_up and the unfused linear keep the same KW law at M = 9..16, N = 2049..3072. */
+        const long long kw8_lim = 3072;
         if (M <= 16 && N <= kw8_lim && ngrp >= 8u) kw = 8u;
         else if (ngrp >= 4u) kw = 4u;
         else if (ngrp >= 2u) kw = 2u;
@@ -3405,7 +3556,9 @@ extern "C" int r4d_rad_gemm_i8a8_multi(const RadArgs* a, RadStream stream) {
     do { if (ngrp >= 4u)      R4D_I8M_NT(4u, sb_, false);                                      \
          else if (ngrp >= 2u) R4D_I8M_NT(2u, sb_, false);                                      \
          else                 R4D_I8M_NT(1u, sb_, false); } while (0)
-    const uint32_t kw8_lim = (M <= 8) ? 3072u : 2048u;
+    /* Same M <= 16 / N <= 3072 KW=8 window as the single-launch emit above (multi's
+     * any_pitched_y / blocks <= 160 gate is unchanged and still bounds this branch). */
+    const uint32_t kw8_lim = 3072u;
     if (wide) {
         if ((any_pitched_y || blocks <= 160u) && M <= 16 && max_N <= kw8_lim && ngrp >= 8u) {
             R4D_I8M_CH(8u, 256u, 1u, false);
