@@ -519,34 +519,22 @@ __device__ __forceinline__ void logits_cols_q(
 #pragma unroll
             for (uint32_t t = 0; t < KI; ++t) wv[x][t] = *(const uint4*)(wr + t * kLgSpan);
         }
-        float wf[XH][V];
-#pragma unroll
-        for (uint32_t x = 0; x < XH; ++x)
-#pragma unroll
-            for (uint32_t t = 0; t < KI; ++t) {
-                const uint32_t ww[4] = { wv[x][t].x, wv[x][t].y, wv[x][t].z, wv[x][t].w };
-#pragma unroll
-                for (uint32_t p = 0; p < kLgVec; ++p)
-                    wf[x][t * kLgVec + p] = bf16_to_f32((uint16_t)(ww[p / 2] >> (16 * (p & 1))));
-            }
+        // Widen on the fly from wv[x][t] instead of materialising wf[XH][V] (up to
+        // 96 floats); dot order over t then p is unchanged, so results are bit-identical.
+        // One row at a time (no av[RH][KI] batch: up to 64 VGPRs). RH now only bounds
+        // the outer stride; accumulation order per (row, column) is unchanged.
 #pragma unroll
         for (uint32_t rb = 0; rb < kLgRows; rb += RH) {
             if (rb >= nr) break;
-            uint4 av[RH][KI];
-#pragma unroll
-            for (uint32_t i = 0; i < RH; ++i) {
-                if (rb + i >= nr) break;
-                const uint16_t* ar = a + (size_t)(r0 + rb + i) * a_ld + k0;
-#pragma unroll
-                for (uint32_t t = 0; t < KI; ++t) av[i][t] = *(const uint4*)(ar + t * kLgSpan);
-            }
-#pragma unroll
+#pragma unroll 1
             for (uint32_t i = 0; i < RH; ++i) {
                 if (rb + i >= nr) break;
                 float af[V];
 #pragma unroll
                 for (uint32_t t = 0; t < KI; ++t) {
-                    const uint32_t aw[4] = { av[i][t].x, av[i][t].y, av[i][t].z, av[i][t].w };
+                    const uint4 av = *(const uint4*)(a + (size_t)(r0 + rb + i) * a_ld + k0 +
+                                                     t * kLgSpan);
+                    const uint32_t aw[4] = { av.x, av.y, av.z, av.w };
 #pragma unroll
                     for (uint32_t p = 0; p < kLgVec; ++p)
                         af[t * kLgVec + p] = bf16_to_f32((uint16_t)(aw[p / 2] >> (16 * (p & 1))));
@@ -556,10 +544,12 @@ __device__ __forceinline__ void logits_cols_q(
                     float acc = 0.0f;
 #pragma unroll
                     for (uint32_t t = 0; t < KI; ++t) {
+                        const uint32_t ww[4] = { wv[x][t].x, wv[x][t].y, wv[x][t].z, wv[x][t].w };
                         float s = 0.0f;
 #pragma unroll
                         for (uint32_t p = 0; p < kLgVec; ++p)
-                            s += af[t * kLgVec + p] * wf[x][t * kLgVec + p];
+                            s += af[t * kLgVec + p] *
+                                 bf16_to_f32((uint16_t)(ww[p / 2] >> (16 * (p & 1))));
                         acc += s;
                     }
                     v[xb + x][rb + i] += r4d_wave_sum(acc);
@@ -616,48 +606,43 @@ __global__ __launch_bounds__(kThreads) void logits_gemm_cols_k_kernel(
     if constexpr (CH::on) r4d_chain_done();
 }
 
-template <uint32_t NR, uint32_t KI, uint32_t K, uint32_t C>
+// One row at a time: the caller only ever stores row `lane` (final `lane < NR` store),
+// so keeping v[C][NR] was pure register pressure. Accumulating v[C] per row over q in
+// the same order (q ascending, t then p, one r4d_wave_sum per q) is bit-identical.
+template <uint32_t KI, uint32_t K, uint32_t C>
 __device__ __forceinline__ void logits_cols_smallm_q(
     const uint16_t* __restrict__ a, const uint16_t* __restrict__ w, uint32_t q, uint32_t lane,
-    uint32_t j0, uint32_t N, uint32_t a_ld, float (&v)[C][NR]) {
+    uint32_t j0, uint32_t N, uint32_t a_ld, uint32_t row, float (&v)[C]) {
     const uint32_t k0 = (q * kWave + lane) * kLgVec;
-    uint4 wv[C][KI];
+    const uint16_t* ar = a + (size_t)row * a_ld + k0;
+    float af[KI * kLgVec];
+#pragma unroll
+    for (uint32_t t = 0; t < KI; ++t) {
+        const uint4 av = *(const uint4*)(ar + t * kLgSpan);
+        const uint32_t aw[4] = { av.x, av.y, av.z, av.w };
+#pragma unroll
+        for (uint32_t p = 0; p < kLgVec; ++p)
+            af[t * kLgVec + p] = bf16_to_f32((uint16_t)(aw[p / 2] >> (16 * (p & 1))));
+    }
 #pragma unroll
     for (uint32_t x = 0; x < C; ++x) {
         const uint16_t* wr = w + (size_t)(j0 + x < N ? j0 + x : N - 1) * K + k0;
-#pragma unroll
-        for (uint32_t t = 0; t < KI; ++t) wv[x][t] = *(const uint4*)(wr + t * kLgSpan);
-    }
-#pragma unroll
-    for (uint32_t i = 0; i < NR; ++i) {
-        const uint16_t* ar = a + (size_t)i * a_ld + k0;
-        float af[KI * kLgVec];
+        float acc = 0.0f;
 #pragma unroll
         for (uint32_t t = 0; t < KI; ++t) {
-            const uint4 av = *(const uint4*)(ar + t * kLgSpan);
-            const uint32_t aw[4] = { av.x, av.y, av.z, av.w };
+            const uint4 wv = *(const uint4*)(wr + t * kLgSpan);
+            const uint32_t ww[4] = { wv.x, wv.y, wv.z, wv.w };
+            float wf[kLgVec];
 #pragma unroll
             for (uint32_t p = 0; p < kLgVec; ++p)
-                af[t * kLgVec + p] = bf16_to_f32((uint16_t)(aw[p / 2] >> (16 * (p & 1))));
+                wf[p] = bf16_to_f32((uint16_t)(ww[p / 2] >> (16 * (p & 1))));
+            float s = 0.0f;
+#pragma unroll
+            for (uint32_t p = 0; p < kLgVec; ++p)
+                s += af[t * kLgVec + p] * wf[p];
+            acc += s;
         }
-#pragma unroll
-        for (uint32_t x = 0; x < C; ++x) {
-            float acc = 0.0f;
-#pragma unroll
-            for (uint32_t t = 0; t < KI; ++t) {
-                const uint32_t ww[4] = { wv[x][t].x, wv[x][t].y, wv[x][t].z, wv[x][t].w };
-                float wf[kLgVec];
-#pragma unroll
-                for (uint32_t p = 0; p < kLgVec; ++p)
-                    wf[p] = bf16_to_f32((uint16_t)(ww[p / 2] >> (16 * (p & 1))));
-                float s = 0.0f;
-#pragma unroll
-                for (uint32_t p = 0; p < kLgVec; ++p)
-                    s += af[t * kLgVec + p] * wf[p];
-                acc += s;
-            }
-            v[x][i] += r4d_wave_sum(acc);
-        }
+        v[x] += r4d_wave_sum(acc);
     }
 }
 
@@ -671,24 +656,23 @@ __device__ __forceinline__ void logits_gemm_cols_smallm_body(
     const uint32_t lane = threadIdx.x & (kWave - 1), wave = threadIdx.x / kWave;
     const uint32_t j0 = (blockIdx.x * kWaves + wave) * C;
     if (j0 >= N) return;
-    float v[C][NR];
+    // Row-outer: only v[C] is live (not v[C][NR]). Every lane still computes its own
+    // K-slice partial for every row so each r4d_wave_sum sees all 32 lanes; lane r stores.
 #pragma unroll
-    for (uint32_t x = 0; x < C; ++x)
+    for (uint32_t r = 0; r < NR; ++r) {
+        float v[C];
 #pragma unroll
-        for (uint32_t i = 0; i < NR; ++i) v[x][i] = 0.0f;
+        for (uint32_t xx = 0; xx < C; ++xx) v[xx] = 0.0f;
 #pragma unroll 1
-    for (uint32_t q = 0; q < QB; ++q)
-        logits_cols_smallm_q<NR, KLO + 1, K, C>(a, w, q, lane, j0, N, a_ld, v);
+        for (uint32_t q = 0; q < QB; ++q)
+            logits_cols_smallm_q<KLO + 1, K, C>(a, w, q, lane, j0, N, a_ld, r, v);
 #pragma unroll 1
-    for (uint32_t q = QB; q < kWaves; ++q)
-        logits_cols_smallm_q<NR, KLO, K, C>(a, w, q, lane, j0, N, a_ld, v);
+        for (uint32_t q = QB; q < kWaves; ++q)
+            logits_cols_smallm_q<KLO, K, C>(a, w, q, lane, j0, N, a_ld, r, v);
+        if (lane == r)
 #pragma unroll
-    for (uint32_t x = 0; x < C; ++x) {
-        float out = 0.0f;
-#pragma unroll
-        for (uint32_t i = 0; i < NR; ++i)
-            if (i == lane) out = v[x][i];
-        if (lane < NR && j0 + x < N) c[(size_t)lane * c_ld + j0 + x] = out;
+            for (uint32_t x = 0; x < C; ++x)
+                if (j0 + x < N) c[(size_t)r * c_ld + j0 + x] = v[x];
     }
 }
 

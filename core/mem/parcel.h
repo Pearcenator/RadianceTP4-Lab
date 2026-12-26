@@ -204,6 +204,9 @@ public:
     bool    enabled() const { return cap_slots_ > 0 && !ranks_.empty(); }
     int     tp() const { return (int)ranks_.size(); }
     int64_t rank_entry_bytes(int r) const { return (r >= 0 && r < tp()) ? ranks_[(size_t)r].entry_bytes : 0; }
+    /* The physical device ordinal of rank r's slab (not the rank index: --devices may be
+     * non-zero-based). -1 when r names no rank. */
+    int     rank_device(int r) const { return (r >= 0 && r < tp()) ? ranks_[(size_t)r].device : -1; }
     int64_t capacity_slots() const { return cap_slots_; }
     int64_t cap_bytes_per_card() const { return cap_bytes_per_card_; }
     void*   rank_at(int r, int32_t slot) const {
