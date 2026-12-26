@@ -1274,8 +1274,9 @@ int moe_iqr_launch(const RadArgs* a, RadStream stream, int ncls) {
         const RadTensor* Q = r4d_opt(a, (ncls == 4 ? 13 : ncls == 1 ? 7 : 9) + 1);
         const RadTensor* Sc = r4d_opt(a, (ncls == 4 ? 13 : ncls == 1 ? 7 : 9) + 2);
         const double lim = r4d_getf(a, "limit", 0.0);
+        int lim_exp = 0;
         if (!Q || !Sc || !Q->data || !Sc->data || Q->dtype != RAD_I8 || Sc->dtype != RAD_F32 ||
-            !(lim > 0.0) || std::frexp(lim, nullptr) != 0.5 || N % 128 != 0) return R4D_NO(RAD_E_SHAPE);
+            !(lim > 0.0) || std::frexp(lim, &lim_exp) != 0.5 || N % 128 != 0) return R4D_NO(RAD_E_SHAPE);
         long long Tq = 0, Ts = 0;
         const long long ql = r4d_rows_pitch(Q, N, &Tq);
         const long long sl = r4d_rows_pitch(Sc, N / 128, &Ts);
