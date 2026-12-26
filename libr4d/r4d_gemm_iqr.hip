@@ -547,7 +547,13 @@ template <class F, uint32_t NT, uint32_t MW>
 __device__ __forceinline__ void iqr_m64_body(R4D_IQR_M64_PARAMS) {
     using D = Dec<F>;
     constexpr uint32_t FK = kFK, FN = NT * 16, FM = MW * 16, kU = FK / kBlock;
-    __shared__ uint8_t s_b[FN * lds_pitch<FK>()];
+    /* The activation tile is staged one 128-K half of an FK chunk at a time, in a single
+     * buffer: halving s_b (FK -> kBlock) takes the MW=8, NT=4 forms under 32 KiB of LDS with
+     * the per-wave transpose tiles, and loading a half only when it is staged keeps the
+     * next half's Stage8 chunks and the next unit's Raw out of the registers held through a
+     * half's WMMA steps (the FK-wide double prefetch spilled every NT=4 form). Each half's
+     * fold still ends its 128-K block, so the accumulation order is the FK loop's. */
+    __shared__ uint8_t s_b[FN * lds_pitch<kBlock>()];
     __shared__ __attribute__((aligned(16))) int8_t s_tab[D::kTab];
     __shared__ __attribute__((aligned(16))) uint8_t s_tr[MW * kTrBytes];
 
@@ -560,6 +566,7 @@ __device__ __forceinline__ void iqr_m64_body(R4D_IQR_M64_PARAMS) {
     c.tab = s_tab;
     uint8_t* const tr = s_tr + wave * kTrBytes;
     D::stage(s_tab, c, tid, MW * kWave);
+    __syncthreads();   /* the table */
 
     const uint32_t m0 = blockIdx.x * FM, n0 = blockIdx.y * FN;
     const uint32_t wrow0 = m0 + wave * 16u;
@@ -576,61 +583,36 @@ __device__ __forceinline__ void iqr_m64_body(R4D_IQR_M64_PARAMS) {
     const uint8_t* bsrc = Bp + (size_t)(n0 + sn) * b_ld + sk;
     const uint32_t arow = wrow0 / 16u;
     const bool alive = wrow0 < rows;
-    const bool k_live = kbeg + sk + kSeg <= cols;
-
-    Stage8 pb[kBP];
-#pragma unroll
-    for (uint32_t p = 0; p < kBP; ++p) {
-        const uint32_t r = sn + p * kRPP;
-        pb[p] = stage8_load(bsrc + (size_t)p * kRPP * b_ld + kbeg, k_live && r < FN && n0 + r < nb);
-    }
-    typename D::Raw pf[kU], pfn[kU];
-#pragma unroll
-    for (uint32_t p = 0; p < kU; ++p) {
-        const uint32_t kb = kbeg / kBlock + p;
-        pf[p] = D::fetch(c, arow, kb, lane, alive && kb < c.nkb);
-    }
-    __syncthreads();   /* the table */
 
     for (uint32_t c0k = kbeg; c0k < kend; c0k += FK) {
 #pragma unroll
-        for (uint32_t p = 0; p < kBP; ++p) {
-            const uint32_t r = sn + p * kRPP;
-            if (r < FN) stage8_store<FK>(s_b, r, sk, pb[p]);
-        }
-        __syncthreads();
-        const uint32_t c1 = c0k + FK;
-        if (c1 < kend) {
-            const bool live = c1 + sk + kSeg <= cols;
+        for (uint32_t half = 0; half < kU; ++half) {
+            const uint32_t koff = c0k + half * kBlock;
+            const uint32_t kbu = koff / kBlock;
+            const bool live = koff + sk + kSeg <= cols;
+            typename D::Raw pf = D::fetch(c, arow, kbu, lane, alive && kbu < c.nkb);
 #pragma unroll
             for (uint32_t p = 0; p < kBP; ++p) {
                 const uint32_t r = sn + p * kRPP;
-                if (r < FN) pb[p] = stage8_load(bsrc + (size_t)p * kRPP * b_ld + c1, live && n0 + r < nb);
+                const Stage8 pb = stage8_load(bsrc + (size_t)p * kRPP * b_ld + koff,
+                                              live && r < FN && n0 + r < nb);
+                if (r < FN) stage8_store<kBlock>(s_b, r, sk, pb);
             }
-#pragma unroll
-            for (uint32_t p = 0; p < kU; ++p) {
-                const uint32_t kb = c1 / kBlock + p;
-                pfn[p] = D::fetch(c, arow, kb, lane, alive && kb < c.nkb);
-            }
-        }
-
-#pragma unroll
-        for (uint32_t p = 0; p < kU; ++p) {
-            const uint32_t kbu = c0k / kBlock + p;
+            __syncthreads();
             uint32_t w[16];
-            D::rows(pf[p], c, alive ? rb_ratio<F>(c, wrow0 + (lane & 15u), kbu) : 0.0f, w);
+            D::rows(pf, c, alive ? rb_ratio<F>(c, wrow0 + (lane & 15u), kbu) : 0.0f, w);
             D::unzero(c, arow, kbu, w);
             Stage8 a8[2];
             frag(w, tr, lane, a8);
 #pragma unroll
             for (uint32_t kk = 0; kk < kBlock / kK; ++kk) {
-                const uint32_t ks = p * kBlock + kk * kK;
+                const uint32_t ks = kk * kK;
                 const i2v af = frag_of(a8[kk / 4u], kk % 4u);
-                i2v bf[NT];
 #pragma unroll
-                for (uint32_t j = 0; j < NT; ++j) bf[j] = frag<FK>(s_b, j * 16, ks, lane);
-#pragma unroll
-                for (uint32_t j = 0; j < NT; ++j) raw[j] = mma_i8(af, bf[j], raw[j]);
+                for (uint32_t j = 0; j < NT; ++j) {
+                    const i2v bf = frag<kBlock>(s_b, j * 16, ks, lane);
+                    raw[j] = mma_i8(af, bf, raw[j]);
+                }
             }
             /* The unit's 128-K block is done: fold its sums. Units are 128-K aligned and a split's
              * slice is a whole number of FK chunks (narrow_ksplit), so every block ends here. */
@@ -682,10 +664,8 @@ __device__ __forceinline__ void iqr_m64_body(R4D_IQR_M64_PARAMS) {
                     }
                 }
             }
+            __syncthreads();   /* every wave read s_b before the next half overwrites it */
         }
-#pragma unroll
-        for (uint32_t p = 0; p < kU; ++p) pf[p] = pfn[p];
-        __syncthreads();
     }
 
     /* The int8 narrow tile's store: eight consecutive weight rows of one token a lane a tile, one
@@ -744,7 +724,7 @@ __device__ __forceinline__ void iqr_m64_body(R4D_IQR_M64_PARAMS) {
 /* The kernel around the body, whose blocks past the split's K return at once: CH `r4dchain` is
  * the chained form (r4d_chain.h). */
 template <class F, uint32_t NT, uint32_t MW, class CH>
-__global__ __launch_bounds__(MW * kWave) R4D_WAVES(MW >= 8u || F::B >= 6u ? 4u : 6u)
+__global__ __launch_bounds__(MW * kWave) R4D_WAVES(MW >= 8u || F::B >= 6u || NT >= 4u ? 4u : 6u)
 void iqr_m64_kernel(R4D_IQR_M64_PARAMS) {
     if (CH::on) r4d_chain_wait_vec();
     iqr_m64_body<F, NT, MW>(c0, Bp, Sb, Y, C, Ctr, rows, cols, nb, b_ld, sb_ld, ck);
