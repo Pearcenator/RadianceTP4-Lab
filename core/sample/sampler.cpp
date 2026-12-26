@@ -409,6 +409,10 @@ int Sampler::declare(RadBuilder* b, const SamplerConfig& cfg) {
 }
 
 int Sampler::stage_alloc() {
+    /* Fresh staging (and possibly a fresh buf_params_): no cached upload describes it, even
+     * if the allocator reuses the old greedy_stage_ address. */
+    params_cached_stage_ = nullptr;
+    params_cached_n_ = -1;
     const int64_t rows = rows_for(cfg_);
     /* At most one entry per request; reserved here so a coupled step never allocates. */
     couple_build_.seqs.reserve((size_t)cfg_.max_seqs);
@@ -484,6 +488,10 @@ void Sampler::stage_free() {
     greedy_stage_ = nullptr;
     late_stage_   = nullptr;
     cur_stage_    = nullptr;
+    /* The device plane is freed with the staging; a re-alloc at the same address must not
+     * hit the greedy-upload cache and skip its first upload. */
+    params_cached_stage_ = nullptr;
+    params_cached_n_ = -1;
     hist_stage_   = nullptr;
     brk_stage_    = nullptr;
     ngram_stage_    = nullptr;
@@ -768,6 +776,9 @@ int Sampler::build_step(const std::vector<Request*>& reqs, int64_t step) {
     any_ngram_wl_ = false;
     any_couple_ = false;
     cur_stage_ = params_stage_;
+    /* This build's upload overwrites buf_params_; a cached greedy upload no longer describes it. */
+    params_cached_stage_ = nullptr;
+    params_cached_n_ = -1;
     short_.issued = false;
     lp_rows_.clear();
     /* The evidence snapshot this build owns; build_greedy never touches it. */
@@ -1324,13 +1335,32 @@ int Sampler::run(RadCtx* c, rad_buf logits, rad_buf out_tokens) {
     /* Async copies on the compute stream, only of what some row reads. The mask is 19 KiB per
      * constrained sequence at a 151K vocab, which keeps a host-side grammar affordable
      * (spec §13). */
-    RAD_TRY(rad_memcpy_async(rad_buf_ptr(c, buf_params_), cur_stage_,
-                             n_seq_ * (int64_t)sizeof(DeviceSampleParams), s));
-    /* Late rows only for a build_step build; build_greedy clears any_late_. */
-    const bool late = any_late_;
-    if (late)
+    if (cur_stage_ == greedy_stage_ && params_cached_stage_ == greedy_stage_ &&
+        params_cached_n_ == n_seq_) {
+        /* The greedy staging is immutable once filled and the device plane already holds
+         * exactly these rows from the previous pass on this stream; re-uploading them is
+         * pure PCIe traffic. */
+        ++run_stats_.params_skipped;
+    } else {
+        RAD_TRY(rad_memcpy_async(rad_buf_ptr(c, buf_params_), cur_stage_,
+                                 n_seq_ * (int64_t)sizeof(DeviceSampleParams), s));
+        ++run_stats_.params_uploaded;
+        if (cur_stage_ == greedy_stage_) {
+            params_cached_stage_ = greedy_stage_;
+            params_cached_n_ = n_seq_;
+        } else {
+            params_cached_stage_ = nullptr;
+            params_cached_n_ = -1;
+        }
+    }
+    /* Late rows only for a build_step build with a chain row to apply them to; build_greedy
+     * clears any_late_, and a greedy-only batch returns before the late stage. */
+    const bool late = any_late_ && any_chain;
+    if (late) {
         RAD_TRY(rad_memcpy_async(rad_buf_ptr(c, buf_params_late_), late_stage_,
                                  n_seq_ * (int64_t)sizeof(DeviceSampleParams), s));
+        ++run_stats_.late_uploaded;
+    }
     if (any_penalty || any_dry || any_ngram)
         RAD_TRY(rad_memcpy_async(rad_buf_ptr(c, buf_hist_), hist_stage_,
                                  n_seq_ * cfg_.max_hist * 4, s));
@@ -1349,12 +1379,19 @@ int Sampler::run(RadCtx* c, rad_buf logits, rad_buf out_tokens) {
     if (any_mask)
         RAD_TRY(rad_memcpy_async(rad_buf_ptr(c, buf_mask_), mask_stage_,
                                  n_seq_ * mask_words_ * 4, s));
-    if (any_couple_)
+    /* The verify planes are read only by the couple/trav stage behind the pick, which runs
+     * only for a chain row; a greedy-only batch never issues it, so neither plane is uploaded
+     * (the device copies, if any, are stale bytes no stage reads). */
+    if (any_couple_ && any_chain) {
         RAD_TRY(rad_memcpy_async(rad_buf_ptr(c, buf_couple_), couple_stage_,
                                  n_seq_ * (int64_t)sizeof(RadMtpCoupleState), s));
-    if (any_couple_ && trav_)
+        ++run_stats_.couple_uploaded;
+    }
+    if (any_couple_ && any_chain && trav_) {
         RAD_TRY(rad_memcpy_async(rad_buf_ptr(c, buf_trav_), trav_stage_,
                                  n_seq_ * 2 * (int64_t)sizeof(int32_t), s));
+        ++run_stats_.trav_uploaded;
+    }
 
     const RadOperand o_logits = opd_rows(logits, n_seq_);
     const RadOperand o_params = opd_rows(buf_params_, n_seq_);
@@ -1439,7 +1476,9 @@ int Sampler::run(RadCtx* c, rad_buf logits, rad_buf out_tokens) {
         RAD_TRY(issue(op_topk_, { o_logits, o_params, ci, cv, pairs }));
         RAD_TRY(issue(f.gather, { pairs, all }));
         RAD_TRY(issue(f.merge, { all, o_params, ci, cv }));
-        if (any_topp) RAD_TRY(issue(f.topp, { ci, cv, o_params }));
+        /* Compact rows are all top_k >= 2 chain rows, but a row at top_p outside (0, 1) needs
+         * no cut: any_topp is set only by such a row, so this is skipped when none needs it. */
+        if (any_topp) { ++run_stats_.topp_issued; RAD_TRY(issue(f.topp, { ci, cv, o_params })); }
         RAD_TRY(issue(f.pick, { ci, cv, o_params, o_tok }));
         RAD_TRY(issue(f.verify, { ci, cv, o_params, opd_rows(buf_couple_, n_seq_), o_tok,
                                   opd_rows(buf_trav_, n_seq_) }));
@@ -1465,10 +1504,10 @@ int Sampler::run(RadCtx* c, rad_buf logits, rad_buf out_tokens) {
         RAD_TRY(issue(op_topk_, { o_logits, o_params, o_ci, o_cv, opd_none() }));
     }
 
-    if (any_topp) RAD_TRY(issue(op_topp_,    { o_ci, o_cv, o_params }));
-    if (any_minp) RAD_TRY(issue(op_minp_,    { o_ci, o_cv, o_params }));
-    if (any_typ)  RAD_TRY(issue(op_typical_, { o_ci, o_cv, o_params }));
-    if (any_xtc)  RAD_TRY(issue(op_xtc_,     { o_ci, o_cv, o_params }));
+    if (any_topp) { ++run_stats_.topp_issued;    RAD_TRY(issue(op_topp_,    { o_ci, o_cv, o_params })); }
+    if (any_minp) { ++run_stats_.minp_issued;    RAD_TRY(issue(op_minp_,    { o_ci, o_cv, o_params })); }
+    if (any_typ)  { ++run_stats_.typical_issued; RAD_TRY(issue(op_typical_, { o_ci, o_cv, o_params })); }
+    if (any_xtc)  { ++run_stats_.xtc_issued;     RAD_TRY(issue(op_xtc_,     { o_ci, o_cv, o_params })); }
     if (late)
         RAD_TRY(issue(op_temp_late_, { o_cv, opd_rows(buf_params_late_, n_seq_) }));
 
