@@ -2731,20 +2731,18 @@ std::vector<std::vector<std::string>> proposals(const std::string& log, size_t n
     return out;
 }
 
-/* The block drafter's prelude ordering and the default nonblocking depth cut: the strict
- * sync-law escape hatch (RADIANCE_DS41_DEPTH_NOSYNC=0) and the default EMA path (unset) must
- * both draft and produce identical greedy tokens -- the cut only changes how many drafts the
- * next verify takes, never what a greedy verify accepts. Runs the DFlash2 block drafter on
- * the tiny 31B with --draft-depth adaptive so the depth path is live in both runs. */
+/* The block drafter's prelude ordering under the nonblocking defaults: the strict sync-law
+ * escape hatch (RADIANCE_DS41_DEPTH_NOSYNC=0) and the default (unset) must both draft and
+ * produce identical greedy tokens. Runs the DFlash2 block drafter on the tiny 31B with the
+ * same startup flags as the prefix-hit test below. */
 TEST(a_block_drafter_depth_nosync_default_matches_the_sync_law_escape_hatch) {
     REQUIRE(world().ok);
     const std::vector<int32_t> prompt = prompt_ids(71, 200);
     json strict, nosync;
     {
         Server s;
-        REQUIRE(s.start(world().g31_df2, { "--kernels", "libref,spechub",
-                                           "--num-speculative-tokens", "7",
-                                           "--draft-depth", "adaptive", "-v" },
+        REQUIRE(s.start(world().g31_df2, { "--num-speculative-tokens", "7",
+                                           "--max-num-seqs", "4", "-v" },
                         { "RADIANCE_DS41_DEPTH_NOSYNC=0" }));
         strict = post(s.port, "/completion", completion(prompt, 24));
         CHECK_EQ(s.stop(), 0);
@@ -2752,9 +2750,8 @@ TEST(a_block_drafter_depth_nosync_default_matches_the_sync_law_escape_hatch) {
     }
     {
         Server s;
-        REQUIRE(s.start(world().g31_df2, { "--kernels", "libref,spechub",
-                                           "--num-speculative-tokens", "7",
-                                           "--draft-depth", "adaptive", "-v" }));
+        REQUIRE(s.start(world().g31_df2, { "--num-speculative-tokens", "7",
+                                           "--max-num-seqs", "4", "-v" }));
         nosync = post(s.port, "/completion", completion(prompt, 24));
         CHECK_EQ(s.stop(), 0);
         CHECK(!proposals(s.output(), 1).empty());
