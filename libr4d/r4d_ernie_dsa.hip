@@ -251,7 +251,7 @@ __global__ __launch_bounds__(wmma_threads(HEADS)) void latent_mqa_wmma_32k(typen
         const float mn = __builtin_fmaxf(m, mx);
         const float corr = mn == -__builtin_inff() ? 1.0f : ex2(m - mn);
         float ps = 0.0f;
-        const unsigned char* va = vb + (sl * kDQ + n) * kVS + hh * 16;
+        unsigned char* va = vb + (sl * kDQ + n) * kVS + hh * 16;  /* rebased for half 2 below */
         v8h_t pf0, pf1, pf;
         if constexpr (I8_KV) {
 #pragma unroll
@@ -361,7 +361,7 @@ __global__ __launch_bounds__(wmma_threads(HEADS)) void latent_mqa_wmma_32k(typen
             }
         }
         __syncthreads();
-        if (sl >= 2) do_o();
+        if (sl >= 2) { va = vb + ((sl - 2) * kDQ + n) * kVS + hh * 16; do_o(); }  /* half-2: s_vt holds dims 256..511 */
 
 
     /* ---- out: the denominator is the two lanes' partial sums, and the sink's weight */

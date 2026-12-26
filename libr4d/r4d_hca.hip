@@ -251,7 +251,7 @@ __global__ __launch_bounds__(wmma_threads(HEADS)) void latent_mqa_wmma_32k(typen
         const float mn = __builtin_fmaxf(m, mx);
         const float corr = mn == -__builtin_inff() ? 1.0f : ex2(m - mn);
         float ps = 0.0f;
-        const unsigned char* va = vb + (sl * kDQ + n) * kVS + hh * 16;
+        unsigned char* va = vb + (sl * kDQ + n) * kVS + hh * 16;  /* rebased for half 2 below */
         v8h_t pf0, pf1, pf;
         if constexpr (I8_KV) {
 #pragma unroll
@@ -361,7 +361,7 @@ __global__ __launch_bounds__(wmma_threads(HEADS)) void latent_mqa_wmma_32k(typen
             }
         }
         __syncthreads();
-        if (sl >= 2) do_o();
+        if (sl >= 2) { va = vb + ((sl - 2) * kDQ + n) * kVS + hh * 16; do_o(); }  /* half-2: s_vt holds dims 256..511 */
 
 
     /* ---- out: the denominator is the two lanes' partial sums, and the sink's weight */
@@ -623,16 +623,18 @@ __global__ __launch_bounds__(128) void vha_postmix_wmma(
     const int tid  = (int)threadIdx.x, lane = tid & 31, wave = tid >> 5;
     const int n = lane & 15, hh = lane >> 4;
 
-    /* sm_u/sm_v are dead once s_mix is built, so s_mix aliases their storage:
-     * LDS drops from 3 arrays to max(2*H*64, H*72) + 64*72 bf16 (H=64: 34816 -> 18432 B). */
+    /* sm_u/sm_v stay separate: the mix-build loop reads them while writing s_mix, so
+     * s_mix must never alias them. Instead s_mix aliases s_xt: s_mix is dead once the
+     * mf fragments are loaded into registers, and the row loop's leading
+     * __syncthreads() guarantees no thread still reads s_mix before any s_xt write.
+     * LDS: 2*H*64 + max(H*72, 64*72) bf16 (H=64: 34816 -> 25600 B). */
+    __shared__ uint16_t sm_u[H * 64], sm_v[H * 64];
     __shared__ union {
-        uint16_t uv[2 * H * 64];
         uint16_t mix[H * kVhaWPitch];
-    } __align__(16) sm_uv_mix;
-    __shared__ __align__(16) uint16_t s_xt[kVhaWCols * kVhaWPitch];
-#define sm_u (sm_uv_mix.uv)
-#define sm_v (sm_uv_mix.uv + H * 64)
-#define s_mix (sm_uv_mix.mix)
+        uint16_t xt[kVhaWCols * kVhaWPitch];
+    } __align__(16) sm_mix_xt;
+#define s_mix (sm_mix_xt.mix)
+#define s_xt  (sm_mix_xt.xt)
 
     const int n_uv = H * rank;
     for (int idx = tid; idx < n_uv; idx += 128) {
@@ -722,9 +724,8 @@ __global__ __launch_bounds__(128) void vha_postmix_wmma(
                 (unsigned)f32_to_bf16(acc[6]) | (unsigned)f32_to_bf16(acc[7]) << 16);
         }
     }
-#undef sm_u
-#undef sm_v
 #undef s_mix
+#undef s_xt
 }
 
 /* ============================================================================ hca_compress */
