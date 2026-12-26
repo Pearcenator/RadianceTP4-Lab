@@ -1228,6 +1228,11 @@ TEST(mistrallarge5_reads_flash_schedule_and_declares_sequential_mtp) {
             for (const RecOp& o : b.ops) {
                 if (o.op == "router_scored_topk")
                     CHECK_EQ(pstr(&o, "score"), std::string("sigmoid_logit"));
+                if (o.op == "router_sigmoid_topk_scatter" ||
+                    o.op == "router_sigmoid_gemm_topk_scatter") {
+                    CHECK_EQ(pint(&o, "logit_bias"), 1);
+                    CHECK(param(&o, "score") == nullptr);
+                }
                 if (o.op == "dsa_token_score")
                     CHECK_EQ(pint(&o, "heads"), 8);
                 if (o.op == "gdp_update" || o.op == "gdp_chunk")
