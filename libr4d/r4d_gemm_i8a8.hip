@@ -616,20 +616,29 @@ __device__ __forceinline__ void kpar_fold_128(f8v& dst, const f8v& raw, const r4
  * SINGLE drops the next-group double buffers when each wave owns exactly one scale group). Targets
  * are rounded to multiples achievable at the block's wave count on a 4-SIMD WGP. */
 constexpr uint32_t kpar_waves(uint32_t sb, uint32_t nt, uint32_t kw = 4u, bool single = false) {
-    if (single) return nt == 1u ? 12u : nt <= 3u ? 9u : (sb == 256u ? 5u : 6u);
-    if (kw == 8u) return nt <= 2u ? 10u : 5u;
+    if (single) return nt == 1u ? 12u : nt == 2u ? 9u : nt == 3u ? 7u : (sb == 256u ? 5u : 6u);
+    /* v5 zero-spill sweep: the double-buffered (non-SINGLE) forms carry the next group's
+     * operand/scale buffers live, so at waves 8-10 they spilled 2-28 rows each. Capping
+     * NT<=3 at 6-8 waves gives them the VGPR headroom (still 0 scratch) without touching
+     * the SINGLE forms, which fit at the higher pins. */
+    if (kw == 8u) return nt == 1u ? 8u : nt == 2u ? 6u : 5u;
     if (sb == kBlock)
-        return nt <= 2u ? 10u : 5u;
-    return nt == 1u ? 10u : nt == 2u ? (kw == 1u ? 8u : 9u) : nt == 3u ? 8u : 7u;
+        return nt == 1u ? 8u : nt == 2u ? 6u : 5u;
+    /* KW=1 SB=256 NT=2: one wave owns both 128-K units x 2 token tiles double-buffered;
+     * still spilled 4-12 at waves 6, so this exact form runs at 5. */
+    if (kw == 1u && nt == 2u) return 5u;
+    return nt == 1u ? 8u : nt == 2u ? 6u : nt == 3u ? 6u : 7u;
 }
 
 /* Waves per SIMD for paired 2-tile-per-wave K-parallel blocks (gemm_i8_kpar2_kernel). */
 constexpr uint32_t kpar2_waves(uint32_t kw, uint32_t nt, uint32_t sb = kBlock) {
-    if (sb == 256u) return 6u;
+    if (sb == 256u) return 6u;  /* wired SB=256 kpar2 NT=1 dispatcher: 0/0, untouched */
     if (kw >= 24u) return 6u;
     if (kw >= 16u) return nt <= 2u ? 8u : 6u;
-    if (kw >= 12u) return nt == 1u ? 9u : 6u;
-    if (kw == 8u && nt == 1u) return 8u;
+    /* v5 zero-spill sweep: KW 8/12 non-SINGLE forms spilled up to 40 (240 VGPR at waves 6,
+     * 168-192 at waves 8-9). Cap NT=1 at 6 and NT=2 at 5 waves; SINGLE forms only gain headroom. */
+    if (kw >= 12u) return nt == 1u ? 6u : 4u;
+    if (kw == 8u) return nt == 1u ? 6u : 4u;
     return 6u;
 }
 
@@ -1182,6 +1191,46 @@ __device__ __forceinline__ void gemm_i8_kpar2_accum(
         out1[j] = acc_zero();
     }
 
+    if constexpr (NT == 2u) {
+        /* v5 zero-spill sweep: the double-buffered step2 below keeps both tiles' next-group
+         * abuf + bq + qbuf + asbuf live alongside two raw accumulators and spills 25 at the
+         * 256-VGPR cap (waves cannot help: 256 is the gfx1201 hardware ceiling). This
+         * streaming form folds each group before loading the next, keeping one abuf set
+         * and a 2-deep bq ping-pong live. Fold order per wave is unchanged (groups
+         * ascending, raw folded into out immediately), so the math is bit-identical. */
+        bool first = true;
+        for (uint32_t g = kw_id; g < ngrp; g += KW) {
+            Stage8 a0[2], a1[2];
+            r4d_u32x4 bq[2][4];
+            float asc[NT];
+            aload(abase0, g, a0);
+            const r4d_u32x4 q0 = saload(sabase0, g);
+            aload(abase1, g, a1);
+            const r4d_u32x4 q1 = saload(sabase1, g);
+            if constexpr (CH::on) { if (first) r4d_chain_wait_vec(); }
+            first = false;
+            bload(0u, g, bq[0]);
+            sbload(g, asc);
+#pragma unroll
+            for (uint32_t j = 0u; j < NT; ++j) {
+                if (j + 1u < NT) bload(j + 1u, g, bq[(j + 1u) & 1u]);
+                i2v bf[8];
+                kpar_unpack_b(bq[j & 1u], h, bf);
+                f8v r0 = rb_first<1>();
+#pragma unroll
+                for (uint32_t ks = 0u; ks < 8u; ++ks)
+                    r0 = mma_i8(frag_of(a0[ks >> 2], ks & 3u), bf[ks], r0);
+                kpar_fold_128<false>(out0[j], r0, q0, asc[j]);
+                f8v r1 = rb_first<1>();
+#pragma unroll
+                for (uint32_t ks = 0u; ks < 8u; ++ks)
+                    r1 = mma_i8(frag_of(a1[ks >> 2], ks & 3u), bf[ks], r1);
+                kpar_fold_128<false>(out1[j], r1, q1, asc[j]);
+            }
+        }
+        return;
+    }
+
     Stage8 abuf[2][2];
     r4d_u32x4 bq[2][4];
     r4d_u32x4 qbuf[2];
@@ -1366,7 +1415,7 @@ void gemm_i8_kpar_kernel(R4D_I8KPAR_PARAMS) {
  * cutting dispatch and chain atomics 8x. The launch pads to whole 8-tile groups (N a multiple of
  * 128) so every wave owns a valid tile; unchained cliff padding returns at block entry. */
 template <uint32_t SB, uint32_t NT, uint32_t WPB, class CH>
-__global__ __launch_bounds__(WPB * kWave) R4D_WAVES(8)
+__global__ __launch_bounds__(WPB * kWave) R4D_WAVES(5)
 void gemm_i8_kpar_pack_kernel(R4D_I8KPAR_PARAMS) {
     if constexpr (!CH::on) {
         if (blockIdx.x >= (((rows >> 4) + WPB - 1u) / WPB)) return;
@@ -2021,8 +2070,16 @@ void gemm_i8_kpar2_quant_fp8_single_kernel(
  * SB-column group (8th for SB=128, 16th for SB=256) runs batched r4d_fwht_wave<128> +
  * q8_pack4<true> into `(Q, S)` (for SB=256, rotating each 128-wide half independently under one
  * shared scale per 256 columns, matching relu2_clamped_had_quant_iq8r). */
+/* v5 zero-spill sweep: the relu2/had epilogue (FWHT + quant pack) adds live state over the
+ * plain kpar body, so even SINGLE forms spilled 4-18 rows at waves 9-12. Cap this kernel
+ * at NT=1:8 / NT=2:6 / NT>=3:6 waves; the plain kpar pins above are unaffected. */
+constexpr uint32_t relu2_kpar_waves(uint32_t sb, uint32_t nt, uint32_t kw, bool single) {
+    const uint32_t w = (kw == 1u && nt == 2u && sb == kBlock) ? 8u : kpar_waves(sb, nt, kw, single);
+    const uint32_t cap = nt == 1u ? 8u : 6u;
+    return w < cap ? w : cap;
+}
 template <uint32_t KW, uint32_t SB, uint32_t NT, bool SINGLE, class CH>
-__global__ __launch_bounds__(KW * kWave) R4D_WAVES((KW == 1u && NT == 2u && SB == kBlock) ? 8u : kpar_waves(SB, NT, KW, SINGLE))
+__global__ __launch_bounds__(KW * kWave) R4D_WAVES(relu2_kpar_waves(SB, NT, KW, SINGLE))
 void gemm_i8_kpar_relu2_had_i8g_kernel(
     const uint8_t* __restrict__ Ap, const uint16_t* __restrict__ Sa,
     const int8_t* __restrict__ Bp, const float* __restrict__ Sb,
