@@ -205,10 +205,16 @@ __device__ __forceinline__ void wht6_handshake(unsigned int* peer_flags, unsigne
   if (tid == 0) {
     if (drain == 2) __threadfence_system();
     store_sys_rel(&peer_flags[b], s);
+    /* Relaxed poll + sleep, as in r4d_ar_word_handshake (r4d_ar_seq.h): an ACQUIRE load on
+     * every poll pays a system-scope cache invalidate each iteration. The single acquire
+     * below (acq) covers the re-hash's reads once the flag has arrived. */
     unsigned long long z = 0;
-    while (r4d_ar_seq_behind(load_sys_acq(&my_flags[b]), s)) {
+    while (r4d_ar_seq_behind(__hip_atomic_load(&my_flags[b], __ATOMIC_RELAXED,
+                                               __HIP_MEMORY_SCOPE_SYSTEM), s)) {
       if (++z > R4D_AR_SPIN_MAX) __builtin_trap();
+      __builtin_amdgcn_s_sleep(1);
     }
+    (void)load_sys_acq(&my_flags[b]);
   }
   __syncthreads();
   if (acq) __threadfence_system();
