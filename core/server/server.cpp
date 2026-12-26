@@ -24,6 +24,7 @@
 
 #include <algorithm>
 #include <cmath>
+#include <cstdlib>
 #include <chrono>
 #include <thread>
 
@@ -38,6 +39,29 @@ Server::Server(const Deps& d, const ServerOptions& o)
     if (!opt_.kv_cache_dtype.empty())
         metrics_.set_cache_config(opt_.kv_cache_dtype, opt_.kv_block_size, opt_.prefix_cache,
                                   opt_.prefix_cache_mib);
+    const char* shared = std::getenv("RADIANCE_SHARED_HEADS");
+    const char* legacy = std::getenv("RADIANCE_DS41_SHARED_HEADS");
+    if (deps_.tok && (shared ? std::string_view(shared) == "1"
+                            : legacy && std::string_view(legacy) == "1")) {
+        const auto ds = deps_.tok->find("<｜User｜>");
+        if (ds >= 0) user_markers_.push_back({ds});
+        if (shared) {
+            const auto inst = deps_.tok->find("[INST]");
+            if (inst >= 0) user_markers_.push_back({inst});
+            /* Match the whole ChatML role. im_start alone would select the
+             * system message. Require a real control ID at the beginning. */
+            const auto im = deps_.tok->find("<|im_start|>");
+            if (im >= 0) {
+                auto user = deps_.tok->encode("<|im_start|>user\n", false, true);
+                if (user.size() > 1 && user.front() == im)
+                    user_markers_.push_back(std::move(user));
+            }
+        }
+    }
+    if (const char* v = std::getenv("RADIANCE_PREFIX_TRACE"))
+        trace_prefix_ = std::string_view(v) == "1";
+    if (const char* v = std::getenv("RADIANCE_PREFIX_TRACE_HEADER"); trace_prefix_ && v && *v)
+        prefix_trace_header_ = v;
     lim_.model_id = opt_.model_id;
     lim_.version = opt_.version;
     lim_.max_ctx = opt_.max_ctx;
@@ -697,6 +721,22 @@ int Server::submit_all(const OaiRequest& r, std::vector<Generation>* gens, ApiEr
             g.index = idx;
             g.prompt_index = (int)p;
             g.sink = std::make_shared<Sink>();
+            if (r.endpoint == Endpoint::Chat && n_choices == 1 && !r.prompts[p].media) {
+                g.sink->prefix_trace = r.prefix_trace;
+                /* An optional split hint only. Use positions in the actual token
+                 * stream, including BOS. Unrecognized templates can still learn
+                 * a fork from the second request through CacheHit::branch_at. */
+                if (!user_markers_.empty()) {
+                    const auto& ids = r.prompts[p].tokens;
+                    auto first = ids.end();
+                    for (const auto& marker : user_markers_) {
+                        auto hit = std::search(ids.begin(), first, marker.begin(), marker.end());
+                        if (hit != first) first = hit;
+                    }
+                    if (first != ids.end())
+                        g.sink->shared_head = (int32_t)(first - ids.begin());
+                }
+            }
             if (r.want_logprobs) g.sink->enable_logprobs(r.n_logprobs);
             g.think.start(r.sp.reasoning);
             g.detok = deps_.tok->detokenizer(r.stop, r.preserved_tokens);
@@ -1869,6 +1909,19 @@ HttpResponse Server::handle_chat(const HttpRequest& req) {
     ApiError err;
     if (parse_chat_request(req.body, odeps_, lim_, &r, &err) < 0)
         return error_response(err, req.peer);
+    if (trace_prefix_ && r.n_choices() == 1 && !r.prompts[0].media) {
+        /* Only the client's ephemeral UUIDv4. Ignore missing or malformed
+         * headers, never fall back to the peer, account or session name. */
+        const auto key = req.header(prefix_trace_header_);
+        bool valid = key.size() == 36 && key[14] == '4' &&
+                     std::string_view("89ab").find(key[19]) != std::string_view::npos;
+        for (size_t i = 0; valid && i < key.size(); ++i) {
+            const char c = key[i];
+            valid = (i == 8 || i == 13 || i == 18 || i == 23) ? c == '-'
+                    : (c >= '0' && c <= '9') || (c >= 'a' && c <= 'f');
+        }
+        if (valid) r.prefix_trace = key;
+    }
     return serve(req, r);
 }
 

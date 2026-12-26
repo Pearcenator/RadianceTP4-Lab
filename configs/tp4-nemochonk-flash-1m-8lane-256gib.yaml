@@ -1,7 +1,9 @@
 # 4 x 32 GiB Radeon AI PRO R9700 (128 GiB VRAM); 256 GiB installed host RAM.
 # 8-lane long-context TP4 preset for NemoChonk-Flash-422B-A24B-Preview
-# (165.60 GiB IQ3R-Pruned GPTQ). Keeps `kv-streaming: "off"` so resident FP8 SDSA KV
-# stays at full speed inside VRAM (SDSA KV streaming is supported if oversubscribing beyond VRAM).
+# (165.60 GiB IQ3R-Pruned GPTQ). Uses Candidate 1B SDSA FP8 KV streaming with
+# `mtp-fp8-kv: "on"` (single 13-layer FP8 core KV group) and 1.5M shared host-mirror
+# tokens. Pair with `RAD_NEMO_SHARED_MIRROR=1 RADIANCE_NEMO_WARM_KV=1` to cut the TP4
+# host mirror 4x (19.5 GiB shared vs 78 GiB replicated) with selective warm-ring eviction.
 # Edit `model:` and `draft-vocab:` paths before starting.
 server:
   host: 127.0.0.1
@@ -24,7 +26,8 @@ models:
     embedding-placement: ram
     vision-tower-placement: ram
     kv-cache-dtype: fp8
-    kv-streaming: "off"
+    kv-streaming: "on"
+    kv-host-tokens: 1572864
     max-model-len: 1048576
     max-num-seqs: 8
     max-num-batched-tokens: 4096
@@ -52,6 +55,7 @@ models:
         draft-vocab: /models/nemochonk-draft-vocab.txt
         draft-vocab-rows: 49152
         expert-split: width
+        mtp-fp8-kv: "on"
         shortcut-overlap: "off"
         weight-prefetch: "off"
     temp: 1.0

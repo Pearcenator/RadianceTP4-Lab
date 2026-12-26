@@ -3,12 +3,14 @@
 
 #include "device/device.h"
 #include "kvstream/bind.h"
+#include "kvstream/warm.h"
 #include "runtime/wtab.h"
 #include "sched/mem_iface.h"
 
 #include <algorithm>
 #include <atomic>
 #include <cstdlib>
+#include <cstring>
 #include <memory>
 #include <mutex>
 #include <unordered_map>
@@ -74,6 +76,9 @@ struct StageState {
     StagePipe  pipe;
     StageSrc   src;
     bool       warned_ride = false;
+    /* Only the streamed SDSA group can enter here. Keep the existing bulk
+     * sink/tail fill on a cold first prefill. */
+    int        warm_group = -1;
 };
 
 std::mutex g_stage_mu;
@@ -94,6 +99,59 @@ StageState* stage_state(const Ctx* c, bool create) {
 bool trace_stage() {
     static const bool on = std::getenv("RADIANCE_KV_STAGE_TRACE") != nullptr;
     return on;
+}
+
+bool warm_enabled(const Ctx* c) {
+    static const bool on = [] {
+        const char* v = std::getenv("RADIANCE_NEMO_WARM_KV");
+        return v && std::strcmp(v, "1") == 0;
+    }();
+    const char* arch = on && c->program() ? c->program()->meta.arch_id : nullptr;
+    return arch && std::strcmp(arch, "mistrallarge5") == 0;
+}
+
+/* Stage and ring alias the same allocation. Before any stage writes, evict:
+ *  1. the physical slots its mirror copies overwrite, including joined gaps;
+ *  2. the physical slots written directly by kv_store_fp8ds;
+ *  3. every layer's previous mapping for a token being written. Otherwise
+ *     kv_store_streamed, which sees res but no reverse map in Stage, could write to an
+ *     old ring slot inside the stage and corrupt another token there.
+ * A mixed batch need not evict an entire decoder's history merely because its
+ * last token changed. The slot map was uploaded on this rank's compute stream
+ * before run_step. No device metadata is read back or cached on the host. */
+bool warm_prune(Ctx* c, const KVPoolBinding& kb, const RadKVGroupBatch& g, int64_t tokens,
+                int64_t blocks, int64_t layers) {
+    const RadKVStream& k = *g.stream;
+    if (g.block_size != 1 || k.block_bytes != 528 || !g.slot_mapping || !kb.base ||
+        !k.host || !k.res || !k.slot_block || !k.slot_state || !k.ctl ||
+        blocks <= 0 || blocks > INT32_MAX || k.slots <= 0 || k.slots >= blocks ||
+        layers <= 0 || layers > INT32_MAX / k.slots || tokens <= 0 || tokens > INT32_MAX / layers ||
+        k.host_layer_stride != blocks * 528 || k.host_bytes % k.host_layer_stride ||
+        kb.ring.layer_stride != k.slots * 528 || kb.ring.bytes != layers * k.slots * 528 ||
+        kb.stage.bytes != k.host_layer_stride || kb.stage_runs.empty()) return false;
+    const auto& ranges = kb.has_copy_runs ? kb.copy_runs : kb.stage_runs; // as in stage_src()
+    for (const KVStageRun& r : ranges)
+        if (r.off < 0 || r.off % 528 || r.bytes <= 0 || r.bytes % 528 ||
+            r.off > kb.stage.bytes - r.bytes) return false;
+
+    const WarmKV a{k.res, k.slot_block, k.slot_state, g.slot_mapping, (uint32_t)blocks,
+                   (uint32_t)k.slots, (uint32_t)layers, (uint32_t)tokens};
+    const bool host = device_is_host();
+    if (host && rad_stream_sync(c->stream()) < 0) return false;
+    auto drop = [&](WarmOp op, uint32_t start, uint32_t count) {
+        if (host) {
+            for (uint32_t i = 0; i < count; ++i) warm_drop(a, op, start + i);
+            return true;
+        }
+#if defined(RAD_HAVE_HIP) && RAD_HAVE_HIP
+        return rad_warm_kv_launch(&a, op, start, count, (void*)c->stream()) == 0;
+#else
+        return false;
+#endif
+    };
+    for (const KVStageRun& r : ranges)
+        if (!drop(WarmOp::Copy, (uint32_t)(r.off / 528), (uint32_t)(r.bytes / 528))) return false;
+    return drop(WarmOp::Store, 0, a.tokens) && drop(WarmOp::Owner, 0, a.layers * a.tokens);
 }
 
 /* Under RADIANCE_KV_STAGE_TRACE, one line per pass that staged: the bytes it moved against the
@@ -181,6 +239,38 @@ void kvstream_enter(Ctx* c, const RadBatch* b) {
             }
             return true;
         };
+        const int gi_warm = (int)b->kv[i].group;
+        const bool warming = st.warm_group == gi_warm;
+        if (warming && kb->depth == 1) {
+            /* Re-prune each staged pass, including the serial drafter. Closing
+             * the gate forces a real resolve on return, even for small ids. */
+            if (IKVManager* kv = c->kv_iface()) kv->set_stream_gate(gi_warm, false);
+            if (warm_prune(c, *kb, b->kv[i], b->n_tok, blocks, layers)) {
+                static std::atomic<bool> said{false};
+                if (log_once(said))
+                    RAD_INFO("NemoChonk warm KV: selective eviction active, %lld layers x %lld "
+                             "slots, %lld incoming tokens; see kv streaming lookups/misses",
+                             (long long)layers, (long long)ks->slots, (long long)b->n_tok);
+            } else {
+                /* A partial launch may already have evicted some rows. Wipe
+                 * even on a second consecutive Stage pass. Keep the resolve
+                 * gate closed: a failure local to rank 0 must never promise
+                 * identity on behalf of a rank that kept a scrambled map. */
+                if (!wipe_maps()) {
+                    st.warm_group = -1;
+                    kb->stage_dirty = false;  // force a fresh clear if kvstage_run is entered
+                    kb->handoff_runs.clear();
+                    kb->handoff_valid = false;
+                    rad_step_fail(c, "NemoChonk warm KV: full map reset failed");
+                    continue;
+                }
+                static std::atomic<bool> said{false};
+                if (log_once(said))
+                    RAD_WARN("NemoChonk warm KV: unsupported stage or launch failure, "
+                             "falling back to full map reset and demand refill");
+            }
+            kb->stage_dirty = true; // both paths handled invalidation before the first ride
+        }
         if (cov == 2 && kb->depth == 0) {
             /* In-ring covered prefill reset: wipe dirty/scrambled maps and restore only
              * pre-existing prefix blocks (if any) at block-id identity. Fresh prompts (ctx == 0)
@@ -211,6 +301,14 @@ void kvstream_enter(Ctx* c, const RadBatch* b) {
             } else {
                 kb->stage_dirty = false;
             }
+        } else if (was_dirty && kb->depth == 0 && warming && cov == 0) {
+            /* stage_pipe_drain above ordered the last DMA. The resolver
+             * recounts free reverse entries each launch, so keep its hand,
+             * epoch, heat of surviving slots and cumulative counters. */
+            kb->stage_dirty = false;
+            kb->handoff_runs.clear();
+            kb->handoff_valid = false;
+            if (IKVManager* kv = c->kv_iface()) kv->set_stream_gate(gi_warm, false);
         } else if (was_dirty && kb->depth == 0) {
             if (blocks > 0 && layers > 0 && ks->slots > 0 && ks->slots < blocks) {
                 /* A list of the pass that just ended lands before the refill, not after it. */
@@ -269,6 +367,9 @@ void kvstream_enter(Ctx* c, const RadBatch* b) {
                 }
             }
         }
+        if (kb->depth == 0 && warm_enabled(c))
+            st.warm_group = (!kb->stage_dirty && cov == 0 && b->phase == RAD_PHASE_DECODE &&
+                             bb == 528 && b->kv[i].block_size == 1) ? gi_warm : -1;
         /* The history one layer can read, up to the longest sequence's end, for the report. */
         if (kb->stage.bytes > 0 && b->kv[i].block_size > 0 && b->kv[i].stream->block_bytes > 0) {
             const int64_t reach = b->max_ctx_len + b->max_q_len;

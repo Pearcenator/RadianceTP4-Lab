@@ -2969,6 +2969,41 @@ TEST(snapshot_evictions_and_cut_hits_are_counted_by_reason) {
     CHECK_NEAR(value("radiance:prefix_hit_cut_tokens_total" + L + "}"), 76092.0, 1e-9);
 }
 
+/* A traced pair may share less with its previous prompt than the cache can serve.
+ * The trace stages have separate totals and only the usual model and engine labels. */
+TEST(prefix_trace_exports_aggregate_stage_counters) {
+    Metrics m("m", 1024);
+    server::SchedMetrics s;
+    s.attn_cached_tokens = 960;
+    s.prefix_checkpoint_tokens = 832;
+    s.linear_cached_tokens = 800;
+    s.prefix_trace_pairs = 2;
+    s.prefix_trace_prompt_tokens = 1180;
+    s.prefix_trace_common_tokens = 766;
+    s.prefix_trace_attn_tokens = 720;
+    s.prefix_trace_checkpoint_tokens = 688;
+    s.prefix_trace_covered_tokens = 672;
+    m.sample(s);
+    m.sample(s);  /* repeated scrape of the same counters */
+    PromDoc d = parse_prom(m.render());
+    CHECK_EQ((int)d.errors.size(), 0);
+    auto counter = [&d](const std::string& name, double value) {
+        CHECK_EQ(d.type[name], std::string("counter"));
+        auto it = d.samples.find(name + "{model_name=\"m\",engine=\"0\"}");
+        CHECK(it != d.samples.end() && it->second == value);
+    };
+    counter("radiance:attn_cached_tokens_total", 960);
+    counter("radiance:prefix_checkpoint_tokens_total", 832);
+    counter("radiance:linear_cached_tokens_total", 800);
+    counter("vllm:prefix_cache_hits_total", 800);
+    counter("radiance:prefix_trace_pairs_total", 2);
+    counter("radiance:prefix_trace_prompt_tokens_total", 1180);
+    counter("radiance:prefix_trace_common_tokens_total", 766);
+    counter("radiance:prefix_trace_attn_tokens_total", 720);
+    counter("radiance:prefix_trace_checkpoint_tokens_total", 688);
+    counter("radiance:prefix_trace_covered_tokens_total", 672);
+}
+
 /* The decode-only steps --prefill-interleave ran are a counter beside the step counts. */
 TEST(the_steps_a_prefill_interleave_held_are_counted) {
     Metrics m("m", 1024);
@@ -6433,6 +6468,93 @@ TEST(a_chat_prompt_gets_the_tokenizers_bos_once) {
     REQUIRE(parse_chat_request(R"({"messages":[{"role":"user","content":"hi"}]})", d, lim, &n,
                                &e) == RAD_OK);
     CHECK(n.prompts[0].tokens == text);
+}
+
+TEST(chat_prefix_hints_are_private_opt_in_and_use_rendered_token_positions) {
+    struct Tok : FakeTokenizer {
+        /* FakeTemplate emits <user>, and FakeTokenizer maps bytes directly. */
+        int32_t find(std::string_view s) const override { return s == "<｜User｜>" ? 'u' : -1; }
+    } tok;
+    struct Capture : FakeScheduler {
+        std::string trace;
+        int32_t head = -1;
+        uint64_t submit(Request&& r) override {
+            const auto* sink = static_cast<Sink*>(r.sink);
+            trace = sink->prefix_trace;
+            head = sink->shared_head;
+            return FakeScheduler::submit(std::move(r));
+        }
+    } sched;
+    const std::string key = "a1877166-66bc-43d6-a30a-40c4e65af067";
+    for (bool enabled : {false, true}) {
+        const auto init = [&](const char* name) {
+            const char* old = std::getenv(name);
+            const std::string before = old ? old : "";
+            setenv(name, enabled ? "1" : "0", 1);
+            return before;
+        };
+        auto trace = init("RADIANCE_PREFIX_TRACE");
+        auto heads = init("RADIANCE_DS41_SHARED_HEADS");
+        Fixture f(Fixture::Tweak{[&](ServerOptions&, Deps& d) {
+            d.tok = &tok;
+            d.sched = &sched;
+        }});
+        auto restore = [](const char* name, const std::string& value) {
+            if (value.empty()) unsetenv(name); else setenv(name, value.c_str(), 1);
+        };
+        restore("RADIANCE_PREFIX_TRACE", trace);
+        restore("RADIANCE_DS41_SHARED_HEADS", heads);
+        HttpRequest q;
+        q.method = "POST";
+        q.path = "/v1/chat/completions";
+        q.body = R"({"messages":[{"role":"system","content":"abc"},{"role":"user","content":"hi"}]})";
+        for (const auto& header : {key, std::string("malformed"), std::string()}) {
+            q.headers["x-radiance-prefix-trace"] = header;
+            auto answer = f.srv->router().dispatch(q);
+            CHECK_EQ(answer.status, 200);
+            CHECK_EQ(sched.trace, enabled && header == key ? key : std::string());
+            CHECK_EQ(sched.head, enabled ? 12 : 0);
+            CHECK(sched.last_label.empty());
+            CHECK(answer.body.find(key) == std::string::npos);
+        }
+        sched.join_all();
+        sched.check_reaped();
+    }
+}
+
+TEST(shared_checkpoint_chatml_hints_skip_the_system_role_and_honor_bos) {
+    struct ChatML : FakeTokenizer {
+        int32_t find(std::string_view s) const override {
+            return s == "<|im_start|>" ? '<' : -1;
+        }
+        std::vector<int32_t> encode(const std::string& s, bool bos, bool special) const override {
+            // FakeTemplate represents each role as <role>.
+            return FakeTokenizer::encode(s == "<|im_start|>user\n" ? "<user>" : s, bos, special);
+        }
+    } tok;
+    struct Capture : FakeScheduler {
+        int32_t pos = -1;
+        uint64_t submit(Request&& r) override {
+            pos = static_cast<const Sink*>(r.sink)->shared_head;
+            return FakeScheduler::submit(std::move(r));
+        }
+    } sched;
+    tok.add_bos = true;
+    const char* key = "RADIANCE_SHARED_HEADS";
+    const char* old = std::getenv(key);
+    const std::string saved = old ? old : "";
+    setenv(key, "1", 1);
+    Fixture f(Fixture::Tweak{[&](ServerOptions&, Deps& deps) {
+        deps.tok = &tok;
+        deps.sched = &sched;
+    }});
+    if (old) setenv(key, saved.c_str(), 1);
+    else unsetenv(key);
+    auto answer = chat_post(f, R"({"messages":[{"role":"system","content":"abc"},{"role":"user","content":"hi"}]})");
+    CHECK_EQ(answer.status, 200);
+    CHECK_EQ(sched.pos, 12);   // BOS + <system>abc
+    sched.join_all();
+    sched.check_reaped();
 }
 
 /* A chat prompt names where its rendered history ends (Request::history_end): before the

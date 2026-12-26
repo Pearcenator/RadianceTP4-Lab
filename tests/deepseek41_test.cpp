@@ -766,6 +766,8 @@ struct StepRun {
         ds41_encs(b);
         if (quant_q) {
             RadEncoding i8h = rad_enc_affine(RAD_I8, RAD_BF16, 1, 128);
+            // The fused connector consumes rotated codes. Plain affine i8 never selects it.
+            rad_enc_copy_str(i8h.transform, "fwht128");
             b.encs.push_back({ "attn_q_a.weight", i8h });
             b.encs.push_back({ "attn_kv.weight", i8h });
         }
@@ -1228,7 +1230,8 @@ struct SpeedEnv {
                                "RADIANCE_DS41_QKV_MULTI", "RADIANCE_DS41_COUPLE_QTEMP",
                                "RADIANCE_DS41_DSPARK_CAND", "RADIANCE_DS41_FUSE_CONN",
                                "RADIANCE_DS41_ENGRAM_GATHER_AHEAD", "RADIANCE_DS41_SPLIT_INDEX",
-                               "RADIANCE_DS41_CED_COMPACT" }) {
+                               "RADIANCE_DS41_BOUND_GATHER_AHEAD", "RADIANCE_DS41_CED_SKIP",
+                               "RADIANCE_DS41_CED_COMPACT", "RADIANCE_DS41_INDEX_SHORT" }) {
             const char* v = std::getenv(n);
             saved.push_back({ n, v ? v : "", v != nullptr });
             unsetenv(n);
@@ -1304,6 +1307,91 @@ int notes_matching(const SpeedDecl& r, const std::string& text) {
 }
 
 }  // namespace
+
+/* The short selector may replace scoring only when no live position would be pruned.
+ * The candidate mask can run out before top-k. Exercise both limits on the same
+ * declared graph, including a return to a short decode after a longer prefill. */
+TEST(ds41_short_index_only_bypasses_when_all_positions_fit) {
+    for (bool candidate : { false, true }) {
+        for (int mode : { 0, 1, 2 }) {  // disabled, enabled (default), enabled without its kernel
+            SpeedEnv env;
+            env.set("RADIANCE_DS41_INDEX_SHORT", mode ? "1" : "0");
+            Ds41Meta dm(2);
+            MetaKV mk(dm.meta);
+            if (candidate) {
+                mk.set("deepseek41.attention.indexer.candidate_source_layer", "1");
+                mk.set("deepseek41.attention.indexer.candidate_top_k_blocks", "2");
+                mk.set("deepseek41.attention.indexer.candidate_block_size", "16");
+            }
+            RadBuilder b;
+            b.kv_block = 2;
+            ds41_encs(b);
+            if (mode == 2) b.undeclared.insert("ds41_index_short_sel");
+            const auto build = ds41_ctx(RAD_F8E4M3, 0, 1);
+            REQUIRE_EQ(deepseek41::declare(&b, mk.meta(), &build), RAD_OK);
+            const bool enabled = mode == 1;
+            CHECK_EQ(count_op(b, "ds41_index_short_sel"), enabled ? 1 : 0);
+            const auto& layer = deepseek41::models[0]->layers[1];
+            if (enabled)
+                CHECK_EQ(pstr(b.op_of(layer.i_short), "key_format"), std::string("e4m3_ue8m0_32"));
+
+            // kit includes the query length in max_ctx_len. The conservative bound
+            // (max_ctx_len + max_q_len) / 2 + 1 fits at 64 positions, or 2 x 16.
+            const int limit = candidate ? 32 : 64;
+            const int start = 2 * limit - 1 - 2 * 8;
+            const auto at = kit(b, {}, { 8 }, start);
+            const auto over = kit(b, {}, { 8 }, start + 1);
+            const auto dec = kit(b, { 1 }, {});
+            const auto passes = run_passes(b, deepseek41::step, { at.get(), over.get(), dec.get() });
+            REQUIRE(steps_ok(passes));
+            for (const auto& pass : passes) {
+                const bool bypass = enabled && pass->batch != &over->b;
+                const auto ops = issued_ops(b, *pass);
+                CHECK_EQ(count_issued(ops, "ds41_index_short_sel"), bypass ? 1 : 0);
+                CHECK_EQ(count_issued(ops, "index_score") > 0, !bypass);
+                CHECK_EQ(count_issued(ops, "index_topk") > 0, !bypass);
+                CHECK_EQ(count_issued(ops, "index_candidates") > 0, candidate && !bypass);
+                // Future long steps still need the index and latent KV written here.
+                CHECK_EQ(count_issued(ops, "entry_store"), 2);
+            }
+        }
+    }
+}
+
+/* RADIANCE_DS41_ENGRAM_ASYNC is read once per process. Run this test in both
+ * modes. Overlapping gathers need distinct persistent host storage and a single
+ * tape boundary after the last layer's ids have been computed. */
+TEST(ds41_async_engram_declares_private_gather_storage) {
+    const char* setting = std::getenv("RADIANCE_DS41_ENGRAM_ASYNC");
+    const bool async = setting && *setting && std::strcmp(setting, "0") != 0;
+    Ds41Meta dm(2, false, false, 4, true);
+    MetaKV mk(dm.meta);
+    mk.set("deepseek41.ple.layers", "1,2");
+    mk.set("deepseek41.ple.head_vocab_sizes", "16,16,16,16,16,16,16,16");
+    RadBuilder b;
+    b.kv_block = 2;
+    ds41_encs(b);
+    const auto build = ds41_ctx(RAD_F8E4M3, 0, 1);
+    REQUIRE_EQ(deepseek41::declare(&b, mk.meta(), &build), RAD_OK);
+    const auto& m = *deepseek41::models[0];
+    for (int i : { 1, 2 }) {
+        const auto& layer = m.layers[i];
+        CHECK_EQ(pstr(b.op_of(layer.e_ids), "tape_flush") == "1", async && i == 2);
+        const auto* gather = b.op_of(layer.e_emb);
+        REQUIRE(gather != nullptr);
+        CHECK_EQ(pstr(gather, "host_async") == "1", async);
+        CHECK_EQ(layer.emb != 0, async);
+        REQUIRE_EQ(gather->writes.size(), (size_t)1);
+        CHECK_EQ(gather->writes[0], async ? layer.emb : m.emb);
+        if (async) {
+            const auto* rows = find_b(b, "blk." + std::to_string(i) + ".engram_rows");
+            REQUIRE(rows != nullptr);
+            CHECK_EQ(rows->d.kind, RAD_BUF_PERSIST);
+            CHECK_EQ(rows->d.domain, RAD_DOMAIN_HOST);
+        }
+    }
+    if (async) CHECK(m.layers[1].emb != m.layers[2].emb);
+}
 
 TEST(ds41_tested_speed_settings_are_defaults_at_tp1_tp2_tp4) {
     for (int world : { 1, 2, 4 }) {
@@ -1449,7 +1537,7 @@ TEST(ds41_each_speed_setting_has_a_working_off_switch) {
             else CHECK(r.graph != base.graph);
         }
         if (is("RADIANCE_DS41_FUSE_CONN")) {
-            /* On bf16 weights FUSE_CONN=0 changes the issued step ops (col+norm vs pcn). */
+            /* On rotated Q/KV projections FUSE_CONN=0 separates input quantization. */
             SpeedEnv env;
             StepRun on(0, 4, 256, true);
             REQUIRE_EQ(on.rc, RAD_OK);
@@ -1458,6 +1546,17 @@ TEST(ds41_each_speed_setting_has_a_working_off_switch) {
             StepRun off(0, 4, 256, true);
             REQUIRE_EQ(off.rc, RAD_OK);
             CHECK(steps_ok(off.steps));
+            auto fused_count = [](const StepRun& run) {
+                int count = 0;
+                for (const auto& step : run.steps)
+                    for (const auto& issue : step->issues) {
+                        const RecOp* op = run.b.op_of(issue.op);
+                        if (op && op->op.find("rmsnorm_had_quant_i8g") != std::string::npos) ++count;
+                    }
+                return count;
+            };
+            CHECK(fused_count(on) > 0);
+            CHECK_EQ(fused_count(off), 0);
             CHECK(on.hash() != off.hash());
         }
         if (is("RADIANCE_DS41_DEDUP_Q")) {
@@ -2008,6 +2107,43 @@ RadBatch prefill_chunk(int64_t n_tok, int64_t n_ahead) {
     return b;
 }
 }  // namespace
+
+TEST(ds41_bounded_engram_ahead_keeps_ced_distance_and_limits_issued_hash_rows) {
+    SpeedEnv env;
+    for (bool bounded : { false, true }) {
+        env.set("RADIANCE_DS41_BOUND_GATHER_AHEAD", bounded ? "1" : "0");
+        StepRun run(0, 4, 256, false, true);
+        REQUIRE_EQ(run.rc, RAD_OK);
+        const auto& m = *deepseek41::models[0];
+        CHECK_EQ(m.bound_gather_ahead, bounded);
+        RadBatch batch = prefill_chunk(256, 512);
+        const bool limit = bounded && !deepseek41::engram_ahead_on();
+        CHECK_EQ(deepseek41::engram_ahead_rows(m, batch), limit ? 256 : 512);
+        CHECK_EQ(batch.n_ahead, 512);
+        CHECK_EQ(deepseek41::ced_skip_after_layer(m.c, &batch), 1);
+        batch.n_seq = 2;
+        CHECK_EQ(deepseek41::engram_ahead_rows(m, batch), limit ? 0 : 512);
+        batch.n_seq = 1;
+        batch.n_tok_decode = 1;
+        CHECK_EQ(deepseek41::engram_ahead_rows(m, batch), limit ? 0 : 512);
+        for (int64_t tail : { 0, 3, 8, 16 }) {
+            auto k = kit(run.b, {}, { 8 }, 0);
+            k->tok.resize(8 + tail, 9);
+            k->b.token_ids = k->tok.data();
+            k->b.n_ahead = tail;
+            const auto passes = run_passes(run.b, deepseek41::step, { k.get() }, 0, 4);
+            REQUIRE(steps_ok(passes));
+            int seen = 0;
+            for (const auto& issue : passes[0]->issues) {
+                const RecOp* op = run.b.op_of(issue.op);
+                if (!op || op->op != "ngram_ids") continue;
+                ++seen;
+                CHECK_EQ(issue.n, 8 + (limit ? std::min<int64_t>(8, tail) : tail));
+            }
+            CHECK(seen > 0);
+        }
+    }
+}
 
 /* RADIANCE_DS41_CED_SKIP is open by default -- unset, or anything but "0", skips -- and closed only
  * for the exact value "0"; RADIANCE_DS41_CED_REPLAY stays the narrow window (128) margin. A chunk is

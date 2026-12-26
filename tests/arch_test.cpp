@@ -2462,6 +2462,89 @@ void resolve_geom(const RadBuilder& b, int64_t* blocks, int64_t* bbytes, int64_t
             }
 }
 
+/* Every rank, including a non-writer, must join both collectives. Test the
+ * actual compiled plugin against the recording builder in both KV views. */
+TEST(flash_next_tp4_shared_i8_kv_publishes_between_collectives_on_every_rank) {
+    const auto meta = qwen4exp_meta();
+    const char* key = "RADIANCE_TP4_SHARED_KV";
+    const char* prior = std::getenv(key);
+    const bool present = prior != nullptr;
+    const std::string saved = prior ? prior : "";
+    for (int rank = 0; rank < 4; ++rank) {
+        auto cfg = qwen4exp_ctx(rank, 4, 64, 64, 3, 262144);
+        cfg.kv_dtype = RAD_I8;
+        cfg.kv_resident_blocks = 49152;
+        cfg.kv_host_tokens = 4194304;
+        RadBuilder graph;
+        graph.kv_block = 4;
+        ::setenv(key, "1", 1);
+        const int rc = qwen4exp_fp8::declare(&graph, &meta, &cfg);
+        if (present) ::setenv(key, saved.c_str(), 1);
+        else ::unsetenv(key);
+        REQUIRE_EQ(rc, RAD_OK);
+        int64_t blocks = 0, bbytes = 0, pitch = 0;
+        resolve_geom(graph, &blocks, &bbytes, &pitch);
+        REQUIRE_EQ(blocks, 1048576);
+        REQUIRE_EQ(bbytes, 2064);
+        for (int pass = 0; pass < 3; ++pass) {
+            const bool stage = pass != 0, history = pass == 2;
+            auto k = stage ? kit(graph, {}, {32}, 5000) : kit(graph, {1}, {});
+            if (history) {
+                k = history_pass(graph, *k);
+                k->b.n_draft_out = 0;
+            }
+            StreamRig rig;
+            attach_stream(graph, *k, rig, blocks, bbytes);
+            RadCtx ctx{};
+            ctx.b = &graph;
+            ctx.batch = &k->b;
+            ctx.stage_on = stage;
+            ctx.rank = rank;
+            ctx.world = 4;
+            qwen4exp_fp8::step(&ctx, &k->b);
+            CHECK(ctx.step_fail.empty());
+            int stores = 0, resolves = 0;
+            for (size_t i = 0; i < ctx.issues.size(); ++i) {
+                const RecOp* o = graph.op_of(ctx.issues[i].op);
+                if (!o) continue;
+                CHECK(o->op != "qk_norm_rope_gate_kv_store_streamed");
+                if (o->op == "kv_store_streamed") {
+                    ++stores;
+                    int64_t marker = -1;
+                    for (const auto& p : o->p) if (p.key == "mirror_rank") marker = p.ival;
+                    CHECK_EQ(marker, rank);
+                    REQUIRE(i > 0 && i + 1 < ctx.issues.size());
+                    const auto* before = graph.op_of(ctx.issues[i - 1].op);
+                    const auto* after = graph.op_of(ctx.issues[i + 1].op);
+                    CHECK(before && before->op == "all_gather");
+                    CHECK(after && after->op == "all_gather");
+                    for (size_t j : {i - 1, i + 1}) {
+                        const auto& gather = ctx.issues[j];
+                        CHECK_EQ(gather.n, 4);
+                        REQUIRE_EQ(gather.opd.size(), 2u);
+                        CHECK(gather.opd[0].handle != gather.opd[1].handle);
+                        for (int k = 0; k < 2; ++k) {
+                            const auto& a = gather.opd[k];
+                            REQUIRE(a.handle > 0 && a.handle <= graph.bufs.size());
+                            const auto& d = graph.bufs[a.handle - 1].d;
+                            CHECK_EQ(d.dtype, RAD_F32);
+                            CHECK_EQ(a.offset, 0);
+                            CHECK_EQ(a.rows, k ? 4 : 1);
+                            CHECK_EQ(d.shape[0], a.rows);
+                            CHECK_EQ(d.shape[1], 4);
+                        }
+                    }
+                }
+                if (o->op == "kv_resolve") CHECK(++resolves <= stores);
+                if (history) CHECK(o->op != "kv_store");
+            }
+            if (history) for (const auto& copy : ctx.stages) CHECK(copy.layer < 0);
+            CHECK_EQ(stores, history ? 1 : 2);
+            CHECK_EQ(resolves, stage ? 0 : stores);
+        }
+    }
+}
+
 struct StreamGeom { int64_t blocks = 0, bbytes = 0, pitch = 0; };
 
 StreamGeom require_resolve_geom(const RadBuilder& b) {
@@ -15446,6 +15529,37 @@ TEST(with_every_op_declared_each_architecture_declares_its_unchanged_graph) {
             fprintf(stderr, "    %s: graph 0x%016llx, pinned 0x%016llx\n", ac.name.c_str(),
                     (unsigned long long)h, (unsigned long long)ac.graph);
         CHECK_EQ(h, ac.graph);
+    }
+}
+
+/* Flash-Next can halve its recurrent state independently of the paged
+ * attention precision. The GDN kernels dispatch on the operand dtype. */
+TEST(flashnext_state_precision_changes_only_the_gdn_cache) {
+    auto meta = qwen4exp_meta();
+    RadArchProbe probe{};
+    REQUIRE_EQ(qwen4exp_fp8::probe(&meta, &probe), RAD_OK);
+    CHECK_EQ(probe.state_f16_ok, 1);
+    for (int world : {1, 2, 4}) {
+        for (int rank = 0; rank < world; ++rank) {
+            uint64_t baseline = 0;
+            for (const bool half : {false, true}) {
+                auto c = qwen4exp_ctx(rank, world);
+                c.kv_dtype = RAD_I8;
+                if (half) c.state_dtype = RAD_F16;
+                RadBuilder b;
+                REQUIRE_EQ(qwen4exp_fp8::declare(&b, &meta, &c), RAD_OK);
+                int seen = 0;
+                for (auto& g : b.kv_groups) {
+                    if (g.name != "kv_gdn_state") continue;
+                    CHECK_EQ(g.d.dtype, (uint32_t)(half ? RAD_F16 : RAD_F32));
+                    g.d.dtype = RAD_F32;
+                    ++seen;
+                }
+                CHECK_EQ(seen, 1);
+                if (half) CHECK_EQ(graph_hash(b), baseline);
+                else baseline = graph_hash(b);
+            }
+        }
     }
 }
 

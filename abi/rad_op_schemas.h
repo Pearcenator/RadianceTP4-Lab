@@ -165,7 +165,7 @@ static const RadParamSpec kRadSp_115[] = { RAD_SP_I("M"), RAD_SP_I("heads"), RAD
 static const RadParamSpec kRadSp_116[] = { RAD_SP_I("M"), RAD_SP_I("head_dim"), RAD_SP_I("n_head_kv"), RAD_SP_I("block_size"), RAD_SP_F("threshold"), RAD_SP_F("eps"), RAD_SP_S("kv_dtype") };
 static const RadParamSpec kRadSp_117[] = { RAD_SP_I("trim"), RAD_SP_I("max_seqs") };
 static const RadParamSpec kRadSp_118[] = { RAD_SP_I("M"), RAD_SP_I("blocks"), RAD_SP_I("slots"), RAD_SP_I("sel_pitch"), RAD_SP_I("block_bytes") };
-static const RadParamSpec kRadSp_119[] = { RAD_SP_I("M"), RAD_SP_I("head_dim"), RAD_SP_I("n_head_kv"), RAD_SP_I("block_size"), RAD_SP_S("kv_dtype"), RAD_SP_FO("k_scale"), RAD_SP_FO("v_scale"), RAD_SP_IO("rope_dim") };
+static const RadParamSpec kRadSp_119[] = { RAD_SP_I("M"), RAD_SP_I("head_dim"), RAD_SP_I("n_head_kv"), RAD_SP_I("block_size"), RAD_SP_S("kv_dtype"), RAD_SP_FO("k_scale"), RAD_SP_FO("v_scale"), RAD_SP_IO("rope_dim"), RAD_SP_IO("mirror_rank") };
 static const RadParamSpec kRadSp_120[] = { RAD_SP_I("M"), RAD_SP_I("n"), RAD_SP_I("group"), RAD_SP_F("threshold"), RAD_SP_S("dtype"), RAD_SP_FO("floor"), RAD_SP_FO("alpha") };
 static const RadParamSpec kRadSp_121[] = { RAD_SP_I("M"), RAD_SP_I("n"), RAD_SP_S("act"), RAD_SP_S("dtype"), RAD_SP_IO("round_length") };
 static const RadParamSpec kRadSp_122[] = { RAD_SP_I("M"), RAD_SP_I("steps"), RAD_SP_I("k"), RAD_SP_I("n_head"), RAD_SP_I("head_dim"), RAD_SP_S("dtype"), RAD_SP_FO("scale") };
@@ -769,6 +769,15 @@ static const RadOperandSpec kRadSo_wres_wrn_hq8[] = { RAD_SO_INO("u"), RAD_SO_IN
 /* Anima flow_sampler op schema. */
 static const RadOperandSpec kRadSo_343[] = { RAD_SO_IN("v"), RAD_SO_IN("sigma"), RAD_SO_IN("sigma_next"), RAD_SO_IN("sigma_prev"), RAD_SO_IN("sigma_prev2"), RAD_SO_IN("cfg"), RAD_SO_IN("pair"), RAD_SO_IN("lane"), RAD_SO_IN("flags"), RAD_SO_IN("seed"), RAD_SO_IN("sampler"), RAD_SO_IN("step"), RAD_SO_IN("cu_seqlens"), RAD_SO_IO("state"), RAD_SO_IO("hist"), RAD_SO_IOO("preview") };
 
+/* These are distinct from the ordinary DSA ops: a plugin without cyclic index
+ * support must never write 132 bytes to a 33-byte logical token row. */
+static const RadParamSpec kNemoTp4StoreP[] = { RAD_SP_I("M"), RAD_SP_I("n"), RAD_SP_I("block_size"), RAD_SP_F("eps"), RAD_SP_I("stripe") };
+static const RadOperandSpec kNemoTp4StoreO[] = { RAD_SO_IN("k"), RAD_SO_INO("k_scale"), RAD_SO_IN("slot_mapping"), RAD_SO_IO("cache"), RAD_SO_WGT("norm_w"), RAD_SO_WGT("norm_b"), RAD_SO_INO("gate_in"), RAD_SO_OUTO("gate_out"), RAD_SO_OUT("local_slots") };
+static const RadParamSpec kNemoTp4CandidatesP[] = { RAD_SP_I("M"), RAD_SP_I("stripe") };
+static const RadOperandSpec kNemoTp4CandidatesO[] = { RAD_SO_IN("q"), RAD_SO_IN("q_scale"), RAD_SO_IN("gate"), RAD_SO_IN("cache"), RAD_SO_IN("bt"), RAD_SO_IN("positions"), RAD_SO_IN("cu"), RAD_SO_OUT("scores"), RAD_SO_OUT("pairs"), RAD_SO_OUT("local_positions"), RAD_SO_OUT("local_lengths"), RAD_SO_OUT("logical_bt") };
+static const RadOperandSpec kNemoTp4KeyMergeO[] = { RAD_SO_IN("gathered"), RAD_SO_IN("bt"), RAD_SO_IN("positions"), RAD_SO_IN("cu"), RAD_SO_OUT("slots"), RAD_SO_OUT("lengths") };
+static const RadOperandSpec kNemoTp4MergeO[] = { RAD_SO_IN("gathered"), RAD_SO_OUT("scores") };
+
 static const RadOpSchema kRadOpSchemas[] = {
     { "act_mul", RAD_SCH_ARR(kRadSp_0), RAD_SCH_ARR(kRadSo_0), "y = act(a) * b, `act` \\\"silu\\\", \\\"gelu\\\" (exact erf), \\\"gelu_tanh\\\", \\\"sigmoid\\\", \\\"quick_gelu\\\" or \\\"relu\\\" (relu(x)^2 with one tensor in both operands). The activation is rounded to y's dtype before the product, which is the unfused pair. `a` and `b` may be column slices of one fused row." },
     { "add", RAD_SCH_ARR(kRadSp_1), RAD_SCH_ARR(kRadSo_0), "y = a + b. An operand carrying exactly n elements against a taller output broadcasts along rows; nothing else broadcasts. With `div`, y = rd(rd(a + b) / div), rd y's dtype: the last sum of a mean taken pairwise." },
@@ -1078,6 +1087,11 @@ static const RadOpSchema kRadOpSchemas[] = {
     { "mul", RAD_SCH_ARR(kRadSp_31), RAD_SCH_ARR(kRadSo_0), "y = a * b, with the same one broadcast rule as `add`." },
     { "mul_weight", RAD_SCH_ARR(kRadSp_154), RAD_SCH_ARR(kRadSo_160), "y = x * w, `w` a WEIGHT of one element (a scalar for the whole output) or of one row (broadcast down the rows): a learned gain on an activation. f32 product, rounded once." },
     { "multimax", RAD_SCH_ARR(kRadSp_31), RAD_SCH_ARR(kRadSo_172), "ERNIE-5.5 piecewise polynomial logit activation: x + t0*ReLU(r0 - x) + t1*ReLU(x - r1) + t2*ReLU(r2 - x)^2 + t3*ReLU(x - r3)^2." },
+    { "nemo_tp4_candidates", RAD_SCH_ARR(kNemoTp4CandidatesP), RAD_SCH_ARR(kNemoTp4CandidatesO), "Score cyclic keys on one of four ranks, emitting 2048 logical token IDs followed by their FP32 scores per query." },
+    { "nemo_tp4_index_store", RAD_SCH_ARR(kNemoTp4StoreP), RAD_SCH_ARR(kNemoTp4StoreO), "Fused Nano index store into four 132-byte rows per 16-token page. All ranks keep the gates." },
+    { "nemo_tp4_key_candidates", RAD_SCH_ARR(kNemoTp4CandidatesP), RAD_SCH_ARR(kNemoTp4CandidatesO), "Score one contiguous quarter of the replicated index and return logical token IDs with full precision scores." },
+    { "nemo_tp4_key_merge", RAD_SCH_ARR(kRadSp_218), RAD_SCH_ARR(kNemoTp4KeyMergeO), "Select up to 2048 slots directly from the four contiguous candidate lists." },
+    { "nemo_tp4_merge_plane", RAD_SCH_ARR(kRadSp_218), RAD_SCH_ARR(kNemoTp4MergeO), "Expand four lists of local candidates into logical token order, excluding discarded tokens from final selection." },
     { "ngram_hint", RAD_SCH_ARR(kRadSp_155), RAD_SCH_ARR(kRadSo_173), "ids[s][h] = ngram_ids' hash of the n-gram ending at sequence s's NEWEST token on a draft head's pass: with `hist` the history pass's last row (the token the verify chose; rows at its position repeat it and the rows before hold the ids committed before it), otherwise the round's one row (the proposal before it). `tail` keeps, a state slot, the `ngram - 1` ids up to the chosen token and up to the newest proposal. A hint for fetching table rows ahead of the verify step that hashes them for real: nothing reads `ids` as the model's ids. M is the sequence count." },
     { "ngram_ids", RAD_SCH_ARR(kRadSp_156), RAD_SCH_ARR(kRadSo_174), "ids[m][h] = remainder(hash of the n-gram ending at m, vocab_sizes[h]) + offsets[h], where hash = t0*mult[0] ^ t1*mult[1] ^ ... over as many shifted tokens as head h's block needs -- heads are `ngram - 1` equal blocks, block b using the (b+2)-gram. A shift that would cross an EOS reads the EOS instead, and so does every deeper shift. `state` is a rolling window of the committed ids in front of the step -- ple_conv's contract exactly, read at `num_accepted - 1` and rewritten in the decode layout when `num_accepted` is present and the prefill layout when it is not -- except that a cold window is EOS and not zero, because zero is a real token. The gather that follows is `embed_lookup_q` over M * heads indices." },
     { "norm_add_norm", RAD_SCH_ARR(kRadSp_113), RAD_SCH_ARR(kRadSo_175), "t = rmsnorm(a) * w_a; x = x + t; y = rmsnorm(x) * w_y, over [M, n] rows; every value the unfused rmsnorm, add, rmsnorm chain stores is rounded to the activation dtype at the same point. A post-norm, the residual add and the next pre-norm (Gemma's sandwich)." },

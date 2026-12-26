@@ -104,6 +104,23 @@ int Engine::configure_kv() {
         if (t == KVManager::kUnboundedTokens) continue;   /* holds no cache; limits nobody */
         if (least < 0 || t < least) least = t;
     }
+    if (stream.group >= 0 && ranks_.size() > 1) {
+        std::vector<const Program*> programs;
+        for (auto& r : ranks_) programs.push_back(&r->program);
+        std::vector<int> owners;
+        RAD_TRY(kvstream_replica_owners(programs, stream.group, cfg_.tp_wire_exact != 0, &owners));
+        // Owners precede borrowers in the allocation loop. Count the host bytes
+        // once both at the initial pinning gate and when sizing checkpoints.
+        for (size_t i = 0; i < owners.size(); ++i) {
+            if (ranks_[i]->index != (int)i || ranks_[i]->kv.stream_cost().groups != 1)
+                return RAD_E_INVAL;
+            if (owners[i] != (int)i)
+                ranks_[i]->kv.share_stream_host(stream.group, ranks_[(size_t)owners[i]]->kv);
+        }
+        if (!owners.empty())
+            RAD_INFO("kv streaming: %s TP4 shared mirror owners [%d,%d,%d,%d], four private rings",
+                     stream.group_name.c_str(), owners[0], owners[1], owners[2], owners[3]);
+    }
     /* The mirrors are checked once, before any rank pins one, against the host tiers still to be
      * pinned after them: the prefix cache's, the activation arenas and, when sized already, the
      * checkpoint store. */

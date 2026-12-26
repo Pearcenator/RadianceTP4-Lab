@@ -95,6 +95,7 @@ struct OaiRequest {
     /* The client's conversation name (OpenRouter's `session_id`), "" if none; only a label on
      * /sessions. */
     std::string session_label;
+    std::string prefix_trace;    /* optional opaque HTTP run key, never a session label */
     /* The build, as OpenAI's and llama.cpp's `system_fingerprint`. */
     std::string system_fingerprint;
 

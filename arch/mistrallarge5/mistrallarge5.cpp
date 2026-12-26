@@ -1179,17 +1179,22 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
     m.sdsa_cfg.idx_heads = s.idx_heads;
     m.mtp_sdsa_cfg = m.sdsa_cfg;
     m.mtp_sdsa_cfg.idx_heads = rad_meta_geti(meta, "mtp.dsa.n_heads", s.idx_heads);
-    if (s.mtp_kv_bf16) m.mtp_sdsa_cfg.fp8_kv = false;
-    /* The streamed core group's free-ring ceiling (Geom::kv_stream_layers, core/kvstream/plan.h's
-     * kv_resolve_declare): the layers bound to the core the engine will choose. A bf16 core is
-     * wider than the 528-byte FP8 core, so MTP joins the trunk count only when it shares it; when
-     * the trunk is FP8 and the head forces BF16, that head's separate group is the wider one. */
+    const char* mtp_fp8_opt = rad_param_gets(meta->options, meta->n_options, "mtp-fp8-kv", "auto");
+    if (std::strcmp(mtp_fp8_opt, "on") == 0) {
+        m.mtp_sdsa_cfg.fp8_kv = m.sdsa_cfg.fp8_kv;
+    } else if (std::strcmp(mtp_fp8_opt, "off") == 0) {
+        m.mtp_sdsa_cfg.fp8_kv = false;
+    } else if (s.mtp_kv_bf16) {
+        m.mtp_sdsa_cfg.fp8_kv = false;
+    }
+    /* When the trunk is FP8 (12 layers x 528 B = 6.336 KiB/tok) and MTP is BF16 (1 layer x
+     * 1.0 KiB/tok), the engine streams the wider 12-layer trunk group rather than the 1-layer
+     * MTP group. Keep the unstreamed BF16 MTP group on 16-token pages (stream_ok = false) and
+     * size kv_stream_layers to the trunk's layer count so kv_resolve scratch is not bloated 12x. */
+    m.mtp_sdsa_cfg.stream_ok = !(m.sdsa_cfg.fp8_kv && !m.mtp_sdsa_cfg.fp8_kv);
     if (g.kv_resident > 0) {
-        if (m.want_mtp && m.sdsa_cfg.fp8_kv && !m.mtp_sdsa_cfg.fp8_kv)
-            g.kv_stream_layers = 1;
-        else
-            g.kv_stream_layers = s.n_sdsa + (m.want_mtp && m.mtp_sdsa_cfg.fp8_kv ==
-                                                               m.sdsa_cfg.fp8_kv ? 1 : 0);
+        g.kv_stream_layers = s.n_sdsa + (m.want_mtp && m.mtp_sdsa_cfg.fp8_kv ==
+                                                           m.sdsa_cfg.fp8_kv ? 1 : 0);
     }
     if (s.fp8_kv && !m.sdsa_cfg.fp8_kv && ctx->rank == 0 && !ctx->shape_probe)
         fprintf(stderr, "radiance: mistrallarge5: checkpoint specifies dsa.fp8_kv_cache=1; "
@@ -1912,6 +1917,7 @@ static const char* const kExpertSplit[] = { "auto", "width", "ep", "experts" };
 static const char* const kShortcutOverlap[] = { "auto", "on", "off" };
 static const char* const kWeightPrefetch[] = { "auto", "on", "off" };
 static const char* const kDrafter[] = { "auto", "dflash2", "mtp" };
+static const char* const kMtpFp8Kv[] = { "auto", "on", "off" };
 static const RadOptionSpec kOptions[] = {
     { "mtp-draft-head-q2", RAD_OPT_ENUM, "on", kMtpDraftHeadQ2, 3,
       "2-bit MTP draft head: on uses it when present, auto skips it when unreranked "
@@ -1934,10 +1940,13 @@ static const RadOptionSpec kOptions[] = {
     { "drafter", RAD_OPT_ENUM, "auto", kDrafter, 3,
       "which drafter a container holding both runs: auto and dflash2 take DFlash2, mtp the "
       "release's MTP head" },
+    { "mtp-fp8-kv", RAD_OPT_ENUM, "auto", kMtpFp8Kv, 3,
+      "MTP SDSA core KV format: auto follows checkpoint metadata, on shares the trunk FP8-DS "
+      "group (saving 1.0-1.5 GiB/card under 1M+ KV streaming), off forces BF16" },
 };
-extern "C" int rad_plugin_option_count(void) { return 7; }
+extern "C" int rad_plugin_option_count(void) { return 8; }
 extern "C" const RadOptionSpec* rad_plugin_option_at(int i) {
-    return i >= 0 && i < 7 ? &kOptions[i] : nullptr;
+    return i >= 0 && i < 8 ? &kOptions[i] : nullptr;
 }
 /* Every per-instance state above is indexed by slot (rad_build_slot / rad_slot). */
 RAD_ARCH_MULTI_INSTANCE()

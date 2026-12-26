@@ -159,6 +159,11 @@ struct AttnGatedQ {
     /* kv_store_streamed: the host mirror always, the ring slot when `res` says the block is resident
      * (docs/OPS.md). Zero when no row serves it; a streamed group then fails the step. */
     rad_op     op_kv_stream = 0;
+    /* Set only by Flash-Next on replicated KV heads. A tiny exact collective
+     * orders the stage readers before each write and all resolves after it. */
+    bool       shared_mirror = false;
+    rad_buf    mirror_word = 0, mirror_peers = 0;
+    rad_op     mirror_init = 0, mirror_ready = 0, mirror_done = 0;
     /* kv_resolve: this layer's selection made resident and rewritten as ring slots, issued before
      * each sparse launch. */
     rad_op     op_resolve = 0;
@@ -193,7 +198,8 @@ struct AttnGatedQ {
     void store_kv(RadCtx* c, const RadBatch* batch) const;
     /* The layer's cache store, before its resolve and attention: `kv_store`, or for a streamed
      * group the stage wait and `kv_store_streamed`. */
-    void store_cache(RadCtx* c, const RadKVGroupBatch* kvb, const int32_t* slot, int64_t T) const;
+    void store_cache(RadCtx* c, const RadKVGroupBatch* kvb, const int32_t* slot, int64_t T,
+                     bool skip_history = false) const;
     /* A staged pass reads the pool at block-id identity, while the streamed store writes only
      * where the residency map names a ring slot (none before the group's first decode). This
      * stores the same bytes at identity, after the mirror writer. */
@@ -657,7 +663,31 @@ inline int AttnGatedQ::declare(RadBuilder* b, Names& nm, const Geom& geom, int l
     /* The streamed store: kv_store's operands and parameters plus the residency map and the layer's
      * mirror row, which the batch carries (store_cache). `block_size` does not bind the group;
      * `attn_paged` already has. */
-    if (rad_op_declared(b, "kv_store_streamed"))
+    if (shared_mirror) {
+        if (!rad_op_declared(b, "kv_store_streamed") || g.world != 4 || !qsa_sel ||
+            !qsa_nsel || !op_resolve) return RAD_E_UNSUPPORTED;
+        mirror_word = decl_b(b, nm.f("blk.%d.mirror_word", l), RAD_F32, {1, 4});
+        mirror_peers = decl_b(b, nm.f("blk.%d.mirror_peers", l), RAD_F32, {4, 4});
+        if (!mirror_word || !mirror_peers) return RAD_E_INVAL;
+        mirror_init = rw(b, RAD_OP(b, "fill",
+                         RAD_PARAMS(RAD_INT("M", 1), RAD_INT("n", 4), RAD_STR("dtype", "f32"),
+                                    RAD_F64("value", 0.0)), RAD_NOWEIGHTS), {}, {mirror_word});
+        auto barrier = [&]() {
+            return rw(b, RAD_OP(b, "all_gather", RAD_PARAMS(RAD_INT("world_size", 4),
+                          RAD_INT("numel", 4), RAD_STR("dtype", "f32")), RAD_NOWEIGHTS),
+                      {mirror_word}, {mirror_peers});
+        };
+        mirror_ready = barrier();
+        op_kv_stream = rw(b, RAD_OP(b, "kv_store_streamed",
+                             RAD_PARAMS(RAD_RANGE("M", 1, g.max_tok), RAD_INT("head_dim", g.head_dim),
+                                        RAD_INT("n_head_kv", g.n_head_kv),
+                                        RAD_INT("block_size", rad_kv_block_size(b, kv)),
+                                        RAD_STR("kv_dtype", g.kv_dtype), RAD_INT("mirror_rank", g.rank)),
+                             RAD_NOWEIGHTS), {w.k, w.v}, {});
+        mirror_done = barrier();
+        if (!mirror_init || !mirror_ready || !op_kv_stream || !mirror_done)
+            return RAD_E_UNSUPPORTED;
+    } else if (rad_op_declared(b, "kv_store_streamed"))
         op_kv_stream = rw(b, RAD_OP(b, "kv_store_streamed",
                              RAD_PARAMS(RAD_RANGE("M", 1, g.max_tok),
                                         RAD_INT("head_dim", g.head_dim),
@@ -692,7 +722,7 @@ inline int AttnGatedQ::declare(RadBuilder* b, Names& nm, const Geom& geom, int l
                                         {w.qg, w.k, w.cos_sin, w.v});
         /* The fold for a streamed group: also writes the mirror and consults the residency map,
          * whose operands are added at issue. */
-        if (rad_op_declared(b, "qk_norm_rope_gate_kv_store_streamed"))
+        if (!shared_mirror && rad_op_declared(b, "qk_norm_rope_gate_kv_store_streamed"))
             op_fused_stream = decl_qk_fused("qk_norm_rope_gate_kv_store_streamed", fkp, fk_n,
                                             {w.qg, w.k, w.cos_sin, w.v});
     }
@@ -848,7 +878,7 @@ inline void AttnGatedQ::store_stage_identity(RadCtx* c, const int32_t* slot, int
 }
 
 inline void AttnGatedQ::store_cache(RadCtx* c, const RadKVGroupBatch* kvb,
-                                      const int32_t* slot, int64_t T) const {
+                                      const int32_t* slot, int64_t T, bool skip_history) const {
     if (!kvb || !kvb->stream) {
         RAD_ISSUE(c, op_kv_store,
                   brows(w.k, T), brows(w.v, T), praw(slot, RAD_I32, T), kv_cache(kv, layer));
@@ -857,18 +887,27 @@ inline void AttnGatedQ::store_cache(RadCtx* c, const RadKVGroupBatch* kvb,
     /* A streamed group writes its host mirror, and the ring slot only where the block is resident
      * (docs/OPS.md "kv_store_streamed"). kv_store alone would treat a block id as a ring slot, so
      * a build without the streamed store fails the step. */
-    const bool staged = kv_stage_wait(c, kv, kvb, layer);
+    const bool host_only = skip_history && rad_kv_stage_layer(c, kv, kvb, -1) != 0;
+    const bool staged = host_only || kv_stage_wait(c, kv, kvb, layer);
     const KVStreamLayer L = kv_stream_layer(c, kv, layer, kvb);
     if (!op_kv_stream || !L.host || L.blocks <= 0) {
         rad_step_fail(c, "kv streaming: this layer's KV group streams but the build has no "
                          "kv_store_streamed row to write its host mirror with");
         return;
     }
+    if (shared_mirror) {
+        /* kv_stage_wait above joins this rank's staged copy before any owner
+         * can overwrite a reused block. The peer gather is replayable. */
+        RAD_ISSUE_N(c, mirror_init, 1, brows(mirror_word, 1));
+        RAD_ISSUE_N(c, mirror_ready, 4, brows(mirror_word, 1), brows(mirror_peers, 4));
+    }
     RAD_ISSUE(c, op_kv_stream,
               brows(w.k, T), brows(w.v, T), praw(slot, RAD_I32, T), kv_cache(kv, layer),
               praw(L.res, RAD_I32, L.blocks), praw2(L.host, RAD_U8, L.blocks, L.bbytes),
               staged ? RAD_NONE : praw(L.slot_block, RAD_I32, L.slots));
-    if (staged) store_stage_identity(c, slot, T);
+    if (shared_mirror)
+        RAD_ISSUE_N(c, mirror_done, 4, brows(mirror_word, 1), brows(mirror_peers, 4));
+    if (staged && !host_only) store_stage_identity(c, slot, T);
 }
 
 inline void AttnGatedQ::store_kv(RadCtx* c, const RadBatch* batch) const {
@@ -897,24 +936,11 @@ inline void AttnGatedQ::store_kv(RadCtx* c, const RadBatch* batch) const {
     if (op_k_norm)
         RAD_ISSUE_N(c, op_k_norm, T * g.n_head_kv, brows(w.k, T), RAD_W(w_k_norm), brows(w.k, T));
     RAD_ISSUE(c, op_rope_k, brows(w.k, T), rope_posmc(g, batch, T));
-    /* store_kv() runs no attention, so on a staged pass (depth == 1) it must NOT copy the
-     * layer's full prior history from host RAM into the stage buffer or touch VRAM at all: write
-     * the new chunk directly into the host mirror only. In-ring covered passes (depth == 0) still
-     * go through store_cache() so both host mirror and ring slots stay populated at identity. */
-    if (kvb && kvb->stream && rad_kv_stage_layer(c, kv, kvb, -1) != 0) {
-        const KVStreamLayer L = kv_stream_layer(c, kv, layer, kvb);
-        if (!op_kv_stream || !L.host || L.blocks <= 0) {
-            rad_step_fail(c, "kv streaming: this layer's KV group streams but the build has no "
-                             "kv_store_streamed row to write its host mirror with");
-            return;
-        }
-        RAD_ISSUE(c, op_kv_stream,
-                  brows(w.k, T), brows(w.v, T), praw(slot, RAD_I32, T), kv_cache(kv, layer),
-                  praw(L.res, RAD_I32, L.blocks), praw2(L.host, RAD_U8, L.blocks, L.bbytes),
-                  RAD_NONE);
-        return;
-    }
-    store_cache(c, kvb, slot, T);
+    /* The trunk may have prefetched the last layer on a peer. Join that DMA
+     * before a shared store. A draft-only history pass executes just the MTP
+     * head: kvstream_enter drains old lists, and only the trunk pre-stages.
+     * Keep both publication gates but avoid staging its unused history. */
+    store_cache(c, kvb, slot, T, !shared_mirror || batch->draft_pass < 0);
 }
 
 inline void AttnGatedQ::step(RadCtx* c, const RadBatch* batch, bool own_ar,

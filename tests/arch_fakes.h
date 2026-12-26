@@ -365,7 +365,7 @@ extern "C" int64_t rad_kv_layer_bytes(RadBuilder* b, rad_kvgroup g) {
     const RadKVGroupDecl& d = b->kv_groups[g - 1].d;
     if (d.kind != RAD_KV_FULL && d.kind != RAD_KV_WINDOW) return 0;
     const int64_t nh = d.n_head_kv > 0 ? d.n_head_kv : 1;
-    return rad_dtype_bytes(d.dtype, 2 * b->kv_block * nh * d.head_dim);
+    return rad_dtype_bytes(d.dtype, b->kv_block * nh * rad_kv_group_row_elems(&d));
 }
 
 extern "C" int rad_bind_layer_kv(RadBuilder* b, int layer, rad_kvgroup g) {

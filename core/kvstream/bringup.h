@@ -64,6 +64,12 @@ bool kvstream_op_gated(const RadBuildCtx& ctx, const char* op);
 int kvstream_configure(const Config& cfg, int64_t ctx, const std::vector<KVGroupInfo>& groups,
                        const Program& prog, KVStreamSetup* out);
 
+/* An opt-in store marks every replica with its physical TP rank. Check the
+ * resolved writers, physical layout and logical head spans before allowing one
+ * owner per replica set. Empty owners means every rank has its own mirror. */
+int kvstream_replica_owners(const std::vector<const Program*>& ranks, int32_t group,
+                            bool exact, std::vector<int>* owners);
+
 /* Add one rank's stream_cost() to `use`. */
 void kvstream_host_add(KVStreamHostUse* use, const KVManager& kv);
 

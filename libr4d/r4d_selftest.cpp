@@ -31289,7 +31289,7 @@ static void kv_store_streamed_case(const Plugin& pl, const char* row, const char
      * KV-STREAMING.md §6.2). The kernel gets the device view of it; the comparison reads the host
      * pointer, which is the same bytes by construction. */
     auto run = [&](const char* label, State& c, int want_kernel = RAD_OK,
-                   bool mapped_host = false) {
+                   bool mapped_host = false, int mirror_rank = -1, int caller = -1, int world = 4) {
         void* d[6] = {};
         const size_t bytes[6] = {
             c.k.size() * 2, c.v.size() * 2, c.sm.size() * 4,
@@ -31331,6 +31331,15 @@ static void kv_store_streamed_case(const Plugin& pl, const char* row, const char
         ah.t = th.data(); ah.n_t = 6; ah.p = ps.data(); ah.n_p = 5; ah.world_size = 1;
         ad.t = td.data(); ad.n_t = 6; ad.p = ps.data(); ad.n_p = 5; ad.world_size = 1;
         const int rr = oracle->launch(&ah, nullptr);
+        // libref has already produced a private ring and full mirror. Borrowers
+        // must leave every sentinel byte of the mapped mirror alone.
+        if (mirror_rank >= 0) {
+            if (mirror_rank & 1) std::fill(c.host.begin(), c.host.end(), 0xa5);
+            ps.push_back(PI("mirror_rank", mirror_rank));
+            ad.p = ps.data(); ad.n_p = (int)ps.size();
+            ad.rank = caller >= 0 ? caller : mirror_rank;
+            ad.world_size = world;
+        }
         const int rc = r->launch(&ad, nullptr);
         st_stream_sync(nullptr);
         bool pass = rr == RAD_OK && rc == want_kernel;
@@ -31380,6 +31389,21 @@ static void kv_store_streamed_case(const Plugin& pl, const char* row, const char
     {
         State c; seed(c, 3, 4, 2, 2, 2, 4, { 1, 3, 6 }, { -1, 0, -1, -1 });
         run("kv_store_streamed into a host-mapped mirror", c, RAD_OK, true);
+    }
+    if (kdt == RAD_I8) {
+        ok("kv_store_streamed_i8 advertises shared writer support",
+           (r->capabilities & RAD_KERNEL_CAP_SHARED_KV_WRITER) != 0, "");
+        // Simulate each logical rank on this card, including a partial page,
+        // one resident block, a cold block, and a padded row.
+        for (int rank = 0; rank < 4; ++rank) {
+            State c; seed(c, 4, 3, 2, 4, 1, 256, { 1, 5, 6, -1 }, { -1, 0, -1 });
+            std::fill(c.host.begin(), c.host.end(), 0xa5);
+            run(fmt("kv_store_streamed_i8 shared mirror rank %d", rank).c_str(),
+                c, RAD_OK, true, rank);
+        }
+        State c; seed(c, 1, 2, 1, 4, 1, 256, { 0 }, { 0, -1 });
+        run("kv_store_streamed_i8 rejects misbound rank", c, RAD_E_INVAL, true, 1, 0);
+        run("kv_store_streamed_i8 rejects TP2", c, RAD_E_INVAL, true, 1, 1, 2);
     }
 }
 

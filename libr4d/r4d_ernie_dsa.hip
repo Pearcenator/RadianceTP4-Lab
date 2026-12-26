@@ -2056,7 +2056,8 @@ __device__ __forceinline__ void dsa_token_score8_reg_body() {
                 float sv[4];
 #pragma unroll
                 for (int ct = 0; ct < 4; ++ct) {
-                    float val = dsa_relu(acc[rt][ct][0]) * c0.x;
+                    float val = 0.0f;
+                    val += dsa_relu(acc[rt][ct][0]) * c0.x;
                     val += dsa_relu(acc[rt][ct][1]) * c0.y;
                     val += dsa_relu(acc[rt][ct][2]) * c0.z;
                     val += dsa_relu(acc[rt][ct][3]) * c0.w;
@@ -2097,7 +2098,8 @@ __device__ __forceinline__ void dsa_token_score8_reg_body() {
 #pragma unroll
             for (int ct = 0; ct < 4; ++ct) {
                 const int tok = t0 + ct * 16 + col;
-                float val = dsa_relu(acc[rt][ct][0]) * c0.x;
+                float val = 0.0f;
+                val += dsa_relu(acc[rt][ct][0]) * c0.x;
                 val += dsa_relu(acc[rt][ct][1]) * c0.y;
                 val += dsa_relu(acc[rt][ct][2]) * c0.z;
                 val += dsa_relu(acc[rt][ct][3]) * c0.w;
@@ -2539,6 +2541,11 @@ __device__ __forceinline__ void sel_scan4_waves(const uint32_t* c_cur, int lane,
     }
 }
 
+// The TP4 variant receives four contiguous shards in rank order, each as
+// [M, 2048 IDs | 2048 scores]. A local cutoff cannot exceed the global
+// cutoff. Filtering each shard's ordered high list followed by its ordered
+// ties preserves ascending token order in each of the two global lists.
+template <bool Gathered>
 __global__ __launch_bounds__(kSelThreads) void dsa_token_select_kernel(
     const float* __restrict__ scores, const int32_t* __restrict__ bt,
     const int32_t* __restrict__ pos, const int32_t* __restrict__ cu,
@@ -2578,16 +2585,25 @@ __global__ __launch_bounds__(kSelThreads) void dsa_token_select_kernel(
     const int win_lo  = max(0, p - win + 1);
     const int win_hi  = min(p + 1, max_tok);
     const int sc_lim  = scores ? min(s_cols, max_tok) : max_tok;
-    const int rem_end = min(win_lo, sc_lim);
+    const int rem_end = Gathered ? 4 * topk : min(win_lo, sc_lim);
 
     const float*   sc = scores ? (scores + (size_t)m * s_ld) : nullptr;
     const int32_t* tb = bt + (size_t)seq * bt_rs;
 
+    auto pair_at = [&](int tok) -> long {
+        return (long)(tok / 2048) * M * s_ld + (tok % 2048);
+    };
     auto slot_at = [&](int tok) -> int32_t {
+        if constexpr (Gathered) {
+            const float id = sc[pair_at(tok)];
+            if (!(id >= 0.0f && id < (float)max_tok && id <= (float)p)) return -1;
+            tok = (int)id;
+        }
         const int32_t pg = tb[(long)(tok / bs) * bt_cs];
         return (pg >= 0) ? (int32_t)(pg * bs + (tok % bs)) : -1;
     };
     auto key_at = [&](int tok) -> uint32_t {
+        if constexpr (Gathered) return dsa_keyof(sc[pair_at(tok) + 2048], slot_at(tok));
         return dsa_keyof(sc ? sc[tok] : 0.0f, slot_at(tok));
     };
 
@@ -6691,7 +6707,7 @@ static int token_select_impl(const RadArgs* a, RadStream s, bool batched) {
                         dim3(kSelThreads), 0, sargs);
     }
     const unsigned gx = r4d_cliff_rows((uint32_t)M, 1u, (uint32_t)(kSelThreads / 32));
-    return R4D_EMIT(s, dsa_token_select_kernel, dim3(gx), dim3(kSelThreads),
+    return R4D_EMIT(s, dsa_token_select_kernel<false>, dim3(gx), dim3(kSelThreads),
                     (size_t)cap * sizeof(uint32_t),
                     scores ? (const float*)scores->data : nullptr,
                     (const int32_t*)bt->data, (const int32_t*)pos->data,
@@ -6888,3 +6904,5 @@ extern "C" int r4d_rad_mla_attn_sparse(const RadArgs* a, RadStream s) {
     if (i8_kv) return dispatch(int8_t{});
     return dispatch(uint16_t{});
 }
+
+#include "r4d_nemo_tp4.h"

@@ -1571,6 +1571,12 @@ const RadBatch* BatchBuilder::build(const StepPlan& plan, const IKVManager& kv, 
             if (best != 0) {
                 if (e.req->checkpoint_at > 0) take(e.req->checkpoint_at);
                 if (e.req->history_end > 0) take(e.req->history_end);
+                /* The optional editable suffix cuts 64 tokens before the ordinary tail.
+                 * Include both possible cuts so CED never skips within a snapshot's margin. */
+                if (cfg_.prefill_tail_64) {
+                    if (e.req->history_end >= 64) take(e.req->history_end - 64);
+                    if (total >= 64) take(total - 64);
+                }
                 /* The sequence's tail snapshot, where a next turn resumes: nearest resume rounds
                  * the target down to a quantum, and a window geometry (KVManager's
                  * has_window_snapshot) one quantum and a block below that. Either may be absent. */

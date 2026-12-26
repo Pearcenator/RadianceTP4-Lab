@@ -224,7 +224,14 @@ void Metrics::sample(const SchedMetrics& m) {
     c_hybrid_head_.advance_to(m.hybrid_head);
     c_hybrid_unahead_.advance_to(m.hybrid_unahead);
     c_attn_cached_.advance_to(m.attn_cached_tokens);
+    c_prefix_checkpoint_tokens_.advance_to(m.prefix_checkpoint_tokens);
     c_linear_cached_.advance_to(m.linear_cached_tokens);
+    c_prefix_trace_pairs_.advance_to(m.prefix_trace_pairs);
+    c_prefix_trace_prompt_tokens_.advance_to(m.prefix_trace_prompt_tokens);
+    c_prefix_trace_common_tokens_.advance_to(m.prefix_trace_common_tokens);
+    c_prefix_trace_attn_tokens_.advance_to(m.prefix_trace_attn_tokens);
+    c_prefix_trace_checkpoint_tokens_.advance_to(m.prefix_trace_checkpoint_tokens);
+    c_prefix_trace_covered_tokens_.advance_to(m.prefix_trace_covered_tokens);
     c_prefix_queries_.advance_to(m.prefix_queries);
     c_checkpoints_.advance_to(m.checkpoints_written);
     /* The cache's own cumulative counts, turned into deltas like the others. */
@@ -586,9 +593,31 @@ std::string Metrics::render() const {
             "Fraction of prompt tokens served from a linear-state checkpoint (spec 7.3).",
             L, g_linear_hit_.get());
     w.counter("radiance:attn_cached_tokens_total",
-              "Prompt tokens served from the paged attention prefix cache.", L, c_attn_cached_.get());
+              "Prompt tokens matched in the paged attention prefix cache.", L, c_attn_cached_.get());
+    w.counter("radiance:prefix_checkpoint_tokens_total",
+              "Prompt tokens covered by the deepest matching checkpoint before admission cuts.",
+              L, c_prefix_checkpoint_tokens_.get());
     w.counter("radiance:linear_cached_tokens_total",
-              "Prompt tokens served from a linear-state checkpoint.", L, c_linear_cached_.get());
+              "Prompt tokens actually reused after admission cuts.", L, c_linear_cached_.get());
+    /* Use the same cohort and denominator for all three stages. No trace IDs as labels. */
+    w.counter("radiance:prefix_trace_pairs_total",
+              "Traced prompts compared with a previous prompt in the same trace.",
+              L, c_prefix_trace_pairs_.get());
+    w.counter("radiance:prefix_trace_prompt_tokens_total",
+              "Input tokens in traced requests with a prior prompt for comparison.",
+              L, c_prefix_trace_prompt_tokens_.get());
+    w.counter("radiance:prefix_trace_common_tokens_total",
+              "Tokens in matching 16-token spans at the start of consecutive prompts in one trace.",
+              L, c_prefix_trace_common_tokens_.get());
+    w.counter("radiance:prefix_trace_attn_tokens_total",
+              "Common prefix tokens matched in the attention cache for traced pairs.",
+              L, c_prefix_trace_attn_tokens_.get());
+    w.counter("radiance:prefix_trace_checkpoint_tokens_total",
+              "Common prefix tokens covered by a matching checkpoint for traced pairs.",
+              L, c_prefix_trace_checkpoint_tokens_.get());
+    w.counter("radiance:prefix_trace_covered_tokens_total",
+              "Common prefix tokens actually reused for traced pairs.",
+              L, c_prefix_trace_covered_tokens_.get());
     w.counter("radiance:linear_checkpoints_written_total",
               "Linear-state checkpoints written.", L, c_checkpoints_.get());
     /* Leading indicator of prefix-cache collapse: the hit rate falls only after a reusable prefix

@@ -831,4 +831,295 @@ TEST(sdsa_pruned_history_fused_gate_env) {
     CHECK_EQ((int)y->blk[0].op_sel_gate, 0);
 }
 
+namespace {
+struct Tp4Options {
+    const char* shard = "RAD_NEMO_INDEX_SHARD";
+    const char* mirror = "RAD_NEMO_SHARED_MIRROR";
+    bool had_shard = std::getenv(shard), had_mirror = std::getenv(mirror);
+    std::string old_shard = had_shard ? std::getenv(shard) : "";
+    std::string old_mirror = had_mirror ? std::getenv(mirror) : "";
+    const char* distributed = "RAD_NEMO_DISTRIBUTED";
+    bool had_distributed = std::getenv(distributed);
+    std::string old_distributed = had_distributed ? std::getenv(distributed) : "";
+    Tp4Options(bool stripe, bool share, bool split = false) {
+        setenv(distributed, split ? "1" : "0", 1);
+        setenv(shard, stripe ? "1" : "0", 1);
+        setenv(mirror, share ? "1" : "0", 1);
+    }
+    ~Tp4Options() {
+        if (had_distributed) setenv(distributed, old_distributed.c_str(), 1);
+        else unsetenv(distributed);
+        if (had_shard) setenv(shard, old_shard.c_str(), 1);
+        else unsetenv(shard);
+        if (had_mirror) setenv(mirror, old_mirror.c_str(), 1);
+        else unsetenv(mirror);
+    }
+};
+} // namespace
+
+TEST(nemo_tp4_stripes_own_one_quarter_index_and_merge_every_slice) {
+    for (int rank = 0; rank < 4; ++rank) {
+        const bool shared = rank % 2 == 0;
+        Tp4Options options(true, shared);
+        const bool q8 = rank >= 2;
+        Geom g = sdsa_geom(q8, 4, rank, 2048, 262144);
+        g.kv_resident = 4096;
+        g.kv_host_tokens = 262144;
+        Sdsa::Config cfg{};
+        cfg.fp8_kv = true;
+        auto x = build(g, q8, cfg);
+        REQUIRE(x);
+        const auto& index = x->b.kv_groups[x->caches.index - 1];
+        CHECK(!index.replicated);
+        CHECK(index.dense);
+        CHECK_EQ(rad_kv_group_row_elems(&index.d), 33);
+        CHECK_EQ(rad_kv_block_size(&x->b, x->caches.index), 16);
+        CHECK_EQ(pint(find_op(x->b, "nemo_tp4_index_store"), "stripe"), rank);
+        CHECK_EQ(pint(find_op(x->b, "nemo_tp4_candidates"), "stripe"), rank);
+        if (shared) CHECK_EQ(pint(find_op(x->b, "kv_store_streamed"), "mirror_rank"), rank);
+        std::vector<std::string> ops;
+        run_step(*x, { 1 }, { 258 }, 260, &ops, 5000);
+        CHECK_EQ(std::count(ops.begin(), ops.end(), "nemo_tp4_index_store"), 2);
+        CHECK_EQ(std::count(ops.begin(), ops.end(), "nemo_tp4_candidates"), 4);
+        CHECK_EQ(std::count(ops.begin(), ops.end(), "nemo_tp4_merge_plane"), 4);
+        for (size_t i = 0; i < ops.size(); ++i) {
+            if (ops[i] != "nemo_tp4_candidates") continue;
+            REQUIRE(i + 3 < ops.size());
+            CHECK(ops[i+1] == "all_gather");
+            CHECK(ops[i+2] == "nemo_tp4_merge_plane");
+            CHECK(ops[i+3] == "dsa_token_select");
+        }
+        run_step(*x, {}, { 3 }, 3, &ops);
+        CHECK_EQ(std::count(ops.begin(), ops.end(), "nemo_tp4_index_store"), 2);
+        CHECK_EQ(std::count(ops.begin(), ops.end(), "nemo_tp4_candidates"), 0);
+    }
+}
+
+TEST(nemo_tp4_publishes_fp8_before_resolve_and_cache_only_return) {
+    for (bool stripe : { false, true }) {
+        Tp4Options options(stripe, true);
+        Geom g = sdsa_geom(false, 4, 1, 2048, 262144);
+        g.kv_resident = 4096;
+        g.kv_host_tokens = 262144;
+        Sdsa::Config cfg{};
+        cfg.fp8_kv = true;
+        cfg.prune_history = true;
+        auto x = build(g, false, cfg);
+        REQUIRE(x);
+        StreamRig rig;
+        rig.size_for(find_op(x->b, "kv_resolve"), 13);
+        for (int pass = 0; pass < 4; ++pass) {
+            const bool pruned = pass == 3;
+            auto k = kit(x->b, {}, pruned ? std::vector<int>{7, 9} : std::vector<int>{16}, 3000);
+            std::vector<std::vector<int32_t>> tables;
+            set_group_pitches(*x, k.get(), tables);
+            k->kv[x->caches.core - 1].stream = &rig.st;
+            RadCtx c;
+            c.b = &x->b;
+            c.batch = &k->b;
+            c.stage_on = pass == 1;
+            x->in.issue(&c, k->b.n_tok);
+            if (pass == 0) x->blk[0].step(&c, &k->b);
+            if (pass == 1) x->blk[0].step_kv_only(&c, &k->b);
+            if (pass == 2) x->blk[0].step_history_tail1(&c, &k->b);
+            if (pruned) {
+                int32_t ids[] = { 6, 15 };
+                k->b.draft_out_ids = ids;
+                k->b.n_draft_out = 2;
+                k->b.draft_pass = -1;
+                REQUIRE(x->blk[0].can_prune_history(&k->b));
+                x->blk[0].step_history_pruned(&c, &k->b);
+            }
+            CHECK(c.step_fail.empty());
+            CHECK_LINT(x->b, &c);
+            const auto ops = issued_ops(x->b, c);
+            const auto it = std::find(ops.begin(), ops.end(), "kv_store_streamed");
+            REQUIRE(it != ops.begin() && it != ops.end() && it+1 != ops.end());
+            CHECK(*(it-1) == "all_gather");
+            CHECK(*(it+1) == "all_gather");
+            CHECK_EQ(std::count(ops.begin(), ops.end(), "nemo_tp4_candidates"), stripe && pass != 1 ? 1 : 0);
+            CHECK_EQ(std::count(ops.begin(), ops.end(), "kv_resolve"), pass == 1 ? 0 : 1);
+        }
+    }
+}
+
+TEST(nemo_tp4_resident_core_has_sixteen_token_pages_with_a_sharded_index) {
+    Tp4Options options(true, false);
+    for (bool fp8 : { false, true }) {
+        Geom g = sdsa_geom(true, 4, 3, 2048, 262144);
+        Sdsa::Config cfg{};
+        cfg.fp8_kv = fp8;
+        auto x = build(g, true, cfg);
+        REQUIRE(x);
+        CHECK_EQ(rad_kv_block_size(&x->b, x->caches.core), 16);
+        CHECK_EQ(pint(find_op(x->b, "dsa_token_select"), "block_size"), 16);
+        CHECK_EQ(count_op(x->b, "kv_store_streamed"), 0);
+        std::vector<std::string> ops;
+        run_step(*x, {}, { 32 }, 32, &ops, 65536);
+        CHECK_EQ(std::count(ops.begin(), ops.end(), "nemo_tp4_candidates"), 2);
+        CHECK_EQ(std::count(ops.begin(), ops.end(), "all_gather"), 2);
+    }
+}
+
+TEST(nemo_tp4_rejects_incompatible_mtp_groups) {
+    Tp4Options options(true, true);
+    Geom g = sdsa_geom(false, 4, 0, 2048, 262144);
+    g.kv_resident = 4096;
+    g.kv_host_tokens = 262144;
+    Sdsa::Config cfg{};
+    cfg.fp8_kv = true;
+    auto x = build(g, false, cfg);
+    REQUIRE(x);
+    Sdsa head;
+    cfg.idx_heads = 8;
+    CHECK_EQ(head.declare(&x->b, x->nm, g, 13, x->w, "mtp", &x->caches, cfg), RAD_E_UNSUPPORTED);
+    cfg.idx_heads = 4;
+    cfg.fp8_kv = false;
+    CHECK_EQ(head.declare(&x->b, x->nm, g, 13, x->w, "mtp", &x->caches, cfg), RAD_E_UNSUPPORTED);
+}
+
+TEST(nemo_tp4_rejects_an_unsupported_topology_or_missing_kernel) {
+    Tp4Options options(true, true);
+    for (int world : { 2, 4 }) {
+        Geom g = sdsa_geom(false, world, 0, 2048, 262144);
+        g.kv_resident = 4096;
+        g.kv_host_tokens = 262144;
+        Built x;
+        x.in = make_in(x.b, x.nm, g);
+        x.w.in = x.in.a;
+        x.w.out = decl_b(&x.b, "out", RAD_BF16, { g.max_tok, Sdsa::kEmbd });
+        if (world == 4) x.b.undeclared.insert("nemo_tp4_candidates");
+        CHECK_EQ(Sdsa::declare_wire(&x.b, x.nm, g, &x.w), RAD_E_UNSUPPORTED);
+    }
+}
+
+TEST(nemo_tp4_distributes_long_rows_and_keys_with_replicated_storage) {
+    Tp4Options options(false, false, true);
+    for (int rank = 0; rank < 4; ++rank) {
+        const bool q8 = rank >= 2;
+        Geom g = sdsa_geom(q8, 4, rank, 2048, 262144);
+        if (q8) g.i8_group = 128;
+        Sdsa::Config cfg{};
+        cfg.fp8_kv = true;
+        auto x = build(g, q8, cfg);
+        REQUIRE(x);
+        const auto& index = x->b.kv_groups[x->caches.index - 1];
+        CHECK(index.replicated);
+        CHECK(x->b.kv_groups[x->caches.core - 1].replicated);
+        CHECK_EQ(rad_kv_group_row_elems(&index.d), 132);
+        CHECK_EQ(pint(find_op(x->b, "nemo_tp4_key_candidates"), "stripe"), rank);
+        CHECK_EQ(pint(find_op(x->b, "dsa_token_score"), "row_part"), rank);
+        std::vector<std::string> ops;
+        auto count = [&](const char* op) { return std::count(ops.begin(), ops.end(), op); };
+        run_step(*x, {1}, {512}, 513, &ops, 65536);
+        CHECK_EQ(count("all_gather"), 8);  // two full slices x 2 gathers x 2 layers
+        CHECK_EQ(count("dsa_token_score"), 6);  // partial tail uses stock score and select
+        CHECK_EQ(count("dsa_token_select"), 6);
+        CHECK_EQ(count("nemo_tp4_key_candidates"), 0);
+        run_step(*x, {}, {256}, 256, &ops, 16384 - 256);
+        CHECK_EQ(count("all_gather"), 4);
+        run_step(*x, {}, {256}, 256, &ops, 8192);
+        CHECK_EQ(count("all_gather"), 0);
+        run_step(*x, {}, {7, 9}, 16, &ops, 65536 - 9);
+        CHECK_EQ(count("nemo_tp4_key_candidates"), 2);
+        CHECK_EQ(count("nemo_tp4_key_merge"), 2);
+        CHECK_EQ(count("all_gather"), 2);
+        CHECK_EQ(count("dsa_token_score"), 0);
+        CHECK_EQ(count("dsa_token_select"), 0);
+        for (auto [rows, cols] : { std::pair{17, 65536}, {16, 65552}, {2, 65472} }) {
+            run_step(*x, {}, {rows}, rows, &ops, cols - rows);
+            CHECK_EQ(count("all_gather"), 0);
+            CHECK_EQ(count("dsa_token_score"), 2);
+            CHECK_EQ(count("dsa_token_select"), 2);
+        }
+    }
+}
+
+TEST(nemo_tp4_distributed_mtp_history_splits_live_queries) {
+    Tp4Options options(false, false, true);
+    Geom g = sdsa_geom(false, 4, 3, 2048, 262144);
+    Sdsa::Config cfg{};
+    cfg.fp8_kv = true;
+    cfg.prune_history = true;
+    auto x = build(g, false, cfg);
+    REQUIRE(x);
+    for (bool pruned : { false, true }) {
+        auto k = kit(x->b, {}, pruned ? std::vector<int>{7, 9} : std::vector<int>{9}, 65536 - 9);
+        std::vector<std::vector<int32_t>> tables;
+        set_group_pitches(*x, k.get(), tables);
+        RadCtx c;
+        c.b = &x->b;
+        c.batch = &k->b;
+        x->in.issue(&c, k->b.n_tok);
+        if (pruned) {
+            k->b.draft_out_ids = k->dout.data();
+            k->b.n_draft_out = 2;
+            k->b.draft_pass = -1;
+            REQUIRE(x->blk[0].can_prune_history(&k->b));
+            x->blk[0].step_history_pruned(&c, &k->b);
+        } else {
+            x->blk[0].step_history_tail1(&c, &k->b);
+        }
+        CHECK(c.step_fail.empty());
+        CHECK_LINT(x->b, &c);
+        check_schemas(x->b, c);
+        const auto ops = issued_ops(x->b, c);
+        CHECK_EQ(std::count(ops.begin(), ops.end(), "nemo_tp4_key_merge"), 1);
+    }
+}
+
+TEST(nemo_tp4_distributed_requires_resident_replicas) {
+    for (int mode = 0; mode < 4; ++mode) {
+        Tp4Options options(mode == 0, false, true);
+        Geom g = sdsa_geom(false, 4, 0, mode == 1 ? 128 : 2048, 262144);
+        if (mode == 2) g.kv_resident = 4096;
+        Built x;
+        if (mode == 3) x.b.undeclared.insert("nemo_tp4_key_merge");
+        x.in = make_in(x.b, x.nm, g);
+        x.w.in = x.in.a;
+        x.w.out = decl_b(&x.b, "out", RAD_BF16, { g.max_tok, Sdsa::kEmbd });
+        CHECK_EQ(Sdsa::declare_wire(&x.b, x.nm, g, &x.w), RAD_E_UNSUPPORTED);
+    }
+}
+
+TEST(nemo_tp4_single_layer_scratch_cannot_overlap_previous_slices) {
+    // MTP may own its own wire. A second layer sharing the same buffers
+    // would extend every lifetime and hide an alias inside this loop.
+    for (bool stripe : { false, true }) {
+        Tp4Options options(stripe, false, !stripe);
+        Geom g = sdsa_geom(false, 4, 3, 2048, 262144);
+        Sdsa::Config cfg{};
+        cfg.fp8_kv = true;
+        cfg.prune_history = true;
+        Built x;
+        sdsa_encs(x.b, false);
+        x.in = make_in(x.b, x.nm, g);
+        x.w.in = x.in.a;
+        x.w.out = decl_b(&x.b, "out", RAD_BF16, { g.max_tok, Sdsa::kEmbd });
+        REQUIRE_EQ(Sdsa::declare_wire(&x.b, x.nm, g, &x.w), RAD_OK);
+        REQUIRE_EQ(x.blk[0].declare(&x.b, x.nm, g, 5, x.w, "layers.5.attention", &x.caches, cfg), RAD_OK);
+        const auto ranges = rad_fake::liveness(x.b);
+        // The lint tracks one last write per whole buffer. Check the slices
+        // explicitly: earlier rows must survive later writes to scratch.
+        const auto scratch = stripe ?
+            std::vector<rad_buf>{x.w.local_map, x.w.logical_bt, x.w.local_len, x.w.pairs, x.w.gathered} :
+            std::vector<rad_buf>{x.w.row_cu, x.w.row_slots, x.w.row_lengths};
+        for (auto buf : scratch) {
+            REQUIRE(buf);
+            CHECK(ranges[buf].hi >= ranges[x.w.slots].lo);
+            CHECK(ranges[buf].hi >= ranges[x.w.length].lo);
+        }
+        auto k = kit(x.b, {1}, {512}, 65536);
+        std::vector<std::vector<int32_t>> tables;
+        set_group_pitches(x, k.get(), tables);
+        RadCtx c;
+        c.b = &x.b;
+        c.batch = &k->b;
+        x.in.issue(&c, k->b.n_tok);
+        x.blk[0].step(&c, &k->b);
+        CHECK(c.step_fail.empty());
+        CHECK_LINT(x.b, &c);
+    }
+}
+
 RAD_TEST_MAIN()

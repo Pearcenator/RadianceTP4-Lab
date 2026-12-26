@@ -728,6 +728,9 @@ private:
     OaiLimits      lim_;
     std::unique_ptr<DocReader> docs_;   /* with --documents; odeps_.docs */
     OaiDeps        odeps_;
+    std::vector<std::vector<int32_t>> user_markers_;
+    bool           trace_prefix_ = false;
+    std::string    prefix_trace_header_ = "X-Radiance-Prefix-Trace";
     Router         router_;
     Metrics        metrics_;
     HttpTransport  transport_;

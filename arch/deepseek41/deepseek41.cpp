@@ -593,6 +593,7 @@ struct Model {
     bool fuse_conn = true;
     bool fuse_qb = true;
     bool gather_ahead = true;
+    bool bound_gather_ahead = false;
     bool split_index = true;
     bool prefill_pipe = false;
     /* RADIANCE_DS41_STEP_TRIM: a bit for each trim of the step's op program (kTrim*), none of
@@ -1528,6 +1529,21 @@ static bool engram_ids_ahead_on(const Model& m) { return engram_ahead_on() || m.
 /* core/sched/batch.cpp's k_ahead_chunks: how many chunks of the following prompt RadBatch::n_ahead
  * may name, and so how many rows of ids an ahead buffer must have room for. */
 static constexpr int64_t kAheadChunks = 2;
+
+/* The mapped host gather (Ctx::gather_ahead_schedule) consumes at most min(A_tok,T)
+ * tokens and only schedules a single-sequence prefill. Limit the optional Engram hash
+ * output to those rows. The separate page walker can use two chunks. Never truncate
+ * RadBatch::n_ahead itself: CED and checkpoint decisions still need the full distance. */
+static int64_t engram_ahead_rows(const Model& m, const RadBatch& batch) {
+    if (!engram_ids_ahead_on(m) || batch.n_ahead <= 0) return 0;
+    const int64_t T = batch.n_tok;
+    if (m.bound_gather_ahead && m.gather_ahead && !engram_ahead_on()) {
+        if (batch.phase != RAD_PHASE_PREFILL || batch.n_tok_decode != 0 || batch.n_seq != 1)
+            return 0;
+        return std::min<int64_t>(batch.n_ahead, T);
+    }
+    return std::min<int64_t>(batch.n_ahead, kAheadChunks * T);
+}
 
 /* Whether the Engram projection is row-sharded over several ranks (Model::e_cols); a test clears it
  * for the replicated projection. */
@@ -3577,6 +3593,8 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
         m.fuse_qb = !*s || std::strcmp(s, "0") != 0;
     if (const char* s = std::getenv("RADIANCE_DS41_ENGRAM_GATHER_AHEAD"))
         m.gather_ahead = !*s || std::strcmp(s, "0") != 0;
+    if (const char* s = std::getenv("RADIANCE_DS41_BOUND_GATHER_AHEAD"))
+        m.bound_gather_ahead = !std::strcmp(s, "1");
     if (const char* s = std::getenv("RADIANCE_DS41_SPLIT_INDEX"))
         m.split_index = !*s || std::strcmp(s, "0") != 0;
     if (const char* s = std::getenv("RADIANCE_DS41_STEP_TRIM")) m.trim = std::atoi(s) & 7;
@@ -3940,6 +3958,8 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
                  m.gather_ahead ? "on" : "off",
                  m.split_index ? "on" : "off", ced_compact_enabled() ? "on" : "off");
     }
+    if (m.bound_gather_ahead && m.gather_ahead && !engram_ahead_on())
+        rad_note(b, "Engram gather-ahead hashing limited to one eligible prefill chunk");
     if (m.lat_kvf == RAD_KVF_E4M3_E4M3_16 && !m.packed_window)
         rad_note(b, "KV cache fp8: the compressed latent (E4M3, an E4M3 scale a 16) and the index keys "
                     "(E4M3, a power-of-two scale a 32) as exact entries; the window and the compressor's "
@@ -4558,10 +4578,7 @@ static void step(RadCtx* x, const RadBatch* batch) {
     /* The prompt past this prefill chunk, when the core has staged one (RadBatch::n_ahead, up to
      * kAheadChunks chunks): ngram_ids hashes it into the ahead buffer and the gather walks its
      * rows, so the next chunk finds them. Zero on a decode step and on the last chunk. */
-    const int64_t ahead_rows =
-        engram_ids_ahead_on(m) && batch->n_ahead > 0
-            ? std::min<int64_t>(batch->n_ahead, kAheadChunks * T)
-            : 0;
+    const int64_t ahead_rows = engram_ahead_rows(m, *batch);
     if (m.tok_map)
         RAD_ISSUE_N(x, m.tok_map, T + ahead_rows,
                     praw(batch->token_ids, RAD_I32, T + ahead_rows), RAD_W(m.tmap),

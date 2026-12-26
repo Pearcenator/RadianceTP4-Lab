@@ -358,7 +358,7 @@ __global__ __launch_bounds__(1024) void kv_store_streamed_i8_kernel(
     const int32_t* __restrict__ slot, uint8_t* __restrict__ kv,
     int32_t* __restrict__ res, uint8_t* __restrict__ host, int32_t* __restrict__ slot_block,
     uint32_t head_dim, uint32_t kv_heads, uint32_t block_size, uint32_t blocks, uint32_t slots,
-    uint32_t k_ld, uint32_t v_ld) {
+    uint32_t k_ld, uint32_t v_ld, int mirror_rank) {
     __shared__ float s_m[2][32];
     const uint32_t t = blockIdx.x, h = blockIdx.y, d = threadIdx.x;
     const KvI8 q = kv_i8_quant(k, v, head_dim, k_ld, v_ld, s_m);
@@ -369,7 +369,12 @@ __global__ __launch_bounds__(1024) void kv_store_streamed_i8_kernel(
     const size_t row = 2 * (size_t)head_dim + 4;
     const size_t brow = (size_t)kv_heads * block_size * row;      // one block of every head
     const size_t o = ((size_t)h * block_size + off) * row;
-    kv_i8_put(host + (size_t)blk * brow + o, head_dim, q);
+    // Flash-Next TP4 ranks [0,1] and [2,3] each hold the same physical head.
+    // Publish only from the even rank, then fence before the peer collective.
+    if (mirror_rank < 0 || !(mirror_rank & 1)) {
+        kv_i8_put(host + (size_t)blk * brow + o, head_dim, q);
+        if (mirror_rank >= 0) __threadfence_system();
+    }
     const int32_t sl = gen_kv_stream_claim(res, slot_block, blk, slots, res[blk],
                                            gen_kv_stream_first(slot, t, s, off));
     if (sl >= 0 && (uint32_t)sl < slots) kv_i8_put(kv + (size_t)sl * brow + o, head_dim, q);
@@ -913,6 +918,10 @@ extern "C" int gen_rad_kv_store_streamed(const RadArgs* a, RadStream stream) {
  * 2 * head_dim + 4 bytes in both planes. */
 static int kv_store_streamed_i8(const RadArgs* a, RadStream stream) {
     const long long rope_dim = gen_geti_or(a, "rope_dim", 0);
+    const long long mirror_rank = gen_geti_or(a, "mirror_rank", -1);
+    if (mirror_rank < -1 || mirror_rank > 3 ||
+        (mirror_rank >= 0 && (a->world_size != 4 || a->rank != mirror_rank || rope_dim != 0)))
+        return GEN_NO(RAD_E_INVAL);
     if (rope_dim < 0) return GEN_NO(RAD_E_SHAPE);
     if (rope_dim > 0) {
         KvStoreGeom g{};
@@ -964,6 +973,8 @@ static int kv_store_streamed_i8(const RadArgs* a, RadStream stream) {
     if (sb && gen_numel(sb) < slots) return GEN_NO(RAD_E_SHAPE);
     const long long k_ld = g.k_ld ? g.k_ld : g.kv_heads * g.head_dim;
     const long long v_ld = g.v_ld ? g.v_ld : g.kv_heads * g.head_dim;
+    if (mirror_rank >= 0 && (g.head_dim != 256 || g.kv_heads != 1 || g.block_size != 4))
+        return GEN_NO(RAD_E_SHAPE);
     return GEN_EMIT(stream, kv_store_streamed_i8_kernel, dim3((uint32_t)g.T, (uint32_t)g.kv_heads),
                     dim3((uint32_t)((g.head_dim + 31) / 32 * 32)), 0,
                     (const uint16_t*)gen_addr(g.k), (const uint16_t*)gen_addr(g.v),
@@ -972,6 +983,6 @@ static int kv_store_streamed_i8(const RadArgs* a, RadStream stream) {
                     (int32_t*)(sb ? gen_addr(sb) : 0),
                     (uint32_t)g.head_dim, (uint32_t)g.kv_heads, (uint32_t)g.block_size,
                     (uint32_t)blocks, (uint32_t)slots, (uint32_t)k_ld,
-                    (uint32_t)v_ld) == RAD_OK ? RAD_OK : RAD_E_DEVICE;
+                    (uint32_t)v_ld, (int)mirror_rank) == RAD_OK ? RAD_OK : RAD_E_DEVICE;
 }
 

@@ -110,8 +110,8 @@ struct CacheHit {
     int32_t checkpoint_slot = -1;  /* the snapshot holding that state, -1 if none */
     int32_t given_back      = 0;   /* reusable tokens a HitCap took off the whole hit */
     /* Where the prompt leaves a head at least two cached prompts already left differently (the
-     * same instructions in front of different texts), or 0. One cached prompt past it is not
-     * enough: the next could be the same conversation going on. A snapshot there serves every
+     * same instructions in front of different texts), or 0. With shared-head checkpoints enabled,
+     * one known continuation plus the new divergence suffices. A snapshot there serves every
      * request that starts with that head (Scheduler::admit_one). Uncapped by a HitCap. */
     int32_t branch_at       = 0;
 };
@@ -286,6 +286,9 @@ public:
     void set_policy(std::unique_ptr<CheckpointPolicy> p);
     /* The drafter's refill window (CheckpointPolicy::set_floor), held across set_policy. */
     void set_drafter_floor(int64_t tokens);
+    /* Learn the first divergence and give repeatedly resumed snapshots short-lived preference
+     * under pressure. No additional slots. Set at scheduler initialization. */
+    void set_shared_head_checkpoints(bool on) { shared_heads_ = on; }
     const CheckpointPolicy& policy() const { return *policy_; }
 
     /* ---------------- full attention ---------------- */
@@ -670,13 +673,12 @@ public:
     bool    is_checkpoint(int64_t pos) const { return interval_ > 0 && pos > 0 && pos % interval_ == 0; }
 
     /* Reserve a snapshot slot for `session` at `pos`. When the store is full, applies the
-     * retention policy, then evicts the least recently used snapshot (a use is its reservation or
-     * a lookup resuming from it), a tip like any other. A snapshot handed out this step is never
-     * released, by retention or eviction: its admission restores from the slot ahead of the step.
-     * Nor is one this call reserved and commit_checkpoint has not yet committed: the engine saves
-     * into the slot after the step, and a later reservation in the same step must not run
-     * retention over a save target (a second request reserving a snapshot a first session holds
-     * below its tip). RAD_E_FULL when nothing can be given up. */
+     * retention policy, then favors keeping queued hits, followed by hot shared heads. LRU
+     * breaks ties, counting reservations and lookups that resume from the snapshot as uses.
+     * Retention and eviction always spare handed-out snapshots and uncommitted reservations.
+     * Admission restores from the former before the step. The engine writes the latter after
+     * the step, even when another session holds that snapshot below its tip. RAD_E_FULL when
+     * nothing can be given up. */
     int  reserve_checkpoint(uint64_t session, int64_t pos, const BlockHash& prefix,
                             int32_t* slot_out, const QueueProbe& queued = {});
     /* The state for `prefix` is now in its slot; lookup() offers it only after this (Ckpt::valid). */
@@ -686,8 +688,8 @@ public:
     void abort_checkpoint(const BlockHash& prefix);
     /* Every checkpoint of a session, ascending. */
     std::vector<int64_t> checkpoints(uint64_t session) const;
-    /* Apply the retention policy to one session now, keeping also what a lookup resumed from
-     * since the session's tip was written. Returns how many snapshots were released. A session
+    /* Apply the retention policy to one session now, keeping hot snapshots and what a lookup
+     * resumed from since the tip was written. Returns how many snapshots were released. A session
      * left with none is erased from the index. */
     int64_t retain(uint64_t session);
 
@@ -732,6 +734,10 @@ private:
         /* Blocks ever published right after this one, saturating: the ways prompts went on from
          * this head (CacheHit::branch_at). An evicted child still counts. */
         uint8_t n_children = 0;
+        /* In padding on 64-bit hosts. A hint only: suppress a split when an evicted first
+         * continuation returns. A collision can only miss an optimization. Zero after a file
+         * restore, which keeps the original two-child rule until new branches are learned. */
+        uint32_t first_child = 0;
         /* Last hit or publish, monotonic clock. Every path that moves an entry to the LRU's back
          * stamps it, so the list is in this order and expiry stops at the first entry it keeps. */
         uint64_t used_ns = 0;
@@ -745,6 +751,7 @@ private:
         /* `clock_` values: the last use (reservation or hand-out, the eviction order), the
          * reservation, and the last hand-out (0 if none). */
         uint64_t  used = 0, made = 0, resumed = 0;
+        uint64_t  prev_resume = 0;      /* second most recent hand-out to a different request */
         uint64_t  used_ns = 0;          /* reserved, or handed out by a lookup */
         /* The state has been written into the slot. Reservation happens when the chunk is
          * planned and the copy after the step that computes it; in between the slot still holds
@@ -762,6 +769,9 @@ private:
                                      int64_t n_blocks) const;
     void touch(Entry& e, uint64_t now_ns) const;
     void touch(const BlockHash& h, uint64_t now_ns) const;
+    void note_child(Entry& parent, const BlockHash& child) const;
+    bool branches(const Entry& parent, const BlockHash& next) const;
+    bool hot(const Ckpt& c) const;
     /* trim(), leaving the entries in `spare` (when given) where they are. When `lossless` is
      * true (trim_for), entries without a host copy are never evicted; otherwise entries the host
      * tier refused (no_copy_coming) are evicted in a second pass if droppable entries fall short. */
@@ -828,6 +838,7 @@ private:
     std::vector<int32_t> per_;            /* blocks of groups_[i] an entry holds */
     std::vector<int32_t> entry_groups_;   /* the group of each of an entry's blocks */
     bool        has_linear_ = false;
+    bool        shared_heads_ = false;
 
     mutable std::unordered_map<BlockHash, Entry, BlockHashHash> map_;
     mutable std::list<BlockHash> lru_;    /* front = oldest; resident entries only */

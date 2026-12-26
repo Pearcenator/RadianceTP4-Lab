@@ -1706,6 +1706,14 @@ static const RadConstraint cMlaProject[] = { C_GE("M", 1),
 static const RadConstraint cVhaPostmixSplit[] = {
     C_GE("M", 1), C_LE("M", 65535), C_GE("heads", 1), C_LE("heads", 64),
     C_GE("head_dim", 1), C_GE("rank", 1), C_LE("rank", 64), C_IN("dtype", "bf16") };
+static const RadConstraint cNemoTp4Store[] = { C_GE("M", 1), C_EQ("n", 128), C_EQ("block_size", 16),
+                                                C_GE("stripe", 0), C_LE("stripe", 3) };
+static const RadConstraint cNemoTp4Candidates[] = { C_GE("M", 1), C_LE("M", 256),
+                                                     C_GE("stripe", 0), C_LE("stripe", 3) };
+static const RadConstraint cNemoTp4Keys[] = { C_GE("M", 1), C_LE("M", 16),
+                                               C_GE("stripe", 0), C_LE("stripe", 3) };
+static const RadConstraint cNemoTp4KeyMerge[] = { C_GE("M", 1), C_LE("M", 16) };
+static const RadConstraint cNemoTp4Merge[] = { C_GE("M", 1), C_LE("M", 256) };
 static const RadConstraint cDsaIndexStore[] = { C_GE("M", 1), C_EQ("n", 128), C_GE("block_size", 1) };
 static const RadConstraint cDsaTokenScore[] = { C_GE("M", 1),
                                                 C_LE("M", 65535),
@@ -3608,6 +3616,21 @@ ROW_DEV_NOTUNE("mla_project_bf16", "mla_project", "attn",
     "head_dim 128, 192 or 256, latent_dim=512; pitched tensors",
     "bf16 input, weights and output; fp32 arithmetic",
     R4D_PRIO_ONLY, cMlaProject, r4d_rad_mla_project, nullptr, nullptr, nullptr, r4d_shape_mla_project),
+ROW_DEV_NOTUNE("nemo_tp4_index_store", "nemo_tp4_index_store", "attn",
+    "cyclic four-rank index storage", "logical page 16, four local keys", "BF16 keys, FP8 storage",
+    R4D_PRIO_ONLY, cNemoTp4Store, r4d_rad_nemo_tp4_index_store, nullptr, nullptr, nullptr, nullptr),
+ROW_DEV_NOTUNE("nemo_tp4_candidates", "nemo_tp4_candidates", "attn",
+    "local top 2048", "four index heads, four ranks", "FP8 keys, FP32 scores",
+    R4D_PRIO_ONLY, cNemoTp4Candidates, r4d_rad_nemo_tp4_candidates, nullptr, nullptr, nullptr, nullptr),
+ROW_DEV_NOTUNE("nemo_tp4_key_candidates", "nemo_tp4_key_candidates", "attn",
+    "local top 2048 over a contiguous key shard", "four replicated indexes", "FP8 keys, FP32 scores",
+    R4D_PRIO_ONLY, cNemoTp4Keys, r4d_rad_nemo_tp4_key_candidates, r4d_rad_dsa_token_select_nemo_scratch, nullptr, nullptr, nullptr),
+ROW_DEV_NOTUNE("nemo_tp4_key_merge", "nemo_tp4_key_merge", "attn",
+    "merge local top 2048 lists", "four contiguous key shards", "FP32 pairs, I32 slots",
+    R4D_PRIO_ONLY, cNemoTp4KeyMerge, r4d_rad_nemo_tp4_key_merge, nullptr, nullptr, nullptr, nullptr),
+ROW_DEV_NOTUNE("nemo_tp4_merge_plane", "nemo_tp4_merge_plane", "attn",
+    "restore logical token order", "2048 candidates per rank", "I32 ids, FP32 scores",
+    R4D_PRIO_ONLY, cNemoTp4Merge, r4d_rad_nemo_tp4_merge_plane, nullptr, nullptr, nullptr, nullptr),
 ROW_DEV_NOTUNE("dsa_index_store_fp8", "dsa_index_store", "attn",
     "scatter indexer keys and scales",
     "n=128, block_size>=1; paged U8 cache >=132B/slot",
@@ -3753,7 +3776,7 @@ ROW_DEV_NOTUNE("kv_store_streamed_fp8ds", "kv_store_streamed", "attn",
     "the host mirror and ring of the reference's per-128-group FP8 row, one workgroup a token",
     "cache exactly [slots, 1, block_size, 2*head_dim + 8*head_dim/128], mirror [blocks, the same row pitch]; head_dim a multiple of 128; a negative or out-of-range slot stores nothing",
     "bf16, f16 or f32 k and v, u8 mirror and ring (kv_store_fp8ds's bytes), i32 slot mapping and residency map",
-    R4D_PRIO_ONLY, cKvStoreStreamedFp8ds, r4d_rad_kv_store_streamed_fp8ds, nullptr, nullptr, nullptr, nullptr),
+    R4D_PRIO_ONLY, cKvStoreStreamedFp8ds, r4d_rad_kv_store_streamed_fp8ds, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, RAD_KERNEL_CAP_SHARED_KV_WRITER),
 
 /* The same store into a bf16 cache: the mirror and the ring hold the values themselves, as
  * kv_store_bf16 writes them. */
@@ -7470,7 +7493,7 @@ extern "C" int rad_kernel_chain(int i) {
         "gdp_update_k128_bf16",
         "mqa_attn_sparse_h256_bf16", "mqa_attn_sparse_h256_fp8ds",
         "dsa_index_store_fp8", "dsa_token_score_fp8_h4", "dsa_token_select_nemo_i32",
-        "dsa_quant_pow2_e4m3", "kv_store_fp8ds",
+        "dsa_quant_pow2_e4m3", "kv_store_fp8ds", "kv_store_streamed_fp8ds",
         /* Gemma 3's decode layer: the GELU product, the bf16 cache's store, the 128-wide q|k|v
          * norm and rotation, and its decode attention and merge at two query heads a KV head */
         "gelu_mul_bf16", "kv_store_bf16", "qkv_norm_rope_h128_bf16", "attn_decode_h128_gqa2_bf16kv",

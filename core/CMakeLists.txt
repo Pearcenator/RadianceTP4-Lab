@@ -103,6 +103,9 @@ if(RAD_HIP_FOUND)
   # Weight-table entries written in stream order, values passed as arguments (runtime/wtab.h).
   target_sources(rad_core PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/runtime/wtab.hip)
   set_source_files_properties(${CMAKE_CURRENT_SOURCE_DIR}/runtime/wtab.hip PROPERTIES LANGUAGE HIP)
+  # Selective eviction of ring slots clobbered by NemoChonk's one-layer stage.
+  target_sources(rad_core PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/kvstream/warm.hip)
+  set_source_files_properties(${CMAKE_CURRENT_SOURCE_DIR}/kvstream/warm.hip PROPERTIES LANGUAGE HIP)
   # Next-layer expert prefetch: prediction, plan and table patches (runtime/xprefetch.h).
   target_sources(rad_core PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/runtime/xprefetch.hip)
   set_source_files_properties(${CMAKE_CURRENT_SOURCE_DIR}/runtime/xprefetch.hip PROPERTIES LANGUAGE HIP)

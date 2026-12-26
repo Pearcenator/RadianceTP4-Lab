@@ -197,6 +197,9 @@ private:
     Counter c_draft_zero_cycles_, c_draft_probe_cycles_, c_draft_zero_moves_;
     Counter c_hybrid_lookup_, c_hybrid_head_, c_hybrid_unahead_;
     Counter c_attn_cached_, c_linear_cached_, c_checkpoints_;
+    Counter c_prefix_checkpoint_tokens_, c_prefix_trace_pairs_, c_prefix_trace_common_tokens_;
+    Counter c_prefix_trace_prompt_tokens_;
+    Counter c_prefix_trace_attn_tokens_, c_prefix_trace_checkpoint_tokens_, c_prefix_trace_covered_tokens_;
     Counter c_prefix_queries_;
     Counter c_prefix_evict_, c_prefix_ckpt_evict_;
     Counter c_prefix_expired_, c_prefix_ckpt_expired_;

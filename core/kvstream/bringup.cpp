@@ -143,6 +143,71 @@ int kvstream_configure(const Config& cfg, int64_t ctx, const std::vector<KVGroup
     return RAD_OK;
 }
 
+int kvstream_replica_owners(const std::vector<const Program*>& ranks, int32_t group,
+                            bool exact, std::vector<int>* owners) {
+    owners->clear();
+    if (group < 0) return RAD_OK;  // A covering ring has no mirror.
+    bool requested = false;
+    for (const auto* p : ranks) {
+        for (const auto& op : p->ops) {
+            long long marker = -1;
+            if (op.op == "kv_store_streamed" && op.base.get_i("mirror_rank", &marker) &&
+                marker >= 0) requested = true;
+        }
+    }
+    if (!requested) return RAD_OK;
+    if (!exact || ranks.size() != 4 || (size_t)group >= ranks.front()->kv_groups.size()) {
+        RAD_ERR("kv streaming: shared mirrors require four ranks and exact TP transfers");
+        return RAD_E_INVAL;
+    }
+    const auto& base = ranks.front()->kv_groups[(size_t)group];
+    const bool sdsa = base.name == "kv_sdsa_core";
+    const bool qsa  = base.name == "kv_attn";
+    if ((!sdsa && !qsa) || base.layers.empty()) return RAD_E_INVAL;
+    for (int r = 0; r < 4; ++r) {
+        const auto& p = *ranks[(size_t)r];
+        if ((size_t)group >= p.kv_groups.size()) return RAD_E_INVAL;
+        const auto& g = p.kv_groups[(size_t)group];
+        // Equal byte counts alone say nothing about whether two shards encode the same heads.
+        if (g.zero || g.name != base.name || g.layers != base.layers || g.dense_read ||
+            g.decl.kind != RAD_KV_FULL || g.decl.n_head_kv != 1 ||
+            g.bytes_per_block != (int64_t)g.layers.size() * (sdsa ? 528 : 2064) ||
+            (sdsa && (!g.replicated || g.block_size != 1 || g.decl.dtype != RAD_U8 ||
+                      g.decl.head_dim != 264)) ||
+            (qsa && (g.n_head_all != 2 || g.head_off != r / 2 || g.block_size != 4 ||
+                     g.decl.dtype != RAD_I8 || g.decl.head_dim != 256))) {
+            RAD_ERR("kv streaming: rank %d has an incompatible shared mirror layout", r);
+            return RAD_E_INVAL;
+        }
+        bool store = false;
+        for (const auto& op : p.ops) {
+            if (op.op == "qk_norm_rope_gate_kv_store_streamed") return RAD_E_INVAL;
+            if (op.op != "kv_store_streamed") continue;
+            long long marker = -1, heads = 0, dim = 0, bs = 0;
+            const char* dtype = op.base.get_s("kv_dtype");
+            if (!op.base.get_i("mirror_rank", &marker) || marker != r || op.bands.empty() ||
+                !op.base.get_i("head_dim", &dim) || dim != 256 ||
+                !op.base.get_i("n_head_kv", &heads) || heads != 1 ||
+                !op.base.get_i("block_size", &bs) || bs != g.block_size ||
+                !dtype || std::strcmp(dtype, sdsa ? "fp8_ds" : "i8") != 0) {
+                RAD_ERR("kv streaming: inconsistent shared mirror declarations on rank %d", r);
+                return RAD_E_INVAL;
+            }
+            for (const auto& band : op.bands) {
+                const auto* row = band.dom[RAD_DOMAIN_DEVICE].row;
+                if (!row || !row->info || !(row->info->capabilities & RAD_KERNEL_CAP_SHARED_KV_WRITER)) {
+                    RAD_ERR("kv streaming: rank %d has no shared-mirror device writer", r);
+                    return RAD_E_UNSUPPORTED;
+                }
+            }
+            store = true;
+        }
+        if (!store) return RAD_E_INVAL;
+    }
+    *owners = sdsa ? std::vector<int>{0,0,0,0} : std::vector<int>{0,0,2,2};
+    return RAD_OK;
+}
+
 void kvstream_host_add(KVStreamHostUse* use, const KVManager& kv) {
     const KVStreamCost c = kv.stream_cost();
     use->sum.groups     += c.groups;

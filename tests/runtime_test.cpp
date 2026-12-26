@@ -22,6 +22,7 @@
 #include "kvstream/bind.h"
 #include "kvstream/plan.h"
 #include "kvstream/stage.h"
+#include "kvstream/warm.h"
 #include "runtime/rank_barrier.h"
 #include "runtime/residency.h"
 #include "runtime/rowprefetch.h"
@@ -2134,6 +2135,50 @@ TEST(kv_pools_bind_each_layer_to_its_place_in_the_group) {
     CHECK_EQ(b[3].shape[0], (int64_t)5); CHECK_EQ(b[3].shape[1], (int64_t)32);
     CHECK_EQ(b[3].shape[2], (int64_t)7);
     CHECK_EQ(b[3].layer_slot[2], 0);
+}
+
+/* Exercise the same per-work-item eviction as the HIP dispatches. Sparse DMA
+ * ranges straddle a layer boundary, the same id can occupy different slots
+ * in every layer, and a negative padding id must be ignored. */
+TEST(nemo_warm_kv_only_evicts_aliased_bytes_and_rewritten_owners) {
+    constexpr uint32_t slots = 7, layers = 3;
+    for (const uint32_t blocks : {13u, 32u}) { // stage either smaller or larger than ring
+        for (uint32_t seed = 0; seed < blocks; ++seed) {
+            std::vector<int32_t> res(layers * blocks, -1), reverse(layers * slots, -1);
+            std::vector<int32_t> state(2 * layers * slots, 0);
+            for (uint32_t i = 0; i < layers * slots; ++i) {
+                if ((i + seed) % 9 == 0) continue;
+                const uint32_t id = (3 * i + seed) % blocks;
+                res[(i / slots) * blocks + id] = (int32_t)(i % slots);
+                reverse[i] = (int32_t)id;
+                state[2 * i] = 126;
+                state[2 * i + 1] = 3;
+            }
+            const auto owners = reverse;
+            const int32_t ids[] = {-1, 2, 2, (int32_t)blocks - 1, 8};
+            const rad::WarmKV a{res.data(), reverse.data(), state.data(), ids, blocks,
+                                slots, layers, 5};
+            for (int pass = 0; pass < 2; ++pass) {
+                for (uint32_t i = 6; i < 10; ++i) rad::warm_drop(a, rad::WarmOp::Copy, i);
+                rad::warm_drop(a, rad::WarmOp::Copy, blocks - 2);
+                for (uint32_t i = 0; i < a.tokens; ++i) rad::warm_drop(a, rad::WarmOp::Store, i);
+                for (uint32_t i = 0; i < a.tokens * layers; ++i)
+                    rad::warm_drop(a, rad::WarmOp::Owner, i);
+                std::vector<int32_t> expected(layers * blocks, -1);
+                for (uint32_t i = 0; i < layers * slots; ++i) {
+                    const int32_t id = owners[i];
+                    const bool gone = id < 0 || (i >= 6 && i < 10) || i == blocks - 2 ||
+                                      i == 2 || i == blocks - 1 || id == 2 || id == 8 ||
+                                      id == (int32_t)blocks - 1;
+                    CHECK_EQ(reverse[i], gone ? -1 : id);
+                    CHECK_EQ(state[2 * i], gone ? 0 : 126);
+                    CHECK_EQ(state[2 * i + 1], gone ? 0 : 3);
+                    if (!gone) expected[(i / slots) * blocks + id] = (int32_t)(i % slots);
+                }
+                CHECK(res == expected);
+            }
+        }
+    }
 }
 
 /* A staged pass copies the ranges its own tables occupy (kvstream/stage.h, "Volume"). Every id a
