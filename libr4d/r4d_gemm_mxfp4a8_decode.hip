@@ -198,9 +198,9 @@ static __device__ __forceinline__ void mxd_epilogue(
 constexpr int mxd_waves(int dbk, int dtm, bool ablk) {
   if (dbk == 64)
     return dtm <= 3 ? 16 : dtm == 4 ? 12 : dtm == 5 ? 10 : dtm == 6 ? (ablk ? 9 : 10)
-         : dtm == 7 ? 9 : (ablk ? 8 : 9);
-  return dtm <= 3 ? 10 : dtm == 4 ? 8 : dtm == 5 ? (ablk ? 8 : 7) : dtm == 6 ? (ablk ? 8 : 6)
-       : 6;
+         : dtm == 7 ? 9 : (ablk ? 8 : 6);
+  return dtm <= 3 ? 10 : dtm == 4 ? 8 : dtm == 5 ? (ablk ? 6 : 7) : dtm == 6 ? (ablk ? 6 : 6)
+       : dtm == 7 ? 4 : (ablk ? 3 : 4);
 }
 
 // The multi-fragment form (M > 16). A fragment-order weight word is the WMMA fragment's own
@@ -253,10 +253,10 @@ void r4d_gemm_mxfp4a8_decode_kernel(
   const unsigned int* __restrict__ Wp = (const unsigned int*)W;
   const int ksteps_g = K / 16;
 
-  unsigned rw[KST];
-  int re[KST / 2];
-  mxd_u4 ra[A_IT];
-  auto load = [&](int s) {
+  // Stage a slab's activation chunk by chunk (load and store in one step, so no ra array spans
+  // the staging), before this slab's WMMAs. The staging writes the other double-buffer half,
+  // retired by the previous iteration's barrier.
+  auto stage_a = [&](int s, int buf) {
     const int k0 = s * DBK;
 #pragma unroll
     for (int j = 0; j < A_IT; ++j) {
@@ -264,44 +264,19 @@ void r4d_gemm_mxfp4a8_decode_kernel(
       if (idx < ROWS * DBK) {
         const int r = idx / DBK, c = idx % DBK;
         const int rc = r < M - 1 ? r : M - 1;              // clamp, never predicate
-        ra[j] = *(const mxd_u4*)(A + (size_t)rc * lda + k0 + c);
-      }
-    }
-#pragma unroll
-    for (int t = 0; t < KST; ++t)
-      rw[t] = mxd_ld<NT>(&Wp[((size_t)nt * ksteps_g + k0 / 16 + t) * 32 + lane]);
-#pragma unroll
-    for (int q = 0; q < KST / 2; ++q)
-      re[q] = (int)Ws[(size_t)(k0 / R4D_MXFP4_GROUP + q) * ldws + ncol];
-  };
-  auto store_a = [&](int buf) {
-#pragma unroll
-    for (int j = 0; j < A_IT; ++j) {
-      const int idx = j * NTHR * 16 + tid * 16;
-      if (idx < ROWS * DBK) {
-        const int r = idx / DBK, c = idx % DBK;
-        *(mxd_u4*)(&sA[buf][r * STR + c]) = ra[j];
+        *(mxd_u4*)(&sA[buf][r * STR + c]) =
+            *(const mxd_u4*)(A + (size_t)rc * lda + k0 + c);
       }
     }
   };
 
-  if (s_lo < s_hi) {
-    load(s_lo);
-    store_a(0);                  // the first slab never rescales (s > s_lo below)
-  }
+  if (s_lo < s_hi) stage_a(s_lo, 0);   // the first slab never rescales (s > s_lo below)
   __syncthreads();
   for (int s = s_lo; s < s_hi; ++s) {
     const int buf = (s - s_lo) & 1;
     const int k0 = s * DBK;
     const bool bnd = ABLK && s > s_lo && (k0 & 127) == 0;
-    mxd_v2i wf[KST];
-#pragma unroll
-    for (int t = 0; t < KST; ++t) {
-      unsigned lo, hi;
-      r4d_mxfp4_unpack8(rw[t], r4d_mxfp4_fold_d(ref, re[t >> 1]), &lo, &hi);
-      wf[t][0] = (int)lo; wf[t][1] = (int)hi;
-    }
-    if (s + 1 < s_hi) load(s + 1);           // the next slab's loads fly across this slab's WMMAs
+    if (s + 1 < s_hi) stage_a(s + 1, buf ^ 1);  // stage the next slab's activation now
     if constexpr (ABLK) {
       if (bnd) mxd_rescale(acc, sR[buf], col);
       if (tid < ROWS && (k0 & 127) == 0 && k0 + 128 < k_hi) {
@@ -312,20 +287,23 @@ void r4d_gemm_mxfp4a8_decode_kernel(
 #pragma unroll
     for (int step = 0; step < KST; ++step) {
       const int kk = step * 16 + kb8;
-      mxd_v2i af[DTM];
+      // Load and unpack this step's weight word on the fly, so no rw/re array spans the loop.
+      unsigned lo, hi;
+      r4d_mxfp4_unpack8(
+          mxd_ld<NT>(&Wp[((size_t)nt * ksteps_g + k0 / 16 + step) * 32 + lane]),
+          r4d_mxfp4_fold_d(ref, (int)Ws[(size_t)((k0 / 16 + step) / 2) * ldws + ncol]), &lo, &hi);
+      const mxd_v2i wf = mxd_v2i{(int)lo, (int)hi};
+      // Load each M fragment and consume it at once, so af never holds all DTM fragments.
 #pragma unroll
       for (int i = 0; i < DTM; ++i) {
         const unsigned char* pa = &sA[buf][(i * 16 + col) * STR + kk];
-        af[i][0] = *(const int*)pa; af[i][1] = *(const int*)(pa + 4);
+        const mxd_v2i af = mxd_v2i{*(const int*)pa, *(const int*)(pa + 4)};
+        acc[i] = __builtin_amdgcn_wmma_f32_16x16x16_fp8_fp8_w32_gfx12(wf, af, acc[i]);
       }
-#pragma unroll
-      for (int i = 0; i < DTM; ++i)
-        acc[i] = __builtin_amdgcn_wmma_f32_16x16x16_fp8_fp8_w32_gfx12(wf[step], af[i], acc[i]);
     }
-    // The next slab's activation into the other buffer, and its boundary ratio (published by the
-    // barrier below; a wave still rescaling this slab reads the other half).
+    // The next slab's boundary ratio (published by the barrier below; a wave still rescaling
+    // this slab reads the other half). Its activation was staged above.
     if (s + 1 < s_hi) {
-      store_a(buf ^ 1);
       if constexpr (ABLK) {
         const int k1 = (s + 1) * DBK;
         if ((k1 & 127) == 0 && tid < ROWS) sR[buf ^ 1][tid] = mxd_ratio(ns, np, asrow, k1 >> 7);
