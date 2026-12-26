@@ -169,6 +169,7 @@ struct Sdsa {
     rad_op op_kv_store = 0, op_qnorm = 0, op_iqq = 0, op_idx_store = 0;
     rad_op op_gate = 0, op_score = 0, op_select = 0, op_attn = 0, op_ar = 0;
     rad_op op_gather_slots = 0, op_gather_len = 0;
+    rad_op op_pad_slots = 0, op_pad_len = 0; /* fill unowned slots_part/len_part rows [rn, R) */
     rad_op op_cu_fill = 0, op_cu_add0 = 0, op_cu_add = 0, op_row_iota = 0, op_cu_sub = 0;
     /* The streamed core path: the store into the host mirror and the ring, and the resolve that
      * turns the selection's block ids into ring slots. Both are zero when no ring is asked for
@@ -562,9 +563,26 @@ struct Sdsa {
                            RAD_STR("dtype", "f32")),
                 nullptr, 0);
             if (gs && gl) {
-                op_gather_slots = rw(b, gs, { w.slots_part }, { w.slots });
-                op_gather_len   = rw(b, gl, { w.len_part }, { w.length });
-                RAD_ARCH_TRY(rad_op_writes(b, op_select, RAD_BUFS(w.slots_part, w.len_part)));
+                /* Ranks with rn < R (rn == 0 or a partial tail) never select into
+                 * slots_part/len_part rows [rn, R); fill them this step (-1 / 0) so the
+                 * all_gathers below never read unwritten rows. */
+                op_pad_slots = rw(b, RAD_OP(b, "fill",
+                                            RAD_PARAMS(RAD_RANGE("M", 1, part), RAD_INT("n", kTopk),
+                                                       RAD_STR("dtype", "i32"),
+                                                       RAD_F64("value", -1.0)),
+                                            RAD_NOWEIGHTS),
+                                  {}, { w.slots_part });
+                op_pad_len = rw(b, RAD_OP(b, "fill",
+                                          RAD_PARAMS(RAD_RANGE("M", 1, part), RAD_INT("n", 1),
+                                                     RAD_STR("dtype", "i32"),
+                                                     RAD_F64("value", 0.0)),
+                                          RAD_NOWEIGHTS),
+                                {}, { w.len_part });
+                if (op_pad_slots && op_pad_len) {
+                    op_gather_slots = rw(b, gs, { w.slots_part }, { w.slots });
+                    op_gather_len   = rw(b, gl, { w.len_part }, { w.length });
+                    RAD_ARCH_TRY(rad_op_writes(b, op_select, RAD_BUFS(w.slots_part, w.len_part)));
+                }
             }
         }
 
@@ -765,8 +783,13 @@ struct Sdsa {
                                 brow_slice(w.len_part, s0, sn, 1));
                 }
             }
-            /* Both collectives, unconditionally (rn == 0 ranks included): every rank must
-             * arrive here in lockstep or TP4 deadlocks. */
+            /* Fill unowned rows [rn, R) before gathering (covers rn == 0 and partial rn < R),
+             * then issue both collectives unconditionally: every rank must arrive here in
+             * lockstep or TP4 deadlocks. */
+            if (rn < R) {
+                RAD_ISSUE_N(ctx, op_pad_slots, R - rn, brow_slice(w.slots_part, rn, R - rn, kTopk));
+                RAD_ISSUE_N(ctx, op_pad_len, R - rn, brow_slice(w.len_part, rn, R - rn, 1));
+            }
             RAD_ISSUE_N(ctx, op_gather_slots, R * kTopk, brows(w.slots_part, R),
                         brows(w.slots, 4 * R));
             RAD_ISSUE_N(ctx, op_gather_len, R, brows(w.len_part, R), brows(w.length, 4 * R));
