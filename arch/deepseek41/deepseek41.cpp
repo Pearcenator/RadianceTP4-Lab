@@ -2576,6 +2576,12 @@ static int layer(RadBuilder* b, Model& m, Layer& L, int l) {
     s.cfg.norm_topk = c.norm_topk;
     s.cfg.sigmoid_router = 1;
     s.cfg.router_score = "sqrtsoftplus";
+    /* Fused sqrtsoftplus GEMM+topk+scatter (DS41-RTR-01; runtime vl_mask_ gate in
+     * MoeQ::pass). Opt-in: the fused ops change declare-time op hashes, so it ships
+     * behind RADIANCE_DS41_ROUTER_FUSE=1 until the hash-sensitive arch tests are
+     * re-baselined; the kernel and declare path are complete and verified. */
+    { const char* rf = getenv("RADIANCE_DS41_ROUTER_FUSE");
+      s.cfg.router_fuse = (rf && *rf && *rf != '0') ? 1 : 0; }
     s.cfg.router_w_bf16 = 1;
     s.cfg.route_scale = c.route_scale;
     s.cfg.swiglu_limit = c.swiglu_limit;
@@ -2954,6 +2960,12 @@ static int dsp_stage_ops(RadBuilder* b, Model& m, Layer& L, int st_idx) {
     s.cfg.norm_topk = c.norm_topk;
     s.cfg.sigmoid_router = 1;
     s.cfg.router_score = "sqrtsoftplus";
+    /* Fused sqrtsoftplus GEMM+topk+scatter (DS41-RTR-01; runtime vl_mask_ gate in
+     * MoeQ::pass). Opt-in: the fused ops change declare-time op hashes, so it ships
+     * behind RADIANCE_DS41_ROUTER_FUSE=1 until the hash-sensitive arch tests are
+     * re-baselined; the kernel and declare path are complete and verified. */
+    { const char* rf = getenv("RADIANCE_DS41_ROUTER_FUSE");
+      s.cfg.router_fuse = (rf && *rf && *rf != '0') ? 1 : 0; }
     s.cfg.router_w_bf16 = 1;
     s.cfg.route_scale = c.route_scale;
     s.cfg.swiglu_limit = c.swiglu_limit;
