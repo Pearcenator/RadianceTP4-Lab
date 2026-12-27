@@ -1484,6 +1484,37 @@ TEST(a_tool_name_the_template_must_settle_is_left_to_it) {
                          "<assistant><call bash><tool mine>out</tool>"));
 }
 
+TEST(a_call_id_used_twice_is_left_to_the_template) {
+    const std::string joins =
+        "{%- for m in messages -%}"
+        "{%- if m.role == 'tool' -%}"
+        "{%- set ns = namespace(name=m.get('name') or '') -%}"
+        "{%- if not ns.name -%}{%- for p in messages -%}{%- if p.role == 'assistant' -%}"
+        "{%- for tc in p.get('tool_calls') or [] -%}{%- if tc.id == m.get('tool_call_id') -%}"
+        "{%- set ns.name = ns.name ~ tc.function.name -%}{%- endif -%}{%- endfor -%}"
+        "{%- endif -%}{%- endfor -%}{%- endif -%}"
+        "<tool {{ ns.name }}>{{ m.content }}"
+        "{%- else -%}<{{ m.role }}>{{ m.content }}"
+        "{%- for tc in m.get('tool_calls') or [] -%}<call {{ tc.function.name }}>{%- endfor -%}"
+        "{%- endif -%}"
+        "{%- endfor -%}";
+    json msgs = json::array();
+    msgs.push_back({ { "role", "user" }, { "content", "go" } });
+    tool_turn(&msgs, "call_1", "read");
+    CHECK_EQ(rendered(joins, msgs), std::string("<user>go<assistant><call read><tool read>out"));
+    tool_turn(&msgs, "call_0", "bash");
+    tool_turn(&msgs, "call_0", "bash");
+    CHECK_EQ(rendered(joins, msgs),
+             std::string("<user>go<assistant><call read><tool read>out"
+                         "<assistant><call bash><tool bashbash>out"
+                         "<assistant><call bash><tool bashbash>out"));
+    msgs = json::array();
+    msgs.push_back({ { "role", "user" }, { "content", "go" } });
+    tool_turn(&msgs, "call_0", "bash");
+    msgs[1]["role"] = "user";
+    CHECK_EQ(rendered(joins, msgs), std::string("<user>go<user><call bash><tool >out"));
+}
+
 TEST(a_template_that_prints_a_name_only_when_sent_one_is_given_none) {
     const std::string tmpl =
         "{%- for m in messages -%}<{{ m.role }}{% if m.get('name') %} name={{ m['name'] }}{% endif %}"

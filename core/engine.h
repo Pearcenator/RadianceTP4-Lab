@@ -1299,6 +1299,9 @@ private:
     std::vector<int32_t> ckpt_cut_rows_;   /* ckpt_stage_arm: the armed step's cuts */
     std::vector<std::vector<int64_t>> ck_stage_off_, ck_stage_lb_;
     int  ckpt_stage_open();
+    /* --reply-snapshot: switch it on where it can work, and issue the copies that are due. */
+    void reply_snapshot_open();
+    int  save_replies(bool* issued);
     /* --checkpoint-inside: Config::ckpt_inside_cuts from the flag, the plugin's count
      * (rad_arch_ckpt_cuts) and --prefix-resume, before auto_chunk (which then keeps the
      * interval). Logs one line either way, once at load. */

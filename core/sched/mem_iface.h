@@ -350,6 +350,11 @@ struct IPrefixCache {
      * later hit replays from the previous one. */
     virtual int reserve_checkpoint(const Request& r, int64_t pos, int32_t* slot_out,
                                    const PrefixCache::QueueProbe& queued = {}) = 0;
+    /* One taken at the end of the request's reply (--reply-snapshot): it must not cost the prompt
+     * its own snapshot. */
+    virtual int reserve_reply_checkpoint(const Request& r, int64_t pos, int32_t* slot_out) {
+        return reserve_checkpoint(r, pos, slot_out);
+    }
 
     /* The reserved state is now in its slot. Reservation happens at planning, before the step
      * computes the state, so lookup does not offer the slot until this is called. */
@@ -815,6 +820,9 @@ struct PCBinding final : IPrefixCache {
          * cache never hits. The prefix is prompt ++ output, so continuations of one prompt do not
          * share a snapshot; whole blocks only, since a partial block's key would change. */
         return m->reserve_checkpoint(r.id, pos, prefix_hash(r, pos), slot_out, queued);
+    }
+    int reserve_reply_checkpoint(const Request& r, int64_t pos, int32_t* slot_out) override {
+        return m->reserve_reply_checkpoint(r.id, pos, prefix_hash(r, pos), slot_out);
     }
 
     void commit_checkpoint(const Request& r, int64_t pos) override {

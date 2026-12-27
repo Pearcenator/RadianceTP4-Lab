@@ -255,6 +255,7 @@ struct Dev {
     uint32_t    kfd_id = 0;             /* the driver's gpu_id: its sysfs and ioctls name it so */
     int         process_vram_fd = -1;   /* passive KFD counter, held for the backend's lifetime */
     uint32_t    n_cu = 0;               /* compute unit count (HSA_AMD_AGENT_INFO_COMPUTE_UNIT_COUNT) */
+    int         cp_queues = 0;          /* hardware compute HQDs (KFD topology `num_cp_queues`) */
     bool        host_kargs = false;     /* no large BAR: the argument ring lives in host memory */
     /* The card's host data path flush register (HSA_AMD_AGENT_INFO_HDP_FLUSH), where the host
      * writes arguments into VRAM; see host_writes_out. */
@@ -368,6 +369,24 @@ int vram_host_writable(uint32_t gpu_id) {
     return banks == 0 ? -1 : priv ? 0 : 1;
 }
 
+/* Hardware compute queue slots (HQDs) on card `gpu_id` from KFD topology (`num_cp_queues`), or 0
+ * when unreadable. Opening more compute queues than this forces MES to time-slice them. */
+int topo_cp_queues(uint32_t gpu_id) {
+    const int n = gpu_id ? topo_node(gpu_id) : -1;
+    if (n < 0) return 0;
+    char path[96];
+    std::snprintf(path, sizeof path, "/sys/class/kfd/kfd/topology/nodes/%d/properties", n);
+    FILE* f = std::fopen(path, "r");
+    if (!f) return 0;
+    char key[128];
+    unsigned long long v = 0;
+    int queues = 0;
+    while (std::fscanf(f, "%127s %llu", key, &v) == 2)
+        if (!std::strcmp(key, "num_cp_queues")) { queues = (int)v; break; }
+    std::fclose(f);
+    return queues > 0 ? queues : 0;
+}
+
 hsa_status_t collect_gpu(hsa_agent_t a, void* data) {
     hsa_device_type_t t;
     if (hsa_agent_get_info(a, HSA_AGENT_INFO_DEVICE, &t) != HSA_STATUS_SUCCESS) return HSA_STATUS_SUCCESS;
@@ -418,7 +437,7 @@ bool interrupts(hsa_signal_t s) {
     return s.handle && reinterpret_cast<const amd_signal_t*>(s.handle)->event_mailbox_ptr != 0;
 }
 
-hsa_status_t on_system_event(const hsa_amd_event_t* e, void*);   /* the memory-fault report */
+hsa_status_t on_system_event(const hsa_amd_event_t* e, void*);   /* memory faults and resets */
 
 /* HIP's ordinals and HSA's agents are matched by PCI address rather than by position: the CPU's
  * integrated graphics is an HSA agent too, and HIP's visible-device mask can hide any of them. */
@@ -479,6 +498,7 @@ bool init_devices() {
             return false;
         }
         Dev& dev = g.dev[(size_t)i];
+        dev.cp_queues = dev.kfd_id ? topo_cp_queues(dev.kfd_id) : 0;
         if (host_pid && dev.kfd_id) {
             char path[128];
             std::snprintf(path, sizeof path, "/sys/class/kfd/kfd/proc/%ld/vram_%u",
@@ -518,11 +538,12 @@ bool init_devices() {
                          "which leaves them the time they had", i, bus);
         }
     }
-    /* Without the handler a fault falls back to the runtime's own handling, which the
-     * memory-fault report below replaces; warn at startup. */
+    /* Without the handler a fault or a card reset falls back to the runtime's own handling, which
+     * the reports below replace; warn at startup. */
     if (hsa_amd_register_system_event_handler(on_system_event, nullptr) != HSA_STATUS_SUCCESS)
         RAD_WARN("device: the runtime refused the memory-fault report's handler; a GPU memory "
-                 "fault will not be reported, and may hang the server instead of ending it");
+                 "fault or a card reset will not be reported, and may hang the server instead of "
+                 "ending it");
     return true;
 }
 
@@ -855,7 +876,7 @@ std::mutex                        g_stuck_mu;
 std::unordered_map<int, StuckRec> g_stuck;
 std::atomic<uint64_t>             g_fault_at{0};
 
-void report_running(int card);
+void report_running(int card, bool args = true);
 /* Pending-batch announcement helpers, defined with publish() below. Caller holds s->lock(). */
 inline void flush_pending_locked(Stream* s);
 inline void drop_pending_locked(Stream* s);
@@ -1134,13 +1155,45 @@ std::string runtime_view(uintptr_t a) {
 /* A word that could be an address in this process: canonical user space, past the null page. */
 bool looks_like_pointer(uint64_t w) { return w >= 0x10000 && w < 0x0000800000000000ull; }
 
+int card_of(hsa_agent_t a) {
+    for (size_t i = 0; i < G().dev.size(); ++i)
+        if (G().dev[i].agent.handle == a.handle) return (int)i;
+    return -1;
+}
+
+/* The driver resets a card, or this process's queues on it, after a hang or an uncorrectable ECC
+ * error. Work on the card is lost, so this ends as a memory fault does. The runtimes would not:
+ * with the core size limit at 0 HIP's handler claims the event and the server stays up on a dead
+ * card, with any other limit ROCr aborts. The kernel sends the event before it resets the card, so
+ * the report leaves out the kernels' arguments, which can be in VRAM behind the BAR. The event can
+ * be about a card this process does not drive, whose reset takes nothing from it. */
+hsa_status_t on_card_reset(const hsa_amd_gpu_hw_exception_info_t& x) {
+    const int card = card_of(x.agent);
+    const char* why = x.reset_cause == HSA_AMD_HW_EXCEPTION_CAUSE_ECC ? "an ECC error" : "a GPU hang";
+    if (card < 0) {
+        RAD_WARN("device: the driver reports the reset of a card this process does not use, after %s",
+                 why);
+        return HSA_STATUS_SUCCESS;
+    }
+    RAD_ERR("device %d: the driver reports a reset after %s", card, why);
+    report_running(card, false);
+    fatal("the reset of device %d after %s ended its queues for good (the report is above); "
+          "exiting so a restart can bring the server back", card, why);
+}
+
 hsa_status_t on_system_event(const hsa_amd_event_t* e, void*) {
-    if (!e || e->event_type != HSA_AMD_GPU_MEMORY_FAULT_EVENT) return HSA_STATUS_ERROR;
+    if (!e) return HSA_STATUS_ERROR;
+    if (e->event_type == HSA_AMD_GPU_HW_EXCEPTION_EVENT) return on_card_reset(e->hw_exception);
+    if (e->event_type == HSA_AMD_SYSTEM_SHUTDOWN_EVENT) return HSA_STATUS_SUCCESS;
+    if (e->event_type != HSA_AMD_GPU_MEMORY_FAULT_EVENT) {
+        /* A failed free (HSA_AMD_GPU_MEMORY_ERROR_EVENT) or a type newer than this code. */
+        RAD_ERR("device: the runtime reported system event type %d, which has no handling here; "
+                "the runtime decides whether the process goes on", (int)e->event_type);
+        return HSA_STATUS_ERROR;
+    }
     const hsa_amd_gpu_memory_fault_info_t& f = e->memory_fault;
     const uintptr_t va = (uintptr_t)f.virtual_address;
-    int card = -1;
-    for (size_t i = 0; i < G().dev.size(); ++i)
-        if (G().dev[i].agent.handle == f.agent.handle) card = (int)i;
+    const int card = card_of(f.agent);
     std::string why;
     const uint32_t m = f.fault_reason_mask;
     if (m & HSA_AMD_MEMORY_FAULT_PAGE_NOT_PRESENT) why += " page-not-present";
@@ -1148,12 +1201,23 @@ hsa_status_t on_system_event(const hsa_amd_event_t* e, void*) {
     if (m & HSA_AMD_MEMORY_FAULT_NX)               why += " execute";
     if (m & HSA_AMD_MEMORY_FAULT_HOST_ONLY)        why += " host-only";
     if (m & HSA_AMD_MEMORY_FAULT_IMPRECISE)        why += " imprecise-address";
+    if (m & HSA_AMD_MEMORY_FAULT_DRAMECC)          why += " dram-ecc";
+    if (m & HSA_AMD_MEMORY_FAULT_SRAMECC)          why += " sram-ecc";
+    if (m & HSA_AMD_MEMORY_FAULT_HANG)             why += " gpu-hang";
+    /* An ECC error or a hang reported this way comes with a reset (on_card_reset). */
+    const bool reset = m & (HSA_AMD_MEMORY_FAULT_DRAMECC | HSA_AMD_MEMORY_FAULT_SRAMECC |
+                            HSA_AMD_MEMORY_FAULT_HANG);
+    if (card < 0 && reset) {
+        RAD_WARN("device: the driver reports a memory fault (%s ) on a card this process does not use",
+                 why.c_str());
+        return HSA_STATUS_SUCCESS;
+    }
     {
         std::lock_guard<std::mutex> lk(g_alloc_mu);
         RAD_ERR("device %d: GPU memory fault at %#" PRIxPTR " (%s ): %s; %s", card, va,
                 why.empty() ? " ?" : why.c_str(), where_is(va).c_str(), runtime_view(va).c_str());
     }
-    report_running(card);
+    report_running(card, !reset);
     fatal("a GPU memory fault on device %d stopped its queue for good (the report is above); "
           "exiting so a restart can bring the server back", card);
 }
@@ -1161,8 +1225,9 @@ hsa_status_t on_system_event(const hsa_amd_event_t* e, void*) {
 /* The running kernel and its arguments. A queue's read index stays on a packet until it
  * completes, so the packet there is in flight. Every pointer-shaped argument word is located
  * like the address, which names the operand that got a stale or short buffer. Only card
- * `card`'s queues; the host reads the arguments at the packet's kernarg_address. */
-void report_running(int card) {
+ * `card`'s queues; the host reads the arguments at the packet's kernarg_address, unless `args` is
+ * false. */
+void report_running(int card, bool args) {
     std::lock_guard<std::mutex> sl(G().streams_mu);
     for (Stream* s : G().streams) {
         if (s->ord != card) continue;
@@ -1201,7 +1266,7 @@ void report_running(int card) {
             }
         }
         const uint64_t* ka = static_cast<const uint64_t*>(p->kernarg_address);
-        if (!ka) continue;
+        if (!ka || !args) continue;
         std::lock_guard<std::mutex> lk(g_alloc_mu);
         for (uint32_t i = 0; i < kKargMax / 8; ++i) {
             const uint64_t w = ka[i];
@@ -2607,6 +2672,11 @@ int a_stream_create_impl(RadStream* out, int high_priority, bool auxiliary) {
     if (ord < kMaxDevices) {
         Stream* r = nullptr;
         {
+            /* Pipe parity is q_seq & 1 (creation order). Priority is fixed at creation, so
+             * only a spare with the requested priority can be reused; among those, prefer the
+             * pipe the caller asks for (lane 1 / high -> parity 1, lane 0 / normal -> parity 0),
+             * then the parity with fewer live queues on the card, then oldest-first. */
+            const uint8_t want_pipe = high_priority ? 1u : 0u;
             std::lock_guard<std::mutex> lk(g_spare_mu);
             auto& v = g_spare[ord];
             if (!v.empty()) {
@@ -2636,10 +2706,10 @@ int a_stream_create_impl(RadStream* out, int high_priority, bool auxiliary) {
                 for (auto it = v.begin(); it != v.end(); ++it) {
                     if ((*it)->high != want_high) continue;
                     if (fallback == v.end()) fallback = it;
-                    if (prefer_parity < 0 || (int)((*it)->q_seq & 1u) == prefer_parity) {
+                    if ((int)((*it)->q_seq & 1u) == (int)want_pipe) { chosen = it; break; }
+                    if (chosen == v.end() && prefer_parity >= 0 &&
+                        (int)((*it)->q_seq & 1u) == prefer_parity)
                         chosen = it;
-                        break;
-                    }
                 }
                 if (chosen == v.end()) chosen = fallback;
                 if (chosen != v.end()) {
@@ -2894,6 +2964,11 @@ void a_stream_counts(int ord, int* open, int* idle) {
     if (idle) *idle = k;
 }
 
+int a_cp_queues(int ord) {
+    if (ord < 0 || ord >= (int)G().dev.size()) return 0;
+    return G().dev[(size_t)ord].cp_queues;
+}
+
 /* Card `ord`'s kept queues destroyed until `keep` are left, the number destroyed. A queue takes
  * about 41 MiB of the card (its context save area, mostly), and the kept ones are what a model
  * that needs nearly all of a card is short of.
@@ -2924,11 +2999,17 @@ int a_stream_trim(int ord, int keep) {
         }
         left = g_spare[ord].size();
         auto& v = g_spare[ord];
+        size_t parity_cnt[2] = { 0, 0 };
+        for (const Stream* s : v) ++parity_cnt[s->q_seq & 1u];
+        const bool keep_both_pipes = keep >= 2 && parity_cnt[0] > 0 && parity_cnt[1] > 0;
         for (size_t i = v.size(); i > 0 && left > (size_t)std::max(keep, 0); --i) {
             Stream* cand = v[i - 1];
             if (cand->drain_refs.load(std::memory_order_acquire) > 0) continue;
+            const uint8_t p = cand->q_seq & 1u;
+            if (keep_both_pipes && parity_cnt[p] <= 1) continue;
             go.push_back(cand);
             v.erase(v.begin() + (long)(i - 1));
+            --parity_cnt[p];
             --left;
         }
     }
@@ -7107,6 +7188,7 @@ const DeviceBackend* aql_backend_if_present(void) {
         g_aql.vmem_trim = a_vmem_trim;
         g_aql.vmem_trim_bytes = a_vmem_trim_bytes;
         g_aql.stream_counts = a_stream_counts;
+        g_aql.cp_queues = a_cp_queues;
         g_aql.stream_trim = a_stream_trim;
         g_aql.trim_idle = a_trim_idle;
         g_aql.process_vram = a_process_vram;

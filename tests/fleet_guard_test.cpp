@@ -1264,4 +1264,48 @@ TEST(exclusive_partner_yields_and_waiting_host_passing_on) {
     rad::fleet::FleetSwapHoldTestAccess::exclusive_partner_yields_and_waiting_host_passing_on();
 }
 
+TEST(queue_reserve_respects_card_hqds) {
+    using namespace rad::fleet;
+    /* 4-HQD RDNA 4 (gfx1201): 1 slot left for ROCr's internal compute queue -> 3 usable. */
+    const CardQueueLimits r4 = card_queue_limits(4, 0);
+    CHECK_EQ(r4.reserve, 3);
+    CHECK_EQ(r4.cap, 3);
+    CHECK_EQ(r4.keep, 3);
+
+    /* 8-HQD card: 7 usable, default keep stays 4. */
+    const CardQueueLimits q8 = card_queue_limits(8, 0);
+    CHECK_EQ(q8.reserve, 7);
+    CHECK_EQ(q8.cap, 7);
+    CHECK_EQ(q8.keep, 4);
+
+    /* 24-HQD card: default 8 unchanged. */
+    const CardQueueLimits q24 = card_queue_limits(24, 0);
+    CHECK_EQ(q24.reserve, 8);
+    CHECK_EQ(q24.cap, 23);
+    CHECK_EQ(q24.keep, 4);
+
+    /* Unknown backend (0 HQDs): legacy defaults preserved. */
+    const CardQueueLimits unk = card_queue_limits(0, 0);
+    CHECK_EQ(unk.reserve, kReserveQueues);
+    CHECK_EQ(unk.cap, kMaxQueuesAhead);
+    CHECK_EQ(unk.keep, kKeepQueues);
+
+    /* Explicit memory.queue-reserve overrides the HQD cap. */
+    const CardQueueLimits ov1 = card_queue_limits(4, 1);
+    CHECK_EQ(ov1.reserve, 1);
+    CHECK_EQ(ov1.cap, kMaxQueuesAhead);
+    CHECK_EQ(ov1.keep, 1);
+
+    const CardQueueLimits ov8 = card_queue_limits(4, 8);
+    CHECK_EQ(ov8.reserve, 8);
+    CHECK_EQ(ov8.cap, kMaxQueuesAhead);
+    CHECK_EQ(ov8.keep, 4);
+
+    /* Degenerate 1-HQD card never drops to 0. */
+    const CardQueueLimits q1 = card_queue_limits(1, 0);
+    CHECK_EQ(q1.reserve, 1);
+    CHECK_EQ(q1.cap, 1);
+    CHECK_EQ(q1.keep, 1);
+}
+
 RAD_TEST_MAIN()

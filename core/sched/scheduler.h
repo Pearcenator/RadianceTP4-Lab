@@ -215,7 +215,9 @@ struct SchedReq {
     bool     exporting = false;
     bool     export_copy = false;
     bool     export_snap_copy = false; /* final GPU snapshot copy queued in tier_tick() */
-    bool     export_busy() const { return export_copy || export_snap_copy; }
+    /* The window behind the end of this reply is still to be copied (Scheduler::ReplyDue). */
+    bool     reply_copy = false;
+    bool     export_busy() const { return export_copy || export_snap_copy || reply_copy; }
     uint32_t export_gen = 0;
     uint32_t export_copy_gen = 0;      /* generation that owns export_copy */
     uint32_t export_snap_gen = 0;      /* generation that owns export_snap_copy */
@@ -762,6 +764,16 @@ public:
         ckpt_inside_ = on;
         builder_.set_ckpt_cut(ckpt_inside_ || inside_cuts_ > 0);
     }
+    /* --reply-snapshot. Set once by the engine after init. A request that finishes or is cancelled
+     * past its prompt is then due a window snapshot at `pos`, the last quantum boundary it computed,
+     * and holds its blocks until finish_reply_locked. The engine takes what is due before a step;
+     * the three _locked calls run in one locked(). */
+    struct ReplyDue { uint64_t id = 0; int64_t pos = 0; };
+    void    set_reply_snapshot(bool on) { reply_snap_ = on; }
+    bool    replies_due() const { return reply_due_.load(std::memory_order_acquire); }
+    std::vector<ReplyDue> take_replies_locked();
+    int32_t reserve_reply_locked(const ReplyDue& d);   /* the slot to copy into, -1 for none */
+    void    finish_reply_locked(const ReplyDue& d, int32_t slot);
     /* How many checkpoints a prefill alone in its step may carry inside its chunk
      * (--checkpoint-inside, ChunkGeometry::inside), each one the stage holds a snapshot for. Set
      * once by the engine after init; 0 (the default) splits a chunk at every interval as before.
@@ -1059,6 +1071,11 @@ private:
     std::atomic<int> n_export_due_{0};
     /* Ends that wait (the copy is done, the blocks were taken, the request closed). */
     void export_end(SchedReq& s);
+    /* --reply-snapshot */
+    bool reply_snap_ = false;
+    std::vector<ReplyDue> replies_;
+    std::atomic<bool> reply_due_{false};
+    int64_t reply_end(const SchedReq& s) const;
     /* Recently closed requests kept briefly so periodic observers (History::track_requests,
      * sampled at 1 Hz) read each finished request's exact final token counts and decode speed
      * instead of its last live snapshot (issue #793). */

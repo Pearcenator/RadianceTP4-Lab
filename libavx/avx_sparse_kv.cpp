@@ -320,12 +320,16 @@ AVX_KERNEL(attn_sparse_sink) {
     return RAD_OK;
 }
 
+namespace {
+int64_t keep_words(int64_t width, int64_t block);   /* below, by index_candidates */
+}  // namespace
+
 /* The indexer's score of each compressed position for each row (libref's index_score): per head
  * the dot q_h . k_j rounded to q's dtype, relu(dot) times w_h = round(w * wscale) rounded, the head
  * sum in f32 rounded. The row's queries and head weights are read once; each live position's key
  * is widened once and dotted with every head. With `row_part` p, score holds one run of R rows:
  * score row i is step row p R + i of q, w, positions and cu_seqlens, and a row past the step
- * scores -inf, as in libref. */
+ * scores -inf, as in libref. So does a position outside `keep`, a row of bits a score row. */
 AVX_KERNEL(index_score) {
     if (!rad_args_have(a, 7)) return RAD_E_INVAL;
     const RadTensor &q = a->t[0], &w = a->t[1], &kc = a->t[2], &bt = a->t[3];
@@ -350,6 +354,10 @@ AVX_KERNEL(index_score) {
     const int64_t cbs = kc.shape[2], row0 = part > 0 ? part * M : 0;
     const uint32_t dt = q.dtype;
     const bool exact = dt == RAD_F32;
+    const RadTensor* kp = a->n_t > 7 && a->t[7].data ? &a->t[7] : nullptr;
+    const int64_t kblk = p_int(a, "block", 0);
+    if (kp && (kblk < 1 || kp->rank != 2 || kp->shape[0] < std::min(M, Mq - row0) || kp->shape[1] != keep_words(C, kblk)))
+        return RAD_E_SHAPE;
     AVX_PARALLEL_FOR_IF(M * C * H * Dm >= AVX_PAR_MIN)
     for (int64_t i = 0; i < M; ++i) {
         const int64_t m = row0 + i;
@@ -372,8 +380,10 @@ AVX_KERNEL(index_score) {
         const int64_t reach = (ldi(&pos, offlin(&pos, m)) + 1) / ratio;
         for (int64_t j = 0; j < C; ++j) {
             float v = -INFINITY;
-            const int64_t col = (j * ratio) / cbs;
-            if (j < reach && col < bt.shape[1]) {
+            const int64_t col = (j * ratio) / cbs, b = kp ? j / kblk : 0;
+            const bool in = !kp || ((uint32_t)ldi(kp, rowoff(kp, i, kp->shape[1]) +
+                                                          b / 32 * laststride(kp)) >> (b % 32) & 1u);
+            if (in && j < reach && col < bt.shape[1]) {
                 const int64_t blk = ldi(&bt, rowoff(&bt, s, bt.shape[1]) + col * laststride(&bt));
                 if (blk >= 0 && blk < kc.shape[0]) {
                     const int64_t ko = (blk * cbs + (j * ratio) % cbs) * (kslots / ratio);

@@ -1987,6 +1987,8 @@ SHAPE_FN(index_score) {
         { ncb, 1, ratio, kslots / ratio });  /* index cache: an entry a block */
     o.idx({ 1, ncb }, ncb).idx({ Mq }, Mq)
      .t_idx({ 2 }, Mq, -1, (uint32_t)RAD_OPD_F_IDX_CU).f32({ M, C });
+    if (G("block") > 0) o.idx({ M, ref_keep_words(C, G("block")) }, 0x7fffffff);
+    else o.skip();
     return o.finish("index_score", operand, out);
 }
 

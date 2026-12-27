@@ -1257,6 +1257,12 @@ const std::vector<ConfigOpt>& config_opts() {
                 "                                    nearest at the deepest snapshot, up to a chunk less to\n"
                 "                                    re-prefill",
                 &Config::prefix_exact, "exact", "nearest"),
+        opt_bool("--reply-snapshot", "MODE",
+                "off (default) | on -- on a model with sliding-window attention, also\n"
+                "                                    snapshot the window where a reply ends, so a next turn that\n"
+                "                                    carries the reply resumes there instead of computing the\n"
+                "                                    reply again. Needs --prefix-resume nearest; one GPU",
+                &Config::reply_snapshot, "on", "off", "off or on"),
         opt_custom("--checkpoint-inside", "MODE",
                 "auto (default) | on | off -- checkpoint-interval snapshots\n"
                 "                                    of a prefill alone in its step taken inside its chunk, so\n"
