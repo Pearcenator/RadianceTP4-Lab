@@ -35,6 +35,7 @@ Operator rule (Dec 27, 2026): **"kld mean should ALWAYS be measured against refe
 ## Hardware & Engine Invariants
 
 - **Power cap:** Strictly `210 W` (`210000000` uW) on all 4 R9700 cards on `aibuild` (`root@192.168.50.207`). Never raise or lower it.
+- **Upstream toolchain parity:** Always build and ship using upstream `Dockerfile`'s `ROCM_VERSION` (`10.1.0-full`, LLVM/Clang 24 + `docker/llvm-vopd-pairing.patch` + `g++-14`) via `docker/build.sh -t gfx1201`. Never silently stay on an older cached ROCm/Clang container after rebasing onto a newer upstream Radiance release.
 - **TP wire:** Strictly `tp-wire: exact` (`wht6` banned).
 - **ABI:** Preserve `RAD_ABI_VERSION = 53` so out-of-tree plugins (`opencast.so`) stay compatible.
 - **Metrics:** Headline 64K cold prefill; report overall **mean KLD** and **Top-1** only (never median KLD). Use `BetterBench 26.12.2.2` (`/srv/radiance-flash/.venv-bb-26/bin/betterbench`).

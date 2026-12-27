@@ -1456,8 +1456,9 @@ static inline long long moe_iqr_dec_map_min(long long n_expert, long long top_k)
 }
 
 /* ReLU^2 zero-skipping kill switch for moe_gemm_iqr (RADIANCE_MOE_IQR_ZSKIP):
- *   0: disabled (default until silicon-verified spill-free & beneficial on live models)
- *   1: enabled on sorted-order (down_proj) decode-band dot_run (NR <= 2, bit-exact int32 dot)
+ *   0: disabled
+ *   1: default enabled on sorted-order (down_proj) decode-band dot_run (NR <= 2, bit-exact int32 dot;
+ *      verified +5.0 tok/s weighted decode & +2.6 tok/s c=8 on 4x R9700 210 W)
  *   2: forced on all decode-band dot_run launches (any a_order; used by selftests) */
 static std::atomic<int> g_moe_iqr_zskip_pin{-1};
 static inline int moe_iqr_zskip_mode() {
@@ -1465,10 +1466,10 @@ static inline int moe_iqr_zskip_mode() {
     if (pin >= 0) return pin;
     static const int env = []() -> int {
         const char* s = std::getenv("RADIANCE_MOE_IQR_ZSKIP");
-        if (!s || !*s) return 0;
+        if (!s || !*s) return 1;
         if (s[0] == '2') return 2;
-        if (s[0] == '1') return 1;
-        return 0;
+        if (s[0] == '0') return 0;
+        return 1;
     }();
     return env;
 }

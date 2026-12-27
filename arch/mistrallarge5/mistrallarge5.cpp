@@ -1189,7 +1189,7 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
     }
     {
         const char* ev = std::getenv("RADIANCE_ML5_SHEXP_OVERLAP");
-        if (!ev || !*ev) m.shexp_overlap_mode = 2;
+        if (!ev || !*ev) m.shexp_overlap_mode = 0;
         else if (std::strcmp(ev, "0") == 0) m.shexp_overlap_mode = 0;
         else if (std::strcmp(ev, "1") == 0) m.shexp_overlap_mode = 1;
         else m.shexp_overlap_mode = 2;
@@ -1197,7 +1197,7 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
     }
     {
         const char* ev = std::getenv("RADIANCE_ML5_EARLY_ROUTED_PREP");
-        if (!ev || !*ev) m.early_routed_prep = 1;
+        if (!ev || !*ev) m.early_routed_prep = 0;
         else m.early_routed_prep = (int)std::atoi(ev);
         if (m.early_routed_prep < 0) m.early_routed_prep = 0;
         if (m.early_routed_prep > 3) m.early_routed_prep = 3;
