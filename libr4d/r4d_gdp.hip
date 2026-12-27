@@ -37,10 +37,13 @@
 #include "r4d_fwht.h"
 #include "r4d_gdn_args.h"
 #include "r4d_gdn_wmma.h"
+#include "r4d_keyed.h"
 #include "r4d_q8.h"
 
+#include <cstdlib>
 #include <map>
 #include <mutex>
+#include <tuple>
 #include <type_traits>
 #include <utility>
 #include <vector>
@@ -4428,21 +4431,46 @@ GdpScrLayout gdp_scr_layout(long long H, long long T, long long n) {
   return L;
 }
 
-/* Zeroed head-pair arrival counters keyed by (device, stream), kept alive for recorded passes
- * and reused across layers and output buffers (one block per stream, since launches on a stream
- * are serialized and each pair resets its counter to zero before exiting). */
+/* Zeroed head-pair arrival counters keyed by (device, stream, out), kept alive for recorded
+ * passes and released via r4d::on_freed when the output buffer's backing memory is freed. */
 struct GdpPairBlocks {
   std::vector<unsigned*> all;
   int64_t cap = 0;
 };
-using GdpPairKey = std::pair<int, const void*>;
+using GdpPairKey = std::tuple<int, const void*, const char*>;
 std::mutex g_pair_mu;
 std::map<GdpPairKey, GdpPairBlocks> g_pair_blocks;
 
-unsigned* gdp_pair_ctr(RadStream s, int64_t npairs) {
+void gdp_pair_freed(const char* lo, const char* hi) {
+  std::vector<std::pair<int, void*>> gone;
+  {
+    std::lock_guard<std::mutex> lk(g_pair_mu);
+    for (auto it = g_pair_blocks.begin(); it != g_pair_blocks.end();) {
+      const char* out = std::get<2>(it->first);
+      if (out >= lo && out < hi) {
+        const int dev = std::get<0>(it->first);
+        for (unsigned* p : it->second.all) gone.push_back({ dev, p });
+        it = g_pair_blocks.erase(it);
+      } else {
+        ++it;
+      }
+    }
+  }
+  if (gone.empty()) return;
+  int was = 0;
+  const bool had = hipGetDevice(&was) == hipSuccess;
+  for (const auto& [dev, p] : gone) {
+    (void)hipSetDevice(dev);
+    (void)hipFree(p);
+  }
+  if (had) (void)hipSetDevice(was);
+}
+[[maybe_unused]] const int g_pair_reg = r4d::on_freed(gdp_pair_freed);
+
+unsigned* gdp_pair_ctr(RadStream s, const void* out, int64_t npairs) {
   int dev = 0;
   if (hipGetDevice(&dev) != hipSuccess) return nullptr;
-  const GdpPairKey key{ dev, (const void*)s };
+  const GdpPairKey key{ dev, (const void*)s, static_cast<const char*>(out) };
   int64_t want = 4096;
   {
     std::lock_guard<std::mutex> lk(g_pair_mu);
@@ -4655,7 +4683,7 @@ int gdp_launch(const RadArgs* a, RadStream s, bool chunk) {
     const long long osp = gdp_rows(os, T, H >> 1);
     if (!fits_i32(oqp) || !fits_i32(osp)) return R4D_NO(RAD_E_STRIDE);
     const int64_t npairs = (int64_t)N * (H >> 1);
-    g.pair_ctr = gdp_pair_ctr(s, npairs);
+    g.pair_ctr = gdp_pair_ctr(s, oq->data, npairs);
     if (!g.pair_ctr) return R4D_NO(RAD_E_DEVICE);
     g.oq = (signed char*)oq->data;
     g.os = (float*)os->data;
@@ -4817,5 +4845,14 @@ extern "C" int64_t r4d_rad_gdp_chunk_scratch(const RadArgs* a) {
   const long long M = r4d_geti_or(a, "M", 0), H = r4d_geti_or(a, "heads", 0),
                   n = r4d_geti_or(a, "householder", 0);
   if (M < 1 || H < 1 || n < 2 || n > GMAXN) return 0;
-  return (int64_t)gdp_scr_layout(H, M, n).total;
+  static const long long cap = [] {
+    const char* ev = std::getenv("RADIANCE_GDP_CHUNK_SCRATCH_MAX_M");
+    if (!ev || !*ev) return -1LL;
+    char* endp = nullptr;
+    long long v = std::strtoll(ev, &endp, 10);
+    return (endp != ev) ? v : -1LL;
+  }();
+  if (cap == 0) return 0;
+  const long long m_eff = (cap > 0 && M > cap) ? cap : M;
+  return (int64_t)gdp_scr_layout(H, m_eff, n).total;
 }

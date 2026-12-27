@@ -25132,23 +25132,33 @@ static void relu2_clamped_quant_fp8_check(const Plugin& pl, int64_t M, int64_t n
 }
 
 static void relu2_clamped_had_quant_i8g_check(const Plugin& pl, int64_t M, int64_t n, int round,
-                                              bool want_bf16, int64_t pad, int iters = 0) {
+                                              bool want_bf16, int64_t pad, int iters = 0,
+                                              int64_t group = 128, double limit = 16.0,
+                                              bool all_zero_rows = false, bool chain = false) {
     const std::string nm =
-        fmt("relu2_clamped_had_quant_i8g M=%lld n=%lld round=%d out=%d pad=%lld",
-            (long long)M, (long long)n, round, (int)want_bf16, (long long)pad);
+        fmt("relu2_clamped_had_quant_i8g M=%lld n=%lld g=%lld lim=%.1f round=%d out=%d pad=%lld z=%d ch=%d",
+            (long long)M, (long long)n, (long long)group, limit, round, (int)want_bf16,
+            (long long)pad, (int)all_zero_rows, (int)chain);
     const RadKernelInfo* r = find(pl, "relu2_clamped_had_quant_i8g");
     const RadKernelInfo* oracle = find_libref_row("relu2_clamped_had_quant_i8g");
     if (!r || !oracle) { ok(nm.c_str(), false, "row or libref absent"); return; }
-    const int64_t ng = n / 128;
+    const int64_t ng = n / group;
     const int64_t xld = n + pad, qld = n + pad, sld = ng + (pad ? 4 : 0), yld = n + pad;
     std::vector<uint16_t> x((size_t)(M * xld), 0x7fc1);
-    nc_elem::fill(x, M, n, xld, 0x5eed4321u + (uint64_t)(M * 97 + n), 12.0f, false);
+    nc_elem::fill(x, M, n, xld, 0x5eed4321u + (uint64_t)(M * 97 + n + group), 12.0f, false);
+    if (all_zero_rows) {
+        for (int64_t m = 0; m < M; ++m)
+            if ((m & 1) == 0)
+                for (int64_t i = 0; i < n; ++i)
+                    x[(size_t)(m * xld + i)] = (i & 1) ? 0x0000u : 0xc000u; /* 0.0 and -2.0 */
+    }
     std::vector<int8_t> hq((size_t)(M * qld), 0x5a);
     std::vector<float> hs((size_t)(M * sld), -7.0f);
     std::vector<uint16_t> hy((size_t)(M * yld), 0x1234);
-    std::vector<RadParam> ps = { PI("M", M), PI("n", n), PF("limit", 16.0), PI("group", 128),
+    std::vector<RadParam> ps = { PI("M", M), PI("n", n), PF("limit", limit), PI("group", group),
                                  PS("dtype", "bf16") };
     if (round) ps.push_back(PI("round", 1));
+    if (chain) ps.push_back(PI("chain", 1));
     std::vector<RadTensor> ht = { T(x.data(), RAD_BF16, { M, n }), T(hq.data(), RAD_I8, { M, n }),
                                   T(hs.data(), RAD_F32, { M, ng }),
                                   want_bf16 ? T(hy.data(), RAD_BF16, { M, n }) : RadTensor{} };
@@ -45602,6 +45612,17 @@ static void device_phase(const Plugin& pl) {
             relu2_clamped_had_quant_i8g_check(pl, 4, 12288, round, true, 8, 100);
             relu2_clamped_had_quant_i8g_check(pl, 512, 4096, round, false, 0, 100);
         }
+        /* Group 256 (IQ8R) zero-LDS vectorised kernel: FAST_EXACT_NO_Y (y == nullptr, exact pow2
+         * inv, round == 0), y != nullptr, non-pow2 limit, unaligned pad, all-zero early-exit rows,
+         * and chained vs unchained. */
+        for (bool ch : { false, true }) {
+            relu2_clamped_had_quant_i8g_check(pl, 1, 4096, 0, false, 0, ch ? 0 : 100, 256, 16.0, false, ch);
+            relu2_clamped_had_quant_i8g_check(pl, 4, 12288, 0, true, 8, 0, 256, 16.0, false, ch);
+            relu2_clamped_had_quant_i8g_check(pl, 4, 4096, 1, false, 0, 0, 256, 16.0, false, ch);
+            relu2_clamped_had_quant_i8g_check(pl, 6, 4096, 0, false, 0, 0, 256, 16.0, true, ch);
+            relu2_clamped_had_quant_i8g_check(pl, 6, 4096, 0, true, 4, 0, 256, 12.0, true, ch);
+        }
+        relu2_clamped_had_quant_i8g_check(pl, 512, 4096, 0, false, 0, 100, 256, 16.0, false, false);
     }
     if (sel("wres_read_had_quant_i8g")) {
         wres_read_had_quant_i8g_check(pl, 1, 3072, 3, true, 0, 100);

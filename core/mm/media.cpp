@@ -299,7 +299,15 @@ struct Input {
 int to_packed(const AVFrame* f, SwsContext** sws, AVPixelFormat fmt, size_t ch,
               std::vector<uint8_t>* out, std::string* why) {
     const AVPixelFormat src = (AVPixelFormat)f->format;
-    *sws = sws_getCachedContext(*sws, f->width, f->height, src, f->width, f->height, fmt,
+    AVPixelFormat sws_src = src;
+    switch (src) {
+        case AV_PIX_FMT_YUVJ420P: sws_src = AV_PIX_FMT_YUV420P; break;
+        case AV_PIX_FMT_YUVJ422P: sws_src = AV_PIX_FMT_YUV422P; break;
+        case AV_PIX_FMT_YUVJ444P: sws_src = AV_PIX_FMT_YUV444P; break;
+        case AV_PIX_FMT_YUVJ440P: sws_src = AV_PIX_FMT_YUV440P; break;
+        default: break;
+    }
+    *sws = sws_getCachedContext(*sws, f->width, f->height, sws_src, f->width, f->height, fmt,
                                 SWS_BILINEAR, nullptr, nullptr, nullptr);
     if (!*sws) { *why = "no colour conversion from this pixel format"; return RAD_E_UNSUPPORTED; }
     int cs = f->colorspace;

@@ -10089,7 +10089,7 @@ TEST(a_saved_prefix_cache_loads_back_into_a_fresh_one) {
     TierFixture y;
     CHECK_OK(y.build(/*with_linear=*/true, /*ckpt_slots=*/8));
     CHECK_OK(y.f.pc.load(path, "id-1", y.f.ck.mem_arena(), &st));
-    CHECK(::access(path.c_str(), F_OK) != 0);         /* used once */
+    CHECK(::access(path.c_str(), F_OK) == 0);         /* retained across restarts by default */
     CHECK_EQ(st.entries, 20ll);
     CHECK_EQ(st.snapshots, 1ll);
     CHECK_EQ(st.sessions, 1ll);
@@ -10109,17 +10109,19 @@ TEST(a_saved_prefix_cache_loads_back_into_a_fresh_one) {
     CHECK(rows[0].id != 1);                            /* not an id this process hands out */
     CHECK_EQ(y.f.pc.sweep_dead(), 0);                  /* sound: nothing to give up */
 
-    /* Another identity: removed, nothing loaded. */
+    /* Another identity: retained, nothing loaded. */
     CHECK_OK(x.f.pc.save(path, "id-1", x.f.ck.mem_arena(), &st));
     TierFixture z;
     CHECK_OK(z.build(/*with_linear=*/true, /*ckpt_slots=*/8));
     CHECK_EQ(z.f.pc.load(path, "id-2", z.f.ck.mem_arena(), &st), RAD_E_FORMAT);
-    CHECK(::access(path.c_str(), F_OK) != 0);
+    CHECK(::access(path.c_str(), F_OK) == 0);
     CHECK_EQ(z.f.pc.size(), 0ll);
 
-    /* One byte flipped near the end (the session row's chain): the checksum refuses the whole
-     * file, including the entries and snapshot already read. */
+    /* One byte flipped near the end (the session row's chain): with .bak removed the checksum
+     * refuses the whole file, including the entries and snapshot already read. */
+    ::unlink((path + ".bak").c_str());
     CHECK_OK(x.f.pc.save(path, "id-1", x.f.ck.mem_arena(), &st));
+    ::unlink((path + ".bak").c_str());
     FILE* f = std::fopen(path.c_str(), "r+b");
     REQUIRE(f != nullptr);
     std::fseek(f, -100, SEEK_END);
@@ -10132,7 +10134,35 @@ TEST(a_saved_prefix_cache_loads_back_into_a_fresh_one) {
     CHECK_EQ(z.t.arena().used_slots(), 0ll);
     CHECK_EQ(z.f.ck.used_slots(), 0ll);
     CHECK_EQ(z.t.sessions().size(), 0u);
-    CHECK_EQ(z.f.pc.load(path, "id-1", z.f.ck.mem_arena(), &st), RAD_E_NOTFOUND);
+    CHECK_EQ(z.f.pc.load(path, "id-1", z.f.ck.mem_arena(), &st), RAD_E_FORMAT);
+
+    /* Corrupt primary with a valid .bak falls back cleanly. */
+    CHECK_OK(x.f.pc.save(path, "id-1", x.f.ck.mem_arena(), &st));
+    CHECK_OK(x.f.pc.save(path, "id-1", x.f.ck.mem_arena(), &st));
+    FILE* f2 = std::fopen(path.c_str(), "r+b");
+    REQUIRE(f2 != nullptr);
+    std::fseek(f2, -100, SEEK_END);
+    const int c2 = std::fgetc(f2);
+    std::fseek(f2, -100, SEEK_END);
+    std::fputc(c2 ^ 1, f2);
+    std::fclose(f2);
+    TierFixture fb;
+    CHECK_OK(fb.build(/*with_linear=*/true, /*ckpt_slots=*/8));
+    CHECK_OK(fb.f.pc.load(path, "id-1", fb.f.ck.mem_arena(), &st));
+    CHECK_EQ(st.entries, 20ll);
+    CHECK_EQ(fb.f.pc.size(), 20ll);
+
+    /* Empty save must not clobber an existing non-empty primary/.bak cache file. */
+    CHECK_OK(x.f.pc.save(path, "id-1", x.f.ck.mem_arena(), &st));
+    TierFixture empty_fix;
+    CHECK_OK(empty_fix.build(/*with_linear=*/true, /*ckpt_slots=*/8));
+    CHECK_OK(empty_fix.f.pc.save(path, "id-1", empty_fix.f.ck.mem_arena(), &st));
+    TierFixture check_keep;
+    CHECK_OK(check_keep.build(/*with_linear=*/true, /*ckpt_slots=*/8));
+    CHECK_OK(check_keep.f.pc.load(path, "id-1", check_keep.f.ck.mem_arena(), &st));
+    CHECK_EQ(st.entries, 20ll);
+    ::unlink(path.c_str());
+    ::unlink((path + ".bak").c_str());
 }
 
 TEST(prefix_file_off_lock_save_pins_slots_and_load_hardening) {

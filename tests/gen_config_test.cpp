@@ -142,6 +142,8 @@ TEST(the_sampling_line_says_what_top_k_zero_samples_from) {
     sp.top_k = 20;
     const std::string twenty = GenSampling::describe(sp);
     CHECK(has(twenty, "top_k 20, top_p"));
+    sp.min_p = 0.005f;
+    CHECK(has(GenSampling::describe(sp), "min_p 0.005"));
 }
 
 /* An out-of-range value is dropped on its own, not refused: the config ships with the model,

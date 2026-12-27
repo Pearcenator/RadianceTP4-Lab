@@ -21,6 +21,7 @@
 #include <algorithm>
 #include <cerrno>
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <unordered_set>
 
@@ -93,6 +94,29 @@ int64_t slot_bytes_of(const HostArena* a) { return a && a->enabled() ? a->slot_b
 std::string file_id(const std::string& identity, int64_t slot, int64_t ck, int64_t block) {
     return identity + fmt("; slot %lld, snapshot %lld, block %lld", (long long)slot, (long long)ck,
                           (long long)block);
+}
+
+bool existing_nonempty_file(const std::string& p) {
+    struct stat st{};
+    return ::lstat(p.c_str(), &st) == 0 && S_ISREG(st.st_mode) && st.st_size > 1024;
+}
+
+bool unlink_on_load() {
+    const char* v = std::getenv("RADIANCE_PCACHE_UNLINK_ON_LOAD");
+    return v && std::strcmp(v, "1") == 0;
+}
+
+int rotate_backup(const std::string& path) {
+    struct stat st{};
+    if (::lstat(path.c_str(), &st) != 0 || !S_ISREG(st.st_mode) || st.st_size <= 1024 ||
+        st.st_uid != ::geteuid() || (st.st_mode & (S_IWGRP | S_IWOTH)) != 0)
+        return 0;
+    const std::string bak = path + ".bak";
+    ::unlink(bak.c_str());
+    /* Crash-safe: hard-linking keeps `path` present until rename(tmp, path) replaces it. */
+    if (::link(path.c_str(), bak.c_str()) == 0) return 0;
+    if (::rename(path.c_str(), bak.c_str()) == 0) return 0;
+    return -1;
 }
 
 }  // namespace
@@ -245,6 +269,11 @@ int PrefixCache::write_save(const std::string& path, const SaveSnapshot& snap, F
         if (!x.data || x.tokens.size() != (size_t)snap.block_size) return RAD_E_IO;
     for (const SaveSnapshot::Ck& c : snap.cks)
         if (!c.data || snap.ck_bytes <= 0) return RAD_E_IO;
+    if (snap.ents.empty() && snap.cks.empty() && snap.rows.empty() &&
+        (existing_nonempty_file(path) || existing_nonempty_file(path + ".bak"))) {
+        RAD_INFO("prefix cache: skipping empty save to preserve existing %s", path.c_str());
+        return RAD_OK;
+    }
     const std::string tmp = path + ".tmp";
     Out o;
     /* Owner-only and new: the file holds every saved conversation's token ids. A .tmp left by a
@@ -296,6 +325,7 @@ int PrefixCache::write_save(const std::string& path, const SaveSnapshot& snap, F
     bool ok = o.ok && std::fflush(o.f) == 0 && ::fsync(::fileno(o.f)) == 0;
     out->bytes = (int64_t)std::ftell(o.f);
     ok = std::fclose(o.f) == 0 && ok;
+    if (ok) (void)rotate_backup(path);
     if (!ok || std::rename(tmp.c_str(), path.c_str()) != 0) {
         RAD_WARN("prefix cache: writing %s failed: %s", path.c_str(), std::strerror(errno));
         std::remove(tmp.c_str());
@@ -401,174 +431,193 @@ int PrefixCache::load(const std::string& path, const std::string& identity, Host
                       FileStats* out) {
     if (!out) return RAD_E_INVAL;
     *out = FileStats{};
-    In in;
-    const int fd = ::open(path.c_str(), O_RDONLY | O_NOFOLLOW | O_CLOEXEC);
-    if (fd < 0) return errno == ENOENT ? RAD_E_NOTFOUND : RAD_E_IO;
-    auto cold = [&](const char* why) {
-        RAD_WARN("prefix cache: %s is not used (%s); starting cold", path.c_str(), why);
-        return RAD_E_FORMAT;
+    auto clear_partial = [&]() {
+        if (tiers_) {
+            clear();
+            std::lock_guard lk(tiers_->mu_);
+            tiers_->sessions_.clear();
+            tiers_->roots_.clear();
+        }
+        *out = FileStats{};
     };
-    /* Its bytes are served as KV: only a file this server's user wrote and nobody else can
-     * change is read. Validate ownership/mode and host-tier availability BEFORE unlinking so an
-     * untrusted path or misconfigured server never deletes a file it did not consume. */
-    struct stat st{};
-    if (::fstat(fd, &st) != 0 || !S_ISREG(st.st_mode) || st.st_uid != ::geteuid() ||
-        (st.st_mode & (S_IWGRP | S_IWOTH)) != 0) {
-        ::close(fd);
-        return cold("not a regular file owned and writable only by this server's user");
-    }
-    if (!enabled_ || !tiers_ || !tiers_->host_on() || !demotable_) {
-        ::close(fd);
-        return cold("this server has no host tier to load it into");
-    }
-    in.f = ::fdopen(fd, "rb");
-    if (!in.f) { ::close(fd); return RAD_E_IO; }
-    in.rem = st.st_size > 0 ? (uint64_t)st.st_size : 0;
-    /* Used once, whatever happens below. */
-    std::remove(path.c_str());
-    struct Closer { FILE* f; ~Closer() { std::fclose(f); } } closer{ in.f };
+    auto load_one = [&](const std::string& fpath) -> int {
+        *out = FileStats{};
+        In in;
+        const int fd = ::open(fpath.c_str(), O_RDONLY | O_NOFOLLOW | O_CLOEXEC);
+        if (fd < 0) return errno == ENOENT ? RAD_E_NOTFOUND : RAD_E_IO;
+        auto cold = [&](const char* why) {
+            RAD_WARN("prefix cache: %s is not used (%s); starting cold", fpath.c_str(), why);
+            return RAD_E_FORMAT;
+        };
+        /* Its bytes are served as KV: only a file this server's user wrote and nobody else can
+         * change is read. Validate ownership/mode and host-tier availability first so an untrusted
+         * path or misconfigured server never touches a file it did not consume. */
+        struct stat st{};
+        if (::fstat(fd, &st) != 0 || !S_ISREG(st.st_mode) || st.st_uid != ::geteuid() ||
+            (st.st_mode & (S_IWGRP | S_IWOTH)) != 0) {
+            ::close(fd);
+            return cold("not a regular file owned and writable only by this server's user");
+        }
+        if (!enabled_ || !tiers_ || !tiers_->host_on() || !demotable_) {
+            ::close(fd);
+            return cold("this server has no host tier to load it into");
+        }
+        in.f = ::fdopen(fd, "rb");
+        if (!in.f) { ::close(fd); return RAD_E_IO; }
+        in.rem = st.st_size > 0 ? (uint64_t)st.st_size : 0;
+        /* Retained across restarts by default so a crash or SIGKILL cannot wipe the cache. */
+        if (unlink_on_load()) std::remove(fpath.c_str());
+        struct Closer { FILE* f; ~Closer() { std::fclose(f); } } closer{ in.f };
 
-    IdleTiers& T = *tiers_;
-    const int64_t slot_bytes = T.arena_.slot_bytes();
-    const int64_t ck_bytes = slot_bytes_of(ck_store);
-    const std::string want_id = file_id(identity, slot_bytes, ck_bytes, block_size_);
-    uint32_t id_len = 0;
-    std::string id;
-    if (in.raw(&id_len, sizeof id_len) && id_len == want_id.size()) {
-        id.resize(id_len);
-        in.raw(id.data(), id_len);
-    }
-    if (!in.ok || id != want_id) return cold("written by another model, build or KV layout");
-    uint64_t n_ent = 0, n_ck = 0, n_rows = 0;
-    if (!in.val(&n_ent) || !in.val(&n_ck) || !in.val(&n_rows)) return cold("short file");
-    if (n_ck > 0 && (ck_bytes <= 0 || !ck_store || !kv_))
-        return cold("file contains snapshots but no memory snapshot store is active");
-    const uint64_t ent_min = sizeof(BlockHash) + sizeof(uint64_t) + sizeof(int64_t) +
-                             sizeof(uint8_t) + (uint64_t)block_size_ * sizeof(int32_t) +
-                             (uint64_t)slot_bytes;
-    const uint64_t ck_min = sizeof(BlockHash) + sizeof(uint64_t) + sizeof(int64_t) +
-                            sizeof(uint64_t) + (uint64_t)ck_bytes;
-    const uint64_t row_min = sizeof(uint64_t) + sizeof(int64_t) + sizeof(uint64_t) +
-                             sizeof(uint64_t) + sizeof(uint32_t) + sizeof(uint64_t);
-    if (in.rem < sizeof(uint64_t)) return cold("short file");
-    uint64_t avail = in.rem - sizeof(uint64_t);
-    if (n_ent > avail / ent_min) return cold("short file");
-    avail -= n_ent * ent_min;
-    if (n_ck > 0) {
-        if (n_ck > avail / ck_min) return cold("short file");
-        avail -= n_ck * ck_min;
-    }
-    if (n_rows > avail / row_min) return cold("short file");
+        IdleTiers& T = *tiers_;
+        const int64_t slot_bytes = T.arena_.slot_bytes();
+        const int64_t ck_bytes = slot_bytes_of(ck_store);
+        const std::string want_id = file_id(identity, slot_bytes, ck_bytes, block_size_);
+        uint32_t id_len = 0;
+        std::string id;
+        if (in.raw(&id_len, sizeof id_len) && id_len == want_id.size()) {
+            id.resize(id_len);
+            in.raw(id.data(), id_len);
+        }
+        if (!in.ok || id != want_id) return cold("written by another model, build or KV layout");
+        uint64_t n_ent = 0, n_ck = 0, n_rows = 0;
+        if (!in.val(&n_ent) || !in.val(&n_ck) || !in.val(&n_rows)) return cold("short file");
+        if (n_ck > 0 && (ck_bytes <= 0 || !ck_store || !kv_))
+            return cold("file contains snapshots but no memory snapshot store is active");
+        const uint64_t ent_min = sizeof(BlockHash) + sizeof(uint64_t) + sizeof(int64_t) +
+                                 sizeof(uint8_t) + (uint64_t)block_size_ * sizeof(int32_t) +
+                                 (uint64_t)slot_bytes;
+        const uint64_t ck_min = sizeof(BlockHash) + sizeof(uint64_t) + sizeof(int64_t) +
+                                sizeof(uint64_t) + (uint64_t)ck_bytes;
+        const uint64_t row_min = sizeof(uint64_t) + sizeof(int64_t) + sizeof(uint64_t) +
+                                 sizeof(uint64_t) + sizeof(uint32_t) + sizeof(uint64_t);
+        if (in.rem < sizeof(uint64_t)) return cold("short file");
+        uint64_t avail = in.rem - sizeof(uint64_t);
+        if (n_ent > avail / ent_min) return cold("short file");
+        avail -= n_ent * ent_min;
+        if (n_ck > 0) {
+            if (n_ck > avail / ck_min) return cold("short file");
+            avail -= n_ck * ck_min;
+        }
+        if (n_rows > avail / row_min) return cold("short file");
 
-    const uint64_t now = rad_mono_ns();
-    std::vector<char> skip((size_t)std::max(slot_bytes, ck_bytes));
-    std::vector<int32_t> toks((size_t)block_size_);
-    {
-        std::lock_guard lk(T.mu_);
-        for (uint64_t i = 0; i < n_ent && in.ok; ++i) {
-            BlockHash h;
-            uint64_t age = 0;
-            int64_t depth = 0;
-            uint8_t children = 0;
-            in.val(&h); in.val(&age); in.val(&depth); in.val(&children);
-            in.get(toks.data(), toks.size() * sizeof(int32_t));
-            /* Most valuable first: once the arena is full the rest is read past. */
-            const int32_t slot = in.ok && !map_.count(h) ? T.arena_.alloc() : -1;
-            void* dst = slot >= 0 ? T.arena_.at(slot) : skip.data();
-            if (!in.get(dst, (size_t)slot_bytes)) {
-                if (slot >= 0) T.arena_.free(slot);
-                break;
+        const uint64_t now = rad_mono_ns();
+        std::vector<char> skip((size_t)std::max(slot_bytes, ck_bytes));
+        std::vector<int32_t> toks((size_t)block_size_);
+        {
+            std::lock_guard lk(T.mu_);
+            for (uint64_t i = 0; i < n_ent && in.ok; ++i) {
+                BlockHash h;
+                uint64_t age = 0;
+                int64_t depth = 0;
+                uint8_t children = 0;
+                in.val(&h); in.val(&age); in.val(&depth); in.val(&children);
+                in.get(toks.data(), toks.size() * sizeof(int32_t));
+                /* Most valuable first: once the arena is full the rest is read past. */
+                const int32_t slot = in.ok && !map_.count(h) ? T.arena_.alloc() : -1;
+                void* dst = slot >= 0 ? T.arena_.at(slot) : skip.data();
+                if (!in.get(dst, (size_t)slot_bytes)) {
+                    if (slot >= 0) T.arena_.free(slot);
+                    break;
+                }
+                if (slot < 0) continue;
+                const uint64_t used = stamp_of(now, age);
+                Entry e;
+                e.tokens = toks;
+                e.n_children = children;
+                e.used_ns = used;
+                map_.emplace(h, std::move(e));
+                IdleTiers::Rec& r = T.recs_[h];
+                r.tier = KVTier::Host;
+                r.host_slot = slot;
+                r.used_ns = used;
+                r.depth = depth;
+                T.relist(h, r);
+                ++out->entries;
             }
-            if (slot < 0) continue;
-            const uint64_t used = stamp_of(now, age);
-            Entry e;
-            e.tokens = toks;
-            e.n_children = children;
-            e.used_ns = used;
-            map_.emplace(h, std::move(e));
-            IdleTiers::Rec& r = T.recs_[h];
-            r.tier = KVTier::Host;
-            r.host_slot = slot;
-            r.used_ns = used;
-            r.depth = depth;
-            T.relist(h, r);
-            ++out->entries;
         }
-    }
 
-    for (uint64_t i = 0; i < n_ck && in.ok; ++i) {
-        Ckpt c;
-        uint64_t age = 0;
-        in.val(&c.prefix); in.val(&c.session); in.val(&c.pos); in.val(&age);
-        int32_t slot = -1;
-        const bool fits = in.ok && ck_bytes > 0 && ck_store && kv_ &&
-                          !ck_by_prefix_.count(c.prefix) && c.pos > 0 &&
-                          c.pos % block_size_ == 0;
-        if (fits && kv_->alloc_checkpoint(&slot) < 0) slot = -1;
-        void* dst = slot >= 0 ? ck_store->at(slot) : skip.data();
-        if (slot >= 0 && !dst) {
-            kv_->free_checkpoint(slot);
-            in.ok = false;
-            break;
-        }
-        if (!in.get(dst, (size_t)ck_bytes)) {
-            if (slot >= 0) kv_->free_checkpoint(slot);
-            break;
-        }
-        if (slot < 0) continue;
-        c.slot = slot;
-        c.valid = true;
-        c.used = c.made = ++clock_;
-        c.used_ns = stamp_of(now, age);
-        ck_by_prefix_.emplace(c.prefix, c);
-        ++ck_positions_[c.pos];
-        ck_by_session_[c.session].push_back(c.prefix);
-        T.note_snapshot(c.prefix, slot, c.pos);
-        ++out->snapshots;
-    }
-
-    {
-        std::lock_guard lk(T.mu_);
-        for (uint64_t i = 0; i < n_rows && in.ok; ++i) {
-            uint64_t sid = 0, first = 0, last = 0, n_chain = 0;
-            IdleTiers::Session s;
-            uint32_t label_len = 0;
-            in.val(&sid); in.val(&s.n_tokens); in.val(&first); in.val(&last); in.val(&label_len);
-            if (!in.ok || label_len > (1u << 20) || label_len > in.rem) { in.ok = false; break; }
-            s.label.resize(label_len);
-            in.get(s.label.data(), label_len);
-            in.val(&n_chain);
-            if (!in.ok || n_chain > (1ull << 24) || n_chain > in.rem / sizeof(BlockHash)) {
+        for (uint64_t i = 0; i < n_ck && in.ok; ++i) {
+            Ckpt c;
+            uint64_t age = 0;
+            in.val(&c.prefix); in.val(&c.session); in.val(&c.pos); in.val(&age);
+            int32_t slot = -1;
+            const bool fits = in.ok && ck_bytes > 0 && ck_store && kv_ &&
+                              !ck_by_prefix_.count(c.prefix) && c.pos > 0 &&
+                              c.pos % block_size_ == 0;
+            if (fits && kv_->alloc_checkpoint(&slot) < 0) slot = -1;
+            void* dst = slot >= 0 ? ck_store->at(slot) : skip.data();
+            if (slot >= 0 && !dst) {
+                kv_->free_checkpoint(slot);
                 in.ok = false;
                 break;
             }
-            s.chain.resize((size_t)n_chain);
-            in.get(s.chain.data(), s.chain.size() * sizeof(BlockHash));
-            if (!in.ok || s.chain.empty() || T.sessions_.count(sid)) continue;
-            s.first_seen_ns = stamp_of(now, first);
-            s.last_used_ns = stamp_of(now, last);
-            T.roots_[s.chain[0]].push_back(sid);
-            T.sessions_.emplace(sid, std::move(s));
-            ++out->sessions;
+            if (!in.get(dst, (size_t)ck_bytes)) {
+                if (slot >= 0) kv_->free_checkpoint(slot);
+                break;
+            }
+            if (slot < 0) continue;
+            c.slot = slot;
+            c.valid = true;
+            c.used = c.made = ++clock_;
+            c.used_ns = stamp_of(now, age);
+            ck_by_prefix_.emplace(c.prefix, c);
+            ++ck_positions_[c.pos];
+            ck_by_session_[c.session].push_back(c.prefix);
+            T.note_snapshot(c.prefix, slot, c.pos);
+            ++out->snapshots;
         }
-    }
 
-    uint64_t sum = 0;
-    const uint64_t want = in.sum;
-    if (!in.ok || !in.raw(&sum, sizeof sum) || sum != want) {
-        clear();
         {
             std::lock_guard lk(T.mu_);
-            T.sessions_.clear();
-            T.roots_.clear();
+            for (uint64_t i = 0; i < n_rows && in.ok; ++i) {
+                uint64_t sid = 0, first = 0, last = 0, n_chain = 0;
+                IdleTiers::Session s;
+                uint32_t label_len = 0;
+                in.val(&sid); in.val(&s.n_tokens); in.val(&first); in.val(&last); in.val(&label_len);
+                if (!in.ok || label_len > (1u << 20) || label_len > in.rem) { in.ok = false; break; }
+                s.label.resize(label_len);
+                in.get(s.label.data(), label_len);
+                in.val(&n_chain);
+                if (!in.ok || n_chain > (1ull << 24) || n_chain > in.rem / sizeof(BlockHash)) {
+                    in.ok = false;
+                    break;
+                }
+                s.chain.resize((size_t)n_chain);
+                in.get(s.chain.data(), s.chain.size() * sizeof(BlockHash));
+                if (!in.ok || s.chain.empty() || T.sessions_.count(sid)) continue;
+                s.first_seen_ns = stamp_of(now, first);
+                s.last_used_ns = stamp_of(now, last);
+                T.roots_[s.chain[0]].push_back(sid);
+                T.sessions_.emplace(sid, std::move(s));
+                ++out->sessions;
+            }
         }
-        *out = FileStats{};
-        return cold("short file or bad checksum");
+
+        uint64_t sum = 0;
+        const uint64_t want = in.sum;
+        if (!in.ok || !in.raw(&sum, sizeof sum) || sum != want) {
+            clear_partial();
+            return cold("short file or bad checksum");
+        }
+        out->bytes = (int64_t)std::ftell(in.f);
+        /* Rows whose chain lost a block that was not saved (no host copy) are cut at the next step. */
+        dead_pending_ = true;
+        return RAD_OK;
+    };
+
+    int rc = load_one(path);
+    if (rc != RAD_OK) {
+        const std::string bak = path + ".bak";
+        struct stat st{};
+        if (::lstat(bak.c_str(), &st) == 0 && S_ISREG(st.st_mode)) {
+            clear_partial();
+            RAD_WARN("prefix cache: %s unusable; trying %s", path.c_str(), bak.c_str());
+            rc = load_one(bak);
+            if (rc != RAD_OK) clear_partial();
+        }
     }
-    out->bytes = (int64_t)std::ftell(in.f);
-    /* Rows whose chain lost a block that was not saved (no host copy) are cut at the next step. */
-    dead_pending_ = true;
-    return RAD_OK;
+    return rc;
 }
 
 }  /* namespace rad */

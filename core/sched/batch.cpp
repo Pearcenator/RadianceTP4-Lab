@@ -563,7 +563,10 @@ BatchBuilder::MediaBytes BatchBuilder::media_bytes() {
         enc_segs_ = std::max<int64_t>(enc_segs_, e->max_patches / (e->merge > 0 ? e->merge : 1) + 1);
     }
     /* A cross-attending encoder's rows are not tokens: every sequence stages its whole clip, so
-     * the plane holds as many rows as max_seqs clips of them, not one step's tokens. */
+     * the plane holds as many rows as max_seqs clips of them, not one step's tokens. For
+     * non-cross-attending encoders (e.g. Pixtral), default to max_tok_ so multi-image/video >4096
+     * chunks work out of the box; operators may opt in to capping via RADIANCE_MM_PLANE_MAX_ROWS
+     * (floored at merged_rows) to save vision staging VRAM on large text steps. */
     mm_plane_ = max_tok_;
     if (cross_) {
         int64_t rows = 0;
@@ -571,6 +574,19 @@ BatchBuilder::MediaBytes BatchBuilder::media_bytes() {
             if (e->modalities != 0 && e->cross != 0 && e->merge > 0)
                 rows = std::max(rows, e->max_patches / e->merge);
         mm_plane_ = std::max<int64_t>(max_tok_, max_seqs_ * rows);
+    } else if (n_embd_ > 0) {
+        if (const char* ev = std::getenv("RADIANCE_MM_PLANE_MAX_ROWS"); ev && *ev) {
+            char* endp = nullptr;
+            const long long v = std::strtoll(ev, &endp, 10);
+            if (endp != ev && v > 0) {
+                int64_t merged_rows = 0;
+                for (const RadEncoderDecl* e : { &prog_->encoder, &prog_->audio_encoder })
+                    if (e->modalities != 0 && e->merge > 0)
+                        merged_rows = std::max(merged_rows, e->max_patches / e->merge);
+                const int64_t cap = std::max<int64_t>((int64_t)v, merged_rows);
+                mm_plane_ = std::min<int64_t>(max_tok_, cap);
+            }
+        }
     }
     MediaBytes m;
     const int64_t planes = 1 + mm_aux_count_;
@@ -689,13 +705,14 @@ int64_t BatchBuilder::stage_mm_rows(const StepEntry& e, int64_t k, int64_t shift
         int64_t take = std::min<int64_t>((int64_t)run->tok + run->n - ti, e.n_tokens - j);
         take = std::min<int64_t>(take, prompt - ti);
         const int64_t row = (int64_t)run->row0 + (ti - run->tok);
+        const int64_t mm_cap = std::min(max_tok_, mm_plane_);
         if (row < 0 || take <= 0 || row > it.n_rows() || take > it.n_rows() - row ||
-            n_rows < 0 || added > max_tok_ - n_rows || take > max_tok_ - n_rows - added) {
+            n_rows < 0 || added > mm_cap - n_rows || take > mm_cap - n_rows - added) {
             RAD_ERR("step batch: request %llu media item %d row range [%lld, %lld) exceeds "
                     "encoded rows (%lld) or staging capacity (%lld / %lld)",
                     (unsigned long long)e.seq, (int)run->item, (long long)row,
                     (long long)(row + take), (long long)it.n_rows(),
-                    (long long)(n_rows + added), (long long)max_tok_);
+                    (long long)(n_rows + added), (long long)mm_cap);
             return RAD_E_STATE;
         }
         std::memcpy(mm_host_ + (n_rows + added) * n_embd_, it.embd.data() + row * n_embd_,

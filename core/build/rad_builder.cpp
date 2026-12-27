@@ -729,7 +729,8 @@ void Builder::resolve_bands(OpInfo& oi) {
                 else if (s > r.scratch_bytes)
                     r.scratch_bytes = s;
             }
-            if (r.scratch_bytes > prog_.scratch_bytes) prog_.scratch_bytes = r.scratch_bytes;
+            if (d != RAD_DOMAIN_HOST && r.scratch_bytes > prog_.scratch_bytes)
+                prog_.scratch_bytes = r.scratch_bytes;
 
             record_tune_request(r);
         }

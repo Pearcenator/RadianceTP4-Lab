@@ -72,7 +72,7 @@ SamplingParams GenSampling::onto(SamplingParams base) const {
  * share values, not logic, and the duplication of the ban clause is a string, not a rule. */
 std::string GenSampling::describe(const SamplingParams& sp) {
     char buf[320];
-    std::snprintf(buf, sizeof buf, "temperature %.2f, top_k %d%s, top_p %.2f, min_p %.2f",
+    std::snprintf(buf, sizeof buf, "temperature %.2f, top_k %d%s, top_p %.2f, min_p %.3f",
                   (double)sp.temp, sp.top_k,
                   sp.top_k == 0 ? " (the 1024 most likely tokens, the sampler's candidate width)" : "",
                   (double)sp.top_p, (double)sp.min_p);
