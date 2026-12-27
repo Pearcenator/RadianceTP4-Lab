@@ -1635,6 +1635,11 @@ int Engine::issue_block_drafter(int step, StepOut& so) {
      * window blocks the snapshot copies -- a save behind it would snapshot draft rows, not
      * the trunk rows the context pass stored. */
     if (drafter_snap_) {
+        /* Join the unjoined context pass BEFORE save_checkpoints: save_checkpoints enqueues
+         * SDMA checkpoint_copy_at on the host, and the copy must be behind every rank's
+         * context-pass kernels, not just stream-ordered behind rank 0's. The done handshake
+         * proves all ranks finished issuing, so the snapshot copies the stored trunk rows. */
+        if (const int js = join_pending_draft(); js < 0) return js;
         /* This skip applies only under --checkpoint-draft-window. No context pass behind a step
          * that saves a snapshot (every row reaped or cancelled, a step --draft-max-lanes gated off
          * whole, say) would leave the drafter's window in the slot as the previous tenant's pages.
@@ -1659,12 +1664,12 @@ int Engine::issue_block_drafter(int step, StepOut& so) {
         ckpt_save_skip_ = !cb;
         const int ss = save_checkpoints();
         ckpt_save_skip_ = false;
-        /* The snapshot copy is stream-ordered behind the context pass, but a failure in the
-         * unjoined context pass must surface here rather than be lost with no query pass. */
-        if (const int js = join_pending_draft(); js < 0) return js;
         RAD_TRY(ss);
     }
-    if (n <= 0) { (void)join_pending_draft(); return RAD_OK; }
+    if (n <= 0) {
+        if (const int js = join_pending_draft(); js < 0) return js;
+        return RAD_OK;
+    }
     BatchBuilder::BuildFault qf;
     const RadBatch* qb = sched_.block_query(step, &qf);
     if (!qb) {
@@ -1676,7 +1681,7 @@ int Engine::issue_block_drafter(int step, StepOut& so) {
                 (void)sched_.fail_request(qf.seq, qf.status, qf.why);
                 sched_.block_cancel();
                 block_rows_ = 0;
-                (void)join_pending_draft();
+                if (const int js = join_pending_draft(); js < 0) return js;
                 return RAD_OK;
             }
             RAD_ERR("drafter '%s': block query pass %d: %s", drafter_.name, step,
@@ -1689,14 +1694,20 @@ int Engine::issue_block_drafter(int step, StepOut& so) {
     }
     /* --draft-coupling: stage draws only once a query batch will actually run. */
     if (mtp_couple_) {
-        RAD_TRY(stage_couple_draws(block_row_.data(), n));
+        if (const int sc = stage_couple_draws(block_row_.data(), n); sc < 0) {
+            (void)join_pending_draft();
+            return sc;
+        }
         for (int i = 0; i < n; ++i)
             block_row_[(size_t)i].coupled =
                 ((couple_draw_stage_[couple_stage_slot_][(size_t)i].mode & 0xFFu) == 1u);
     } else {
         for (int i = 0; i < n; ++i) block_row_[(size_t)i].coupled = false;
     }
-    RAD_TRY(advance_all(ADV_BLOCK, 0, false));
+    if (const int ab = advance_all(ADV_BLOCK, 0, false); ab < 0) {
+        (void)join_pending_draft();
+        return ab;
+    }
     RAD_TRY(block_pass(qb, "query", step, /*join=*/true));
     RAD_TRY(advance_all(ADV_BTAKE, steps, true, n));
     Rank& r0 = *ranks_[0];
