@@ -42,7 +42,7 @@ enum {
     /* The 32-wave FlashAttention prefill (r4d_attn_flash_h128.hip, KTQuant PR #617) matches
      * only the causal prefill band (q_len >= 64) at head_dim 128, gqa 16/8, where the
      * tiled prefill rows match too; it outranks them and stays below decode. */
-    R4D_PRIO_ATTN_FLASH = 62,
+    R4D_PRIO_ATTN_FLASH_H128 = 62,
     /* The windowed kernels (r4d_attn_paged_window.hip) serve every q_len, so where their geometry
      * meets another leg's (h256 at gqa 2) they match in both of that leg's bands and rank below
      * both: on R9700 at the 31B's shapes (window 1024, fp8 cache) the h256/gqa2 decode kernel takes
@@ -52,7 +52,7 @@ enum {
     R4D_PRIO_ATTN_WINDOW  = 50,
     /* The 32-wave FlashAttention prefill (r4d_attn_flash_g4.hip, KTQuant PR #613) matches only
      * causal q_len >= 65, so it outranks the window rows there and never touches decode/verify. */
-    R4D_PRIO_ATTN_FLASH   = 51,
+    R4D_PRIO_ATTN_FLASH_G4   = 51,
     /* A causal window of at most 93 keys at h64/gqa7 (r4d_attn_window_small_h64.hip) outranks the
      * windowed row there: at Ming-3.0-tts's vocoder (18 rows, a 65-key window) the windowed kernel
      * and its merge took ~31 us a layer. */

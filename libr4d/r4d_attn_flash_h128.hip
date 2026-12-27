@@ -451,7 +451,7 @@ __global__ __launch_bounds__(kFlashThreads) void flash_prefill_kernel(const R4DA
 template <int GQA, int KV8>
 static int flash_prefill_launch(const R4DArgs* a, hipStream_t s) {
     if (a->head_dim != r4d_flash_h128::kHD || a->block_size != 16) return -1;
-    if (a->kv_heads <= 0 || a->q_heads / a->kv_heads != GQA) return -2;
+    if (a->kv_heads <= 0 || a->q_heads != a->kv_heads * GQA) return -2;
     if (a->causal != 1) return -3;
     constexpr int BQ = r4d_flash_h128::kFlashR / GQA;
     if (a->q_len < 64) return -4;  /* below the flash band: the tiled prefill rows serve it */

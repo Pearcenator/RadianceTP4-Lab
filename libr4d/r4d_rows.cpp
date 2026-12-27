@@ -4287,7 +4287,7 @@ R4D_WIN_PAIR(512, 16)
   "32-wave RDNA 4 WMMA FlashAttention prefill, causal, q_len >= 65",                              \
   "head_dim " #HD ", " #G " queries per kv head, paged block 16, causal, q_len >= 65",           \
   "bf16 query, " KVDOC " kv cache, bf16 out, f32 partials",                                       \
-  RAD_DOMAIN_DEVICE, R4D_PRIO_ATTN_FLASH,                                                          \
+  RAD_DOMAIN_DEVICE, R4D_PRIO_ATTN_FLASH_G4,                                                       \
   ROW(C), NOTUNE,                                                                                  \
   nullptr, nullptr, r4d_rad_attn_flash_h##HD##_gqa##G##_##KVS,                                     \
   r4d_rad_attn_flash_h##HD##_scratch,                                                              \
@@ -5123,25 +5123,25 @@ ROW_DEV_NOTUNE("attn_flash_h128_gqa16_i8", "attn_paged", "attn",
     D_0,
     "head_dim 128, 16 queries per kv head, paged block 16, q_len >= 64, causal, window >= 0, 32-wave FlashAttention prefill",
     D_2,
-    R4D_PRIO_ATTN_FLASH, cAttnFlashH128G16I8, r4d_rad_attn_flash_h128_gqa16_i8, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, 0),
+    R4D_PRIO_ATTN_FLASH_H128, cAttnFlashH128G16I8, r4d_rad_attn_flash_h128_gqa16_i8, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, 0),
 
 ROW_DEV_NOTUNE("attn_flash_h128_gqa16_bf16kv", "attn_paged", "attn",
     D_0,
     "head_dim 128, 16 queries per kv head, paged block 16, q_len >= 64, causal, window >= 0, 32-wave FlashAttention prefill",
     "bf16 query, bf16 kv cache, bf16 out",
-    R4D_PRIO_ATTN_FLASH, cAttnFlashH128G16Bf16, r4d_rad_attn_flash_h128_gqa16_bf16, nullptr, nullptr, nullptr, r4d_shape_attn_paged, nullptr, nullptr, 0),
+    R4D_PRIO_ATTN_FLASH_H128, cAttnFlashH128G16Bf16, r4d_rad_attn_flash_h128_gqa16_bf16, nullptr, nullptr, nullptr, r4d_shape_attn_paged, nullptr, nullptr, 0),
 
 ROW_DEV_NOTUNE("attn_flash_h128_gqa8_i8", "attn_paged", "attn",
     D_0,
     "head_dim 128, 8 queries per kv head, paged block 16, q_len >= 64, causal, window >= 0, 32-wave FlashAttention prefill",
     D_2,
-    R4D_PRIO_ATTN_FLASH, cAttnFlashH128G8I8, r4d_rad_attn_flash_h128_gqa8_i8, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, 0),
+    R4D_PRIO_ATTN_FLASH_H128, cAttnFlashH128G8I8, r4d_rad_attn_flash_h128_gqa8_i8, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, 0),
 
 ROW_DEV_NOTUNE("attn_flash_h128_gqa8_bf16kv", "attn_paged", "attn",
     D_0,
     "head_dim 128, 8 queries per kv head, paged block 16, q_len >= 64, causal, window >= 0, 32-wave FlashAttention prefill",
     "bf16 query, bf16 kv cache, bf16 out",
-    R4D_PRIO_ATTN_FLASH, cAttnFlashH128G8Bf16, r4d_rad_attn_flash_h128_gqa8_bf16, nullptr, nullptr, nullptr, r4d_shape_attn_paged, nullptr, nullptr, 0),
+    R4D_PRIO_ATTN_FLASH_H128, cAttnFlashH128G8Bf16, r4d_rad_attn_flash_h128_gqa8_bf16, nullptr, nullptr, nullptr, r4d_shape_attn_paged, nullptr, nullptr, 0),
 
 ROW_DEV("attn_decode_h128_gqa16_i8", "attn_paged", "attn",
     D_16,
