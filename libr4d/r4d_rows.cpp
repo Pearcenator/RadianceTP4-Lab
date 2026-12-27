@@ -875,6 +875,21 @@ R4D_WIN_C(cAnchorH512G4Bf16, 512, 4, "bf16", 1) R4D_WIN_C(cAnchorH512G4I8, 512, 
 R4D_WIN_C(cAnchorH512G8Bf16, 512, 8, "bf16", 1) R4D_WIN_C(cAnchorH512G8I8, 512, 8, "i8", 1)
 R4D_WIN_C(cWinH512G16Bf16, 512, 16, "bf16", 0) R4D_WIN_C(cWinH512G16I8, 512, 16, "i8", 0)
 #undef R4D_WIN_C
+/* 32-wave FlashAttention prefill (r4d_attn_flash_g4.hip, KTQuant PR #613): causal q_len >= 65
+ * only, h256 windowed (window >= 1) and h512 full (window >= 0). The launch refuses the rest of
+ * the band (qmax <= 64, rows < n_seq * 32, or unaligned q/out) to the window rows. */
+#define R4D_FLASH_C(NAME, HD, G, KV, WMIN)                                                          \
+    static const RadConstraint NAME[] = {                                                          \
+        C_GE("q_len", 65), C_EQ("head_dim", HD), C_EQ("gqa", G), C_EQ("block_size", 16),          \
+        C_EQ("causal", 1), C_GE("window", WMIN), C_IN("q_dtype", "bf16"), C_IN("kv_dtype", KV),  \
+    };
+R4D_FLASH_C(cFlashH256G4Bf16, 256, 4, "bf16", 1) R4D_FLASH_C(cFlashH256G4I8, 256, 4, "i8", 1)
+R4D_FLASH_C(cFlashH256G8Bf16, 256, 8, "bf16", 1) R4D_FLASH_C(cFlashH256G8I8, 256, 8, "i8", 1)
+R4D_FLASH_C(cFlashH512G2Bf16, 512, 2, "bf16", 0) R4D_FLASH_C(cFlashH512G2I8, 512, 2, "i8", 0)
+R4D_FLASH_C(cFlashH512G4Bf16, 512, 4, "bf16", 0) R4D_FLASH_C(cFlashH512G4I8, 512, 4, "i8", 0)
+R4D_FLASH_C(cFlashH512G8Bf16, 512, 8, "bf16", 0) R4D_FLASH_C(cFlashH512G8I8, 512, 8, "i8", 0)
+R4D_FLASH_C(cFlashH512G16Bf16, 512, 16, "bf16", 0) R4D_FLASH_C(cFlashH512G16I8, 512, 16, "i8", 0)
+#undef R4D_FLASH_C
 #define R4D_REL_C(NAME, G, KV, ...)                                                                \
     static const RadConstraint NAME[] = {                                                          \
         C_EQ("head_dim", 128), C_EQ("gqa", G), C_EQ("block_size", 16), C_GE("causal", 0),          \
@@ -4245,6 +4260,25 @@ R4D_WIN_PAIR(256, 1) R4D_WIN_PAIR(256, 2) R4D_WIN_PAIR(256, 4) R4D_WIN_PAIR(256,
 R4D_WIN_PAIR(512, 1) R4D_WIN_PAIR(512, 2) R4D_WIN_PAIR(512, 4) R4D_WIN_PAIR(512, 8)
 R4D_WIN_PAIR(512, 16)
 #undef R4D_WIN_PAIR
+/* ...and the 32-wave FlashAttention prefill rows (r4d_attn_flash_g4.hip) above them: causal
+ * q_len >= 65, attn_paged only (dense q; the qrow rows keep the window kernel). */
+#define R4D_FLASH_ROW(HD, G, KVN, KVS, C, KVDOC)                                                    \
+{ "attn_flash_h" #HD "_gqa" #G "_" #KVN, "attn_paged", "attn",                                  \
+  "32-wave RDNA 4 WMMA FlashAttention prefill, causal, q_len >= 65",                              \
+  "head_dim " #HD ", " #G " queries per kv head, paged block 16, causal, q_len >= 65",           \
+  "bf16 query, " KVDOC " kv cache, bf16 out, f32 partials",                                       \
+  RAD_DOMAIN_DEVICE, R4D_PRIO_ATTN_FLASH,                                                          \
+  ROW(C), NOTUNE,                                                                                  \
+  nullptr, nullptr, r4d_rad_attn_flash_h##HD##_gqa##G##_##KVS,                                     \
+  r4d_rad_attn_flash_h##HD##_scratch,                                                              \
+  nullptr, nullptr, r4d_shape_attn_paged },
+#define R4D_FLASH_PAIR(HD, GQ)                                                                      \
+    R4D_FLASH_ROW(HD, GQ, bf16kv, bf16, cFlashH##HD##G##GQ##Bf16, "bf16")                          \
+    R4D_FLASH_ROW(HD, GQ, i8kv, i8, cFlashH##HD##G##GQ##I8, "int8 (an f16 scale of K and of V per token and head)")
+R4D_FLASH_PAIR(256, 4) R4D_FLASH_PAIR(256, 8)
+R4D_FLASH_PAIR(512, 2) R4D_FLASH_PAIR(512, 4) R4D_FLASH_PAIR(512, 8) R4D_FLASH_PAIR(512, 16)
+#undef R4D_FLASH_PAIR
+#undef R4D_FLASH_ROW
 #undef R4D_WIN_ROW
 /* attn_paged_sink: the windowed kernels with the sink folded in (LiLiCorr's drafter, h128 at gqa 16
  * to TP 2, gqa 8 at TP 4). */

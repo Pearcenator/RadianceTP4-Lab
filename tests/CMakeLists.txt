@@ -19,7 +19,7 @@
 # depending on core/build/'s builder. With the archive linked, a new ABI call missing from the fake
 # would pull in rad_builder.cpp.o and collide on every rad_decl_* symbol; without it the error is a
 # single undefined reference.
-set(RAD_TESTS_NO_CORE qwen3vl_arch_test minimaxh3_limits_test ltx2_vocoder_names_test wan_arch_test wan_vae_test wan_denoiser_test wan_conditioning_test arch_test bailing_hybrid_arch_test breeze_arch_test voxcpm2_arch_test fishomni_arch_test flint_arch_test glm5next_test deepseek41_test ernie55_test ernie55_ffn_test ernie55_attn_test ernie55_dspark_test hyv4flash_dfly21_test museglimmer_test nemotron35_test spark25_arch_test laguna_arch_test relicy2k_test nemotronh_test qwen25_vit_test zimage_arch_test mossimage_arch_test seedvr2_test flashvsr_arch_test kandinskyimagesr_arch_test moe_calib_rows_test mistrallarge5_moe_test mistrallarge5_sdsa_test mistrallarge5_test mistrallarge5_vision_test)
+set(RAD_TESTS_NO_CORE gemma4_flash_claim_test qwen3vl_arch_test minimaxh3_limits_test ltx2_vocoder_names_test wan_arch_test wan_vae_test wan_denoiser_test wan_conditioning_test arch_test bailing_hybrid_arch_test breeze_arch_test voxcpm2_arch_test fishomni_arch_test flint_arch_test glm5next_test deepseek41_test ernie55_test ernie55_ffn_test ernie55_attn_test ernie55_dspark_test hyv4flash_dfly21_test museglimmer_test nemotron35_test spark25_arch_test laguna_arch_test relicy2k_test nemotronh_test qwen25_vit_test zimage_arch_test mossimage_arch_test seedvr2_test flashvsr_arch_test kandinskyimagesr_arch_test moe_calib_rows_test mistrallarge5_moe_test mistrallarge5_sdsa_test mistrallarge5_test mistrallarge5_vision_test)
 
 # Pure header-only / standalone host tests grouped into rad_suite_standalone (zero rad_core link).
 set(RAD_SUITE_STANDALONE_TESTS
@@ -426,6 +426,9 @@ foreach(t ${RAD_TESTS})
     continue()
   elseif(n IN_LIST RAD_TESTS_NO_CORE)
     add_executable(${n} ${t} $<TARGET_OBJECTS:rad_test_util>)
+    if(n STREQUAL "gemma4_flash_claim_test")
+      target_link_libraries(${n} PRIVATE ${CMAKE_DL_LIBS})
+    endif()
     if(n STREQUAL "flashvsr_arch_test")
       # The parity case reads the release itself.
       target_sources(${n} PRIVATE ${CMAKE_SOURCE_DIR}/core/format/safetensors.cpp
@@ -654,6 +657,14 @@ foreach(t ${RAD_TESTS})
         SKIP_RETURN_CODE 77
         TIMEOUT ${RAD_TEST_TIMEOUT}
         ENVIRONMENT "${RAD_TEST_CARD_ENV}")
+    endif()
+  elseif(n STREQUAL "gemma4_flash_claim_test")
+    # KTQ #613 32-wave flash rows: host claim test over libr4d's kernel table (no card needed).
+    if(TARGET libr4d)
+      target_link_libraries(${n} PRIVATE ${CMAKE_DL_LIBS})
+      add_dependencies(${n} libr4d)
+      add_test(NAME ${n} COMMAND ${n} ${RAD_PLUGIN_OUT}/kernels/libr4d.so)
+      set_tests_properties(${n} PROPERTIES LABELS unit)
     endif()
   elseif(n STREQUAL "attn_rel_device_test")
     # attn_paged_rel's libr4d rows against libref on the card (tests/attn_rel_device_test.cpp).

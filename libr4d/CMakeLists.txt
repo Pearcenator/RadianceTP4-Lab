@@ -83,6 +83,9 @@ set(R4D_UNITS
   # decoder. One kernel per geometry covers every q_len and reads q at any row pitch
   # (attn_paged_qrow).
   "r4d_attn_paged_window|"
+  # 32-wave (1024-thread) RDNA 4 WMMA FlashAttention prefill for Gemma 4: h256/gqa4/8 windowed
+  # and h512/gqa2/4/8/16 full layers, q_len >= 65 causal only (KTQuant PR #613, @keptn42).
+  "r4d_attn_flash_g4|"
   # Two queries per KV head at head_dim 128 only (Qwen3-1.7B's 16 over 8, Qwen3-ASR's decoder):
   # the gqa8 body with the ratio set.
   "r4d_attn_paged_h128_gqa2|"
