@@ -88,12 +88,13 @@ constexpr int kShiftWindow = 6, kShiftFull = 7, kMaxSplits = 20;
 constexpr long kRowsWindow = 16, kRowsFull = 32, kRowsStableWindow = 48, kRowsStableFull = 48;
 /* Table entries a split reads through LDS: a selection split of 128 tokens at block size 1. */
 constexpr int kSpanPages = 160;
-/* Fuse merge_sink into the last-arriving split block for M <= 24 (at most 24 * 4 = 96
+/* Fuse merge_sink into the last-arriving split block for M <= 32 (at most 32 * 4 = 128
  * (row, head-group) counters <= kMaxMlaSinkCtr; the LAST_REDUCE counter index is
  * r * gridDim.y + blockIdx.y < rows * grid_y <= kMaxMlaSinkCtr, and the keyed block is
- * allocated at exactly kMaxMlaSinkCtr counters, so no OOB). */
-constexpr int kMaxMlaSinkRows = 24;
-constexpr int kMaxMlaSinkCtr  = 96;
+ * allocated at exactly kMaxMlaSinkCtr counters, so no OOB). The host gate below still
+ * requires rows * grid_y <= kMaxMlaSinkCtr, so rows 25..32 only fuse when grid_y <= 4. */
+constexpr int kMaxMlaSinkRows = 32;
+constexpr int kMaxMlaSinkCtr  = 128;
 
 struct SinkMeta {
     long qr, qh, rr, rh, kp, kt, bp, bc, lp, orr, oh, ss;
