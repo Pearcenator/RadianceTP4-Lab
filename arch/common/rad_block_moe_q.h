@@ -534,6 +534,12 @@ struct MoeQ {
     bool   hr_in = false;
     rad_op op_gu = 0, op_gu_gated = 0, op_gu_relu2_fp8 = 0, op_gu_swiglu_fp8 = 0, op_dn = 0,
            op_gather = 0;
+    /* Routed-aware down-expert prefetch (libr4d `prefetch` with routed=1, over the w_dn table
+     * and w.eoff): two declarations, 256 KiB for passes of <= 8 rows and 128 KiB above, issued
+     * in pass() behind gate_up and before the down GEMM. Declared only for a single cohort
+     * (the down table is then one run); 0 where undeclared. Kill-switch
+     * RADIANCE_ROUTED_PREFETCH=0 (host side, libr4d/r4d_prefetch.hip). */
+    rad_op op_pf_routed_hi = 0, op_pf_routed_lo = 0;
     /* Every cohort declared the ML5 fused IQR-V4 w1 op (default on; env RADIANCE_ML5_FUSED_W1=0
      * opts out): decode passes of <= 4 rows take it and skip gq_exp; all other passes keep
      * op[0] + gq_exp. */
@@ -2371,6 +2377,17 @@ inline int MoeQ::declare(RadBuilder* b, Names& nm, const Geom& geom, int l,
         co.op[1] = rw(b, h, {down_eff.cq(), down_eff.cs(), w.sorted, w.eoff}, {w.edn});
     }
     op_dn = cohorts.empty() ? 0 : cohorts[0].op[1];
+    /* Routed-aware down-expert prefetch: single cohort only, so the down weights are one
+     * RAD_WTAB run and eoff indexes them directly. No liveness writes (it reads only). */
+    if (cohorts.size() == 1 && !c.cyclic6 && !w_dn.empty() && w.eoff &&
+        rad_op_declared(b, "prefetch")) {
+        const RadParam pr_hi[] = { RAD_INT("bytes", 256 * 1024), RAD_INT("routed", 1) };
+        const RadParam pr_lo[] = { RAD_INT("bytes", 128 * 1024), RAD_INT("routed", 1) };
+        op_pf_routed_hi = rw(b, rad_decl_op(b, "prefetch", pr_hi, 2, w_dn.data(), (int)ne),
+                             {w.eoff}, {});
+        op_pf_routed_lo = rw(b, rad_decl_op(b, "prefetch", pr_lo, 2, w_dn.data(), (int)ne),
+                             {w.eoff}, {});
+    }
     /* ---- The protected experts' own GEMM pair. Their weights belong to the layer group, not to
      * expert slots: each container expert unit has a fixed size and these are four times larger, so
      * they are static and resident with the router. One run per projection, a table of
@@ -3237,6 +3254,15 @@ inline void MoeQ::pass(RadCtx* c_, int64_t T, int64_t r0, int64_t rows, bool own
         gq_exp.step(c_, w.egu, rows * k, 0, rows * k,
                     ep_compact ? brow_slice(w.eoff, n_reg, 1, 1) : RAD_NONE);
     if (shared && !(op_sh_gated && rows <= sh_gated_rows)) gq_sh.step(c_, w.sgu, T, r0, rows);
+    /* Routed-aware down-expert prefetch: gate_up has written the activations and the scatter
+     * has written eoff, so the down GEMM's routed experts are known; warm their leading bytes
+     * beside the quantisers / shared down that follow. Decode heights only (rows <= 64), a
+     * single cohort, and no CPU tail (whose post permutes sorted/eoff). Writes nothing, so
+     * bit-exact; RADIANCE_ROUTED_PREFETCH=0 disables it in the kernel entry. */
+    if ((op_pf_routed_hi || op_pf_routed_lo) && rows <= 64 && !ct_posted && !c.cyclic6 &&
+        cohorts.size() == 1)
+        RAD_ISSUE(c_, rows <= 8 ? op_pf_routed_hi : op_pf_routed_lo,
+                  RAD_WTAB(w_dn[0], ne), brows(w.eoff, ne + 1));
     /* The shared arm's down projection in front of the routed down GEMM on a step of
      * [sh_down_first_lo, sh_down_first_hi] rows. Behind it (below) the two still run together,
      * but the card launches the arm only once every block of the routed GEMM is on it; at a
