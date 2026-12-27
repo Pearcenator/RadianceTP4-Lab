@@ -46,6 +46,9 @@ enum {
      * 33..512, bf16 cache similar. The windowed rows keep that geometry's non-causal band past
      * q_len 32, and attn_paged_qrow, which no other kernel serves. */
     R4D_PRIO_ATTN_WINDOW  = 50,
+    /* The 32-wave FlashAttention prefill (r4d_attn_flash_g4.hip, KTQuant PR #613) matches only
+     * causal q_len >= 65, so it outranks the window rows there and never touches decode/verify. */
+    R4D_PRIO_ATTN_FLASH   = 51,
     /* A causal window of at most 93 keys at h64/gqa7 (r4d_attn_window_small_h64.hip) outranks the
      * windowed row there: at Ming-3.0-tts's vocoder (18 rows, a 65-key window) the windowed kernel
      * and its merge took ~31 us a layer. */
@@ -244,6 +247,21 @@ int     r4d_rad_attn_window_h512_gqa8_i8  (const RadArgs*, RadStream);
 int     r4d_rad_attn_window_tree_h512_gqa8_i8(const RadArgs*, RadStream);
 int     r4d_rad_attn_window_h512_gqa16_bf16(const RadArgs*, RadStream);
 int     r4d_rad_attn_window_h512_gqa16_i8 (const RadArgs*, RadStream);
+/* 32-wave FlashAttention prefill (r4d_attn_flash_g4.hip, KTQuant PR #613). */
+int     r4d_rad_attn_flash_h256_gqa4_bf16(const RadArgs*, RadStream);
+int     r4d_rad_attn_flash_h256_gqa4_i8 (const RadArgs*, RadStream);
+int     r4d_rad_attn_flash_h256_gqa8_bf16(const RadArgs*, RadStream);
+int     r4d_rad_attn_flash_h256_gqa8_i8 (const RadArgs*, RadStream);
+int     r4d_rad_attn_flash_h512_gqa2_bf16(const RadArgs*, RadStream);
+int     r4d_rad_attn_flash_h512_gqa2_i8 (const RadArgs*, RadStream);
+int     r4d_rad_attn_flash_h512_gqa4_bf16(const RadArgs*, RadStream);
+int     r4d_rad_attn_flash_h512_gqa4_i8 (const RadArgs*, RadStream);
+int     r4d_rad_attn_flash_h512_gqa8_bf16(const RadArgs*, RadStream);
+int     r4d_rad_attn_flash_h512_gqa8_i8 (const RadArgs*, RadStream);
+int     r4d_rad_attn_flash_h512_gqa16_bf16(const RadArgs*, RadStream);
+int     r4d_rad_attn_flash_h512_gqa16_i8 (const RadArgs*, RadStream);
+int64_t r4d_rad_attn_flash_h256_scratch(const RadArgs*);
+int64_t r4d_rad_attn_flash_h512_scratch(const RadArgs*);
 int64_t r4d_rad_attn_window_h64_scratch(const RadArgs*);
 int64_t r4d_rad_attn_window_h128_scratch(const RadArgs*);
 int64_t r4d_rad_attn_window_h256_scratch(const RadArgs*);
