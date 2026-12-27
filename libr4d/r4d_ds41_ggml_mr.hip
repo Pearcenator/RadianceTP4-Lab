@@ -328,18 +328,18 @@ __global__ __launch_bounds__(kMrThreads) void gg_mr_kernel(GgMrArgs A) {
 
 /* ------------------------------------------------------------------ forms
  * (H, R, MT): H weight rows a wave side by side, R a lane, MT activation rows a block. MT is the accumulator
- * count's third factor (R x MT x H floats a lane, <= 96) and one stage of MT rows must fit kMrLdsMax. */
+ * count's third factor (R x MT x H floats a lane, <= 96) and one stage of MT rows must fit kMrLdsMax.
+ * H = 8 (LPR = 4): short-K rows only (K <= 1280: UK <= 40, NS <= 10). A stage is 4 units, so every lane is
+ * busy where H = 4's 8-unit stage leaves the last stage of a 24 / 40-unit row half idle; the in-lane
+ * butterfly is xor 16 / 8 / 4 then DPP xor 2 / 1, the same operand order as H = 1..4. MT stops at 8:
+ * acc is R x MT x H = 8 x MT floats a lane (64 at MT 8, + 32 of w[] and PD = 2 raw words), and one stage
+ * is MT x 128 floats = 512 B a row, so LDS is never the bound. No scalar loads: chain_scalar_audit safe. */
 #define MR_FORMS(X)                                                                                        \
     X(1, 1, 1) X(1, 1, 2) X(1, 1, 3) X(1, 1, 4) X(1, 1, 6) X(1, 1, 8) X(1, 1, 12)                           \
     X(2, 1, 1) X(2, 1, 2) X(2, 1, 3) X(2, 1, 4) X(2, 1, 6) X(2, 1, 8) X(2, 1, 12) X(2, 1, 16) X(2, 1, 24)   \
     X(2, 2, 1) X(2, 2, 2) X(2, 2, 3) X(2, 2, 4) X(2, 2, 6) X(2, 2, 8) X(2, 2, 12) X(2, 2, 16) X(2, 2, 24)   \
     X(4, 1, 1) X(4, 1, 2) X(4, 1, 3) X(4, 1, 4) X(4, 1, 6) X(4, 1, 8) X(4, 1, 12) X(4, 1, 16) X(4, 1, 24)   \
     X(4, 2, 1) X(4, 2, 2) X(4, 2, 3) X(4, 2, 4) X(4, 2, 6) X(4, 2, 8) X(4, 2, 12)                           \
-    /* H = 8 (LPR = 4): short-K rows only (K <= 1280: UK <= 40, NS <= 10). A stage is 4 units, so every lane is
-     * busy where H = 4's 8-unit stage leaves the last stage of a 24 / 40-unit row half idle; the in-lane
-     * butterfly is xor 16 / 8 / 4 then DPP xor 4 / 2 / 1, the same operand order as H = 1..4. MT stops at 8:
-     * acc is R x MT x H = 8 x MT floats a lane (64 at MT 8, + 32 of w[] and PD = 2 raw words), and one stage
-     * is MT x 128 floats = 512 B a row, so LDS is never the bound. No scalar loads: chain_scalar_audit safe. */
     X(8, 1, 1) X(8, 1, 2) X(8, 1, 3) X(8, 1, 4) X(8, 1, 6) X(8, 1, 8)
 
 /* The MT values a (H, R) pair has, ascending; their count. */
