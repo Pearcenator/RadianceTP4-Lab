@@ -332,6 +332,13 @@ int PrefillStager::before_op(rad_op h, RadStream s, bool* resync) {
         if (sl < 0 || sl == last_li_) return RAD_OK;
         li = sl;
     }
+    /* Same layer as the previous op, and staging already ran past it: its gate event, ring
+     * wait and retire scan all ran at the layer's first op, its places are unchanged (stage_ahead
+     * only stages layers >= next_ > li, and the retire scan only retires p.li < li), and no new
+     * pace gate can be ready -- a pace gate is recorded only on arrival at a new layer. Skip the
+     * redundant record/wait/scan/stage_ahead. begin_pass resets last_li_ to -1, so the pass's
+     * first op never matches; the li < 0 span fallback above already returns on sl == last_li_. */
+    if (li == last_li_ && next_ > li) return RAD_OK;
     /* A layer started again after a later one (a looped trunk runs a range of layers twice): the
      * layers retired in between are published at their pool slots, but an op table takes that
      * only at a resync, and without one the second run would read ring places a later copy may
