@@ -24,6 +24,23 @@
 
 int r4d_ihc_junction_args(const RadArgs* a, r4d_ihc::R4dIhcJunction* o);
 
+/* Single-window chain cap for this file's four-rank entries (Wave 15): 128 rows by default,
+ * RADIANCE_AR_CHAIN_MAX_ROWS in 1..256 to tune (set 64 to revert). Chaining is only ever
+ * taken on a single window (rows_w == M, or the M <= 32 fast path), so one launch owns the
+ * whole message: ar_chain's numel cap (32 * 8192) and the window/slot bounds that sized
+ * rows_w still bound the scratch, and the chain counter is advanced once, not once a window.
+ * The kernel code is unchanged, so tests/chain_scalar_audit.py (assembly-level) is unaffected
+ * by the row count. */
+static long ar_chain_max_rows(void) {
+    static const long cap = [] {
+        const char* e = std::getenv("RADIANCE_AR_CHAIN_MAX_ROWS");
+        if (!e || !*e) return 128L;
+        const long v = std::atol(e);
+        return v < 1 ? 1L : (v > 256 ? 256L : v);
+    }();
+    return cap;
+}
+
 extern "C" int r4d_rad_ar_rmsnorm_ihc_junction_4rank(const RadArgs* a, RadStream s) {
     const ArInst* in = (const ArInst*)(a ? a->instance : nullptr);
     if (!in) return RAD_E_STATE;
@@ -302,7 +319,7 @@ extern "C" int r4d_rad_ar_wres_write_4rank(const RadArgs* a, RadStream s) {
     }
     R4dArCfg cfgv;
     r4d_cfg_ar(a, &cfgv);
-    const long chain = (rows_w == M && M <= 64) ? ar_chain(a, M * n) : 0L;
+    const long chain = (rows_w == M && M <= ar_chain_max_rows()) ? ar_chain(a, M * n) : 0L;
     int nb = cfgv.nblocks > 0 ? cfgv.nblocks : 32;
     if (nb > in->max_blocks) nb = in->max_blocks;
     if (nb < 1) nb = 1;
@@ -918,7 +935,7 @@ extern "C" int r4d_rad_ar_wres_write_read_had_quant_i8g_4rank(const RadArgs* a, 
     }
 
     const long words16 = (long)(M * n * 2 / 16);
-    const int chain = (r4d_geti_or(a, "chain", 0) != 0 && M <= 64) ? 1 : 0;
+    const int chain = (r4d_geti_or(a, "chain", 0) != 0 && M <= ar_chain_max_rows()) ? 1 : 0;
     const int overlap = r4d_geti_or(a, "overlap", 0) != 0 ? 1 : 0;
     const long gate = link_gate(a), early = in->host ? 0L : gate;
 
