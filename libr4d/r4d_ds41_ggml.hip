@@ -18,11 +18,11 @@
  *         row's 32-value units (lane = unit mod 32), each unit decoded into registers and dotted
  *         with every activation row, the activation chunk staged once a block in LDS as f32. A
  *         wave butterfly closes each sum. Up to 8 activation rows a pass, 16 in two.
- *   WMMA  (above the decode bands; every block type but iq4_nl): gg_wm_kernel, RDNA4's
+ *   WMMA  (above the decode bands; every block type but the float form): gg_wm_kernel, RDNA4's
  *         v_wmma_f32_16x16x16_bf16 on bf16-exact unscaled grid values with each scale group's f32
  *         scale applied once to the group's f32 partial (see its section): libref's weight values,
  *         another summation order.
- *   tiled (the rest: the float form, IQ4_NL, K not a multiple of 128): 128 x 128 output tiles, the
+ *   tiled (the rest: the float form, K not a multiple of 256): 128 x 128 output tiles, the
  *         weight tile dequantised into LDS once a 32-value slab and reused by 128 activation rows,
  *         the next slab's raw blocks prefetched into registers; f32 multiply-add on 8 x 8 register
  *         tiles.
@@ -3133,6 +3133,55 @@ template <> struct Wq<GG_Q5_K> : WqBase {
     __device__ static __forceinline__ void table(uint8_t*) {}
 };
 
+/* IQ4_NL. Slab s is blocks 4s .. 4s + 3 (18 bytes each: d, then qs[16]); K step J is block J >> 1,
+ * half (J & 1) of its 32 values: position p = 16 (J & 1) + 8h + t reads qs byte p >> 1, low
+ * nibble for even p and high for odd -- the same interleaving Gg<GG_IQ4_NL>::dec reads, whose
+ * groups G = 0, 1 take the low nibbles of qs[0..7] and qs[8..15] and G = 2, 3 the high. The
+ * scale is the block's d, per two K steps. Table: the 16 kvalues as bf16 (all exact integers);
+ * pre() gathers the step's eight into packed bf16-pair dwords. */
+template <> struct Wq<GG_IQ4_NL> : WqBase {
+    static constexpr int RAW = 20, SPG = 2, TB = 64, PF = 0;
+    __device__ static __forceinline__ int xoff(int J, int h) { return 16 * J + 8 * h; }
+    __device__ static __forceinline__ void load(const uint8_t* row, int s, int, uint32_t* r) {
+        for (int i = 0; i < 4; ++i) {
+            const uint8_t* b = row + (long long)(4 * s + i) * 18;
+            r[5 * i] = gg_u16(b);
+            for (int k = 0; k < 4; ++k) r[5 * i + 1 + k] = gg_d32a2(b + 2 + 4 * k);
+        }
+    }
+    __device__ static __forceinline__ float scale(const uint32_t* r, int q, int) {
+        return gg_wm_fin(gg_h2f(r[5 * q]));
+    }
+    struct Pf { r4d_u32x4 v; };
+    template <int J>
+    __device__ static __forceinline__ void pre(const uint32_t* r, int h, const uint8_t* tab, Pf& f) {
+        constexpr int SUB = J & 1;
+        const uint16_t* kv = (const uint16_t*)(const void*)tab;
+        r4d_u32x4 v;
+#pragma unroll
+        for (int w = 0; w < 2; ++w) {
+            uint32_t p[2] = { 0u, 0u };
+#pragma unroll
+            for (int t = 0; t < 4; ++t) {
+                const int tt = 4 * w + t;
+                const uint32_t by = gg_byte(r[1 + 2 * SUB + h], tt / 2);
+                const uint32_t nib = (tt & 1) ? (by >> 4) : (by & 0xFu);
+                p[t / 2] |= (uint32_t)kv[nib] << (16 * (t & 1));
+            }
+            v[2 * w] = p[0];
+            v[2 * w + 1] = p[1];
+        }
+        f.v = v;
+    }
+    template <int J>
+    __device__ static __forceinline__ r4d_u32x4 bfrag(const uint32_t*, int, const Pf& f, int) { return f.v; }
+    __device__ static __forceinline__ void table(uint8_t* lds) {
+        const int tid = (int)threadIdx.x;
+        if (tid < 16)
+            ((uint16_t*)(void*)lds)[tid] = (uint16_t)(__float_as_uint(kGgIq4nlValues[tid]) >> 16);
+    }
+};
+
 template <int T, int MT, bool MOE, typename OT>
 __global__ __launch_bounds__(256) void gg_wm_kernel(GgTiledArgs A) {
     using W = Wq<T>;
@@ -3759,6 +3808,9 @@ constexpr unsigned gg_wm_lds(int bm) {
  * never changes the bits. */
 int gg_wm_mt(int ty, bool moe, long long M, long long L, long long N, long long K) {
     if (ty == GG_IQ1_S) return 4;
+    /* Q6_K / Q5_K at K >= 1536: four 16-row tiles share each B fragment and the staged slab;
+     * with the long K loop the fourth tile's extra block a WGP pays, as for IQ2_XXS. */
+    if ((ty == GG_Q6_K || ty == GG_Q5_K) && K >= 1536) return 4;
     if (ty != GG_IQ2_XXS || K < 1536) return 3;
     if (moe) return M >= 48 * L ? 4 : 3;
     const long long cols = (N + kWmBN - 1) / kWmBN, wgp = gg_cu_count();
@@ -3782,6 +3834,7 @@ int gg_launch_wm(RadStream s, int ty, int mt, bool moe, bool f32out, const GgTil
     case GG_Q8_0: return gg_launch_wm_t<GG_Q8_0>(moe, f32out, s, A, grid);
     case GG_Q6_K: return gg_launch_wm_t<GG_Q6_K>(moe, f32out, s, A, grid);
     case GG_Q5_K: return gg_launch_wm_t<GG_Q5_K>(moe, f32out, s, A, grid);
+    case GG_IQ4_NL: return gg_launch_wm_t<GG_IQ4_NL>(moe, f32out, s, A, grid);
     case GG_IQ3_XXS: return gg_launch_wm_t<GG_IQ3_XXS>(moe, f32out, s, A, grid);
     default: return R4D_NO(RAD_E_DTYPE);
     }
@@ -3910,8 +3963,8 @@ int gg_gemm(const RadArgs* a, RadStream s, const char* nN, const char* nK, bool 
     A.y = y->data; A.y_ld = y_ld;
     A.M = (int)M; A.N = (int)N; A.K = (int)K;
     A.x_al = x_al; A.tab_bytes = (int)tb;
-    /* The WMMA kernel (factored scales) for every block type but iq4_nl and the float form. */
-    if (x_al && ty != GG_F32 && ty != GG_IQ4_NL && K % (2 * kWmS) == 0 && (N + kWmBN - 1) / kWmBN <= 65535) {
+    /* The WMMA kernel (factored scales) for every block type but the float form. */
+    if (x_al && ty != GG_F32 && K % (2 * kWmS) == 0 && (N + kWmBN - 1) / kWmBN <= 65535) {
         const int mt = gg_wm_mt(ty, false, M, 0, N, K), bmw = 16 * mt;
         const long long gx = (M + bmw - 1) / bmw, gyw = (N + kWmBN - 1) / kWmBN;
         return gg_launch_wm(s, ty, mt, false, logits, A, dim3((unsigned)gx, (unsigned)gyw));
@@ -3971,9 +4024,12 @@ int gg_moe(const RadArgs* a, RadStream s, bool gemv) {
     const long long tb = gg_r16(gg_tab_bytes(ty));
     const long long tokens = a_sorted ? (T + top_k - 1) / top_k : AR;
     const long long L = ne < T ? ne : T;       /* experts that can have rows */
-    /* Chain routed GGML experts only at low decode heights (<= 4 tokens): at higher concurrency
-     * their launched-ahead blocks hold compute units needed by wider kernels in front of them. */
-    const bool chain = r4d_geti_or(a, "chain", 0) != 0 && tokens <= 4 && r4d_chain_rows_ok(tokens);
+    /* Chain routed GGML experts only at low decode heights (<= 16 tokens): at higher concurrency
+     * their launched-ahead blocks hold compute units needed by wider kernels in front of them.
+     * Every kernel reachable at tokens <= 16 here is a CH-templated form (gg_md / gg_mdd /
+     * gg_gemv, plus r4d_ggml_wmma_moe) with r4d_chain_wait() / r4d_chain_done(); gg_wm_kernel
+     * takes no chain flag and is only reached past the decode bands. */
+    const bool chain = r4d_geti_or(a, "chain", 0) != 0 && tokens <= 16 && r4d_chain_rows_ok(tokens);
     /* The decode kernel (gg_md_kernel) when the routing fits its lists and a row fits LDS (64 KiB). */
     /* The I-quants' dot path: bf16 rows, each with its unit sums for IQ1_S. */
     /* Every pass whose sorted rows fit the decode kernels' lists takes them, whichever row (gemv or
@@ -4130,7 +4186,8 @@ int gg_moe(const RadArgs* a, RadStream s, bool gemv) {
     A.x_al = gg_al16(A_->data, x_ld) ? 1 : 0;
     A.tab_bytes = (int)tb;
     /* The WMMA kernel for the I-quants (DeepSeek-V4.1's experts among them): 16 MT-row tiles. */
-    if (A.x_al && (ty == GG_IQ1_S || ty == GG_IQ2_XXS || ty == GG_IQ3_XXS) && K % (2 * kWmS) == 0) {
+    if (A.x_al && (ty == GG_IQ1_S || ty == GG_IQ2_XXS || ty == GG_IQ3_XXS || ty == GG_IQ4_NL) &&
+        K % (2 * kWmS) == 0) {
         const int mt = gg_wm_mt(ty, true, T, L, N, K), bmw = 16 * mt;
         const long long gx = (T + bmw - 1) / bmw + L, gy = (N + kWmBN - 1) / kWmBN;
         if (gy > 65535 || gx > 0x7fffffffLL) return R4D_NO(RAD_E_SHAPE);
