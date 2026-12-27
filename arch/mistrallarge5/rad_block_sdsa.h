@@ -208,7 +208,7 @@ struct Sdsa {
         const int64_t heads_all = g.n_head_all > 0 ? g.n_head_all : kHeads;
         return g.world == 4 && g.rank >= 0 && g.rank < 4 && g.wire_exact &&
                g.kv_resident <= 0 && g.n_embd == kEmbd && heads_all == kHeads &&
-               g.max_ctx == 262144 && fp8_kv_default(g);
+               g.max_ctx == 262144 && g.max_tok >= kPrefillRows && fp8_kv_default(g);
     }
     static int64_t plane_rows(const Geom& g) {
         const int64_t c = ((g.max_ctx + kKvBlock - 1) / kKvBlock) * kKvBlock;
@@ -370,6 +370,10 @@ struct Sdsa {
         w = wire;
         layer = l;
         cfg = config;
+        /* The wire's distributed flag comes from the trunk's KV dtype; a BF16 sibling
+         * (e.g. Nano's MTP under mtp_kv_bf16) must not enter distributed even when
+         * the trunk's FP8 wire did. */
+        if (!cfg.fp8_kv) w.distributed = false;
         idx_heads = cfg.idx_heads;
         const int64_t heads_all = g.n_head_all > 0 ? g.n_head_all : kHeads;
         const int64_t hdim = g.head_dim > 0 ? g.head_dim : kHeadDim;

@@ -418,9 +418,10 @@ struct Engram {
                                         RAD_INT("map_size", s.engram_map),
                                         RAD_INT("image", s.image_token),
                                         RAD_INT("video", s.video_token), RAD_INT("advance", adv) };
-                /* Only hist_layer's ids are issued (every other layer reads its window),
-                 * so only its cut leaves the gathers in front (DS41). */
-                if (engram_async_on() && l == hist_layer) ps.push_back(RAD_STR("tape_flush", "1"));
+                /* Legacy layers each issue their own engram_ids into the shared w.ids, so
+                 * only the last layer's (hist_advance) cut has every layer's ids behind
+                 * it; the play launches all async gathers at the last kTapeFlush. */
+                if (engram_async_on() && hist_advance) ps.push_back(RAD_STR("tape_flush", "1"));
                 const rad_weight ws[] = { map, mult, vsz, off };
                 rad_op& op = dec ? op_ids_dec : op_ids;
                 /* The prefill form also writes the following prompt's ids (`ahead`). */
