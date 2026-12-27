@@ -2395,10 +2395,15 @@ inline int MoeQ::declare(RadBuilder* b, Names& nm, const Geom& geom, int l,
          * routed kernel (r4dchain_prefetch_routed: full r4d_chain_wait() + r4d_chain_done(),
          * 16B alignment guard); the entry clamps `bytes` by n * (bits > 0 ? bits : 1) / 8 for
          * the scale table's own shape/dtype, so 64 KiB never reads past one expert's scales.
+         * Only for sgk >= 32 (single-plane scales: MXFP4 E8M0, GGML BF16, i8a8h, fp8a8),
+         * where the stored byte size equals the logical tensor size the clamp uses. The
+         * sgk=1 two-plane forms (kMoeFmts 5,6,7,11,12) store their first plane at [rows, K/64]
+         * -- 64x smaller than the logical n_embd*ew product -- so the clamp would over-read
+         * past the expert's buffer; their scales are ~2 KiB, so skipping them is 100% safe.
          * No RAD_INT("chain") here: libr4d lists "prefetch" in rad_kernel_chain
          * (libr4d/r4d_rows.cpp), so core/plugin/select.cpp injects chain=1 whenever
          * rad_dev_chain_enabled(); declaring it would chain even when chaining is off. */
-        if (!w_dns.empty()) {
+        if (!w_dns.empty() && cohorts[0].s[1].ef.sgk >= 32) {
             const RadParam pr_sc[] = { RAD_INT("bytes", 64 * 1024), RAD_INT("routed", 1) };
             op_pf_routed_sc = rw(b, rad_decl_op(b, "prefetch", pr_sc, 2, w_dns.data(), (int)ne),
                                  {w.eoff}, {});
