@@ -48,6 +48,12 @@ inline bool ix_row_shard_enabled() {
     return !e || std::strcmp(e, "0") != 0;
 }
 inline int64_t ix_shard_run_rows(int64_t rows) { return 4 * ((rows + 15) / 16); }
+/* True when `rank` owns at least one row of a TP4 row shard of `rows` rows (rn > 0); ranks
+ * whose shard starts at or past `rows` (possible for small chunks, e.g. M=17, Rp=8: rank 3
+ * starts at 24) must take the full-M path, never the shard with rn <= 0. */
+inline bool ix_rank_has_shard_rows(int64_t rank, int64_t rows) {
+    return rank * ix_shard_run_rows(rows) < rows;
+}
 
 /* The planes every sparse layer's indexer shares. */
 struct IndexWire {
@@ -553,7 +559,11 @@ struct Indexer {
         const bool row_shard = op_gather_sel && op_gather_nsel && op_gather_len &&
                                !taps_on() && !rows.ids && S == 1 && M >= kIxRowShardMin &&
                                p.live > G - 1 && (!sel_out || (op_copy_sel && op_copy_nsel)) &&
-                               (!s.mrope || !queries->rope_pos || (w.rpos_part && op_rpos_copy));
+                               (!s.mrope || !queries->rope_pos || (w.rpos_part && op_rpos_copy)) &&
+                               /* Ranks whose shard starts at or past M have rn <= 0; they take
+                                * the full-M path below instead of passing rn <= 0 to
+                                * query_nope/query_rope/head or the Rp-row gathers. */
+                               ix_rank_has_shard_rows((int64_t)s.rank, M);
         if (row_shard) {
             const int64_t Hi = s.ix_heads;
             const int64_t Rp = ix_shard_run_rows(M);

@@ -2195,10 +2195,15 @@ TEST(compact_traversal_requires_fully_bound_rows_and_a_small_positive_topk) {
     }
     CHECK(!Sampler::compact_traversal(p, 2, 2, 0));
     CHECK(!Sampler::compact_traversal(p, 3, 1, 2));
-    for (int k : {0, 1, 33, 1024}) {
+    for (int k : {0, 33, 1024}) {
         p[23].top_k = k;
         CHECK(!Sampler::compact_traversal(p, 24, 16, 8));
     }
+    p[23].top_k = 1;
+    CHECK(Sampler::compact_traversal(p, 24, 16, 8));
+    p[23].temp = 0;
+    CHECK(Sampler::compact_traversal(p, 24, 16, 8));
+    p[23].temp = 0.7f;
     p[23].top_k = 2;
     CHECK(Sampler::compact_traversal(p, 24, 16, 8));
     p[23].temp = 0;

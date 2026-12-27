@@ -293,6 +293,10 @@ __device__ __forceinline__ void mla_sink_rows_body(
             dst[D] = -INFINITY;
             dst[D + 1] = 0;
         }
+        /* Bare return only when !LAST_REDUCE (the last-reduce form falls through to the
+         * LAST_REDUCE block below). Either way this is a __device__ body: the mla_sink_rows
+         * wrapper calls r4d_chain_done() after the body returns, so a chained block always
+         * counts exactly once -- the early return cannot skip it. */
         if constexpr (!LAST_REDUCE) return;
     }
     if (!empty_slot) {

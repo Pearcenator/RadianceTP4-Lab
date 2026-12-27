@@ -1257,4 +1257,19 @@ TEST(hyv4flash_junction_ar_rows_cap128) {
     }
 }
 
+/* TP4 indexer row-shard: a rank whose shard starts at or past M has rn <= 0 and must not
+ * take the shard path (query_nope/query_rope/head reject rn <= 0). Rp = 4*ceil(M/16) is a
+ * per-rank run (~M/4), so at the M>=128 gate every rank has rows; the guard matters for
+ * small chunks (M=17 -> Rp=8: rank 3 starts at 24 >= 17, rn would be -7). */
+TEST(hyv4flash_indexer_shard_rank_has_rows) {
+    CHECK(hyv4flash::ix_rank_has_shard_rows(0, 128));
+    CHECK(hyv4flash::ix_rank_has_shard_rows(1, 128));
+    CHECK(hyv4flash::ix_rank_has_shard_rows(3, 128));
+    CHECK(hyv4flash::ix_rank_has_shard_rows(0, 512));
+    CHECK(hyv4flash::ix_rank_has_shard_rows(1, 513));   /* Rp=132, rank 1 owns rows 132..513 */
+    CHECK(hyv4flash::ix_rank_has_shard_rows(3, 1537));  /* Rp=388, rank 3 starts at 1164 */
+    CHECK(hyv4flash::ix_rank_has_shard_rows(2, 17));
+    CHECK(!hyv4flash::ix_rank_has_shard_rows(3, 17));
+}
+
 RAD_TEST_MAIN()

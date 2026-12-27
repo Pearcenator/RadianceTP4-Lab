@@ -725,7 +725,7 @@ extern "C" int r4d_rad_engram_ids(const RadArgs* a, RadStream s) {
     p.ip = (uint64_t)ids->stride[0];
     if (A > 0 && M + A > INT32_MAX / 64) return R4D_NO(RAD_E_SHAPE);
     const uint32_t blocks = (uint32_t)(((M + A) * heads + 255) / 256);
-    const bool ch = r4d_geti_or(a, "chain", 0) != 0 && M <= 64;   /* decode heights */
+    const bool ch = r4d_geti_or(a, "chain", 0) != 0 && r4d_chain_rows_ok(M) /* was hardcoded 64: honors RADIANCE_DS41_CHAIN_MAX_ROWS */;   /* decode heights */
 #define R4D_EGI_K(I_, C_) R4D_EMIT(s, (engram_ids_kernel<I_, C_>), dim3(blocks), dim3(256), 0, p, \
                                    ids->data, (int32_t*)mask->data)
     int rc = ch ? (ids->dtype == RAD_I64 ? R4D_EGI_K(true, r4dchain) : R4D_EGI_K(false, r4dchain))
@@ -821,7 +821,7 @@ extern "C" int r4d_rad_engram_ids_multi(const RadArgs* a, RadStream s) {
     p.ap = A > 0 ? (uint64_t)ahead->stride[0] : 0;
     const uint32_t blocks = (uint32_t)(((M + A) * heads + 255) / 256);
     const dim3 grid(blocks, (uint32_t)n_layers);
-    const bool ch = r4d_geti_or(a, "chain", 0) != 0 && M <= 64;
+    const bool ch = r4d_geti_or(a, "chain", 0) != 0 && r4d_chain_rows_ok(M) /* was hardcoded 64: honors RADIANCE_DS41_CHAIN_MAX_ROWS */;
 #define R4D_EGIM_K(I_, C_)                                                                       \
     R4D_EMIT(s, (engram_ids_multi_kernel<I_, C_>), grid, dim3(256), 0, p, ids->data,             \
              (int32_t*)mask->data)
@@ -863,7 +863,7 @@ extern "C" int r4d_rad_engram_norm(const RadArgs* a, RadStream s) {
         r4d_numel(gain) != hn || !r4d_u32_ok(M) || !r4d_u32_ok(H) || !r4d_u32_ok(n))
         return R4D_NO(RAD_E_SHAPE);
     if (!r4d_contig(gain)) return R4D_NO(RAD_E_STRIDE);
-    const bool ch = r4d_geti_or(a, "chain", 0) != 0 && M <= 64;
+    const bool ch = r4d_geti_or(a, "chain", 0) != 0 && r4d_chain_rows_ok(M) /* was hardcoded 64: honors RADIANCE_DS41_CHAIN_MAX_ROWS */;
 #define R4D_EGN_K(W_, C_)                                                                        \
     R4D_EMIT(s, (engram_norm_kernel<W_, C_>), dim3((uint32_t)(1 + (mh - 1) / 8)), dim3(256), 0,  \
              (const uint16_t*)e->data, (const W_*)gain->data, (uint16_t*)y->data, (uint32_t)M,   \
@@ -905,7 +905,7 @@ extern "C" int r4d_rad_engram_gate(const RadArgs* a, RadStream s) {
     const uint32_t vec = (uint32_t)((n % 8) == 0 && (hp % 8) == 0 && (vp % 8) == 0 &&
                                     r4d_aligned(h->data, 16) && r4d_aligned(val->data, 16) &&
                                     r4d_aligned(wv->data, 16) && r4d_aligned(wb->data, 16));
-    const bool ch = r4d_geti_or(a, "chain", 0) != 0 && M <= 64;
+    const bool ch = r4d_geti_or(a, "chain", 0) != 0 && r4d_chain_rows_ok(M) /* was hardcoded 64: honors RADIANCE_DS41_CHAIN_MAX_ROWS */;
 #define R4D_EGT_K(HC_, WT_, C_)                                                                  \
     R4D_EMIT(s, (engram_gate_kernel<HC_, WT_, C_>), dim3((uint32_t)M), dim3(kEgThreads), 0,      \
                     (const uint16_t*)key->data, (const uint16_t*)val->data,                      \
@@ -1050,7 +1050,7 @@ extern "C" int r4d_rad_engram_gate_ihc_attn(const RadArgs* a, RadStream s) {
 
     const uint32_t vec_w = (uint32_t)(r4d_aligned(wv->data, 16) && r4d_aligned(wb->data, 16));
     const float inv_sqrt_n = (float)std::pow((double)n, -0.5);
-    const bool ch = r4d_geti_or(a, "chain", 0) != 0 && M <= 64;
+    const bool ch = r4d_geti_or(a, "chain", 0) != 0 && r4d_chain_rows_ok(M) /* was hardcoded 64: honors RADIANCE_DS41_CHAIN_MAX_ROWS */;
     const uint32_t grid = r4d_cliff_rows((uint32_t)M, 1, r4d_ihc::kWaves);
     const uint32_t lds = (uint32_t)n * 2u;
 

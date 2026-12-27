@@ -1815,16 +1815,16 @@ static void step(RadCtx* c, const RadBatch* batch) {
          * existing SDMA DMA queue (no second AQL queue, no ABI change) during the 80-250 us
          * mixer window; MoeQ::pass's rad_expert_prefetch_step then patches this layer's weight
          * tables before its GEMMs, and only where the copies have landed. No-ops where xp_ is
-         * off (no expert_tiered placement), the descriptor is absent, T > 16, or the core's own
-         * gates refuse the width (xp_predict_run: n_embd <= 4096) -- Flash 422B (5632, logit-
-         * space bias) needs the core xp hooks flagged on the swarm board to fire. Disable with
-         * RADIANCE_ML5_ROUTER_PREFETCH=0. */
+         * off (no expert_tiered placement), the descriptor is absent, T > kXpMaxRows, or the
+         * core's own gates refuse the width (xp_predict_run: n_embd <= 8192, sigmoid <=
+         * kXpSigLogit -- Flash 422B at 7168 with sigmoid_logit fires through xp_sig_logit /
+         * sig=2 in rad_block_moe_q.h). Disable with RADIANCE_ML5_ROUTER_PREFETCH=0. */
         static const bool router_prefetch_on = [] {
             const char* e = std::getenv("RADIANCE_ML5_ROUTER_PREFETCH");
             return !e || !*e || std::strcmp(e, "0") != 0;
         }();
         if (router_prefetch_on && batch->phase == RAD_PHASE_DECODE && l.bl.ffn == 'E' &&
-            T > 0 && T <= 16 && m.route.x && l.moe.moe.xp.n_parts > 0 &&
+            T > 0 && T <= 32 && m.route.x && l.moe.moe.xp.n_parts > 0 &&  /* 32: rad::kXpMaxRows */
             l.moe.moe.xp.n_expert > 0 && l.moe.moe.xp.top_k > 0) {
             (void)rad_expert_prefetch(c, &l.moe.moe.xp, m.route.x, 0, T, E);
             (void)rad_expert_prefetch_mark(c);

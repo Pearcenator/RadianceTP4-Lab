@@ -1722,7 +1722,7 @@ static int buffers(RadBuilder* b, Model& m) {
         }
         m.ekv = bf("engram_kv", { T, m.e_cols ? R * m.e_cols : E });
         if (m.e_cols && R * m.e_cols != E) m.ekv_full = bf("engram_kv_full", { T, E });
-        const int64_t e_part_rows = std::min<int64_t>(T, 16);
+        const int64_t e_part_rows = std::min<int64_t>(T, kArPcnMaxRows); /* row-shard band = 96 */
         if (m.e_cols) m.ekv_part = bf("engram_kv_part", { e_part_rows, m.e_cols });
     }
     /* The routed FFN's wires (rad_block_moe_q.h), bf16 throughout. */
@@ -1744,8 +1744,8 @@ static int buffers(RadBuilder* b, Model& m) {
     m.iqr_q8 = db(nm.f("iqr_q8"), RAD_I8, { QR, QK });
     m.iqr_s8 = db(nm.f("iqr_s8"), RAD_F32, { QR, scale_groups(QK) });
     if (m.qkv_multi && !m.zero) {
-        const int64_t qmr = std::max<int64_t>(1, std::min<int64_t>(QR, 64));
-        const int64_t qmt = std::max<int64_t>(1, std::min<int64_t>(T, 64));
+        const int64_t qmr = std::max<int64_t>(1, std::min<int64_t>(QR, kArPcnMaxRows));
+        const int64_t qmt = std::max<int64_t>(1, std::min<int64_t>(T, kArPcnMaxRows));
         m.qm_q8_d = db(nm.f("qm_q8_d"), RAD_I8, { qmr, D });
         m.qm_s8_d = db(nm.f("qm_s8_d"), RAD_F32, { qmr, scale_groups(D) });
         m.qm_q8_ql = db(nm.f("qm_q8_ql"), RAD_I8, { qmt, c.q_lora });
@@ -2086,7 +2086,7 @@ static int layer(RadBuilder* b, Model& m, Layer& L, int l) {
         const rad_buf ekv_full = m.ekv_full ? m.ekv_full : m.ekv;
         L.e_gemm = linear(b, m, T, L.e_kv, (c.hc + 1) * D, H * c.ple_dim, m.embd, ekv_full);
         if (m.e_cols) {
-            const int64_t e_part_rows = std::min<int64_t>(T, 16);
+            const int64_t e_part_rows = std::min<int64_t>(T, kArPcnMaxRows); /* row-shard band = 96 */
             L.e_gemm1 = linear(b, m, e_part_rows, L.e_kv_rows, m.e_n, H * c.ple_dim, m.embd, m.ekv_part);
             L.e_gath = op(b, "all_gather",
                           { RAD_INT("world_size", m.g.world),
@@ -2417,7 +2417,7 @@ static int layer(RadBuilder* b, Model& m, Layer& L, int l) {
                        (nn % 16) == 0 && (kk % RAD_SCALE_GROUP) == 0 &&
                        weight_enc(b, wn, &enc) && rotated_plain_i8_enc(enc);
             };
-            const int64_t m_hi = std::min<int64_t>(T, 64);
+            const int64_t m_hi = std::min<int64_t>(T, kArPcnMaxRows); /* fused band = ar_pcn_cap (96) */
             if (m_hi >= 1 &&
                 plain_i8h(nm.f("blk.%d.attn_q_a.weight", l), L.wq_a, c.q_lora, D) &&
                 plain_i8h(nm.f("blk.%d.attn_kv.weight", l), L.wkv, hd, D)) {
@@ -2513,7 +2513,7 @@ static int layer(RadBuilder* b, Model& m, Layer& L, int l) {
         if (m.qkv_multi && m.oa_multi_on && m.qm_q8_oa && m.qm_s8_oa && m.gr > 1 && m.gr <= 3 &&
             rad_op_declared(b, "gemm_nt_q_multi") && (c.o_rank % 16) == 0 &&
             (gd % RAD_SCALE_GROUP) == 0) {
-            const int64_t m_hi = std::min<int64_t>(T, 64);
+            const int64_t m_hi = std::min<int64_t>(T, kArPcnMaxRows); /* fused band = ar_pcn_cap (96) */
             bool all_ok = m_hi >= 1;
             std::vector<RadParam> mp = { RAD_RANGE("M", 1, m_hi), RAD_INT("K", gd),
                                          RAD_INT("group", RAD_SCALE_GROUP),
@@ -2874,7 +2874,7 @@ static int dsp_stage_ops(RadBuilder* b, Model& m, Layer& L, int st_idx) {
         L.kv_g = linear(b, m, Q, L.wkv, hd, D, d.xn, d.kv_);
         if (m.qkv_multi && rad_op_declared(b, "gemm_nt_q_multi")) {
             RadEncoding eq{}, ek{};
-            const int64_t m_hi = std::min<int64_t>(Q, 64);
+            const int64_t m_hi = std::min<int64_t>(Q, kArPcnMaxRows); /* fused band = ar_pcn_cap (96) */
             if (m_hi >= 1 && m.wsc.count(L.wq_a) && m.wsc.count(L.wkv) &&
                 std::strcmp(m.wdt.at(L.wq_a), "i8a8h") == 0 &&
                 std::strcmp(m.wdt.at(L.wkv), "i8a8h") == 0 &&
@@ -2936,7 +2936,7 @@ static int dsp_stage_ops(RadBuilder* b, Model& m, Layer& L, int st_idx) {
         if (m.qkv_multi && m.oa_multi_on && m.qm_q8_oa && m.qm_s8_oa && m.gr > 1 && m.gr <= 3 &&
             rad_op_declared(b, "gemm_nt_q_multi") && (c.o_rank % 16) == 0 &&
             (gd % RAD_SCALE_GROUP) == 0) {
-            const int64_t m_hi = std::min<int64_t>(Q, 64);
+            const int64_t m_hi = std::min<int64_t>(Q, kArPcnMaxRows); /* fused band = ar_pcn_cap (96) */
             bool all_ok = m_hi >= 1;
             std::vector<RadParam> mp = { RAD_RANGE("M", 1, m_hi), RAD_INT("K", gd),
                                          RAD_INT("group", RAD_SCALE_GROUP),
@@ -4307,7 +4307,7 @@ static void dsp_query(RadCtx* x, Model& m, const RadBatch* batch) {
                     lin_issue(x, m, L.q_b, T, brows(d.qrn, T), L.wq_b, brows(d.q, T));
                 }
             };
-            if (L.qkv_multi && L.qkv_multi_q && T <= 64) {
+            if (L.qkv_multi && L.qkv_multi_q && T <= kArPcnMaxRows) {
                 const RadOperand aq = brows(m.qm_q8_d, T);
                 const RadOperand as = brows(m.qm_s8_d, T);
                 if (!fed_q) RAD_ISSUE_N(x, L.qkv_multi_q, T, brows(d.xn, T), aq, as);
@@ -4354,7 +4354,7 @@ static void dsp_query(RadCtx* x, Model& m, const RadBatch* batch) {
                 if (L.o_q) RAD_ISSUE_N(x, L.o_q, T, brows(d.o, T));
             }
             const int64_t gd = HD / m.gr;
-            if (L.oa_multi && L.oa_multi_q && T <= 64) {
+            if (L.oa_multi && L.oa_multi_q && T <= kArPcnMaxRows) {
                 const int64_t sg = gd / RAD_SCALE_GROUP;
                 RAD_ISSUE_N(x, L.oa_multi_q, T, brows(d.o, T), brows(m.qm_q8_oa, T),
                             brows(m.qm_s8_oa, T));
@@ -4776,7 +4776,7 @@ static void step(RadCtx* x, const RadBatch* batch) {
             else
                 RAD_ISSUE_N(x, L.e_emb, T * H, brows(L.ids, T), RAD_W(m.ple_table), brows(rows, T));
             RAD_ISSUE_N(x, L.e_copy, T, brows(rows, T), brows(m.embd, T));
-            const bool use_e_gath = L.e_gath && T <= 16 && (!m.ekv_full || T == 1);
+            const bool use_e_gath = L.e_gath && T <= kArPcnMaxRows && (!m.ekv_full || T == 1);
             const rad_buf ekv_in = (!use_e_gath && m.ekv_full) ? m.ekv_full : m.ekv;
             const rad_op gate_op = (!use_e_gath && L.e_gate_op_full) ? L.e_gate_op_full : L.e_gate_op;
             if (use_e_gath) {
@@ -4906,8 +4906,8 @@ static void step(RadCtx* x, const RadBatch* batch) {
                 const bool rot1 = std::strcmp(m.wdt.at(w1), "i8a8") != 0;
                 return rot0 == rot1 && m.wgroup.at(w0) == m.wgroup.at(w1);
             };
-            const bool use_qkv_m = L.qkv_multi && L.qkv_multi_q && T <= 64;
-            const bool use_qb_m = L.qb_multi && L.qb_multi_q && T <= 64 && !i_short;
+            const bool use_qkv_m = L.qkv_multi && L.qkv_multi_q && T <= kArPcnMaxRows;
+            const bool use_qb_m = L.qb_multi && L.qb_multi_q && T <= kArPcnMaxRows && !i_short;
             const bool use_qb_f = !use_qb_m && L.qb_f != 0 &&
                                   (!L.i_score || i_short || !m.qops.count(L.i_q) ||
                                    same_q(L.q_b, L.wq_b, L.iq_w));
@@ -5208,7 +5208,7 @@ static void step(RadCtx* x, const RadBatch* batch) {
                                !batch->lora_slot && !batch->control_vector;
         if (!m.zero && !pipe_step) {
             const int64_t gd = HD / m.gr;
-            if (L.oa_multi && L.oa_multi_q && N <= 64) {
+            if (L.oa_multi && L.oa_multi_q && N <= kArPcnMaxRows) {
                 const int64_t sg = gd / RAD_SCALE_GROUP;
                 RAD_ISSUE_N(x, L.oa_multi_q, N, rw(part, m.o), brows(m.qm_q8_oa, N),
                             brows(m.qm_s8_oa, N));

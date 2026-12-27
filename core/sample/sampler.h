@@ -149,7 +149,12 @@ public:
             return false;
         for (int64_t i = 0; i < rows; ++i) {
             const auto& p = params[i];
-            if (p.top_k < 2 || p.top_k > compact_width || !(p.temp > 0.f)) return false;
+            /* A top_k == 1 row is deterministic whatever its temperature: the single live
+             * candidate is the pick's only choice, so a greedy (temp 0) root or chain row
+             * staged over a split vocabulary rides the compact path with the sampled rows
+             * instead of forcing the whole batch onto the full-width planes. */
+            if (p.top_k < 1 || p.top_k > compact_width || (p.top_k != 1 && !(p.temp > 0.f)))
+                return false;
         }
         return true;
     }

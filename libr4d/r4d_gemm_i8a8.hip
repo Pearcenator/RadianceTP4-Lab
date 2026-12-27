@@ -3535,7 +3535,7 @@ extern "C" int r4d_rad_gemm_i8a8_multi(const RadArgs* a, RadStream stream) {
         S.n = i + 1;
     }
     if (S.n == 0) return R4D_NO(RAD_E_SHAPE);
-    const long long max_m = 64;
+    const long long max_m = 96;  /* DS41 fused band (ar_pcn_cap); knt 5/6 dispatched above */
     if (M < 1 || M > max_m) return R4D_NO(RAD_E_SHAPE);
     const bool chain = r4d_geti_or(a, "chain", 0) != 0;
     const uint32_t ngrp = (uint32_t)(K / grp);
@@ -3556,6 +3556,8 @@ extern "C" int r4d_rad_gemm_i8a8_multi(const RadArgs* a, RadStream stream) {
     do { if (knt == 2u)      R4D_I8M_CH(kw_, sb_, 2u, sg_);                                    \
          else if (knt == 3u) R4D_I8M_CH(kw_, sb_, 3u, sg_);                                    \
          else if (knt == 4u) R4D_I8M_CH(kw_, sb_, 4u, sg_);                                    \
+         else if (knt == 5u) R4D_I8M_CH(kw_, sb_, 5u, sg_);   /* M 65-80 */                     \
+         else if (knt == 6u) R4D_I8M_CH(kw_, sb_, 6u, sg_);   /* M 81-96 */                     \
          else                R4D_I8M_CH(kw_, sb_, 1u, sg_); } while (0)
 #define R4D_I8M_KW(sb_)                                                                       \
     do { if (ngrp >= 4u)      R4D_I8M_NT(4u, sb_, false);                                      \

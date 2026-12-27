@@ -2856,11 +2856,16 @@ __global__ __launch_bounds__(128) R4D_WAVES(12) void moe_mxfp4_small_kpar_kernel
 }
 
 /* Lower wave cap for short latent MoE batches on gfx1201. Same arithmetic and LDS
- * reduction as small_kpar; dispatched only for the unchained launch. */
+ * reduction as small_kpar. The templated form mirrors the sibling small_kpar_kernel:
+ * r4d_chain_wait / r4d_chain_done bracket the body only when chained, so the chained
+ * launch drops the AQL barrier bit at the same 7-wave cap. */
+template <class CH = R4dUnchained>
 __global__ __launch_bounds__(128) R4D_WAVES(7) void moe_mxfp4_small_kpar_decode_kernel(
     const uint8_t* a, const float* as, const void* w0, const void* s0, const void* w1,
     const void* s1, const int* sorted, const int* offset, uint16_t* y, MxMeta m) {
+    if (CH::on) r4d_chain_wait();
     moe_mxfp4_small_kpar_body(a, as, w0, s0, w1, s1, sorted, offset, y, m);
+    if (CH::on) r4d_chain_done();
 }
 
 /* PR #1702 LUT-free E2M1 -> E4M3 * 2^-6 decode + native v_dot4_f32_fp8_fp8 kernels for low-M
@@ -3671,11 +3676,17 @@ int body(const RadArgs* a, RadStream stream) {
             if (tp4_kpar_dec ||
                 (m.K == 4096 && m.N == 768 && m.experts == 256 && m.topk == 10 &&
                  m.sorted_a && m.parts == 1 && m.T <= 50 && gx * rows > 96))
-                return R4D_EMIT(stream, moe_mxfp4_small_kpar_decode_kernel,
-                                dim3(nb), dim3(128), 0, (const uint8_t*)aq->data,
-                                (const float*)as->data, w[0]->data, s[0]->data, w[1]->data,
-                                s[1]->data, (const int*)sorted->data, (const int*)off->data,
-                                (uint16_t*)y->data, m);
+                return (decode_chain && gx * rows <= 96)
+                           ? R4D_EMIT(stream, (moe_mxfp4_small_kpar_decode_kernel<r4dchain>),
+                                      dim3(raw_nb), dim3(128), 0, (const uint8_t*)aq->data,
+                                      (const float*)as->data, w[0]->data, s[0]->data, w[1]->data,
+                                      s[1]->data, (const int*)sorted->data, (const int*)off->data,
+                                      (uint16_t*)y->data, m)
+                           : R4D_EMIT(stream, (moe_mxfp4_small_kpar_decode_kernel<R4dUnchained>),
+                                      dim3(nb), dim3(128), 0, (const uint8_t*)aq->data,
+                                      (const float*)as->data, w[0]->data, s[0]->data, w[1]->data,
+                                      s[1]->data, (const int*)sorted->data, (const int*)off->data,
+                                      (uint16_t*)y->data, m);
             return (decode_chain && gx * rows <= 96)
                        ? R4D_EMIT(stream, (moe_mxfp4_small_kpar_kernel<r4dchain>),
                                   dim3(raw_nb), dim3(128), 0, (const uint8_t*)aq->data,
