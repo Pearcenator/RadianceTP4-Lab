@@ -9222,6 +9222,43 @@ static void moe_iqr_pack_case(const Plugin& pl, int64_t Mtok, bool down, int bit
     dfree_all();
 }
 
+static bool make_trellis_buf(const RadKernelInfo* row, const std::vector<RadParam>& lp,
+                             int opd_w, int opd_s, int B, int L, int64_t run, int64_t n,
+                             int64_t k, StSplitMix64& rnd, std::vector<uint8_t>* wq,
+                             std::vector<uint8_t>* wsc, RadLayout* lw, RadLayout* ls) {
+    static const uint32_t kU[] = { 0, RAD_U1, RAD_U2, RAD_U3, RAD_U4, RAD_U5, RAD_U6, RAD_U7 };
+    Planes pp;
+    rad_enc_clear(&pp.enc);
+    rad_enc_copy_str(pp.enc.scheme, "trellis");
+    rad_enc_add_plane(&pp.enc, "codes", kU[B], 1, 1);
+    rad_enc_add_plane(&pp.enc, "scale", RAD_F32, 1, 0);
+    const int t = rad_enc_add_table(&pp.enc, "trellis", RAD_I8, (int64_t)1 << L, 1);
+    pp.enc.plane[t].block[0] = run;
+    pp.enc.plane[t].block[1] = 0;
+    rad_enc_add_table(&pp.enc, "trellis.mad", RAD_U32, 2, 1);
+    rad_enc_add_plane(&pp.enc, "scale.col", RAD_F32, 0, 128);
+    rad_enc_copy_str(pp.enc.transform, "fwht128");
+    pp.size(n, k);
+    for (auto& b : pp.data[(size_t)pp.find("codes")]) b = (uint8_t)rnd();
+    const uint32_t A = (uint32_t)(rnd() & 0xFFFFFFu) | 1u, Bc = (uint32_t)rnd();
+    uint32_t* ab = (uint32_t*)pp.data[(size_t)pp.find("trellis.mad")].data();
+    ab[0] = A;
+    ab[1] = Bc;
+    const int ia = pp.find("trellis");
+    for (uint32_t st = 0; st < (1u << L); ++st) {
+        const uint32_t hh = ((st & 0xFFFFFFu) * A + Bc) & 0x3F3F3F3Fu;
+        pp.data[(size_t)ia][st] = (uint8_t)(int8_t)((int)((hh & 0xFFu) + ((hh >> 8) & 0xFFu) +
+                                                          ((hh >> 16) & 0xFFu) + (hh >> 24)) - 126);
+    }
+    for (int64_t i = 0; i < n; ++i)
+        ((float*)pp.data[(size_t)pp.find("scale")].data())[i] =
+            std::ldexp(1.0f + (float)(rnd() % 64) / 64.0f, -9 - (int)(rnd() % 4));
+    float* cfp = (float*)pp.data[(size_t)pp.find("scale.col")].data();
+    for (int64_t g = 0; g < k / 128; ++g) cfp[g] = std::ldexp(1.0f, (int)(rnd() % 4) - 1);
+    return stored(row, lp, opd_w, pp, { "codes", "trellis", "trellis.mad" }, wq, lw) == RAD_OK &&
+           stored(row, lp, opd_s, pp, { "scale", "scale.col" }, wsc, ls) == RAD_OK;
+}
+
 /* Mistral Lever 3: 1-WG decode unit table + Host-Tier-First & Longest-Run-First (LPT) ordering.
  * Verifies exact unit-table coverage, strict Host-Tier-First and LPT ordering over mixed pinned
  * host-RAM (hipHostMallocMapped) and VRAM (hipMalloc) expert pointers, chained vs unchained
@@ -9246,43 +9283,6 @@ static void moe_iqr_htf_case(const Plugin& pl) {
            "row, dense ref, or HTF hooks absent");
         return;
     }
-
-    auto make_trellis_buf = [&](const RadKernelInfo* row, const std::vector<RadParam>& lp,
-                                int opd_w, int opd_s, int B, int L, int64_t run, int64_t n,
-                                int64_t k, StSplitMix64& rnd, std::vector<uint8_t>* wq,
-                                std::vector<uint8_t>* wsc, RadLayout* lw, RadLayout* ls) -> bool {
-        static const uint32_t kU[] = { 0, RAD_U1, RAD_U2, RAD_U3, RAD_U4, RAD_U5, RAD_U6, RAD_U7 };
-        Planes pp;
-        rad_enc_clear(&pp.enc);
-        rad_enc_copy_str(pp.enc.scheme, "trellis");
-        rad_enc_add_plane(&pp.enc, "codes", kU[B], 1, 1);
-        rad_enc_add_plane(&pp.enc, "scale", RAD_F32, 1, 0);
-        const int t = rad_enc_add_table(&pp.enc, "trellis", RAD_I8, (int64_t)1 << L, 1);
-        pp.enc.plane[t].block[0] = run;
-        pp.enc.plane[t].block[1] = 0;
-        rad_enc_add_table(&pp.enc, "trellis.mad", RAD_U32, 2, 1);
-        rad_enc_add_plane(&pp.enc, "scale.col", RAD_F32, 0, 128);
-        rad_enc_copy_str(pp.enc.transform, "fwht128");
-        pp.size(n, k);
-        for (auto& b : pp.data[(size_t)pp.find("codes")]) b = (uint8_t)rnd();
-        const uint32_t A = (uint32_t)(rnd() & 0xFFFFFFu) | 1u, Bc = (uint32_t)rnd();
-        uint32_t* ab = (uint32_t*)pp.data[(size_t)pp.find("trellis.mad")].data();
-        ab[0] = A;
-        ab[1] = Bc;
-        const int ia = pp.find("trellis");
-        for (uint32_t st = 0; st < (1u << L); ++st) {
-            const uint32_t hh = ((st & 0xFFFFFFu) * A + Bc) & 0x3F3F3F3Fu;
-            pp.data[(size_t)ia][st] = (uint8_t)(int8_t)((int)((hh & 0xFFu) + ((hh >> 8) & 0xFFu) +
-                                                              ((hh >> 16) & 0xFFu) + (hh >> 24)) - 126);
-        }
-        for (int64_t i = 0; i < n; ++i)
-            ((float*)pp.data[(size_t)pp.find("scale")].data())[i] =
-                std::ldexp(1.0f + (float)(rnd() % 64) / 64.0f, -9 - (int)(rnd() % 4));
-        float* cfp = (float*)pp.data[(size_t)pp.find("scale.col")].data();
-        for (int64_t g = 0; g < k / 128; ++g) cfp[g] = std::ldexp(1.0f, (int)(rnd() % 4) - 1);
-        return stored(row, lp, opd_w, pp, { "codes", "trellis", "trellis.mad" }, wq, lw) == RAD_OK &&
-               stored(row, lp, opd_s, pp, { "scale", "scale.col" }, wsc, ls) == RAD_OK;
-    };
 
     /* Verify unit-table structural coverage, Host-Tier-First ordering, LPT ordering, and kTail placement. */
     auto verify_map = [&](const char* label, const std::vector<uint32_t>& mp, int64_t E,
@@ -10114,7 +10114,7 @@ static void moe_iqr_zskip_case(const Plugin& pl) {
                                      PI("parts", 1) };
         std::vector<uint8_t> wq, wsc;
         RadLayout lw{}, ls{};
-        if (!make_trellis_buf(r, lp, 2, cfg.bits, cfg.bits, cfg.L, 128, cfg.N, cfg.K, rnd, &wq,
+        if (!make_trellis_buf(r, lp, 2, 3, cfg.bits, cfg.L, 128, cfg.N, cfg.K, rnd, &wq,
                               &wsc, &lw, &ls)) {
             ok(cfg.name, false, "trellis build failed");
             continue;
