@@ -20,6 +20,7 @@
 #include <cstdlib>
 #include <cstring>
 #include <string>
+#include <thread>
 #include <vector>
 
 
@@ -1422,15 +1423,54 @@ int Engine::stage_couple_draws(const Row* rows, int n) {
  * serial driver's are (sched/advance.h), so the next step can be issued ahead of the commit.
  */
 
-int Engine::release_draft_pass(const RadBatch* db) {
-    issue_what_.store(kIssueAll, std::memory_order_release);
-    step_batch_.store(db, std::memory_order_release);
-    /* First crossing releases the parked ranks; second waits for them to finish issuing.
-     * rank_loop serves exactly one batch per pair, reading batch_for() (out_last_ only),
-     * so this pair cannot be collapsed or batched without a scheduler-side pass queue. */
-    barrier_->arrive_and_wait();
-    barrier_->arrive_and_wait();
+namespace {
+/* Spin on a per-rank epoch handshake. The barrier itself already synchronises the ranks
+ * for issue; this only waits for host-side capture/issue, so a pause loop is enough, with
+ * a yield fallback. Aborts (barrier_->abort via stopping_) break the wait so shutdown
+ * and device faults cannot hang here. */
+bool draft_handshake_wait(const std::atomic<uint64_t>* arr, size_t n, uint64_t epoch,
+                          const std::atomic<bool>* stopping) {
+    for (int spin = 0;; ++spin) {
+        bool all = true;
+        for (size_t i = 0; i < n; ++i)
+            if (arr[i].load(std::memory_order_acquire) != epoch) { all = false; break; }
+        if (all) return true;
+        if (stopping->load(std::memory_order_acquire)) return false;
+#if defined(__x86_64__) || defined(__i386__)
+        if (spin < 4096) __builtin_ia32_pause();
+        else std::this_thread::yield();
+#else
+        std::this_thread::yield();
+#endif
+    }
+}
+}  /* namespace */
+
+int Engine::join_draft_pass(uint64_t epoch) {
+    if (draft_done_)
+        (void)draft_handshake_wait(draft_done_.get(), ranks_.size(), epoch, &stopping_);
+    draft_pending_ = false;
     return step_status_.load(std::memory_order_acquire);
+}
+
+int Engine::release_draft_pass(const RadBatch* db, bool join) {
+    const uint64_t epoch = draft_epoch_.fetch_add(1, std::memory_order_acq_rel) + 1;
+    issue_what_.store(kIssueDraft, std::memory_order_release);
+    step_batch_.store(db, std::memory_order_release);
+    /* One crossing releases the parked ranks; the taken handshake then proves every rank
+     * captured batch_for() (out_last_ only), so the next build may replace it while ranks
+     * still issue this pass. The done handshake (join) is waited only for the last pass:
+     * the next release's crossing already proves ranks finished issuing the previous
+     * pass before they arrive. */
+    barrier_->arrive_and_wait();
+    if (draft_taken_)
+        (void)draft_handshake_wait(draft_taken_.get(), ranks_.size(), epoch, &stopping_);
+    if (!join) {
+        draft_pending_epoch_ = epoch;
+        draft_pending_ = true;
+        return RAD_OK;
+    }
+    return join_draft_pass(epoch);
 }
 
 /* One drafter pass through the barrier. Neither pass samples (no logits in the context pass; the
@@ -1552,7 +1592,11 @@ int Engine::issue_block_drafter(int step, StepOut& so) {
         RAD_TRY(block_pass(cb, "context", step));
     }
     /* A snapshot carrying the drafter's window is saved now, with the step's context rows stored
-     * and before the query pass and the step issued ahead (save_checkpoints). */
+     * and before the query pass (save_checkpoints). It cannot be deferred past the query pass:
+     * the query block starts at the committed end, which is behind the checkpoint position
+     * whenever a draft is rejected, so the query pass writes K and V into the same drafter
+     * window blocks the snapshot copies -- a save behind it would snapshot draft rows, not
+     * the trunk rows the context pass stored. */
     if (drafter_snap_) {
         /* This skip applies only under --checkpoint-draft-window. No context pass behind a step
          * that saves a snapshot (every row reaped or cancelled, a step --draft-max-lanes gated off
