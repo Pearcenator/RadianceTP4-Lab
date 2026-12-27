@@ -1,8 +1,14 @@
 {
   "schema_version": 1,
-  "build_label": "Radiance v2.13.0 + TP4-Lab (Dec 27: R9700 MES Wedge Fix PR #25, DS4.1 CED+MM PR #27, Hy4.1-INT4 PR #26)",
-  "updated_cst": "Dec 27, 2026 · 7:46 a.m. CST",
+  "build_label": "Radiance v2.13.0 + TP4-Lab (Dec 27: Live AQL Barrier Fix, KW=11 N=1024/1536, PR #25/#27/#26)",
+  "updated_cst": "Dec 27, 2026 · 8:55 a.m. CST",
   "highlights": [
+    {
+      "date_cst": "Dec 27, 2026",
+      "category": "Speed",
+      "title": "Unlocked dead-coded AQL peer_inflight barrier elimination across prefix-cached TP4 presets + KW=11 for N=1024..1536",
+      "summary": "Fixed an audit catch where TierExec's permanently open idle KV-copy stream pinned g_card_live_streams to 2 whenever prefix-cache-mib > 0, disabling Wave 3's ~130 to 160 saved AQL barriers per decode step across DeepSeek V4.1, Hy4.1 Flash, and Mistral Flash 422B. Routed TierExec and Mover through internal auxiliary streams so dedicated compute streams drop barriers cleanly while dual-queue lane1/multi-model safety stays intact, extended KW=11 dense I8A8 decode to N=1024..1536 (72 ffn_latent_in and idx_wq_b launches/step), fixed loc_cache_probe for >=64 KiB allocations, and defaulted mistrallarge5.weight-prefetch auto to off on TP>1."
+    },
     {
       "date_cst": "Dec 27, 2026",
       "category": "Stability",

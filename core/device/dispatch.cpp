@@ -1195,6 +1195,10 @@ int rad_xp_stream_create(RadStream* out) {
     if (const auto f = dev()->xp_stream_create) return f(out);
     return RAD_E_UNSUPPORTED;
 }
+int rad_aux_stream_create(RadStream* out) {
+    if (const auto f = dev()->aux_stream_create) return f(out);
+    return rad_stream_create(out, 0);
+}
 int rad_ride(RadStream s, void** token) {
     if (const auto f = dev()->ride) return f(s, token);
     return RAD_E_UNSUPPORTED;

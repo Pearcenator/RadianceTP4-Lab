@@ -3804,4 +3804,80 @@ TEST(aql_batch_tape_cut_flushes_and_plays_back) {
     CHECK_EQ(bad, 0);
 }
 
+TEST(aux_stream_create_works_and_syncs) {
+    REQUIRE_OK(rad_dev_set(0));
+    RadStream aux = nullptr;
+    REQUIRE_OK(rad_aux_stream_create(&aux));
+    REQUIRE(aux != nullptr);
+    DevBuf<uint8_t> buf(256, RAD_MEM_DEVICE);
+    REQUIRE(buf);
+    CHECK_OK(rad_memset_async(buf.p, 0x5a, 256, aux));
+    CHECK_OK(rad_stream_sync(aux));
+    rad_stream_destroy(aux);
+}
+
+/* Wave 3 AQL peer_inflight barrier drop: an idle non-compute auxiliary stream (TierExec / Mover /
+ * expert prefetch) must not pin live_compute_streams > 1 or trip aql_strict_chain_room on the
+ * primary compute stream, while opening a second compute stream (lane1_ or another model) must
+ * immediately turn strict_chain_room on and clear it again once closed. */
+TEST(aql_strict_chain_room_ignores_auxiliary_streams_but_trips_on_compute_streams) {
+    REQUIRE_OK(rad_dev_set(0));
+    if (std::strcmp(rad::device_backend_name(), "aql") != 0)
+        SKIP("aql_strict_chain_room is AQL-specific");
+    if (const char* e = std::getenv("RADIANCE_AQL_CHAIN_ROOM"); e && *e)
+        SKIP("RADIANCE_AQL_CHAIN_ROOM override is set in environment");
+
+    REQUIRE_EQ(rad::aql::live_compute_streams(0), 0);
+
+    RadStream c0 = nullptr, aux = nullptr, xp = nullptr, c1 = nullptr;
+    REQUIRE_OK(rad_stream_create(&c0, 0));
+    CHECK_EQ(rad::aql::live_compute_streams(0), 1);
+    CHECK(!rad::aql::strict_chain_room(c0));
+
+    /* Auxiliary stream (TierExec::device_init path): must NOT trip strict_chain_room on c0. */
+    REQUIRE_OK(rad_aux_stream_create(&aux));
+    CHECK_EQ(rad::aql::live_compute_streams(0), 1);
+    CHECK(!rad::aql::strict_chain_room(c0));
+    CHECK(rad::aql::strict_chain_room(aux));
+
+    /* Expert prefetch stream (a_xp_stream_create): also auxiliary, must NOT trip c0. */
+    if (rad_xp_stream_create(&xp) == RAD_OK) {
+        CHECK_EQ(rad::aql::live_compute_streams(0), 1);
+        CHECK(!rad::aql::strict_chain_room(c0));
+        CHECK(rad::aql::strict_chain_room(xp));
+    }
+
+    /* Second active compute stream (lane1_ or another model): MUST trip strict_chain_room. */
+    REQUIRE_OK(rad_stream_create(&c1, 1));
+    CHECK_EQ(rad::aql::live_compute_streams(0), 2);
+    CHECK(rad::aql::strict_chain_room(c0));
+    CHECK(rad::aql::strict_chain_room(c1));
+
+    /* Closing the second compute stream restores single-stream fast path even with aux open. */
+    rad_stream_destroy(c1);
+    c1 = nullptr;
+    CHECK_EQ(rad::aql::live_compute_streams(0), 1);
+    CHECK(!rad::aql::strict_chain_room(c0));
+
+    /* Destroying auxiliary streams must not decrement live_compute_streams. */
+    if (xp) { rad_stream_destroy(xp); xp = nullptr; }
+    rad_stream_destroy(aux);
+    aux = nullptr;
+    CHECK_EQ(rad::aql::live_compute_streams(0), 1);
+    CHECK(!rad::aql::strict_chain_room(c0));
+
+    /* Recycling a spare queue as a compute stream must increment again; as aux must not. */
+    REQUIRE_OK(rad_aux_stream_create(&aux));
+    CHECK_EQ(rad::aql::live_compute_streams(0), 1);
+    CHECK(!rad::aql::strict_chain_room(c0));
+    REQUIRE_OK(rad_stream_create(&c1, 0));
+    CHECK_EQ(rad::aql::live_compute_streams(0), 2);
+    CHECK(rad::aql::strict_chain_room(c0));
+
+    rad_stream_destroy(c1);
+    rad_stream_destroy(aux);
+    rad_stream_destroy(c0);
+    CHECK_EQ(rad::aql::live_compute_streams(0), 0);
+}
+
 RAD_TEST_MAIN_HOST_KARGS()

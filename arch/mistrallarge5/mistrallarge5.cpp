@@ -1230,10 +1230,13 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
                 pf_opt);
         return RAD_E_INVAL;
     }
-    /* Keep weight-prefetch opt-in under auto: extra op_pf dispatches regress short decode steps
-     * on multi-rank RDNA4 TP4 (-35% on Nano 95B). */
+    /* Default auto -> off when tp > 1 (and keep router weight-prefetch opt-in under auto):
+     * extra op_pf dispatches regress short decode steps on multi-rank RDNA4 TP4 (-35% on Nano
+     * 95B) and TP4 weight-prefetch crashed armW3A at 2K prefill. Explicit "on" stays available
+     * for future SDMA/prefetch debugging. */
+    const char* pf_resolved = (!std::strcmp(pf_opt, "auto") && world > 1) ? "off" : pf_opt;
     m.weight_pf = !ctx->weight_prefetch_off && !m.calib_out_dir &&
-                  rad_op_declared(b, "prefetch") && !std::strcmp(pf_opt, "on");
+                  rad_op_declared(b, "prefetch") && !std::strcmp(pf_resolved, "on");
 
     m.layers.resize(s.blocks.size());
     for (size_t k = 0; k < s.blocks.size(); ++k) m.layers[k].bl = s.blocks[k];
@@ -2009,8 +2012,9 @@ static const RadOptionSpec kOptions[] = {
       "shortcut MoE lane-1 overlap: on runs routed expert compute on lane 1 beside the trunk "
       "mixer on lane 0 <=128 rows (explicit opt-in; single-queue gfx1201)" },
     { "weight-prefetch", RAD_OPT_ENUM, "auto", kWeightPrefetch, 3,
-      "prefetch mixer/router weights for the next layer: on issues the prefetch op behind the "
-      "GEMM on decode rows (opt-in; extra dispatches regress short decode steps)" },
+      "prefetch mixer/router weights for the next layer: auto resolves to off when tp > 1 "
+      "(opt-in via explicit on for SDMA/prefetch debugging; extra dispatches regress short "
+      "decode steps)" },
     { "drafter", RAD_OPT_ENUM, "auto", kDrafter, 3,
       "which drafter a container holding both runs: auto and dflash2 take DFlash2, mtp the "
       "release's MTP head" },

@@ -166,6 +166,11 @@ int stream_pipe_parity(void* stream);
 /* Test-only hooks for exercising high-priority refusal fallback without dropping privileges. */
 void aql_test_force_high_refused(bool on);
 void aql_test_set_high_ok(int ord, bool ok);
+/* Whether `stream` keeps its barrier bit behind a peer collective due to card sharing or
+ * multiple live compute streams (tests/device_test.cpp). False if not an AQL stream. */
+bool strict_chain_room(void* stream);
+/* Number of live non-auxiliary (compute) streams on card `ord`, or -1 if AQL is inactive. */
+int live_compute_streams(int ord);
 
 }  // namespace aql
 }  // namespace rad

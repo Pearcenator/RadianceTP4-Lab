@@ -9630,7 +9630,10 @@ static void iq8r_numeric(const Plugin& pl) {
                              { gn, 1, 128, 2048 }, { gn, 7, 128, 2048 }, { gn, 58, 128, 2048 },
                              { gn, 7, 2048, 1024 }, { gn, 28, 2048, 1024 }, { gn, 7, 2048, 3072 },
                              { gn, 7, 1024, 2048 }, { gn, 7, 6144, 2048 }, { gn, 1, 2048, 10240 },
-                             { gn, 58, 2048, 10240 } };
+                             { gn, 58, 2048, 10240 },
+                             /* Wave 3 KW=11 (ngrp=22, K=5632) at N=1024..1536 (attn_idx_wq_b, ffn_latent_in) */
+                             { gn, 1, 1024, 5632 }, { gn, 4, 1024, 5632 }, { gn, 16, 1024, 5632 },
+                             { gn, 1, 1536, 5632 }, { gn, 4, 1536, 5632 }, { gn, 16, 1536, 5632 } };
     for (const Shape& sh : shapes) {
         const int64_t M = sh.M, N = sh.N, K = sh.K, nkb = K / G;
         char nm[160];

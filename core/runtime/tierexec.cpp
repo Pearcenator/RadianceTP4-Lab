@@ -337,7 +337,7 @@ int TierExec::device_init() {
     if (shared_) {
         stream_ = shared_;
         own_stream_ = false;
-    } else if (rad_stream_create(&stream_, /*high_priority=*/0) == RAD_OK) {
+    } else if (rad_aux_stream_create(&stream_) == RAD_OK) {
         own_stream_ = true;
     } else {
         stream_ = nullptr;

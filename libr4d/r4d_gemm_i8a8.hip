@@ -2826,10 +2826,12 @@ static int gemm_i8a8_nt_m16_emit(long a, long ascale, long wq, long ws, long c,
          * SB=256 kpar2 kernel (NT=1 only; NT>=2 keeps the single-tile path below, whose
          * SB=256 epilogue is the proven form for two token tiles). Grid is N/32, so N must
          * be a multiple of 32; KW follows the SB=128 kpar2 branch, plus exact KW=11
-         * (2 iters/wave) for ngrp == 22 (K = 5632) and KW=7 SINGLE for ngrp == 7
-         * (K = 1792). Chain/unchained selection mirrors R4D_I8K2_E above. */
-        if (wide && i8_sb256_kpar2_enabled() && knt == 1u && N >= 2048 && (N % 32) == 0 &&
-            ngrp >= 7u) {
+         * (2 iters/wave, zero K-tail imbalance) for ngrp == 22 (K = 5632) down to N >= 1024
+         * (32..48 blocks across 32 WGPs, covering attn_idx_wq_b N=1024 and ffn_latent_in N=1536)
+         * and KW=7 SINGLE for ngrp == 7 (K = 1792). Chain/unchained selection mirrors
+         * R4D_I8K2_E above. */
+        if (wide && i8_sb256_kpar2_enabled() && knt == 1u && (N % 32) == 0 &&
+            ((N >= 2048 && ngrp >= 7u) || (N >= 1024 && ngrp == 22u))) {
             const uint32_t nblk2 = (uint32_t)N / 32u;
 #define R4D_I8K2_256_C(kw_, sg_, ch_, gr_)                                                   \
             emit_rc = R4D_EMIT(stream, (gemm_i8_kpar2_kernel<kw_, 1u, sg_, ch_, 256u>),      \

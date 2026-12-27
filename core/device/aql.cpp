@@ -732,6 +732,7 @@ struct Stream {
     hsa_signal_t    ride{};                   /* rad_ride: the next dispatch's completion signal */
     uint8_t         link_hold = 0;            /* rad_link_hold: 0=none, 1=owns card gate, 2=shared/secondary */
     bool            agent_only = false;       /* rad_xp_stream_create: never a system-scope acquire */
+    bool            auxiliary = false;        /* rad_aux_stream_create / rad_xp_stream_create: non-compute stream */
     bool            high = false;             /* hardware priority, fixed at creation */
     bool            profiler = false;         /* HSA CP profiling enabled on `q` */
     std::atomic<int> gates{0};                /* closed gates (rad_stream_gate) on this queue */
@@ -1788,6 +1789,7 @@ inline bool aql_strict_chain_room(const Stream* s) {
         return std::strcmp(e, "0") != 0 ? 1 : 0;
     }();
     if (mode >= 0) return mode != 0;
+    if (s->auxiliary) return true;
     return card_shared(s) ||
            (s->ord < kMaxDevices && g_card_live_streams[s->ord].load(std::memory_order_relaxed) > 1);
 }
@@ -2540,7 +2542,7 @@ void stream_close(Stream* s) {
     delete s;
 }
 
-int a_stream_create(RadStream* out, int high_priority) {
+int a_stream_create_impl(RadStream* out, int high_priority, bool auxiliary) {
     if (!out) return RAD_E_INVAL;
     int ord = 0;
     if (hipGetDevice(&ord) != hipSuccess || ord < 0 || ord >= (int)G().dev.size()) {
@@ -2603,6 +2605,7 @@ int a_stream_create(RadStream* out, int high_priority) {
                  * nothing recorded against the previous owner's id reaches this queue. */
                 r->owner.store(rad::engine_owner(), std::memory_order_release);
                 r->agent_only = false;
+                r->auxiliary = auxiliary;
                 r->epoch = 0;
                 r->last_sys_acq = -(int64_t)kQueuePackets;
                 r->chain_issued = 0;
@@ -2632,7 +2635,8 @@ int a_stream_create(RadStream* out, int high_priority) {
                 sync_profiler(r);
                 r->in_spare.store(false, std::memory_order_release);
             }
-            if (ord < kMaxDevices) g_card_live_streams[ord].fetch_add(1, std::memory_order_relaxed);
+            if (!auxiliary && ord < kMaxDevices)
+                g_card_live_streams[ord].fetch_add(1, std::memory_order_relaxed);
             *out = (RadStream)r;
             return RAD_OK;
         }
@@ -2678,6 +2682,7 @@ int a_stream_create(RadStream* out, int high_priority) {
     auto s = std::make_unique<Stream>();
     s->ord = ord;
     s->owner.store(rad::engine_owner(), std::memory_order_relaxed);
+    s->auxiliary = auxiliary;
     s->high = false;
     s->agent = d.agent;
     s->id = stream_id;
@@ -2769,9 +2774,18 @@ int a_stream_create(RadStream* out, int high_priority) {
         }
         G().streams.push_back(s.get());
     }
-    if (ord < kMaxDevices) g_card_live_streams[ord].fetch_add(1, std::memory_order_relaxed);
+    if (!auxiliary && ord < kMaxDevices)
+        g_card_live_streams[ord].fetch_add(1, std::memory_order_relaxed);
     *out = (RadStream)s.release();
     return RAD_OK;
+}
+
+int a_stream_create(RadStream* out, int high_priority) {
+    return a_stream_create_impl(out, high_priority, /*auxiliary=*/false);
+}
+
+int a_aux_stream_create(RadStream* out) {
+    return a_stream_create_impl(out, /*high_priority=*/0, /*auxiliary=*/true);
 }
 
 void a_stream_destroy(RadStream rs) {
@@ -2800,12 +2814,13 @@ void a_stream_destroy(RadStream rs) {
         g_queue_by_id[s->id % kMaxQueues].store(nullptr, std::memory_order_release);
         tape_reap();
         std::lock_guard<std::mutex> lk(g_spare_mu);
-        if (!s->in_spare.exchange(true, std::memory_order_acq_rel) && s->ord < kMaxDevices)
+        if (!s->in_spare.exchange(true, std::memory_order_acq_rel) && !s->auxiliary &&
+            s->ord < kMaxDevices)
             g_card_live_streams[s->ord].fetch_sub(1, std::memory_order_relaxed);
         g_spare[s->ord].push_back(s);
         return;
     }
-    if (!s->in_spare.load(std::memory_order_acquire) && s->ord < kMaxDevices)
+    if (!s->in_spare.load(std::memory_order_acquire) && !s->auxiliary && s->ord < kMaxDevices)
         g_card_live_streams[s->ord].fetch_sub(1, std::memory_order_relaxed);
     stream_close(s);
 }
@@ -4423,7 +4438,7 @@ bool dma_list_finished(const DmaQueue* q, uint32_t k) {
 int a_xp_supported(int device) { return xp_queue(device) != nullptr; }
 
 int a_xp_stream_create(RadStream* out) {
-    const int rc = a_stream_create(out, 0);
+    const int rc = a_stream_create_impl(out, 0, /*auxiliary=*/true);
     if (rc < 0) return rc;
     ours(*out)->agent_only = true;
     return RAD_OK;
@@ -6745,9 +6760,14 @@ uint64_t pinned_generation() { return g_pinned_gen.load(std::memory_order_acquir
 
 bool loc_cache_probe(const void* p) {
     const uintptr_t a = (uintptr_t)p;
+    const uint64_t gen = g_loc_gen.load(std::memory_order_acquire);
     const LocHit& h = t_loc[(a >> 12) & (kLocWays - 1)];
-    return h.gen == g_loc_gen.load(std::memory_order_acquire) && a >= h.lo &&
-           a - h.lo < h.hi - h.lo;
+    if (h.gen == gen && a >= h.lo && a - h.lo < h.hi - h.lo) return true;
+    for (int i = 0; i < kLocBigWays; ++i) {
+        const LocHit& b = t_loc_big[i];
+        if (b.gen == gen && a >= b.lo && a - b.lo < b.hi - b.lo) return true;
+    }
+    return false;
 }
 
 int64_t signals_made() {
@@ -6942,6 +6962,16 @@ void aql_test_set_high_ok(int ord, bool ok) {
     G().dev[(size_t)ord].high_ok.store(ok, std::memory_order_relaxed);
 }
 
+bool strict_chain_room(void* stream) {
+    Stream* s = ours(stream);
+    return s ? aql_strict_chain_room(s) : false;
+}
+
+int live_compute_streams(int ord) {
+    if (!G().ok || ord < 0 || ord >= kMaxDevices) return -1;
+    return g_card_live_streams[ord].load(std::memory_order_relaxed);
+}
+
 int chain_asks(void* stream, const void* src, void* dst, uint64_t bytes, unsigned* seen, unsigned n) {
     Stream* s = ours(stream);
     if (!s || !src || !dst || !seen || !s->chain_ctr || bytes == 0 || (bytes & 15)) return RAD_E_INVAL;
@@ -7009,6 +7039,7 @@ const DeviceBackend* aql_backend_if_present(void) {
         g_aql.host_ptr = a_host_ptr;
         g_aql.device_ptr = a_device_ptr;
         g_aql.stream_create = a_stream_create;
+        g_aql.aux_stream_create = a_aux_stream_create;
         g_aql.stream_destroy = a_stream_destroy;
         g_aql.stream_sync = a_stream_sync;
         g_aql.event_create = a_event_create;
@@ -7362,6 +7393,8 @@ bool high_priority_ok(int) { return false; }
 int stream_pipe_parity(void*) { return -1; }
 void aql_test_force_high_refused(bool) {}
 void aql_test_set_high_ok(int, bool) {}
+bool strict_chain_room(void*) { return false; }
+int live_compute_streams(int) { return -1; }
 }  // namespace aql
 }  // namespace rad
 

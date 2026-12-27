@@ -188,6 +188,11 @@ extern "C" int     rad_event_dma(RadEvent ev, RadStream s, uint32_t** word);
 extern "C" int     rad_event_dma_complete(RadEvent ev, RadStream s);
 extern "C" int     rad_xp_supported(int device);
 extern "C" int     rad_xp_stream_create(RadStream* out);
+/* Auxiliary (non-compute) stream for background KV tiering / maintenance transfers that never
+ * issue peer collectives. Falls back to rad_stream_create(out, 0) on backends without a
+ * dedicated hook. Excluded from AQL's live-compute-stream count so an idle TierExec stream does
+ * not defeat single-stream collective barrier drops (aql_strict_chain_room). */
+extern "C" int     rad_aux_stream_create(RadStream* out);
 extern "C" int     rad_ride(RadStream s, void** token);
 extern "C" int     rad_ride_wait(RadStream s, void* token);
 extern "C" void    rad_ride_release(void* token, RadStream after, int64_t packets);
@@ -499,6 +504,8 @@ struct DeviceBackend {
     int     (*process_vram)(int device, int64_t* out);
     /* ---- see dev_vmem_trim_bytes. Null on a backend that keeps no spares. */
     int64_t (*vmem_trim_bytes)(int device, int64_t want);
+    /* ---- rad_aux_stream_create; null falls back to stream_create(out, 0). */
+    int     (*aux_stream_create)(RadStream* out);
 };
 
 

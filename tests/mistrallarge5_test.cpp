@@ -1983,4 +1983,43 @@ TEST(mistrallarge5_tp4_shards_group128_fc2) {
     }
 }
 
+/* TP>1 weight-prefetch policy: auto resolves to off on TP4 (armW3A 2K prefill safety), off stays
+ * off, and explicit "on" remains available when model-level --weight-prefetch is enabled. */
+TEST(mistrallarge5_weight_prefetch_auto_off_on_tp4_explicit_on_allowed) {
+    struct Case { const char* opt; int ctx_off; bool want_pf; };
+    for (const Case& tc : {
+             Case{ nullptr, 0, false },
+             Case{ "auto",  0, false },
+             Case{ "off",   0, false },
+             Case{ "on",    0, true  },
+             Case{ "on",    1, false },
+         }) {
+        Chonk f;
+        RadParam opt{};
+        if (tc.opt) {
+            opt.key = "weight-prefetch";
+            opt.kind = RAD_P_STR;
+            opt.sval = tc.opt;
+            f.kv.m.options = &opt;
+            f.kv.m.n_options = 1;
+        }
+        RadBuilder b;
+        b.encs = {
+            { "ffn_gate_up_exps", rad_enc_affine(RAD_FP4E2M1, RAD_E8M0, 1, 32) },
+            { "ffn_down_exps", rad_enc_affine(RAD_FP4E2M1, RAD_E8M0, 1, 32) },
+            { "", rad_enc_plain(RAD_BF16) },
+        };
+        RadBuildCtx ctx = build_ctx(0, 4);
+        ctx.max_spec = 0;
+        ctx.weight_prefetch_off = tc.ctx_off;
+        REQUIRE_EQ(mistrallarge5::declare(&b, f.meta(), &ctx), RAD_OK);
+        const auto& m = *mistrallarge5::models[0];
+        CHECK_EQ(m.weight_pf, tc.want_pf);
+        int router_pf_ops = 0;
+        for (const auto& lay : m.layers)
+            if (lay.op_pf_router != 0) ++router_pf_ops;
+        CHECK_EQ(router_pf_ops > 0, tc.want_pf);
+    }
+}
+
 RAD_TEST_MAIN()
