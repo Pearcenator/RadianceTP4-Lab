@@ -2739,11 +2739,12 @@ int Engine::plan() {
              * the second queue (the runtime's one-time setup lands on the first, and is charged to
              * `already held`). The compute stream, the mover's and a second lane are created after
              * this reading, and the driver backs each with VRAM beyond its ring. */
+            const int probe_hi = r->program.scratch_regions > 1 ? 1 : 0;
             {
                 RadStream q[2] = { nullptr, nullptr };
                 RadDeviceProps a{}, b{};
                 if (rad_stream_create(&q[0], 0) >= 0 && rad_dev_props(r->device, &a) >= 0 &&
-                    rad_stream_create(&q[1], 0) >= 0 && rad_dev_props(r->device, &b) >= 0)
+                    rad_stream_create(&q[1], probe_hi) >= 0 && rad_dev_props(r->device, &b) >= 0)
                     f.queue_bytes = std::max<int64_t>(a.vram_free - b.vram_free, 0);
                 for (RadStream s : q) if (s) rad_stream_destroy(s);
             }

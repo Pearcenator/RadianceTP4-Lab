@@ -16,7 +16,9 @@
 #include "device/pin_job.h"
 #include "sched/advance.h"
 
+#include <algorithm>
 #include <atomic>
+#include <barrier>
 #include <chrono>
 #include <cmath>
 #include <cstdio>
@@ -30,6 +32,10 @@
 #include <vector>
 #include <sys/stat.h>
 #include <unistd.h>
+
+#if defined(RAD_HAVE_HIP) && RAD_HAVE_HIP
+#include <hip/hip_runtime_api.h>
+#endif
 
 using rad::DirectFile;
 using rad::RAD_DIO_READ;
@@ -179,6 +185,155 @@ TEST(idle_card_reclaims_queues_and_reloads_kernel_code) {
         rad::dev_stream_counts(0, &open, nullptr);
         CHECK_EQ(open, 0);
     }
+}
+
+TEST(recycled_streams_keep_priority_and_fifo_order) {
+    REQUIRE_OK(rad_dev_set(0));
+    const bool aql = std::strcmp(rad::device_backend_name(), "aql") == 0;
+    for (int hi : {0, 1}) {
+        if (aql) REQUIRE(rad::dev_trim_idle(0));
+        RadStream first, second, opposite;
+        {
+            /* Reverse destruction order puts the opposite priority at the head. */
+            Stream b(hi), a(hi), other(!hi);
+            REQUIRE(a.s && b.s && other.s);
+            first = a.s;
+            second = b.s;
+            opposite = other.s;
+            CHECK_OK(rad_stream_sync(a.s));
+            CHECK_OK(rad_stream_sync(b.s));
+            CHECK_OK(rad_stream_sync(other.s));
+        }
+        Stream a(hi), b(hi), extra(hi), other(!hi);
+        REQUIRE(a.s && b.s && extra.s && other.s);
+        if (aql && rad::aql::high_priority_ok(0)) {
+            CHECK(a.s == first);
+            CHECK(b.s == second);
+            CHECK(extra.s != opposite);
+            CHECK(other.s == opposite);
+        }
+        CHECK_OK(rad_stream_sync(a.s));
+        CHECK_OK(rad_stream_sync(b.s));
+        CHECK_OK(rad_stream_sync(extra.s));
+        CHECK_OK(rad_stream_sync(other.s));
+    }
+}
+
+TEST(high_priority_refusal_reuses_normal_spares_without_leaking) {
+    REQUIRE_OK(rad_dev_set(0));
+    if (std::strcmp(rad::device_backend_name(), "aql") != 0)
+        SKIP("high-priority hardware queue fallback is AQL-specific");
+    REQUIRE(rad::dev_trim_idle(0));
+    const bool prev_high_ok = rad::aql::high_priority_ok(0);
+    struct Restore {
+        bool prev;
+        ~Restore() {
+            rad::aql::aql_test_force_high_refused(false);
+            rad::aql::aql_test_set_high_ok(0, prev);
+            (void)rad::dev_trim_idle(0);
+        }
+    } restore{ prev_high_ok };
+
+    rad::aql::aql_test_set_high_ok(0, true);
+    rad::aql::aql_test_force_high_refused(true);
+
+    RadStream first = nullptr;
+    {
+        Stream hi(1);
+        REQUIRE(hi.s);
+        first = hi.s;
+        CHECK_OK(rad_stream_sync(hi.s));
+    }
+    CHECK(!rad::aql::high_priority_ok(0));
+    int open0 = -1, idle0 = -1, idle_n = -1, idle_h = -1;
+    rad::dev_stream_counts(0, &open0, &idle0);
+    CHECK_EQ(open0, 1);
+    CHECK_EQ(idle0, 1);
+    CHECK(rad::aql::spare_priority_counts(0, &idle_n, &idle_h));
+    CHECK_EQ(idle_n, 1);
+    CHECK_EQ(idle_h, 0);
+
+    /* Subsequent high-priority requests must coerce to normal and reuse the single spare. */
+    for (int i = 0; i < 8; ++i) {
+        Stream hi(1);
+        REQUIRE(hi.s);
+        CHECK(hi.s == first);
+        CHECK_OK(rad_stream_sync(hi.s));
+    }
+    int open1 = -1, idle1 = -1;
+    rad::dev_stream_counts(0, &open1, &idle1);
+    CHECK_EQ(open1, 1);
+    CHECK_EQ(idle1, 1);
+}
+
+TEST(recycled_stream_prefers_opposite_pipe_parity_beside_live_stream) {
+    REQUIRE_OK(rad_dev_set(0));
+    if (std::strcmp(rad::device_backend_name(), "aql") != 0)
+        SKIP("hardware CP pipe parity selection is AQL-specific");
+    REQUIRE(rad::dev_trim_idle(0));
+
+    /* Create q0(P), q1(P^1), q2(P), then recycle as [q0(P), q2(P), q1(P^1)]. */
+    RadStream q0 = nullptr, q1 = nullptr, q2 = nullptr;
+    REQUIRE_OK(rad_stream_create(&q0, 0));
+    REQUIRE_OK(rad_stream_create(&q1, 0));
+    REQUIRE_OK(rad_stream_create(&q2, 0));
+    const int p0 = rad::aql::stream_pipe_parity(q0);
+    const int p1 = rad::aql::stream_pipe_parity(q1);
+    const int p2 = rad::aql::stream_pipe_parity(q2);
+    CHECK(p0 == 0 || p0 == 1);
+    CHECK_EQ(p1, p0 ^ 1);
+    CHECK_EQ(p2, p0);
+    rad_stream_destroy(q0);
+    rad_stream_destroy(q2);
+    rad_stream_destroy(q1);
+
+    /* First stream takes oldest q0(P). With q0 live, the second must skip q2(P) at the head
+     * and select q1(P^1) on the opposite pipe. */
+    RadStream live0 = nullptr, live1 = nullptr;
+    REQUIRE_OK(rad_stream_create(&live0, 0));
+    REQUIRE_OK(rad_stream_create(&live1, 0));
+    CHECK(live0 == q0);
+    CHECK(live1 == q1);
+    CHECK_EQ(rad::aql::stream_pipe_parity(live1), p0 ^ 1);
+    rad_stream_destroy(live1);
+    rad_stream_destroy(live0);
+
+    /* High-priority lane1 beside live normal lane0: with both pipe parities in the high spare
+     * pool, lane1 must skip a same-parity high spare at the head and pick the opposite pipe. */
+    REQUIRE(rad::dev_trim_idle(0));
+    RadStream n0 = nullptr, h1 = nullptr, h2 = nullptr, n3 = nullptr;
+    REQUIRE_OK(rad_stream_create(&n0, 0));
+    REQUIRE_OK(rad_stream_create(&h1, 1));
+    REQUIRE_OK(rad_stream_create(&h2, 1));
+    REQUIRE_OK(rad_stream_create(&n3, 0));
+    const int pn0 = rad::aql::stream_pipe_parity(n0);
+    const int ph1 = rad::aql::stream_pipe_parity(h1);
+    const int ph2 = rad::aql::stream_pipe_parity(h2);
+    const int pn3 = rad::aql::stream_pipe_parity(n3);
+    CHECK_EQ(ph1, pn0 ^ 1);
+    CHECK_EQ(ph2, pn0);
+    CHECK_EQ(pn3, pn0 ^ 1);
+    /* Recycle as [n3(P^1,N), h1(P^1,H), h2(P,H), n0(P,N)] so lane0 lands on P^1 and the
+     * head high spare h1 collides on P^1 while h2 sits behind it on P. */
+    rad_stream_destroy(n3);
+    rad_stream_destroy(h1);
+    rad_stream_destroy(h2);
+    rad_stream_destroy(n0);
+    if (rad::aql::high_priority_ok(0)) {
+        int idle_n = -1, idle_h = -1;
+        CHECK(rad::aql::spare_priority_counts(0, &idle_n, &idle_h));
+        CHECK_EQ(idle_n, 2);
+        CHECK_EQ(idle_h, 2);
+        RadStream lane0 = nullptr, lane1 = nullptr;
+        REQUIRE_OK(rad_stream_create(&lane0, 0));
+        REQUIRE_OK(rad_stream_create(&lane1, 1));
+        CHECK(lane0 == n3);
+        CHECK(lane1 == h2);
+        CHECK_EQ(rad::aql::stream_pipe_parity(lane1), rad::aql::stream_pipe_parity(lane0) ^ 1);
+        rad_stream_destroy(lane1);
+        rad_stream_destroy(lane0);
+    }
+    REQUIRE(rad::dev_trim_idle(0));
 }
 
 /* A chained kernel reads behind its wait what the launch in front of it wrote, a value all its
@@ -344,6 +499,41 @@ TEST(a_claim_that_shares_a_card_returns_with_the_cards_queues_drained) {
     CHECK_OK(rad_dev_cards_claim(&card, 1, 0));
     CHECK_OK(rad_dev_cards_claim(&card, 1, 0));
     CHECK_OK(rad_stream_sync(st.s));
+}
+
+TEST(shared_card_claim_races_stream_destroy_and_reacquire) {
+    constexpr int card = 0, rounds = 128;
+    REQUIRE_OK(rad_dev_set(card));
+    /* Leave only the queue being raced available for the next iteration. */
+    if (std::strcmp(rad::device_backend_name(), "aql") == 0) REQUIRE(rad::dev_trim_idle(card));
+    DevBuf<uint8_t> dst(rounds * 16, RAD_MEM_DEVICE);
+    REQUIRE(dst.p);
+    REQUIRE_OK(rad_dev_cards_claim(&card, 1, 1));
+    std::barrier<> ready(2);
+    bool claims_ok = true;
+    std::thread claimant([&] {
+        claims_ok = rad_dev_set(card) == RAD_OK;
+        for (int i = 0; i < rounds; ++i) {
+            ready.arrive_and_wait();
+            if (rad_dev_cards_claim(&card, 1, 1) != RAD_OK) claims_ok = false;
+            if (rad_dev_cards_claim(&card, 1, 0) != RAD_OK) claims_ok = false;
+        }
+    });
+    for (int i = 0; i < rounds; ++i) {
+        Stream st;
+        CHECK(st.s);
+        if (st.s) CHECK_OK(rad_memset_async(dst + i * 16, i + 1, 16, st.s));
+        ready.arrive_and_wait();  /* Race the claim against this destructor and the next create. */
+    }
+    claimant.join();
+    CHECK(claims_ok);
+    CHECK_OK(rad_dev_cards_claim(&card, 1, 0));
+    Stream reader;
+    REQUIRE(reader.s);
+    uint8_t got[rounds * 16]{};
+    REQUIRE_OK(rad_memcpy_async(got, dst, sizeof(got), reader.s));
+    REQUIRE_OK(rad_stream_sync(reader.s));
+    for (int i = 0; i < rounds * 16; ++i) CHECK_EQ(got[i], i / 16 + 1);
 }
 
 TEST(host_vram_budget_comes_from_the_environment) {
@@ -882,6 +1072,40 @@ TEST(memset_async) {
     CHECK_OK(rad_stream_sync(st.s));
     CHECK_EQ((int)p[0], 0xFF);
     CHECK_EQ((int)p[n - 1], 0xFF);
+}
+
+TEST(recycled_streams_fill_all_reduce_buffers_with_chaining_enabled) {
+    REQUIRE_OK(rad_dev_set(0));
+    const bool aql = std::strcmp(rad::device_backend_name(), "aql") == 0;
+    if (aql) REQUIRE(rad::dev_trim_idle(0));
+    constexpr int64_t bytes = 128 << 10;
+    DevBuf<uint8_t> dst(bytes, RAD_MEM_DEVICE);
+    REQUIRE(dst.p);
+    std::vector<uint8_t> got(bytes);
+    rad_dev_chain_infer(2);
+    if (aql) CHECK(rad_dev_chain_enabled());
+    for (int i = 0; i < 64; ++i) {
+        const int value = (i & 1) ? 0 : i + 1;
+#if defined(RAD_HAVE_HIP) && RAD_HAVE_HIP
+        if (!rad::device_is_host() && (i & 1)) {
+            CHECK(hipMemset(dst.p, value, bytes) == hipSuccess);
+        } else
+#endif
+        {
+            Stream writer;
+            CHECK(writer.s);
+            if (!writer.s) break;
+            CHECK_OK(rad_memset_async(dst, value, bytes, writer.s));
+            CHECK_OK(rad_stream_sync(writer.s));
+        }
+        Stream reader;
+        CHECK(reader.s);
+        if (!reader.s) break;
+        CHECK_OK(rad_memcpy_async(got.data(), dst, bytes, reader.s));
+        CHECK_OK(rad_stream_sync(reader.s));
+        CHECK(std::all_of(got.begin(), got.end(), [value](uint8_t b) { return b == value; }));
+    }
+    rad_dev_chain_infer(0);
 }
 
 TEST(memset_of_pageable_host_memory_is_refused_on_a_card) {

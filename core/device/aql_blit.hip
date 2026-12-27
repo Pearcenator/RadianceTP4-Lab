@@ -466,14 +466,14 @@ extern "C" int rad_aql_probe_load(const unsigned* x, unsigned* seen, unsigned bl
     return launched();
 }
 
-extern "C" int rad_aql_blit_fill(void* dst, int value, uint64_t bytes, void* stream) {
+extern "C" int rad_aql_blit_fill(void* dst, int value, uint64_t bytes, void* stream, int allow_chain) {
     if (bytes == 0) return 0;
     const hipStream_t s = (hipStream_t)stream;
     const unsigned char b = (unsigned char)value;
     if (aligned16((uint64_t)(uintptr_t)dst | bytes)) {
         const unsigned v = 0x01010101u * b;
         const uint64_t n = bytes / 16;
-        if (rad_dev_chain_enabled())
+        if (allow_chain && rad_dev_chain_enabled())
             hipLaunchKernelGGL(r4dchain_fill16, dim3(blocks_for(n, 4 * kThreads)), dim3(kThreads), 0, s,
                                (u32x4*)dst, v, n);
         else

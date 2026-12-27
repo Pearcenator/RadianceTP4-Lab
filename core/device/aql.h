@@ -156,6 +156,17 @@ const char* chain_blocked_why();
 void pinned_numa_stats(int* target_node, int* spilled_node, int64_t* total_bytes,
                        int64_t* spilled_bytes, int* mbind_errno);
 
+/* Counts of idle spares on card `ord` split by hardware priority; returns false when the AQL
+ * backend is inactive. */
+bool spare_priority_counts(int ord, int* normal, int* high);
+/* Whether HSA_AMD_QUEUE_PRIORITY_HIGH is permitted on card `ord` (false once refused). */
+bool high_priority_ok(int ord);
+/* Hardware CP pipe parity (q_seq & 1) of an AQL stream, or -1 if not an AQL stream. */
+int stream_pipe_parity(void* stream);
+/* Test-only hooks for exercising high-priority refusal fallback without dropping privileges. */
+void aql_test_force_high_refused(bool on);
+void aql_test_set_high_ok(int ord, bool ok);
+
 }  // namespace aql
 }  // namespace rad
 
@@ -170,7 +181,7 @@ extern "C" {
 int rad_aql_blit_copy(void* dst, const void* src, uint64_t bytes, void* stream, bool link = false);
 int rad_aql_blit_copy2d(void* dst, uint64_t dpitch, const void* src, uint64_t spitch,
                         uint64_t width, uint64_t height, void* stream);
-int rad_aql_blit_fill(void* dst, int value, uint64_t bytes, void* stream);
+int rad_aql_blit_fill(void* dst, int value, uint64_t bytes, void* stream, int allow_chain = 1);
 /* rad_memcpy_2d_cvt_async's kernels: `n` elements a row, a pair rad_cvt::pair_ok accepts, each
  * side's base and pitch aligned to its own element. */
 int rad_aql_blit_cvt2d(void* dst, uint64_t dpitch, int dst_dtype, const void* src, uint64_t spitch,

@@ -14,6 +14,7 @@
 #include "util/stallwatch.h"
 
 #include "rad_device.h"
+#include "device/aql.h"
 #include "device/device.h"
 
 #include "util/json.h"
@@ -292,18 +293,69 @@ constexpr int     kKeepQueues     = 4;
 static_assert(kMaxQueuesAhead == 24, "config.cpp bounds memory.queue-reserve at 24, this ceiling");
 
 /* `more` queues opened on card `c` beside the `idle` it keeps; how many were. A stream takes a
- * kept queue before it opens one, so the kept ones are held while the new ones are opened. */
+ * kept queue of matching priority before it opens one, so existing spares of each priority are
+ * held while the new ones are opened. Reserve high-priority spares on both CP pipe parities
+ * (made == 1 odd pipe, made == 2 even pipe when target >= 4; else made == 1) while never
+ * exceeding `more` or `kMaxQueuesAhead`. */
 int open_queues(int c, int more, int idle) {
     const int was = dev_current();
     if (more <= 0 || rad_dev_set(c) < 0) return 0;
-    std::vector<RadStream> st((size_t)(more + idle), nullptr);
-    size_t made = 0;
-    while (made < st.size() && rad_stream_create(&st[made], 0) == RAD_OK) ++made;
-    const int opened = std::max((int)made - idle, 0);
-    if (made < st.size())
+
+    int open_before = 0, idle_now = 0;
+    dev_stream_counts(c, &open_before, &idle_now);
+    int idle_normal = idle, idle_high = 0;
+    const bool has_aql = rad::aql::spare_priority_counts(c, &idle_normal, &idle_high);
+    if (has_aql) {
+        more = std::min(more, std::max(kMaxQueuesAhead - open_before, 0));
+        if (more <= 0) {
+            if (was >= 0) (void)rad_dev_set(was);
+            return 0;
+        }
+    }
+
+    const int target = idle_normal + idle_high + more;
+    const int target_high = target >= 4 ? 2 : (target >= 2 ? 1 : 0);
+    const int need_high = std::clamp(target_high - idle_high, 0, more);
+    const int need_normal = more - need_high;
+
+    std::vector<int> plan;
+    plan.reserve((size_t)target);
+    /* Hold existing spares of each priority first so the new openings create fresh queues
+     * instead of reusing spares or over-opening when g_spare is skewed toward one priority. */
+    for (int i = 0; i < idle_normal; ++i) plan.push_back(0);
+    for (int i = 0; i < idle_high; ++i) plan.push_back(1);
+    /* Interleave the first normal queue with the high-priority queues so cold reservation puts
+     * high queues at creation indices 1 (odd pipe) and 2 (even pipe), balancing both priorities
+     * across both hardware CP pipes. */
+    if (need_normal > 0 && need_high > 0) {
+        plan.push_back(0);
+        for (int i = 0; i < need_high; ++i) plan.push_back(1);
+        for (int i = 1; i < need_normal; ++i) plan.push_back(0);
+    } else {
+        for (int i = 0; i < need_high; ++i) plan.push_back(1);
+        for (int i = 0; i < need_normal; ++i) plan.push_back(0);
+    }
+
+    std::vector<RadStream> st;
+    st.reserve(plan.size());
+    int open_now = open_before;
+    bool failed = false;
+    for (int hi : plan) {
+        if (has_aql && (open_now - open_before >= more || open_now >= kMaxQueuesAhead)) break;
+        RadStream s = nullptr;
+        if (rad_stream_create(&s, hi) != RAD_OK) {
+            failed = true;
+            break;
+        }
+        st.push_back(s);
+        if (has_aql) dev_stream_counts(c, &open_now, nullptr);
+    }
+    const int opened = has_aql ? std::max(open_now - open_before, 0)
+                               : std::max((int)st.size() - idle, 0);
+    if (failed)
         RAD_WARN("fleet: card %d opened %d of %d queues ahead of its streams (%s)", c, opened, more,
                  rad_dev_last_error());
-    for (size_t k = 0; k < made; ++k) rad_stream_destroy(st[k]);
+    for (RadStream s : st) rad_stream_destroy(s);
     if (was >= 0) (void)rad_dev_set(was);
     return opened;
 }

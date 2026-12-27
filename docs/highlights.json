@@ -1,8 +1,14 @@
 {
   "schema_version": 1,
-  "build_label": "Radiance v2.13.0 + TP4-Lab (Dec 27: Hy4.1-Flash-INT4 PR #26, ML5 Waves 1-3 c=8 371.6 tok/s)",
-  "updated_cst": "Dec 27, 2026 · 4:46 a.m. CST",
+  "build_label": "Radiance v2.13.0 + TP4-Lab (Dec 27: R9700 MES Wedge Fix PR #25, DS4.1 CED+MM PR #27, Hy4.1-INT4 PR #26)",
+  "updated_cst": "Dec 27, 2026 · 7:46 a.m. CST",
   "highlights": [
+    {
+      "date_cst": "Dec 27, 2026",
+      "category": "Stability",
+      "title": "R9700 MES recycled-queue wedge fix (PR #25) and DeepSeek V4.1 unified CED + MM gate (PR #27)",
+      "summary": "Merged opticblu PR #25 keeping recycled AQL hardware queue priority immutable across TP4 swaps (fixing ROCm 7.2 AMDKFD_IOC_UPDATE_QUEUE / MES remap stalls and closing the a_cards_claim race), hardened with CAP_SYS_NICE high-priority refusal fallback and CP pipe-parity-aware spare selection so lane0 and lane1 never collide on Pipe 1. Merged opticblu PR #27 unifying RADIANCE_DS41_CED_MODE (default lab preserving 7,620 tok/s 64K cold prefill) with a per-batch multimodal gate, exact Replay SWA halo bounds, and safe pinned-buffer teardown."
+    },
     {
       "date_cst": "Dec 27, 2026",
       "category": "Models",
