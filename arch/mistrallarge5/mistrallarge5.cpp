@@ -1179,7 +1179,10 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
     m.gdp_cfg = s.gdp;
     m.gdp_cfg.n_head = s.gdp.n_head_all / world;
     {
-        int64_t gdp_pass = 4096;
+        /* Default 0 (unchunked) so 8K prefill keeps full weight/launch amortization when MoE
+         * intermediates are unchunked; set RADIANCE_ML5_GDP_PASS_ROWS=4096 with MOE_ROWS=4096
+         * when chunking the whole arena for 16K/32K prompt budgets. */
+        int64_t gdp_pass = 0;
         if (const char* ev = std::getenv("RADIANCE_ML5_GDP_PASS_ROWS")) {
             char* endp = nullptr;
             const long long v = std::strtoll(ev, &endp, 10);

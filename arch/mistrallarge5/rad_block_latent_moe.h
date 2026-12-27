@@ -165,11 +165,11 @@ inline int64_t ml5_env_pass_rows(const char* name, int64_t dflt) {
     return dflt;
 }
 inline int64_t ml5_dense_pass_rows(const Geom& g) {
-    const int64_t cap = ml5_env_pass_rows("RADIANCE_ML5_DENSE_PASS_ROWS", 4096);
+    const int64_t cap = ml5_env_pass_rows("RADIANCE_ML5_DENSE_PASS_ROWS", 0);
     return (cap > 0 && g.max_tok > cap) ? cap : g.max_tok;
 }
 inline int64_t ml5_shexp_pass_rows(const Geom& g) {
-    const int64_t cap = ml5_env_pass_rows("RADIANCE_ML5_SHEXP_PASS_ROWS", 4096);
+    const int64_t cap = ml5_env_pass_rows("RADIANCE_ML5_SHEXP_PASS_ROWS", 0);
     return (cap > 0 && g.max_tok > cap) ? cap : g.max_tok;
 }
 

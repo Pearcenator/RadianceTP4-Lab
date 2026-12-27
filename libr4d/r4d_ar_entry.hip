@@ -948,14 +948,14 @@ extern "C" int r4d_rad_ar_wres_write_read_had_quant_i8g_4rank(const RadArgs* a, 
     long rows_w = wcap / n;
     if (rows_w >= 2 && ((rows_w * n) % 1024) != 0) rows_w &= ~1L;
     if (rows_w < 1) return RAD_E_SHAPE;
-    /* 32 WGs for the exact coded two-shot all-reduce beside prompt experts (ktquant fc81ef0f41):
-     * with 8 blocks the collective outlived the routed experts it overlaps on lane 0.
-     * RADIANCE_AR4_NB_CAP_OV still overrides it in 1..32. */
+    /* Default 8 WGs for the exact coded two-shot all-reduce beside prompt experts so overlapped
+     * collectives do not saturate all 32 WGPs / PCIe fabric against lane-0 host-RAM expert reads
+     * on expert_tiered models; RADIANCE_AR4_NB_CAP_OV overrides in 1..32 (e.g. 32 on all-VRAM). */
     static const int kNbCapOv = [] {
         const char* e = std::getenv("RADIANCE_AR4_NB_CAP_OV");
-        if (!e || !*e) return 32;
+        if (!e || !*e) return 8;
         const int v = std::atoi(e);
-        return (v >= 1 && v <= 32) ? v : 32;
+        return (v >= 1 && v <= 32) ? v : 8;
     }();
     const int nb_cap_ov = (overlap && M > 64) ? kNbCapOv : 0;
     for (long r0 = 0; r0 < M; r0 += rows_w) {
