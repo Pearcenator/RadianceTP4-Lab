@@ -476,7 +476,7 @@ TEST(ds41_sizing_declares_name_the_real_graph_at_a_deep_context) {
  * gather and index_sel, and score a prompt's rows with the kernel the whole step takes. */
 TEST(ds41_rank_split_covers_every_row_once) {
     for (const int64_t aw : { 2, 3, 4, 6 }) for (const int64_t max_tok : { 256, 1024, 4096, 8192 }) {
-        deepseek41::Model m;
+        deepseek41::Model m{ deepseek41::CedConfig{} };
         m.g.world = (int)aw;
         m.aw = (int)aw;
         m.irows = std::min<int64_t>(max_tok, 256);
