@@ -681,6 +681,10 @@ public:
      * nothing can be given up. */
     int  reserve_checkpoint(uint64_t session, int64_t pos, const BlockHash& prefix,
                             int32_t* slot_out, const QueueProbe& queued = {});
+    /* The same for the end of the session's reply (--reply-snapshot), without costing the prompt
+     * its own snapshot, which a retry or a client that rewrites the reply resumes from. */
+    int  reserve_reply_checkpoint(uint64_t session, int64_t pos, const BlockHash& prefix,
+                                  int32_t* slot_out);
     /* The state for `prefix` is now in its slot; lookup() offers it only after this (Ckpt::valid). */
     void commit_checkpoint(const BlockHash& prefix);
     /* Retire an uncommitted reservation whose step save was skipped (request cancelled, missing
