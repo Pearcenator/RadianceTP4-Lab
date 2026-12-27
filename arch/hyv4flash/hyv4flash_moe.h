@@ -164,7 +164,8 @@ struct GatedMlp {
      * (or bf16) gate_up -- the fold's quantiser then issues nothing -- and a down fed by the
      * gate's codes (gfuse, which the fold writes too) or bf16. */
     bool writes_own_only() const {
-        return (!gate_up.q8 || gate_up.fed) && (!down.q8 || down.fed);
+        /* FP8 always quantises into width-shared q/s, even when q8/s8 are empty. */
+        return !gate_up.fp8 && !down.fp8 && (!gate_up.q8 || gate_up.fed) && (!down.q8 || down.fed);
     }
     /* Every buffer the arm writes (gate_up's product, the gate's code planes -- the fold's too --
      * its product, the output, and gate_up's input codes where it quantises them): excluded from
@@ -218,8 +219,8 @@ struct MoeWire {
      * experts; for the codebook forms (w4nl64a8h, w5nl64a8h, w6nl64a8h) the rotated E4M3 pairs of
      * the latent (`hr`, had_quant_act_fp8) and of the clamped product (`eff`); for int8 and IQR
      * experts their rotated int8 pairs (had_quant_act_i8g), with the product's E4M3 pair beside
-     * it for a codebook down projection behind a trellis gate_up. The latent's own E4M3 pair is
-     * declared for MoeQ's prepared-input check and read by nothing: the routed GEMMs read `hr`. */
+     * it for a codebook down projection behind a trellis gate_up. The latent's own E4M3 pair feeds
+     * unrotated w4a8 experts directly. Rotated experts read `hr` instead. */
     int declare(RadBuilder* b, Names& nm, const Shape& s, const Geom& g, int arm) {
         /* The rank's experts and width (whole experts: n_expert_r of the full width; sliced: all
          * of them, n_ff_exp_r wide); the router scores all of them. */
@@ -262,9 +263,7 @@ struct MoeWire {
             Geom gq = g;
             gq.w_bf16 = false;
             const bool i8 = arm == kArmI8;
-            /* The latent's E4M3 pair stays for every quantised arm: MoeQ::declare refuses a wire
-             * whose latent carries no codes (checked whether it is arena nothing reads -- it
-             * is, and the block still asks for it). */
+            /* MoeQ requires the latent pair even for arms that read only rotated codes. */
             RAD_ARCH_TRY(lat.declare_qs(b, nm, gq, nm.f("moe.latent"), L));
             RAD_ARCH_TRY(w.hr.declare_qs(b, nm, gq, nm.f("moe.latent_rot"), L, 0, i8, !i8));
             w.hr.q8_fed = w.hr.q8_rot = i8;
@@ -296,6 +295,15 @@ struct Ffn {
     /* MoE */
     MoeWire w{};
     Lin lat_in{}, lat_out{};
+    /* The latent's E4M3 codes for unrotated 4-bit experts (w4a8, Hy4.1-flash-INT4), written behind
+     * lat_in: MoeQ writes the rotated pair itself (`hr`) and reads this one as its producer's. */
+    rad_op op_lat_q = 0;
+    void quant_latent(RadCtx* c, int64_t r0, int64_t n) const {
+        const int64_t L = lat_in.N;
+        if (op_lat_q && n > 0)
+            RAD_ISSUE_N(c, op_lat_q, n, brow_slice(w.lat.x, r0, n, L), brow_slice(w.lat.q, r0, n, L),
+                        brow_slice(w.lat.s, r0, n, scale_groups(L)));
+    }
     MoeQ moe{};
     GatedMlp shared{};
     /* The shared arm rides MoeQ's pass (SharedSide): its buffers are marked
@@ -448,6 +456,12 @@ struct Ffn {
                                         { nm.ckpt("%s.routed_expert_down_proj.weight", mp) },
                                         act(xf), w.lat.x));
             lat_in.fed_codes = nullptr;
+            op_lat_q = 0;
+            if (!src->cfg.expert_bf16 && !src->cfg.expert_rot) {
+                op_lat_q = decl_quant_act(b, "quant_act_fp8", T, s.latent, RAD_SCALE_GROUP, w.lat.x,
+                                          w.lat.q, w.lat.s);
+                HY4_NEED(op_lat_q, "quant_act_fp8");
+            }
             Geom ge = g;
             ge.n_embd = s.latent;
             ge.n_ff_all = s.n_ff_exp;
@@ -541,6 +555,7 @@ struct Ffn {
             return;
         }
         lat_in.step(c, act(xf), w.lat.x, T, r0, n);
+        quant_latent(c, r0, n);
         moe.pass(c, T, r0, n, false);
         lat_out.step(c, w.lat, w.routed, T, r0, n);
         shared.step(c, xf, w.sout, T, r0, n);
@@ -564,6 +579,7 @@ struct Ffn {
             if (fused_tail) return true;
         } else {
             lat_in.step(c, act(xf), w.lat.x, T);
+            quant_latent(c, 0, T);
             t_routed_in.step(c, brows(w.lat.x, T), T);
             if (shared_side) {
                 /* The shared arm runs inside MoeQ's pass behind the routed gate_up so the

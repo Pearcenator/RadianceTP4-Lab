@@ -1,8 +1,14 @@
 {
   "schema_version": 1,
-  "build_label": "Radiance v2.13.0 + TP4-Lab (Dec 26: ML5 Waves 1-3 VRAM Reclamation, c=8 371.6 tok/s, PR #24)",
-  "updated_cst": "Dec 26, 2026 · 11:28 p.m. CST",
+  "build_label": "Radiance v2.13.0 + TP4-Lab (Dec 27: Hy4.1-Flash-INT4 PR #26, ML5 Waves 1-3 c=8 371.6 tok/s)",
+  "updated_cst": "Dec 27, 2026 · 4:46 a.m. CST",
   "highlights": [
+    {
+      "date_cst": "Dec 27, 2026",
+      "category": "Models",
+      "title": "Lossless Hy4.1-Flash-INT4 support reconciled from upstream PR #1734/#1740 (PR #26)",
+      "summary": "Merged opticblu PR #26 adding mixed-precision compressed-tensors INT4+FP8 import, stacked 3D INT4 experts, whole-head q_b sharding across 128x128 scale blocks, block-FP8 trunk/draft linears, and data/recipes/hy41-flash-int4.recipe for eniga/Hy4.1-Flash-INT4 at TP2/TP4. Preserves all TP4-Lab IQR-V4 Hy4.1-Flash speedups and legacy dfly.lc_* container compatibility with ABI 53 unchanged."
+    },
     {
       "date_cst": "Dec 26, 2026",
       "category": "Speed",

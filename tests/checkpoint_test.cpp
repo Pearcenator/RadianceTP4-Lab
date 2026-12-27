@@ -1174,6 +1174,93 @@ TEST(a_ct_int4_weight_is_imported_as_its_signed_codes_and_scales) {
     CHECK(!w.imported);
 }
 
+/* Hy4.1-flash-INT4's config: symmetric int4 g128 experts stacked as `X.experts.<p>_packed` [E, N,
+ * K/8] beside block-fp8 linears, under a top-level mixed-precision format with dynamic 8-bit float
+ * activations. Each expert is its own slice of codes and scales, the FP8 weight reads as FP8, and
+ * an `import codes=i8` rule widens int4 codes without changing a value. */
+TEST(a_mixed_precision_ct_checkpoint_reads_stacked_int4_experts_and_fp8) {
+    const char* act = "\"input_activations\":{\"num_bits\":8,\"type\":\"float\",\"dynamic\":true,"
+                      "\"strategy\":\"token\"},";
+    const std::string cfg = std::string(
+        "{\"model_type\":\"hy_v4_flash\",\"quantization_config\":{\"quant_method\":"
+        "\"compressed-tensors\",\"format\":\"mixed-precision\",\"config_groups\":{"
+        "\"moe_int4\":{\"format\":\"pack-quantized\",") + act +
+        "\"weights\":{\"num_bits\":4,\"type\":\"int\",\"symmetric\":true,\"strategy\":\"group\","
+        "\"group_size\":128,\"dynamic\":false}},"
+        "\"linear_fp8\":{\"format\":\"float-quantized\"," + act +
+        "\"weights\":{\"num_bits\":8,\"type\":\"float\",\"symmetric\":true}}}}}";
+    const Ct e0 = make_ct(4, 256, 128, 1), e1 = make_ct(4, 256, 128, 9), lin = make_ct(4, 256, 128, 4);
+    std::vector<T> a, ts;
+    add_ct(&a, "e0", e0);
+    add_ct(&a, "e1", e1);
+    T pk{ "m.experts.gate_up_proj_packed", "I32", { 2, 4, 32 }, a[0].bytes };
+    pk.bytes.insert(pk.bytes.end(), a[2].bytes.begin(), a[2].bytes.end());
+    T sc{ "m.experts.gate_up_proj_scale", "BF16", { 2, 4, 2 }, a[1].bytes };
+    sc.bytes.insert(sc.bytes.end(), a[3].bytes.begin(), a[3].bytes.end());
+    ts.push_back(pk);
+    ts.push_back(sc);
+    add_ct(&ts, "lin", lin);
+    ts.push_back(fp8("gate.weight", { 256, 256 }));
+    ts.push_back(bf16("gate.weight_scale", { 2, 2 }, 0.5f));
+    Checkpoint ck;
+    REQUIRE_OK(open_ck(ck, ts, cfg.c_str()));
+    CHECK(ck.import_refusal().empty());
+    CHECK(ck.imports() == Checkpoint::Import::CtInt4);
+    Program prog;
+    for (int i = 0; i < 2; ++i) {
+        prog.name_map.push_back(map(i ? "x1" : "x0", RAD_MAP_COPY, { "m.experts.gate_up_proj" }));
+        prog.name_map.back().src_index[0] = i;
+    }
+    expect_resolve_fail(ck, map("stack", RAD_MAP_COPY, { "m.experts.gate_up_proj" }),
+                        "must name one expert", RAD_E_SHAPE);
+    expect_resolve_fail(ck, map("bad", RAD_MAP_COPY, { "m.experts.gate_up_proj" }, { 2 }),
+                        "cannot be sliced", RAD_E_SHAPE);
+    prog.name_map.push_back(map("lin", RAD_MAP_COPY, { "lin.weight" }));
+    prog.name_map.push_back(map("gate", RAD_MAP_COPY, { "gate.weight" }));
+    CkptWeight w;
+    std::string why;
+    for (int i = 0; i < 2; ++i) {
+        const Ct& c = i ? e1 : e0;
+        REQUIRE_EQ(ckpt_resolve(ck, prog, i ? "x1" : "x0", false, &w, &why), RAD_OK);
+        REQUIRE(w.imported);
+        CHECK_EQ(w.rows, (int64_t)4);
+        CHECK_EQ(w.cols, (int64_t)256);
+        CHECK_EQ(w.enc.plane[0].dtype, (uint32_t)RAD_I4);
+        CHECK_EQ(w.enc.plane[1].dtype, (uint32_t)RAD_BF16);
+        CHECK_EQ(w.enc.plane[1].block[1], (int64_t)128);
+        std::vector<uint8_t> codes(4 * 128), scales(4 * 2 * 2);
+        REQUIRE_EQ(ckpt_plane_rows(w, 0, 0, 4, codes.data(), &why), RAD_OK);
+        REQUIRE_EQ(ckpt_plane_rows(w, 1, 0, 4, scales.data(), &why), RAD_OK);
+        int bad = 0;
+        for (int64_t e = 0; e < 4 * 256; ++e)
+            bad += (int)rad_load_f32(codes.data(), RAD_I4, e) != c.q[(size_t)(e / 256)][(size_t)(e % 256)];
+        for (int64_t g = 0; g < 8; ++g)
+            bad += rad_load_f32(scales.data(), RAD_BF16, g) != c.scale[(size_t)g];
+        CHECK_EQ(bad, 0);
+    }
+    REQUIRE_EQ(ckpt_resolve(ck, prog, "gate", false, &w, &why), RAD_OK);
+    CHECK_EQ(w.enc.plane[0].dtype, (uint32_t)RAD_F8E4M3);
+    CHECK_EQ(w.enc.plane[1].block[0], (int64_t)128);
+
+    REQUIRE_EQ(ckpt_resolve(ck, prog, "lin", false, &w, &why), RAD_OK);
+    ImportForm f;
+    REQUIRE_OK(ckpt_import_form_parse({ { "codes", "i8" } }, &f, &why));
+    REQUIRE_EQ(ckpt_import_form(&w, f, &why), RAD_OK);
+    REQUIRE_EQ(w.enc.n_planes, 2);
+    CHECK_EQ(w.enc.plane[0].dtype, (uint32_t)RAD_I8);
+    CHECK_EQ(w.rounded, (int64_t)0);
+    std::vector<uint8_t> wide(4 * 256);
+    REQUIRE_EQ(ckpt_plane_rows(w, 0, 0, 4, wide.data(), &why), RAD_OK);
+    int bad = 0;
+    for (int64_t e = 0; e < 4 * 256; ++e)
+        bad += (int)(int8_t)wide[(size_t)e] != lin.q[(size_t)(e / 256)][(size_t)(e % 256)];
+    CHECK_EQ(bad, 0);
+    ts.push_back({ "m.experts.gate_up_proj_g_idx", "I32", { 256 }, std::vector<uint8_t>(256 * 4) });
+    Checkpoint reordered;
+    REQUIRE_OK(open_ck(reordered, ts, cfg));
+    expect_resolve_fail(reordered, prog, "x0", "act-order", RAD_E_UNSUPPORTED);
+}
+
 /* What is not read is refused, not misread: a weight with no zero point under an asymmetric
  * config, a zero point beside a weight the config calls symmetric, and a scale plane that is not
  * one per group. */
@@ -1473,6 +1560,8 @@ TEST(an_import_rule_keeps_gptq_scales_in_their_shipped_f16) {
     for (size_t i = 0; i < want.size(); ++i) differ += as_bf16[i] != want[i];
     CHECK(differ > 0);                       /* the default import rounds the scales */
     ImportForm f;
+    f.codes = RAD_I8;
+    CHECK_EQ(ckpt_import_form(&w, f, &why), (int)RAD_E_INVAL);   /* widening is CT-INT4 only */
     f.codes = RAD_U4;
     f.zero = RAD_U4;
     f.scale = RAD_F16;

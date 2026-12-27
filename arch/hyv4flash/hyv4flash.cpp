@@ -121,7 +121,7 @@ struct Model {
     Tap t_embed{}, t_hc_head{}, t_final{};
     bool force_absorbed = false;
     Calib calib{};   /* --calib-dir: the trunk's Hessians (hyv4flash_calib.h) */
-    Codes codes{};   /* the int8 trunk linears' code pair (hyv4flash_common.h, Lin) */
+    Codes codes{};   /* int8 and FP8 activation pairs (hyv4flash_common.h, Lin) */
     Vision vision{}; /* the tower, served on encoder passes (hyv4flash_vision.h) */
     /* A media step's encoder rows, every rank's: the core hands rank 0 the rows and the others
      * zeros (RadBatch::mm_rows), and the embedding here is replicated, so the rows are summed
@@ -367,7 +367,7 @@ struct Decl {
             rad_enc_format(&e, en, sizeof en);
             m.df.why_buf = std::string("'") + name + "' is " + en +
                            ", which a draft linear does not read (bf16, int8 i8*bf16[1x128] "
-                           "optionally /fwht128, IQ8R, or a form the rotated int8 GEMM decodes)";
+                           "optionally /fwht128, IQ8R, or block fp8)";
             m.df.refuse(m.df.why_buf.c_str());
         }
         return mat(name, shape, shard, parts);
@@ -552,10 +552,11 @@ static int drafter(RadBuilder* b, Model& m) {
         if (m.df.cfg_post_norm == 1 && !post_on)
             m.df.refuse("dfly_attn_post_proj_norm is true but a draft layer lacks post_proj_norm.weight");
         RAD_ARCH_TRY(d.f32(fnorm, { s.n_embd }));
-        /* The config does not state the drafter's MLP width; the checkpoint's down projection
-         * does (9216, three times the hidden size, in the release). */
-        RAD_ARCH_TRY(mlp(d, nm, s, scope, nm.ckpt("%s.mlp", pre), 0, false, 3 * s.n_embd));
-        const int64_t ff = d.extent(nm.f("%s.ffn_down.weight", scope), 1, 3 * s.n_embd);
+        /* Use dfly_intermediate_size when stated, else read from the checkpoint down projection
+         * (9216, three times the hidden size, in the release). */
+        const int64_t ff_dflt = m.df.ff_cfg > 0 ? m.df.ff_cfg : 3 * s.n_embd;
+        RAD_ARCH_TRY(mlp(d, nm, s, scope, nm.ckpt("%s.mlp", pre), 0, false, ff_dflt));
+        const int64_t ff = d.extent(nm.f("%s.ffn_down.weight", scope), 1, ff_dflt);
         if (i == 0) m.df.ff = ff;
         if (ff != m.df.ff || ff % s.world)
             m.df.refuse(ff != m.df.ff ? "the draft layers' MLP widths differ"
@@ -563,20 +564,20 @@ static int drafter(RadBuilder* b, Model& m) {
     }
     Decl d{ b, m, (int)(s.n_layer + s.dfly_layers), access, &m.df.w, 1, &defer };
     const int64_t E = s.n_embd;
-    /* The correction's three linears split over the ranks as the drafter's own declare reads them
-     * (hyv4flash_dfly.h): gate and up by rows, down by columns. A plain weight takes this rank's
-     * share here, which the drafter's bf16 gemm_nt reads directly; a quantised one stays whole and
-     * the drafter's Lin slices its views. */
+    /* The correction's linears split over the ranks as the drafter's own declare reads them
+     * (hyv4flash_dfly.h): gate and up by rows, down by columns, logit_correction.out_proj by
+     * vocabulary rows. A plain weight takes this rank's share here, which the drafter's bf16
+     * gemm_nt reads directly; a quantised one stays whole and the drafter's Lin slices its views. */
     Decl ds{ b, m, (int)(s.n_layer + s.dfly_layers), access, &m.df.w, s.world, &defer };
-    const bool chain_split = s.world > 1 && E % s.world == 0;
-    const int chain_row = chain_split ? RAD_SHARD_ROW : RAD_SHARD_NONE;
-    const int chain_col = chain_split ? RAD_SHARD_COL : RAD_SHARD_NONE;
-    const bool lc_split = s.world > 1 && m.df.lc_inter > 0 && m.df.lc_inter % s.world == 0;
-    const int lc_row = lc_split ? RAD_SHARD_ROW : RAD_SHARD_NONE;
-    const int lc_col = lc_split ? RAD_SHARD_COL : RAD_SHARD_NONE;
-    const int vocab_row = (s.world > 1 && s.n_vocab % s.world == 0) ? RAD_SHARD_ROW : RAD_SHARD_NONE;
-    struct OneW { const char* name; const char* src; bool gain; int64_t rows, cols; bool linear; int shard; };
-    std::vector<OneW> one = {
+    struct Entry {
+        std::string name;
+        const char* src;
+        bool gain;
+        int64_t rows, cols;
+        bool linear;
+        int shard;
+    };
+    std::vector<Entry> one = {
         { "dfly.fusion.weight", "mtp_fusion.eh_proj.weight", false, E, 2 * E, true, RAD_SHARD_NONE },
         { "dfly.fusion_embed_norm.weight", "mtp_fusion.enorm.weight", true, E, 0, false, RAD_SHARD_NONE },
         { "dfly.fusion_hidden_norm.weight", "mtp_fusion.hnorm.weight", true, E, 0, false, RAD_SHARD_NONE },
@@ -586,27 +587,50 @@ static int drafter(RadBuilder* b, Model& m) {
         one.push_back({ "dfly.fusion_gate1", "mtp_fusion.gate1", true, E, 0, false, RAD_SHARD_NONE });
         one.push_back({ "dfly.fusion_gate2", "mtp_fusion.gate2", true, E, 0, false, RAD_SHARD_NONE });
     }
-    if (m.df.logit_correction && !m.df.hidden_correction) {
-        one.push_back({ "dfly.lc_embed_norm.weight", "logit_correction.embed_norm.weight", true, E, 0, false, RAD_SHARD_NONE });
-        one.push_back({ "dfly.lc_hidden_norm.weight", "logit_correction.hidden_norm.weight", true, E, 0, false, RAD_SHARD_NONE });
-        one.push_back({ "dfly.lc_gate.weight", "logit_correction.gate_proj.weight", false, m.df.lc_inter, 2 * E, true, lc_row });
-        one.push_back({ "dfly.lc_up.weight", "logit_correction.up_proj.weight", false, m.df.lc_inter, 2 * E, true, lc_row });
-        one.push_back({ "dfly.lc_down.weight", "logit_correction.down_proj.weight", false, m.df.lc_rank, m.df.lc_inter, false, lc_col });
-        one.push_back({ "dfly.lc_out.weight", "logit_correction.out_proj.weight", false, s.n_vocab, m.df.lc_rank, false, vocab_row });
-        one.push_back({ "dfly.lc_slot_scale", "logit_correction.slot_scale", true, m.df.lc_slots, 0, false, RAD_SHARD_NONE });
-    } else if (m.df.hidden_correction && !m.df.logit_correction) {
+    if (m.df.hidden_correction) {
+        const int64_t hc_ff = m.df.hc_ff > 0 ? m.df.hc_ff : E;
+        const bool hc_split = s.world > 1 && hc_ff % s.world == 0;
+        const int hc_row = hc_split ? RAD_SHARD_ROW : RAD_SHARD_NONE;
+        const int hc_col = hc_split ? RAD_SHARD_COL : RAD_SHARD_NONE;
         one.push_back({ "dfly.correct_embed_norm.weight", "hidden_correction.embed_norm.weight", true, E, 0, false, RAD_SHARD_NONE });
         one.push_back({ "dfly.correct_hidden_norm.weight", "hidden_correction.hidden_norm.weight", true, E, 0, false, RAD_SHARD_NONE });
-        one.push_back({ "dfly.correct_gate.weight", "hidden_correction.gate_proj.weight", false, E, 2 * E, true, chain_row });
-        one.push_back({ "dfly.correct_up.weight", "hidden_correction.up_proj.weight", false, E, 2 * E, true, chain_row });
-        one.push_back({ "dfly.correct_down.weight", "hidden_correction.down_proj.weight", false, E, E, true, chain_col });
+        one.push_back({ "dfly.correct_gate.weight", "hidden_correction.gate_proj.weight", false, hc_ff, 2 * E, true, hc_row });
+        one.push_back({ "dfly.correct_up.weight", "hidden_correction.up_proj.weight", false, hc_ff, 2 * E, true, hc_row });
+        one.push_back({ "dfly.correct_down.weight", "hidden_correction.down_proj.weight", false, E, hc_ff, true, hc_col });
     }
-    const int64_t conf_w = m.df.conf_with_lc ? E + m.df.lc_rank : E;
+    if (m.df.logit_correction) {
+        /* Probe before mapping. Conversion sees neither key and writes upstream names.
+         * Older TP4-Lab containers use the short prefix for the entire correction. */
+        RadEncoding enc{};
+        auto& lc = m.df.lc_prefix;
+        if (!weight_enc(b, nm.f("%sgate.weight", lc.c_str()), &enc) &&
+            weight_enc(b, nm.f("dfly.lc_gate.weight"), &enc))
+            lc = "dfly.lc_";
+        const int64_t lc_ff = m.df.lc_inter > 0 ? m.df.lc_inter : E;
+        const int64_t lc_rank = m.df.lc_rank > 0 ? m.df.lc_rank : 128;
+        const bool lc_split = s.world > 1 && lc_ff % s.world == 0;
+        const int lc_row = lc_split ? RAD_SHARD_ROW : RAD_SHARD_NONE;
+        const int lc_col = lc_split ? RAD_SHARD_COL : RAD_SHARD_NONE;
+        const int lc_vocab_row = (s.world > 1 && s.n_vocab % s.world == 0) ? RAD_SHARD_ROW : RAD_SHARD_NONE;
+        one.push_back({ lc + "embed_norm.weight", "logit_correction.embed_norm.weight", true, E, 0, false, RAD_SHARD_NONE });
+        one.push_back({ lc + "hidden_norm.weight", "logit_correction.hidden_norm.weight", true, E, 0, false, RAD_SHARD_NONE });
+        one.push_back({ lc + "gate.weight", "logit_correction.gate_proj.weight", false, lc_ff, 2 * E, true, lc_row });
+        one.push_back({ lc + "up.weight", "logit_correction.up_proj.weight", false, lc_ff, 2 * E, true, lc_row });
+        one.push_back({ lc + "down.weight", "logit_correction.down_proj.weight", false, lc_rank, lc_ff, true, lc_col });
+        one.push_back({ lc + "out.weight", "logit_correction.out_proj.weight", false, s.n_vocab, lc_rank, m.df.own_head, lc_vocab_row });
+        if (m.df.own_head)
+            one.push_back({ "dfly.output.weight", "lm_head.weight", false, s.n_vocab, E, true, lc_vocab_row });
+        if (m.df.lc_slots > 0)
+            one.push_back({ lc + "slot_scale", "logit_correction.slot_scale", true, m.df.lc_slots, 0, false, RAD_SHARD_NONE });
+    }
     one.push_back({ "dfly.output_norm.weight", "final_norm.weight", true, E, 0, false, RAD_SHARD_NONE });
-    one.push_back({ "dfly.confidence.weight", "confidence_head.proj.weight", false, 1, conf_w, false, RAD_SHARD_NONE });
-    one.push_back({ "dfly.confidence.bias", "confidence_head.proj.bias", true, 1, 0, false, RAD_SHARD_NONE });
+    if (m.df.enable_conf) {
+        const int64_t conf_in = E + (m.df.logit_correction && m.df.conf_with_lc ? m.df.lc_rank : 0);
+        one.push_back({ "dfly.confidence.weight", "confidence_head.proj.weight", false, 1, conf_in, false, RAD_SHARD_NONE });
+        one.push_back({ "dfly.confidence.bias", "confidence_head.proj.bias", true, 1, 0, false, RAD_SHARD_NONE });
+    }
     for (const auto& w : one) {
-        const char* name = nm.f("%s", w.name);
+        const char* name = nm.f("%s", w.name.c_str());
         RAD_ARCH_TRY(map_copy(b, name, nm.ckpt("%s.%s", dp, w.src)));
         Decl& dd = w.shard == RAD_SHARD_NONE ? d : ds;
         if (w.gain) RAD_ARCH_TRY(dd.f32(name, { w.rows }));
@@ -1228,7 +1252,7 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
                                       ? "coupled proposals (x~Q, Q the T1 softmax of each chain "
                                         "step's top 8, mtp_couple_propose a step)"
                                       : "greedy proposals",
-                                  m.df.n_quant ? nm.f("%d of its linears int8", m.df.n_quant)
+                                  m.df.n_quant ? nm.f("%d of its linears quantised", m.df.n_quant)
                                                : "bf16 linears")
                            : "declared (not served)",
              vit ? "served" : vit_weights ? "declared (not served)" : "left out",
@@ -1501,14 +1525,14 @@ static void step(RadCtx* c, const RadBatch* batch) {
  * The sparse latent group can stream (--kv-resident): the attention declares the streamed store
  * and the resolve (hyv4flash_attn.h).
  *
- * No draft depth: DFly2 serves 1 to 5 (hyv4flash_dfly.h), but what a draft pass costs against a
- * verify row is not measured, so `--num-speculative-tokens auto` keeps
+ * No draft depth: DFly2 serves 1 to 5 and DFly2.1 serves 1 to 7 (hyv4flash_dfly.h), but what a
+ * draft pass costs against a verify row is not measured, so `--num-speculative-tokens auto` keeps
  * speculation off and a deployment asks for the depth it wants.
  *
- * With DFly2 in the container the depth is fixed in the sense the core reads it for
- * `--draft-suffix`: the block is the verify window (block = max_spec + 1), so a suffix chain is
- * cut to num-speculative-tokens rather than widening the window past the block, which DFly2 would
- * decline. With no depth stated, `auto` and rad-convert are unaffected. */
+ * With DFly in the container the depth is fixed in the sense the core reads it for
+ * `--draft-suffix`: a suffix chain is cut to num-speculative-tokens rather than widening the
+ * window past the drafter's block, which DFly would decline. With no depth stated, `auto` and
+ * rad-convert are unaffected. */
 static int probe(const RadModelMeta* meta, RadArchProbe* out) {
     if (!meta || !out) return RAD_E_INVAL;
     out->draft_depth_fixed = top(meta, "dfly_num_hidden_layers", 0) > 0 ? 1 : 0;
