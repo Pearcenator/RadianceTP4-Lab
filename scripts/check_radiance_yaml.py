@@ -6,7 +6,7 @@ Optional, offline, stdlib only. Not a YAML parser and not a substitute for the l
 script passes can still be refused by it. Block-style mappings only, one line at a time;
 flow mappings such as `{a: 1}` and `<<` merge keys are not interpreted.
 
-Checks, written against Radiance v2.11.0:
+Checks, written against Radiance v2.13.0:
   1. bad-on-off (error). The on/off keys (draft-coupling, draft-depth-load,
      draft-depth-load-late, draft-suffix, plus any --onoff-key) reach the flag parser as the
      scalar's text, quoted or not (config.cpp `scalar_text`; ryml does not turn `on` into a

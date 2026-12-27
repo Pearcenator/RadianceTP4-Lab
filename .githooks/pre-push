@@ -5,11 +5,11 @@
 # Enforces on every push:
 #   1. Dashboard, summary SVG, highlights, and README.md are in exact sync
 #      (scripts/record_benchmark.py --check).
-#   2. Pushing to main runs ./scripts/pr_gate.sh and blocks pushing significant
-#      code/config/benchmark commits unless docs/highlights.json (and synced
-#      README.md / docs/index.html) was updated in the pushed range.
-#      For trivial non-user-facing maintenance on main, override explicitly with:
-#      RADIANCE_ALLOW_NO_HIGHLIGHT=1 git push ...
+#   2. Pushing to main blocks uncommitted local edits in critical tracked paths
+#      (override with RADIANCE_ALLOW_DIRTY_PUSH=1), runs ./scripts/pr_gate.sh,
+#      warns if pushing main to github while origin/main differs, and blocks
+#      pushing significant code/config/benchmark commits unless docs/highlights.json
+#      was updated in the pushed range (override with RADIANCE_ALLOW_NO_HIGHLIGHT=1).
 set -euo pipefail
 
 ROOT="$(git rev-parse --show-toplevel)"
@@ -37,6 +37,30 @@ while read -r local_ref local_sha remote_ref remote_sha; do
 done
 
 if [[ "$PUSHING_MAIN" == "1" ]]; then
+  if [[ "${RADIANCE_ALLOW_DIRTY_PUSH:-0}" != "1" ]]; then
+    DIRTY_PATHS="$(
+      {
+        git diff --name-only -- configs/ docs/highlights.json docs/benchmarks/ README.md TP4-LAB.md libr4d/
+        git diff --cached --name-only -- configs/ docs/highlights.json docs/benchmarks/ README.md TP4-LAB.md libr4d/
+      } | sort -u
+    )"
+    if [[ -n "$DIRTY_PATHS" ]]; then
+      echo "" >&2
+      echo "FAIL [pre-push]: Refusing to push main with uncommitted edits in tracked critical paths:" >&2
+      printf '%s\n' "$DIRTY_PATHS" | sed 's/^/  - /' >&2
+      echo "Commit or stash these changes first (or override with: RADIANCE_ALLOW_DIRTY_PUSH=1 git push ...)." >&2
+      exit 1
+    fi
+  fi
+
+  if [[ "$REMOTE_NAME" == "github" ]]; then
+    ORIGIN_MAIN_SHA="$(git rev-parse --verify refs/remotes/origin/main 2>/dev/null || true)"
+    if [[ -z "$ORIGIN_MAIN_SHA" || "$ORIGIN_MAIN_SHA" != "$MAIN_LOCAL_SHA" ]]; then
+      echo "WARN [pre-push]: Pushing main (${MAIN_LOCAL_SHA:0:8}) to github while origin/main is '${ORIGIN_MAIN_SHA:0:8}'." >&2
+      echo "WARN [pre-push]: Push to origin (Gitea) as well (or use ./scripts/push_main.sh) so HEAD == origin/main == github/main." >&2
+    fi
+  fi
+
   echo "[pre-push] Pushing to main (${REMOTE_NAME}); running ./scripts/pr_gate.sh..."
   BASE_REF="origin/main"
   if [[ "$MAIN_REMOTE_SHA" != "$ZERO_SHA" ]] && git cat-file -e "${MAIN_REMOTE_SHA}^{commit}" 2>/dev/null; then

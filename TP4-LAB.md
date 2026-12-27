@@ -15,7 +15,13 @@
 
 The live canonical benchmark table, SVG chart, and per-model production configs are maintained automatically from `docs/benchmarks/history.json` in [`README.md`](README.md#active-production-models--verified-configs) and the interactive dashboard at [pearcenator.github.io/RadianceTP4-Lab](https://pearcenator.github.io/RadianceTP4-Lab/). Default live model on `aibuild:11437`: **Hy4.1 Flash** ([`configs/tp4-hy41-flash.yaml`](configs/tp4-hy41-flash.yaml), `RADIANCE_HY4_INDEXER=fp8`). Hy4 Flash Auto Router (`tp4-hy4-flash-ar.yaml`) has been retired.
 
-### Wave 5 Results (`v2.12.1`, `210 W / -70 mV`, `tp-wire: exact`)
+### Active `v2.13.0` Highlights (`ABI 53`, `210 W / -70 mV`, `tp-wire: exact`)
+
+- **Base release & merge notes:** Rebased on upstream **Radiance `v2.13.0`** (`fdf733d9`, `RAD_ABI_VERSION = 53`; full merge record in [`docs/merges/2026-12-23-v2.13.0.md`](docs/merges/2026-12-23-v2.13.0.md)), carrying 33 upstream PRs plus the TP4-Lab kernel, preset, and plugin stacks.
+- **Dashboard & KLD policy:** Replaced 16K prefill highlights with `64K` cold prefill as the sole headline prefill metric and structured `c=4`, `c=8`, and `c=16` aggregate concurrency metrics across the dashboard, SVG, and `README.md`. All published mean KLD and Top-1 scores are measured against original native unquantized release checkpoints (never quant-to-quant).
+- **TP4 speed, stability & context:** Unlocked prefix-cached AQL `peer_inflight` barrier elimination and `KW=11` `N=1024..1536` decode, landed R9700 MES recycled-queue wedge fixes (PR #25), lossless `Hy4.1-Flash-INT4` import/recipe support (PR #26), DeepSeek V4.1 unified CED + multimodal gate (PR #27), Mistral Flash 422B Wave 1–3 concurrency/arena speedups (`c=8 371.6 tok/s`) plus 1M streaming KV, 512K per-lane context on DeepSeek V4.1 and Mistral Nano 95B, and native Apache-2.0 `ktq_eblock` lossless BF16 Engram support.
+
+### Historical Wave 5 Results (`v2.12.1`, `210 W / -70 mV`, `tp-wire: exact`)
 
 - **Muse Glimmer 1.5 30B `IQ8R` Wave G0 (`--passes 5`, `d15`):** `couple_d15` (`draft-coupling: "on"`, `draft-verify: traversal`, `draft-suffix: "off"`) hit **`263.1 tok/s`** (`p99 21.8 ms`, `TTFT p50 83 ms`, `file_edit 339.1`, `summarization 384.6`); `base_d15` `251.3` (`16K/32K/64K` PF `5,384 / 5,436 / 5,196 tok/s`); `both_d15` `248.9`; `suffix_d15` `220.9` (`draft-suffix` hurts DFlash2 `d15`).
 - **DeepSeek V4.1 V2 Engram A/B (TP4 `256 GiB`, `--passes 3`, cold cache on disk arms):**
@@ -68,7 +74,7 @@ The live canonical benchmark table, SVG chart, and per-model production configs 
 8. **Post-v2.12.0 host-test & regression fix pass (`146eb1fc`):** Fixed all 6 reproduced host unit failures (`abi_layout_test`, `plugin_test`, `format_test`, `relayout_iqr_test`, `arch_test`, `ref_test`) plus restored `draft_hybrid` default off, AQL peer-barrier gating, twoshot TP4 ring order, Glimmer `d15`, `i8a8` wide `KW=8` (`SINGLE=false`), and `ar_mhc_post_wide_launch` `M<=96` (`211/211` host `-L unit -LE gpu` passing, 2 skipped).
 9. **`reasoning_effort` server fix pass & `block-fp8` refusal (post-`146eb1fc`):** Fixed 7 `reasoning_effort` bugs across `oai.cpp`, `oai_responses.cpp`, `admin.cpp`, `server.cpp`, and `engine_diagnose.cpp` (integer `1..100` handling, `"xhigh" -> "100"` under `RADIANCE_DS41_EFFORT_TIERS=1`, probing `template_accepts_int_effort` so non-DeepSeek models stay untouched, mapping deployment defaults before `is_off_effort`, ignoring `null`/`""` kwargs, syncing `enable_thinking` in place, and `/tokenize` + `/v1/responses` + diagnose parity), and added a clear `"block fp8"` refusal for retired `fp8_e4m3*e8m0[32x32]` weights (`arch/common/rad_linear.h`).
 10. **Playbook & queue:** Reusable workflow lives at [`docs/PEARCE_MODEL_OPTIMIZATION_RUNBOOK.md`](docs/PEARCE_MODEL_OPTIMIZATION_RUNBOOK.md); active Wave 5 and Muse Glimmer 1.5 `IQ8R`/KTQ queue lives at [`docs/OPTIMIZATION_QUEUE.md`](docs/OPTIMIZATION_QUEUE.md).
-11. **`v2.12.1` merge (`b5ffb266`, Gitea PR #37):** Merged upstream `60883f88` (ABI 52 unchanged; 0 of 20 carried PRs superseded). Resolved 5 textual conflicts, kept `loc_forget()` on `aql.cpp`'s `pin_job_join` fast path, wrapped `engine_bringup.cpp`'s `else if (card)` pinning span in `TpCardPause` for gfx1201 CWSR safety, and kept `r4d_gemm_bf16_nt_m64.hip` 1D grid fix. Verified `211/211` host unit tests passing (0 failed) on `/srv/radiance-flash/tp4-main-v2121/build`.
+11. **`v2.12.1` merge (`b5ffb266`, Gitea PR #37):** Merged upstream `60883f88` (plugin ABI unchanged from `v2.12.0`; 0 of 20 carried PRs superseded). Resolved 5 textual conflicts, kept `loc_forget()` on `aql.cpp`'s `pin_job_join` fast path, wrapped `engine_bringup.cpp`'s `else if (card)` pinning span in `TpCardPause` for gfx1201 CWSR safety, and kept `r4d_gemm_bf16_nt_m64.hip` 1D grid fix. Verified `211/211` host unit tests passing (0 failed) on `/srv/radiance-flash/tp4-main-v2121/build`.
 
 ## Standing Automatic Checklist (Every Push, Rebase, or Benchmark Run)
 
@@ -78,6 +84,22 @@ Whenever a push, rebase, or benchmark pass lands in this repo, automatically run
 3. Re-sync the live Codeberg PR table via `python3 scripts/sync_upstream_prs.py --write` whenever carried upstream PRs change.
 4. Run `./scripts/pr_gate.sh --base origin/main` (and keep `.githooks/pre-push` active via `git config core.hooksPath .githooks`).
 5. Merge cleanly into `main` via Gitea PR (`origin`), push `main` to GitHub (`github`), verify `HEAD == origin/main == github/main`, and confirm GitHub Pages (`pearcenator.github.io/RadianceTP4-Lab/`) reports `status: built`.
+
+## Container Image (GHCR)
+
+Pre-built 4x R9700 (`gfx1201`, ABI 53) lab runtime images are published to GitHub Container Registry at **`ghcr.io/pearcenator/radiance-tp4-lab:latest`** (and pinned per release as `:vX.Y.Z-tp4lab.<N>` and `:sha-<short7>`):
+
+```sh
+docker pull ghcr.io/pearcenator/radiance-tp4-lab:latest
+docker run --rm -it --device /dev/kfd --device /dev/dri \
+  --security-opt seccomp=unconfined --ipc=host \
+  -p 11437:11437 \
+  -v /srv/models:/models:ro \
+  -v "$PWD/configs:/configs:ro" \
+  -e RADIANCE_HY4_INDEXER=fp8 \
+  ghcr.io/pearcenator/radiance-tp4-lab:latest \
+  --config /configs/tp4-hy41-flash.yaml
+```
 
 ## Building for 4x R9700 (`gfx1201`, ROCm 7.2)
 
@@ -89,4 +111,4 @@ cmake -S . -B build -G Ninja \
 cmake --build build -j
 ```
 
-If serving Qwen 4 35B OpenCast, build the v2 `RadianceOpenCast` plugin in `Release` mode against this tree's `abi/` headers (for ABI 52) and copy `opencast.so` into `build/radiance_home/kernels/opencast.so`.
+If serving Qwen 4 35B OpenCast, build the v2 `RadianceOpenCast` plugin in `Release` mode against this tree's `abi/` headers (for ABI 53) and copy `opencast.so` into `build/radiance_home/kernels/opencast.so`.

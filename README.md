@@ -113,6 +113,20 @@ RADIANCE_HC_QUANT_E4M3=1 \
 
 > **ABI note:** `RAD_ABI_VERSION` is `53`. Build `radiance`, in-tree plugins (`build/radiance_home/kernels/*.so`), and any out-of-tree plugin (such as v2 `opencast.so`) against the same checkout.
 
+### Docker / GHCR (4x R9700 Lab Image)
+
+```sh
+docker pull ghcr.io/pearcenator/radiance-tp4-lab:latest
+docker run --rm -it --device /dev/kfd --device /dev/dri \
+  --security-opt seccomp=unconfined --ipc=host \
+  -p 11437:11437 \
+  -v /srv/models:/models:ro \
+  -v "$PWD/configs:/configs:ro" \
+  -e RADIANCE_HY4_INDEXER=fp8 \
+  ghcr.io/pearcenator/radiance-tp4-lab:latest \
+  --config /configs/tp4-hy41-flash.yaml
+```
+
 ## Consolidated Single-Model Repos
 
 Earlier single-model experiment repos are archived and redirect here:
@@ -287,7 +301,7 @@ ctest --preset full   # host + gpu + out-of-tree plugin rebuild (oot)
 | [`docs/PREPARING_YOUR_RIG.md`](docs/PREPARING_YOUR_RIG.md) | Bare-metal setup guide for a multi-GPU AMD Linux host |
 | [`docs/TOOLS.md`](docs/TOOLS.md) | CLI tools (`rad-convert`, `rad-info`, `rad-kbench`, `rad-tune`, `rad-sidecar`, `rad-yaml`, etc.) and recipe syntax |
 | [`docs/ARCHITECTURES.md`](docs/ARCHITECTURES.md) | Supported model plugins, geometry and per-family notes |
-| [`docs/PLUGIN.md`](docs/PLUGIN.md) | Writing kernel, architecture and quantiser `.so` plugins (ABI 51) |
+| [`docs/PLUGIN.md`](docs/PLUGIN.md) | Writing kernel, architecture and quantiser `.so` plugins (ABI 53) |
 | [`docs/IMPLEMENTATION.md`](docs/IMPLEMENTATION.md) | Contributor guide, layout and build conventions |
 | [`docs/OPS.md`](docs/OPS.md) | Machine-checked op schema contract between arch plugins and kernel libraries |
 | [`docs/KERNELS.md`](docs/KERNELS.md) | Kernel libraries and running `rad-kbench` verification/benchmarks |

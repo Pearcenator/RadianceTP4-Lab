@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Ingest BetterBench 0.6.1 JSON runs into docs/benchmarks/history.json
+"""Ingest BetterBench 26.12.2.2 JSON runs into docs/benchmarks/history.json
 and regenerate docs/benchmarks/summary.svg for README.md.
 
 Standard-library only (Python 3.10+).
@@ -396,7 +396,7 @@ def build_entry(
         "label": label,
         "power_w": power_w,
         "served_model": env.get("model") or model_key,
-        "betterbench_version": primary.get("betterbench_version") or "0.6.1",
+        "betterbench_version": primary.get("betterbench_version") or "26.12.2.2",
         "notes": notes,
         "decode": decode_block,
         "prefill": prefill_block,

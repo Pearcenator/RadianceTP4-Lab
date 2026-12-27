@@ -2,7 +2,7 @@
 """Lint a Radiance `.recipe` file for a few mistakes that only show up at conversion time.
 
 Optional, offline, stdlib only. It mirrors the FILE spelling read by `Recipe::add_text` in
-`core/format/recipe.cpp` (v2.11.0) and reports only the findings below. No findings does not
+`core/format/recipe.cpp` (v2.13.0) and reports only the findings below. No findings does not
 mean the recipe loads: the converter is the authority.
 
 * brace-expansion: `recipe_glob()` matches names with `*` and `?` only. A shell-style pattern
@@ -13,7 +13,7 @@ mean the recipe loads: the converter is the authority.
 * tp4-k / tp4-group, only with `--check-tp4-k GLOB:K`. This is an assertion you supply, not a
   rule of the recipe parser (recipe.cpp knows nothing about tensor parallelism): "tensors
   matching GLOB have input width K and are cut evenly in four along K". Under that assumption
-  a rule's `group=<G>` must divide `K // 4` and K must be a multiple of 4. Radiance v2.11.0
+  a rule's `group=<G>` must divide `K // 4` and K must be a multiple of 4. Radiance v2.13.0
   plugins do not all cut evenly: arch/common/rad_arch.h:1254-1265 splits whole 128-column scale
   groups with the remainder going to the first ranks, and arch/deepseek41/deepseek41.cpp:899-912
   cuts the shared expert in 256-column blocks (768/512/512/512 at four ranks). Use the flag only

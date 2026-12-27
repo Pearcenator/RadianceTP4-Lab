@@ -26,6 +26,12 @@ Operator rule (Dec 27, 2026): **"kld mean should ALWAYS be measured against refe
 1. Every published or headline **mean KLD** and **Top-1 agreement** figure (in `README.md`, dashboards, Hugging Face model cards, and comparison charts) must be measured against the **original native unquantized release checkpoint** (native BF16 or native FP8/MXFP4 release weights), never quant-to-quant and never component-only (such as an Engram-only delta).
 2. If a quant-to-quant or hybrid-oracle delta is temporarily used internally during quantization experiments, label it explicitly as an internal proxy delta and never publish it as full-model KLD or plot it on a native-reference Pareto chart.
 
+## Mandatory Push Hygiene & Release Standards
+
+1. **Automated PR & pre-push gates:** `./scripts/pr_gate.sh` (also enforced in CI via `.github/workflows/pr-gate.yml` and locally via `.githooks/pre-push`) verifies `RAD_ABI_VERSION == 53`, version-anchor parity against `CMakeLists.txt`, explicit `tp-wire: exact` on every `TP >= 2` config block, changed `.recipe` files, `210 W` + `betterbench_version` on added/modified benchmark runs, Native-Reference KLD phrasing, secret/large-blob/stray-file hygiene, and `r4d_selftest` coverage for modified `libr4d/*.hip` files. Pushing `main` is blocked if tracked critical paths (`configs/`, `docs/highlights.json`, `docs/benchmarks/`, `README.md`, `TP4-LAB.md`, `libr4d/`) have uncommitted edits (`RADIANCE_ALLOW_DIRTY_PUSH=1` emergency override only).
+2. **Canonical `main` push helper:** Use `./scripts/push_main.sh` to push `main` to `origin` (Gitea) and `github`, verify `HEAD == origin/main == github/main`, poll GitHub Pages until `status == "built"` at `HEAD`, and surface any open GitHub or Gitea PRs.
+3. **Versioned releases (`vX.Y.Z-tp4lab.<N>`):** Cut every tagged release via `./scripts/cut_release.sh <tag> --title "<title>"` (backed by `scripts/release_check.py`). It verifies tag/version parity, clean tree, remote parity, `pr_gate.sh`, open PRs (blocks unless `--ack-open-prs`), GitHub Pages + repo metadata (`--fix-metadata`), GHCR digest parity across `:latest` / `:<tag>` / `:sha-<short7>`, optional/attached `docs/releases/<tag>-evidence.json`, and advisory Hugging Face model-card drift (`--strict-hf` to block), then pushes the annotated tag to both `origin` and `github` and publishes the GitHub Release.
+
 ## Hardware & Engine Invariants
 
 - **Power cap:** Strictly `210 W` (`210000000` uW) on all 4 R9700 cards on `aibuild` (`root@192.168.50.207`). Never raise or lower it.
