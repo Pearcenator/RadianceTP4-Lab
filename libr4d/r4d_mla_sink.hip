@@ -240,11 +240,12 @@ __device__ __forceinline__ void sink_spans(const SinkPro& p, const SinkMeta& m, 
  * the other forms' schedule. KB: key buffers in LDS (`kb` axis). 2 double-buffers the
  * fetched chunk so its store never waits for the chunk being read; 1 stores in place and costs a
  * third barrier a chunk, for half the LDS (a second workgroup a WGP). */
-template <int HG, bool WIDE, bool KV8, bool SEL, bool FUSED, int KB = 2, bool LAST_REDUCE = false>
+template <int HG, bool WIDE, bool KV8, bool SEL, bool FUSED, int KB = 2, bool LAST_REDUCE = false,
+          bool SHARE = false>
 __device__ __forceinline__ void mla_sink_rows_body(
     const uint16_t* q, const uint16_t* qrot, const uint16_t* kv, const int* bt, const int* used,
     const int* cu, const int* len, const float* sinks, uint16_t* out, float* scratch,
-    unsigned* ctr, SinkMeta m, SinkPro pro, int* span_pages) {
+    unsigned* ctr, SinkMeta m, SinkPro pro, int* span_pages, float* p_share) {
     constexpr int NT = HG * 128;
     /* A staged piece is 16 bytes: eight bf16 columns of a bf16 row, or sixteen codes / eight bf16
      * rope columns of an int8 one (its 4 scales travel through row_scale, leaving 32 code + 8 rope
@@ -546,10 +547,44 @@ __device__ __forceinline__ void mla_sink_rows_body(
         const float next_max = fmaxf(run_max, chunk_max);
         const float alpha = isfinite(next_max) ? expf(run_max - next_max) : 1;
         float p[8], sum = 0;
+        if constexpr (SHARE) {
+            /* Prefill: the four quarter waves of a head group hold the same scores, so each
+             * computes two of the eight probabilities and all four reload the exact f32 values
+             * after one barrier. The arithmetic and sum order are unchanged. */
+            float pe0, pe1;
+            const int e0 = quarter << 1;
+            switch (quarter) {
+            case 0:
+                pe0 = isfinite(score[0]) ? expf(score[0] - next_max) : 0;
+                pe1 = isfinite(score[1]) ? expf(score[1] - next_max) : 0;
+                break;
+            case 1:
+                pe0 = isfinite(score[2]) ? expf(score[2] - next_max) : 0;
+                pe1 = isfinite(score[3]) ? expf(score[3] - next_max) : 0;
+                break;
+            case 2:
+                pe0 = isfinite(score[4]) ? expf(score[4] - next_max) : 0;
+                pe1 = isfinite(score[5]) ? expf(score[5] - next_max) : 0;
+                break;
+            default:
+                pe0 = isfinite(score[6]) ? expf(score[6] - next_max) : 0;
+                pe1 = isfinite(score[7]) ? expf(score[7] - next_max) : 0;
+                break;
+            }
+            p_share[(group * 8 + e0) * 32 + lane] = pe0;
+            p_share[(group * 8 + e0 + 1) * 32 + lane] = pe1;
+            __syncthreads();
 #pragma unroll
-        for (int e = 0; e < 8; ++e) {
-            p[e] = isfinite(score[e]) ? expf(score[e] - next_max) : 0;
-            sum += p[e];
+            for (int e = 0; e < 8; ++e) {
+                p[e] = p_share[(group * 8 + e) * 32 + lane];
+                sum += p[e];
+            }
+        } else {
+#pragma unroll
+            for (int e = 0; e < 8; ++e) {
+                p[e] = isfinite(score[e]) ? expf(score[e] - next_max) : 0;
+                sum += p[e];
+            }
         }
         /* Both halves add tokens 0-7 before 8-15, so the sixteen lanes of a head agree. */
         const float other = swap16(sum);
@@ -1208,7 +1243,8 @@ __global__ __launch_bounds__(BQ * 128) void mla_sink_bq4(
  * so the paged form takes a full `r4d_chain_wait()` (with scalar L0 invalidation) before `sink_pro`
  * reads `cu`; the selection form keeps `r4d_chain_wait_vec()` because every load behind its acquire
  * is a vector load (tests/chain_scalar_audit.py: "scalar loads behind the acquire: 0"). */
-template <int HG, bool WIDE, bool KV8, bool SEL, bool FUSED, class CH, int KB = 2, bool LAST_REDUCE = false>
+template <int HG, bool WIDE, bool KV8, bool SEL, bool FUSED, class CH, int KB = 2, bool LAST_REDUCE = false,
+          bool SHARE = false>
 __global__ __launch_bounds__(HG * 128) void mla_sink_rows(
     const uint16_t* q, const uint16_t* qrot, const uint16_t* kv, const int* bt, const int* used,
     const int* cu, const int* len, const float* sinks, uint16_t* out, float* scratch,
@@ -1223,9 +1259,15 @@ __global__ __launch_bounds__(HG * 128) void mla_sink_rows(
     } else {
         if (CH::on) r4d_chain_wait_vec();
     }
-    mla_sink_rows_body<HG, WIDE, KV8, SEL, FUSED, KB, LAST_REDUCE>(q, qrot, kv, bt, used, cu, len,
-                                                                   sinks, out, scratch, ctr, m, pro,
-                                                                   span_pages);
+    if constexpr (SHARE) {
+        __shared__ __align__(16) float p_share[HG][8][32];
+        mla_sink_rows_body<HG, WIDE, KV8, SEL, FUSED, KB, LAST_REDUCE, SHARE>(
+            q, qrot, kv, bt, used, cu, len, sinks, out, scratch, ctr, m, pro, span_pages,
+            &p_share[0][0][0]);
+    } else {
+        mla_sink_rows_body<HG, WIDE, KV8, SEL, FUSED, KB, LAST_REDUCE, SHARE>(
+            q, qrot, kv, bt, used, cu, len, sinks, out, scratch, ctr, m, pro, span_pages, nullptr);
+    }
     if (CH::on) r4d_chain_done();
 }
 
@@ -1469,6 +1511,14 @@ int sink_body(const RadArgs* a, RadStream stream) {
         }();
         kb = s_kb_env ? s_kb_env : ((stable || SEL) && hg <= 2 ? 1 : 2);
     }
+    /* The unsplit prefill (stable 0, rows past the split cap) has workgroups to spare and is
+     * LDS-occupancy limited: one key buffer admits a second/third workgroup a WGP while the extra
+     * barrier a chunk is hidden behind their waves. Decode/verify and split/fused forms keep the
+     * resolved double-buffer choice. */
+    const long kb_eff = (!stable && !fused && splits == 1 &&
+                         rows > sink_rows_cap(SEL, window, false)) ? 1 : kb;
+    /* Prefill only: decode/stable-1 rows keep the original per-wave softmax (and zero extra LDS). */
+    const bool share_softmax = rows > 64 || (!stable && !fused && splits == 1);
     const SinkMeta m{ q.stride[0],
                       q.stride[1],
                       qr.stride[0],
@@ -1560,10 +1610,13 @@ int sink_body(const RadArgs* a, RadStream stream) {
 #undef BQ4_EMIT2
         }
     }
-#define SINK_EMIT4(HG, WD, K8, FU, CH, KB, LR)                                                     \
-    R4D_EMIT(stream, (mla_sink_rows<HG, WD, K8, SEL, FU, CH, KB, LR>),                             \
+#define SINK_EMIT5(HG, WD, K8, FU, CH, KB, LR, SH)                                                  \
+    R4D_EMIT(stream, (mla_sink_rows<HG, WD, K8, SEL, FU, CH, KB, LR, SH>),                         \
              dim3((unsigned)rows, (unsigned)((heads + 16 * HG - 1) / (16 * HG)), (unsigned)splits), \
              dim3(HG * 128), 0, qp, rp, kp, bp, up, cp, lp, sp, op, scr, ctr, m)
+#define SINK_EMIT4(HG, WD, K8, FU, CH, KB, LR)                                                     \
+    (share_softmax ? SINK_EMIT5(HG, WD, K8, FU, CH, KB, LR, true)                                  \
+                   : SINK_EMIT5(HG, WD, K8, FU, CH, KB, LR, false))
 #define SINK_EMIT3(HG, WD, K8, FU, KB, LR)                                                         \
     (chain ? SINK_EMIT4(HG, WD, K8, FU, r4dchain, KB, LR)                                          \
            : SINK_EMIT4(HG, WD, K8, FU, R4dUnchained, KB, LR))
@@ -1572,7 +1625,7 @@ int sink_body(const RadArgs* a, RadStream stream) {
            : (last_reduce ? SINK_EMIT3(HG, WD, K8, false, KB, true)                                \
                           : SINK_EMIT3(HG, WD, K8, false, KB, false)))
 /* `kb`: one key buffer (a second workgroup a WGP) or two (a barrier a chunk fewer). */
-#define SINK_EMIT(HG, WD, K8) (kb == 1 ? SINK_EMIT2(HG, WD, K8, 1) : SINK_EMIT2(HG, WD, K8, 2))
+#define SINK_EMIT(HG, WD, K8) (kb_eff == 1 ? SINK_EMIT2(HG, WD, K8, 1) : SINK_EMIT2(HG, WD, K8, 2))
     int rc;
     if (kv8) {
         if (hg == 4) rc = SINK_EMIT(4, true, true);
@@ -1588,6 +1641,7 @@ int sink_body(const RadArgs* a, RadStream stream) {
 #undef SINK_EMIT2
 #undef SINK_EMIT3
 #undef SINK_EMIT4
+#undef SINK_EMIT5
     if (rc == RAD_OK && splits > 1 && !last_reduce)
         rc = chain ? R4D_EMIT(stream, (merge_sink<r4dchain>), dim3((unsigned)rows, (unsigned)heads),
                               dim3(128), 0, (const float*)scr, sp, op, m)
