@@ -39,6 +39,10 @@ enum {
     /* A lossy prefill row (e4m3 products) matches only a caller that states `prefill_fp8`, where
      * the exact row matches too, so it ranks above it and below decode. */
     R4D_PRIO_ATTN_PREFILL_FP8 = 61,
+    /* The 32-wave FlashAttention prefill (r4d_attn_flash_h128.hip, KTQuant PR #617) matches
+     * only the causal prefill band (q_len >= 64) at head_dim 128, gqa 16/8, where the
+     * tiled prefill rows match too; it outranks them and stays below decode. */
+    R4D_PRIO_ATTN_FLASH = 62,
     /* The windowed kernels (r4d_attn_paged_window.hip) serve every q_len, so where their geometry
      * meets another leg's (h256 at gqa 2) they match in both of that leg's bands and rank below
      * both: on R9700 at the 31B's shapes (window 1024, fp8 cache) the h256/gqa2 decode kernel takes
@@ -394,6 +398,12 @@ int64_t r4d_rad_attn_decode_h128_gqa2_scratch(const RadArgs*);
 int     r4d_rad_attn_prefill_h128_gqa16_i8 (const RadArgs*, RadStream);
 int64_t r4d_rad_attn_prefill_h128_gqa16_i8_scratch(const RadArgs*);
 int     r4d_rad_attn_prefill_h128_gqa16_bf16(const RadArgs*, RadStream);
+/* 32-wave FlashAttention prefill, head_dim 128, gqa 16/8 (KTQuant PR #617,
+ * r4d_attn_flash_h128.hip): causal, q_len >= 64, full or sliding window. */
+int     r4d_rad_attn_flash_h128_gqa16_i8(const RadArgs*, RadStream);
+int     r4d_rad_attn_flash_h128_gqa16_bf16(const RadArgs*, RadStream);
+int     r4d_rad_attn_flash_h128_gqa8_i8(const RadArgs*, RadStream);
+int     r4d_rad_attn_flash_h128_gqa8_bf16(const RadArgs*, RadStream);
 int64_t r4d_rad_attn_prefill_h128_gqa16_scratch(const RadArgs*);
 int     r4d_rad_attn_decode_h128_gqa16_i8 (const RadArgs*, RadStream);
 int     r4d_rad_attn_decode_ghq_h128_gqa16_i8(const RadArgs*, RadStream);

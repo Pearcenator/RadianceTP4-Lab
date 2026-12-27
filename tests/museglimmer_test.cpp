@@ -1694,6 +1694,24 @@ TEST(museglimmer_ct_fuses_gate_had_quant_for_rotated_o_proj) {
     }
 }
 
+/* KTQuant PR #617 gu-prefetch fix, TP4-Lab form: the gate_up weight prefetch must run
+ * beside the o_proj step on BOTH the rotated (gate_had_quant_i8g) and plain o_proj
+ * paths -- KTQ nested it inside the non-rotated branch, so rotated layers never
+ * prefetched. Here it sits after the rot/plain split, so a world-2 decode with
+ * rotated o_proj issues 2 prefetches a layer (gu + next), and a prefill issues none. */
+TEST(museglimmer_ct_prefetches_gu_beside_rotated_o_proj) {
+    RadBuilder b;
+    b.encs = muse_iqr_v4_encs();
+    RadBuildCtx ctx = muse_ctx(1, 2);
+    REQUIRE_EQ(museglimmer_ct::declare(&b, muse_meta_iqr_v4().meta(), &ctx), RAD_OK);
+    auto dec = kit(b, { 1, 1, 1, 1 }, {});
+    auto v = step_checked(b, dec.get(), 1, 2);
+    CHECK_EQ(count_issued(issued_ops(b, *v[0]), "prefetch"), 16);
+    auto pf = kit(b, {}, { 200 });
+    auto p = step_checked(b, pf.get(), 1, 2);
+    CHECK_EQ(count_issued(issued_ops(b, *p[0]), "prefetch"), 0);
+}
+
 TEST(museglimmer_ct_falls_back_from_gate_had_quant) {
     for (int drop_act_mul : { 0, 1 }) {
         RadBuilder b;
