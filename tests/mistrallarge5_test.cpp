@@ -385,10 +385,11 @@ TEST(mistrallarge5_takes_checkpoints_inside_a_prefill_step) {
         CHECK_PASSES(b, v);
         const auto is = issued_ops(b, *v[0]);
         CHECK_EQ(count_issued(is, "gdp_chunk"), n_gdp);
-        /* Fused prefill (RADIANCE_ML5_GDP_FUSE_CONV=1) computes conv + [a | b] inside
-         * gdp_chunk's prep/scan, so no ple_conv runs; otherwise one per mixer. */
+        /* Fused prefill (default when fuse_ab geometry holds) computes conv + [a | b]
+         * inside gdp_chunk's prep/scan, so no ple_conv runs; only
+         * RADIANCE_ML5_GDP_FUSE_CONV=0 restores one per mixer. */
         const char* fe = std::getenv("RADIANCE_ML5_GDP_FUSE_CONV");
-        CHECK_EQ(count_issued(is, "ple_conv"), (fe && !std::strcmp(fe, "1")) ? 0 : n_gdp);
+        CHECK_EQ(count_issued(is, "ple_conv"), (fe && !std::strcmp(fe, "0")) ? n_gdp : 0);
         CHECK(v[0]->snaps.empty());
     }
     {
