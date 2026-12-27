@@ -108,7 +108,7 @@ struct RowPrefetchScratch {
  * returned); one that returns void sees every run. */
 template <class Emit>
 int64_t row_page_runs(const RowPrefetch& rp, const RadTensor& ids, int64_t m, const RadTensor* t,
-                      int64_t page, RowPrefetchScratch* s, Emit&& emit);
+                      int64_t page, RowPrefetchScratch* s, Emit&& emit, int64_t begin = 0);
 
 /* row_page_runs with madvise(MADV_WILLNEED) as the emitter: pages advised (>= 0), or -1. */
 int64_t row_prefetch(const RowPrefetch& rp, const RadTensor& ids, int64_t m, const RadTensor* t,
@@ -183,7 +183,7 @@ void row_runs_merge(std::vector<PageRun>* runs);
 
 template <class Emit>
 int64_t row_page_runs(const RowPrefetch& rp, const RadTensor& ids, int64_t m, const RadTensor* t,
-                      int64_t page, RowPrefetchScratch* s, Emit&& emit, int64_t begin = 0) {
+                      int64_t page, RowPrefetchScratch* s, Emit&& emit, int64_t begin) {
     if (rp.n <= 0 || m <= 0 || page <= 0 || !ids.data) return 0;
     int64_t probe;
     if (!row_id_at(ids, 0, &probe)) return -1;
