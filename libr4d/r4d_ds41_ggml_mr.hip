@@ -334,7 +334,13 @@ __global__ __launch_bounds__(kMrThreads) void gg_mr_kernel(GgMrArgs A) {
     X(2, 1, 1) X(2, 1, 2) X(2, 1, 3) X(2, 1, 4) X(2, 1, 6) X(2, 1, 8) X(2, 1, 12) X(2, 1, 16) X(2, 1, 24)   \
     X(2, 2, 1) X(2, 2, 2) X(2, 2, 3) X(2, 2, 4) X(2, 2, 6) X(2, 2, 8) X(2, 2, 12) X(2, 2, 16) X(2, 2, 24)   \
     X(4, 1, 1) X(4, 1, 2) X(4, 1, 3) X(4, 1, 4) X(4, 1, 6) X(4, 1, 8) X(4, 1, 12) X(4, 1, 16) X(4, 1, 24)   \
-    X(4, 2, 1) X(4, 2, 2) X(4, 2, 3) X(4, 2, 4) X(4, 2, 6) X(4, 2, 8) X(4, 2, 12)
+    X(4, 2, 1) X(4, 2, 2) X(4, 2, 3) X(4, 2, 4) X(4, 2, 6) X(4, 2, 8) X(4, 2, 12)                           \
+    /* H = 8 (LPR = 4): short-K rows only (K <= 1280: UK <= 40, NS <= 10). A stage is 4 units, so every lane is
+     * busy where H = 4's 8-unit stage leaves the last stage of a 24 / 40-unit row half idle; the in-lane
+     * butterfly is xor 16 / 8 / 4 then DPP xor 4 / 2 / 1, the same operand order as H = 1..4. MT stops at 8:
+     * acc is R x MT x H = 8 x MT floats a lane (64 at MT 8, + 32 of w[] and PD = 2 raw words), and one stage
+     * is MT x 128 floats = 512 B a row, so LDS is never the bound. No scalar loads: chain_scalar_audit safe. */
+    X(8, 1, 1) X(8, 1, 2) X(8, 1, 3) X(8, 1, 4) X(8, 1, 6) X(8, 1, 8)
 
 /* The MT values a (H, R) pair has, ascending; their count. */
 [[maybe_unused]] int mr_mts(int H, int R, int* out) {
@@ -409,13 +415,29 @@ struct MrTab {
 };
 #include "r4d_ds41_gg_mr_forms.h"
 
+static bool mr_extend_on() {
+    static int v = -1;
+    if (v < 0) {
+        const char* e = std::getenv("RADIANCE_GG_MR_EXTEND");
+        v = !e || std::atoi(e) != 0;
+    }
+    return v != 0;
+}
+
 bool mr_tab(const R4dGgMrCall& c, int* H, int* R, int* cap, int* WN) {
-    for (const MrTab& t : kMrForms)
+    auto hit = [&](const MrTab& t) {
         if (t.H > 0 && t.ty == c.ty && t.f32 == (c.f32out ? 1 : 0) && t.N == c.N && t.K == c.K && c.M >= t.m_lo &&
             c.M <= t.m_hi) {
             *H = t.H; *R = t.R > 0 ? t.R : 1; *cap = t.MT; *WN = t.WN;
             return true;
         }
+        return false;
+    };
+    for (const MrTab& t : kMrForms)
+        if (hit(t)) return true;
+    if (mr_extend_on())
+        for (const MrTab& t : kMrFormsExt)
+            if (hit(t)) return true;
     /* Past 16 rows the bench measured only M = 20, 24, 32 and 48, so a verify pass of 17-19, 21-23, 25-31 or
      * 33-47 rows (three sequences of six rows: 18; five: 30) had no entry and ran the stock kernel. Such a call
      * takes the form of the next measured M above it: the form's bytes do not depend on M (see "exactness"). */
@@ -425,6 +447,11 @@ bool mr_tab(const R4dGgMrCall& c, int* H, int* R, int* cap, int* WN) {
             if (t.H > 0 && t.ty == c.ty && t.f32 == (c.f32out ? 1 : 0) && t.N == c.N && t.K == c.K && t.m_lo > c.M &&
                 (!up || t.m_lo < up->m_lo))
                 up = &t;
+        if (!up && mr_extend_on())
+            for (const MrTab& t : kMrFormsExt)
+                if (t.H > 0 && t.ty == c.ty && t.f32 == (c.f32out ? 1 : 0) && t.N == c.N && t.K == c.K && t.m_lo > c.M &&
+                    (!up || t.m_lo < up->m_lo))
+                    up = &t;
         if (up) {
             *H = up->H; *R = up->R > 0 ? up->R : 1; *cap = up->MT; *WN = up->WN;
             return true;
