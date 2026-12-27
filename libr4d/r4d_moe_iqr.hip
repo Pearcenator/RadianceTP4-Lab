@@ -1420,8 +1420,8 @@ static inline long long moe_iqr_dec_map_min(long long n_expert, long long top_k)
 }
 
 /* Host-Tier-First & LPT 1-WG decode unit-table kill switch (RADIANCE_MOE_IQR_HTF):
- *   0: disabled (revert to baseline r4d_moe_blockmap_emit for T>=64 and (tile,run) for T<64)
- *   1: default enabled for decode band when host pools are present, n_expert >= 256, or T >= dec_map_min
+ *   0: default disabled (avoids c=8 PCIe-wave serialization on 512-expert ML5 and c=1 map barrier on DS41)
+ *   1: opt-in enabled for decode band when host pools are present, n_expert >= 256, or T >= dec_map_min
  *   2: forced for all decode-band launches (any n_expert, T >= 1) */
 static std::atomic<int> g_moe_iqr_htf_pin{-1};
 static inline int moe_iqr_htf_mode() {
@@ -1429,7 +1429,7 @@ static inline int moe_iqr_htf_mode() {
     if (pin >= 0) return pin;
     static const int env = []() -> int {
         const char* s = std::getenv("RADIANCE_MOE_IQR_HTF");
-        if (!s || !*s) return 1;
+        if (!s || !*s) return 0;
         if (s[0] == '0') return 0;
         if (s[0] == '2') return 2;
         return 1;
