@@ -166,6 +166,7 @@ struct Plugin {
     int (*usel_geom)(int, int*) = nullptr;
     void (*mla_stats)(unsigned long long*) = nullptr;
     void (*pin_mla_rows)(int) = nullptr;
+    void (*pin_mla_sink)(int) = nullptr;
     void (*pin_late_push)(int) = nullptr;
     void (*pin_ar_stages)(int) = nullptr;
     void (*pin_ar_form)(int) = nullptr;
@@ -290,6 +291,7 @@ static bool load(Plugin* pl, const char* path) {
     okall &= sym(pl->h, "r4d_attn_usel_gqa12_geom", &pl->usel_geom);
     okall &= sym(pl->h, "r4d_mla_matrix_stats", &pl->mla_stats);
     okall &= sym(pl->h, "r4d_mla_rows_pin_form", &pl->pin_mla_rows);
+    okall &= sym(pl->h, "r4d_mla_sink_pin_form", &pl->pin_mla_sink);
     okall &= sym(pl->h, "r4d_ar_late_push_pin", &pl->pin_late_push);
     okall &= sym(pl->h, "r4d_ar_coded_stages_pin", &pl->pin_ar_stages);
     okall &= sym(pl->h, "r4d_ar_form_pin", &pl->pin_ar_form);
@@ -22199,6 +22201,130 @@ static void mla_perf(const Plugin& pl, int64_t M, int64_t blocks, int64_t heads,
     }
 }
 
+/* --perfselsink M blocks heads [iters] [i8|bf16] [swaps]:
+ * Microbenchmark mla_attn_sel_sink_bf16 at Hy4.1 Flash sparse prefill shapes (D=512, R=64, bs=4,
+ * kv_dtype=i8 + kv_rot=wht128 or bf16, topk tables with `swaps` blocks swapped between adjacent
+ * rows). Compares pinned unpaired form=1 (`mla_sink_rows`) against default form=0
+ * (`mla_sink_sel_pair` at H=8, bs=4, M>=64) on the exact same operands and reports speedup and
+ * bf16 diff. */
+static void mla_sel_sink_perf(const Plugin& pl, int64_t M, int64_t blocks, int64_t heads, int iters,
+                              bool kv_i8, int64_t swaps) {
+    if (iters <= 0) iters = 20;
+    if (M < 1 || M > 65535 || blocks < 2 || heads < 8 || heads > 64 || (heads % 8) != 0 || swaps < 0) {
+        std::printf("--perfselsink: shape out of range (M 1..65535, blocks>=2, heads 8..64 mult 8)\n");
+        return;
+    }
+    const RadKernelInfo* r = find(pl, "mla_attn_sel_sink_bf16");
+    if (!r) { std::printf("--perfselsink: mla_attn_sel_sink_bf16 absent\n"); return; }
+    const int64_t L = 512, R = 64, bs = 4;
+    const int64_t context = std::min<int64_t>(65536, std::max<int64_t>(M + 4096, 16 * blocks));
+    const int64_t pages = context / bs + 1;
+    const int64_t row_elems = kv_i8 ? (L + 4 * (L / 128) + 2 * R) : (L + R);
+    const size_t kv_eb = kv_i8 ? 1 : 2;
+    std::vector<uint16_t> qh((size_t)(M * heads * L)), qrh((size_t)(M * heads * R));
+    std::vector<uint8_t> kvh((size_t)(pages * bs * row_elems) * kv_eb, 0);
+    std::vector<float> skh((size_t)heads);
+    std::vector<int32_t> posh((size_t)M);
+    for (size_t i = 0; i < qh.size(); ++i)
+        qh[i] = h_to_bf16(0.25f * (float)((int)(st_mix32((uint32_t)i) % 2001) - 1000) / 1000.0f);
+    for (size_t i = 0; i < qrh.size(); ++i)
+        qrh[i] = h_to_bf16(0.25f * (float)((int)(st_mix32((uint32_t)i + 17u) % 2001) - 1000) / 1000.0f);
+    for (int64_t h = 0; h < heads; ++h) skh[(size_t)h] = -0.5f + 0.1f * (float)(h % 11);
+    for (int64_t m = 0; m < M; ++m) posh[(size_t)m] = (int32_t)(context - M + m);
+    for (int64_t p = 0; p < pages; ++p)
+        for (int64_t t = 0; t < bs; ++t) {
+            const size_t base = (size_t)((p * bs + t) * row_elems) * kv_eb;
+            if (kv_i8) {
+                int8_t* codes = (int8_t*)(kvh.data() + base);
+                for (int64_t d = 0; d < L; ++d)
+                    codes[d] = (int8_t)((int)(st_mix32((uint32_t)(p * 613 + t * 53 + d)) & 255u) - 128);
+                float* scales = (float*)(kvh.data() + base + L);
+                for (int b = 0; b < 4; ++b)
+                    scales[b] = 0.002f + 0.0005f * (float)((p + t + b) % 7);
+                uint16_t* rp = (uint16_t*)(kvh.data() + base + L + 16);
+                for (int64_t d = 0; d < R; ++d)
+                    rp[d] = h_to_bf16((float)((int)(st_mix32((uint32_t)(p * 911 + t * 29 + d)) % 1001) - 500) / 2000.0f);
+            } else {
+                uint16_t* row = (uint16_t*)(kvh.data() + base);
+                for (int64_t d = 0; d < L + R; ++d)
+                    row[d] = h_to_bf16((float)((int)(st_mix32((uint32_t)(p * 613 + t * 53 + d)) % 1001) - 500) / 2000.0f);
+            }
+        }
+    std::vector<int32_t> bth, lh;
+    mla_topk_tables(M, blocks, context, swaps, bth, lh);
+    double visible = 0;
+    for (int64_t m = 0; m < M; ++m)
+        for (int64_t t = 0; t < lh[(size_t)m]; ++t)
+            if (bth[(size_t)(m * blocks + t / bs)] >= 0) visible += 1.0;
+    const double flops = visible * (double)heads * (double)(L + R + L) * 2.0;
+    std::printf(
+        "mla_attn_sel_sink M=%lld blocks=%lld (cap %lld) heads=%lld kv=%s swaps=%lld: "
+        "%.0f visible, %.3f GFLOP, %d iters\n",
+        (long long)M, (long long)blocks, (long long)(blocks * bs), (long long)heads,
+        kv_i8 ? "i8/wht128" : "bf16", (long long)swaps, visible, flops * 1e-9, iters);
+    void* dq = dput(qh), *dqr = dput(qrh), *dkv = dput(kvh);
+    void* dbt = dput(bth), *dl = dput(lh), *dsk = dput(skh), *dpos = dput(posh);
+    void* dout = dalloc(qh.size() * 2);
+    if (!dq || !dqr || !dkv || !dbt || !dl || !dsk || !dpos || !dout) {
+        std::printf("  alloc failed\n"); return;
+    }
+    std::vector<RadTensor> ts = {
+        T(dq, RAD_BF16, { M, heads, L }), T(dqr, RAD_BF16, { M, heads, R }),
+        T(dkv, kv_i8 ? RAD_I8 : RAD_BF16, { pages, 1, bs, row_elems }),
+        T(dbt, RAD_I32, { M, blocks }), T(dl, RAD_I32, { M }),
+        T(dsk, RAD_F32, { heads }), T(dout, RAD_BF16, { M, heads, L }),
+        T(dpos, RAD_I32, { M }),
+    };
+    std::vector<RadParam> ps = {
+        PI("M", M), PI("heads", heads), PI("latent_dim", L), PI("rope_dim", R),
+        PI("blocks", blocks), PI("block_size", bs), PF("scale", 1.0 / std::sqrt(192.0)),
+        PS("dtype", "bf16"), PS("kv_dtype", kv_i8 ? "i8" : "bf16"),
+        PS("kv_rot", kv_i8 ? "wht128" : "none"), PI("stable", 0),
+        PF("rope_theta", 1e7), PF("rope_scale", 1.0), PS("rope_mode", "gptj"),
+    };
+    RadArgs a = make_args(ts, ps);
+    const int64_t need = r->scratch ? r->scratch(&a) : 0;
+    if (need > 0) { a.scratch = dalloc((size_t)need); a.scratch_bytes = need; }
+    std::vector<uint16_t> base_out;
+    double base_us = 0.0;
+    auto run_form = [&](int form, const char* label) {
+        if (pl.pin_mla_sink) pl.pin_mla_sink(form);
+        st_memset(dout, 0xff, qh.size() * 2);
+        const int rc = r->launch(&a, nullptr);
+        if (rc != RAD_OK || st_stream_sync(nullptr) != hipSuccess) {
+            std::printf("  %-34s rc=%d\n", label, rc);
+            if (pl.pin_mla_sink) pl.pin_mla_sink(0);
+            return;
+        }
+        auto got = dget<uint16_t>(dout, qh.size());
+        st_warm_clock([&](int) { r->launch(&a, nullptr); }, 500.0f, 8);
+        const double us = st_time_us([&](int) { r->launch(&a, nullptr); }, iters, nullptr);
+        if (pl.pin_mla_sink) pl.pin_mla_sink(0);
+        if (base_out.empty()) {
+            base_out = got;
+            base_us = us;
+            std::printf("  %-34s %10.2f us  %7.2f TFLOP/s  baseline\n",
+                        label, us, flops / (us * 1e6));
+        } else {
+            auto ord = [](uint16_t h) { return (h & 0x8000) ? -(int)(h & 0x7fff) : (int)h; };
+            int ulp = 0;
+            float max_abs = 0.0f;
+            bool finite = true;
+            for (size_t i = 0; i < got.size(); ++i) {
+                const float x = h_bf16(got[i]), y = h_bf16(base_out[i]);
+                finite = finite && std::isfinite(x);
+                ulp = std::max(ulp, std::abs(ord(got[i]) - ord(base_out[i])));
+                max_abs = std::max(max_abs, std::fabs(x - y));
+            }
+            std::printf("  %-34s %10.2f us  %7.2f TFLOP/s  %.2fx  %smax %d ulp, max abs %.3g\n",
+                        label, us, flops / (us * 1e6), base_us / us,
+                        finite ? "" : "NONFINITE ", ulp, max_abs);
+        }
+    };
+    if (pl.pin_mla_sink) run_form(1, "form=1 unpaired (mla_sink_rows)");
+    run_form(0, "form=0 default (mla_sink_sel_pair)");
+}
+
 /* --bench M hist[,...] [heads] [iters]: the paged attention rows on one sequence's prefill chunk,
  * the decode row and the tile row over the same operands at each history depth, so a run on the
  * card reads the op speed before the model curve. The history is the cache depth the chunk ends
@@ -40364,6 +40490,597 @@ static void mla_attn_sparse_case(const Plugin& pl, const char* row_name = "mla_a
     }
 }
 
+/* mla_attn_sel_sink_bf16: Hy4.1 Flash sparse absorbed MLA with sink, optional folded RoPE
+ * (gptj / imrope_gptj), bf16 and rotated i8 (wht128) latent cache. Exercises decode (`stable 1`
+ * split & fused, bit-identical to M=1 decode), prefill fallback (`H=16`, `M=33`), and the
+ * `mla_sink_sel_pair` page-union prefill fast path (`H=8, bs=4, M>=64, stable=0`) including odd
+ * M, ragged/empty/partial-tail rows, -1/OOB holes, duplicate page IDs, and A/B parity against
+ * pinned unpaired `form=1`. */
+static void mla_attn_sel_sink_case(const Plugin& pl) {
+    const char* row_name = "mla_attn_sel_sink_bf16";
+    const RadKernelInfo* r = find(pl, row_name);
+    const RadKernelInfo* oracle = find_libref_row("mla_attn_sel_sink");
+    if (!r || !oracle) { ok(row_name, false, "kernel or oracle missing"); return; }
+    enum FillKind { FK_RAGGED, FK_TOPK, FK_DUPS, FK_DISJOINT };
+    struct Case {
+        const char* tag;
+        int64_t M, heads, blocks, bs;
+        bool i8_kv, wht128;
+        int rope_mode; /* 0: none, 1: gptj, 2: imrope_gptj (3-plane) */
+        int stable;
+        FillKind fill;
+        int64_t swaps;
+        bool unaligned_kv;
+        bool check_bit_id;
+        bool check_vs_unpaired;
+    };
+    const std::vector<Case> cases = {
+        { "decode_i8_rot_m1",        1,   8,  65, 4, true,  true,  1, 1, FK_RAGGED,   0,  false, false, false },
+        { "decode_i8_rot_m7_stable", 7,   8, 128, 4, true,  true,  1, 1, FK_RAGGED,   0,  false, true,  false },
+        { "mid_i8_norope_m33_h8",    33,  8,  65, 4, true,  true,  0, 0, FK_RAGGED,   0,  false, false, false },
+        { "pair_i8_rot_m64_topk",    64,  8, 512, 4, true,  true,  1, 0, FK_TOPK,     16, false, false, true  },
+        { "pair_i8_rot_m64_b520",    64,  8, 520, 4, true,  true,  1, 0, FK_DISJOINT, 0,  false, false, true  },
+        { "fallback_i8_rot_m64_521", 64,  8, 521, 4, true,  true,  1, 0, FK_DISJOINT, 0,  false, false, true  },
+        { "pair_i8_rot_m65_mrope",   65,  8, 128, 4, true,  true,  2, 0, FK_RAGGED,   0,  false, false, true  },
+        { "pair_i8_norot_m129_dups", 129, 8, 128, 4, true,  false, 0, 0, FK_DUPS,     0,  false, false, true  },
+        { "pair_bf16_rot_m65_h8",    65,  8, 128, 4, false, true,  1, 0, FK_RAGGED,   0,  false, false, true  },
+        { "pair_bf16_unaligned_129", 129, 8,  65, 4, false, false, 0, 0, FK_DUPS,     0,  true,  false, true  },
+        { "pair_i8_rot_m256_topk64", 256, 8, 512, 4, true,  true,  1, 0, FK_TOPK,     64, false, false, true  },
+        { "prefill_i8_rot_m65_h16",  65, 16, 128, 4, true,  true,  1, 0, FK_TOPK,     16, false, false, false },
+        { "prefill_bf16_m65_h16",    65, 16,  65, 4, false, false, 0, 0, FK_RAGGED,   0,  false, false, false },
+        { "stable1_fused_m64_h8",    64,  8,  65, 4, true,  true,  1, 1, FK_RAGGED,   0,  false, true,  false },
+    };
+    const int64_t L = 512, R = 64;
+    const double scale = 1.0 / std::sqrt(192.0);
+    for (const auto& c : cases) {
+        const int64_t cap = c.blocks * c.bs;
+        const int64_t context = std::max<int64_t>(c.M + 256, 4 * c.blocks);
+        const int64_t pages = c.fill == FK_TOPK     ? (context / c.bs + 2)
+                            : c.fill == FK_DISJOINT ? (2 * c.blocks + 8)
+                                                    : std::max<int64_t>(16, c.blocks + 17);
+        const int64_t row_elems = c.i8_kv ? (L + 4 * (L / 128) + 2 * R) : (L + R);
+        const size_t kv_eb = c.i8_kv ? 1 : 2;
+        const int64_t kv_ts = c.i8_kv ? row_elems : (row_elems + (c.unaligned_kv ? 2 : 8));
+        const int64_t kv_ps = c.bs * kv_ts + (c.i8_kv ? 16 : (c.unaligned_kv ? 2 : 16));
+        const int64_t q_hs = L + 8, q_rs = c.heads * q_hs + 8;
+        const int64_t qr_hs = R + 8, qr_rs = c.heads * qr_hs + 8;
+        const int64_t bt_rs = c.blocks + 3;
+        const int64_t o_hs = L + 8, o_rs = c.heads * o_hs + 8;
+        const size_t kv_off = c.unaligned_kv ? 130 : 128;
+
+        std::vector<uint8_t> hq((size_t)(c.M * q_rs) * 2 + 256, 0xa5);
+        std::vector<uint8_t> hqr((size_t)(c.M * qr_rs) * 2 + 256, 0xa5);
+        std::vector<uint8_t> hkv((size_t)(pages * kv_ps) * kv_eb + 256, 0xa5);
+        std::vector<uint8_t> hbt((size_t)(c.M * bt_rs) * 4 + 256, 0xa5);
+        std::vector<uint8_t> hl((size_t)(c.M * 2) * 4 + 256, 0xa5);
+        std::vector<uint8_t> hsk((size_t)(c.heads * 2) * 4 + 256, 0xa5);
+        std::vector<uint8_t> ho((size_t)(c.M * o_rs) * 2 + 256, 0xa5);
+        const int64_t pos_stride = c.M + 5;
+        std::vector<uint8_t> hpos((size_t)(c.rope_mode == 2 ? 3 * pos_stride : c.M) * 4 + 256, 0xa5);
+
+        RadTensor tq = T(hq.data() + 128, RAD_BF16, { c.M, c.heads, L });
+        tq.stride[1] = q_hs; tq.stride[0] = q_rs;
+        RadTensor tqr = T(hqr.data() + 128, RAD_BF16, { c.M, c.heads, R });
+        tqr.stride[1] = qr_hs; tqr.stride[0] = qr_rs;
+        RadTensor tkv = T(hkv.data() + kv_off, c.i8_kv ? RAD_I8 : RAD_BF16,
+                          { pages, 1, c.bs, row_elems });
+        tkv.stride[2] = kv_ts; tkv.stride[1] = c.bs * kv_ts; tkv.stride[0] = kv_ps;
+        RadTensor tbt = T(hbt.data() + 128, RAD_I32, { c.M, c.blocks });
+        tbt.stride[0] = bt_rs;
+        RadTensor tl = T(hl.data() + 128, RAD_I32, { c.M });
+        tl.stride[0] = 2;
+        RadTensor tsk = T(hsk.data() + 128, RAD_F32, { c.heads });
+        tsk.stride[0] = 2;
+        RadTensor to = T(ho.data() + 128, RAD_BF16, { c.M, c.heads, L });
+        to.stride[1] = o_hs; to.stride[0] = o_rs;
+        RadTensor tpos = c.rope_mode == 2
+            ? T(hpos.data() + 128, RAD_I32, { 3, c.M })
+            : T(hpos.data() + 128, RAD_I32, { c.M });
+        if (c.rope_mode == 2) tpos.stride[0] = pos_stride;
+
+        for (int64_t m = 0; m < c.M; ++m) {
+            for (int64_t h = 0; h < c.heads; ++h) {
+                for (int64_t d = 0; d < L; ++d) {
+                    const float v = (float)((int)(st_mix32((uint32_t)(m * 7919 + h * 193 + d)) % 1001) - 500) / 2000.0f;
+                    ((uint16_t*)tq.data)[m * q_rs + h * q_hs + d] = h_to_bf16(v);
+                }
+                for (int64_t d = 0; d < R; ++d) {
+                    const float v = (float)((int)(st_mix32((uint32_t)(m * 4211 + h * 97 + d)) % 1001) - 500) / 2000.0f;
+                    ((uint16_t*)tqr.data)[m * qr_rs + h * qr_hs + d] = h_to_bf16(v);
+                }
+            }
+            if (c.rope_mode == 1) {
+                ((int32_t*)tpos.data)[m] = (int32_t)(17 + m * 3);
+            } else if (c.rope_mode == 2) {
+                for (int pln = 0; pln < 3; ++pln)
+                    ((int32_t*)tpos.data)[pln * pos_stride + m] = (int32_t)(5 + m * (pln + 1));
+            }
+        }
+        if (c.fill == FK_TOPK) {
+            std::vector<int32_t> bth, lh;
+            mla_topk_tables(c.M, c.blocks, context, c.swaps, bth, lh);
+            for (int64_t m = 0; m < c.M; ++m) {
+                ((int32_t*)tl.data)[m * 2] = lh[(size_t)m];
+                for (int64_t b = 0; b < c.blocks; ++b)
+                    ((int32_t*)tbt.data)[m * bt_rs + b] = bth[(size_t)(m * c.blocks + b)];
+            }
+        } else if (c.fill == FK_DISJOINT) {
+            /* Worst-case 0% overlap filling all 2*blocks union slots (1040 at blocks=520), plus:
+             *   pair (2, 3): full-cap r0 + r1-only duplicate pages absent from r0;
+             *   pair (4, 5): all-hole r0 (lv > 0, every entry -1/OOB) + valid r1;
+             *   pair (6, 7): valid r0 + all-hole r1 (lv = 17, every entry -1/OOB). */
+            for (int64_t m = 0; m < c.M; ++m) {
+                const int32_t lv = (m == 7) ? 17 : (int32_t)cap;
+                ((int32_t*)tl.data)[m * 2] = lv;
+                for (int64_t b = 0; b < c.blocks; ++b) {
+                    int32_t pg;
+                    if (m == 4 || m == 7) {
+                        pg = (b & 1) ? -1 : (int32_t)(pages + 3);
+                    } else if (m == 3) {
+                        pg = (int32_t)(c.blocks + (b / 2));
+                    } else if ((m & 1) == 0) {
+                        pg = (int32_t)b;
+                    } else {
+                        pg = (int32_t)(c.blocks + b);
+                    }
+                    ((int32_t*)tbt.data)[m * bt_rs + b] = pg;
+                }
+            }
+        } else {
+            for (int64_t m = 0; m < c.M; ++m) {
+                int32_t lv = (int32_t)(1 + (st_mix32((uint32_t)(m * 37 + 11)) % (uint32_t)cap));
+                /* Exercise empty pairs (0,0), half-empty pairs (0,>0) & (>0,0), partial tails 1..3,
+                 * and full capacity. */
+                if (m == 0 || m == 1) lv = 0;
+                else if (m == 2) lv = 0;
+                else if (m == 3) lv = 5;
+                else if (m == 4) lv = 7;
+                else if (m == 5) lv = 0;
+                else if (m == 6) lv = 1;
+                else if (m == 7) lv = 2;
+                else if (m == 8) lv = (int32_t)cap;
+                else if (m == 9) lv = (int32_t)cap - 1;
+                else if (m == c.M - 1) lv = (int32_t)std::min<int64_t>(cap, 19);
+                ((int32_t*)tl.data)[m * 2] = lv;
+                for (int64_t b = 0; b < c.blocks; ++b) {
+                    int32_t pg;
+                    if (c.fill == FK_DUPS) {
+                        /* Deliberate duplicate page IDs within a row and across adjacent pairs,
+                         * plus -1 and OOB holes. */
+                        const int64_t base_pg = ((b / 2) * 3 + (m / 2) * 5) % (pages - 2);
+                        pg = (int32_t)base_pg;
+                        if (m & 1) pg = (int32_t)(((b + 1) / 2 * 3 + (m / 2) * 5) % (pages - 2));
+                        if ((b % 11) == 4) pg = -1;
+                        if ((b % 23) == 9) pg = (int32_t)pages + 4;
+                    } else {
+                        /* High overlap between r0 and r1 at shifted positions + holes. */
+                        const int64_t shift = (m & 1) ? 3 : 0;
+                        pg = (int32_t)(((b + shift) * 7 + (m / 2) * 11) % pages);
+                        if ((b % 19) == 5) pg = -1;
+                        if ((b % 37) == 7) pg = (int32_t)pages + 2;
+                    }
+                    ((int32_t*)tbt.data)[m * bt_rs + b] = pg;
+                }
+            }
+        }
+        for (int64_t p = 0; p < pages; ++p)
+            for (int64_t t = 0; t < c.bs; ++t) {
+                const size_t off = (size_t)(p * kv_ps + t * kv_ts) * kv_eb;
+                if (c.i8_kv) {
+                    int8_t* codes = (int8_t*)((uint8_t*)tkv.data + off);
+                    for (int64_t d = 0; d < L; ++d)
+                        codes[d] = (int8_t)((int)(st_mix32((uint32_t)(p * 613 + t * 53 + d)) & 255u) - 128);
+                    float* scales = (float*)((uint8_t*)tkv.data + off + L);
+                    for (int b = 0; b < 4; ++b)
+                        scales[b] = 0.0015f + 0.0007f * (float)((p * 3 + t + b) % 7);
+                    uint16_t* rp = (uint16_t*)((uint8_t*)tkv.data + off + L + 16);
+                    for (int64_t d = 0; d < R; ++d)
+                        rp[d] = h_to_bf16((float)((int)(st_mix32((uint32_t)(p * 911 + t * 29 + d)) % 1001) - 500) / 2000.0f);
+                } else {
+                    uint16_t* row = (uint16_t*)((uint8_t*)tkv.data + off);
+                    for (int64_t d = 0; d < L + R; ++d)
+                        row[d] = h_to_bf16((float)((int)(st_mix32((uint32_t)(p * 613 + t * 53 + d)) % 1001) - 500) / 2000.0f);
+                }
+            }
+        for (int64_t h = 0; h < c.heads; ++h)
+            ((float*)tsk.data)[h * 2] = (h == 0) ? -INFINITY : (h == 1) ? 8.0f : (-1.0f + 0.15f * (float)(h % 11));
+
+        void* dq = dput(hq), *dqr = dput(hqr), *dkv = dput(hkv);
+        void* dbt = dput(hbt), *dl = dput(hl), *dsk = dput(hsk), *d_o = dput(ho);
+        void* dpos = c.rope_mode ? dput(hpos) : nullptr;
+        if (!dq || !dqr || !dkv || !dbt || !dl || !dsk || !d_o || (c.rope_mode && !dpos)) {
+            ok(fmt("%s %s alloc", row_name, c.tag).c_str(), false, "hipMalloc failed");
+            dfree_all(); return;
+        }
+        std::vector<RadParam> ps = {
+            PI("M", c.M), PI("heads", c.heads), PI("latent_dim", L), PI("rope_dim", R),
+            PI("blocks", c.blocks), PI("block_size", c.bs), PF("scale", scale),
+            PS("dtype", "bf16"), PS("kv_dtype", c.i8_kv ? "i8" : "bf16"),
+            PS("kv_rot", c.wht128 ? "wht128" : "none"), PI("stable", c.stable),
+        };
+        if (c.rope_mode == 1) {
+            ps.push_back(PF("rope_theta", 1e7));
+            ps.push_back(PF("rope_scale", 1.0));
+            ps.push_back(PS("rope_mode", "gptj"));
+        } else if (c.rope_mode == 2) {
+            ps.push_back(PF("rope_theta", 1e7));
+            ps.push_back(PF("rope_scale", 1.0));
+            ps.push_back(PS("rope_mode", "imrope_gptj"));
+            ps.push_back(PS("rope_sections", "12 10 10"));
+        }
+        std::vector<RadTensor> ha = { tq, tqr, tkv, tbt, tl, tsk, to };
+        if (c.rope_mode) ha.push_back(tpos);
+        std::vector<RadTensor> da = ha;
+        da[0].data = (char*)dq + 128;
+        da[1].data = (char*)dqr + 128;
+        da[2].data = (char*)dkv + kv_off;
+        da[3].data = (char*)dbt + 128;
+        da[4].data = (char*)dl + 128;
+        da[5].data = (char*)dsk + 128;
+        da[6].data = (char*)d_o + 128;
+        if (c.rope_mode) da[7].data = (char*)dpos + 128;
+        RadArgs oa{ ha.data(), (int)ha.size(), ps.data(), (int)ps.size(), nullptr, 0, nullptr };
+        RadArgs ga{ da.data(), (int)da.size(), ps.data(), (int)ps.size(), nullptr, 0, nullptr };
+        if (r->scratch) {
+            const int64_t sb = r->scratch(&ga);
+            if (sb > 0) { ga.scratch = dalloc((size_t)sb); ga.scratch_bytes = sb; }
+        }
+
+        const int orc = oracle->launch(&oa, nullptr);
+        const int drc = r->launch(&ga, nullptr);
+        const int sy = st_stream_sync(nullptr);
+        auto got = dget<uint8_t>(d_o, ho.size());
+        std::vector<bool> written(got.size(), false);
+        bool match = (orc == RAD_OK && drc == RAD_OK && sy == 0);
+        float max_err = 0.0f;
+        for (int64_t m = 0; m < c.M; ++m) {
+            const int32_t lv = ((const int32_t*)tl.data)[m * 2];
+            for (int64_t h = 0; h < c.heads; ++h)
+                for (int64_t d = 0; d < L; ++d) {
+                    const int64_t off = m * o_rs + h * o_hs + d;
+                    written[128 + off * 2] = written[129 + off * 2] = true;
+                    const uint16_t gb = ((uint16_t*)(got.data() + 128))[off];
+                    const uint16_t wb = ((uint16_t*)to.data)[off];
+                    if ((lv == 0 || (c.fill == FK_DISJOINT && (m == 4 || m == 7))) && gb != 0)
+                        match = false;
+                    const float want = h_bf16(wb), act = h_bf16(gb);
+                    const float err = std::fabs(act - want);
+                    max_err = std::max(max_err, err);
+                    match = match && std::isfinite(act) && err <= 2e-3f + 0.015f * std::fabs(want);
+                }
+        }
+        bool guards = true;
+        for (size_t j = 0; j < got.size(); ++j)
+            if (!written[j]) guards = guards && got[j] == 0xa5;
+        ok(fmt("%s %s max_err=%.4g", row_name, c.tag, max_err).c_str(),
+           match && guards, fmt("orc=%d drc=%d sy=%d guards=%d", orc, drc, sy, (int)guards));
+
+        if (c.check_vs_unpaired && pl.pin_mla_sink) {
+            void* d_o1 = dput(ho);
+            std::vector<RadTensor> da1 = da;
+            da1[6].data = (char*)d_o1 + 128;
+            RadArgs ga1{ da1.data(), (int)da1.size(), ps.data(), (int)ps.size(),
+                         ga.scratch, ga.scratch_bytes, nullptr };
+            pl.pin_mla_sink(1);
+            const int rc1 = r->launch(&ga1, nullptr);
+            const int sy1 = st_stream_sync(nullptr);
+            pl.pin_mla_sink(0);
+            auto got1 = dget<uint8_t>(d_o1, ho.size());
+            float pair_diff = 0.0f;
+            bool pair_ok = (rc1 == RAD_OK && sy1 == 0);
+            for (int64_t m = 0; m < c.M; ++m)
+                for (int64_t h = 0; h < c.heads; ++h)
+                    for (int64_t d = 0; d < L; ++d) {
+                        const int64_t off = m * o_rs + h * o_hs + d;
+                        const float a0 = h_bf16(((uint16_t*)(got.data() + 128))[off]);
+                        const float a1 = h_bf16(((uint16_t*)(got1.data() + 128))[off]);
+                        const float df = std::fabs(a0 - a1);
+                        pair_diff = std::max(pair_diff, df);
+                        pair_ok = pair_ok && std::isfinite(a0) && df <= 2e-3f + 0.015f * std::fabs(a1);
+                    }
+            ok(fmt("%s %s pair_vs_unpaired max_diff=%.4g", row_name, c.tag, pair_diff).c_str(),
+               pair_ok, fmt("rc1=%d sy1=%d", rc1, sy1));
+        }
+
+        if (c.check_bit_id) {
+            int64_t bit_diff = 0;
+            void* dso = dalloc((size_t)o_rs * 2);
+            void* dsc1 = nullptr;
+            int64_t sb1 = 0;
+            std::vector<RadParam> sps = ps;
+            sps[0] = PI("M", 1);
+            for (int64_t m = 0; m < c.M; ++m) {
+                std::vector<RadTensor> sda = da;
+                sda[0].shape[0] = 1; sda[0].data = (char*)dq + 128 + m * q_rs * 2;
+                sda[1].shape[0] = 1; sda[1].data = (char*)dqr + 128 + m * qr_rs * 2;
+                sda[3].shape[0] = 1; sda[3].data = (char*)dbt + 128 + m * bt_rs * 4;
+                sda[4].shape[0] = 1; sda[4].data = (char*)dl + 128 + m * 2 * 4;
+                sda[6].shape[0] = 1; sda[6].data = dso;
+                if (c.rope_mode == 1) {
+                    sda[7].shape[0] = 1; sda[7].data = (char*)dpos + 128 + m * 4;
+                } else if (c.rope_mode == 2) {
+                    sda[7].shape[1] = 1; sda[7].data = (char*)dpos + 128 + m * 4;
+                }
+                RadArgs sargs{ sda.data(), (int)sda.size(), sps.data(), (int)sps.size(),
+                               nullptr, 0, nullptr };
+                if (r->scratch && sb1 == 0) {
+                    sb1 = r->scratch(&sargs);
+                    if (sb1 > 0) dsc1 = dalloc((size_t)sb1);
+                }
+                sargs.scratch = dsc1; sargs.scratch_bytes = sb1;
+                const int src = r->launch(&sargs, nullptr);
+                const int ssy = st_stream_sync(nullptr);
+                auto sgot = dget<uint16_t>(dso, (size_t)o_rs);
+                if (src != RAD_OK || ssy != 0) bit_diff += 1;
+                for (int64_t h = 0; h < c.heads; ++h)
+                    for (int64_t d = 0; d < L; ++d)
+                        bit_diff += sgot[(size_t)(h * o_hs + d)] !=
+                                    ((const uint16_t*)(got.data() + 128))[m * o_rs + h * o_hs + d];
+            }
+            ok(fmt("%s %s bit-identical to M=1 stable decode", row_name, c.tag).c_str(),
+               bit_diff == 0, fmt("%lld bf16 diffs", (long long)bit_diff));
+        }
+        dfree_all();
+    }
+}
+
+/* mla_attn_paged_sink_bf16: Hy4.1 Flash sliding/paged MLA with sink (`mla_sink_bq4_body` at
+ * M >= 16, stable = 0, single-seq & multi-seq boundary crossing, bf16 & i8/wht128, window 0 &
+ * 512, plus stable = 1 bit-identity vs M = 1 decode). */
+static void mla_attn_paged_sink_case(const Plugin& pl) {
+    const char* row_name = "mla_attn_paged_sink_bf16";
+    const RadKernelInfo* r = find(pl, row_name);
+    const RadKernelInfo* oracle = find_libref_row("mla_attn_paged_sink");
+    if (!r || !oracle) { ok(row_name, false, "kernel or oracle missing"); return; }
+    struct Case {
+        const char* tag;
+        std::vector<int64_t> qlen, used;
+        int64_t heads, bs, window;
+        bool i8_kv, wht128;
+        int rope_mode; /* 0: none, 1: gptj, 2: imrope_gptj */
+        int stable;
+        bool check_bit_id;
+        bool check_vs_unpaired;
+    };
+    const std::vector<Case> cases = {
+        { "bq_bf16_w512_single",   { 33 },            { 600 },            16, 16, 512, false, false, 1, 0, false, true  },
+        { "bq_bf16_w512_multiseq", { 3, 17, 1, 12 },  { 5, 600, 1, 700 }, 16, 16, 512, false, false, 2, 0, false, true  },
+        { "bq_i8_rot_w0_single",   { 32 },            { 200 },             8,  4,   0, true,  true,  1, 0, false, true  },
+        { "bq_i8_rot_w512_multi",  { 5, 19, 8 },      { 12, 540, 200 },    8,  4, 512, true,  true,  0, 0, false, true  },
+        { "decode_bf16_w512_st1",  { 2, 1, 3 },       { 20, 600, 513 },   16, 16, 512, false, false, 1, 1, true,  false },
+    };
+    const int64_t L = 512, R = 64;
+    const double scale = 1.0 / std::sqrt(192.0);
+    for (const auto& c : cases) {
+        const int64_t S = (int64_t)c.qlen.size();
+        int64_t M = 0, max_used = 0;
+        std::vector<int32_t> cu_h((size_t)(S + 1), 0), su_h((size_t)S, 0);
+        for (int64_t s = 0; s < S; ++s) {
+            M += c.qlen[(size_t)s];
+            cu_h[(size_t)(s + 1)] = (int32_t)M;
+            su_h[(size_t)s] = (int32_t)c.used[(size_t)s];
+            max_used = std::max(max_used, c.used[(size_t)s]);
+        }
+        const int64_t blocks = (max_used + c.bs - 1) / c.bs + 2;
+        const int64_t pages = std::max<int64_t>(8, S * blocks + 5);
+        const int64_t row_elems = c.i8_kv ? (L + 4 * (L / 128) + 2 * R) : (L + R);
+        const size_t kv_eb = c.i8_kv ? 1 : 2;
+        const int64_t kv_ts = c.i8_kv ? row_elems : (row_elems + 8);
+        const int64_t kv_ps = c.bs * kv_ts + 16;
+        const int64_t q_hs = L + 8, q_rs = c.heads * q_hs + 8;
+        const int64_t qr_hs = R + 8, qr_rs = c.heads * qr_hs + 8;
+        const int64_t bt_rs = blocks + 3;
+        const int64_t o_hs = L + 8, o_rs = c.heads * o_hs + 8;
+        const int64_t pos_stride = M + 5;
+
+        std::vector<uint8_t> hq((size_t)(M * q_rs) * 2 + 256, 0xa5);
+        std::vector<uint8_t> hqr((size_t)(M * qr_rs) * 2 + 256, 0xa5);
+        std::vector<uint8_t> hkv((size_t)(pages * kv_ps) * kv_eb + 256, 0xa5);
+        std::vector<uint8_t> hbt((size_t)(S * bt_rs) * 4 + 256, 0xa5);
+        std::vector<uint8_t> hsk((size_t)(c.heads * 2) * 4 + 256, 0xa5);
+        std::vector<uint8_t> ho((size_t)(M * o_rs) * 2 + 256, 0xa5);
+        std::vector<uint8_t> hpos((size_t)(c.rope_mode == 2 ? 3 * pos_stride : M) * 4 + 256, 0xa5);
+
+        RadTensor tq = T(hq.data() + 128, RAD_BF16, { M, c.heads, L });
+        tq.stride[1] = q_hs; tq.stride[0] = q_rs;
+        RadTensor tqr = T(hqr.data() + 128, RAD_BF16, { M, c.heads, R });
+        tqr.stride[1] = qr_hs; tqr.stride[0] = qr_rs;
+        RadTensor tkv = T(hkv.data() + 128, c.i8_kv ? RAD_I8 : RAD_BF16,
+                          { pages, 1, c.bs, row_elems });
+        tkv.stride[2] = kv_ts; tkv.stride[1] = c.bs * kv_ts; tkv.stride[0] = kv_ps;
+        RadTensor tbt = T(hbt.data() + 128, RAD_I32, { S, blocks });
+        tbt.stride[0] = bt_rs;
+        RadTensor tsu = T(su_h.data(), RAD_I32, { S });
+        RadTensor tcu = T(cu_h.data(), RAD_I32, { S + 1 });
+        RadTensor tsk = T(hsk.data() + 128, RAD_F32, { c.heads });
+        tsk.stride[0] = 2;
+        RadTensor to = T(ho.data() + 128, RAD_BF16, { M, c.heads, L });
+        to.stride[1] = o_hs; to.stride[0] = o_rs;
+        RadTensor tpos = c.rope_mode == 2
+            ? T(hpos.data() + 128, RAD_I32, { 3, M })
+            : T(hpos.data() + 128, RAD_I32, { M });
+        if (c.rope_mode == 2) tpos.stride[0] = pos_stride;
+
+        for (int64_t m = 0; m < M; ++m) {
+            for (int64_t h = 0; h < c.heads; ++h) {
+                for (int64_t d = 0; d < L; ++d)
+                    ((uint16_t*)tq.data)[m * q_rs + h * q_hs + d] =
+                        h_to_bf16((float)((int)(st_mix32((uint32_t)(m * 7919 + h * 193 + d)) % 1001) - 500) / 2000.0f);
+                for (int64_t d = 0; d < R; ++d)
+                    ((uint16_t*)tqr.data)[m * qr_rs + h * qr_hs + d] =
+                        h_to_bf16((float)((int)(st_mix32((uint32_t)(m * 4211 + h * 97 + d)) % 1001) - 500) / 2000.0f);
+            }
+            if (c.rope_mode == 1) ((int32_t*)tpos.data)[m] = (int32_t)(11 + m * 2);
+            else if (c.rope_mode == 2)
+                for (int pln = 0; pln < 3; ++pln)
+                    ((int32_t*)tpos.data)[pln * pos_stride + m] = (int32_t)(3 + m * (pln + 1));
+        }
+        for (int64_t s = 0; s < S; ++s)
+            for (int64_t b = 0; b < blocks; ++b)
+                ((int32_t*)tbt.data)[s * bt_rs + b] = (int32_t)((s * blocks + b * 7 + 3) % pages);
+        for (int64_t p = 0; p < pages; ++p)
+            for (int64_t t = 0; t < c.bs; ++t) {
+                const size_t off = (size_t)(p * kv_ps + t * kv_ts) * kv_eb;
+                if (c.i8_kv) {
+                    int8_t* codes = (int8_t*)((uint8_t*)tkv.data + off);
+                    for (int64_t d = 0; d < L; ++d)
+                        codes[d] = (int8_t)((int)(st_mix32((uint32_t)(p * 613 + t * 53 + d)) & 255u) - 128);
+                    float* scales = (float*)((uint8_t*)tkv.data + off + L);
+                    for (int b = 0; b < 4; ++b)
+                        scales[b] = 0.0015f + 0.0007f * (float)((p * 3 + t + b) % 7);
+                    uint16_t* rp = (uint16_t*)((uint8_t*)tkv.data + off + L + 16);
+                    for (int64_t d = 0; d < R; ++d)
+                        rp[d] = h_to_bf16((float)((int)(st_mix32((uint32_t)(p * 911 + t * 29 + d)) % 1001) - 500) / 2000.0f);
+                } else {
+                    uint16_t* row = (uint16_t*)((uint8_t*)tkv.data + off);
+                    for (int64_t d = 0; d < L + R; ++d)
+                        row[d] = h_to_bf16((float)((int)(st_mix32((uint32_t)(p * 613 + t * 53 + d)) % 1001) - 500) / 2000.0f);
+                }
+            }
+        for (int64_t h = 0; h < c.heads; ++h)
+            ((float*)tsk.data)[h * 2] = (h == 0) ? -INFINITY : (h == 1) ? 8.0f : (-1.0f + 0.15f * (float)(h % 11));
+
+        void* dq = dput(hq), *dqr = dput(hqr), *dkv = dput(hkv), *dbt = dput(hbt);
+        void* dsu = dput(su_h), *dcu = dput(cu_h), *dsk = dput(hsk), *d_o = dput(ho);
+        void* dpos = c.rope_mode ? dput(hpos) : nullptr;
+        if (!dq || !dqr || !dkv || !dbt || !dsu || !dcu || !dsk || !d_o || (c.rope_mode && !dpos)) {
+            ok(fmt("%s %s alloc", row_name, c.tag).c_str(), false, "hipMalloc failed");
+            dfree_all(); return;
+        }
+        std::vector<RadParam> ps = {
+            PI("M", M), PI("heads", c.heads), PI("latent_dim", L), PI("rope_dim", R),
+            PI("block_size", c.bs), PI("window", c.window), PF("scale", scale),
+            PS("dtype", "bf16"), PS("kv_dtype", c.i8_kv ? "i8" : "bf16"),
+            PS("kv_rot", c.wht128 ? "wht128" : "none"), PI("stable", c.stable),
+        };
+        if (c.rope_mode == 1) {
+            ps.push_back(PF("rope_theta", 1e4));
+            ps.push_back(PF("rope_scale", 1.0));
+            ps.push_back(PS("rope_mode", "gptj"));
+        } else if (c.rope_mode == 2) {
+            ps.push_back(PF("rope_theta", 1e4));
+            ps.push_back(PF("rope_scale", 1.0));
+            ps.push_back(PS("rope_mode", "imrope_gptj"));
+            ps.push_back(PS("rope_sections", "12 10 10"));
+        }
+        std::vector<RadTensor> ha = { tq, tqr, tkv, tbt, tsu, tcu, tsk, to };
+        if (c.rope_mode) ha.push_back(tpos);
+        std::vector<RadTensor> da = ha;
+        da[0].data = (char*)dq + 128;
+        da[1].data = (char*)dqr + 128;
+        da[2].data = (char*)dkv + 128;
+        da[3].data = (char*)dbt + 128;
+        da[4].data = dsu;
+        da[5].data = dcu;
+        da[6].data = (char*)dsk + 128;
+        da[7].data = (char*)d_o + 128;
+        if (c.rope_mode) da[8].data = (char*)dpos + 128;
+        RadArgs oa{ ha.data(), (int)ha.size(), ps.data(), (int)ps.size(), nullptr, 0, nullptr };
+        RadArgs ga{ da.data(), (int)da.size(), ps.data(), (int)ps.size(), nullptr, 0, nullptr };
+        if (r->scratch) {
+            const int64_t sb = r->scratch(&ga);
+            if (sb > 0) { ga.scratch = dalloc((size_t)sb); ga.scratch_bytes = sb; }
+        }
+        const int orc = oracle->launch(&oa, nullptr);
+        const int drc = r->launch(&ga, nullptr);
+        const int sy = st_stream_sync(nullptr);
+        auto got = dget<uint8_t>(d_o, ho.size());
+        std::vector<bool> written(got.size(), false);
+        bool match = (orc == RAD_OK && drc == RAD_OK && sy == 0);
+        float max_err = 0.0f;
+        for (int64_t m = 0; m < M; ++m)
+            for (int64_t h = 0; h < c.heads; ++h)
+                for (int64_t d = 0; d < L; ++d) {
+                    const int64_t off = m * o_rs + h * o_hs + d;
+                    written[128 + off * 2] = written[129 + off * 2] = true;
+                    const float want = h_bf16(((uint16_t*)to.data)[off]);
+                    const float act = h_bf16(((uint16_t*)(got.data() + 128))[off]);
+                    const float err = std::fabs(act - want);
+                    max_err = std::max(max_err, err);
+                    match = match && std::isfinite(act) && err <= 2e-3f + 0.015f * std::fabs(want);
+                }
+        bool guards = true;
+        for (size_t j = 0; j < got.size(); ++j)
+            if (!written[j]) guards = guards && got[j] == 0xa5;
+        ok(fmt("%s %s max_err=%.4g", row_name, c.tag, max_err).c_str(),
+           match && guards, fmt("orc=%d drc=%d sy=%d guards=%d", orc, drc, sy, (int)guards));
+
+        if (c.check_vs_unpaired && pl.pin_mla_sink) {
+            void* d_o1 = dput(ho);
+            std::vector<RadTensor> da1 = da;
+            da1[7].data = (char*)d_o1 + 128;
+            RadArgs ga1{ da1.data(), (int)da1.size(), ps.data(), (int)ps.size(),
+                         ga.scratch, ga.scratch_bytes, nullptr };
+            pl.pin_mla_sink(1);
+            const int rc1 = r->launch(&ga1, nullptr);
+            const int sy1 = st_stream_sync(nullptr);
+            pl.pin_mla_sink(0);
+            auto got1 = dget<uint8_t>(d_o1, ho.size());
+            float bq_diff = 0.0f;
+            bool bq_ok = (rc1 == RAD_OK && sy1 == 0);
+            for (int64_t m = 0; m < M; ++m)
+                for (int64_t h = 0; h < c.heads; ++h)
+                    for (int64_t d = 0; d < L; ++d) {
+                        const int64_t off = m * o_rs + h * o_hs + d;
+                        const float a0 = h_bf16(((uint16_t*)(got.data() + 128))[off]);
+                        const float a1 = h_bf16(((uint16_t*)(got1.data() + 128))[off]);
+                        const float df = std::fabs(a0 - a1);
+                        bq_diff = std::max(bq_diff, df);
+                        bq_ok = bq_ok && std::isfinite(a0) && df <= 2e-3f + 0.015f * std::fabs(a1);
+                    }
+            ok(fmt("%s %s bq_vs_unpaired max_diff=%.4g", row_name, c.tag, bq_diff).c_str(),
+               bq_ok, fmt("rc1=%d sy1=%d", rc1, sy1));
+        }
+
+        if (c.check_bit_id) {
+            int64_t bit_diff = 0;
+            void* dso = dalloc((size_t)o_rs * 2);
+            void* dsu1 = dalloc(4), *dcu1 = dput(std::vector<int32_t>{ 0, 1 });
+            void* dsc1 = nullptr;
+            int64_t sb1 = 0;
+            std::vector<RadParam> sps = ps;
+            sps[0] = PI("M", 1);
+            for (int64_t s = 0; s < S; ++s) {
+                for (int64_t i = 0; i < c.qlen[(size_t)s]; ++i) {
+                    const int64_t m = cu_h[(size_t)s] + i;
+                    const int32_t eff_used = (int32_t)(c.used[(size_t)s] - c.qlen[(size_t)s] + i + 1);
+                    dput_into(dsu1, std::vector<int32_t>{ eff_used });
+                    std::vector<RadTensor> sda = da;
+                    sda[0].shape[0] = 1; sda[0].data = (char*)dq + 128 + m * q_rs * 2;
+                    sda[1].shape[0] = 1; sda[1].data = (char*)dqr + 128 + m * qr_rs * 2;
+                    sda[3].shape[0] = 1; sda[3].data = (char*)dbt + 128 + s * bt_rs * 4;
+                    sda[4] = T(dsu1, RAD_I32, { 1 });
+                    sda[5] = T(dcu1, RAD_I32, { 2 });
+                    sda[7].shape[0] = 1; sda[7].data = dso;
+                    if (c.rope_mode == 1) {
+                        sda[8].shape[0] = 1; sda[8].data = (char*)dpos + 128 + m * 4;
+                    } else if (c.rope_mode == 2) {
+                        sda[8].shape[1] = 1; sda[8].data = (char*)dpos + 128 + m * 4;
+                    }
+                    RadArgs sargs{ sda.data(), (int)sda.size(), sps.data(), (int)sps.size(),
+                                   nullptr, 0, nullptr };
+                    if (r->scratch && sb1 == 0) {
+                        sb1 = r->scratch(&sargs);
+                        if (sb1 > 0) dsc1 = dalloc((size_t)sb1);
+                    }
+                    sargs.scratch = dsc1; sargs.scratch_bytes = sb1;
+                    const int src = r->launch(&sargs, nullptr);
+                    const int ssy = st_stream_sync(nullptr);
+                    auto sgot = dget<uint16_t>(dso, (size_t)o_rs);
+                    if (src != RAD_OK || ssy != 0) bit_diff += 1;
+                    for (int64_t h = 0; h < c.heads; ++h)
+                        for (int64_t d = 0; d < L; ++d)
+                            bit_diff += sgot[(size_t)(h * o_hs + d)] !=
+                                        ((const uint16_t*)(got.data() + 128))[m * o_rs + h * o_hs + d];
+                }
+            }
+            ok(fmt("%s %s bit-identical to M=1 stable decode", row_name, c.tag).c_str(),
+               bit_diff == 0, fmt("%lld bf16 diffs", (long long)bit_diff));
+        }
+        dfree_all();
+    }
+}
+
 /* The h256 gqa 1 prefill row (decompressed MLA prefill): the tile row case's form.
  * libref's attn_paged serves the same operands on the host; the row refuses a pitched q and
  * out (fill_paged), so the pitched rows sit on the cache: head and block strides past the
@@ -43901,6 +44618,8 @@ static void device_phase(const Plugin& pl) {
             mqa_attn_sparse_h256_case(pl, "mqa_attn_sparse_h256_fp8ds", true);
         if (sel("mla_attn_sparse_bf16")) mla_attn_sparse_case(pl, "mla_attn_sparse_bf16", false);
         if (sel("mla_attn_sparse_i8"))   mla_attn_sparse_case(pl, "mla_attn_sparse_i8",   true);
+        if (sel("mla_attn_sel_sink_bf16")) mla_attn_sel_sink_case(pl);
+        if (sel("mla_attn_paged_sink_bf16")) mla_attn_paged_sink_case(pl);
         if (sel("mla_attn_paged_tile_bf16")) {
             for (int64_t h : { 8, 32 }) for (bool g : { false, true }) {
                 mla_paged_check(pl, { 64 }, { 64 }, h, g, "mla_attn_paged_tile_bf16");
@@ -44934,6 +45653,10 @@ static void usage(void) {
                 "             own top blocks-1 in block order, d blocks exchanged between\n"
                 "             neighbours (context 16*(blocks-1) tokens by default). Each matrix\n"
                 "             form also reports its second passes.\n"
+                "  --perfselsink M blocks heads [iters] [i8|bf16] [swaps]:  mla_attn_sel_sink_bf16\n"
+                "             at Hy4.1 Flash sparse prefill shapes (bs=4, D=512, R=64, topk tables\n"
+                "             with `swaps` blocks exchanged between neighbours, default 32).\n"
+                "             Compares pinned unpaired form=1 against default form=0.\n"
                 "  --bench M hist[,...] [heads] [iters]:  the paged attention rows on one\n"
                 "             sequence's prefill chunk, the decode row and the tile row over the\n"
                 "             same operands at each history depth: us a launch and TFLOP/s over\n"
@@ -44970,6 +45693,9 @@ int main(int argc, char** argv) {
     long long mla_m = 0, mla_blocks = 0, mla_heads = 0;
     int mla_it = 20;
     const char* mla_fill = "prefill";
+    long long ss_m = 0, ss_blocks = 0, ss_heads = 0, ss_swaps = 32;
+    int ss_it = 20;
+    bool ss_i8 = true;
     long long bench_m = 0, bench_heads = 8;
     int bench_it = 20;
     std::vector<int64_t> bench_hists;
@@ -45133,6 +45859,16 @@ int main(int argc, char** argv) {
             auto digits = [](const char* t) { return *t && std::strspn(t, "0123456789") == std::strlen(t); };
             if (i + 1 < argc && digits(argv[i + 1])) mla_it = (int)std::strtol(argv[++i], nullptr, 0);
             if (i + 1 < argc && argv[i + 1][0] != 0x2d && !digits(argv[i + 1])) mla_fill = argv[++i];
+        } else if (!std::strcmp(argv[i], "--perfselsink")) {
+            if (i + 3 >= argc) { usage(); return 2; }
+            ss_m = std::strtoll(argv[++i], nullptr, 0);
+            ss_blocks = std::strtoll(argv[++i], nullptr, 0);
+            ss_heads = std::strtoll(argv[++i], nullptr, 0);
+            auto digits = [](const char* t) { return *t && std::strspn(t, "0123456789") == std::strlen(t); };
+            if (i + 1 < argc && digits(argv[i + 1])) ss_it = (int)std::strtol(argv[++i], nullptr, 0);
+            if (i + 1 < argc && (!std::strcmp(argv[i + 1], "i8") || !std::strcmp(argv[i + 1], "bf16")))
+                ss_i8 = !std::strcmp(argv[++i], "i8");
+            if (i + 1 < argc && digits(argv[i + 1])) ss_swaps = std::strtoll(argv[++i], nullptr, 0);
         } else if (!std::strcmp(argv[i], "--mrcheck")) {
             mrc = true; opt_str(i, mr_t);
         } else if (!std::strcmp(argv[i], "--mr-shapes")) {
@@ -45405,6 +46141,8 @@ int main(int argc, char** argv) {
     RUN_PERF_MODE(lg_m, "bf16 head timing", logits_cols_check(pl, lg_m, lg_n, lg_it, lg_k), 0);
     RUN_PERF_MODE(mla_m, "MLA attention timing",
                   { mla_perf(pl, mla_m, mla_blocks, mla_heads, mla_it, mla_fill); dfree_all(); }, 0);
+    RUN_PERF_MODE(ss_m, "mla_attn_sel_sink timing",
+                  { mla_sel_sink_perf(pl, ss_m, ss_blocks, ss_heads, ss_it, ss_i8, ss_swaps); dfree_all(); }, 0);
     RUN_PERF_MODE(bench_m, "paged attention bench",
                   { mla_paged_bench(pl, bench_m, bench_hists, bench_heads, bench_it); dense_prefill_bench(pl, bench_it); dfree_all(); }, 0);
     RUN_PERF_MODE(dsa_ctx, "dsa indexer timing", { dsa_perf(pl, dsa_ctx, dsa_m, dsa_it); dfree_all(); }, 0);

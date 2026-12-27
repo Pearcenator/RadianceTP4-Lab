@@ -66,6 +66,7 @@
 #include <climits>
 #include <cmath>
 #include <cstring>
+#include <type_traits>
 
 namespace {
 /* A partial: 512 values, max, den, padded to 16 bytes for the merge's vector loads. */
@@ -88,6 +89,15 @@ constexpr int kShiftWindow = 6, kShiftFull = 7, kMaxSplits = 20;
 constexpr long kRowsWindow = 16, kRowsFull = 32, kRowsStableWindow = 48, kRowsStableFull = 48;
 /* Table entries a split reads through LDS: a selection split of 128 tokens at block size 1. */
 constexpr int kSpanPages = 160;
+/* Page-union pairing (`mla_sink_sel_pair`) for unsplit selection prefill at heads == 8, bs == 4:
+ * pairs 2 adjacent query rows x 8 heads = 16 active WMMA columns (100% WMMA N-fill vs 50%
+ * unpaired) and deduplicates shared selected pages via an open-addressed LDS hash table.
+ * Hy4.1 Flash sparse layers have blocks = 512 <= kSelUnionBlocks = 520. */
+constexpr int kSelUnionBlocks = 520;
+constexpr int kSelUnionSlots = 1024;
+constexpr int kSelMaxUnion = 2 * kSelUnionBlocks;
+constexpr int kRopePitch = RD + 8; /* 72 bf16 (144 B): 16-byte aligned, bank-conflict free */
+constexpr float kLog2E = 1.4426950408889634f;
 /* Fuse merge_sink into the last-arriving split block for M <= 8 (at most 8 * 4 = 32
  * (row, head-group) counters <= kMaxMlaSinkCtr). */
 constexpr int kMaxMlaSinkRows = 8;
@@ -170,6 +180,93 @@ __device__ __forceinline__ float sink_inv(float m, float d, float sink) {
     if (!(d > 0)) return 0;
     const float top = fmaxf(m, sink), c = expf(m - top);
     return c / fmaf(d, c, expf(sink - top));
+}
+
+/* Fast base-2 exponential and matching sink normalisation for unsplit `stable 0` prefill paths.
+ * `m_l2e` is the running maximum already scaled by log2(e). */
+__device__ __forceinline__ float sink_ex2(float x) {
+#if defined(__HIP_DEVICE_COMPILE__)
+    return __builtin_amdgcn_exp2f(x);
+#else
+    return exp2f(x);
+#endif
+}
+__device__ __forceinline__ float sink_inv_l2e(float m_l2e, float d, float sink) {
+    if (!(d > 0)) return 0;
+    const float s_l2e = sink * kLog2E;
+    const float top = fmaxf(m_l2e, s_l2e), c = sink_ex2(m_l2e - top);
+    return c / fmaf(d, c, sink_ex2(s_l2e - top));
+}
+
+/* Pack eight FP32 probabilities into bf16 high (truncated) + bf16 low (RNE residual) dwords using
+ * whole-register v_perm_b32 (avoids 16-bit half-register stalls on LLVM 22/24). */
+__device__ __forceinline__ void sink_pack_p_bf16(const float (&p)[8], uint32_t (&phi)[4],
+                                                 uint32_t (&plo)[4]) {
+#pragma unroll
+    for (int i = 0; i < 4; ++i) {
+        const float p0 = p[2 * i], p1 = p[2 * i + 1];
+        const uint32_t u0 = __float_as_uint(p0) & 0xffff0000u;
+        const uint32_t u1 = __float_as_uint(p1) & 0xffff0000u;
+        phi[i] = bf16_pack_hi(u0, u1);
+        plo[i] = bf16x2_rne(p0 - __uint_as_float(u0), p1 - __uint_as_float(u1));
+    }
+}
+
+/* Raw signed int8 [-128..127] -> bf16 pair. Every 8-bit integer is exact in bf16 (7 mantissa
+ * bits, zero low-16 bits), so no rounding is needed; the block's f32 scale is applied once per
+ * wave quarter in QK (after the 8 latent WMMAs) and folded into P before PV. */
+__device__ __forceinline__ uint32_t i8x2_to_bf16x2(int8_t a, int8_t b) {
+    return bf16_pack_hi(__float_as_uint((float)a), __float_as_uint((float)b));
+}
+
+__device__ __forceinline__ v8bf i8_frag(const uint4 (*ks)[32], int piece, int lane) {
+    const int t = lane & 15;
+    const int swiz = piece ^ (t & 7);
+    const uint32_t* p = (const uint32_t*)&ks[t][swiz];
+    const int h = lane >> 4;
+    const uint32_t w0 = p[h];
+    const uint32_t w1 = p[h + 2];
+    union {
+        uint32_t w[4];
+        v8bf f;
+    } u;
+    u.w[0] = i8x2_to_bf16x2((int8_t)(w0), (int8_t)(w0 >> 8));
+    u.w[1] = i8x2_to_bf16x2((int8_t)(w0 >> 16), (int8_t)(w0 >> 24));
+    u.w[2] = i8x2_to_bf16x2((int8_t)(w1), (int8_t)(w1 >> 8));
+    u.w[3] = i8x2_to_bf16x2((int8_t)(w1 >> 16), (int8_t)(w1 >> 24));
+    return u.f;
+}
+
+/* Transposed 16x16 fragment from XOR-swizzled raw int8 LDS `ks[16][32]` (0 bank conflicts).
+ * Since ((k0 + 8 + e) & 7) == ((k0 + e) & 7), both halves share the same swizzled piece index. */
+__device__ __forceinline__ v8bf i8_fragT(const uint4 (*ks)[32], int piece, int lane) {
+    const int col = lane & 15;
+    const int k0 = 4 * (lane >> 4);
+    int8_t lo[4], hi[4];
+#pragma unroll
+    for (int e = 0; e < 4; ++e) {
+        const int sw = piece ^ ((k0 + e) & 7);
+        lo[e] = ((const int8_t*)&ks[k0 + e][sw])[col];
+        hi[e] = ((const int8_t*)&ks[k0 + 8 + e][sw])[col];
+    }
+    union {
+        uint32_t w[4];
+        v8bf f;
+    } u;
+    u.w[0] = i8x2_to_bf16x2(lo[0], lo[1]);
+    u.w[1] = i8x2_to_bf16x2(lo[2], lo[3]);
+    u.w[2] = i8x2_to_bf16x2(hi[0], hi[1]);
+    u.w[3] = i8x2_to_bf16x2(hi[2], hi[3]);
+    return u.f;
+}
+
+__device__ __forceinline__ unsigned sel_union_slot(int page) {
+    return ((unsigned)page * 2654435761u) >> 22;
+}
+
+__device__ __forceinline__ uint8_t sel_entry_mask(int idx, int live) {
+    const int rem = live - idx * 4;
+    return rem >= 4 ? (uint8_t)0xFu : (rem > 0 ? (uint8_t)((1u << rem) - 1u) : (uint8_t)0u);
 }
 
 /* The out site's rotated epilogue (`kv_rot wht128`): the lane's eight tiles of one 128-wide
@@ -889,6 +986,13 @@ __device__ __forceinline__ void mla_sink_bq4_body(
     const int my_hi = grp_hi[group];
     uint4 staged[LOADS];
     unsigned staged_ok = 0;
+    int tok_j[LOADS], piece_j[LOADS];
+#pragma unroll
+    for (int j = 0; j < LOADS; ++j) {
+        const int flat = tid + j * NT;
+        tok_j[j] = flat / kRowPieces;
+        piece_j[j] = flat % kRowPieces;
+    }
 
     auto token_at = [&](int token, int begin, int end, const int* table, int first_block,
                         bool spanned) -> long {
@@ -913,8 +1017,8 @@ __device__ __forceinline__ void mla_sink_bq4_body(
         for (int j = 0; j < LOADS; ++j) {
             const int flat = tid + j * NT;
             if (LOADS * NT > kChunkPieces && flat >= kChunkPieces) continue;
-            const int piece = flat % kRowPieces;
-            const long row = rows_at[slot][flat / kRowPieces];
+            const int piece = piece_j[j];
+            const long row = rows_at[slot][tok_j[j]];
             const bool ok = row >= 0;
             const long at =
                 !ok ? 0
@@ -941,7 +1045,7 @@ __device__ __forceinline__ void mla_sink_bq4_body(
         for (int j = 0; j < LOADS; ++j) {
             const int flat = tid + j * NT;
             if (LOADS * NT > kChunkPieces && flat >= kChunkPieces) continue;
-            const int token = flat / kRowPieces, piece = flat % kRowPieces;
+            const int token = tok_j[j], piece = piece_j[j];
             if constexpr (KV8) {
                 if (piece < kCodePieces) {
                     uint4 lo, hi;
@@ -963,6 +1067,7 @@ __device__ __forceinline__ void mla_sink_bq4_body(
 #pragma unroll
     for (int mt = 0; mt < 8; ++mt) value[mt] = (v8f){ 0 };
     float run_max = -INFINITY, run_den = 0;
+    const float scale_l2e = m.scale * kLog2E;
 
     auto run_range = [&](int begin, int end, const int* table, int first_block, bool spanned,
                          bool active_group) {
@@ -1012,29 +1117,24 @@ __device__ __forceinline__ void mla_sink_bq4_body(
                     const int tok_off = 8 * (lane >> 4) + e;
                     const bool vis =
                         visible[buf][tok_off] && tok_off >= vis_lo && tok_off < vis_hi;
-                    score[e] = vis ? score[e] * m.scale : -INFINITY;
+                    score[e] = vis ? score[e] * scale_l2e : -INFINITY;
                     chunk_max = fmaxf(chunk_max, score[e]);
                 }
                 chunk_max = fmaxf(chunk_max, swap16(chunk_max));
                 const float next_max = fmaxf(run_max, chunk_max);
-                const float alpha = isfinite(next_max) ? expf(run_max - next_max) : 1;
+                const float alpha =
+                    isfinite(next_max) ? (isfinite(run_max) ? sink_ex2(run_max - next_max) : 0.f) : 1.f;
                 float p[8], sum = 0;
 #pragma unroll
                 for (int e = 0; e < 8; ++e) {
-                    p[e] = isfinite(score[e]) ? expf(score[e] - next_max) : 0;
+                    p[e] = isfinite(score[e]) ? sink_ex2(score[e] - next_max) : 0.f;
                     sum += p[e];
                 }
                 const float other = swap16(sum);
                 run_den = run_den * alpha + (lane < 16 ? sum + other : other + sum);
                 run_max = next_max;
                 uint32_t phi[4], plo[4];
-#pragma unroll
-                for (int i = 0; i < 4; ++i) {
-                    const uint16_t h0 = f32_to_bf16(p[2 * i]), h1 = f32_to_bf16(p[2 * i + 1]);
-                    phi[i] = (uint32_t)h0 | (uint32_t)h1 << 16;
-                    plo[i] = (uint32_t)f32_to_bf16(p[2 * i] - bf16_to_f32(h0)) |
-                             (uint32_t)f32_to_bf16(p[2 * i + 1] - bf16_to_f32(h1)) << 16;
-                }
+                sink_pack_p_bf16(p, phi, plo);
                 const bool low = lane < 16;
                 const uint32_t hx0 = r4d_xor_lane_u32<16>(low ? phi[2] : phi[0]),
                                hx1 = r4d_xor_lane_u32<16>(low ? phi[3] : phi[1]),
@@ -1052,10 +1152,13 @@ __device__ __forceinline__ void mla_sink_bq4_body(
                 pl.w[1] = low ? plo[1] : lx1;
                 pl.w[2] = low ? lx0 : plo[2];
                 pl.w[3] = low ? lx1 : plo[3];
+                if (__ballot(alpha != 1.0f)) {
+#pragma unroll
+                    for (int mt = 0; mt < 8; ++mt) value[mt] *= alpha;
+                }
 #pragma unroll
                 for (int mt = 0; mt < 8; ++mt) {
                     const auto v = fragT(keys, kPitch, quarter * 128 + mt * 16, 0, lane);
-                    value[mt] *= alpha;
                     value[mt] = mma(v, ph.f, value[mt]);
                     value[mt] = mma(v, pl.f, value[mt]);
                 }
@@ -1099,7 +1202,7 @@ __device__ __forceinline__ void mla_sink_bq4_body(
     }
 
     if (mine) {
-        const float inv = sink_inv(run_max, run_den, sinks[(long)head * m.ss]);
+        const float inv = sink_inv_l2e(run_max, run_den, sinks[(long)head * m.ss]);
         uint16_t* const o = out + (long)r * m.orr + (long)head * m.oh;
         if (m.rot) {
             r4d_fwht_tile<8>(value, lane);
@@ -1111,6 +1214,476 @@ __device__ __forceinline__ void mla_sink_bq4_body(
                 for (int e = 0; e < 8; ++e) {
                     const int col = quarter * 128 + mt * 16 + 8 * (lane >> 4) + e;
                     o[col] = f32_to_bf16(value[mt][e] * inv);
+                }
+        }
+    }
+}
+
+/* Page-union paired selection prefill kernel (`heads == 8, bs == 4, blocks <= kSelUnionBlocks,
+ * stable == 0, splits == 1, rows >= 64, unchained`).
+ *
+ * Packs two consecutive query rows (r0 = 2*bid, r1 = r0+1) x 8 heads into all 16 WMMA columns
+ * of a single 128-thread (4-wave) workgroup (100% WMMA N-fill vs 50% unpaired).
+ * Builds an exact open-addressed page union in LDS (reusing the key buffer during prologue) so
+ * shared pages are fetched and multiplied once while preserving exact per-token masks for partial
+ * tail pages, -1 holes, ragged lengths, and duplicate page IDs.
+ *
+ * For KV8 (`kv_dtype = i8`): stores raw int8 codes in XOR-swizzled KB=2 double-buffered LDS
+ * (16 KiB codes + 4.5 KiB bf16 RoPE), eliminating `decode16` in `stash` and Barrier #2; applies
+ * each wave quarter's exact f32 block scale once per chunk after latent QK and folded into P
+ * before PV. Total LDS: 31,652 B (KV8, KB=2) / 28,340 B (BF16, KB=1) <= 32 KiB (2 WG/CU). */
+struct SelUnionHash {
+    int slot_page[kSelUnionSlots];
+    int slot_first[kSelUnionSlots];
+    int first_b[kSelUnionBlocks];
+    int match[kSelUnionBlocks];
+};
+struct SelPairKeysI8 {
+    uint4 codes[2][16][32];
+    uint16_t rope[2][16 * kRopePitch];
+};
+struct SelPairKeysBf16 {
+    uint16_t keys[16 * kPitch];
+};
+template <bool KV8>
+struct SelPairShared {
+    alignas(16) union {
+        SelUnionHash hash;
+        typename std::conditional<KV8, SelPairKeysI8, SelPairKeysBf16>::type kv;
+    } u;
+    alignas(32) float partial[4][32 * 8];
+    alignas(16) float row_scale[KV8 ? 4 : 1][KV8 ? 16 : 1][4];
+    int union_page[kSelMaxUnion];
+    long rows_at[2][16];
+    int union_count[4];
+    uint8_t union_vis[kSelMaxUnion];
+    uint8_t visible[4][16];
+};
+static_assert(sizeof(SelPairKeysI8) >= sizeof(SelUnionHash), "i8 keys hold union hash scratch");
+static_assert(sizeof(SelPairKeysBf16) >= sizeof(SelUnionHash), "bf16 keys hold union hash scratch");
+static_assert(sizeof(SelPairShared<true>) <= 32768,
+              "KV8 KB=2 paired selection LDS must fit <= 32 KiB for 2 WG/CU on gfx1201");
+static_assert(sizeof(SelPairShared<false>) <= 32768,
+              "BF16 KB=1 paired selection LDS must fit <= 32 KiB for 2 WG/CU on gfx1201");
+
+template <bool WIDE, bool KV8>
+__global__ __launch_bounds__(128) void mla_sink_sel_pair(
+    const uint16_t* __restrict__ q, const uint16_t* __restrict__ qrot,
+    const uint16_t* __restrict__ kv, const int* __restrict__ bt, const int* __restrict__ len,
+    const float* __restrict__ sinks, uint16_t* __restrict__ out, SinkMeta m) {
+    constexpr int NT = 128;
+    constexpr int kCodePieces = D / 16;
+    constexpr int kRowPieces = KV8 ? (D + RD * 2) / 16 : W / 8;
+    constexpr int kChunkPieces = 16 * kRowPieces;
+    constexpr int LOADS = kChunkPieces / NT;
+    static_assert(LOADS * NT == kChunkPieces && LOADS <= 12, "exact chunk piece partition");
+    static_assert(!KV8 || (D % r4d_row_i8::kBlock == 0 && (RD * 2) % 16 == 0 &&
+                           r4d_row_i8::rope_offset(D) % 16 == 0 &&
+                           r4d_row_i8::row_elems((D + RD) / 2, RD) ==
+                               r4d_row_i8::rope_offset(D) + RD * 2),
+                  "int8 row layout must pack cleanly into 16-byte code and rope pieces");
+
+    __shared__ SelPairShared<KV8> sm;
+    const int tid = (int)threadIdx.x, lane = tid & 31, wave = tid >> 5, quarter = wave;
+    const int r0 = (int)blockIdx.x * 2, r1 = r0 + 1;
+    const int rslot = (lane & 15) >> 3; /* 0 -> r0, 1 -> r1 */
+    const int my_r = r0 + rslot;
+    const int head = lane & 7;
+    const bool mine = my_r < m.rows;
+
+    /* ---- 1. Exact page-union prologue (reuses sm.u.hash before keys are touched) ---- */
+    const int cap = m.blocks * 4;
+    const int live0 = min(max(len[(long)r0 * m.lp], 0), cap);
+    const int live1 = r1 < m.rows ? min(max(len[(long)r1 * m.lp], 0), cap) : 0;
+    const int blocks_a = (live0 + 3) >> 2;
+    const int blocks_b = (live1 + 3) >> 2;
+    const int* const bt_a = bt + (long)r0 * m.bp;
+    const int* const bt_b = bt + (long)(r1 < m.rows ? r1 : r0) * m.bp;
+
+    int u_blocks = 0;
+    if (blocks_b == 0) {
+        for (int i = tid; i < blocks_a; i += NT) {
+            const int page = bt_a[(long)i * m.bc];
+            const bool ok = page >= 0 && page < m.pages;
+            sm.union_page[i] = ok ? page : -1;
+            sm.union_vis[i] = ok ? sel_entry_mask(i, live0) : 0u;
+        }
+        u_blocks = blocks_a;
+        lds_barrier();
+    } else if (blocks_a == 0) {
+        for (int j = tid; j < blocks_b; j += NT) {
+            const int page = bt_b[(long)j * m.bc];
+            const bool ok = page >= 0 && page < m.pages;
+            sm.union_page[j] = ok ? page : -1;
+            sm.union_vis[j] = ok ? (uint8_t)(sel_entry_mask(j, live1) << 4) : 0u;
+        }
+        u_blocks = blocks_b;
+        lds_barrier();
+    } else {
+        for (int i = tid; i < kSelUnionSlots; i += NT) {
+            sm.u.hash.slot_page[i] = -1;
+            sm.u.hash.slot_first[i] = INT_MAX;
+        }
+        for (int i = tid; i < blocks_a; i += NT) sm.u.hash.first_b[i] = INT_MAX;
+        lds_barrier();
+        for (int i = tid; i < blocks_a; i += NT) {
+            const int page = bt_a[(long)i * m.bc];
+            if (page < 0 || page >= m.pages) continue;
+            for (unsigned at = sel_union_slot(page);; at = (at + 1u) & (kSelUnionSlots - 1u)) {
+                const int seen = atomicCAS(&sm.u.hash.slot_page[at], -1, page);
+                if (seen == -1 || seen == page) {
+                    atomicMin(&sm.u.hash.slot_first[at], i);
+                    break;
+                }
+            }
+        }
+        lds_barrier();
+        for (int j = tid; j < blocks_b; j += NT) {
+            const int page = bt_b[(long)j * m.bc];
+            int found = -1;
+            if (page >= 0 && page < m.pages) {
+                for (unsigned at = sel_union_slot(page); sm.u.hash.slot_page[at] != -1;
+                     at = (at + 1u) & (kSelUnionSlots - 1u)) {
+                    if (sm.u.hash.slot_page[at] == page) {
+                        found = sm.u.hash.slot_first[at];
+                        break;
+                    }
+                }
+            }
+            sm.u.hash.match[j] = found;
+            if (found >= 0) atomicMin(&sm.u.hash.first_b[found], j);
+        }
+        lds_barrier();
+        for (int i = tid; i < blocks_a; i += NT) {
+            const int page = bt_a[(long)i * m.bc];
+            const bool ok = page >= 0 && page < m.pages;
+            sm.union_page[i] = ok ? page : -1;
+            uint8_t vis = ok ? sel_entry_mask(i, live0) : 0u;
+            const int jb = sm.u.hash.first_b[i];
+            if (ok && jb != INT_MAX) vis |= (uint8_t)(sel_entry_mask(jb, live1) << 4);
+            sm.union_vis[i] = vis;
+        }
+        int appended = 0;
+        for (int j0 = 0; j0 < blocks_b; j0 += NT) {
+            const int j = j0 + tid;
+            int page = -1;
+            bool only = false;
+            if (j < blocks_b) {
+                page = bt_b[(long)j * m.bc];
+                if (page >= 0 && page < m.pages) {
+                    const int mt = sm.u.hash.match[j];
+                    only = (mt < 0 || sm.u.hash.first_b[mt] != j);
+                }
+            }
+            const unsigned long long ballot = __ballot(only);
+            if (!lane) sm.union_count[wave] = (int)__popcll(ballot);
+            lds_barrier();
+            int before = appended, total = appended;
+#pragma unroll
+            for (int w = 0; w < 4; ++w) {
+                before += w < wave ? sm.union_count[w] : 0;
+                total += sm.union_count[w];
+            }
+            if (only) {
+                const int dst = blocks_a + before + (int)__popcll(ballot & ((1ull << lane) - 1ull));
+                sm.union_page[dst] = page;
+                sm.union_vis[dst] = (uint8_t)(sel_entry_mask(j, live1) << 4);
+            }
+            appended = total;
+            lds_barrier();
+        }
+        u_blocks = blocks_a + appended;
+    }
+
+    /* ---- 2. Query fragments & optional folded RoPE ---- */
+    v8bf query[9];
+    {
+        const uint16_t* qp =
+            q + (long)(mine ? my_r : 0) * m.qr + (long)head * m.qh + quarter * 128 +
+            4 * (lane >> 4);
+        const uint16_t* rp =
+            qrot + (long)(mine ? my_r : 0) * m.rr + (long)head * m.rh + quarter * 16 +
+            4 * (lane >> 4);
+#pragma unroll
+        for (int s = 0; s < 9; ++s) {
+            const uint16_t* src = s < 8 ? qp + s * 16 : rp;
+            union {
+                uint16_t h[8];
+                v8bf f;
+            } u;
+#pragma unroll
+            for (int e = 0; e < 4; ++e) {
+                u.h[e] = mine ? src[e] : (uint16_t)0;
+                u.h[4 + e] = mine ? src[8 + e] : (uint16_t)0;
+            }
+            query[s] = u.f;
+        }
+    }
+    if (m.rope && mine) {
+        const int sec[3] = { m.s0, m.s1, m.s2 };
+        const uint32_t i0 = (uint32_t)(quarter * 16 + 4 * (lane >> 4)) >> 1;
+        const uint32_t at = (uint32_t)my_r;
+        union {
+            uint16_t h[8];
+            v8bf f;
+        } u;
+        u.f = query[8];
+#pragma unroll
+        for (int e = 0; e < 4; ++e) {
+            float cc, sn;
+            rope_turn(m.pos, at, i0 + (uint32_t)(e < 2 ? e : e + 2), RD, RD / 2, m.theta,
+                      m.rscale, m.mode, sec, m.n_sec, (uint32_t)m.plane, RadYarn{}, RadLlama3{},
+                      &cc, &sn);
+            const float x0 = bf16_to_f32(u.h[2 * e]), x1 = bf16_to_f32(u.h[2 * e + 1]);
+            u.h[2 * e] = f32_to_bf16(x0 * cc - x1 * sn);
+            u.h[2 * e + 1] = f32_to_bf16(x0 * sn + x1 * cc);
+        }
+        query[8] = u.f;
+    }
+
+    /* ---- 3. Hoisted chunk piece indices (packed to 2-3 VGPRs) & pipelined fetch/stash ---- */
+    uint32_t tok_pk0 = 0u, tok_pk1 = 0u, pc_pk0 = 0u, pc_pk1 = 0u, pc_pk2 = 0u;
+#pragma unroll
+    for (int j = 0; j < LOADS; ++j) {
+        const int flat = tid + j * NT;
+        const uint32_t tk = (uint32_t)(flat / kRowPieces);
+        const uint32_t pc = (uint32_t)(flat % kRowPieces);
+        if (j < 8) tok_pk0 |= tk << (4 * j);
+        else tok_pk1 |= tk << (4 * (j - 8));
+        if (j < 4) pc_pk0 |= pc << (8 * j);
+        else if (j < 8) pc_pk1 |= pc << (8 * (j - 4));
+        else pc_pk2 |= pc << (8 * (j - 8));
+    }
+    auto tok_of = [&](int j) -> int {
+        return (int)((j < 8 ? (tok_pk0 >> (4 * j)) : (tok_pk1 >> (4 * (j - 8)))) & 15u);
+    };
+    auto piece_of = [&](int j) -> int {
+        return (int)((j < 4 ? (pc_pk0 >> (8 * j))
+                            : (j < 8 ? (pc_pk1 >> (8 * (j - 4))) : (pc_pk2 >> (8 * (j - 8))))) &
+                     255u);
+    };
+    uint4 staged[LOADS];
+
+    auto resolve_tok = [&](int t, long& row_out, uint8_t& vis_out) {
+        const int u = t >> 2;
+        const int in_blk = t & 3;
+        if (u < u_blocks) {
+            const int page = sm.union_page[u];
+            const uint8_t vb = sm.union_vis[u];
+            const uint8_t vp =
+                (uint8_t)(((vb >> in_blk) & 1u) | (((vb >> (4 + in_blk)) & 1u) << 1));
+            if (page >= 0 && vp != 0) {
+                row_out = (long)page * m.kp + (long)in_blk * m.kt;
+                vis_out = vp;
+                return;
+            }
+        }
+        row_out = -1;
+        vis_out = 0;
+    };
+    auto load_scale = [&](long row) -> float4 {
+        float4 s = make_float4(0, 0, 0, 0);
+        if (row >= 0)
+            s = *(const float4*)((const uint8_t*)kv + row + r4d_row_i8::scales_offset(D));
+        return s;
+    };
+    auto fetch = [&](int rslot_in) {
+#pragma unroll
+        for (int j = 0; j < LOADS; ++j) {
+            const int piece = piece_of(j);
+            const long row = sm.rows_at[rslot_in][tok_of(j)];
+            const bool ok = row >= 0;
+            const long at =
+                !ok ? 0
+                    : KV8 ? row + (piece < kCodePieces
+                                       ? piece * 16
+                                       : r4d_row_i8::rope_offset(D) + (piece - kCodePieces) * 16)
+                          : row + piece * 8;
+            if constexpr (WIDE) {
+                staged[j] = KV8 ? *(const uint4*)((const uint8_t*)kv + at)
+                                : *(const uint4*)(kv + at);
+                if (!ok) staged[j] = make_uint4(0, 0, 0, 0);
+            } else {
+                uint32_t w[4];
+#pragma unroll
+                for (int i = 0; i < 4; ++i)
+                    w[i] = ok ? (uint32_t)kv[at + 2 * i] | (uint32_t)kv[at + 2 * i + 1] << 16 : 0u;
+                staged[j] = make_uint4(w[0], w[1], w[2], w[3]);
+            }
+        }
+    };
+    auto stash = [&](int kslot_out) {
+#pragma unroll
+        for (int j = 0; j < LOADS; ++j) {
+            const int token = tok_of(j), piece = piece_of(j);
+            if constexpr (KV8) {
+                if (piece < kCodePieces) {
+                    sm.u.kv.codes[kslot_out][token][piece ^ (token & 7)] = staged[j];
+                } else {
+                    *(uint4*)(sm.u.kv.rope[kslot_out] + token * kRopePitch +
+                              (piece - kCodePieces) * 8) = staged[j];
+                }
+            } else {
+                (void)kslot_out;
+                *(uint4*)(sm.u.kv.keys + token * kPitch + piece * 8) = staged[j];
+            }
+        }
+    };
+
+    /* ---- 4. Main 16-token chunk loop (2 barriers/chunk for KV8 KB=2) ---- */
+    v8f value[8];
+#pragma unroll
+    for (int mt = 0; mt < 8; ++mt) value[mt] = (v8f){ 0 };
+    float run_max = -INFINITY, run_den = 0;
+    const float scale_l2e = m.scale * kLog2E;
+    const int u_tokens = u_blocks * 4;
+
+    if (u_tokens > 0) {
+        if (tid < 32) {
+            long row = -1;
+            uint8_t vp = 0;
+            resolve_tok(tid, row, vp);
+            sm.rows_at[tid >> 4][tid & 15] = row;
+            sm.visible[tid >> 4][tid & 15] = vp;
+            if constexpr (KV8) *(float4*)sm.row_scale[tid >> 4][tid & 15] = load_scale(row);
+        }
+        lds_barrier();
+        fetch(0);
+        stash(0);
+        lds_barrier();
+    }
+
+    for (int it = 0, start = 0; start < u_tokens; ++it, start += 16) {
+        const bool more = start + 16 < u_tokens;
+        const int rslot_cur = it & 1;
+        const int sslot_cur = it & 3;
+        if (more) fetch(rslot_cur ^ 1);
+        long ahead_row = -1;
+        uint8_t ahead_vis = 0;
+        [[maybe_unused]] float4 ahead_sc = make_float4(0, 0, 0, 0);
+        if (tid < 16 && start + 32 < u_tokens) {
+            resolve_tok(start + 32 + tid, ahead_row, ahead_vis);
+            if constexpr (KV8) ahead_sc = load_scale(ahead_row);
+        }
+
+        v8f dot = { 0 };
+        if constexpr (KV8) {
+            const int kslot = it & 1;
+#pragma unroll
+            for (int s = 0; s < 8; ++s)
+                dot = mma(i8_frag(sm.u.kv.codes[kslot], quarter * 8 + s, lane), query[s], dot);
+#pragma unroll
+            for (int e = 0; e < 8; ++e)
+                dot[e] *= sm.row_scale[sslot_cur][8 * (lane >> 4) + e][quarter];
+            dot = mma(frag(sm.u.kv.rope[kslot], kRopePitch, 0, quarter * 16, lane), query[8], dot);
+        } else {
+#pragma unroll
+            for (int s = 0; s < 8; ++s)
+                dot = mma(frag(sm.u.kv.keys, kPitch, 0, quarter * 128 + s * 16, lane), query[s],
+                          dot);
+            dot = mma(frag(sm.u.kv.keys, kPitch, 0, D + quarter * 16, lane), query[8], dot);
+        }
+        *(v8f*)&sm.partial[wave][lane * 8] = dot;
+        lds_barrier();
+
+        v8f score = quarter == 0 ? dot : *(const v8f*)&sm.partial[0][lane * 8];
+#pragma unroll
+        for (int k = 1; k < 4; ++k)
+            score += k == quarter ? dot : *(const v8f*)&sm.partial[k][lane * 8];
+        float chunk_max = -INFINITY;
+#pragma unroll
+        for (int e = 0; e < 8; ++e) {
+            const int tok = 8 * (lane >> 4) + e;
+            const bool vis = ((sm.visible[sslot_cur][tok] >> rslot) & 1u) != 0u;
+            score[e] = vis ? score[e] * scale_l2e : -INFINITY;
+            chunk_max = fmaxf(chunk_max, score[e]);
+        }
+        chunk_max = fmaxf(chunk_max, swap16(chunk_max));
+        const float next_max = fmaxf(run_max, chunk_max);
+        const float alpha =
+            isfinite(next_max) ? (isfinite(run_max) ? sink_ex2(run_max - next_max) : 0.f) : 1.f;
+        float pv[8], sum = 0.f;
+#pragma unroll
+        for (int e = 0; e < 8; ++e) {
+            const float pe = isfinite(score[e]) ? sink_ex2(score[e] - next_max) : 0.f;
+            sum += pe;
+            if constexpr (KV8)
+                pv[e] = pe * sm.row_scale[sslot_cur][8 * (lane >> 4) + e][quarter];
+            else
+                pv[e] = pe;
+        }
+        const float other = swap16(sum);
+        run_den = run_den * alpha + (lane < 16 ? sum + other : other + sum);
+        run_max = next_max;
+
+        uint32_t phi[4], plo[4];
+        sink_pack_p_bf16(pv, phi, plo);
+        const bool low = lane < 16;
+        const uint32_t hx0 = r4d_xor_lane_u32<16>(low ? phi[2] : phi[0]),
+                       hx1 = r4d_xor_lane_u32<16>(low ? phi[3] : phi[1]),
+                       lx0 = r4d_xor_lane_u32<16>(low ? plo[2] : plo[0]),
+                       lx1 = r4d_xor_lane_u32<16>(low ? plo[3] : plo[1]);
+        union {
+            uint32_t w[4];
+            v8bf f;
+        } ph, pl;
+        ph.w[0] = low ? phi[0] : hx0;
+        ph.w[1] = low ? phi[1] : hx1;
+        ph.w[2] = low ? hx0 : phi[2];
+        ph.w[3] = low ? hx1 : phi[3];
+        pl.w[0] = low ? plo[0] : lx0;
+        pl.w[1] = low ? plo[1] : lx1;
+        pl.w[2] = low ? lx0 : plo[2];
+        pl.w[3] = low ? lx1 : plo[3];
+
+        if (__ballot(alpha != 1.0f)) {
+#pragma unroll
+            for (int mt = 0; mt < 8; ++mt) value[mt] *= alpha;
+        }
+        if constexpr (KV8) {
+            const int kslot = it & 1;
+#pragma unroll
+            for (int mt = 0; mt < 8; ++mt) {
+                const auto v = i8_fragT(sm.u.kv.codes[kslot], quarter * 8 + mt, lane);
+                value[mt] = mma(v, ph.f, value[mt]);
+                value[mt] = mma(v, pl.f, value[mt]);
+            }
+        } else {
+#pragma unroll
+            for (int mt = 0; mt < 8; ++mt) {
+                const auto v = fragT(sm.u.kv.keys, kPitch, quarter * 128 + mt * 16, 0, lane);
+                value[mt] = mma(v, ph.f, value[mt]);
+                value[mt] = mma(v, pl.f, value[mt]);
+            }
+        }
+
+        if (more) {
+            if constexpr (!KV8) lds_barrier();
+            stash((it + 1) & 1);
+        }
+        if (tid < 16) {
+            sm.rows_at[rslot_cur][tid] = ahead_row;
+            const int sslot_nxt = (it + 2) & 3;
+            sm.visible[sslot_nxt][tid] = ahead_vis;
+            if constexpr (KV8) *(float4*)sm.row_scale[sslot_nxt][tid] = ahead_sc;
+        }
+        lds_barrier();
+    }
+
+    /* ---- 5. Epilogue (unconditional FWHT across all 32 lanes before mine-gated store) ---- */
+    if (m.rot) r4d_fwht_tile<8>(value, lane);
+    if (mine) {
+        const float inv = sink_inv_l2e(run_max, run_den, sinks[(long)head * m.ss]);
+        uint16_t* const o = out + (long)my_r * m.orr + (long)head * m.oh;
+        if (m.rot) {
+            sink_out_rot(o, value, quarter, inv * r4d_row_i8::kRotScale, lane, run_den > 0);
+        } else {
+#pragma unroll
+            for (int mt = 0; mt < 8; ++mt)
+#pragma unroll
+                for (int e = 0; e < 8; ++e) {
+                    const int col = quarter * 128 + mt * 16 + 8 * (lane >> 4) + e;
+                    o[col] = f32_to_bf16(run_den > 0 ? value[mt][e] * inv : 0.f);
                 }
         }
     }
@@ -1526,6 +2099,27 @@ int sink_body(const RadArgs* a, RadStream stream) {
         last_reduce = ctr != nullptr;
     }
     const bool chain = r4d_geti_or(a, "chain", 0) != 0 && rows <= 64;   /* decode heights */
+    if constexpr (SEL) {
+        static const int s_sel_pair_env = []() {
+            const char* e = std::getenv("RADIANCE_MLA_SEL_PAIR");
+            return !e || e[0] != '0' ? 1 : 0;
+        }();
+        const bool use_sel_pair = s_sel_pair_env != 0 && !form && !r4d_geti_or(a, "hg", 0) &&
+                                  !kb_in && !chain && splits == 1 && !fused && !stable &&
+                                  heads == 8 && bs == 4 && bt.shape[1] <= kSelUnionBlocks &&
+                                  rows >= 64;
+        if (use_sel_pair) {
+            const dim3 pair_grid((unsigned)((rows + 1) / 2));
+            const dim3 pair_block(128);
+            if (kv8)
+                return R4D_EMIT(stream, (mla_sink_sel_pair<true, true>), pair_grid, pair_block, 0,
+                                qp, rp, kp, bp, lp, sp, op, m);
+            return wide ? R4D_EMIT(stream, (mla_sink_sel_pair<true, false>), pair_grid, pair_block,
+                                   0, qp, rp, kp, bp, lp, sp, op, m)
+                        : R4D_EMIT(stream, (mla_sink_sel_pair<false, false>), pair_grid, pair_block,
+                                   0, qp, rp, kp, bp, lp, sp, op, m);
+        }
+    }
     if constexpr (!SEL) {
         static const int s_bq4_env = []() {
             const char* e = std::getenv("RADIANCE_MLA_BQ4");
