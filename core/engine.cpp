@@ -1805,12 +1805,6 @@ void Engine::rank_loop(int index) {
             /* Behind the pass, once a step: see tiering_dispatch. */
             if (s >= 0 && b->draft_pass == 0 && what != kIssueModel && !paired)
                 tiering_dispatch(r, b->step);
-            /* --checkpoint-draft-window: fence the deferred save behind this context
-             * pass. Recorded on this rank's stream, after the pass it fences. */
-            if (is_draft && ckpt_ctx_fence_.load(std::memory_order_acquire) &&
-                !ckpt_ctx_ev_.empty() && (size_t)index < ckpt_ctx_ev_.size() &&
-                ckpt_ctx_ev_[(size_t)index])
-                (void)rad_event_record(ckpt_ctx_ev_[(size_t)index], r.ctx.stream());
         }
         if (is_draft) {
             /* One-crossing draft release: the scheduler waits on the done handshake
@@ -2994,14 +2988,6 @@ int Engine::save_replies(bool* issued) {
  * snapshot (drafter_snap_) is saved behind the drafter's context pass (issue_block_drafter),
  * which writes only the drafter's groups. */
 int Engine::save_checkpoints() {
-    /* Deferred drafter-window save (issue_block_drafter): order every rank's copies
-     * behind the context pass that stored the window, even though the query pass has
-     * already been issued on the same streams. No host sync: rad_event_wait only. */
-    if (ckpt_ctx_fence_.load(std::memory_order_acquire) && !ckpt_ctx_ev_.empty()) {
-        for (size_t ri = 0; ri < ranks_.size() && ri < ckpt_ctx_ev_.size(); ++ri)
-            if (ckpt_ctx_ev_[ri])
-                RAD_TRY(rad_event_wait(ranks_[ri]->ctx.stream(), ckpt_ctx_ev_[ri]));
-    }
     const StepPlan& plan = sched_.plan();
     bool any_save = false;
     for (const StepEntry& e : plan.e)
