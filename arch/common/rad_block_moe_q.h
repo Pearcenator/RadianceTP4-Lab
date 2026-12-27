@@ -347,6 +347,12 @@ struct MoeQ {
          * It taps the quantiser's output, the operand the expert GEMM contracts; under
          * `expert_rot` that is rotated, the same basis the packer quantises in. */
         int     calib        = 0;
+        /* Declare the routed down-expert prefetch (prefetch_routed) when the op is served.
+         * Off by default: the fake-builder unit tests (arch_test's pinned graph hashes,
+         * ernie55/mistrallarge5 exact op-name lists) declare every op, so an unconditional
+         * declare would move every one of them. RADIANCE_ROUTED_PREFETCH overrides this
+         * field at declare time ("0" off, anything else on). */
+        int     routed_prefetch = 0;
         /* Where the tap writes and after how many tokens: the plugin's --calib-dir and the
          * --calib-corpus token count (RadBuildCtx::calib_dir, calib_tokens). Empty and 0 fall
          * back to RADIANCE_CALIB_DIR and RADIANCE_CALIB_TOKENS (calib_dir(), calib_target()). */
@@ -2382,13 +2388,15 @@ inline int MoeQ::declare(RadBuilder* b, Names& nm, const Geom& geom, int l,
     op_dn = cohorts.empty() ? 0 : cohorts[0].op[1];
     /* Routed-aware down-expert prefetch: single cohort only, so the down weights are one
      * RAD_WTAB run and eoff indexes them directly. No liveness writes (it reads only). */
-    if (cohorts.size() == 1 && !c.cyclic6 && !w_dn.empty() && w.eoff &&
-        rad_op_declared(b, "prefetch")) {
-        const RadParam pr_hi[] = { RAD_INT("bytes", 256 * 1024), RAD_INT("routed", 1) };
-        const RadParam pr_lo[] = { RAD_INT("bytes", 128 * 1024), RAD_INT("routed", 1) };
-        op_pf_routed_hi = rw(b, rad_decl_op(b, "prefetch", pr_hi, 2, w_dn.data(), (int)ne),
+    const char* rp_env = std::getenv("RADIANCE_ROUTED_PREFETCH");
+    const bool routed_pf_on = rp_env ? std::strcmp(rp_env, "0") != 0 : c.routed_prefetch != 0;
+    if (cohorts.size() == 1 && !c.cyclic6 && !w_dn.empty() && w.eoff && routed_pf_on &&
+        rad_op_declared(b, "prefetch_routed")) {
+        const RadParam pr_hi[] = { RAD_INT("bytes", 256 * 1024) };
+        const RadParam pr_lo[] = { RAD_INT("bytes", 128 * 1024) };
+        op_pf_routed_hi = rw(b, rad_decl_op(b, "prefetch_routed", pr_hi, 1, w_dn.data(), (int)ne),
                              {w.eoff}, {});
-        op_pf_routed_lo = rw(b, rad_decl_op(b, "prefetch", pr_lo, 2, w_dn.data(), (int)ne),
+        op_pf_routed_lo = rw(b, rad_decl_op(b, "prefetch_routed", pr_lo, 1, w_dn.data(), (int)ne),
                              {w.eoff}, {});
         /* Scale plane beside the codes: the down GEMM reads w_dns scales from the same
          * expert's run, so warming only the codes left them cold. Same eoff and the same
@@ -2400,12 +2408,12 @@ inline int MoeQ::declare(RadBuilder* b, Names& nm, const Geom& geom, int l,
          * sgk=1 two-plane forms (kMoeFmts 5,6,7,11,12) store their first plane at [rows, K/64]
          * -- 64x smaller than the logical n_embd*ew product -- so the clamp would over-read
          * past the expert's buffer; their scales are ~2 KiB, so skipping them is 100% safe.
-         * No RAD_INT("chain") here: libr4d lists "prefetch" in rad_kernel_chain
+         * No RAD_INT("chain") here: libr4d lists "prefetch_routed" in rad_kernel_chain
          * (libr4d/r4d_rows.cpp), so core/plugin/select.cpp injects chain=1 whenever
          * rad_dev_chain_enabled(); declaring it would chain even when chaining is off. */
         if (!w_dns.empty() && cohorts[0].s[1].ef.sgk >= 32) {
-            const RadParam pr_sc[] = { RAD_INT("bytes", 64 * 1024), RAD_INT("routed", 1) };
-            op_pf_routed_sc = rw(b, rad_decl_op(b, "prefetch", pr_sc, 2, w_dns.data(), (int)ne),
+            const RadParam pr_sc[] = { RAD_INT("bytes", 64 * 1024) };
+            op_pf_routed_sc = rw(b, rad_decl_op(b, "prefetch_routed", pr_sc, 1, w_dns.data(), (int)ne),
                                  {w.eoff}, {});
         }
     }

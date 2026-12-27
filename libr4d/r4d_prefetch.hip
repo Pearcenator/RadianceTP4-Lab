@@ -98,8 +98,8 @@ extern "C" int r4d_rad_layout_any(const RadParam*, int, int, const RadEncoding*,
     return RAD_LAYOUT_ANY;
 }
 
-extern "C" int r4d_rad_prefetch(const RadArgs* a, RadStream stream) {
-    if (r4d_geti_or(a, "routed", 0) != 0) {
+extern "C" int r4d_rad_prefetch_routed(const RadArgs* a, RadStream stream) {
+    {
         /* Routed form: operand 0 is a RAD_WTAB device pointer array (shape[0] = expert count,
          * shape[1..] one expert's extent), operand 1 is the scatter's eoff. The leading-byte
          * budget is the declared `bytes`; never read past one expert's stored bytes. */
@@ -141,6 +141,9 @@ extern "C" int r4d_rad_prefetch(const RadArgs* a, RadStream stream) {
                         (const void* const*)tab->data, (const int*)eo->data, (int)ne,
                         (size_t)(bytes / 16));
     }
+}
+
+extern "C" int r4d_rad_prefetch(const RadArgs* a, RadStream stream) {
     const RadTensor* w = r4d_opt(a, 0);
     if (!w || !w->data) return R4D_NO(RAD_E_INVAL);
     long long bytes = r4d_geti_or(a, "bytes", 0);

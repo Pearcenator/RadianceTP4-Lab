@@ -731,6 +731,7 @@ int halo_rad_qkv_norm_rope         (const RadArgs*, RadStream);
 int halo_rad_kv_len_trim           (const RadArgs*, RadStream);
 int halo_rad_add_rmsnorm           (const RadArgs*, RadStream);
 int halo_rad_prefetch              (const RadArgs*, RadStream);
+int halo_rad_prefetch_routed       (const RadArgs*, RadStream);
 int halo_rad_layout_any(const RadParam*, int, int, const RadEncoding*, const int*,
                        const RadTensor*, int, RadLayout*);
 int halo_rad_qkv_norm_rope_kv_store(const RadArgs*, RadStream);

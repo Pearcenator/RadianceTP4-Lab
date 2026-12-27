@@ -3189,6 +3189,12 @@ ROW_DEV("prefetch", "prefetch", "misc",
     "any",
     R3D_PRIO_ONLY, cPrefetch, ROW(tPrefetch), nullptr, nullptr, nullptr, r3d_rad_prefetch, nullptr, r3d_rad_layout_any, nullptr, nullptr, nullptr),
 
+ROW_DEV("prefetch_routed", "prefetch_routed", "misc",
+    "read the leading bytes of every routed expert in the wtab table, one block per expert, skipping experts the scatter routed no row to; writes nothing",
+    "any expert table, any stored form; `bytes` clamped to one expert's stored bytes",
+    "any",
+    R3D_PRIO_ONLY, cPrefetch, ROW(tPrefetch), nullptr, nullptr, nullptr, r3d_rad_prefetch_routed, nullptr, r3d_rad_layout_any, nullptr, nullptr, nullptr),
+
 ROW_DEV_NOTUNE("had_quant_act_fp8_bf16", "had_quant_act_fp8", "quant",
     "a 128-wide block Hadamard, then per-group E4M3: the rotation shrinks the group maximum",
     "n == group == 128 (single-group form, the FWHT runs once per wave so its DPP stages stay out of a loop); the codes row-major, the scale carrying the 1/sqrt(128)",

@@ -2651,6 +2651,7 @@ static int layer(RadBuilder* b, Model& m, Layer& L, int l) {
     s.cfg.router_order = ord;
     s.cfg.probed_expert = ord ? ord[m.ne_base] : s.cfg.expert_base;
     s.cfg.allow_mxfp4 = 1;
+    s.cfg.routed_prefetch = 1;   /* prefetch_routed: down-expert warm beside gate_up */
     s.cfg.top_k = c.top_k;
     s.cfg.n_ff_exp = c.n_ff;
     s.cfg.n_ff_shared = g.n_ff;

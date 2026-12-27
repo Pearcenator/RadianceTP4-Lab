@@ -551,6 +551,7 @@ struct NemoChonkMoe {
         mc.relu2_limit = s.clamp;
         mc.relu2_round = c.routed_round ? 1 : 0;
         mc.allow_mxfp4 = 1;
+        mc.routed_prefetch = 1;   /* prefetch_routed: down-expert warm beside gate_up */
         mc.no_reduce = 0;   /* the latent all-reduce before the norm (see the header) */
         mc.rows = pass_rows(g, c);
         mc.probed_expert = c.expert_base;
