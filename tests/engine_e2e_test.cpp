@@ -2983,6 +2983,53 @@ TEST(the_next_turn_resumes_at_the_end_of_the_reply_and_returns_what_a_cold_run_d
     }
 }
 
+/* --reply-snapshot at --tp 2 on the same tiny 31B + DFlash2: each rank copies its own shard
+ * of the reply-end window on its own stream into the shared slot, and the next turn resumes
+ * at the reply's last block boundary and returns what a cold TP2 run does. */
+TEST(reply_snapshot_tp2_resumes_at_the_end_of_the_reply) {
+    REQUIRE(world().ok);
+    const std::vector<int32_t> p = prompt_ids(61, 600);
+    constexpr int kReply = 40;
+    const std::vector<std::string> env = { "RADIANCE_HOST_DEVICES=2" };
+    std::vector<int32_t> follow;
+    json warm;
+    {
+        Server s;
+        REQUIRE(s.start(world().g31_df2, { "--tp", "2", "--num-speculative-tokens", "7",
+                                          "--max-num-seqs", "1", "--checkpoint-slots", "24",
+                                          "--prefix-resume", "nearest", "--reply-snapshot",
+                                          "on", "-v" }, env));
+        Call c;
+        std::string body;
+        REQUIRE(c.send(s.port, "POST", "/completion",
+                       completion(p, kReply).dump()));
+        REQUIRE_EQ(c.read(&body), 200);
+        const std::vector<int32_t> said = tokens_of(json::parse(body, nullptr, false));
+        REQUIRE_EQ(said.size(), (size_t)kReply);
+        follow = p;
+        follow.insert(follow.end(), said.begin(), said.end());
+        for (int32_t t : prompt_ids(63, 21)) follow.push_back(t);
+        warm = post(s.port, "/completion", completion(follow, 16, 0.0, 0, 3));
+        CHECK_EQ(s.stop(), 0);
+        CHECK(s.output().find("reply snapshot: on") != std::string::npos);
+        CHECK(s.output().find("where its reply ends") != std::string::npos);
+        CHECK(s.output().find("it runs on one GPU") == std::string::npos);
+    }
+    json cold;
+    {
+        Server s;
+        REQUIRE(s.start(world().g31_df2, { "--tp", "2", "--num-speculative-tokens", "7",
+                                          "--max-num-seqs", "1", "--no-prefix-cache" }, env));
+        cold = post(s.port, "/completion", completion(follow, 16, 0.0, 0, 3));
+        CHECK_EQ(s.stop(), 0);
+    }
+    const int64_t end = ((int64_t)p.size() + kReply - 1) / 16 * 16;
+    CHECK_EQ(timing(warm, "cache_n"), end);
+    REQUIRE(cold.contains("completion_probabilities"));
+    CHECK(tokens_of(warm) == tokens_of(cold));
+    CHECK(warm["completion_probabilities"] == cold["completion_probabilities"]);
+}
+
 /* LFM3 resumes three kinds of state at once: the full-attention layers from the cached blocks, the
  * sliding layers from a window snapshot, and the convolutions' last inputs from the same checkpoint
  * slot. The convolutions make it a linear-state model to the scheduler, so checkpoints follow the

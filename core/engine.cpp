@@ -2940,15 +2940,17 @@ void Engine::reply_snapshot_open() {
         why = "there are no snapshot slots (--checkpoint-slots, --checkpoint-interval)";
     else if (cfg_.n_spec > 0 && d.kind != RAD_DRAFT_NONE && d.depth > 0 && !drafter_snap_)
         why = "the drafter's own cache is not in the snapshot (a block drafter's window is)";
-    else if (ranks_.size() > 1)
-        why = "it runs on one GPU";
     if (why) {
         RAD_WARN("--reply-snapshot on does nothing here: %s", why);
         return;
     }
+    /* TP>1 needs nothing extra: the checkpoint store holds one shard per rank at its own
+     * offset, every rank plans the same groups and pages the same block table (only rank 0
+     * keeps the tables), and save_replies copies each rank's shard on that rank's stream --
+     * the same walk the checkpoint restore and save_checkpoints already take. */
     sched_.set_reply_snapshot(true);
     RAD_INFO("reply snapshot: on -- the sliding window is also kept where a reply ends, at its last "
-             "%lld-token boundary, one %s copy a reply", (long long)geo_.quantum,
+             "%lld-token boundary, one %s copy a rank a reply", (long long)geo_.quantum,
              humanb(kv.checkpoint_bytes()).c_str());
 }
 
@@ -2967,10 +2969,21 @@ int Engine::save_replies(bool* issued) {
                 RAD_WARN("reply snapshot: sequence %llu's at %lld is skipped, the window behind it "
                          "is not held", (unsigned long long)d.id, (long long)d.pos);
             } else if ((slot = sched_.reserve_reply_locked(d)) >= 0) {
+                /* One copy per rank, on that rank's stream, into its own shard of the slot
+                 * (KVManager::checkpoint_copy adds the rank's offset). ckpt_slots_ and
+                 * ckpt_win_ come from rank 0's table, which every rank addresses identically,
+                 * as the restore does. Each copy is stream-ordered behind the steps and the
+                 * drafter's last context pass that wrote the pages, and ahead of whatever
+                 * takes them next, so ranks need no synchronisation between them here. */
                 int rc = fence_p2p_snap_locked(slot);
-                if (rc >= 0)
-                    rc = kv.checkpoint_save(ckpt_slots_.data(), (int)ckpt_slots_.size(), slot,
-                                            ranks_[0]->ctx.stream(), &ckpt_win_);
+                for (size_t ri = 0; rc >= 0 && ri < ranks_.size(); ++ri) {
+                    auto& rk = ranks_[ri];
+                    if (ranks_.size() > 1) (void)rad_dev_set(rk->device);
+                    rc = rk->kv.checkpoint_save(ckpt_slots_.data(), (int)ckpt_slots_.size(),
+                                                slot, rk->ctx.stream(), &ckpt_win_);
+                    if (rc < 0 && ranks_.size() > 1) (void)rad_dev_set(ranks_[0]->device);
+                }
+                if (rc >= 0 && ranks_.size() > 1) (void)rad_dev_set(ranks_[0]->device);
                 if (rc < 0) {
                     RAD_ERR("could not snapshot sequence %llu at the end of its reply (%lld) into "
                             "checkpoint slot %d: %s", (unsigned long long)d.id, (long long)d.pos,

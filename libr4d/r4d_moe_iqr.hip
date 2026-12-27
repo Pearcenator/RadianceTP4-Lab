@@ -1127,12 +1127,17 @@ int launch_form(const Launch& g, RadStream stream) {
 }
 
 static inline long long moe_iqr_dec_map_min(long long n_expert, long long top_k) {
-    if (n_expert >= 512 && top_k >= 8) return 64;
+    /* 32 (was 64): c=1 routed rows land at T=40..60, so the precomputed run map now
+     * covers them instead of falling back to per-block find_run. Bit-identical -- the
+     * same map and kernel, only the gate moved. Both call sites (dispatch and the
+     * scratch mirror) go through here, so they stay in sync; the env override is
+     * unchanged. */
+    if (n_expert >= 512 && top_k >= 8) return 32;
     static const long long env_min = []() -> long long {
         const char* s = std::getenv("RADIANCE_DS41_DEC_MAP_MIN");
-        if (!s || !*s) return 64;
+        if (!s || !*s) return 32;
         long long v = std::atoll(s);
-        return (v >= 16 && v <= 240) ? v : 64;
+        return (v >= 16 && v <= 240) ? v : 32;
     }();
     return env_min;
 }
