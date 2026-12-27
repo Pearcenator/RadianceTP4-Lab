@@ -3854,16 +3854,14 @@ int Engine::arena_level(int64_t rows) const { return arena_level_for(arena_rows_
  * step's size. */
 void Engine::arena_tick(uint64_t now_ns) {
     if (arena_rows_.size() <= 1) return;
-    /* With a single decoder, lend idle pages sooner to rebuild its expert set.
+    /* Once every live request is decoding (no waiting or prefill work), lend idle pages
+     * after 160 ms rather than 2 s to rebuild the expert set sooner.
      * This runs after commit, so use the live queues, never the previous plan.
      * A new arrival still reclaims its pages synchronously in arena_step. */
     const uint64_t elapsed = now_ns - arena_floor_ns_;
     if (arena_last_ < arena_floor_ &&
         (elapsed > 2000000000ull ||
-         (cfg_.expert_fast_adapt && arena_last_ <= 256 && elapsed > 160000000ull &&
-          std::all_of(ranks_.begin(), ranks_.end(), [](const auto& rank) {
-              return rank->plan.adapt_trunk_layers > 0;
-          }) && sched_.all_decoding()))) {
+         (arena_last_ <= 256 && elapsed > 160000000ull && sched_.all_decoding()))) {
         arena_floor_ = arena_last_;
         arena_floor_ns_ = now_ns;
     }

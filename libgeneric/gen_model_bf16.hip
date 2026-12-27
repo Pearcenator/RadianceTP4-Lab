@@ -303,7 +303,7 @@ template <class CH = GenUnchained>
 __global__ __launch_bounds__(kThreads) void rmsnorm_p_kernel(
     const uint16_t* __restrict__ x, uint16_t* __restrict__ y,
     uint32_t n, float eps, uint32_t x_ld, uint32_t y_ld, uint32_t M) {
-    if (CH::on) gen_chain_wait_vec();
+    if (CH::on) gen_chain_wait();
     __shared__ float lds[kThreads / kWave];
     const uint32_t m = blockIdx.x;
     if (m < M) {   // a row the launch added past the full-card cliff (gen_cliff_rows)
@@ -390,7 +390,7 @@ __global__ __launch_bounds__(kThreads) void binary_f32_kernel(
     const float* __restrict__ a, const TB* __restrict__ b, float* y, uint32_t n,
     uint32_t a_ld, uint32_t b_ld, uint32_t y_ld, int mul, uint32_t b_step, float div,
     uint64_t total) {
-    if (CH::on) gen_chain_wait_vec();
+    if (CH::on) gen_chain_wait();
     for (uint64_t t = (uint64_t)blockIdx.x * kThreads + threadIdx.x; t < total;
          t += (uint64_t)gridDim.x * kThreads) {
         const uint64_t m = t / n;
@@ -556,7 +556,7 @@ __global__ __launch_bounds__(kThreads) void multimax_kernel(
     const T* x, const void* __restrict__ r_ptr, uint32_t r_dt,
     const void* __restrict__ t_ptr, uint32_t t_dt,
     T* y, uint32_t n, uint32_t x_ld, uint32_t y_ld) {
-    if (CH::on) gen_chain_wait_vec();
+    if (CH::on) gen_chain_wait();
     auto ld4 = [](const void* p, uint32_t dt, int i) -> float {
         return dt == RAD_F32 ? ((const float*)p)[i] : bf16_to_f32(((const uint16_t*)p)[i]);
     };

@@ -980,6 +980,7 @@ private:
      * an op outside the second lane's window (Ctx::issue_body). */
     bool      lane1_pending_ = false;
     bool      lane1_used_    = false;   /* any op issued on lane 1 since the last lane_join(1, 0) */
+    bool      lane1_touched_ = false;   /* sticky across lane_join(1, 0): true if this pass touched lane1_ or lane_ev_[] */
     /* Monotonic incarnation counter for lane 1, bumped by lane1_release(). Mixed into
      * pass_key() so a tape recorded against a destroyed hipStream_t can never be keyed,
      * found, or replayed after the lane is rebuilt. */
@@ -987,7 +988,7 @@ private:
     /* Consecutive decode-only steps (RAD_PHASE_DECODE) completed without lane-1 use,
      * judged by the pre-join lane1_used_ / lane1_pending_ flags (lane_join(1, 0) clears
      * them); lane1_release() fires at the threshold. */
-    static constexpr int kLane1IdleReleaseSteps = 8;
+    static constexpr int kLane1IdleReleaseSteps = 1;
     int       lane1_idle_decode_ = 0;
     /* The last device op on each lane that touched host-domain memory. A host op runs at issue on
      * this thread and must be ordered behind every earlier device op that touched the host arena;

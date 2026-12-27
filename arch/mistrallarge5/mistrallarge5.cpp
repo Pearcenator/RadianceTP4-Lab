@@ -1782,7 +1782,8 @@ static void step(RadCtx* c, const RadBatch* batch) {
     static const int64_t route_ahead_max_t = [] {
         const char* e = std::getenv("RADIANCE_ML5_ROUTE_AHEAD");
         if (e && std::strcmp(e, "0") == 0) return int64_t{ 0 };
-        return int64_t{ 8 };
+        if (e && e[0]) return std::max<int64_t>(0, std::atoll(e));
+        return int64_t{ 64 };
     }();
     for (size_t li = 0; li < m.layers.size(); ++li) {
         const Layer& l = m.layers[li];
@@ -1858,9 +1859,10 @@ static void step(RadCtx* c, const RadBatch* batch) {
                                 l.moe.moe.glm_router.projection, T);
             static const int64_t dual_lane_min_t = [] {
                 const char* e = std::getenv("RADIANCE_ML5_DUAL_LANE_MIN_T");
-                return (e && e[0]) ? std::max<int64_t>(0, std::atoll(e)) : 64;
+                return (e && e[0]) ? std::max<int64_t>(0, std::atoll(e)) : 256;
             }();
-            if (!ov && l.bl.ffn == 'E' && m.dual_lane && T > dual_lane_min_t && l.ffn_junc.op_arw && l.moe.can_overlap()) {
+            if (!ov && l.bl.ffn == 'E' && m.dual_lane && batch->phase == RAD_PHASE_PREFILL &&
+                T > dual_lane_min_t && l.ffn_junc.op_arw && l.moe.can_overlap()) {
                 /* Overlap #1: mixer wide-residual all-reduce/read (lane 1) beside routed MoE
                  * compute over m.route (lane 0). Acyclic cross-join orders m.act into shared and
                  * routed outputs into the latent collective, then Overlap #2 runs the latent

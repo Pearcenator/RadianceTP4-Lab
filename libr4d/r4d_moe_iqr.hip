@@ -151,8 +151,7 @@ __device__ __forceinline__ void dot_run(const Ctx& c, uint32_t rt, uint32_t kph,
                 for (uint32_t e = 0; e < 4; ++e)
                     xs1[m][e] = __builtin_amdgcn_perm(0u, xc1[m], e * 0x01010101u);
                 s1[m] = fb1 * xsr[m][0];
-                b01[m] = kRbBias -
-                         __builtin_amdgcn_sudot4(true, (int)xc1[m], false, 0x7E7E7E7E, 0, false);
+                b01[m] = -__builtin_amdgcn_sudot4(true, (int)xc1[m], false, 0x7E7E7E7E, 0, false);
             }
             uint32_t cw1[4][D::NW], mw1[4][D::NW];
             D::columns(cur1, cw1);
@@ -171,7 +170,7 @@ __device__ __forceinline__ void dot_run(const Ctx& c, uint32_t rt, uint32_t kph,
                 }
 #pragma unroll
                 for (uint32_t m = 0; m < NR; ++m)
-                    acc1[m][15u - q] = (__int_as_float(d1[m]) - kRbBiasF) * s1[m];
+                    acc1[m][15u - q] = (float)d1[m] * s1[m];
             }
 #pragma unroll
             for (uint32_t m = 0; m < NR; ++m) v[m] = red16(acc1[m], lane);
@@ -212,8 +211,7 @@ __device__ __forceinline__ void dot_run(const Ctx& c, uint32_t rt, uint32_t kph,
             for (uint32_t e = 0; e < 4; ++e)
                 xs[m][e] = __builtin_amdgcn_perm(0u, xc[m], e * 0x01010101u);
             s[m] = fb * xsc[m];
-            b0[m] = kRbBias -
-                    __builtin_amdgcn_sudot4(true, (int)xc[m], false, 0x7E7E7E7E, 0, false);
+            b0[m] = -__builtin_amdgcn_sudot4(true, (int)xc[m], false, 0x7E7E7E7E, 0, false);
         }
         uint32_t cw[4][D::NW], mw[4][D::NW];
         D::columns(cur, cw);
@@ -230,12 +228,10 @@ __device__ __forceinline__ void dot_run(const Ctx& c, uint32_t rt, uint32_t kph,
                 for (uint32_t m = 0; m < NR; ++m)
                     d[m] = __builtin_amdgcn_sudot4(false, (int)h, true, (int)xs[m][e], d[m], false);
             }
-            /* the stream's position q is tile row 15 - q; subtract bias before scaling */
+            /* the stream's position q is tile row 15 - q; exact int32 dot before scaling */
 #pragma unroll
-            for (uint32_t m = 0; m < NR; ++m) {
-                const float r = __int_as_float(d[m]) - kRbBiasF;
-                acc[m][15u - q] = __builtin_fmaf(r, s[m], acc[m][15u - q]);
-            }
+            for (uint32_t m = 0; m < NR; ++m)
+                acc[m][15u - q] = __builtin_fmaf((float)d[m], s[m], acc[m][15u - q]);
         }
         cur = nxt;
 #pragma unroll
@@ -1023,6 +1019,30 @@ static inline long long pack_grid_cap(long long T, long long experts, long long 
     return groups + (T - groups) / rows_per_entry;
 }
 
+/* 780 blocks for 256-expert single-stream decode/verify (n_expert<=256, T<=96: keeps 35B TP4
+ * gate_up N=512 on KW=4 across full d11 verify); 512-expert gate_up (QFN N=512, ny_kw1=8)
+ * keeps KW=4 up to T=30 (M=3, -91 us) and switches to KW=1 from T>=40 (M>=4, -294 to -436 us). */
+static inline bool moe_iqr_wide_k(const Launch& g) {
+    const uint32_t wide_k_blks = (g.n_expert <= 256u && g.T <= 96u) ? (kOneWaveMinRows * 39u)
+                               : (g.n_expert >= 512u && g.N >= 512u) ? (kOneWaveMinRows * 16u)
+                               : (kOneWaveMinRows * 12u);
+    const uint32_t ny_kw1 = g.N / 64u;
+    return g.nkb >= 8u &&
+           ((ny_kw1 > 0u ? (uint64_t)g.T * ny_kw1 < (uint64_t)wide_k_blks
+                         : g.T < kOneWaveMinRows) ||
+            (g.N / 16u) % 4u);
+}
+static inline uint32_t moe_iqr_decode_ny(const Launch& g) {
+    if (g.fused) return g.N / 128u;
+    const bool wide_k = moe_iqr_wide_k(g);
+    const bool two = !wide_k && g.nkb < 8u && g.N % (16u * 8u) == 0u &&
+                     g.T >= kTwoTileMinRows && g.T <= kTwoTileMaxRows;
+    const bool dot_wide = g.dot_wide && !g.map && !wide_k && g.nkb >= 8u && g.T >= kOneWaveMinRows;
+    const bool rtb2 = (g.N % 32u) == 0u;
+    if (dot_wide || wide_k) return g.N / (rtb2 ? 32u : 16u);
+    return g.N / (two ? 128u : 64u);
+}
+
 template <class F>
 int launch_form(const Launch& g, RadStream stream) {
     int rc;
@@ -1060,17 +1080,7 @@ int launch_form(const Launch& g, RadStream stream) {
      * WMMA tile. The int8 dots of a 128-K block agree; the float accumulation across blocks, and
      * the tile's reduction, do not. That step uses the one-token accumulation instead (KW=4,
      * dot_run a pair of rows at a time). The one-token launch below is unchanged. */
-    /* 780 blocks for 256-expert single-stream decode/verify (n_expert<=256, T<=96: keeps 35B TP4
-     * gate_up N=512 on KW=4 across full d11 verify); 512-expert gate_up (QFN N=512, ny_kw1=8)
-     * keeps KW=4 up to T=30 (M=3, -91 us) and switches to KW=1 from T>=40 (M>=4, -294 to -436 us). */
-    const uint32_t wide_k_blks = (g.n_expert <= 256u && g.T <= 96u) ? (kOneWaveMinRows * 39u)
-                               : (g.n_expert >= 512u && g.N >= 512u) ? (kOneWaveMinRows * 16u)
-                               : (kOneWaveMinRows * 12u);
-    const uint32_t ny_kw1 = g.N / 64u;
-    const bool wide_k = g.nkb >= 8u &&
-                        ((ny_kw1 > 0u ? (uint64_t)g.T * ny_kw1 < (uint64_t)wide_k_blks
-                                      : g.T < kOneWaveMinRows) ||
-                         (g.N / 16u) % 4u);
+    const bool wide_k = moe_iqr_wide_k(g);
     const bool two = !wide_k && g.nkb < 8u && g.N % (16u * 8u) == 0u &&
                      g.T >= kTwoTileMinRows && g.T <= kTwoTileMaxRows;
     const bool dot_wide = g.dot_wide && !g.map && !wide_k && g.nkb >= 8u && g.T >= kOneWaveMinRows;
@@ -1291,8 +1301,11 @@ int moe_iqr_launch(const RadArgs* a, RadStream stream, int ncls) {
              * x % 16 of tile x / 16, and the last tile's slots end with its rows. */
             g.gx = (uint32_t)T;
             if (T <= 64 && (ds41_projection(N, K, parts, n_expert, top_k) || top_k == 10)) {
-                g.mode |= kShortRuns | kCompactRuns;
-                g.gx = ((g.T + kRows - 1) / kRows) * kRunStride;
+                g.mode |= kShortRuns;
+                if ((uint64_t)g.T * moe_iqr_decode_ny(g) >= 1024u) {
+                    g.mode |= kCompactRuns;
+                    g.gx = ((g.T + kRows - 1) / kRows) * kRunStride;
+                }
             }
             /* The band's one launch has a chained form; the run map's two launches stay plain. */
             g.chain = r4d_geti_or(a, "chain", 0) != 0;
@@ -1350,7 +1363,7 @@ int moe_iqr_launch(const RadArgs* a, RadStream stream, int ncls) {
     }
     /* Y-fastest dispatch for prefill map and single-stream decode/verify (T<=96, M<=12): keeps
      * expert activations hot in L2 across full d11 verify without hurting c=4..16 (T>=112). */
-    if ((!band || (!g.map && g.T <= 96u)) && g.gx <= 65535u) g.mode |= 32u;
+    if ((!band || g.dec_map || (!g.map && g.T <= 96u)) && g.gx <= 65535u) g.mode |= 32u;
 
     int rc = R4D_NO(RAD_E_DTYPE);
 #define R4D_MOEIQR_CASE(b_, l_)                                                                   \

@@ -1578,6 +1578,19 @@ void Engine::resolve_ckpt_inside() {
     decide("--checkpoint-inside", "on", how);
 }
 
+static int64_t copyless_spill_room(const Config& cfg, const WeightFootprint& wf,
+                                   const VramFacts& f, int64_t host_room) {
+    if (!cfg.copyless_residents || wf.experts <= 0) return host_room;
+    const int64_t headroom = std::max<int64_t>(cfg.gpu_headroom_mib, 0) << 20;
+    const int64_t kv_guard = f.kv_ceiling > 0
+        ? std::min(f.kv_ceiling, std::max<int64_t>(f.kv_one, (int64_t)2 << 30))
+        : std::max<int64_t>(f.kv_one, (int64_t)2 << 30);
+    const int64_t card_cap =
+        std::max<int64_t>(0, f.capacity - headroom - f.statics - f.arena - kv_guard);
+    const int64_t resident_est = std::min(wf.experts, card_cap);
+    return std::max<int64_t>(0, host_room - resident_est);
+}
+
 void Engine::auto_chunk() {
     AutoChunkGate gate;
     gate.named_max        = cfg_.given.count("--max-num-batched-tokens") > 0;
@@ -1649,7 +1662,8 @@ void Engine::auto_chunk() {
     f.statics = wf.statics;
     f.experts = wf.experts;
     f.lends   = VMem::supported();
-    f.expert_floor = expert_vram_floor(wf, cfg_.host_pool_mib * ((int64_t)1 << 20));
+    f.expert_floor = expert_vram_floor(
+        wf, copyless_spill_room(cfg_, wf, f, cfg_.host_pool_mib * ((int64_t)1 << 20)));
     {
         const int64_t ctx = cfg_.max_ctx ? cfg_.max_ctx : meta_.n_ctx_train;
         const int64_t MiB = (int64_t)1 << 20;
@@ -2923,7 +2937,8 @@ int Engine::plan() {
             int64_t room = cfg_.host_pool_mib * ((int64_t)1 << 20);
             if (cfg_.weights_disk_tier)
                 room -= file_stage_reserve(wfs[i].layer_unit_max, wfs[i].routed);
-            const int64_t eff_room = std::max<int64_t>(room, 0);
+            const int64_t eff_room = copyless_spill_room(
+                cfg_, wfs[i], facts[i], std::max<int64_t>(room, 0));
             facts[i].expert_floor = cfg_.weights_disk_tier
                                         ? expert_vram_floor_disk(wfs[i], eff_room)
                                         : expert_vram_floor(wfs[i], eff_room);
@@ -3081,8 +3096,9 @@ int Engine::plan() {
                     int64_t room = cfg_.host_pool_mib * MiB;
                     if (cfg_.weights_disk_tier)
                         room -= file_stage_reserve(wfs[i].layer_unit_max, wfs[i].routed);
-                    const int64_t eff_room =
-                        std::max<int64_t>(room - align_up(wfs[i].draft_experts, MiB), 0);
+                    const int64_t eff_room = copyless_spill_room(
+                        cfg_, wfs[i], facts[i],
+                        std::max<int64_t>(room - align_up(wfs[i].draft_experts, MiB), 0));
                     facts[i].expert_floor =
                         cfg_.weights_disk_tier
                             ? expert_vram_floor_draft_hosted_disk(wfs[i], eff_room)

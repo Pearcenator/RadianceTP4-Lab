@@ -475,14 +475,25 @@ __global__ void twoshot_4rank_coded_u4_kernel(
     }
   };
 
+  auto inv_scalar_post_acq = [&]() {
+#if defined(__GFX12__)
+    if constexpr (CH::on) {
+      asm volatile("s_dcache_inv\n\ts_wait_kmcnt 0x0" ::: "memory");
+    }
+#endif
+  };
+
   push1(0);
   r4d_ar_handshake<WS>(peers, my_flags, b, rank, v0, drain, acq, pub);
+  inv_scalar_post_acq();
   for (int j = 0; j < pieces; ++j) {
+    inv_scalar_post_acq();
     reduce2(j);
     if (j + 1 < pieces) push1(j + 1);
     if constexpr (PIECED) {
       if (j > 0) {
         r4d_ar_publish<WS>(peers, b, rank, v0 + 1u + (unsigned int)j, drain, pub);
+        inv_scalar_post_acq();
         const int aA = cA + (j - 1) * pc;
         const int aB = aA + pc < cB ? aA + pc : cB;
         assemble_range(aA, aB);
@@ -495,6 +506,7 @@ __global__ void twoshot_4rank_coded_u4_kernel(
     }
   }
   r4d_ar_link_landed(gate, gate_word, gate_ctr, (unsigned int)nb, (unsigned int)tid);
+  inv_scalar_post_acq();
   if constexpr (PIECED) {
     const int aA = cA + (pieces - 1) * pc;
     const int aB = aA + pc < cB ? aA + pc : cB;

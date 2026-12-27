@@ -95,10 +95,10 @@ static inline RAD_SPECHUB_HD float rad_mtp_couple_eff_temp(uint32_t mode, float 
     const uint32_t tm = mode >> 8;
     if (tm == 0u) return fallback;
     const float req = (float)tm * 0.001f;
-    /* Serial drafters pass fallback == 1.0f (exact request temperature). Block drafters pass a
-     * sharpness multiplier < 1.0f (e.g. 0.6f): scale request temperature down, clamping the
-     * multiplier below req = 0.5f so low-temp requests stay sharp and never collapse past 0.05f. */
-    const float eff = (fallback > 0.0f && fallback < 1.0f && req >= 0.5f) ? (req * fallback) : req;
+    /* Serial drafters default to fallback == 1.0f (exact request temperature). Non-unit q_temp
+     * (e.g. 0.6f sharper or 1.2f softer) scales request temperature when req >= 0.5f, keeping
+     * low-temp requests sharp and clamping the effective temperature at 0.05f. */
+    const float eff = (fallback > 0.0f && fallback != 1.0f && req >= 0.5f) ? (req * fallback) : req;
     return eff > 0.05f ? eff : 0.05f;
 }
 

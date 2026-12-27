@@ -87,13 +87,12 @@
 namespace rad {
 namespace arch {
 
-/* Records a GDP anchor head holds (abi/rad_gdp_anchor.h): 4 counts past, then records each of
- * `groups` * (8 + householder*head_k) + householder*head_v f32 elements, at most 16. */
+/* Records a GDP anchor head holds (libref/ref_gdp.cpp rec_len / rec_tmax, libr4d/r4d_gdp.hip):
+ * each record is [g | for each step j: k^_j (head_k), v_j (head_v), beta_j]. */
 inline int64_t rad_gdp_anchor_tmax(int64_t head_k, int64_t head_v, int64_t householder) {
-    const int64_t groups = (head_v + 31) / 32;
-    const int64_t f = groups * (8 + householder * head_k) + householder * head_v;
-    const int64_t fit = f > 0 ? (head_v * head_k - 4) / f : 0;
-    return fit < 16 ? fit : 16;
+    if (head_k <= 0 || head_v <= 0 || householder <= 0) return 0;
+    const int64_t r = 1 + householder * (head_k + head_v + 1);
+    return (head_v * head_k) / r;
 }
 
 struct GdpQ {

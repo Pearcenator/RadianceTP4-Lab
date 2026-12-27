@@ -42,6 +42,7 @@
 #include "rad_spechub.h"
 
 #include <cstdio>
+#include <cstdlib>
 #include <string>
 #include <vector>
 
@@ -523,13 +524,20 @@ struct Ml5Mtp {
                                     "--draft-coupling on\n");
                     return RAD_E_UNSUPPORTED;
                 }
+                double q_temp = 1.0;
+                if (const char* qt = std::getenv("RADIANCE_ML5_MTP_QTEMP"); qt && *qt) {
+                    char* end = nullptr;
+                    const double v = std::strtod(qt, &end);
+                    if (end && end != qt && *end == '\0' && v > 0.0 && v <= 1e6) q_temp = v;
+                }
                 for (int rd = 1; rd <= g.max_spec; ++rd) {
                     op_couple[rd - 1] = rw(
                         b, RAD_OP(b, "mtp_couple_propose",
                                   RAD_PARAMS(RAD_RANGE("M", 1, g.max_seqs),
                                              RAD_INT("n_vocab", g.n_vocab_all),
                                              RAD_INT("round", rd),
-                                             RAD_INT("max_rounds", g.max_spec)),
+                                             RAD_INT("max_rounds", g.max_spec),
+                                             RAD_F64("q_temp", q_temp)),
                                   RAD_NOWEIGHTS),
                         { w.didx, w.dval, w.couple_draws }, { w.didx, w.couple_state });
                     if (!op_couple[rd - 1]) return RAD_E_INVAL;

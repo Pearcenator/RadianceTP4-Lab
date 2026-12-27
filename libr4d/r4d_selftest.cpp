@@ -39218,6 +39218,8 @@ static void dsa_token_score_case(const Plugin& pl) {
         { 56, 56, 8, 0, 16, 1, 4672, -1, { 0, 56 }, {}, false },
         { 2, 2, 8, 0, 16, 2, 96,   -1, { 0, 1, 2 }, { 90, 80 }, false },
         { 4, 4, 8, 0, 16, 2, 96,   -1, { 0, 2, 4 }, { 90, 10, 80, 20 }, false },
+        { 8, 8, 8, 0, 16, 2, 96,   -1, { 0, 4, 8 }, { 90, 80, 70, 60, 50, 40, 30, 20 }, false },
+        { 16, 16, 8, 0, 16, 2, 96, -1, { 0, 8, 16 }, { 90, 85, 80, 75, 70, 65, 60, 55, 50, 45, 40, 35, 30, 25, 20, 15 }, false },
         { 8, 8, 8, 0, 16, 3, 96,   -1, { 0, 3, 5, 8 }, { 90, 10, 80, 20, 70, 30, 60, 40 }, false },
         { 4, 4, 16, 4,   4,  2, 48,  -1, { 0, 3, 4 }, { 2, 10, 41, 15 }, false },
         { 3, 3, 32, 128, 64, 1, 192, -1, { 0, 3 },    { 185, 130, 127 }, false },
@@ -39347,7 +39349,8 @@ static void dsa_token_score_case(const Plugin& pl) {
         const int sy  = st_stream_sync(nullptr);
 
         if (record_score8) {
-            const int tiles = (int)((c.M + 1) / 2);
+            const int tiles = c.seqs == 1 ? (int)((c.M + 1) / 2)
+                                          : std::max(1, (int)((c.M / c.seqs) / 2));
             const int rg = tiles >= 4 ? 4 : tiles >= 2 ? 2 : 1;
             const int slot = rg == 4 ? 2 : rg == 2 ? 1 : 0;
             const bool one = dispatch_nd == 1 && dispatched_fn;

@@ -471,7 +471,7 @@ template <class CH>
 __global__ void moe_mxfp4_fp8_kernel(const uint8_t* a, const float* as, const void* w0,
                                      const void* s0, const void* w1, const void* s1,
                                      const int* sorted, const int* offset, uint16_t* y, MxMeta m) {
-    if (CH::on) r4d_chain_wait_vec();
+    if (CH::on) r4d_chain_wait();
     moe_mxfp4_fp8_body(a, as, w0, s0, w1, s1, sorted, offset, y, m);
     if (CH::on) r4d_chain_done();
 }
@@ -736,7 +736,7 @@ __global__ __launch_bounds__(256)
                                                 const void* s0, const void* w1, const void* s1,
                                                 const int* sorted, const int* offset, uint16_t* y,
                                                 MxMeta m) {
-    if (CH::on) r4d_chain_wait_vec();
+    if (CH::on) r4d_chain_wait();
     moe_mxfp4_prefill_body<AG32, false>(a, as, w0, s0, w1, s1, sorted, offset, y, nullptr, m);
     if (CH::on) r4d_chain_done();
 }
@@ -747,7 +747,7 @@ __global__ __launch_bounds__(256)
                                                           const void* w1, const void* s1,
                                                           const int* sorted, const int* offset,
                                                           uint8_t* q, float* qs, MxMeta m) {
-    if (CH::on) r4d_chain_wait_vec();
+    if (CH::on) r4d_chain_wait();
     moe_mxfp4_prefill_body<AG32, true>(a, as, w0, s0, w1, s1, sorted, offset, q, qs, m);
     if (CH::on) r4d_chain_done();
 }
@@ -1628,7 +1628,7 @@ __global__ __launch_bounds__(256)
     R4D_WAVES((MxP64<BM, BN, StageK, CT, Resident, AG32, TR>::Waves)) void moe_mxfp4_p64_kernel(
         const uint8_t* a, const float* as, const void* w0, const void* s0, const void* w1,
         const void* s1, const int* sorted, const int* offset, uint16_t* y, MxMeta m) {
-    if (CH::on) r4d_chain_wait_vec();
+    if (CH::on) r4d_chain_wait();
     moe_mxfp4_p64_body<BM, BN, StageK, CT, Resident, AG32, TR, false>(a, as, w0, s0, w1, s1, sorted,
                                                                       offset, y, nullptr, m);
     if (CH::on) r4d_chain_done();
@@ -1639,7 +1639,7 @@ __global__ __launch_bounds__(256)
     R4D_WAVES((MxP64<BM, BN, StageK, CT, Resident, AG32, TR>::Waves)) void moe_mxfp4_p64_relu2_fp8_kernel(
         const uint8_t* a, const float* as, const void* w0, const void* s0, const void* w1,
         const void* s1, const int* sorted, const int* offset, uint8_t* q, float* qs, MxMeta m) {
-    if (CH::on) r4d_chain_wait_vec();
+    if (CH::on) r4d_chain_wait();
     moe_mxfp4_p64_body<BM, BN, StageK, CT, Resident, AG32, TR, true>(a, as, w0, s0, w1, s1, sorted,
                                                                      offset, q, qs, m);
     if (CH::on) r4d_chain_done();
@@ -1871,7 +1871,7 @@ template <int StageK, int ColTiles, bool AG32 = false, bool COMPACT = false,
 __global__ __launch_bounds__(128) void moe_mxfp4_expert_kernel(
     const uint8_t* a, const float* as, const void* w0, const void* s0, const void* w1,
     const void* s1, const int* sorted, const int* offset, uint16_t* y, MxMeta m) {
-    if (CH::on) r4d_chain_wait_vec();
+    if (CH::on) r4d_chain_wait();
     moe_mxfp4_expert_body<StageK, ColTiles, AG32, COMPACT, false>(a, as, w0, s0, w1, s1, sorted,
                                                                   offset, y, nullptr, m);
     if (CH::on) r4d_chain_done();
@@ -1881,7 +1881,7 @@ template <int StageK, int ColTiles, bool AG32 = false, bool COMPACT = false,
 __global__ __launch_bounds__(128) void moe_mxfp4_expert_relu2_fp8_kernel(
     const uint8_t* a, const float* as, const void* w0, const void* s0, const void* w1,
     const void* s1, const int* sorted, const int* offset, uint8_t* q, float* qs, MxMeta m) {
-    if (CH::on) r4d_chain_wait_vec();
+    if (CH::on) r4d_chain_wait();
     moe_mxfp4_expert_body<StageK, ColTiles, AG32, COMPACT, true>(a, as, w0, s0, w1, s1, sorted,
                                                                  offset, q, qs, m);
     if (CH::on) r4d_chain_done();
@@ -2543,7 +2543,7 @@ template <int StageK, int ColTiles, bool AG32 = false, class CH = R4dUnchained>
 __global__ __launch_bounds__(128) R4D_WAVES((StageK <= 256 ? 8 : 4)) void moe_mxfp4_small_kernel(
     const uint8_t* a, const float* as, const void* w0, const void* s0, const void* w1,
     const void* s1, const int* sorted, const int* offset, uint16_t* y, MxMeta m) {
-    if (CH::on) r4d_chain_wait_vec();
+    if (CH::on) r4d_chain_wait();
     moe_mxfp4_small_body<StageK, ColTiles, AG32, false>(a, as, w0, s0, w1, s1, sorted, offset, y,
                                                         nullptr, m);
     if (CH::on) r4d_chain_done();
@@ -2553,7 +2553,7 @@ __global__ __launch_bounds__(128)
     R4D_WAVES((StageK == 256 ? 8 : 4)) void moe_mxfp4_small_relu2_fp8_kernel(
         const uint8_t* a, const float* as, const void* w0, const void* s0, const void* w1,
         const void* s1, const int* sorted, const int* offset, uint8_t* q, float* qs, MxMeta m) {
-    if (CH::on) r4d_chain_wait_vec();
+    if (CH::on) r4d_chain_wait();
     moe_mxfp4_small_body<StageK, ColTiles, AG32, true>(a, as, w0, s0, w1, s1, sorted, offset, q, qs,
                                                        m);
     if (CH::on) r4d_chain_done();
@@ -2563,7 +2563,7 @@ __global__ __launch_bounds__(128)
     R4D_WAVES((StageK == 256 ? 8 : 4)) void moe_mxfp4_small_swiglu_fp8_kernel(
         const uint8_t* a, const float* as, const void* w0, const void* s0, const void* w1,
         const void* s1, const int* sorted, const int* offset, uint8_t* q, float* qs, MxMeta m) {
-    if (CH::on) r4d_chain_wait_vec();
+    if (CH::on) r4d_chain_wait();
     moe_mxfp4_small_body<StageK, ColTiles, AG32, false, true>(a, as, w0, s0, w1, s1, sorted,
                                                               offset, q, qs, m);
     if (CH::on) r4d_chain_done();
@@ -2850,7 +2850,7 @@ template <class CH = R4dUnchained>
 __global__ __launch_bounds__(128) R4D_WAVES(12) void moe_mxfp4_small_kpar_kernel(
     const uint8_t* a, const float* as, const void* w0, const void* s0, const void* w1,
     const void* s1, const int* sorted, const int* offset, uint16_t* y, MxMeta m) {
-    if (CH::on) r4d_chain_wait_vec();
+    if (CH::on) r4d_chain_wait();
     moe_mxfp4_small_kpar_body(a, as, w0, s0, w1, s1, sorted, offset, y, m);
     if (CH::on) r4d_chain_done();
 }
@@ -2916,7 +2916,7 @@ __global__ __launch_bounds__(128) R4D_WAVES(8) void moe_mxfp4_dot4_down_kernel(
     static_assert(CW == 16 || CW == 32, "CW must be 16 or 32");
     constexpr int BN = 4 * CW, Threads = 128;
     constexpr int RM = (KPL == 1) ? 4 : (KPL == 2 ? 2 : 1);
-    if constexpr (CH::on) r4d_chain_wait_vec();
+    if constexpr (CH::on) r4d_chain_wait();
 
     const int bid = (int)blockIdx.x, by = bid / m.gx, bx = bid - by * m.gx;
     if (by >= m.gy) {
@@ -3205,7 +3205,7 @@ __global__ __launch_bounds__(128) R4D_WAVES(8) void moe_mxfp4_dot4_up_relu2_fp8_
     constexpr int RM = 4, BN = 128, Threads = 128;
     __shared__ __align__(16) uint32_t s_a[RM][K_GROUPS][8];
     __shared__ __align__(16) float s_as[RM][K_GROUPS];
-    if constexpr (CH::on) r4d_chain_wait_vec();
+    if constexpr (CH::on) r4d_chain_wait();
 
     const int bid = (int)blockIdx.x, by = bid / m.gx, bx = bid - by * m.gx;
     if (by >= m.gy) {

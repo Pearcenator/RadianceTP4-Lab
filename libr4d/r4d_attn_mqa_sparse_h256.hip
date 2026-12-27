@@ -1474,7 +1474,7 @@ extern "C" int r4d_rad_mqa_attn_sparse_h256(const RadArgs* a, RadStream s) {
         const char* e = std::getenv("RADIANCE_MQA_SPARSE_PAIR");
         return !e || e[0] != '0';
     }();
-    if (pair_on && fp8 && M >= 65 && bs == 16 &&
+    if (pair_on && fp8 && M >= 65 && (bs == 16 || bs == 1) &&
         (heads == 4 || heads == 8 || heads == 16 || heads == 32)) {
         const int prc = r4d_rad_nemo_mqa_sparse_pair_h256(a, s);
         if (prc == RAD_OK) return RAD_OK;

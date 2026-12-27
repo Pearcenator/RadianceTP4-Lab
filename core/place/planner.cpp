@@ -1503,29 +1503,38 @@ int Planner::pin_draft_experts(const Program& prog, const Config& cfg, Plan* p) 
  * leave on the host stays there and is counted, since pinning it would need VRAM the card does
  * not have. */
 void Planner::pin_hot(const Config& cfg, Plan* p) const {
-    if (cfg.expert_pin_top <= 0.0f) return;
     /* Shares are per-layer fractions (xs_profile_load divides by the layer row's total), so they
      * are comparable across layers of different expert counts with no rescaling: a uniformly
      * popular 128-expert drafter layer reads 1/128 against a trunk's 1/384, which is the correct
      * order -- the drafter's units are routed on every draft pass, roughly 2x the decode steps.
-     * The threshold below stays a single cut over all shares, drafter included. */
+     * The threshold below stays a single cut over all shares, drafter included.
+     *
+     * Always pin VRAM-resident drafter experts (e.g. MTP layer) even when --expert-pin-top is 0:
+     * they run on every draft pass of every decode step, so evicting them always hurts. */
     std::vector<float> shares;
-    for (const MoveUnit& mu : p->units)
-        if (mu.expert >= 0 && mu.tier != Tier::Mapped) shares.push_back(mu.profile_share);
-    if (shares.empty()) return;
-    std::sort(shares.begin(), shares.end());
-    /* The cut sits after the coldest (1 - F) of the plane, so the hottest F are pinned. */
-    const double keep = (double)cfg.expert_pin_top * (double)shares.size();
-    const size_t hot = keep <= 0.0 ? 0 : std::min(shares.size(), (size_t)std::ceil(keep));
-    const float threshold = hot == 0 ? shares.back() + 1.0f
-                                     : (hot < shares.size() ? shares[shares.size() - hot - 1] : -1.0f);
-    p->pin_threshold = threshold;
-    p->profile_units = (int64_t)shares.size();
+    if (cfg.expert_pin_top > 0.0f) {
+        for (const MoveUnit& mu : p->units)
+            if (mu.expert >= 0 && mu.tier != Tier::Mapped) shares.push_back(mu.profile_share);
+    }
+    float threshold = 1.0f;
+    if (!shares.empty()) {
+        std::sort(shares.begin(), shares.end());
+        /* The cut sits after the coldest (1 - F) of the plane, so the hottest F are pinned. */
+        const double keep = (double)cfg.expert_pin_top * (double)shares.size();
+        const size_t hot = keep <= 0.0 ? 0 : std::min(shares.size(), (size_t)std::ceil(keep));
+        threshold = hot == 0 ? shares.back() + 1.0f
+                             : (hot < shares.size() ? shares[shares.size() - hot - 1] : -1.0f);
+        p->pin_threshold = threshold;
+        p->profile_units = (int64_t)shares.size();
+    } else if (cfg.expert_pin_top > 0.0f) {
+        return;
+    }
     int64_t pinned = 0, left = 0, drafter = 0;
     for (MoveUnit& mu : p->units) {
         if (mu.expert < 0 || mu.tier == Tier::Mapped || mu.host_forced) continue;
         /* A drafter expert is hot by rank; the share threshold decides the trunk's experts. */
-        const bool hot_unit = mu.draft_expert || mu.profile_share > threshold;
+        const bool hot_unit =
+            mu.draft_expert || (cfg.expert_pin_top > 0.0f && mu.profile_share > threshold);
         if (!hot_unit) continue;
         if (mu.tier != Tier::VRAM) { ++left; continue; }
         mu.pinned = true;
@@ -1534,11 +1543,16 @@ void Planner::pin_hot(const Config& cfg, Plan* p) const {
         if (mu.draft_expert) ++drafter;
     }
     p->pinned_units = pinned;
-    RAD_INFO("placement: --expert-pin-top %.4g pins %lld of %lld routed experts resident (%lld "
-             "the drafter's, by rank; the rest share above %.4g); %lld of the hot set had no "
-             "VRAM slot and stay where the strategy put them",
-             (double)cfg.expert_pin_top, (long long)pinned, (long long)shares.size(),
-             (long long)drafter, (double)threshold, (long long)left);
+    if (cfg.expert_pin_top > 0.0f) {
+        RAD_INFO("placement: --expert-pin-top %.4g pins %lld of %lld routed experts resident (%lld "
+                 "the drafter's, by rank; the rest share above %.4g); %lld of the hot set had no "
+                 "VRAM slot and stay where the strategy put them",
+                 (double)cfg.expert_pin_top, (long long)pinned, (long long)shares.size(),
+                 (long long)drafter, (double)threshold, (long long)left);
+    } else if (pinned > 0 || left > 0) {
+        RAD_INFO("placement: pinned %lld VRAM-resident drafter experts (%lld had no VRAM slot and "
+                 "stay where the strategy put them)", (long long)drafter, (long long)left);
+    }
 }
 
 /* ------------------------------------------------------------------ plan */

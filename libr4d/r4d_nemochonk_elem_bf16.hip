@@ -1360,7 +1360,7 @@ unsigned nm_grid_blks(long blks, bool chain = false, uint32_t waves = kThreads /
 }
 
 inline bool nm_chain_ok(const RadArgs* a, long blks, uint32_t = kThreads / 32) {
-    return r4d_geti_or(a, "chain", 0) != 0 && blks > 0 && blks <= 128;
+    return r4d_geti_or(a, "chain", 0) != 0 && blks > 0 && blks <= 2048;
 }
 
 unsigned grid_for(long total, bool chain = false) {

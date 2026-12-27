@@ -697,13 +697,15 @@ TEST(sdsa_row_shard_tp4_small_T) {
             CHECK_EQ(count_issued(ops, "dsa_index_store"), 2);   /* full-T on every rank */
             CHECK_EQ(count_issued(ops, "kv_store"), 2);
         };
-        expect(4);   /* rank 0: rn=4; ranks 1..3: rn=0, gathers only */
-        expect(5);   /* rank 1: rn=1; ranks 2..3: rn=0 */
+        expect(8);   /* ranks 0..1: rn=4; ranks 2..3: rn=0, gathers only */
+        expect(9);   /* rank 2: rn=1; rank 3: rn=0 */
         expect(16);  /* every rank: rn=4 */
-        std::vector<std::string> ops3;
-        run_step(B, {}, {3}, 3, &ops3, 2500);  /* below the threshold: unsharded */
-        CHECK_EQ(count_issued(ops3, "all_gather"), 0);
-        CHECK_EQ(count_issued(ops3, "dsa_token_score"), 2);
+        for (int64_t t_small : { 3, 4, 7 }) {
+            std::vector<std::string> ops_small;
+            run_step(B, {}, {(int)t_small}, t_small, &ops_small, 2500);  /* below threshold 8: unsharded */
+            CHECK_EQ(count_issued(ops_small, "all_gather"), 0);
+            CHECK_EQ(count_issued(ops_small, "dsa_token_score"), 2);
+        }
     }
 }
 
@@ -714,7 +716,7 @@ TEST(sdsa_row_shard_tp4_multiseq_iota) {
         auto x = build(sdsa_geom(false, 4, 1, 16), false);
         REQUIRE(x);
         std::vector<std::string> ops;
-        run_step(*x, {}, {3, 2}, 5, &ops, 2500);  /* rank 1: r0=4, rn=1 */
+        run_step(*x, {}, {5, 4}, 9, &ops, 2500);  /* rank 1: r0=4, rn=4 */
         CHECK_EQ(count_issued(ops, "iota"), 2);
         CHECK_EQ(count_issued(ops, "sub_i32"), 2);
         CHECK_EQ(count_issued(ops, "dsa_token_score"), 2);
@@ -724,7 +726,7 @@ TEST(sdsa_row_shard_tp4_multiseq_iota) {
         auto x = build(sdsa_geom(false, 4, 3, 16), false);
         REQUIRE(x);
         std::vector<std::string> ops;
-        run_step(*x, {}, {3, 2}, 5, &ops, 2500);  /* rank 3: r0=12, rn=0 */
+        run_step(*x, {}, {5, 4}, 9, &ops, 2500);  /* rank 3: r0=12, rn=0 */
         CHECK_EQ(count_issued(ops, "iota"), 0);
         CHECK_EQ(count_issued(ops, "sub_i32"), 0);
         CHECK_EQ(count_issued(ops, "dsa_token_score"), 0);

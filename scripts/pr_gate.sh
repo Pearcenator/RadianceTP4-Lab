@@ -100,22 +100,35 @@ rows_src = Path("libr4d/r4d_rows.cpp").read_text(errors="replace")
 plugin_h = Path("libr4d/r4d_plugin.h").read_text(errors="replace")
 
 # Extract all registered row names in r4d_rows.cpp keyed by entry symbol
-# e.g., ROW_DEV...("row_name", ..., r4d_rad_foo, ...)
+# Supports both ROW_DEV*(...) macros and struct-literal table entries { "row_name", ... r4d_rad_foo ... }
 sym_to_rows = {}
-for m in re.finditer(r'"([a-zA-Z0-9_]+)"[^{;]{0,300}\b(r4d_rad_[a-zA-Z0-9_]+)\b', rows_src):
+for m in re.finditer(r'(?:ROW_[A-Z0-9_]*\s*\(\s*|\{\s*)"([a-zA-Z0-9_]+)"\s*,\s*"[a-zA-Z0-9_]+".{0,1800}?\b(r4d_rad_[a-zA-Z0-9_]+)\b', rows_src, re.S):
     row_name, sym = m.group(1), m.group(2)
     sym_to_rows.setdefault(sym, set()).add(row_name)
+
+# Also map non-r4d_rad_ external helper functions defined in a .hip unit to callers in libr4d/*.hip
+hip_sources = {p: p.read_text(errors="replace") for p in Path("libr4d").glob("*.hip")}
 
 missing = []
 for hip_path in sorted(changed):
     p = Path(hip_path)
     if not p.exists():
         continue
-    src = p.read_text(errors="replace")
+    src = hip_sources.get(p) or p.read_text(errors="replace")
     syms = set(re.findall(r'\b(r4d_rad_[a-zA-Z0-9_]+)\b', src))
     row_names = set()
     for sym in syms:
         row_names |= sym_to_rows.get(sym, set())
+    # If this unit defines a helper called by another libr4d/*.hip (e.g. r4d_rad_nemo_mqa_sparse_pair_h256),
+    # pull registered row names from the calling libr4d/*.hip unit(s).
+    if not row_names:
+        helpers = syms | set(re.findall(r'extern\s+"C"\s+[^{;]+\b(r4d_[a-zA-Z0-9_]+)\s*\(', src))
+        for op, osrc in hip_sources.items():
+            if op == p:
+                continue
+            if any(re.search(rf'\b{re.escape(h)}\s*\(', osrc) for h in helpers):
+                for osym in set(re.findall(r'\b(r4d_rad_[a-zA-Z0-9_]+)\b', osrc)):
+                    row_names |= sym_to_rows.get(osym, set())
     # Also derive stem token (e.g. r4d_gdp.hip -> gdp)
     stem = p.stem.removeprefix("r4d_")
     matched = [r for r in sorted(row_names) if r in sel_names or any(s in r or r in s for s in sel_names)]

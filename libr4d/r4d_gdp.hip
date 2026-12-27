@@ -37,13 +37,12 @@
 #include "r4d_fwht.h"
 #include "r4d_gdn_args.h"
 #include "r4d_gdn_wmma.h"
-#include "r4d_keyed.h"
 #include "r4d_q8.h"
 
 #include <map>
 #include <mutex>
-#include <tuple>
 #include <type_traits>
+#include <utility>
 #include <vector>
 
 #define GKD   128               // head_k, compiled in
@@ -543,6 +542,85 @@ __device__ __forceinline__ GdpKarg gdp_karg() {
 // Disjoint LDS buffers let the initial [a|b] dot, anchor replay staging, and single-pass 1-wave-
 // per-vector conv + direct L2 norm all issue ahead of a single barrier (and at THR=512, S[16]
 // streams in parallel with all three).
+template <bool FUSE_CONV, int THR, int HN>
+__device__ __forceinline__ void gdp_ab_eval_tok(AnchorSmem<FUSE_CONV, true, THR, HN>& sm,
+                                                int tok_abs, int dst_idx, int h, int n,
+                                                int tid, int w, int lane) {
+  constexpr int kWaves = THR / 32;
+  constexpr int kMaxN = (HN > 0) ? HN : GMAXN;
+  const GdpKarg kab = gdp_karg();
+  const unsigned short* wa = kab->ab_w + (long)h * kab->ab_wp;
+  const unsigned short* wb0 = kab->ab_w + (long)(kab->H + h * n) * kab->ab_wp;
+  const unsigned short* x_row = kab->in_x + (long)tok_abs * kab->in_xp;
+  float acc1[1 + kMaxN];
+#pragma unroll
+  for (int r = 0; r <= kMaxN; ++r) acc1[r] = 0.f;
+  if (kab->ab_aligned) {
+    for (int k = tid * 8; k < kab->K_in; k += THR * 8) {
+      const r4d_u32x4 xv = *(const r4d_u32x4*)(x_row + k);
+      r4d_u32x4 wv[1 + kMaxN];
+      wv[0] = *(const r4d_u32x4*)(wa + k);
+#pragma unroll
+      for (int j = 0; j < kMaxN; ++j)
+        wv[1 + j] = (HN > 0 || j < n)
+                        ? *(const r4d_u32x4*)(wb0 + (long)j * kab->ab_wp + k)
+                        : r4d_u32x4{ 0u, 0u, 0u, 0u };
+      const float xf0 = bf16w_lo(xv[0]), xf1 = bf16w_hi(xv[0]);
+      const float xf2 = bf16w_lo(xv[1]), xf3 = bf16w_hi(xv[1]);
+      const float xf4 = bf16w_lo(xv[2]), xf5 = bf16w_hi(xv[2]);
+      const float xf6 = bf16w_lo(xv[3]), xf7 = bf16w_hi(xv[3]);
+#pragma unroll
+      for (int r = 0; r <= kMaxN; ++r) {
+        if (HN > 0 || r <= n) {
+          float p0 = __builtin_fmaf(xf0, bf16w_lo(wv[r][0]), acc1[r]);
+          float p1 = xf1 * bf16w_hi(wv[r][0]);
+          p0 = __builtin_fmaf(xf2, bf16w_lo(wv[r][1]), p0);
+          p1 = __builtin_fmaf(xf3, bf16w_hi(wv[r][1]), p1);
+          p0 = __builtin_fmaf(xf4, bf16w_lo(wv[r][2]), p0);
+          p1 = __builtin_fmaf(xf5, bf16w_hi(wv[r][2]), p1);
+          p0 = __builtin_fmaf(xf6, bf16w_lo(wv[r][3]), p0);
+          p1 = __builtin_fmaf(xf7, bf16w_hi(wv[r][3]), p1);
+          acc1[r] = p0 + p1;
+        }
+      }
+    }
+  } else {
+    for (int k = tid; k < kab->K_in; k += THR) {
+      const float xv = bf16w_lo(ldg_u16(x_row + k));
+      acc1[0] = __builtin_fmaf(xv, bf16w_lo(ldg_u16(wa + k)), acc1[0]);
+#pragma unroll
+      for (int j = 0; j < kMaxN; ++j)
+        if (HN > 0 || j < n)
+          acc1[1 + j] = __builtin_fmaf(
+              xv, bf16w_lo(ldg_u16(wb0 + (long)j * kab->ab_wp + k)), acc1[1 + j]);
+    }
+  }
+#pragma unroll
+  for (int r = 0; r <= kMaxN; ++r) {
+    if (HN > 0 || r <= n) {
+      const float ws = r4d_wave_sum(acc1[r]);
+      if (lane == 0) sm.ab_tmp[0][r][w] = ws;
+    }
+  }
+  lds_barrier();
+  if (tid <= n) {
+    const float* p = sm.ab_tmp[0][tid];
+    float sum = ((p[0] + p[1]) + (p[2] + p[3])) + ((p[4] + p[5]) + (p[6] + p[7]));
+    if constexpr (kWaves == 16) {
+      sum += ((p[8] + p[9]) + (p[10] + p[11])) + ((p[12] + p[13]) + (p[14] + p[15]));
+    }
+    const float ab_val = bfv(bf_rne(sum));
+    if (tid == 0) {
+      const float gd =
+          fmaxf(-expf(kab->alog[h]) * softplus20(ab_val + kab->dtb[h]), kab->lower);
+      sm.s_gdec[dst_idx] = gd;
+      sm.s_alpha[dst_idx] = gdp_expf(gd);
+    } else {
+      sm.s_bt[dst_idx][tid - 1] = gdp_sigmoidf(ab_val);
+    }
+  }
+}
+
 template <bool FUSE_CONV, bool FUSE_AB, bool FUSE_GATE, int THR, int HN>
 __device__ __forceinline__ void r4d_gdp_anchor_v64_body(GdpArgs g) {
   static_assert(THR == 256 || THR == 512, "256 or 512 threads");
@@ -562,6 +640,7 @@ __device__ __forceinline__ void r4d_gdp_anchor_v64_body(GdpArgs g) {
   constexpr int kRepChunk = Smem::kRepChunk;
   constexpr int kAbBatch = Smem::kAbBatch;
   constexpr int kMaxAbTok = Smem::kMaxAbTok;
+  static_assert(kMaxAbTok % kChunk == 0, "kMaxAbTok must be a multiple of kChunk");
 
   __shared__ Smem sm;
 
@@ -590,9 +669,6 @@ __device__ __forceinline__ void r4d_gdp_anchor_v64_body(GdpArgs g) {
     if constexpr (FUSE_CONV) {
       coff = g.acc ? g.acc[s] - 1 : 0;
       bad = bad || coff < 0 || coff > g.cslen - 3;
-    }
-    if constexpr (FUSE_AB) {
-      bad = bad || len > kMaxAbTok;
     }
     if (bad) return;
   }
@@ -1107,77 +1183,10 @@ __device__ __forceinline__ void r4d_gdp_anchor_v64_body(GdpArgs g) {
         }
       }
       if (len > kAbBatch) {
-        const unsigned short* wa = k1r->ab_w + (long)h * k1r->ab_wp;
-        const unsigned short* wb0 = k1r->ab_w + (long)(k1r->H + h * n) * k1r->ab_wp;
-        for (int ab_t = kAbBatch; ab_t < len; ++ab_t) {
+        const int ab_hi = len < kMaxAbTok ? len : kMaxAbTok;
+        for (int ab_t = kAbBatch; ab_t < ab_hi; ++ab_t) {
           lds_barrier();
-          const unsigned short* x_row = k1r->in_x + (long)(b0 + ab_t) * k1r->in_xp;
-          float acc1[1 + kMaxN];
-#pragma unroll
-          for (int r = 0; r <= kMaxN; ++r) acc1[r] = 0.f;
-          if (k1r->ab_aligned) {
-            for (int k = tid * 8; k < k1r->K_in; k += THR * 8) {
-              const r4d_u32x4 xv = *(const r4d_u32x4*)(x_row + k);
-              r4d_u32x4 wv[1 + kMaxN];
-              wv[0] = *(const r4d_u32x4*)(wa + k);
-#pragma unroll
-              for (int j = 0; j < kMaxN; ++j)
-                wv[1 + j] = (HN > 0 || j < n)
-                                ? *(const r4d_u32x4*)(wb0 + (long)j * k1r->ab_wp + k)
-                                : r4d_u32x4{ 0u, 0u, 0u, 0u };
-              const float xf0 = bf16w_lo(xv[0]), xf1 = bf16w_hi(xv[0]);
-              const float xf2 = bf16w_lo(xv[1]), xf3 = bf16w_hi(xv[1]);
-              const float xf4 = bf16w_lo(xv[2]), xf5 = bf16w_hi(xv[2]);
-              const float xf6 = bf16w_lo(xv[3]), xf7 = bf16w_hi(xv[3]);
-#pragma unroll
-              for (int r = 0; r <= kMaxN; ++r) {
-                if (HN > 0 || r <= n) {
-                  float p0 = __builtin_fmaf(xf0, bf16w_lo(wv[r][0]), acc1[r]);
-                  float p1 = xf1 * bf16w_hi(wv[r][0]);
-                  p0 = __builtin_fmaf(xf2, bf16w_lo(wv[r][1]), p0);
-                  p1 = __builtin_fmaf(xf3, bf16w_hi(wv[r][1]), p1);
-                  p0 = __builtin_fmaf(xf4, bf16w_lo(wv[r][2]), p0);
-                  p1 = __builtin_fmaf(xf5, bf16w_hi(wv[r][2]), p1);
-                  p0 = __builtin_fmaf(xf6, bf16w_lo(wv[r][3]), p0);
-                  p1 = __builtin_fmaf(xf7, bf16w_hi(wv[r][3]), p1);
-                  acc1[r] = p0 + p1;
-                }
-              }
-            }
-          } else {
-            for (int k = tid; k < k1r->K_in; k += THR) {
-              const float xv = bf16w_lo(ldg_u16(x_row + k));
-              acc1[0] = __builtin_fmaf(xv, bf16w_lo(ldg_u16(wa + k)), acc1[0]);
-#pragma unroll
-              for (int j = 0; j < kMaxN; ++j)
-                if (HN > 0 || j < n)
-                  acc1[1 + j] = __builtin_fmaf(
-                      xv, bf16w_lo(ldg_u16(wb0 + (long)j * k1r->ab_wp + k)), acc1[1 + j]);
-            }
-          }
-#pragma unroll
-          for (int r = 0; r <= kMaxN; ++r) {
-            if (HN > 0 || r <= n) {
-              const float ws = r4d_wave_sum(acc1[r]);
-              if (lane == 0) sm.ab_tmp[0][r][w] = ws;
-            }
-          }
-          lds_barrier();
-          if (tid <= n) {
-            const float* p = sm.ab_tmp[0][tid];
-            float sum = ((p[0] + p[1]) + (p[2] + p[3])) + ((p[4] + p[5]) + (p[6] + p[7]));
-            if constexpr (kWaves == 16) {
-              sum += ((p[8] + p[9]) + (p[10] + p[11])) + ((p[12] + p[13]) + (p[14] + p[15]));
-            }
-            const float ab_val = bfv(bf_rne(sum));
-            if (tid == 0) {
-              const float gd = fmaxf(neg_ea * softplus20(ab_val + dtb), g.lower);
-              sm.s_gdec[ab_t] = gd;
-              sm.s_alpha[ab_t] = gdp_expf(gd);
-            } else {
-              sm.s_bt[ab_t][tid - 1] = gdp_sigmoidf(ab_val);
-            }
-          }
+          gdp_ab_eval_tok(sm, b0 + ab_t, ab_t, h, n, tid, w, lane);
         }
       }
     }
@@ -1227,9 +1236,18 @@ __device__ __forceinline__ void r4d_gdp_anchor_v64_body(GdpArgs g) {
     // ---- Super-Phase 3: Chunked factor writes + barrier-free recurrence + deferred gated norm
     for (int t0 = 0; t0 < len; t0 += kChunk) {
       const int ct = (len - t0) < kChunk ? (len - t0) : kChunk;
+      const int ab_off = (FUSE_AB && t0 >= kMaxAbTok) ? 0 : t0;
       if (t0 > 0) {
         lds_barrier();
         stage_upd(t0, ct);
+        if constexpr (FUSE_AB) {
+          if (t0 >= kMaxAbTok) {
+            for (int c = 0; c < ct; ++c) {
+              if (c > 0) lds_barrier();
+              gdp_ab_eval_tok(sm, b0 + t0 + c, c, h, n, tid, w, lane);
+            }
+          }
+        }
         lds_barrier();
       }
 
@@ -1256,12 +1274,12 @@ __device__ __forceinline__ void r4d_gdp_anchor_v64_body(GdpArgs g) {
               kb[kd] = bfv(sm.upd.kq[ti][j][kd]) * sm.upd.r[ti][j];
             }
             if (tid < ct_fac) {
-              fb[(long)(t0 + tid) * R] = FUSE_AB ? sm.s_gdec[t0 + tid] : sm.upd.gdec[tid];
+              fb[(long)(t0 + tid) * R] = FUSE_AB ? sm.s_gdec[ab_off + tid] : sm.upd.gdec[tid];
             }
             if (tid < total_k) {
               const int ti = gdp_divn<HN>(tid, n), j = tid - ti * n;
               fb[(long)(t0 + ti) * R + 1 + (long)j * (GKD + 64 + 1) + GKD + 64] =
-                  FUSE_AB ? sm.s_bt[t0 + ti][j] : sm.upd.bt[ti][j];
+                  FUSE_AB ? sm.s_bt[ab_off + ti][j] : sm.upd.bt[ti][j];
             }
           }
         }
@@ -1271,20 +1289,20 @@ __device__ __forceinline__ void r4d_gdp_anchor_v64_body(GdpArgs g) {
       {
         const GdpKarg kr = gdp_karg();
         for (int ti = 0; ti < ct; ++ti) {
-          const float alpha = FUSE_AB ? sm.s_alpha[t0 + ti] : sm.upd.alpha[ti];
+          const float alpha = FUSE_AB ? sm.s_alpha[ab_off + ti] : sm.upd.alpha[ti];
 #pragma unroll
           for (int d = 0; d < kCols; ++d) S[d] *= alpha;
           if constexpr (HN > 0) {
 #pragma unroll
             for (int j = 0; j < HN; ++j) {
               const float vj = bfv(sm.upd.vv[ti][j][e]);
-              const float btj = FUSE_AB ? sm.s_bt[t0 + ti][j] : sm.upd.bt[ti][j];
+              const float btj = FUSE_AB ? sm.s_bt[ab_off + ti][j] : sm.upd.bt[ti][j];
               gdp_step_row_bf16<kCols, kRowL>(S, sm.upd.kq[ti][j], sm.upd.r[ti][j], part, vj, btj);
             }
           } else {
             for (int j = 0; j < n; ++j) {
               const float vj = bfv(sm.upd.vv[ti][j][e]);
-              const float btj = FUSE_AB ? sm.s_bt[t0 + ti][j] : sm.upd.bt[ti][j];
+              const float btj = FUSE_AB ? sm.s_bt[ab_off + ti][j] : sm.upd.bt[ti][j];
               gdp_step_row_bf16<kCols, kRowL>(S, sm.upd.kq[ti][j], sm.upd.r[ti][j], part, vj, btj);
             }
           }
@@ -2305,18 +2323,14 @@ __device__ __forceinline__ r4d_u32x4 gdp_conv4(GdpArgs g, const unsigned short* 
 #pragma unroll 1
   for (int e = 0; e < 8; e += 2) {
     const uint2 w01 = *(const uint2*)(g.cw + (long)(gch + e) * g.cw_ld);
-    const uint2 w23 = *(const uint2*)(g.cw + (long)(gch + e) * g.cw_ld + 2);
     const uint2 w01b = *(const uint2*)(g.cw + (long)(gch + e + 1) * g.cw_ld);
-    const uint2 w23b = *(const uint2*)(g.cw + (long)(gch + e + 1) * g.cw_ld + 2);
     const float x0 = bf16w_lo(h[0][e >> 1]), x1 = bf16w_hi(h[0][e >> 1]);
     const float y0 = bf16w_lo(h[1][e >> 1]), y1 = bf16w_hi(h[1][e >> 1]);
     const float z0 = bf16w_lo(h[2][e >> 1]), z1 = bf16w_hi(h[2][e >> 1]);
     const float u0 = bf16w_lo(h[3][e >> 1]), u1 = bf16w_hi(h[3][e >> 1]);
     const float a0 = x0 * bf16w_lo(w01.x) + y0 * bf16w_hi(w01.x) + z0 * bf16w_lo(w01.y) + u0 * bf16w_hi(w01.y);
     const float a1 = x1 * bf16w_lo(w01b.x) + y1 * bf16w_hi(w01b.x) + z1 * bf16w_lo(w01b.y) + u1 * bf16w_hi(w01b.y);
-    const float a2 = x0 * bf16w_lo(w23.x) + y0 * bf16w_hi(w23.x) + z0 * bf16w_lo(w23.y) + u0 * bf16w_hi(w23.y);
-    const float a3 = x1 * bf16w_lo(w23b.x) + y1 * bf16w_hi(w23b.x) + z1 * bf16w_lo(w23b.y) + u1 * bf16w_hi(w23b.y);
-    out[e >> 1] = (unsigned)bf_rne(gdp_siluf(a0 + a2)) | ((unsigned)bf_rne(gdp_siluf(a1 + a3)) << 16);
+    out[e >> 1] = (unsigned)bf_rne(gdp_siluf(a0)) | ((unsigned)bf_rne(gdp_siluf(a1)) << 16);
   }
   return out;
 }
@@ -4414,46 +4428,21 @@ GdpScrLayout gdp_scr_layout(long long H, long long T, long long n) {
   return L;
 }
 
-/* Zeroed head-pair arrival counters keyed by (device, stream, o_q), kept alive for recorded passes
- * and released when the output buffer's memory is freed (r4d_keyed.h). */
+/* Zeroed head-pair arrival counters keyed by (device, stream), kept alive for recorded passes
+ * and reused across layers and output buffers (one block per stream, since launches on a stream
+ * are serialized and each pair resets its counter to zero before exiting). */
 struct GdpPairBlocks {
   std::vector<unsigned*> all;
   int64_t cap = 0;
 };
-using GdpPairKey = std::tuple<int, const void*, const char*>;
+using GdpPairKey = std::pair<int, const void*>;
 std::mutex g_pair_mu;
 std::map<GdpPairKey, GdpPairBlocks> g_pair_blocks;
 
-void gdp_pair_freed(const char* lo, const char* hi) {
-  std::vector<std::pair<int, void*>> gone;
-  {
-    std::lock_guard<std::mutex> lk(g_pair_mu);
-    for (auto it = g_pair_blocks.begin(); it != g_pair_blocks.end();) {
-      const char* out = std::get<2>(it->first);
-      if (out >= lo && out < hi) {
-        const int dev = std::get<0>(it->first);
-        for (unsigned* p : it->second.all) gone.push_back({ dev, p });
-        it = g_pair_blocks.erase(it);
-      } else {
-        ++it;
-      }
-    }
-  }
-  if (gone.empty()) return;
-  int was = 0;
-  const bool had = hipGetDevice(&was) == hipSuccess;
-  for (const auto& [dev, p] : gone) {
-    (void)hipSetDevice(dev);
-    (void)hipFree(p);
-  }
-  if (had) (void)hipSetDevice(was);
-}
-[[maybe_unused]] const int g_pair_reg = r4d::on_freed(gdp_pair_freed);
-
-unsigned* gdp_pair_ctr(RadStream s, const void* out, int64_t npairs) {
+unsigned* gdp_pair_ctr(RadStream s, int64_t npairs) {
   int dev = 0;
   if (hipGetDevice(&dev) != hipSuccess) return nullptr;
-  const GdpPairKey key{ dev, (const void*)s, static_cast<const char*>(out) };
+  const GdpPairKey key{ dev, (const void*)s };
   int64_t want = 4096;
   {
     std::lock_guard<std::mutex> lk(g_pair_mu);
@@ -4466,6 +4455,9 @@ unsigned* gdp_pair_ctr(RadStream s, const void* out, int64_t npairs) {
   const size_t bytes = (size_t)want * sizeof(unsigned);
   void* p = nullptr;
   if (hipMalloc(&p, bytes) != hipSuccess) return nullptr;
+  /* Zero synchronously on first-ever allocation per (dev, stream) (at most once per
+   * stream lifetime) so we never emit a one-time hipMemsetAsync onto a PassTape-recorded
+   * stream `s` (which would cause step-1 vs step-2 replay record-count mismatches). */
   if (hipMemset(p, 0, bytes) != hipSuccess || hipDeviceSynchronize() != hipSuccess) {
     (void)hipFree(p);
     return nullptr;
@@ -4663,7 +4655,7 @@ int gdp_launch(const RadArgs* a, RadStream s, bool chunk) {
     const long long osp = gdp_rows(os, T, H >> 1);
     if (!fits_i32(oqp) || !fits_i32(osp)) return R4D_NO(RAD_E_STRIDE);
     const int64_t npairs = (int64_t)N * (H >> 1);
-    g.pair_ctr = gdp_pair_ctr(s, oq->data, npairs);
+    g.pair_ctr = gdp_pair_ctr(s, npairs);
     if (!g.pair_ctr) return R4D_NO(RAD_E_DEVICE);
     g.oq = (signed char*)oq->data;
     g.os = (float*)os->data;

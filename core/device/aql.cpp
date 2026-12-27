@@ -1718,6 +1718,7 @@ inline bool chain_bare(const Stream* s) {
  * the waiting blocks take: the packet processor launches a queue's packets in order, so by the time
  * a chained block holds a slot, every block it waits for already holds one or has finished. */
 std::atomic<int> g_card_claims[kMaxDevices];
+std::atomic<int> g_card_live_streams[kMaxDevices];
 inline bool card_shared(const Stream* s) {
     return s->ord < kMaxDevices && g_card_claims[s->ord].load(std::memory_order_relaxed) > 1;
 }
@@ -1776,7 +1777,8 @@ inline bool aql_strict_chain_room(const Stream* s) {
         return std::strcmp(e, "0") != 0 ? 1 : 0;
     }();
     if (mode >= 0) return mode != 0;
-    return card_shared(s);
+    return card_shared(s) ||
+           (s->ord < kMaxDevices && g_card_live_streams[s->ord].load(std::memory_order_relaxed) > 1);
 }
 
 int barrier(Stream* s, hsa_signal_t dep, hsa_signal_t done, int acq, int rel,
@@ -1901,13 +1903,15 @@ int dispatch(Stream* s, const KernelRec* k, dim3 g, dim3 b, void** args, size_t 
      * peer collective (so downstream spinning blocks cannot starve a collective waiting on peers),
      * or once `unbarred` reaches kChainUnbarredMax so reserve() never wraps onto a live kernarg
      * slot. */
-    /* Anti-starvation: while a peer collective may be running on this queue, a chained packet
-     * keeps its barrier bit unconditionally. The old card_shared()/claim gate could miss this
-     * when a second engine used the card without a claim counted, or claims were released early;
-     * peer_inflight is set per-queue from the collective launch itself (t_peer), so gating on it
-     * alone is both sufficient and free when no peer collective is in flight. */
+    /* Anti-starvation: while a peer collective may be running on this queue AND another stream or
+     * engine shares this card (aql_strict_chain_room), a chained packet keeps its barrier bit so
+     * downstream spinning blocks cannot starve a cross-engine or multi-lane collective. On a
+     * dedicated single-stream TP4 card (g_card_live_streams == 1 and !card_shared), no other queue
+     * can compete for CU slots behind the collective, so chaining past it is safe and saves
+     * ~130-160 AQL barriers/step. */
     const bool keep = !(chain && s->prev_chained && !s->plain_inflight && !p->completion_signal.handle &&
-                        !s->peer_inflight && s->unbarred < kChainUnbarredMax);
+                        !(s->peer_inflight && aql_strict_chain_room(s)) &&
+                        s->unbarred < kChainUnbarredMax);
     /* Without the bit, a kernel that acquires for itself takes none from the packet processor,
      * unless the ring or the host asked for this one. */
     const uint64_t nblk = chain ? blocks_of(p) : 0u;
@@ -1950,7 +1954,7 @@ int dispatch(Stream* s, const KernelRec* k, dim3 g, dim3 b, void** args, size_t 
  * as in dispatch(), since its acquire scope depends on host writes since recording. Argument
  * blocks were placed when the tape was made, so no fence precedes the header. Ring
  * before a reserve that would wait: the packet processor only takes announced packets. */
-constexpr int kPlayRing = 64;
+constexpr int kPlayRing = 256;
 
 /* Where this thread's plays last left each queue. If a queue has moved since, it holds packets
  * no recording saw (a weight-table patch or mover wait between played stretches, another thread's
@@ -1980,14 +1984,17 @@ struct PlayRun {
     Stream*  s = nullptr;
     uint64_t next = 0;        /* the write index after the last packet written */
     int      unrung = 0;
+    bool     any_qkarg = false; /* true if any pending packet wrote into s->karg (needs HDP flush) */
     bool     foreign = true;  /* the next packet's queue has packets this thread did not play */
     PendingHdr pending[kPlayRing]{};
 
     void ring() {
         if (!unrung) return;
         /* The chained records' argument slots (put) are VRAM the packets read as soon as they
-         * are announced. Flush before publishing pending packet headers (A02). */
-        host_writes_out(s);
+         * are announced. Flush before publishing pending packet headers (A02), skipping only when
+         * no packet in this ring touched host-written queue kargs. */
+        if (any_qkarg) host_writes_out(s);
+        any_qkarg = false;
         for (int i = 0; i < unrung; ++i)
             __atomic_store_n(pending[i].dst, pending[i].word, __ATOMIC_RELEASE);
         hsa_queue_store_write_index_screlease(s->q, next);
@@ -2058,6 +2065,7 @@ struct PlayRun {
          * a chained packet that dropped the bit holds only itself, in its prologue. */
         const bool dependent = foreign || !r.overlap || done.handle || (!chain && s->frontier_open);
         if (r.kind == kTapeDispatch && qkarg) {
+            any_qkarg = true;
             char* slot = s->karg + (size_t)(idx & s->mask) * kKargSlot;
             std::memcpy(slot, tape->karg_host.data() + r.karg_off, r.karg_len);
             p->kernarg_address = slot;
@@ -2088,7 +2096,7 @@ struct PlayRun {
         /* Keep a barrier behind a peer collective (unconditional on peer_inflight, as in
          * dispatch()) so downstream spinning blocks cannot starve it, regardless of
          * card-claim bookkeeping. */
-        if (chain && s->peer_inflight) ordered = true;
+        if (chain && s->peer_inflight && aql_strict_chain_room(s)) ordered = true;
         if (s->unbarred >= kChainUnbarredMax) ordered = true;
         if (stamp) {
             stamp->ordered = ordered;
@@ -2309,7 +2317,10 @@ struct LocHit {
  * collisions simply evict, which only costs a slow-path miss, never a wrong answer, because a
  * hit still requires gen match and lo <= a < hi. */
 constexpr int kLocWays = 64;
+constexpr int kLocBigWays = 16;
 thread_local LocHit t_loc[kLocWays];
+thread_local LocHit t_loc_big[kLocBigWays];
+thread_local uint32_t t_loc_big_next = 0;
 std::atomic<uint64_t> g_loc_gen{1};
 
 /* Invalidates every thread's cache. */
@@ -2321,14 +2332,23 @@ void loc_keep(const void* host_base, size_t bytes, intptr_t shift, uint64_t owne
     const uintptr_t hi = lo + bytes;
     const uintptr_t first_page = lo >> 12, last_page = (hi - 1) >> 12;
     const uintptr_t span = last_page - first_page + 1;
-    auto fill = [&](uintptr_t page) {
-        LocHit& h = t_loc[page & (kLocWays - 1)];
+    if (span >= 16u) {
+        /* Large ranges (>= 64 KiB, e.g. host_pool, slabs, arenas, KV) live in a dedicated 16-way
+         * range table so they never clobber all 64 buckets of t_loc[] or evict each other. */
+        for (int i = 0; i < kLocBigWays; ++i) {
+            if (t_loc_big[i].gen == gen && t_loc_big[i].lo == lo && t_loc_big[i].hi == hi) {
+                t_loc_big[i].shift = shift;
+                t_loc_big[i].owner = owner;
+                return;
+            }
+        }
+        LocHit& h = t_loc_big[t_loc_big_next++ & (kLocBigWays - 1)];
         h.lo = lo; h.hi = hi; h.shift = shift; h.owner = owner; h.gen = gen;
-    };
-    if (span >= (uintptr_t)kLocWays) {
-        for (int i = 0; i < kLocWays; ++i) fill((uintptr_t)i);
-    } else {
-        for (uintptr_t p = first_page; p <= last_page; ++p) fill(p);
+        return;
+    }
+    for (uintptr_t p = first_page; p <= last_page; ++p) {
+        LocHit& h = t_loc[p & (kLocWays - 1)];
+        h.lo = lo; h.hi = hi; h.shift = shift; h.owner = owner; h.gen = gen;
     }
 }
 
@@ -2393,6 +2413,14 @@ Loc locate(const void* p, const Stream* s, const void** gpu) {
         *gpu = (const void*)(a + (uintptr_t)h.shift);
         if (!h.owner) return kHost;
         return h.owner == s->agent.handle ? kDevLocal : kDevPeer;
+    }
+    for (int i = 0; i < kLocBigWays; ++i) {
+        const LocHit& b = t_loc_big[i];
+        if (b.gen == gen && a >= b.lo && a - b.lo < b.hi - b.lo) {
+            *gpu = (const void*)(a + (uintptr_t)b.shift);
+            if (!b.owner) return kHost;
+            return b.owner == s->agent.handle ? kDevLocal : kDevPeer;
+        }
     }
     /* Ranges pinned here are answered here: hsa_amd_pointer_info reports memory locked with
      * hsa_amd_memory_lock_to_pool as UNKNOWN (like pageable), although the lock mapped it on
@@ -2561,6 +2589,7 @@ int a_stream_create(RadStream* out, int high_priority) {
                 sync_profiler(r);
                 r->in_spare.store(false, std::memory_order_release);
             }
+            if (ord < kMaxDevices) g_card_live_streams[ord].fetch_add(1, std::memory_order_relaxed);
             *out = (RadStream)r;
             return RAD_OK;
         }
@@ -2688,6 +2717,7 @@ int a_stream_create(RadStream* out, int high_priority) {
         }
         G().streams.push_back(s.get());
     }
+    if (ord < kMaxDevices) g_card_live_streams[ord].fetch_add(1, std::memory_order_relaxed);
     *out = (RadStream)s.release();
     return RAD_OK;
 }
@@ -2718,10 +2748,13 @@ void a_stream_destroy(RadStream rs) {
         g_queue_by_id[s->id % kMaxQueues].store(nullptr, std::memory_order_release);
         tape_reap();
         std::lock_guard<std::mutex> lk(g_spare_mu);
-        s->in_spare.store(true, std::memory_order_release);
+        if (!s->in_spare.exchange(true, std::memory_order_acq_rel) && s->ord < kMaxDevices)
+            g_card_live_streams[s->ord].fetch_sub(1, std::memory_order_relaxed);
         g_spare[s->ord].push_back(s);
         return;
     }
+    if (!s->in_spare.load(std::memory_order_acquire) && s->ord < kMaxDevices)
+        g_card_live_streams[s->ord].fetch_sub(1, std::memory_order_relaxed);
     stream_close(s);
 }
 
@@ -6401,6 +6434,7 @@ void* pin_pieces_file(int64_t bytes, int fd, int64_t foff) {
         ::munmap(p, (size_t)len);
         return nullptr;
     }
+    keep_from_khugepaged(p, len);
     std::lock_guard<std::mutex> lk(g_pinned_mu);
     g_pinned.emplace((uintptr_t)p, Pinned{len, nullptr, target_node});
     pinned_bump_locked();
@@ -6545,6 +6579,7 @@ bool pin_job_join(void* p, bool* had) {
     std::string why;
     const bool ok = job->job.join(&why);
     if (ok) {
+        keep_from_khugepaged(job->p, job->len);
         std::lock_guard<std::mutex> lk(g_pinned_mu);
         g_pinned.emplace((uintptr_t)job->p, Pinned{job->len, nullptr, job->target_node});
         pinned_bump_locked();

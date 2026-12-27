@@ -24,8 +24,16 @@ os.makedirs(out, exist_ok=True)
 # the largest, so a fixed 24 would overload a smaller machine.
 J = int(os.environ.get("J") or min(24, len(os.sched_getaffinity(0))))
 cc = json.load(open(bd + "/compile_commands.json"))
+_SCAN_DIRS = (
+    "/libr4d/",
+    "/libgeneric/",
+    "/core/device/",
+    "/core/sched/",
+    "/core/runtime/",
+    "/plugin/spechub/",
+)
 units = [e for e in cc if e["file"].endswith(".hip") and
-         ("/libr4d/" in e["file"] or "/core/device/" in e["file"] or "/core/sched/" in e["file"])]
+         any(d in e["file"] for d in _SCAN_DIRS)]
 
 
 def sregs(t):
@@ -137,46 +145,66 @@ def blocks(lines):
     return out
 
 
+def _drains_kmcnt(op, s, ops):
+    """True for instructions that drain a pending `s_dcache_inv` to 0."""
+    if op == "s_wait_kmcnt" and ops:
+        tok = re.split(r"[\s;]", ops[0], maxsplit=1)[0]
+        try:
+            return int(tok, 0) == 0
+        except ValueError:
+            return False
+    if op == "s_waitcnt":
+        return re.search(r"\blgkmcnt\(\s*0\s*\)", s) is not None
+    return False
+
+
 def step(st, s, row):
     """One instruction's effect on (known scalar registers, known spill lanes, acquired,
-    dc_after_acq): known means holding the kernel argument segment pointer, an address derived from
-    it, a value read back from it in the registers or a spill lane, or a literal. `dc_after_acq`
-    resets False on every DEV/SYS `global_inv` and becomes True only on `s_dcache_inv` when
-    `acquired` is True, so a pre-poll `r4d_chain_flush_scalar()` never masks a stale K$ hazard.
-    A scalar load behind the acquire without a post-acquire `s_dcache_inv` whose base is not known
-    counts against `row`."""
-    k, lanes, acq, dc = st
-    op = s.split()[0]
-    ops = [o.strip() for o in s.split(None, 1)[1].split(",")] if " " in s else []
+    dc_after_acq, dc_pending): known means holding the kernel argument segment pointer, an address
+    derived from it, a value read back from it in the registers or a spill lane, or a literal.
+    `dc_after_acq` and `dc_pending` both reset False on every DEV/SYS `global_inv`. A post-acquire
+    `s_dcache_inv` sets `dc_pending=True` (and `dc_after_acq=False`), and `dc_after_acq` becomes
+    True only once `s_wait_kmcnt 0x0` (or `s_waitcnt lgkmcnt(0)`) drains it, per
+    libr4d/r4d_chain.h. A pre-poll `r4d_chain_flush_scalar()` never masks a stale K$ hazard.
+    A scalar load behind the acquire without a drained post-acquire `s_dcache_inv` whose base is
+    not known counts against `row`."""
+    k, lanes, acq, dc, dc_pend = st
+    parts = s.split(None, 1)
+    op = parts[0]
+    ops = [o.strip() for o in parts[1].split(",")] if len(parts) > 1 else []
     if op.startswith("global_inv") and ("SCOPE_DEV" in s or "SCOPE_SYS" in s):
-        return (k, lanes, True, False) if not acq else (k, lanes, True, dc)
+        return k, lanes, True, False, False
     if op.startswith("s_dcache_inv"):
         if acq:
+            return k, lanes, acq, False, True
+        return k, lanes, acq, dc, dc_pend
+    if _drains_kmcnt(op, s, ops):
+        if acq and dc_pend:
             if row is not None:
                 row["dc_post"] += 1
-            return k, lanes, acq, True
-        return k, lanes, acq, dc
+            return k, lanes, acq, True, False
+        return k, lanes, acq, dc, dc_pend
     if op.startswith(("s_load_", "s_buffer_load_")) and len(ops) >= 2:
         base = None if op.startswith("s_buffer") else sregs(ops[1])
         if acq and not dc and not (base and all(r in k for r in base)) and row is not None:
             row["after"] += 1
             if len(row["ex"]) < 2:
                 row["ex"].append(s)
-        return k - set(sregs(ops[0])), lanes, acq, dc
+        return k - set(sregs(ops[0])), lanes, acq, dc, dc_pend
     if op == "v_writelane_b32" and len(ops) >= 3 and vregs(ops[0]) and ops[2].isdigit():
         key = (vregs(ops[0])[0], int(ops[2]))
         src = sregs(ops[1])
         ok = (src and all(r in k for r in src)) or imm(ops[1])
-        return k, (lanes | {key}) if ok else (lanes - {key}), acq, dc
+        return k, (lanes | {key}) if ok else (lanes - {key}), acq, dc, dc_pend
     if op == "v_readlane_b32" and len(ops) >= 3 and sregs(ops[0]) and vregs(ops[1]) and ops[2].isdigit():
         d = set(sregs(ops[0]))
         ok = (vregs(ops[1])[0], int(ops[2])) in lanes
-        return (k | d) if ok else (k - d), lanes, acq, dc
+        return (k | d) if ok else (k - d), lanes, acq, dc, dc_pend
     if ops and vregs(ops[0]) and op.startswith("v_"):
         dv = set(vregs(ops[0]))
         # A carry-out (v_add_co_u32 v13, s2, ...) also writes its scalar destination.
         ds = set(sregs(ops[1])) if "_co_" in op and len(ops) > 1 else set()
-        return k - ds, {x for x in lanes if x[0] not in dv}, acq, dc
+        return k - ds, {x for x in lanes if x[0] not in dv}, acq, dc, dc_pend
     if ops and sregs(ops[0]) and not op.startswith(("s_cmp", "s_bitcmp", "s_wait", "s_cbranch")):
         d = set(sregs(ops[0]))
         ds = set()  # scalar _co_ ops carry into scc, not a register
@@ -189,8 +217,8 @@ def step(st, s, row):
         if op in ("s_mov_b64", "s_mov_b32") and srcs:
             derived = kn(srcs[0])
         elif op in ("s_add_nc_u64", "s_add_u32", "s_add_co_u32", "s_add_nc_u32", "s_add_co_ci_u32",
-                    "s_addc_u32") and srcs:
-            derived = sregs(srcs[0]) != [] and kn(srcs[0])
+                    "s_addc_u32") and len(srcs) >= 2:
+            derived = kn(srcs[0]) and kn(srcs[1])
         elif op in ("s_sub_b32", "s_sub_b64", "s_sub_nc_u32", "s_sub_co_u32", "s_sub_nc_u64") and len(srcs) >= 2:
             # base - (immediate or known): stays a kernarg-segment address
             derived = kn(srcs[0]) and (imm(srcs[1]) or kn(srcs[1]))
@@ -204,9 +232,9 @@ def step(st, s, row):
         elif op in ("s_cselect_b32", "s_cselect_b64") and len(srcs) >= 2:
             derived = kn(srcs[0]) and kn(srcs[1])
         if derived:
-            return (k | d | ds), lanes, acq, dc
-        return (k - d - ds), lanes, acq, dc
-    return k, lanes, acq, dc
+            return (k | d | ds), lanes, acq, dc, dc_pend
+        return (k - d - ds), lanes, acq, dc, dc_pend
+    return k, lanes, acq, dc, dc_pend
 
 
 def kernarg_pair(meta):
@@ -223,34 +251,37 @@ def kernarg_pair(meta):
 
 def audit(row, lines):
     """Forward dataflow over the kernel's blocks: a register is known at a block's entry only when it is known on
-    every path into it, the block is behind the acquire when any path into it is, and `dc_after_acq` holds only
-    when every path into it has invalidated K$ since the acquire (vacuously True before acquire)."""
+    every path into it, the block is behind the acquire when any path into it is, `dc_after_acq` holds only when
+    every path into it has issued and drained K$ invalidation since the acquire (vacuously True before acquire),
+    and `dc_pending` holds when every path has issued it (at least one not yet drained)."""
     bs = blocks(lines)
     at = {b[0]: i for i, b in enumerate(bs) if b[0]}
     entry = [None] * len(bs)
     kp = row.get("kernarg_pair")
-    entry[0] = (frozenset({kp, kp + 1}) if kp is not None else frozenset({0, 1}), frozenset(), False, True)
+    entry[0] = (frozenset({kp, kp + 1}) if kp is not None else frozenset({0, 1}), frozenset(), False, True, False)
     work = [0]
     while work:
         i = work.pop()
-        st = (set(entry[i][0]), set(entry[i][1]), entry[i][2], entry[i][3])
+        st = (set(entry[i][0]), set(entry[i][1]), entry[i][2], entry[i][3], entry[i][4])
         for s in bs[i][1]:
             st = step(st, s, None)
         for t in bs[i][2]:
             j = at.get(t) if isinstance(t, str) else t
             if j is None or j >= len(bs):
                 continue
-            new = (frozenset(st[0]), frozenset(st[1]), st[2], st[3])
+            new = (frozenset(st[0]), frozenset(st[1]), st[2], st[3], st[4])
             old = entry[j]
             if old is not None:
-                new = (old[0] & new[0], old[1] & new[1], old[2] or new[2], old[3] and new[3])
+                both_issued = (old[3] or old[4]) and (new[3] or new[4])
+                dc = old[3] and new[3]
+                new = (old[0] & new[0], old[1] & new[1], old[2] or new[2], dc, both_issued and not dc)
             if new != old:
                 entry[j] = new
                 work.append(j)
     for i, b in enumerate(bs):
         # A block no edge reaches is checked as if behind the acquire with nothing known and no
-        # post-acquire s_dcache_inv: the audit may only miss a load by proving it safe.
-        st = (set(entry[i][0]), set(entry[i][1]), entry[i][2], entry[i][3]) if entry[i] is not None else (set(), set(), True, False)
+        # drained post-acquire s_dcache_inv: the audit may only miss a load by proving it safe.
+        st = (set(entry[i][0]), set(entry[i][1]), entry[i][2], entry[i][3], entry[i][4]) if entry[i] is not None else (set(), set(), True, False, False)
         for s in b[1]:
             st = step(st, s, row)
 
@@ -326,7 +357,7 @@ for rows in per_file:
         if "r4dchain" not in r["name"]:
             continue
         nk += 1
-        if r["dc_post"]:
+        if r["dc_post"] and not r["after"]:
             keep += 1
             if "--list" in sys.argv:
                 print("keeps s_dcache_inv: %-90s scalar loads behind the acquire: %d" % (r["name"][:90], r["after"]))

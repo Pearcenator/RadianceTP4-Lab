@@ -1112,6 +1112,7 @@ int Ctx::lane_init() {
      * on the new stream could read lane 0's output before it is written. */
     if (const int rc = rad_event_record(lane_ev_[0], stream_); rc < 0) return rollback(rc);
     if (const int rc = rad_event_wait(lane1_, lane_ev_[0]); rc < 0) return rollback(rc);
+    lane1_touched_ = true;
     return RAD_OK;
 }
 
@@ -1145,6 +1146,7 @@ int Ctx::lane1_release() {
     lane_       = 0;
     lane1_pending_ = false;
     lane1_used_    = false;
+    lane1_touched_ = false;
     host_touch_pending_[1] = false;
     scratch_open_[1] = false;
     return RAD_OK;
@@ -1155,6 +1157,7 @@ int Ctx::set_lane(int lane) {
     if (lane == 0 && !lane1_) { lane_ = 0; return RAD_OK; }   /* lane 0 needs nothing built */
     RAD_TRY(lane_init());
     lane_ = lane;
+    if (lane == 1) lane1_touched_ = true;
     return RAD_OK;
 }
 
@@ -1164,6 +1167,7 @@ int Ctx::lane_join(int from, int to) {
     /* No lane 1 yet: nothing to order, and a later lane 1 starts behind lane 0 (lane_init). Every
      * single-lane step takes this at the end of run_step; it must not build a stream. */
     if (!lane1_) return RAD_OK;
+    lane1_touched_ = true;
     RadStream fs = from ? lane1_ : stream_, ts = to ? lane1_ : stream_;
     RAD_TRY(rad_event_record(lane_ev_[from], fs));
     RAD_TRY(rad_event_wait(ts, lane_ev_[from]));
@@ -1256,7 +1260,8 @@ uint64_t Ctx::pass_key(const RadBatch* b) const {
         mix(geometry);
     }
     mix((uint64_t)level_);
-    mix(lane1_epoch_);   /* lane1_release() bump: pre-release tapes must never key again */
+    if (lane1_ || b->phase != RAD_PHASE_DECODE)
+        mix(lane1_epoch_);   /* lane1_release() bump: pre-release lane-1 tapes never key again; lane-0 decode tapes stay warm */
     mix(dense_epoch_);
     mix(domain_epoch_.load(std::memory_order_relaxed));
     ptr(arena_.base());
@@ -1336,6 +1341,7 @@ int Ctx::record_pass(const RadBatch* b, uint64_t key, PassTape* out) {
     const bool tr = traffic_lib(&tr0);
     rec_ = out;
     rec_mark_ = 0;
+    lane1_touched_ = false;
     haz_ops_.clear();
     haz_rng_.clear();
     arch_step_(this, b);
@@ -1367,7 +1373,7 @@ int Ctx::record_pass(const RadBatch* b, uint64_t key, PassTape* out) {
     out->touch_pending[1] = host_touch_pending_[1];
     out->scratch_open[0] = scratch_open_[0];
     out->scratch_open[1] = scratch_open_[1];
-    out->lane1_used = lane1_used_ || lane1_pending_;
+    out->lane1_used = lane1_touched_ || lane1_used_ || lane1_pending_;
     const int hm = haz_mark(*out);
     if (hm < 0) {
         tape_destroy(t);
@@ -1748,7 +1754,7 @@ int Ctx::play_pass(PassTape& t) {
     host_touch_pending_[1] = t.touch_pending[1];
     scratch_open_[0] = t.scratch_open[0];
     scratch_open_[1] = t.scratch_open[1];
-    if (t.lane1_used) lane1_used_ = true;
+    if (t.lane1_used) { lane1_used_ = true; lane1_touched_ = true; }
     ++t.plays;
     t.used = ++tape_clock_;
     async_drain();   /* nothing an asynchronous host op started outlives its pass */
@@ -1859,6 +1865,7 @@ int Ctx::run_step(const RadBatch* b) {
     step_status_ = RAD_OK;
     step_fail_.clear();
     prof_n_      = 0;
+    lane1_touched_ = false;
     kvstream_enter(this, b);
     {
         const int rc = run_pass(b);
@@ -1866,9 +1873,9 @@ int Ctx::run_step(const RadBatch* b) {
     }
 
     /* Capture lane-1 use BEFORE the join below: lane_join(1, 0) clears lane1_pending_ /
-     * lane1_used_, so the ML5-01 idle streak must judge the step by its pre-join flags or
-     * every decode step would count as idle even when it ran on lane 1. */
-    const bool step_used_lane1 = lane1_used_ || lane1_pending_;
+     * lane1_used_, so the ML5-01 idle streak must judge the step by its pre-join flags (and
+     * sticky lane1_touched_ for passes that already joined lane 1 mid-step). */
+    const bool step_used_lane1 = lane1_touched_ || lane1_used_ || lane1_pending_;
     /* Join lane 1 back into lane 0 before the step ends when lane 1 has unjoined work or when the
      * pass errored mid-way (e.g. a recorded play_pass() failing before setting lane1_used_), so
      * lane 1 never outlives staged weights or step teardown. */

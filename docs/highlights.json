@@ -1,8 +1,14 @@
 {
   "schema_version": 1,
-  "build_label": "Radiance v2.13.0 + TP4-Lab (Dec 26: PR #24, PR #11, 1M KV Streaming, Hero #549, Keptn #550/#558, 512K Ctx)",
-  "updated_cst": "Dec 26, 2026 · 4:30 p.m. CST",
+  "build_label": "Radiance v2.13.0 + TP4-Lab (Dec 26: ML5 Wave 1 Lossless Fixes, PR #24, PR #11, 1M KV Streaming, Hero #549)",
+  "updated_cst": "Dec 26, 2026 · 7:38 p.m. CST",
   "highlights": [
+    {
+      "date_cst": "Dec 26, 2026",
+      "category": "Speed",
+      "title": "Mistral Flash 422B Wave 1 lossless fixes lift concurrency 9.1% and cut TTFT 18.4%",
+      "summary": "Fixed 43 scalar-cache hazards to 0/5,142 in chain_scalar_audit, live gdp_conv4 double-add OOB corruption, >99.99% kSel1CandCap prefill overflow, lane1_touched_ PassTape eviction, and always-pinned all 512 VRAM-resident MTP drafter experts. On identical 4x R9700 210 W config, Mistral Flash 422B moved from 157.9 to 159.4 tok/s decode, TTFT p50 dropped from 122.6 to 100.0 ms, update p99 dropped from 22.0 to 21.1 ms, c=4 rose from 274.6 to 288.6 tok/s, c=8 rose from 314.2 to 342.7 tok/s, and 64K cold prefill reached 4,600.2 tok/s."
+    },
     {
       "date_cst": "Dec 26, 2026",
       "category": "Speed",

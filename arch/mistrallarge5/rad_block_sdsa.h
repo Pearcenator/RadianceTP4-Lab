@@ -114,10 +114,10 @@ struct Sdsa {
     };
 
     /* TP4 row-sharded DSA score+select (opt-out: RADIANCE_DSA_ROW_SHARD=0; threshold tunable
-     * via RADIANCE_DSA_ROW_SHARD_MIN, default 4). Below the threshold the all_gather latency
-     * exceeds the saved scoring work, so T == 1..3 stays unsharded. Runs are multiples of 4 rows
+     * via RADIANCE_DSA_ROW_SHARD_MIN, default 8). Below the threshold the all_gather latency
+     * exceeds the saved scoring work, so T == 1..7 stays unsharded. Runs are multiples of 4 rows
      * so i32/f32 gathers of [R, kTopk] and [R] are 16B-aligned. */
-    static constexpr int64_t kRowShardMin = 4;
+    static constexpr int64_t kRowShardMin = 8;
     static bool row_shard_enabled() {
         const char* e = std::getenv("RADIANCE_DSA_ROW_SHARD");
         return !e || std::strcmp(e, "0") != 0;
@@ -829,7 +829,7 @@ struct Sdsa {
             return false;
         }
         const bool mirror_only = cache_only && rad_kv_stage_layer(ctx, caches.core, cb, -1) != 0;
-        const bool staged = (!mirror_only || w.shared) && kv_stage_wait(ctx, caches.core, cb, layer);
+        const bool staged = !mirror_only && kv_stage_wait(ctx, caches.core, cb, layer);
         // Wait for every rank's stage copy before rank zero updates a shared page. Publish
         // after the writer's system fence, including the no-attention MTP history pass.
         if (w.shared) {

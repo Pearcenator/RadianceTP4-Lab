@@ -15,10 +15,60 @@
 #include <chrono>
 #include <cstring>
 #include <map>
+#include <memory>
+#include <mutex>
 #include <queue>
 #include <unordered_map>
 
 namespace rad {
+
+namespace {
+/* Per-Mover auxiliary state kept local to mover.cpp (no mover.h/ABI change):
+ * - quar_owner[i]: move index whose event owns the coalesced quarantine barrier for move i
+ *   (-1 means move i uses its own event).
+ * - quar_q: scratch per-owner query cache for Mover::retire() Pass 3.
+ * - turn_boost_by_class[c]: per-class adaptive turnover boost countdown. */
+struct MoverAux {
+    std::vector<int32_t> quar_owner;
+    std::vector<int8_t>  quar_q;
+    std::vector<int64_t> turn_boost_by_class;
+
+    int64_t boost(int32_t klass) const {
+        if (klass < 0 || (size_t)klass >= turn_boost_by_class.size()) return 0;
+        return turn_boost_by_class[(size_t)klass];
+    }
+    void set_boost(int32_t klass, int64_t val) {
+        if (klass >= 0 && (size_t)klass < turn_boost_by_class.size())
+            turn_boost_by_class[(size_t)klass] = val;
+    }
+    void decay_boost() {
+        for (int64_t& b : turn_boost_by_class)
+            if (b > 0) --b;
+    }
+};
+
+std::mutex& mover_aux_mutex() {
+    static std::mutex mu;
+    return mu;
+}
+
+std::unordered_map<const Mover*, std::unique_ptr<MoverAux>>& mover_aux_map() {
+    static std::unordered_map<const Mover*, std::unique_ptr<MoverAux>> m;
+    return m;
+}
+
+MoverAux& mover_aux(const Mover* self) {
+    std::lock_guard<std::mutex> lk(mover_aux_mutex());
+    std::unique_ptr<MoverAux>& slot = mover_aux_map()[self];
+    if (!slot) slot = std::make_unique<MoverAux>();
+    return *slot;
+}
+
+void mover_aux_erase(const Mover* self) {
+    std::lock_guard<std::mutex> lk(mover_aux_mutex());
+    mover_aux_map().erase(self);
+}
+}  /* namespace */
 
 /* ------------------------------------------------------------------ the file tier */
 int FileTier::open(const std::string& path) {
@@ -147,6 +197,7 @@ Mover::~Mover() {
     /* The pageable region is always ours: Pools has no pageable pool, since pageable memory is
      * not a device-visible budget and nothing else contends for it. */
     if (pageable_) rad_dev_free(pageable_, RAD_MEM_HOST);
+    mover_aux_erase(this);
 }
 
 /* The one place the mover asks for memory. Device and pinned memory come out of the resolved
@@ -183,6 +234,12 @@ int Mover::init(const Program& prog, const Plan& plan, const MoverConfig& cfg, P
     demand_mean_ = 0.0f;
     demand_mean_by_class_.assign(plan.classes.size(), 0.0f);
     turn_boost_ = 0;
+    {
+        MoverAux& aux = mover_aux(this);
+        aux.quar_owner.clear();
+        aux.quar_q.clear();
+        aux.turn_boost_by_class.assign(plan.classes.size(), 0);
+    }
     active_promotes_ = 0;
 
     /* ---- how many slots each class needs, counted before anything is allocated ------------- */
@@ -1868,7 +1925,7 @@ int Mover::issue(const Swap& s, HeatEngine* heat) {
     }
 
     bool slab_starved = false;
-    auto one = [&](int32_t unit, bool promote) -> bool {
+    auto one = [&](int32_t unit, bool promote, bool orphan_demote = false) -> bool {
         if (unit < 0) return false;
         UnitState& us = unit_[(size_t)unit];
         if (us.klass < 0) return false;
@@ -1915,9 +1972,9 @@ int Mover::issue(const Swap& s, HeatEngine* heat) {
             if (slot < 0) {
                 slab_starved = true;
                 ++stats_.starved_slab;
-                /* The slots kept free were too few for this step's swaps: all of them, for a
-                 * while (balance). */
-                if (cfg_.turnover_adaptive) turn_boost_ = kTurnBoost;
+                /* The slots kept free were too few for this step's swaps: boost only the starved
+                 * class for a while (balance) instead of inflating every class's reserve. */
+                if (cfg_.turnover_adaptive) mover_aux(this).set_boost(us.klass, kTurnBoost);
                 return false;
             }
             if (promote_to(unit, slot) < 0) { slab_give(cp, slot); return false; }
@@ -1927,6 +1984,23 @@ int Mover::issue(const Swap& s, HeatEngine* heat) {
         /* Every refusal comes before pool_slot_for, which may take a donor's host copy
          * (donor_slot) that a failed demotion could not give back. */
         if (us.slab_slot < 0) return false;
+        /* Avoid issuing an orphan D2H demote after the paired promotion hit slab_starved if the
+         * victim cannot feed the promoted unit's slab/arena, or if a slab-freeing move is already
+         * in flight/quarantine for that slab/arena. Copyless drops and hot-cache evicts above
+         * still run immediately to relieve slab pressure. */
+        if (orphan_demote && eff.promote >= 0) {
+            const int32_t pk = unit_[(size_t)eff.promote].klass;
+            const bool same_pool = (pk == us.klass) ||
+                                   (pk >= 0 && cp.arena && pools_[(size_t)pk].arena == cp.arena);
+            if (!same_pool) return false;
+            for (const Move& fm : moves_) {
+                if (fm.state == Move::State::Free || fm.unit < 0 || fm.slab_slot < 0) continue;
+                if (!fm.frees_slab()) continue;
+                const int32_t fk = unit_[(size_t)fm.unit].klass;
+                if (fk == us.klass || (fk >= 0 && cp.arena && pools_[(size_t)fk].arena == cp.arena))
+                    return false;
+            }
+        }
         const int rec = free_move_record();
         if (rec < 0) { ++stats_.no_record; return false; }
         if (record_gate() < 0) return false;
@@ -1951,7 +2025,10 @@ int Mover::issue(const Swap& s, HeatEngine* heat) {
     };
 
     const bool up = one(eff.promote, true);
-    const bool down = (eff.promote >= 0 && !up && !slab_starved) ? false : one(eff.demote, false);
+    const bool orphan = eff.promote >= 0 && !up && slab_starved;
+    const bool down = (eff.promote >= 0 && !up && !slab_starved)
+                          ? false
+                          : one(eff.demote, false, orphan);
     /* A half-issued swap is legal: the halves supply each other, so the missing one goes out on
      * a later dispatch. A unit no move will publish must not stay busy, or the heat engine would
      * never consider it again, with no counter showing why. */
@@ -2866,9 +2943,11 @@ int Mover::balance_arena(ByteArena& ar, HeatEngine* heat, bool* touched) {
         else if (cp.slab.covered(m.slab_slot)) pending_flex_bytes += cp.stride;
     }
     if (cfg_.turnover_adaptive) {
+        const MoverAux& aux = mover_aux(this);
+        const bool ar_boost = aux.boost(k0) > 0 || aux.boost(k1) > 0 || turn_boost_ > 0;
         const int64_t floor_b = std::min<int64_t>(
             ar.turn_max, std::max<int64_t>(cfg_.turnover_floor / 2, 8) * ar.widest);
-        const int64_t want_b = turn_boost_ > 0
+        const int64_t want_b = ar_boost
                                    ? ar.turn_max
                                    : std::min<int64_t>(
                                          ar.turn_max,
@@ -3146,7 +3225,9 @@ int Mover::balance(HeatEngine* heat) {
             const int64_t cap = fast ? std::min<int64_t>(cp.n_turn, 8) : cp.n_turn;
             const int floor_slots = fast ? std::min(cfg_.turnover_floor, 4) : cfg_.turnover_floor;
             const int64_t floor_ = std::min<int64_t>(cap, std::max(floor_slots, 0));
-            const int64_t want = turn_boost_ > 0 ? cap : std::min<int64_t>(
+            const bool cls_boost =
+                mover_aux(this).boost((int32_t)c) > 0 || turn_boost_ > 0;
+            const int64_t want = cls_boost ? cap : std::min<int64_t>(
                 cap, std::max<int64_t>(floor_, (int64_t)std::lround(3.0f * dm)));
             cp.turn_now = want >= cp.turn_now ? want : std::max(want, cp.turn_now - kTurnShrink);
         } else {
@@ -3223,6 +3304,7 @@ void Mover::swap_demand(int64_t proposed) {
     demand_mean_ += (p - demand_mean_) / kTurnMean;
     for (float& mean : demand_mean_by_class_) mean += (p - mean) / kTurnMean;
     if (turn_boost_ > 0) --turn_boost_;
+    mover_aux(this).decay_boost();
 }
 
 void Mover::swap_demand(const std::vector<Swap>& proposed) {
@@ -3236,6 +3318,7 @@ void Mover::swap_demand(const std::vector<Swap>& proposed) {
             demand_mean_by_class_[(size_t)c] += 1.0f / kTurnMean;
     }
     if (turn_boost_ > 0) --turn_boost_;
+    mover_aux(this).decay_boost();
 }
 
 int Mover::idle_tick(HeatEngine* heat) {
@@ -3900,25 +3983,43 @@ int Mover::retire(HeatEngine* heat) {
     }
 
     /* Quarantine, as a separate pass. Kernels issued in earlier layers may still name the freed
-     * slot. Re-recording the move's event on the compute stream is the barrier: when it signals,
-     * every launch made before the publish has retired and the slot is safe to write. It must be
-     * downstream of the publish in stream order, so it is not folded into the loop above. */
-    for (Move& m : moves_) {
+     * slot. Recording ONE shared event on the compute stream for the retire batch is the barrier:
+     * when it signals, every launch made before the publishes in this batch has retired and every
+     * freed slot in the batch is safe to write. It must be downstream of every publish in stream
+     * order, so it is not folded into the loop above. */
+    MoverAux& aux = mover_aux(this);
+    if (aux.quar_owner.size() < moves_.size()) aux.quar_owner.resize(moves_.size(), -1);
+    int32_t batch_lead = -1;
+    for (size_t i = 0; i < moves_.size(); ++i) {
+        Move& m = moves_[i];
         if (m.state != Move::State::Published) continue;
         if (!compute_) {
             RAD_ERR("mover: no compute stream to quarantine the slot just freed by unit %d",
                     (int)m.unit);
             return RAD_E_STATE;
         }
-        RAD_TRY(rad_event_record(m.ev, compute_));
+        if (batch_lead < 0) {
+            RAD_TRY(rad_event_record(m.ev, compute_));
+            batch_lead = (int32_t)i;
+        }
+        aux.quar_owner[i] = batch_lead;
         m.state = Move::State::Quarantine;
         ++stats_.quarantined;
     }
 
-    for (Move& m : moves_) {
+    aux.quar_q.assign(moves_.size(), (int8_t)-1);
+    for (size_t i = 0; i < moves_.size(); ++i) {
+        Move& m = moves_[i];
         if (m.state != Move::State::Quarantine) continue;
-        const int q = rad_event_query(m.ev);
-        if (q < 0) return RAD_E_DEVICE;
+        const int32_t owner = (aux.quar_owner[i] >= 0 && (size_t)aux.quar_owner[i] < moves_.size())
+                                  ? aux.quar_owner[i]
+                                  : (int32_t)i;
+        int q = aux.quar_q[(size_t)owner];
+        if (q < 0) {
+            q = rad_event_query(moves_[(size_t)owner].ev);
+            if (q < 0) return RAD_E_DEVICE;
+            aux.quar_q[(size_t)owner] = (int8_t)q;
+        }
         if (q == 0) continue;
 
         /* A Stage record never gets here: it is freed as soon as it lands. */
@@ -3934,6 +4035,7 @@ int Mover::retire(HeatEngine* heat) {
             pool_give(cp, m.pool_slot);      /* pool relabel: the slot, named, is freed */
         else if (m.frees_slab())           slab_give(cp, m.slab_slot);
         if (heat && m.kind != Move::Kind::Release) heat->set_busy(m.unit, false);
+        aux.quar_owner[i] = -1;
         m.clear();
     }
     count_flex();

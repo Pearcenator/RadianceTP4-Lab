@@ -1454,7 +1454,8 @@ extern "C" int r4d_rad_nemo_mqa_sparse_pair_h256(const RadArgs* a, RadStream s) 
         slots->dtype != RAD_I32 || len->dtype != RAD_I32)
         return R4D_NO(RAD_E_DTYPE);
     if (M < 1 || M > 65535 ||
-        (heads != 4 && heads != 8 && heads != 16 && heads != 32) || D != kD || bs != kBs)
+        (heads != 4 && heads != 8 && heads != 16 && heads != 32) || D != kD ||
+        !(bs == kBs || (bs == 1 && kv->stride[0] == kv->stride[2])))
         return R4D_NO(RAD_E_SHAPE);
     if (!std::isfinite(scale) || scale <= 0.0f) return R4D_NO(RAD_E_INVAL);
 
@@ -1530,7 +1531,7 @@ extern "C" int r4d_rad_nemo_mqa_sparse_pair_h256(const RadArgs* a, RadStream s) 
         m.oq_g = oq_g;
     }
     m.q_r = q_r; m.q_h = q_h; m.o_r = o_r; m.o_h = o_h;
-    m.kv_p = (long)kv->stride[0];
+    m.kv_p = (bs == 1) ? 16L * (long)kv->stride[2] : (long)kv->stride[0];
     m.kv_t = (long)kv->stride[2];
     m.sl_r = (long)slots->stride[0]; m.sl_c = (long)slots->stride[1];
     m.ln_s = (long)len->stride[0];

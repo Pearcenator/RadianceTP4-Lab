@@ -218,22 +218,39 @@ int Scheduler::init(Program& prog, const Config& cfg, IKVManager* kv, IPrefixCac
      * the recurrent kernel leaves such a sequence's state and output unwritten. Every chain draft
      * is cut to fit (the step's window, below), and the cut is said once here. */
     verify_rows_ = RAD_SCHED_MAX_SPEC + 1;
+    bool clamped_gdp = false;
     for (const OpInfo& o : prog.ops) {
-        if (o.op.rfind("gdn_", 0) != 0) continue;
+        const bool is_gdn = o.op.rfind("gdn_", 0) == 0;
+        const bool is_gdp = o.op.rfind("gdp_", 0) == 0;
+        if (!is_gdn && !is_gdp) continue;
         const char* form = o.base.get_s("state_form");
         long long hk = 0, hv = 0;
         if (!form || std::strcmp(form, "anchor") != 0 || !o.base.get_i("head_k", &hk) ||
             !o.base.get_i("head_v", &hv))
             continue;
-        const int64_t tmax = rad_gdn_anchor_tmax(hk, hv);
-        if (tmax > 0 && tmax < verify_rows_) verify_rows_ = (int)tmax;
+        int64_t tmax = 0;
+        if (is_gdn) {
+            tmax = rad_gdn_anchor_tmax(hk, hv);
+        } else {
+            long long hh = 0;
+            if (!o.base.get_i("householder", &hh) || hk <= 0 || hv <= 0 || hh <= 0) continue;
+            const int64_t r = 1 + hh * (hk + hv + 1);
+            tmax = (hv * hk) / r;
+        }
+        if (tmax > 0 && tmax < verify_rows_) {
+            verify_rows_ = (int)tmax;
+            clamped_gdp = is_gdp;
+        }
     }
     const int req_spec = std::max(cfg_.n_spec, cfg_.draft_suffix ? cfg_.draft_suffix_max : 0);
     if (req_spec + 1 > verify_rows_)
-        RAD_WARN("speculation: a gated-delta-net state keeps replay records for %d verified row(s) "
-                 "a sequence (abi/rad_gdn_anchor.h), so a step verifies at most %d draft(s); the "
+        RAD_WARN("speculation: a %s state keeps replay records for %d verified row(s) "
+                 "a sequence (%s), so a step verifies at most %d draft(s); the "
                  "window of %d (--num-speculative-tokens, --draft-suffix-max) is cut to that",
-                 verify_rows_, verify_rows_ - 1, req_spec);
+                 clamped_gdp ? "gated-deltaproduct" : "gated-delta-net",
+                 verify_rows_,
+                 clamped_gdp ? "libref/ref_gdp.cpp" : "abi/rad_gdn_anchor.h",
+                 verify_rows_ - 1, req_spec);
 
     kvgeom_ = KVGeom::of(prog.kv_groups);
     for (size_t i = 0; i < kvgeom_.g.size(); ++i) {

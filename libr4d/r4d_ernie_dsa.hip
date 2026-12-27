@@ -4066,7 +4066,7 @@ __global__ __launch_bounds__(kSelThreads) void dsa_token_select_batched_kernel(T
  * selection, guaranteeing slot-for-slot identity with ref_dsa_token_select on every input. */
 constexpr int kSel1Threads = 512;
 constexpr int kSel1Waves   = kSel1Threads / kSelWave;
-constexpr int kSel1CandCap = 2560;  /* <=32 KiB LDS: p1 union is (2*cap+2048)*4 = 28672 B;
+constexpr int kSel1CandCap = 6144;  /* ~58.1 KiB LDS: p1 union is (2*cap+2048)*4 = 57344 B;
                                     larger candidate sets take the exact histogram fallback */
 constexpr int kSel1MinCols = 12288;
 
@@ -4198,7 +4198,7 @@ void dsa_token_select_1pass_body(TokenSelectArgs a) {
         uint32_t sh_n_cand, sh_T, sh_need, sh_eq_cnt, sh_gt_cnt, sh_all_valid, sh_zero_cnt;
         int      sh_seq;
     };
-    static_assert(sizeof(Sel1Lds) <= 32768, "Sel1Lds exceeds 32 KiB LDS budget");
+    static_assert(sizeof(Sel1Lds) <= 65536, "Sel1Lds exceeds 64 KiB LDS budget");
     __shared__ __align__(16) Sel1Lds lds;
 
     const int m    = (int)blockIdx.x;
@@ -6008,18 +6008,10 @@ static int token_score_impl(const RadArgs* a, RadStream s, bool packed) {
 #undef DSA_SCORE4_LAUNCH
     }
 
-    if (cu_part) {
-        const int rc = R4D_EMIT(s, dsa_rebase_cu_kernel<R4dUnchained>, dim3(1), dim3(64), 0,
-                                (const int32_t*)cu.data, (int32_t*)cu_part->data,
-                                (long)cu.stride[0], (long)cu_part->stride[0],
-                                (int)cu.shape[0], (int)row0);
-        if (rc != RAD_OK) return rc;
-    }
-
     /* Flash (h == 8) decode/verify fast path: pack 2 tokens x 8 heads per 16-row WMMA tile with
      * 0% padding and non-temporal index K loads so M = 4 verify scans the cache 1x, not 4x. */
     if (!packed && h == 8 && rows < 64) {
-        const long tiles = (rows + 1) / 2;
+        const long tiles = m.seqs == 1 ? (rows + 1) / 2 : std::max(1L, (rows / m.seqs) / 2);
         const int rg = tiles >= 4 ? 4 : tiles >= 2 ? 2 : 1;
         const long nt = (m.cols + 63L) / 64;
         const long gy = (rows + rg * 2 - 1) / (rg * 2);
@@ -6029,6 +6021,18 @@ static int token_score_impl(const RadArgs* a, RadStream s, bool packed) {
         const unsigned nb = gx * (unsigned)gy;
         const bool chain8 = r4d_geti_or(a, "chain", 0) != 0 && nb <= 96u;
         const unsigned nb_launch = chain8 ? nb : r4d_cliff_rows(nb, 1u, 4u);
+        if (cu_part) {
+            const int rc = chain8
+                ? R4D_EMIT(s, dsa_rebase_cu_kernel<r4dchain>, dim3(1), dim3(64), 0,
+                           (const int32_t*)cu.data, (int32_t*)cu_part->data,
+                           (long)cu.stride[0], (long)cu_part->stride[0],
+                           (int)cu.shape[0], (int)row0)
+                : R4D_EMIT(s, dsa_rebase_cu_kernel<R4dUnchained>, dim3(1), dim3(64), 0,
+                           (const int32_t*)cu.data, (int32_t*)cu_part->data,
+                           (long)cu.stride[0], (long)cu_part->stride[0],
+                           (int)cu.shape[0], (int)row0);
+            if (rc != RAD_OK) return rc;
+        }
 #define SCORE8_EMIT(RR)                                                                          \
     (chain8                                                                                      \
          ? R4D_EMIT(s, (dsa_token_score8_kernel<RR, r4dchain>), dim3(nb), dim3(128), 0,          \
@@ -6045,6 +6049,14 @@ static int token_score_impl(const RadArgs* a, RadStream s, bool packed) {
         if (rg == 2) return SCORE8_EMIT(2);
         return SCORE8_EMIT(1);
 #undef SCORE8_EMIT
+    }
+
+    if (cu_part) {
+        const int rc = R4D_EMIT(s, dsa_rebase_cu_kernel<R4dUnchained>, dim3(1), dim3(64), 0,
+                                (const int32_t*)cu.data, (int32_t*)cu_part->data,
+                                (long)cu.stride[0], (long)cu_part->stride[0],
+                                (int)cu.shape[0], (int)row0);
+        if (rc != RAD_OK) return rc;
     }
 
     /* Flash (h == 8) prefill: keep Wave C's 4-wave register-resident score8_reg kernel
