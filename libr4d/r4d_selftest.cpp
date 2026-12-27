@@ -12559,6 +12559,58 @@ void score_case(const Plugin& pl, int64_t M, int64_t H, int64_t ratio, int64_t N
            fmt("rc %d / %d, %lld differ", cb, cf, (long long)badc));
     }
 }
+
+/* index_score by runs (row_part): M rows of two sequences scored R at a time are the whole step's
+ * rows bit for bit, and the rows a run holds past the step score -inf. */
+void score_part_case(const Plugin& pl, int64_t M, int64_t R, int64_t ratio, int64_t NE) {
+    FIND_ROW_OR_RETURN(r, pl, "ds41_index_score_d128_bf16");
+    const int64_t D = 128, H = 32, M0 = M / 3 + 1;
+    const std::vector<int32_t> perm = perm_of(NE);
+    const Caches c = store(pl, "index keys", RAD_KVF_E4M3_UE8M0_32, NE, D, ratio, perm);
+    if (!c.ok) return;
+    std::vector<float> q = randv((size_t)(M * H * D), 1.0f), w = randv((size_t)(M * H), 1.0f);
+    std::vector<int32_t> pos((size_t)M), cu = { 0, (int32_t)M0, (int32_t)M }, bt = perm;
+    bt.insert(bt.end(), perm.rbegin(), perm.rend());        /* the second sequence's own order */
+    for (int64_t m = 0; m < M; ++m)
+        pos[(size_t)m] = (int32_t)(m < M0 ? NE * ratio - 9 + m : NE * ratio / 2 + m);
+    void* dq = up_bf16(q), *dw = up_bf16(w), *dbt = up_i32(bt), *dpos = up_i32(pos), *dcu = up_i32(cu);
+    void* sw = dalloc((size_t)(M * NE * 4)), *sp = dalloc((size_t)(R * NE * 4));
+    const std::string nm = fmt("ds41 index_score E4M3 keys: %lld rows of two sequences, %lld a run, ratio %lld",
+                               (long long)M, (long long)R, (long long)ratio);
+    if (!dq || !dw || !dbt || !dpos || !dcu || !sw || !sp) { ok(nm.c_str(), false, "alloc"); return; }
+    auto run = [&](void* kc, bool f8, void* sc, int64_t rows, int64_t part, bool chain) {
+        std::vector<RadParam> ps = { PI("M", rows), PI("heads", H), PI("dim", D), PI("ratio", ratio),
+                                     PI("width", NE), PF("wscale", 0.125), PS("dtype", "bf16") };
+        if (part >= 0) ps.push_back(PI("row_part", part));
+        if (f8) ps.push_back(PS("key_format", "e4m3_ue8m0_32"));
+        if (chain) ps.push_back(PI("chain", 1));
+        return launch(r, { T(dq, RAD_BF16, { M, H * D }), T(dw, RAD_BF16, { M, H }),
+                           f8 ? T(kc, RAD_F8E4M3, { NE, 1, ratio, c.eb / ratio })
+                              : T(kc, RAD_BF16, { NE, 1, ratio, D / ratio }),
+                           T(dbt, RAD_I32, { 2, NE }), T(dpos, RAD_I32, { M }), T(dcu, RAD_I32, { 3 }),
+                           T(sc, RAD_F32, { rows, NE }) }, ps);
+    };
+    int rc = run(c.b, false, sw, M, -1, false);
+    if (rc != RAD_OK) { ok(nm.c_str(), false, fmt("rc %d", rc)); return; }
+    const std::vector<float> whole = down_f32(sw, (size_t)(M * NE));
+    for (const bool chain : { false, true }) {
+        int64_t bad = 0, fin = 0;
+        for (int64_t p = 0; p * R < M && rc == RAD_OK; ++p) {
+            st_memset(sp, 0xff, (size_t)(R * NE * 4));
+            rc = run(c.f, true, sp, R, p, chain);
+            if (rc != RAD_OK) break;
+            const std::vector<float> got = down_f32(sp, (size_t)(R * NE));
+            for (int64_t i = 0; i < R * NE; ++i) {
+                const int64_t m = p * R + i / NE;
+                const float want = m < M ? whole[(size_t)(m * NE + i % NE)] : -INFINITY;
+                bad += std::memcmp(&want, &got[(size_t)i], 4) != 0;
+                fin += std::isfinite(want) && want != 0.0f;
+            }
+        }
+        ok((nm + (chain ? ", chained" : "") + ": the whole step's bits").c_str(), rc == RAD_OK && !bad && fin > 0,
+           fmt("rc %d, %lld differ, %lld finite nonzero", rc, (long long)bad, (long long)fin));
+    }
+}
 }  // namespace kvf8
 
 void ds41_fp8_kv_cases(const Plugin& pl, bool attn, bool score) {
@@ -12594,6 +12646,8 @@ void ds41_fp8_kv_cases(const Plugin& pl, bool attn, bool score) {
             kvf8::score_case(pl, 64, 16, ratio);
             kvf8::score_case(pl, 80, 32, ratio);
             kvf8::score_case(pl, 64, 64, ratio);
+            kvf8::score_part_case(pl, 14, 4, ratio, 2051);   /* the streamed form, a short last run */
+            kvf8::score_part_case(pl, 7, 2, ratio, 601);     /* and the scalar one */
         }
     }
 }

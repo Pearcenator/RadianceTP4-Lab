@@ -518,6 +518,7 @@ struct Model {
     rad_buf kvs = 0, stage = 0, page = 0, bpos = 0, nc = 0, pooled = 0, lat = 0, latn = 0,
             ik = 0, ikn = 0;
     rad_buf sel_part = 0;
+    int64_t sel_rows = 0;   /* index_sel's rows: a step's, and the gather's padding */
     rad_buf iq = 0, iw = 0, score = 0, keep = 0, sel = 0, cs_a = 0, cs_b = 0;
     rad_buf ctok = 0, emb = 0, embd = 0, ekv = 0, ekv_full = 0, ekv_part = 0;
     rad_buf final_hidden = 0, logit_input = 0, logits = 0;
@@ -1558,6 +1559,27 @@ static int64_t engram_ahead_rows(const Model& m, const RadBatch& batch) {
     return std::min<int64_t>(batch.n_ahead, kAheadChunks * T);
 }
 
+/* The split of a step's index scoring over the attention ranks, in one gather of at most 1024 rows a
+ * rank: `runs` runs of `R` rows each, so that rank k's rows start at k * runs * R. Zero where the
+ * step is taller than that, or so small that every rank scoring all of it costs less than the
+ * gather. The work is rows times the index positions a row reaches, on every rank alike, so a
+ * decode step over a long context is split too.
+ *
+ * Rows are independent, so a rank's rows are the unsplit step's bit for bit provided the same kernel
+ * scores them (index_runs above): a step past the decode heights keeps its runs past them. */
+static constexpr int64_t kSplitMinWork = 100000;
+static constexpr int64_t kIndexDecodeRows = 48;   /* libr4d's kWmRows */
+static void rank_split(const Model& m, int64_t rows, int64_t live, int64_t* runs, int64_t* R) {
+    *runs = *R = 0;
+    if (rows < 2 || rows > m.aw * 1024 || rows * live < kSplitMinWork) return;
+    const int64_t k = (rows + m.aw * m.irows - 1) / (m.aw * m.irows);
+    int64_t h = (rows + m.aw * k - 1) / (m.aw * k);
+    if (rows > kIndexDecodeRows) h = std::max(h, std::min(m.irows, kIndexDecodeRows + 1));
+    if (m.aw * k > m.iparts || k * h > 1024 || k * h * m.g.world > m.sel_rows) return;
+    *runs = k;
+    *R = h;
+}
+
 /* Whether the Engram projection is row-sharded over several ranks (Model::e_cols); a test clears it
  * for the replicated projection. */
 static bool engram_split = true;
@@ -1685,7 +1707,8 @@ static int buffers(RadBuilder* b, Model& m) {
         if (!m.sel_part) return RAD_E_INVAL;
         extra = (g.world - m.aw) * part;
     }
-    m.sel = decl_b(b, nm.f("index_sel"), RAD_I32, { T + extra, c.itopk });
+    m.sel_rows = T + extra;
+    m.sel = decl_b(b, nm.f("index_sel"), RAD_I32, { m.sel_rows, c.itopk });
     /* Attention-zero ranks never read either table, including in DSpark. */
     if (!m.zero) {
         m.cs_a = decl_b(b, nm.f("rope_window"), RAD_F32, { g.max_ctx, c.rope }, RAD_BUF_PERSIST);
@@ -2173,9 +2196,9 @@ static int layer(RadBuilder* b, Model& m, Layer& L, int l) {
                                            m.h0, m.pre_f, m.xcol, m.xn);
     }
     if (!L.cn_a && !L.pcn_a) L.col_a = op(b, "mhc_collapse", hcp, {}, { m.h0, m.pre_f }, { m.xcol });
-    /* Keep the candidate-producing layer replicated. Its mask is needed
-     * in full on each attention rank by later layers. */
-    const bool distribute = m.sel_part && L.idx && l != c.cand;
+    /* The candidate-producing layer joins the split only where every later layer splits the
+     * same rows: a rank then reads just the mask rows it wrote (rank_split). */
+    const bool distribute = m.sel_part && L.idx;
     const auto join_index = [&]() {
         /* The gather copies opaque 32-bit words using the f32 transport. */
         L.i_join = op(b, "all_gather",
@@ -4842,27 +4865,35 @@ static void step(RadCtx* x, const RadBatch* batch) {
                 RAD_ISSUE_N(x, L.col_a, N, rw(part, m.h0), rw(part, m.pre_f), rw(part, m.xcol));
         };
         const bool ced_stop = plan.path == CedPath::Skip && l == ccut;
-        /* Split whole existing score runs only. Every rank makes the same
+        /* A step of one gather, at any height and phase: rank k scores and selects runs
+         * [k rk, (k + 1) rk) of rR rows, the last ones short or empty (rank_split). */
+        int64_t rk = 0, rR = 0;
+        if (L.i_join && r > 0 && !batch->n_bidi && !batch->n_mm_rows && !batch->lora_slot &&
+            !batch->control_vector && !batch->vl_mask)
+            rank_split(m, N, std::min<int64_t>(g.max_ctx / r + 1, ((int64_t)batch->max_ctx_len +
+                       batch->max_q_len) / r + 1), &rk, &rR);
+        /* A taller step: split whole existing score runs only. Every rank makes the same
          * decision, including ranks with no attention. Keep the original
-         * run height, row_part, and absolute position and candidate offsets. */
+         * run height, row_part and absolute position and candidate offsets. */
         const int64_t runs = L.idx ? (N + m.irows - 1) / m.irows : 1;
         const int64_t passes = (N + m.aw * 1024 - 1) / (m.aw * 1024);
-        const bool split = L.i_join && batch->phase == RAD_PHASE_PREFILL && S == 1 && !i_short &&
+        const bool split = !rk && L.i_join && l != c.cand && N > m.aw * 1024 &&
+                           batch->phase == RAD_PHASE_PREFILL && S == 1 && !i_short &&
                            N >= 2048 && N <= 8192 && N % runs == 0 &&
                            runs % (passes * m.aw) == 0 && !batch->n_bidi && !batch->n_mm_rows &&
                            !batch->lora_slot && !batch->control_vector && !batch->vl_mask;
-        const int64_t split_rows = split ? N / (passes * m.aw) : 0;
+        const int64_t split_part = split ? N / (passes * m.aw) : rk * rR;
         const auto gather = [&](int64_t start) {
-            RAD_ISSUE_N(x, L.i_join, split_rows * c.itopk, brows(m.sel_part, split_rows),
-                        brow_slice(m.sel, row0 + start, split_rows * g.world, c.itopk));
+            RAD_ISSUE_N(x, L.i_join, split_part * c.itopk, brows(m.sel_part, split_part),
+                        brow_slice(m.sel, row0 + start, split_part * g.world, c.itopk));
         };
         col_a();
         if (!late && !ced_stop) mix_a();
         if (m.zero) {
             if (ced_stop) break;
-            if (split) {
-                RAD_ISSUE_N(x, L.i_pad, split_rows, brows(m.sel_part, split_rows));
-                for (int64_t i = 0; i < passes; ++i) gather(i * split_rows * m.aw);
+            if (split_part) {
+                RAD_ISSUE_N(x, L.i_pad, split_part, brows(m.sel_part, split_part));
+                for (int64_t i = 0; i < (rk ? 1 : passes); ++i) gather(i * split_part * m.aw);
             }
             RAD_ISSUE_N(x, L.attn_fill, N, rw(part, m.attn_out));
         } else {
@@ -5079,7 +5110,7 @@ static void step(RadCtx* x, const RadBatch* batch) {
                 /* Run by run (index_runs()): score R rows into the plane, then select from them
                  * before the next run overwrites it. Rows are independent, so each row's score,
                  * candidates and selection are the whole step's. */
-                const int64_t R = (N + runs - 1) / runs;
+                const int64_t R = rk ? rR : (N + runs - 1) / runs;
                 const auto score = [&](int64_t p, rad_buf out, int64_t base) {
                     const int64_t r0 = p * R, rows = std::min(R, N - r0);
                     const int64_t abs_r0 = row0 + r0;
@@ -5096,14 +5127,20 @@ static void step(RadCtx* x, const RadBatch* batch) {
                                 uses ? bcol_at(m.keep, abs_r0, m.kwords, 0, kw, rows) : RAD_NONE, prow,
                                 brow_slice(out, out == m.sel_part ? (r0 - base) : abs_r0, rows, c.itopk));
                 };
+                if (rk) {
+                    const int64_t p0 = g.rank * rk;
+                    for (int64_t p = p0; p < p0 + rk && p * R < N; ++p) score(p, m.sel_part, p0 * R);
+                    gather(0);
+                    return;
+                }
                 if (!split) {
                     for (int64_t p = 0; p * R < N; ++p) score(p, m.sel, 0);
                     return;
                 }
                 if (trace) split_idx_runs += runs;
                 for (int64_t i = 0; i < passes; ++i) {
-                    const int64_t start = i * split_rows * m.aw, base = start + g.rank * split_rows;
-                    for (int64_t p = base / R; p < (base + split_rows) / R; ++p)
+                    const int64_t start = i * split_part * m.aw, base = start + g.rank * split_part;
+                    for (int64_t p = base / R; p < (base + split_part) / R; ++p)
                         score(p, m.sel_part, base);
                     gather(start);
                 }

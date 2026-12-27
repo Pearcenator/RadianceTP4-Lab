@@ -292,7 +292,8 @@ __device__ __forceinline__ const uint16_t* ds_iptr(const DsScoreArgs& a, long bl
     return KF8 ? (const uint16_t*)((const unsigned char*)a.kc + off) : a.kc + off;
 }
 
-/* Single-sequence FP8 verification with one compressed entry per block. Keep
+/* FP8 verification with one compressed entry per block, of a whole step or a run of its rows
+ * (row_part; a row from Mv on scores -inf). Keep
  * eight dots in flight and stream the key eight values at a time instead of
  * holding 128 floats per lane. Four waves share 32 entries. Preserve the
  * scalar kernel's FMA order, bf16 rounding points and head reduction order. */
@@ -303,8 +304,8 @@ __global__ __launch_bounds__(256) void ds41_index_score_decode(DsScoreArgs a) {
     const int wave = __builtin_amdgcn_readfirstlane((int)(threadIdx.x >> 5));
     const int e = wave / 4 * 32 + (threadIdx.x & 31), h0 = (wave % 4) * N;
     const long j = (long)blockIdx.x * EPB + e, m = blockIdx.y;
-    const long reach = ((long)a.pos[m * a.ps] + 1) / a.ratio;
-    const int seq = a.S == 1 ? 0 : ds_seq_of_row(a.cu, a.cs, a.S, m);
+    const long reach = m < a.Mv ? ((long)a.pos[m * a.ps] + 1) / a.ratio : 0;
+    const int seq = a.S == 1 || m >= a.Mv ? 0 : ds_seq_of_row(a.cu, a.cs, a.S, a.row0 + m);
     const long blk = j < a.C && j < reach && j < a.nbt ? a.bt[(long)seq * a.btr + j] : -1;
     const bool valid = blk >= 0 && blk < a.nblk;
     float* part = (float*)r4d_ds41_sparse_dyn;
@@ -2373,7 +2374,7 @@ int index_score_body(const RadArgs* a, RadStream stream) {
     s.cbs = (int)kc.shape[2];
     s.slot = (int)(kslots / ratio);
     s.wscale = wscale;
-    if (ds_kvf_index(kf) && s.S >= 1 && s.M == s.Mv && !s.row0 && s.M <= kWmRows && H == 32 &&
+    if (ds_kvf_index(kf) && s.S >= 1 && s.M <= kWmRows && H == 32 &&
         s.C >= 2048 && s.C <= 65535 * 64 && s.cbs == ratio && ratio <= 2 &&
         s.btc == 1 && s.wc == 1 && s.scs == 1 && s.qr % 8 == 0 && aligned(s.q, 16)) {
         const dim3 grid((unsigned)((s.C + 63) / 64), (unsigned)s.M);
