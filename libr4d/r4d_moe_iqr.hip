@@ -1126,12 +1126,16 @@ int launch_form(const Launch& g, RadStream stream) {
     return rc;
 }
 
-static inline long long moe_iqr_dec_map_min(long long n_expert, long long top_k) {
+static inline long long moe_iqr_dec_map_min(long long n_expert, long long top_k, long long nkb = 0,
+                                            long long N = 0) {
     /* 32 (was 64): c=1 routed rows land at T=40..60, so the precomputed run map now
      * covers them instead of falling back to per-block find_run. Bit-identical -- the
      * same map and kernel, only the gate moved. Both call sites (dispatch and the
      * scratch mirror) go through here, so they stay in sync; the env override is
-     * unchanged. */
+     * unchanged. Wide-K (nkb >= 16, e.g. the u3 down projection K=2048 -> N=7168) drops
+     * the gate to 12: the run map's dcap / gx are computed from T (no >= 32 sizing
+     * assumption anywhere), and the dispatch already requires (N / 16) % 4 == 0. */
+    if (nkb >= 16 && N > 0 && (N / 16) % 4 == 0) return 12;
     if (n_expert >= 512 && top_k >= 8) return 32;
     static const long long env_min = []() -> long long {
         const char* s = std::getenv("RADIANCE_DS41_DEC_MAP_MIN");
@@ -1285,7 +1289,7 @@ int moe_iqr_launch(const RadArgs* a, RadStream stream, int ncls) {
     }
     /* Compact 16-row run map inside the decode band: precomputing the live run list once cuts
      * per-block find_run overhead on batched decode and 512-expert top_k>=8 verify steps. */
-    const long long dec_map_min = moe_iqr_dec_map_min(n_expert, top_k);
+    const long long dec_map_min = moe_iqr_dec_map_min(n_expert, top_k, (long long)g.nkb, N);
     if (band) {
         g.dot_wide = r4d_geti_or(a, "dot_wide", 0) != 0;
         const long long dcap = r4d_moe_blockmap_cap(T, n_expert, kRows);
@@ -1388,7 +1392,10 @@ int64_t moe_iqr_scratch(const RadArgs* a) {
     if (n_expert <= 0 || n_expert > (long long)kMaxExpert || top_k <= 0 || M <= 0) return 0;
     const long long T = M * top_k;
     if (r4d_moe_in_decode_band(T, n_expert)) {
-        const long long dec_map_min = moe_iqr_dec_map_min(n_expert, top_k);
+        /* No N / K here: reserve for the wide-K floor (12) as well as the general one --
+         * a superset of what the dispatch can use, so the scratch check never falls
+         * short when the wide-K gate applies. */
+        const long long dec_map_min = 12;
         if (T >= dec_map_min) return r4d_moe_blockmap_bytes(r4d_moe_blockmap_cap(T, n_expert, kRows));
         return 0;
     }
