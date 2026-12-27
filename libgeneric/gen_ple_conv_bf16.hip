@@ -40,7 +40,14 @@ enum {
     kPcBT      = 32,   /* tokens a thread walks; the tile's working set is (BT + hist) * 512 B */
     kPcMaxW    = 8,    /* taps held in registers, so the weight loop unrolls to a static bound */
     kPcMaxHist = 16,   /* (width-1)*dilation, the write-back's register window; see cPleConv */
+    kPcBTLong  = 128,  /* tall token tile height for long prompts (T >= kPcLongT) */
+    kPcLongT   = 1024, /* prompt row threshold for tall tiles + 4-row-ahead load batching */
+    kPcAhead   = 4,    /* rows prefetched per memory trip on long prompts (ktquant f7d046365e) */
 };
+/* Non-temporal hint threshold for x: only bypass L3 when x exceeds ~38 MiB (ktquant f7d046365e).
+ * Below 38 MiB x still lies hot in the 64 MiB MALL from gdp_in, where NT loads cost 3-14%; above
+ * 38 MiB NT loads keep y in L3 and gain 9-21%. */
+constexpr long long kPcOnceBytes = 38LL << 20;
 
 /* The write-back lives in tile 0, which is sound only while the deepest tap is inside the first
  * tile. At hist >= BT a second block would read history and the write-back would overwrite bytes
@@ -376,7 +383,7 @@ void sconv_res_w4_vec8_kernel(
  * PREFILL = true: 32 lanes cover 256 contiguous channels (exact division of 8448/4096/3072) and
  * the block's two 32-thread halves walk adjacent token tiles sharing weights in L0$, optionally
  * walking tiles in reverse so hot producer tail rows hit L3 first. */
-template <bool PREFILL, bool NT>
+template <bool PREFILL, bool NT, int32_t AHEAD = 1>
 __device__ __forceinline__ void ple_conv_w4_silu_vec8_body(
     const uint16_t* __restrict__ x, const uint16_t* __restrict__ w,
     uint16_t* __restrict__ cs, const int32_t* __restrict__ cu,
@@ -444,44 +451,85 @@ __device__ __forceinline__ void ple_conv_w4_silu_vec8_body(
                           h[4] | (h[5] << 16), h[6] | (h[7] << 16) };
     };
 
-    gen_u32x4 s0, s1, s2, s3;
+    gen_u32x4 s0, s1, s2;
     if (t0 >= 3) {
         s0 = pc_ld_u4<NT>(xc + (size_t)(t0 - 3) * xld);
         s1 = pc_ld_u4<NT>(xc + (size_t)(t0 - 2) * xld);
         s2 = pc_ld_u4<NT>(xc + (size_t)(t0 - 1) * xld);
-        s3 = pc_ld_u4<NT>(xc + (size_t)t0 * xld);
     } else {
         s0 = ld_hist(t0 - 3);
         s1 = ld_hist(t0 - 2);
         s2 = ld_hist(t0 - 1);
-        s3 = pc_ld_u4<NT>(xc + (size_t)t0 * xld);
     }
 
     const uint16_t* __restrict__ xp = xc + (size_t)t0 * xld;
     uint16_t* __restrict__ yp = yc + (size_t)t0 * yld;
-    for (int32_t t = t0; t < t1; ++t) {
-        float acc[8];
+    if constexpr (AHEAD > 1) {
+        auto emit_row = [&](gen_u32x4 s3) {
+            float acc[8];
 #pragma unroll
-        for (int p = 0; p < 4; ++p) {
-            const uint32_t w0 = wv[p][0], w1 = wv[p][1], w2 = wv[p][2], w3 = wv[p][3];
-            acc[2 * p]     = bf16w_lo(s0[p]) * bf16w_lo(w0) + bf16w_lo(s1[p]) * bf16w_hi(w0) +
-                             bf16w_lo(s2[p]) * bf16w_lo(w1) + bf16w_lo(s3[p]) * bf16w_hi(w1);
-            acc[2 * p + 1] = bf16w_hi(s0[p]) * bf16w_lo(w2) + bf16w_hi(s1[p]) * bf16w_hi(w2) +
-                             bf16w_hi(s2[p]) * bf16w_lo(w3) + bf16w_hi(s3[p]) * bf16w_hi(w3);
+            for (int p = 0; p < 4; ++p) {
+                const uint32_t w0 = wv[p][0], w1 = wv[p][1], w2 = wv[p][2], w3 = wv[p][3];
+                acc[2 * p]     = bf16w_lo(s0[p]) * bf16w_lo(w0) + bf16w_lo(s1[p]) * bf16w_hi(w0) +
+                                 bf16w_lo(s2[p]) * bf16w_lo(w1) + bf16w_lo(s3[p]) * bf16w_hi(w1);
+                acc[2 * p + 1] = bf16w_hi(s0[p]) * bf16w_lo(w2) + bf16w_hi(s1[p]) * bf16w_hi(w2) +
+                                 bf16w_hi(s2[p]) * bf16w_lo(w3) + bf16w_hi(s3[p]) * bf16w_hi(w3);
+            }
+            s0 = s1;
+            s1 = s2;
+            s2 = s3;
+            gen_u32x4 out;
+#pragma unroll
+            for (int p = 0; p < 4; ++p)
+                out[p] = bf16x2_rne_nan(pc_silu(acc[2 * p]), pc_silu(acc[2 * p + 1]));
+            pc_st_u4(yp, out);
+            yp += yld;
+        };
+        int32_t t = t0;
+        for (; t + AHEAD <= t1; t += AHEAD) {
+#if defined(__AMDGCN__)
+            asm("" : "+v"(xp), "+v"(yp));
+#endif
+            gen_u32x4 xv[AHEAD];
+#pragma unroll
+            for (int i = 0; i < AHEAD; ++i) {
+                xv[i] = pc_ld_u4<NT>(xp);
+                xp += xld;
+            }
+#pragma unroll
+            for (int i = 0; i < AHEAD; ++i) emit_row(xv[i]);
         }
-        s0 = s1;
-        s1 = s2;
-        s2 = s3;
-        const uint16_t* __restrict__ xnext = (t + 1 < t1) ? (xp + xld) : xp;
-        s3 = pc_ld_u4<NT>(xnext);
-        xp = xnext;
-
-        gen_u32x4 out;
+        for (; t < t1; ++t) {
+            const gen_u32x4 s3 = pc_ld_u4<NT>(xp);
+            xp += xld;
+            emit_row(s3);
+        }
+    } else {
+        gen_u32x4 s3 = pc_ld_u4<NT>(xp);
+        for (int32_t t = t0; t < t1; ++t) {
+            float acc[8];
 #pragma unroll
-        for (int p = 0; p < 4; ++p)
-            out[p] = bf16x2_rne_nan(pc_silu(acc[2 * p]), pc_silu(acc[2 * p + 1]));
-        pc_st_u4(yp, out);
-        yp += yld;
+            for (int p = 0; p < 4; ++p) {
+                const uint32_t w0 = wv[p][0], w1 = wv[p][1], w2 = wv[p][2], w3 = wv[p][3];
+                acc[2 * p]     = bf16w_lo(s0[p]) * bf16w_lo(w0) + bf16w_lo(s1[p]) * bf16w_hi(w0) +
+                                 bf16w_lo(s2[p]) * bf16w_lo(w1) + bf16w_lo(s3[p]) * bf16w_hi(w1);
+                acc[2 * p + 1] = bf16w_hi(s0[p]) * bf16w_lo(w2) + bf16w_hi(s1[p]) * bf16w_hi(w2) +
+                                 bf16w_hi(s2[p]) * bf16w_lo(w3) + bf16w_hi(s3[p]) * bf16w_hi(w3);
+            }
+            s0 = s1;
+            s1 = s2;
+            s2 = s3;
+            const uint16_t* __restrict__ xnext = (t + 1 < t1) ? (xp + xld) : xp;
+            s3 = pc_ld_u4<NT>(xnext);
+            xp = xnext;
+
+            gen_u32x4 out;
+#pragma unroll
+            for (int p = 0; p < 4; ++p)
+                out[p] = bf16x2_rne_nan(pc_silu(acc[2 * p]), pc_silu(acc[2 * p + 1]));
+            pc_st_u4(yp, out);
+            yp += yld;
+        }
     }
 
     if (!dst || ty != 0u) return;
@@ -521,7 +569,7 @@ __device__ __forceinline__ void ple_conv_w4_silu_vec8_body(
     }
 }
 
-template <bool PREFILL, bool NT, class CH>
+template <bool PREFILL, bool NT, int32_t AHEAD, class CH>
 __global__ __launch_bounds__(kPcW4Thr)
 void ple_conv_w4_silu_vec8_kernel(
     const uint16_t* __restrict__ x, const uint16_t* __restrict__ w,
@@ -532,9 +580,9 @@ void ple_conv_w4_silu_vec8_kernel(
     long long cs_slot, long long cs_ch, long long cs_tok, long long state_len,
     uint32_t bt, uint32_t rev) {
     if (CH::on) gen_chain_wait();
-    ple_conv_w4_silu_vec8_body<PREFILL, NT>(x, w, cs, cu, sidx, hini, nacc, y, n,
-                                            xld, yld, wld, cs_slot, cs_ch, cs_tok, state_len,
-                                            bt, rev);
+    ple_conv_w4_silu_vec8_body<PREFILL, NT, AHEAD>(x, w, cs, cu, sidx, hini, nacc, y, n,
+                                                   xld, yld, wld, cs_slot, cs_ch, cs_tok, state_len,
+                                                   bt, rev);
     if (CH::on) gen_chain_done();
 }
 
@@ -671,8 +719,8 @@ int conv_launch(const RadArgs* a, RadStream s, bool silu, const RadTensor* x, co
                                   rad_ptr_aligned(x->data, 16) && (xld % 8) == 0 &&
                                   rad_ptr_aligned(y->data, 16) && (yld % 8) == 0;
     if (ple_w4_silu_vec8) {
-#define GEN_PC_V8(PF_, NT_, CH_, GX_, GY_, BT_, REV_)                                           \
-        hipLaunchKernelGGL((ple_conv_w4_silu_vec8_kernel<PF_, NT_, CH_>),                       \
+#define GEN_PC_V8(PF_, NT_, AH_, CH_, GX_, GY_, BT_, REV_)                                      \
+        hipLaunchKernelGGL((ple_conv_w4_silu_vec8_kernel<PF_, NT_, AH_, CH_>),                  \
                            dim3((GX_), (GY_), (uint32_t)N), dim3(kPcW4Thr), 0, (hipStream_t)s,  \
                            (const uint16_t*)gen_addr(x), (const uint16_t*)gen_addr(w),          \
                            have_cs ? (uint16_t*)gen_addr(cs) : nullptr,                         \
@@ -686,11 +734,14 @@ int conv_launch(const RadArgs* a, RadStream s, bool silu, const RadTensor* x, co
         if (T <= kPcBT) {
             const uint32_t wcb = (uint32_t)(((n / 8) + kPcW4Thr - 1) / kPcW4Thr);
             const uint32_t gx = chain ? wcb : gen_cliff_rows(wcb, (uint32_t)N, 2u);
-            if (chain) GEN_PC_V8(false, false, r4dchain, gx, 1u, (uint32_t)kPcBT, 0u);
-            else       GEN_PC_V8(false, false, GenUnchained, gx, 1u, (uint32_t)kPcBT, 0u);
+            if (chain) GEN_PC_V8(false, false, 1, r4dchain, gx, 1u, (uint32_t)kPcBT, 0u);
+            else       GEN_PC_V8(false, false, 1, GenUnchained, gx, 1u, (uint32_t)kPcBT, 0u);
         } else {
             const uint32_t n_cw = (uint32_t)((n + 255) / 256);
-            uint32_t bt = T > 512 ? 64u : (uint32_t)kPcBT;
+            const bool tall = T >= kPcLongT;
+            const bool use_nt = tall && ((long long)T * (long long)n * 2LL > kPcOnceBytes);
+            uint32_t bt = tall ? (uint32_t)kPcBTLong : (T > 512 ? 64u : (uint32_t)kPcBT);
+            const uint32_t bt_max = tall ? 160u : 80u;
             uint32_t tb_blk = (uint32_t)((((T + bt - 1) / bt) + 1) / 2);
             if (T > 512) {
                 const uint64_t waves_per_y = (uint64_t)n_cw * 2u * (uint64_t)N;
@@ -707,7 +758,7 @@ int conv_launch(const RadArgs* a, RadStream s, bool silu, const RadTensor* x, co
                         if (tb_cand >= 1u) {
                             const uint32_t nt_cand = tb_cand * 2u;
                             const uint32_t bt_cand = (uint32_t)((T + nt_cand - 1) / nt_cand);
-                            if (bt_cand >= (uint32_t)kPcBT && bt_cand <= 80u) {
+                            if (bt_cand >= (uint32_t)kPcBT && bt_cand <= bt_max) {
                                 bt = bt_cand;
                                 tb_blk = tb_cand;
                             }
@@ -717,9 +768,10 @@ int conv_launch(const RadArgs* a, RadStream s, bool silu, const RadTensor* x, co
             }
             const uint32_t gy = chain ? tb_blk : gen_cliff_rows(tb_blk, n_cw * (uint32_t)N, 2u);
             const uint32_t rev = T >= 256 ? 1u : 0u;
-            if (chain)       GEN_PC_V8(true, false, r4dchain, n_cw, gy, bt, rev);
-            else if (T > 64) GEN_PC_V8(true, true, GenUnchained, n_cw, gy, bt, rev);
-            else             GEN_PC_V8(true, false, GenUnchained, n_cw, gy, bt, rev);
+            if (chain)       GEN_PC_V8(true, false, 1, r4dchain, n_cw, gy, bt, rev);
+            else if (use_nt) GEN_PC_V8(true, true, kPcAhead, GenUnchained, n_cw, gy, bt, rev);
+            else if (tall)   GEN_PC_V8(true, false, kPcAhead, GenUnchained, n_cw, gy, bt, rev);
+            else             GEN_PC_V8(true, false, 1, GenUnchained, n_cw, gy, bt, rev);
         }
 #undef GEN_PC_V8
         return hipGetLastError() == hipSuccess ? RAD_OK : GEN_NO(RAD_E_DEVICE);

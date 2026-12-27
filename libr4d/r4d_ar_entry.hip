@@ -729,18 +729,20 @@ extern "C" int r4d_rad_ar_wres_write_read_had_quant_i8g(const RadArgs* a, RadStr
     if (cfgv.nblocks > 0) {
         nblocks = cfgv.nblocks < (int)M ? cfgv.nblocks : (int)M;
     } else if (coded) {
-        /* For n <= 4096 the direct-in-register coded path runs 1 block/WGP across all 32 WGPs
+        /* For n <= 8192 the direct-in-register coded path runs 1 block/WGP across all 32 WGPs
          * (nb = 32, unlocking S = 16 stages within nbw = 512 with zero WGP imbalance). Wider rows
          * keep the 48-block LDS-batched cap. */
-        const int coded_cap = (n <= 4096) ? 32 : R4D_AR_CODED_NB_CAP;
+        const int coded_cap = (n <= 8192) ? 32 : R4D_AR_CODED_NB_CAP;
         const int nbc = nb_for(words16, coded_cap);
         nblocks = nbc < (int)M ? nbc : (int)M;
     } else if (!in->host && M <= 64) {
-        /* Cap chained wide-row decode grids at 16 blocks for M <= 32 so nb * (n / 256) stays
-         * inside the AQL unbarred occupancy budget (<= 192 waves vs 384-wave chain_room on 64 CUs)
-         * while keeping <= 2 rows/block with S preloaded in registers. For M > 32, spread across
-         * 32 blocks so wpt_d stays <= 2 with S preloaded across all 32 WGPs. */
-        const int nb_dec_cap = (chain && M <= 32 && n > 2048 && n <= 4096 && (n % 256) == 0) ? 16 : 32;
+        /* Cap chained wide-row decode grids so nb * (n / 256) stays inside the AQL unbarred
+         * occupancy budget (<= 384-wave chain_room on 64 CUs) while keeping <= 2 rows/block with
+         * S preloaded in registers. */
+        const int nb_dec_cap =
+            (chain && M <= 32 && n > 6144 && n <= 8192 && (n % 256) == 0) ? 12
+          : (chain && M <= 32 && n > 2048 && n <= 6144 && (n % 256) == 0) ? 16
+                                                                          : 32;
         nblocks = (M <= nb_dec_cap) ? (int)M : nb_dec_cap;
     } else {
         const int nbp = nb_for(words16, in->nb_cap);
@@ -941,11 +943,14 @@ extern "C" int r4d_rad_ar_wres_write_read_had_quant_i8g_4rank(const RadArgs* a, 
     long rows_w = wcap / n;
     if (rows_w >= 2 && ((rows_w * n) % 1024) != 0) rows_w &= ~1L;
     if (rows_w < 1) return RAD_E_SHAPE;
+    /* 32 WGs for the exact coded two-shot all-reduce beside prompt experts (ktquant fc81ef0f41):
+     * with 8 blocks the collective outlived the routed experts it overlaps on lane 0.
+     * RADIANCE_AR4_NB_CAP_OV still overrides it in 1..32. */
     static const int kNbCapOv = [] {
         const char* e = std::getenv("RADIANCE_AR4_NB_CAP_OV");
-        if (!e || !*e) return 8;
+        if (!e || !*e) return 32;
         const int v = std::atoi(e);
-        return (v >= 1 && v <= 32) ? v : 8;
+        return (v >= 1 && v <= 32) ? v : 32;
     }();
     const int nb_cap_ov = (overlap && M > 64) ? kNbCapOv : 0;
     for (long r0 = 0; r0 < M; r0 += rows_w) {

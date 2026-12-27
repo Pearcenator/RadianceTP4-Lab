@@ -152,8 +152,31 @@ __device__ __forceinline__ unsigned int* r4d_archk_word(unsigned int* flags, uns
   return flags + nbw + slot * nbw + b;
 }
 __device__ __forceinline__ unsigned int r4d_archk_wave_sum(unsigned int h) {
+#if defined(__gfx1201__)
+  h += (unsigned int)__builtin_amdgcn_permlanex16((int)h, (int)h, 0x76543210u, 0xFEDCBA98u, false,
+                                                  false);
+  h += (unsigned int)__builtin_amdgcn_update_dpp(0, (int)h, 0x168, 0xf, 0xf, true);
+  h += (unsigned int)__builtin_amdgcn_update_dpp(0, (int)h, 0x164, 0xf, 0xf, true);
+  h += (unsigned int)__builtin_amdgcn_update_dpp(0, (int)h, 0x162, 0xf, 0xf, true);
+  h += (unsigned int)__builtin_amdgcn_update_dpp(0, (int)h, 0x161, 0xf, 0xf, true);
+  return h;
+#else
   for (int o = 16; o > 0; o >>= 1) h += __shfl_xor(h, o, 32);
   return h;
+#endif
+}
+
+__device__ __forceinline__ void r4d_archk_lds_barrier() {
+#if defined(__gfx1201__)
+  __builtin_amdgcn_fence(__ATOMIC_RELEASE, "workgroup", "local");
+#if defined(__GFX12__)
+  asm volatile("s_wait_dscnt 0" ::: "memory");
+#endif
+  __builtin_amdgcn_s_barrier();
+  __builtin_amdgcn_fence(__ATOMIC_ACQUIRE, "workgroup", "local");
+#else
+  __syncthreads();
+#endif
 }
 
 // Writer: every thread of the block calls this after its pushes, before the handshake's barrier.
@@ -166,7 +189,8 @@ __device__ __forceinline__ void r4d_archk_put(unsigned int h, unsigned int* peer
   const unsigned int tid = threadIdx.x, nt = blockDim.x;
   h = r4d_archk_wave_sum(h);
   if ((tid & 31u) == 0u) s_ckp[tid >> 5] = h;
-  __syncthreads();
+  if (release) __syncthreads();
+  else r4d_archk_lds_barrier();
   if (tid == 0) {
     unsigned int t = 0u;
     for (unsigned int w = 0; w < (nt + 31u) / 32u; ++w) t += s_ckp[w];
@@ -202,7 +226,7 @@ __device__ __forceinline__ void r4d_archk_wait(unsigned int* my_flags, unsigned 
     rehash(h);
     h = r4d_archk_wave_sum(h);
     if ((tid & 31u) == 0u) s_ckw[tid >> 5] = h;
-    __syncthreads();
+    r4d_archk_lds_barrier();
     if (tid == 0) {
       unsigned int t = 0u;
       for (unsigned int w = 0; w < (nt + 31u) / 32u; ++w) t += s_ckw[w];
@@ -210,9 +234,9 @@ __device__ __forceinline__ void r4d_archk_wait(unsigned int* my_flags, unsigned 
       if (!ok && wall_clock64() - t0 > R4D_ARCHK_DEADLINE) __builtin_trap();
       s_ckok = ok ? 1u : 0u;
     }
-    __syncthreads();
+    r4d_archk_lds_barrier();
     if (s_ckok) return;
-    __syncthreads();   // s_ckw and s_ckok are rewritten by the next try
+    r4d_archk_lds_barrier();   // s_ckw and s_ckok are rewritten by the next try
     /* Drop the vector caches, so the next try reads the bytes from where the push lands. */
     __builtin_amdgcn_fence(__ATOMIC_ACQUIRE, "");
     __builtin_amdgcn_s_sleep(2);
