@@ -1150,6 +1150,7 @@ static inline long long moe_iqr_dec_map_min(long long n_expert, long long top_k,
         return (v >= 16 && v <= 240) ? v : 32;
     }();
     if (env_min >= 0) return env_min;   /* explicit override wins over the wide-K floor */
+    if (nkb >= 16 && N == 7168) return 8;  /* u3 down (K=2048->N=7168) only */
     if (nkb >= 16 && N > 0 && (N / 16) % 4 == 0) return 12;
     if (n_expert >= 512 && top_k >= 8) return 32;
     return 32;
@@ -1357,7 +1358,8 @@ int moe_iqr_launch(const RadArgs* a, RadStream stream, int ncls) {
                        (1ull << 32) &&
                    (unsigned long long)Ms * (unsigned long long)as_ld < (1ull << 32) &&
                    a->scratch_bytes >= r4d_moe_blockmap_bytes(capp);
-        const uint32_t auto_pt = ((!low || u1_pack10) && K >= 1024 && T >= n_expert * 64) ? 10u : kPackTiles;
+        const uint32_t auto_pt = ((!low || u1_pack10) && K >= 1024 && T >= n_expert * 64)
+            ? (fm.bits >= 3 ? 8u : 10u) : kPackTiles;  /* u3 (bits>=3) prefill: 8 tiles; u2 keeps 10 */
         g.pack_tiles = (pin == kPackTiles) ? kPackTiles : auto_pt;
         /* Chain the run-map pair (blockmap + moe_iqr_kernel) for decode/verify steps on small
          * mixed-rate cohorts (e.g. 24-32 U3/U4 experts), matching r4d_moe.hip's T <= 1024 gate. */
@@ -1401,10 +1403,10 @@ int64_t moe_iqr_scratch(const RadArgs* a) {
     if (n_expert <= 0 || n_expert > (long long)kMaxExpert || top_k <= 0 || M <= 0) return 0;
     const long long T = M * top_k;
     if (r4d_moe_in_decode_band(T, n_expert)) {
-        /* No N / K here: reserve for the wide-K floor (12) as well as the general one --
-         * a superset of what the dispatch can use, so the scratch check never falls
-         * short when the wide-K gate applies. */
-        const long long dec_map_min = 12;
+        /* No N / K here: reserve for the u3-down floor (8) as well as the wide-K
+         * (12) and general (32) floors -- a superset of what the dispatch can use
+         * (env override is >= 16), so the scratch check never falls short. */
+        const long long dec_map_min = 8;
         if (T >= dec_map_min) return r4d_moe_blockmap_bytes(r4d_moe_blockmap_cap(T, n_expert, kRows));
         return 0;
     }
