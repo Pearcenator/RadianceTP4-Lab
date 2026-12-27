@@ -823,6 +823,17 @@ template <> struct Gg<GG_IQ4_NL> {
 #pragma unroll
         for (int i = 0; i < 4; ++i) r[1 + i] = gg_d32a2(b + 2 + 4 * i);
     }
+    /* The same five words as two 8-byte loads: b+2 holds qs[0..7] (r[1], r[2]) and
+     * b+10 holds qs[8..15] (r[3], r[4]), in load's order. */
+    __device__ static __forceinline__ void load_w(const uint8_t* b, int, uint32_t* r) {
+        r[0] = gg_u16(b);
+        const gg_u32x2 v0 = *(gg_gu64a2)(const void*)(b + 2);
+        r[1] = v0.x;
+        r[2] = v0.y;
+        const gg_u32x2 v1 = *(gg_gu64a2)(const void*)(b + 10);
+        r[3] = v1.x;
+        r[4] = v1.y;
+    }
     __device__ static __forceinline__ int goff(int, int g) { return 8 * g; }
     template <int G>
     __device__ static __forceinline__ void dec(const uint32_t* r, int, const void* tab, float* w) {
@@ -1473,6 +1484,44 @@ __device__ __forceinline__ void md_unit_iq3xxs(const uint32_t (&raw)[RPW][4], in
     });
 }
 
+/* IQ4_NL: decode a unit's whole block once into w[32], then accumulate group by group in
+ * dec's order. Element e (group G = e >> 3, t = e & 7) reads word 1 + 2 * (G & 1) + (t >> 2),
+ * byte lane t & 3: G = 0, 1 take low nibbles of qs[0..15] (elements 0..15) and G = 2, 3 take
+ * high nibbles of the same words (elements 16..31) -- exactly Gg<GG_IQ4_NL>::dec, whose
+ * goff is 8 * G over the unit's 32 values. d * kv[nib] per element, in gg_h2f's rounding, so
+ * the products are dec's bit for bit; the sums keep lane = unit mod 32, ascending group, and
+ * md_acc's value order. The kv table is the 16 floats gg_load_table stages in LDS. */
+template <int RPW, int XMX>
+__device__ __forceinline__ void md_unit_iq4nl(const uint32_t (&raw)[RPW][5], int U, const float* xs,
+                                              int K, int mc, const float* kv,
+                                              const bool (&ok)[RPW], float (&acc)[RPW][XMX]) {
+    float w[RPW][32];
+#pragma unroll
+    for (int r = 0; r < RPW; ++r)
+        if (ok[r]) {
+            const float d = gg_h2f(raw[r][0]);
+#pragma unroll
+            for (int e = 0; e < 32; ++e) {
+                const int G = e >> 3, t = e & 7;
+                const uint32_t by = gg_byte(raw[r][1 + 2 * (G & 1) + (t >> 2)], t & 3);
+                w[r][e] = d * kv[G >= 2 ? (by >> 4) : (by & 0xFu)];
+            }
+        }
+    gg_for<4>([&](auto gi) {
+        constexpr int G = decltype(gi)::value;
+        float xv[XMX][8];
+        md_x8<XMX>(xs, K, 32 * U + 8 * G, mc, xv);
+#pragma unroll
+        for (int r = 0; r < RPW; ++r)
+            if (ok[r]) {
+                float seg[8];
+#pragma unroll
+                for (int t = 0; t < 8; ++t) seg[t] = w[r][8 * G + t];
+                md_acc<XMX>(seg, xv, mc, acc[r]);
+            }
+    });
+}
+
 /* One step of md_task: the lane's units U, U + 32, ... (UF of them) of its RPW rows. NF > 0: every
  * row exists, and so do the first NF units of every lane (no guards there: straight code the
  * scheduler can interleave); NF = 0: all guarded. */
@@ -1493,14 +1542,14 @@ __device__ __forceinline__ void md_step(const uint8_t* const (&wr)[RPW], const b
 #pragma unroll
             for (int r = 0; r < RPW; ++r)
                 if (ok[r]) {
-                    if constexpr (T == GG_IQ1_S || T == GG_IQ2_XXS)
+                    if constexpr (T == GG_IQ1_S || T == GG_IQ2_XXS || T == GG_IQ4_NL)
                         Q::load_w(wr[r] + (long long)b * Q::BB, V - b * Q::UPB, raw[F][r]);
                     else
                         Q::load(wr[r] + (long long)b * Q::BB, V - b * Q::UPB, raw[F][r]);
                 }
         }
     });
-    bool fast = T == GG_IQ2_XXS || T == GG_IQ3_XXS;
+    bool fast = T == GG_IQ2_XXS || T == GG_IQ3_XXS || T == GG_IQ4_NL;
     if constexpr (T == GG_IQ1_S) {
         bool bad = false;
         gg_for<UF>([&](auto fi) {
@@ -1514,7 +1563,7 @@ __device__ __forceinline__ void md_step(const uint8_t* const (&wr)[RPW], const b
         fast = __builtin_amdgcn_ballot_w32(bad) == 0u;
     }
     if (fast) {
-        if constexpr (T == GG_IQ1_S || T == GG_IQ2_XXS || T == GG_IQ3_XXS) {
+        if constexpr (T == GG_IQ1_S || T == GG_IQ2_XXS || T == GG_IQ3_XXS || T == GG_IQ4_NL) {
             gg_for<UF>([&](auto fi) {
                 constexpr int F = decltype(fi)::value;
                 const int V = U + 32 * F;
@@ -1526,6 +1575,8 @@ __device__ __forceinline__ void md_step(const uint8_t* const (&wr)[RPW], const b
                         md_unit_iq1s<RPW, XMX>(raw[F], V, xs, K, mc, (const uint32_t*)tab, ok, acc);
                     else if constexpr (T == GG_IQ3_XXS)
                         md_unit_iq3xxs<RPW, XMX>(raw[F], V, xs, K, mc, (const uint32_t*)tab, ok, acc);
+                    else if constexpr (T == GG_IQ4_NL)
+                        md_unit_iq4nl<RPW, XMX>(raw[F], V, xs, K, mc, (const float*)tab, ok, acc);
                     else
                         md_unit_iq2xxs<RPW, XMX>(raw[F], V, xs, K, mc, (const uint32_t*)tab, ok, acc);
                 }
@@ -3710,6 +3761,10 @@ int gg_launch_md_t(RadStream s, int UK, int xmx, const GgMdArgs& A, unsigned gri
         if (UK <= 96) return GG_MD_X(4, 3);
         if (UK <= 160) return GG_MD_X(4, 5);
         return GG_MD_X(2, 8);
+    } else if constexpr (T == GG_IQ4_NL) {
+        /* RPW 2 x UF 4: raw[4][2][5] = 40 regs, md_task chunks at CH=4, and the
+         * md_unit_iq4nl path decodes a unit once instead of per group. */
+        return GG_MD_X(2, 4);
     } else if constexpr (T == GG_F32) {
         return GG_MD_X(1, 2);
     } else {
