@@ -54,6 +54,7 @@
 #include <cstdlib>
 #include <cstring>
 #include <cmath>
+#include <mutex>
 
 /* r4d_moe.hip: the run map of a grouped GEMM at `fm` rows a block, built in `scratch` by one
  * launch; its entry count bound, and the bytes it takes. */
@@ -115,6 +116,69 @@ __device__ __forceinline__ T* uniform(T* p) {
     const uint64_t lo = (uint32_t)__builtin_amdgcn_readfirstlane((uint32_t)u);
     const uint64_t hi = (uint32_t)__builtin_amdgcn_readfirstlane((uint32_t)(u >> 32));
     return (T*)(hi << 32 | lo);
+}
+
+/* Vector-cache global loads with an opaque VGPR zero offset so LLVM emits global_load_b32/b64
+ * rather than a scalar load behind r4d_chain_wait_vec() (zero stale-K$ violations under
+ * tests/chain_scalar_audit.py). */
+__device__ __forceinline__ uint32_t iqr_vload_u32(const void* p) {
+    uint32_t zv = 0u;
+#if defined(__HIP_DEVICE_COMPILE__)
+    asm("" : "+v"(zv));
+#endif
+    return *(const __attribute__((address_space(1))) uint32_t*)((const uint8_t*)p + zv);
+}
+__device__ __forceinline__ uint64_t iqr_vload_u64(const void* p) {
+    uint32_t zv = 0u;
+#if defined(__HIP_DEVICE_COMPILE__)
+    asm("" : "+v"(zv));
+#endif
+    return *(const __attribute__((address_space(1))) uint64_t*)((const uint8_t*)p + zv);
+}
+
+/* Pinned host-RAM pool extents registered per TP rank by the engine (Mover::pool_extents via
+ * r4d_moe_iqr_set_host_pools). Passed by value in kernarg to moe_iqr_htf_map_kernel so every
+ * pool bound loads at a compile-time constant offset from s[0:1] (audit-safe, tape-replay-safe,
+ * zero global-memory traffic). */
+constexpr uint32_t kHtfMaxPools = 8u;
+constexpr uint32_t kHtfMaxRanks = 16u;
+struct HtfPools {
+    uint32_t n;
+    uint32_t pad_;
+    uint64_t lo[kHtfMaxPools];
+    uint64_t hi[kHtfMaxPools];
+};
+static_assert(sizeof(HtfPools) + 128u <= RAD_CHAIN_KARG_OFF,
+              "moe_iqr_htf_map_kernel kernargs must fit ahead of RAD_CHAIN_KARG_OFF");
+
+struct HtfRankPools {
+    std::atomic<uint32_t> seq{0};
+    HtfPools data{};
+};
+static HtfRankPools g_htf_pools[kHtfMaxRanks];
+static std::mutex g_htf_pools_mu;
+
+static inline HtfPools htf_pools_for_rank(int rank) {
+    HtfPools out{};
+    if (rank < 0 || rank >= (int)kHtfMaxRanks) return out;
+    const HtfRankPools& slot = g_htf_pools[rank];
+    for (;;) {
+        const uint32_t s0 = slot.seq.load(std::memory_order_acquire);
+        if (s0 & 1u) continue;
+        out = slot.data;
+        std::atomic_thread_fence(std::memory_order_acquire);
+        const uint32_t s1 = slot.seq.load(std::memory_order_relaxed);
+        if (s0 == s1) return out;
+    }
+}
+
+__device__ __forceinline__ bool htf_is_host(uint64_t addr, const HtfPools& pl) {
+    if (pl.n == 0u) return false;
+    bool hit = false;
+#pragma unroll
+    for (uint32_t i = 0u; i < kHtfMaxPools; ++i)
+        hit = hit || (i < pl.n && addr >= pl.lo[i] && addr < pl.hi[i]);
+    return hit;
 }
 
 /* A run of NR rows, NR at most kDotRows, without the WMMA tile: lane l holds columns 4l .. 4l + 3
@@ -827,6 +891,115 @@ void moe_iqr_kernel(R4D_MOEIQR_PARAMS) {
 }
 #undef R4D_MOEIQR_PARAMS
 
+/* 1-WG compact decode unit-table builder with Host-Tier-First & Longest-Run-First (LPT) ordering.
+ *
+ * Replaces per-WG 512-expert off[] scans across the decode/verify band (including T <= 64) and
+ * orders active experts into 32 priority buckets:
+ *   - Buckets  0..15: host-mapped/pinned RAM experts (PCIe tier), run length 16+ down to 1
+ *   - Buckets 16..31: local VRAM experts, run length 16+ down to 1
+ *   - Trailing entries: dropped-slot kTail zero-fill chunks (when !skip_tail)
+ *
+ * Multi-chunk experts (run > 16) claim contiguous slots in their tier's top bucket so L2 weight
+ * reuse stays hot across chunks. With yfast dispatch on moe_iqr_kernel, slow PCIe host-RAM experts
+ * start on cycle 0 across all column tiles while fast VRAM experts fill the tail behind them,
+ * eliminating card-to-card straggler tails before TP collectives.
+ *
+ * LDS: 132 bytes (s_bkt[32] + s_total). Chained waits use r4d_chain_wait_vec(): every global load
+ * goes through iqr_vload_u32/u64 (vector cache) and HtfPools is read from constant kernarg offsets. */
+template <class CH>
+__global__ __launch_bounds__(256) void moe_iqr_htf_map_kernel(
+    const int32_t* __restrict__ off, const void* const* w0, const void* const* w1,
+    const void* const* w2, const void* const* w3, uint32_t n_expert, uint32_t T, uint32_t cap,
+    uint32_t* __restrict__ map, uint32_t mode, HtfPools pools) {
+    constexpr uint32_t NT = 256u, kTiles = (kMaxExpert + NT - 1u) / NT;
+    static_assert(kTiles == 2u, "kMaxExpert=512 -> 2 experts per thread at 256 threads");
+    if constexpr (CH::on) r4d_chain_wait_vec();
+
+    __shared__ uint32_t s_bkt[32];
+    __shared__ uint32_t s_total;
+
+    const uint32_t tid = threadIdx.x;
+    if (tid < 32u) s_bkt[tid] = 0u;
+    lds_barrier();
+
+    const uint32_t cshift = (mode >> 1) & 3u;
+    const uint32_t skip   = (mode >> 16) & 7u;
+    const bool skip_tail  = (mode & 16u) != 0u;
+    const uint32_t cmask  = (1u << cshift) - 1u;
+
+    uint32_t lo[kTiles], run[kTiles], bkt[kTiles], tkt[kTiles];
+#pragma unroll
+    for (uint32_t i = 0u; i < kTiles; ++i) {
+        const uint32_t e = tid + i * NT;
+        lo[i] = 0u;
+        run[i] = 0u;
+        bkt[i] = 31u;
+        tkt[i] = 0u;
+        if (e < n_expert) {
+            const uint32_t a = iqr_vload_u32(off + e);
+            const uint32_t b = iqr_vload_u32(off + e + 1u);
+            const uint32_t a_c = a < T ? a : T;
+            const uint32_t b_c = b < T ? b : T;
+            lo[i] = a_c;
+            if (b_c > a_c) {
+                const uint32_t r = b_c - a_c;
+                run[i] = r;
+                bool is_host = false;
+                if (pools.n != 0u && !(skip && e % 6u == skip - 1u)) {
+                    const uint32_t cls = e & cmask;
+                    const uint32_t wi  = skip ? e - (e + 6u - skip) / 6u : (e >> cshift);
+                    const void* const* wt = cls == 0u ? w0 : cls == 1u ? w1 : cls == 2u ? w2 : w3;
+                    const uint64_t wp = iqr_vload_u64(wt + wi);
+                    is_host = htf_is_host(wp, pools);
+                }
+                const uint32_t r_clamp = r < kRows ? r : kRows;
+                const uint32_t bi = (is_host ? 0u : 16u) + (kRows - r_clamp);
+                const uint32_t nchk = (r + kRows - 1u) / kRows;
+                bkt[i] = bi;
+                tkt[i] = atomicAdd(&s_bkt[bi], nchk);
+            }
+        }
+    }
+    lds_barrier();
+
+    if (tid < 32u) {
+        const int32_t v = (int32_t)s_bkt[tid];
+        const int32_t inc = wave_incl_scan_i32(v, tid);
+        s_bkt[tid] = (uint32_t)(inc - v);
+        if (tid == 31u) s_total = (uint32_t)inc;
+    }
+    lds_barrier();
+
+#pragma unroll
+    for (uint32_t i = 0u; i < kTiles; ++i) {
+        const uint32_t r = run[i];
+        if (r == 0u) continue;
+        const uint32_t e = tid + i * NT;
+        uint32_t pos = s_bkt[bkt[i]] + tkt[i];
+        for (uint32_t off_r = 0u; off_r < r; off_r += kRows, ++pos) {
+            if (pos >= cap) break;
+            map[1u + 2u * pos + 0u] = e;
+            map[1u + 2u * pos + 1u] = lo[i] + off_r;
+        }
+    }
+
+    if (tid == 0u) {
+        const uint32_t live0 = iqr_vload_u32(off + n_expert);
+        const uint32_t live = live0 < T ? live0 : T;
+        uint32_t pos = s_total;
+        if (!skip_tail && live < T) {
+            for (uint32_t r = live; r < T; r += kRows, ++pos) {
+                if (pos >= cap) break;
+                map[1u + 2u * pos + 0u] = kTail;
+                map[1u + 2u * pos + 1u] = r;
+            }
+        }
+        map[0] = pos < cap ? pos : cap;
+    }
+
+    if constexpr (CH::on) r4d_chain_done();
+}
+
 /* The packed map: the run map at CAP rows an entry for a block of CAP / 16 token tiles, built by
  * one workgroup as r4d_moe.hip's moe_blockmap_kernel builds the run map. An entry is
  * (expert | rows << 16, first row). Every entry on the run-map grid takes the tile path regardless
@@ -1110,8 +1283,10 @@ int launch_form(const Launch& g, RadStream stream) {
 #undef R4D_MOEIQR_PK
         }
     } else if (g.map && g.dec_map) {
-        if (g.nkb < 8u && (g.N % 128u) == 0u) R4D_MOEIQR_GO(1u, 4u, true, 1u, 2u);
-        else                                  R4D_MOEIQR_GO(1u, 4u, true, 1u, 1u);
+        if (wide_k && rtb2)           R4D_MOEIQR_GO(4u, 2u, true, 1u, 1u);
+        else if (wide_k)              R4D_MOEIQR_GO(4u, 1u, true, 1u, 1u);
+        else if (two)                 R4D_MOEIQR_GO(1u, 4u, true, 1u, 2u);
+        else                          R4D_MOEIQR_GO(1u, 4u, true, 1u, 1u);
     }
     else if (g.map)                R4D_MOEIQR_GO(1u, 4u, true, kMapTiles, 1u);
     else if (dot_wide && rtb2)     R4D_MOEIQR_PAIRS(4u, 2u);
@@ -1135,6 +1310,24 @@ static inline long long moe_iqr_dec_map_min(long long n_expert, long long top_k)
         return (v >= 16 && v <= 240) ? v : 64;
     }();
     return env_min;
+}
+
+/* Host-Tier-First & LPT 1-WG decode unit-table kill switch (RADIANCE_MOE_IQR_HTF):
+ *   0: disabled (revert to baseline r4d_moe_blockmap_emit for T>=64 and (tile,run) for T<64)
+ *   1: default enabled for decode band when host pools are present, n_expert >= 256, or T >= dec_map_min
+ *   2: forced for all decode-band launches (any n_expert, T >= 1) */
+static std::atomic<int> g_moe_iqr_htf_pin{-1};
+static inline int moe_iqr_htf_mode() {
+    const int pin = g_moe_iqr_htf_pin.load(std::memory_order_relaxed);
+    if (pin >= 0) return pin;
+    static const int env = []() -> int {
+        const char* s = std::getenv("RADIANCE_MOE_IQR_HTF");
+        if (!s || !*s) return 1;
+        if (s[0] == '0') return 0;
+        if (s[0] == '2') return 2;
+        return 1;
+    }();
+    return env;
 }
 
 /* moe_gemm_q's operands (r4d_moe.hip's moe_gemm_launch): [0] a [1] a_scale [2] w [3] w_scale
@@ -1278,22 +1471,44 @@ int moe_iqr_launch(const RadArgs* a, RadStream stream, int ncls) {
         g.r_limit = (float)lim; g.r_inv = (float)(1.0 / lim);
         g.r_round = r4d_geti_or(a, "round", 1) != 0 ? 1u : 0u;
     }
-    /* Compact 16-row run map inside the decode band: precomputing the live run list once cuts
-     * per-block find_run overhead on batched decode and 512-expert top_k>=8 verify steps. */
+    /* Compact 16-row run map inside the decode band: 1-WG HTF/LPT unit table eliminates
+     * redundant 512-expert off[] scans across T <= 64 (c=1, MTP-3 verify, c=4) and orders
+     * host-tier PCIe experts ahead of local VRAM experts (longest-run-first within each tier). */
     const long long dec_map_min = moe_iqr_dec_map_min(n_expert, top_k);
     if (band) {
         g.dot_wide = r4d_geti_or(a, "dot_wide", 0) != 0;
+        const bool wide_k = moe_iqr_wide_k(g);
+        const int htf_mode = moe_iqr_htf_mode();
+        const HtfPools pools = htf_mode > 0 ? htf_pools_for_rank(a->rank) : HtfPools{};
         const long long dcap = r4d_moe_blockmap_cap(T, n_expert, kRows);
-        if (!g.fused && !g.dot_wide && dec_map_min > 0 && T >= dec_map_min && (N / 16) % 4 == 0 &&
-            a->scratch && a->scratch_bytes >= r4d_moe_blockmap_bytes(dcap)) {
+        const bool htf_elig = htf_mode >= 2 ||
+                              (htf_mode == 1 && (pools.n > 0u || n_expert >= 256 ||
+                                                 (dec_map_min > 0 && T >= dec_map_min)));
+        const bool want_dec_map = !g.fused && !g.dot_wide && (wide_k || (N / 16) % 4 == 0) &&
+                                  a->scratch && a->scratch_bytes >= r4d_moe_blockmap_bytes(dcap) &&
+                                  (htf_elig || (dec_map_min > 0 && T >= dec_map_min));
+        if (want_dec_map) {
             g.map = (uint32_t*)a->scratch;
             g.chain = r4d_geti_or(a, "chain", 0) != 0;
-            const int rc = r4d_moe_blockmap_emit(stream, g.off, g.n_expert, g.T, kRows,
-                                                 (uint32_t)dcap, g.map, skip_tail, g.chain);
-            if (rc != RAD_OK) return rc;
+            int rc;
+            if (htf_elig) {
+                rc = g.chain
+                    ? R4D_EMIT(stream, moe_iqr_htf_map_kernel<r4dchain>, dim3(1), dim3(256), 0,
+                               g.off, g.c[0].w, g.c[1].w, g.c[2].w, g.c[3].w, g.n_expert, g.T,
+                               (uint32_t)dcap, g.map, g.mode, pools)
+                    : R4D_EMIT(stream, moe_iqr_htf_map_kernel<R4dUnchained>, dim3(1), dim3(256), 0,
+                               g.off, g.c[0].w, g.c[1].w, g.c[2].w, g.c[3].w, g.n_expert, g.T,
+                               (uint32_t)dcap, g.map, g.mode, pools);
+                if (rc != RAD_OK) return rc;
+                g.gx = (uint32_t)std::min<long long>(dcap, T);
+            } else {
+                rc = r4d_moe_blockmap_emit(stream, g.off, g.n_expert, g.T, kRows,
+                                           (uint32_t)dcap, g.map, skip_tail, g.chain);
+                if (rc != RAD_OK) return rc;
+                const long long dmax = skip_tail ? T : (T + (T + kRows - 1) / kRows);
+                g.gx = (uint32_t)std::min<long long>(dcap, dmax);
+            }
             g.dec_map = true;
-            const long long dmax = skip_tail ? T : (T + (T + kRows - 1) / kRows);
-            g.gx = (uint32_t)std::min<long long>(dcap, dmax);
             g.mode |= 64u;
         } else {
             g.map = nullptr;
@@ -1384,7 +1599,8 @@ int64_t moe_iqr_scratch(const RadArgs* a) {
     const long long T = M * top_k;
     if (r4d_moe_in_decode_band(T, n_expert)) {
         const long long dec_map_min = moe_iqr_dec_map_min(n_expert, top_k);
-        if (T >= dec_map_min) return r4d_moe_blockmap_bytes(r4d_moe_blockmap_cap(T, n_expert, kRows));
+        if (moe_iqr_htf_mode() > 0 || T >= dec_map_min)
+            return r4d_moe_blockmap_bytes(r4d_moe_blockmap_cap(T, n_expert, kRows));
         return 0;
     }
     /* the run map's entries or the packed map's, whichever are more */
@@ -1406,6 +1622,31 @@ extern "C" int64_t r4d_rad_moe_gemm_iqr_scratch(const RadArgs* a) { return moe_i
 extern "C" void r4d_moe_iqr_pin_map_tiles(int nt) {
     g_moe_iqr_map_tiles.store(nt == (int)kMapTiles || nt == (int)kPackTiles ? nt : 0,
                               std::memory_order_relaxed);
+}
+/* Registers a TP rank's pinned host-pool extents [lo, hi) for Host-Tier-First decode scheduling.
+ * Called once per rank at bringup by Engine (core/engine_bringup.cpp); optional, zero ABI bump. */
+extern "C" void r4d_moe_iqr_set_host_pools(int rank, const uint64_t* lo, const uint64_t* hi,
+                                           int n) {
+    if (rank < 0 || rank >= (int)kHtfMaxRanks) return;
+    HtfPools next{};
+    if (lo && hi && n > 0) {
+        for (int i = 0; i < n && next.n < kHtfMaxPools; ++i) {
+            if (hi[i] <= lo[i]) continue;
+            next.lo[next.n] = lo[i];
+            next.hi[next.n] = hi[i];
+            ++next.n;
+        }
+    }
+    std::lock_guard<std::mutex> lk(g_htf_pools_mu);
+    HtfRankPools& slot = g_htf_pools[rank];
+    const uint32_t s = slot.seq.load(std::memory_order_relaxed);
+    slot.seq.store(s + 1u, std::memory_order_release);
+    slot.data = next;
+    slot.seq.store(s + 2u, std::memory_order_release);
+}
+/* Pins the decode HTF/LPT unit-table mode for tests (-1: env var, 0: off, 1: default, 2: force). */
+extern "C" void r4d_moe_iqr_set_htf_mode(int mode) {
+    g_moe_iqr_htf_pin.store((mode >= 0 && mode <= 2) ? mode : -1, std::memory_order_relaxed);
 }
 extern "C" int r4d_rad_moe_gemm_iqr_sparse6(const RadArgs* a, RadStream s) {
     return moe_iqr_launch(a, s, 1);

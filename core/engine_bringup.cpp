@@ -4098,6 +4098,23 @@ int Engine::start() {
                 if (n > 0) r->ctx.ct_open(lo, hi, n);
             }
     }
+    /* Register each rank's pinned host-pool extents with libr4d's IQR MoE 1-WG unit-table
+     * builder (Host-Tier-First scheduling). Always called (n=0 clears stale pools on all_vram). */
+    {
+        using MoeIqrSetHostPoolsFn = void (*)(int, const uint64_t*, const uint64_t*, int);
+        MoeIqrSetHostPoolsFn set_iqr_pools = nullptr;
+        for (const Plugin& pl : reg_->plugins()) {
+            void* f = pl.handle ? dlsym(pl.handle, "r4d_moe_iqr_set_host_pools") : nullptr;
+            if (f) { set_iqr_pools = reinterpret_cast<MoeIqrSetHostPoolsFn>(f); break; }
+        }
+        if (set_iqr_pools) {
+            for (auto& r : ranks_) {
+                uint64_t lo[kXpMaxPools], hi[kXpMaxPools];
+                const int n = r->mover.pool_extents(lo, hi, kXpMaxPools);
+                set_iqr_pools(r->ctx.rank(), lo, hi, n);
+            }
+        }
+    }
     (void)rad_dev_set(ranks_[0]->device);
 
     /* The most the cache can hold: the whole carve, including lent blocks (a request reclaims them
