@@ -79,6 +79,7 @@ constexpr uint32_t kWave = 32, kBlock = 128;
 /* Sorted rows a block serves: one WMMA tile of tokens. */
 constexpr uint32_t kRows = 16;
 constexpr uint32_t kShortRuns = 1u << 20, kCompactRuns = 128u, kRunStride = 4u;
+constexpr uint32_t kZSkip = 1u << 21;
 /* A run-map entry that owns no expert (r4d_moe.hip's kMapTail): dropped slots, zeroed. */
 constexpr uint32_t kTail = 0xffffffffu;
 /* The biased fold of the int8 tiles under one scale a block (r4d_gemm_8a8_prefill.h): a unit's
@@ -301,7 +302,7 @@ template <class F, uint32_t KW, uint32_t NR>
 __device__ __forceinline__ void dot_run(const Ctx& c, uint32_t rt, uint32_t kph, uint32_t lane,
                                         const int8_t* const (&xrow)[kDotRows],
                                         const float* const (&xsr)[kDotRows], uint32_t ash,
-                                        float (&v)[kDotRows]) {
+                                        float (&v)[kDotRows], bool zskip) {
     using D = Dec<F>;
     constexpr Form ff{ F::KIND, F::B, F::LV, F::L, F::LRB, F::SC, 0 };
     const r4d_iqr_gu32 ab = (r4d_iqr_gu32)(c.W + aux_off(ff, c.N, (int64_t)c.nkb * 128));
@@ -310,18 +311,29 @@ __device__ __forceinline__ void dot_run(const Ctx& c, uint32_t rt, uint32_t kph,
     const uint32_t Bc = (uint32_t)__builtin_amdgcn_readfirstlane((int)ab[1]);
     if constexpr (KW == 1u) {
         if (c.nkb == 1u) {
-            const typename D::Raw cur1 = D::fetch(c, rt, 0u, lane, true);
             uint32_t xc1[NR], xs1[NR][4];
-            float s1[NR], acc1[NR][16];
+            float xsc1[NR], s1[NR], acc1[NR][16];
             int b01[NR];
+            bool nz1 = false;
+#pragma unroll
+            for (uint32_t m = 0; m < NR; ++m) {
+                xc1[m]  = *(const uint32_t*)(xrow[m] + 4u * lane);
+                xsc1[m] = xsr[m][0];
+                nz1 = nz1 || (xsc1[m] != 0.0f && xc1[m] != 0u);
+            }
+            if (zskip && __builtin_amdgcn_ballot_w32(nz1) == 0u) {
+#pragma unroll
+                for (uint32_t m = 0; m < kDotRows; ++m) v[m] = 0.0f;
+                return;
+            }
+            const typename D::Raw cur1 = D::fetch(c, rt, 0u, lane, zskip ? nz1 : true);
             const float fb1 = cf[0];
 #pragma unroll
             for (uint32_t m = 0; m < NR; ++m) {
-                xc1[m] = *(const uint32_t*)(xrow[m] + 4u * lane);
 #pragma unroll
                 for (uint32_t e = 0; e < 4; ++e)
                     xs1[m][e] = __builtin_amdgcn_perm(0u, xc1[m], e * 0x01010101u);
-                s1[m] = fb1 * xsr[m][0];
+                s1[m] = fb1 * xsc1[m];
                 b01[m] = -__builtin_amdgcn_sudot4(true, (int)xc1[m], false, 0x7E7E7E7E, 0, false);
             }
             uint32_t cw1[4][D::NW], mw1[4][D::NW];
@@ -355,60 +367,82 @@ __device__ __forceinline__ void dot_run(const Ctx& c, uint32_t rt, uint32_t kph,
     for (uint32_t m = 0; m < NR; ++m)
 #pragma unroll
         for (uint32_t q = 0; q < 16; ++q) acc[m][q] = 0.0f;
-    typename D::Raw cur = D::fetch(c, rt, kph, lane, kph < c.nkb), nxt;
     uint32_t xc[NR], xn[NR];
     float xsc[NR], xsn[NR];
+    bool cur_nz = false, nxt_nz = false;
 #pragma unroll
     for (uint32_t m = 0; m < NR; ++m) {
         xc[m]  = kph < c.nkb ? *(const uint32_t*)(xrow[m] + kph * kBlock + 4u * lane) : 0u;
         xsc[m] = kph < c.nkb ? xsr[m][kph >> ash] : 0.0f;
+        cur_nz = cur_nz || (xsc[m] != 0.0f && xc[m] != 0u);
+        xn[m]  = (kph + KW < c.nkb) ? *(const uint32_t*)(xrow[m] + (kph + KW) * kBlock + 4u * lane) : 0u;
+        xsn[m] = (kph + KW < c.nkb) ? xsr[m][(kph + KW) >> ash] : 0.0f;
+        nxt_nz = nxt_nz || (xsn[m] != 0.0f && xn[m] != 0u);
     }
+    const bool cur_live = zskip ? cur_nz : (kph < c.nkb);
+    typename D::Raw cur{}, nxt{};
+    if (kph < c.nkb && (!zskip || __builtin_amdgcn_ballot_w32(cur_live) != 0u))
+        cur = D::fetch(c, rt, kph, lane, cur_live);
     for (uint32_t kb = kph; kb < c.nkb; kb += KW) {
-        const float fb = cf[kb];
         if (kb + KW < c.nkb) {
-            nxt = D::fetch(c, rt, kb + KW, lane, true);
+            const bool nxt_live = zskip ? nxt_nz : true;
+            if (!zskip || __builtin_amdgcn_ballot_w32(nxt_live) != 0u)
+                nxt = D::fetch(c, rt, kb + KW, lane, nxt_live);
+        }
+        uint32_t xnn[NR];
+        float xsnn[NR];
+        bool nn_nz = false;
+        if (kb + 2u * KW < c.nkb) {
 #pragma unroll
             for (uint32_t m = 0; m < NR; ++m) {
-                xn[m]  = *(const uint32_t*)(xrow[m] + (kb + KW) * kBlock + 4u * lane);
-                xsn[m] = xsr[m][(kb + KW) >> ash];
+                xnn[m]  = *(const uint32_t*)(xrow[m] + (kb + 2u * KW) * kBlock + 4u * lane);
+                xsnn[m] = xsr[m][(kb + 2u * KW) >> ash];
+                nn_nz = nn_nz || (xsnn[m] != 0.0f && xnn[m] != 0u);
             }
         }
-        uint32_t xs[NR][4];
-        float s[NR];
-        int b0[NR];
+        if (!zskip || __builtin_amdgcn_ballot_w32(cur_nz) != 0u) {
+            const float fb = cf[kb];
+            uint32_t xs[NR][4];
+            float s[NR];
+            int b0[NR];
 #pragma unroll
-        for (uint32_t m = 0; m < NR; ++m) {
+            for (uint32_t m = 0; m < NR; ++m) {
 #pragma unroll
-            for (uint32_t e = 0; e < 4; ++e)
-                xs[m][e] = __builtin_amdgcn_perm(0u, xc[m], e * 0x01010101u);
-            s[m] = fb * xsc[m];
-            b0[m] = -__builtin_amdgcn_sudot4(true, (int)xc[m], false, 0x7E7E7E7E, 0, false);
-        }
-        uint32_t cw[4][D::NW], mw[4][D::NW];
-        D::columns(cur, cw);
-        D::mids(cw, mw);
+                for (uint32_t e = 0; e < 4; ++e)
+                    xs[m][e] = __builtin_amdgcn_perm(0u, xc[m], e * 0x01010101u);
+                s[m] = fb * xsc[m];
+                b0[m] = -__builtin_amdgcn_sudot4(true, (int)xc[m], false, 0x7E7E7E7E, 0, false);
+            }
+            uint32_t cw[4][D::NW], mw[4][D::NW];
+            D::columns(cur, cw);
+            D::mids(cw, mw);
 #pragma unroll
-        for (uint32_t q = 0; q < 16; ++q) {
-            int d[NR];
+            for (uint32_t q = 0; q < 16; ++q) {
+                int d[NR];
 #pragma unroll
-            for (uint32_t m = 0; m < NR; ++m) d[m] = b0[m];
+                for (uint32_t m = 0; m < NR; ++m) d[m] = b0[m];
 #pragma unroll
-            for (uint32_t e = 0; e < 4; ++e) {
-                const uint32_t h = (__umul24(D::state(cw, mw, q, e), A) + Bc) & 0x3F3F3F3Fu;
+                for (uint32_t e = 0; e < 4; ++e) {
+                    const uint32_t h = (__umul24(D::state(cw, mw, q, e), A) + Bc) & 0x3F3F3F3Fu;
+#pragma unroll
+                    for (uint32_t m = 0; m < NR; ++m)
+                        d[m] = __builtin_amdgcn_sudot4(false, (int)h, true, (int)xs[m][e], d[m], false);
+                }
+                /* the stream's position q is tile row 15 - q; exact int32 dot before scaling */
 #pragma unroll
                 for (uint32_t m = 0; m < NR; ++m)
-                    d[m] = __builtin_amdgcn_sudot4(false, (int)h, true, (int)xs[m][e], d[m], false);
+                    acc[m][15u - q] = __builtin_fmaf((float)d[m], s[m], acc[m][15u - q]);
             }
-            /* the stream's position q is tile row 15 - q; exact int32 dot before scaling */
-#pragma unroll
-            for (uint32_t m = 0; m < NR; ++m)
-                acc[m][15u - q] = __builtin_fmaf((float)d[m], s[m], acc[m][15u - q]);
         }
         cur = nxt;
+        cur_nz = nxt_nz;
+        nxt_nz = nn_nz;
 #pragma unroll
         for (uint32_t m = 0; m < NR; ++m) {
             xc[m]  = xn[m];
             xsc[m] = xsn[m];
+            xn[m]  = xnn[m];
+            xsn[m] = xsnn[m];
         }
     }
 #pragma unroll
@@ -512,9 +546,11 @@ __device__ __forceinline__ void moe_iqr_body(R4D_MOEIQR_PARAMS, uint32_t bx, uin
     constexpr uint32_t NW = KW * RTB, NTHR = NW * kWave, kCols = RTB * TPW * 16u;
     /* `mode`: bit 0 `a_sorted`, bits 1-2 the class shift, bit 3 the activation's scale per 256 of
      * K, bit 4 `skip_tail`, bit 5 `yfast`, bit 6 `allow_dot`, bit 7 compact grid (B==1),
-     * bits 8-15 `parts`, bits 16-18 `skip_mod6 + 1`, bit 20 short search (B==1). */
+     * bits 8-15 `parts`, bits 16-18 `skip_mod6 + 1`, bit 20 short search (B==1),
+     * bit 21 `kZSkip` (bit-exact ReLU^2 zero-block/lane skip). */
     const uint32_t a_sorted = mode & 1u, cshift = (mode >> 1) & 3u, ash = (mode >> 3) & 1u;
     const bool skip_tail = (mode & 16u) != 0u;
+    const bool zskip = (mode & kZSkip) != 0u;
     (void)(mode >> 8);
     /* the waves' transpose tiles, then their partials (8 x 32 floats a wave, in its own tile) */
     __shared__ __attribute__((aligned(16))) uint8_t s_tr[NW * kTrBytes];
@@ -693,8 +729,8 @@ __device__ __forceinline__ void moe_iqr_body(R4D_MOEIQR_PARAMS, uint32_t bx, uin
 #pragma unroll
             for (uint32_t m = 0; m < kDotRows; ++m) v[m] = 0.0f;
             if (!pad) {
-                if (nr == 1u) dot_run<F, KW, 1u>(c, rt, kph, lane, prow, psr, ash, v);
-                else          dot_run<F, KW, 2u>(c, rt, kph, lane, prow, psr, ash, v);
+                if (nr == 1u) dot_run<F, KW, 1u>(c, rt, kph, lane, prow, psr, ash, v, zskip);
+                else          dot_run<F, KW, 2u>(c, rt, kph, lane, prow, psr, ash, v, zskip);
             }
             float o = r4d_pick(lane < 16u, v[0], v[1]);
             if constexpr (KW > 1u) {
@@ -723,8 +759,8 @@ __device__ __forceinline__ void moe_iqr_body(R4D_MOEIQR_PARAMS, uint32_t bx, uin
 #pragma unroll
         for (uint32_t m = 0; m < kDotRows; ++m) v[m] = 0.0f;
         if (!pad) {
-            if (nrows == 1u) dot_run<F, KW, 1u>(c, rt, kph, lane, drow, dsr, ash, v);
-            else             dot_run<F, KW, 2u>(c, rt, kph, lane, drow, dsr, ash, v);
+            if (nrows == 1u) dot_run<F, KW, 1u>(c, rt, kph, lane, drow, dsr, ash, v, zskip);
+            else             dot_run<F, KW, 2u>(c, rt, kph, lane, drow, dsr, ash, v, zskip);
         }
         /* Lanes 0-15 hold row 0's sums and 16-31 the same; the upper half takes row 1's. */
         float o = r4d_pick(lane < 16u, v[0], v[1]);
@@ -774,8 +810,8 @@ __device__ __forceinline__ void moe_iqr_body(R4D_MOEIQR_PARAMS, uint32_t bx, uin
 #pragma unroll
                 for (uint32_t m = 0; m < kDotRows; ++m) v[m] = 0.0f;
                 if (!pad) {
-                    if (nr == 1u) dot_run<F, KW, 1u>(c, rt, kph, lane, prow, psr, ash, v);
-                    else          dot_run<F, KW, 2u>(c, rt, kph, lane, prow, psr, ash, v);
+                    if (nr == 1u) dot_run<F, KW, 1u>(c, rt, kph, lane, prow, psr, ash, v, false);
+                    else          dot_run<F, KW, 2u>(c, rt, kph, lane, prow, psr, ash, v, false);
                 }
                 const float o = r4d_pick(lane < 16u, v[0], v[1]);
                 const uint32_t m = lane >> 4, q = red16_row(lane);
@@ -826,52 +862,78 @@ __device__ __forceinline__ void moe_iqr_body(R4D_MOEIQR_PARAMS, uint32_t bx, uin
          * way: its next activation tile is needed only after the current WMMA accumulations retire,
          * so it is issued at the end of the iteration (LateActivation). */
         constexpr bool LateActivation = !XO && MAP && NT == 4u && F::L == 16u && F::B >= 4u;
-        typename D::Raw cur = D::fetch(c, rt, kph, lane, kph < c.nkb), nxt;
+        typename D::Raw cur{}, nxt{};
         i2v bq[2][8];
         [[maybe_unused]] i2v bn[(XO || LateActivation) ? 1 : 8];
         float xsv_q[2];
         [[maybe_unused]] float xsv_n = 0.0f;
-        if constexpr (!XO) {
+        auto tile_nz = [&](const i2v (&b)[8], float sv) -> bool {
+            if (col >= nrows || sv == 0.0f) return false;
+            uint32_t acc_or = 0u;
+#pragma unroll
+            for (uint32_t ks = 0; ks < 8; ++ks)
+                acc_or |= (uint32_t)b[ks][0] | (uint32_t)b[ks][1];
+            return acc_or != 0u;
+        };
+        bool cur_nz = true;
+        if constexpr (NT == 1u) {
             if (kph < c.nkb) bload(0u, kph, bq[0], xsv_q[0]);
+            cur_nz = !zskip || (kph < c.nkb && __builtin_amdgcn_ballot_w32(tile_nz(bq[0], xsv_q[0])) != 0u);
+            if (kph < c.nkb && cur_nz) cur = D::fetch(c, rt, kph, lane, true);
+        } else {
+            cur = D::fetch(c, rt, kph, lane, kph < c.nkb);
+            if constexpr (!XO) {
+                if (kph < c.nkb) bload(0u, kph, bq[0], xsv_q[0]);
+            }
         }
         for (uint32_t kb = kph; kb < c.nkb; kb += KW) {
+            bool nxt_nz = true;
             if (kb + KW < c.nkb) {
-                nxt = D::fetch(c, rt, kb + KW, lane, true);
-                if constexpr (!XO && !LateActivation) bload(0u, kb + KW, bn, xsv_n);
+                if constexpr (NT == 1u) {
+                    bload(0u, kb + KW, bn, xsv_n);
+                    nxt_nz = !zskip || (__builtin_amdgcn_ballot_w32(tile_nz(bn, xsv_n)) != 0u);
+                    if (nxt_nz) nxt = D::fetch(c, rt, kb + KW, lane, true);
+                } else {
+                    nxt = D::fetch(c, rt, kb + KW, lane, true);
+                    if constexpr (!XO && !LateActivation) bload(0u, kb + KW, bn, xsv_n);
+                }
             }
             if constexpr (XO) bload(0u, kb, bq[0], xsv_q[0]);
-            uint32_t w[16];
-            D::rows_mad(cur, mad_A, mad_Bc, w);
-            Stage8 a8[2];
-            frag(w, s_tr + wave * kTrBytes, lane, a8);
-            const float fb = cf_ptr[kb];
-#pragma unroll
-            for (uint32_t j = 0; j < NT; ++j) {
-                if (j * kRows < nrows) {
-                    if (j + 1u < NT && (j + 1u) * kRows < nrows)
-                        bload(j + 1u, kb, bq[(j + 1u) & 1u], xsv_q[(j + 1u) & 1u]);
-                    f8v raw = __builtin_bit_cast(f8v, (i8v)(kRbBias));
-#pragma unroll
-                    for (uint32_t ks = 0; ks < kBlock / kK; ++ks)
-                        raw = mma_i8(frag_of(a8[ks / 4u], ks % 4u), bq[j & 1u][ks], raw);
-                    const float sb = fb * xsv_q[j & 1u];
-                    corr[j] += sb;
-#pragma unroll
-                    for (uint32_t t = 0; t < 8; ++t)
-                        out[j][t] = __builtin_fmaf(raw[t], sb, out[j][t]);
-                }
-            }
-            if (++nflush == kRbFlush) {
+            if (NT != 1u || cur_nz) {
+                uint32_t w[16];
+                D::rows_mad(cur, mad_A, mad_Bc, w);
+                Stage8 a8[2];
+                frag(w, s_tr + wave * kTrBytes, lane, a8);
+                const float fb = cf_ptr[kb];
 #pragma unroll
                 for (uint32_t j = 0; j < NT; ++j) {
+                    if (j * kRows < nrows) {
+                        if (j + 1u < NT && (j + 1u) * kRows < nrows)
+                            bload(j + 1u, kb, bq[(j + 1u) & 1u], xsv_q[(j + 1u) & 1u]);
+                        f8v raw = __builtin_bit_cast(f8v, (i8v)(kRbBias));
 #pragma unroll
-                    for (uint32_t t = 0; t < 8; ++t)
-                        out[j][t] = __builtin_fmaf(-kRbBiasF, corr[j], out[j][t]);
-                    corr[j] = 0.0f;
+                        for (uint32_t ks = 0; ks < kBlock / kK; ++ks)
+                            raw = mma_i8(frag_of(a8[ks / 4u], ks % 4u), bq[j & 1u][ks], raw);
+                        const float sb = fb * xsv_q[j & 1u];
+                        corr[j] += sb;
+#pragma unroll
+                        for (uint32_t t = 0; t < 8; ++t)
+                            out[j][t] = __builtin_fmaf(raw[t], sb, out[j][t]);
+                    }
                 }
-                nflush = 0;
+                if (++nflush == kRbFlush) {
+#pragma unroll
+                    for (uint32_t j = 0; j < NT; ++j) {
+#pragma unroll
+                        for (uint32_t t = 0; t < 8; ++t)
+                            out[j][t] = __builtin_fmaf(-kRbBiasF, corr[j], out[j][t]);
+                        corr[j] = 0.0f;
+                    }
+                    nflush = 0;
+                }
             }
             cur = nxt;
+            cur_nz = nxt_nz;
             if constexpr (LateActivation) {
                 if (kb + KW < c.nkb) bload(0u, kb + KW, bq[0], xsv_q[0]);
             } else if constexpr (!XO) {
@@ -1419,6 +1481,24 @@ static inline long long moe_iqr_dec_map_min(long long n_expert, long long top_k)
     return env_min;
 }
 
+/* ReLU^2 zero-skipping kill switch for moe_gemm_iqr (RADIANCE_MOE_IQR_ZSKIP):
+ *   0: disabled (default until silicon-verified spill-free & beneficial on live models)
+ *   1: enabled on sorted-order (down_proj) decode-band launches (dot_run + NT=1 WMMA tile)
+ *   2: forced on all decode-band launches (any a_order; used by selftests) */
+static std::atomic<int> g_moe_iqr_zskip_pin{-1};
+static inline int moe_iqr_zskip_mode() {
+    const int pin = g_moe_iqr_zskip_pin.load(std::memory_order_relaxed);
+    if (pin >= 0) return pin;
+    static const int env = []() -> int {
+        const char* s = std::getenv("RADIANCE_MOE_IQR_ZSKIP");
+        if (!s || !*s) return 0;
+        if (s[0] == '2') return 2;
+        if (s[0] == '1') return 1;
+        return 0;
+    }();
+    return env;
+}
+
 /* Host-Tier-First & LPT 1-WG decode unit-table kill switch (RADIANCE_MOE_IQR_HTF):
  *   0: default disabled (avoids c=8 PCIe-wave serialization on 512-expert ML5 and c=1 map barrier on DS41)
  *   1: opt-in enabled for decode band when host pools are present, n_expert >= 256, or T >= dec_map_min
@@ -1554,8 +1634,11 @@ int moe_iqr_launch(const RadArgs* a, RadStream stream, int ncls) {
     g.inv_ft = parts > 1 ? (uint32_t)(((uint64_t)1 << 32) / (uint64_t)(N / parts / 16) + 1u) : 0u;
     const uint32_t cshift = ncls == 4 ? 2u : ncls == 1 ? 0u : 1u;
     const bool skip_tail = r4d_geti_or(a, "skip_tail", 0) != 0;
+    const int zskip_mode = moe_iqr_zskip_mode();
+    const bool zskip_on = band && (zskip_mode >= 2 || (zskip_mode == 1 && a_sorted));
     g.mode = (a_sorted ? 1u : 0u) | cshift << 1 | (a_group == 2 * (long long)kBlock ? 8u : 0u) |
-             (skip_tail ? 16u : 0u) | (uint32_t)parts << 8 | (uint32_t)(skip_mod6 + 1) << 16;
+             (skip_tail ? 16u : 0u) | (uint32_t)parts << 8 | (uint32_t)(skip_mod6 + 1) << 16 |
+             (zskip_on ? kZSkip : 0u);
 
     /* ML5-06 PR2 fused epilogue (decode band only): operands after `split`: q [T,N] i8,
      * s [T,N/128] f32; `relu2` != 0, `limit` a power of two > 0 (exact-inv path). Runs > 2
@@ -1771,6 +1854,10 @@ extern "C" void r4d_moe_iqr_set_host_pools(int rank, const uint64_t* lo, const u
 /* Pins the decode HTF/LPT unit-table mode for tests (-1: env var, 0: off, 1: default, 2: force). */
 extern "C" void r4d_moe_iqr_set_htf_mode(int mode) {
     g_moe_iqr_htf_pin.store((mode >= 0 && mode <= 2) ? mode : -1, std::memory_order_relaxed);
+}
+/* Pins the ReLU^2 zero-skipping mode for tests (-1: env var, 0: off, 1: down_proj, 2: force). */
+extern "C" void r4d_moe_iqr_set_zskip_mode(int mode) {
+    g_moe_iqr_zskip_pin.store((mode >= 0 && mode <= 2) ? mode : -1, std::memory_order_relaxed);
 }
 extern "C" int r4d_rad_moe_gemm_iqr_sparse6(const RadArgs* a, RadStream s) {
     return moe_iqr_launch(a, s, 1);

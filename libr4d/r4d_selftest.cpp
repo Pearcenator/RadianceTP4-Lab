@@ -10077,6 +10077,165 @@ static void moe_iqr_htf_case(const Plugin& pl) {
     set_mode(-1);
 }
 
+/* ReLU^2 zero-skipping bit-exactness selftest (RADIANCE_MOE_IQR_ZSKIP): verifies zskip=1 (sorted
+ * down_proj) and zskip=2 (forced) match zskip=0 bit-for-bit across:
+ *   - all-zero 128-K blocks with xs==1.0f & q==0 (relu2_clamped_had_quant_i8g contract)
+ *   - all-zero 128-K blocks with xs==0.0f & q!=0
+ *   - partial-lane zero blocks (~77% zeros) & mixed non-zero blocks
+ *   - NR=1, NR=2 (dot_run, KW=1 & KW=4, nkb=1 & nkb=14 K=1792 Flash TP4 down_proj)
+ *   - NR=3..16 (WMMA NT=1 tile path in decode band, both chained & unchained) */
+static void moe_iqr_zskip_case(const Plugin& pl) {
+    const RadKernelInfo* r = find(pl, "moe_gemm_iqr");
+    using SetModeFn = void (*)(int);
+    const SetModeFn set_zskip = (SetModeFn)dlsym_plugin(pl.h, "r4d_moe_iqr_set_zskip_mode");
+    const SetModeFn set_htf   = (SetModeFn)dlsym_plugin(pl.h, "r4d_moe_iqr_set_htf_mode");
+    if (!r || !r->layout || !r->relayout || !set_zskip) {
+        ok("moe_gemm_iqr zskip symbols", false, "missing moe_gemm_iqr or r4d_moe_iqr_set_zskip_mode");
+        return;
+    }
+    struct ZCfg {
+        const char* name;
+        int64_t E, top_k, Mtok, N, K;
+        bool sorted;
+        int bits, L;
+    };
+    const ZCfg cfgs[] = {
+        { "zskip Flash down K=1792 c=1 (NR=1..2, KW=4)", 512, 10, 1, 1536, 1792, true,  4, 16 },
+        { "zskip Flash down K=1792 c=8 (NR=1..12, NT=1)", 512, 10, 8, 1536, 1792, true,  4, 16 },
+        { "zskip nkb=1 fast path (KW=1, NR=1..6)",        64,  4, 4,  512,  128, true,  3, 16 },
+        { "zskip token-order forced=2 (NR=1..4)",         64,  4, 4,  512, 1024, false, 4, 16 },
+    };
+    for (const ZCfg& cfg : cfgs) {
+        StSplitMix64 rnd(0x9E3779B97F4A7C15ull ^ (uint64_t)cfg.K ^ ((uint64_t)cfg.Mtok << 16));
+        const int64_t Tr = cfg.Mtok * cfg.top_k;
+        const int64_t nkb = cfg.K / 128;
+        std::vector<RadParam> lp = { PI("N", cfg.N), PI("K", cfg.K), PI("N_odd", cfg.N),
+                                     PI("K_odd", cfg.K), PI("group", 128), PS("dtype", "i8a8h"),
+                                     PI("parts", 1) };
+        std::vector<uint8_t> wq, wsc;
+        RadLayout lw{}, ls{};
+        if (!make_trellis_buf(r, lp, 2, cfg.bits, cfg.bits, cfg.L, 128, cfg.N, cfg.K, rnd, &wq,
+                              &wsc, &lw, &ls)) {
+            ok(cfg.name, false, "trellis build failed");
+            continue;
+        }
+        void* d_w = dput(wq);
+        void* d_s = dput(wsc);
+        void* wt[2]{};
+        void* stb[2]{};
+        for (int q = 0; q < 2; ++q) {
+            const int64_t cntq = (cfg.E + 1 - q) / 2;
+            std::vector<const void*> wp((size_t)cntq, d_w), sp((size_t)cntq, d_s);
+            wt[q] = dput(wp);
+            stb[q] = dput(sp);
+        }
+        /* Build deterministic runs spanning NR=1, NR=2 (dot_run), and NR=4..12 (WMMA NT=1). */
+        std::vector<int32_t> off((size_t)cfg.E + 1, 0), sorted((size_t)Tr, -1);
+        int64_t o = 0;
+        const int64_t run_lens[] = { 1, 2, 1, 5, 1, 2, 9, 3, 2, 1 };
+        int ri = 0;
+        for (int64_t e = 0; e < cfg.E; ++e) {
+            off[(size_t)e] = (int32_t)o;
+            if (o < Tr && (e == 0 || e == 1 || e == 7 || e == 18 || e == 31 || e == 45 ||
+                           e == cfg.E - 1 || (e % 17 == 5))) {
+                const int64_t want = run_lens[ri++ % (int)(sizeof(run_lens) / sizeof(run_lens[0]))];
+                const int64_t take = std::min<int64_t>(want, Tr - o);
+                for (int64_t j = 0; j < take; ++j) { sorted[(size_t)o] = (int32_t)o; ++o; }
+            }
+        }
+        off[(size_t)cfg.E] = (int32_t)o;
+
+        /* Populate sparse activations covering all 4 zero-skipping regimes:
+         *   1. Whole-row all zero (xs=1.0f, q=0)
+         *   2. ~77% of 128-K blocks all zero (half with xs=1.0f & q=0, half with xs=0.0f & q!=0)
+         *   3. Partial-lane zero blocks (half of lanes 0, half non-zero)
+         *   4. Fully dense non-zero blocks */
+        const int64_t Ma = cfg.sorted ? Tr : cfg.Mtok;
+        std::vector<int8_t> ha((size_t)(Ma * cfg.K), 0);
+        std::vector<float> has((size_t)(Ma * nkb), 1.0f);
+        for (int64_t row = 0; row < Ma; ++row) {
+            if (row == 0) continue; /* whole-row all zero (xs=1.0f, q=0) */
+            for (int64_t kb = 0; kb < nkb; ++kb) {
+                const uint64_t roll = rnd() % 100;
+                if (roll < 40) {
+                    /* relu2_clamped_had_quant_i8g all-zero contract: xs=1.0f, q=0 */
+                    has[(size_t)(row * nkb + kb)] = 1.0f;
+                } else if (roll < 77) {
+                    /* zero-scale block with non-zero q bytes */
+                    has[(size_t)(row * nkb + kb)] = 0.0f;
+                    for (int64_t c = 0; c < 128; ++c)
+                        ha[(size_t)(row * cfg.K + kb * 128 + c)] = (int8_t)((int)(rnd() % 255) - 127);
+                } else if (roll < 88) {
+                    /* partial-lane zero block (even lanes zero, odd lanes active) */
+                    has[(size_t)(row * nkb + kb)] = std::ldexp(1.0f + (float)(rnd() % 64) / 64.0f, -7);
+                    for (int64_t lane = 0; lane < 32; ++lane)
+                        if (lane & 1)
+                            for (int64_t c = 0; c < 4; ++c)
+                                ha[(size_t)(row * cfg.K + kb * 128 + lane * 4 + c)] =
+                                    (int8_t)((int)(rnd() % 127) - 63);
+                } else {
+                    has[(size_t)(row * nkb + kb)] = std::ldexp(1.0f + (float)(rnd() % 64) / 64.0f, -7);
+                    for (int64_t c = 0; c < 128; ++c)
+                        ha[(size_t)(row * cfg.K + kb * 128 + c)] = (int8_t)((int)(rnd() % 127) - 63);
+                }
+            }
+        }
+        void* d_a = dput(ha);
+        void* d_as = dput(has);
+        void* d_so = dput(sorted);
+        void* d_of = dput(off);
+        void* d_y = dalloc((size_t)(Tr * cfg.N) * 2);
+        const std::vector<uint16_t> poison((size_t)(Tr * cfg.N), h_to_bf16(77.0f));
+        std::vector<RadTensor> ts = { T(d_a, RAD_I8, { Ma, cfg.K }),
+            T(d_as, RAD_F32, { Ma, nkb }),
+            T(wt[0], lw.dtype, { (cfg.E + 1) / 2, cfg.N, cfg.K }),
+            T(stb[0], ls.dtype, { (cfg.E + 1) / 2, cfg.N, nkb }),
+            T(d_so, RAD_I32, { Tr }), T(d_of, RAD_I32, { cfg.E + 1 }),
+            T(wt[1], lw.dtype, { cfg.E / 2, cfg.N, cfg.K }),
+            T(stb[1], ls.dtype, { cfg.E / 2, cfg.N, nkb }),
+            T(d_y, RAD_BF16, { Tr, cfg.N }) };
+        for (int i : { 2, 3, 6, 7 }) ts[(size_t)i].stride[0] = 0;
+
+        auto run_z = [&](int zmode, int chain_v, std::vector<uint16_t>& out) -> bool {
+            set_zskip(zmode);
+            if (set_htf) set_htf(1);
+            std::vector<RadParam> ps = { PI("M", cfg.Mtok), PI("N", cfg.N), PI("K", cfg.K),
+                PI("n_expert", cfg.E), PI("top_k", cfg.top_k), PI("group", 128),
+                PS("a_order", cfg.sorted ? "sorted" : "token"), PS("dtype", "i8a8h"),
+                PI("N_odd", cfg.N), PI("K_odd", cfg.K), PI("parts", 1),
+                PI("a_group", 128), PI("chain", chain_v) };
+            RadArgs a = make_args(ts, ps, r);
+            dput_into(d_y, poison);
+            const int rc = r->launch(&a, (RadStream)nullptr);
+            const bool fine = rc == RAD_OK && st_stream_sync(nullptr) == hipSuccess;
+            if (fine) dget_into(d_y, out);
+            return fine;
+        };
+
+        std::vector<uint16_t> y0((size_t)(Tr * cfg.N)), y1((size_t)(Tr * cfg.N)),
+                              y2((size_t)(Tr * cfg.N)), y2_ch((size_t)(Tr * cfg.N));
+        const bool f0 = run_z(0, 0, y0);
+        const bool f1 = run_z(1, 0, y1);
+        const bool f2 = run_z(2, 0, y2);
+        const bool f2c = run_z(2, 1, y2_ch);
+        set_zskip(-1);
+        if (set_htf) set_htf(-1);
+
+        int64_t diff1 = 0, diff2 = 0, diff2c = 0;
+        if (f0 && f1 && f2 && f2c) {
+            for (size_t i = 0; i < y0.size(); ++i) {
+                if (y0[i] != y1[i]) ++diff1;
+                if (y0[i] != y2[i]) ++diff2;
+                if (y0[i] != y2_ch[i]) ++diff2c;
+            }
+        }
+        ok(cfg.name, f0 && f1 && f2 && f2c && diff1 == 0 && diff2 == 0 && diff2c == 0,
+           "diff1=" + std::to_string(diff1) + " diff2=" + std::to_string(diff2) +
+           " diff2_chain=" + std::to_string(diff2c));
+        dfree_all();
+    }
+}
+
 /* --perfmoe's IQR rows: moe_gemm_iqr at Qwen3.8-Flash-Next's per-rank shapes (gate_up 768:512 rows
  * by 2560 in two parts, gathered by token; down 2560 rows by 384:256, sorted rows), every expert
  * its own buffer of random codes, at three, four and five bits. `iters` launches queued behind
@@ -45582,6 +45741,7 @@ static void device_phase(const Plugin& pl) {
             moe_iqr_pack_case(pl, 4096, true, 2, 15);
             moe_iqr_pack_case(pl, 4096, true, 2, 16);
             moe_iqr_htf_case(pl);
+            moe_iqr_zskip_case(pl);
         }
         if (sel("moe_gemm_w4a8i8_sparse6")) {
             for (int skip = 0; skip < 6; ++skip)

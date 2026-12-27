@@ -2619,7 +2619,13 @@ void Engine::probe_arena_levels() {
     const int64_t per_seq = std::max<int64_t>(1 + std::max(cfg_.n_spec, 0), drafter_.block);
     const int64_t rows_min = cfg_.max_seqs * per_seq;
     while (lo < rows_min) lo <<= 1;
-    lo = std::max<int64_t>(lo, 256);
+    int64_t min_level = 256;
+    if (const char* ev = std::getenv("RADIANCE_ARENA_MIN_LEVEL")) {
+        char* endp = nullptr;
+        const long long v = std::strtoll(ev, &endp, 10);
+        if (endp != ev && v >= 1) min_level = (int64_t)v;
+    }
+    lo = std::max<int64_t>(lo, min_level);
     arena_span_rows_ = 0;
     const int64_t span_rows = cfg_.prefill_span > 1 ? prefill_shared_tok(cfg_) : 0;
     const std::vector<int64_t> want = arena_ladder(lo, cfg_.max_tok, span_rows, chunk_raised_);

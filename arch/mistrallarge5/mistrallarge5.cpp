@@ -476,6 +476,12 @@ struct Model {
     bool    lane1_overlap = false;
     bool    weight_pf = false;
     bool    fin_active = false;
+    bool    shexp_overlap = true;
+    int     shexp_overlap_mode = 2; /* 0=off, 1=always, 2=narrow only (T <= dl_max_t) */
+    int     early_routed_prep = 1;  /* 0=off, 1=before mixer, 2=dual-lane beside mixer (T<=dl_max_t), 3=prefill-only (T>dl_max_t) */
+    int64_t dl_min_t = 1;
+    int64_t dl_max_t = 64;
+    int64_t moe_pass_rows = 4096;
     int64_t trunk_g8 = RAD_SCALE_GROUP;
     rad_buf embd = 0, S = 0, rd = 0, y = 0, final_hidden = 0, logit_input = 0, logits = 0;
     rad_buf b_proj_on = 0, b_row_gates = 0;
@@ -709,7 +715,11 @@ static int probe_trunk(RadBuilder* b, Model& m, const Shape& s, const RadBuildCt
     if (const char* mr = std::getenv("RADIANCE_ML5_MOE_ROWS"); mr && *mr) {
         const int64_t r = std::strtoll(mr, nullptr, 10);
         if (r > 0 && r < m.g.max_tok) m.moe_cfg.rows = r;
+    } else if (const char* mr2 = std::getenv("RADIANCE_ML5_MOE_PASS_ROWS"); mr2 && *mr2) {
+        const int64_t r = std::strtoll(mr2, nullptr, 10);
+        if (r > 0 && r < m.g.max_tok) m.moe_cfg.rows = r;
     }
+    m.moe_pass_rows = m.moe_cfg.rows > 0 ? m.moe_cfg.rows : m.g.max_tok;
     /* Keep shortcut-overlap opt-in under auto: opening a second AQL queue (lane1) on multi-rank
      * gfx1201 triggers MES multi-queue scheduling stalls (+100% decode regression on Flash 422B
      * expert_tiered and intermittent -34% slow boots on Nano 95B all_vram). */
@@ -1168,6 +1178,39 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
 
     m.gdp_cfg = s.gdp;
     m.gdp_cfg.n_head = s.gdp.n_head_all / world;
+    {
+        int64_t gdp_pass = 4096;
+        if (const char* ev = std::getenv("RADIANCE_ML5_GDP_PASS_ROWS")) {
+            char* endp = nullptr;
+            const long long v = std::strtoll(ev, &endp, 10);
+            if (endp != ev && v >= 0) gdp_pass = (int64_t)v;
+        }
+        m.gdp_cfg.pass_rows = gdp_pass;
+    }
+    {
+        const char* ev = std::getenv("RADIANCE_ML5_SHEXP_OVERLAP");
+        if (!ev || !*ev) m.shexp_overlap_mode = 2;
+        else if (std::strcmp(ev, "0") == 0) m.shexp_overlap_mode = 0;
+        else if (std::strcmp(ev, "1") == 0) m.shexp_overlap_mode = 1;
+        else m.shexp_overlap_mode = 2;
+        m.shexp_overlap = (m.shexp_overlap_mode != 0);
+    }
+    {
+        const char* ev = std::getenv("RADIANCE_ML5_EARLY_ROUTED_PREP");
+        if (!ev || !*ev) m.early_routed_prep = 1;
+        else m.early_routed_prep = (int)std::atoi(ev);
+        if (m.early_routed_prep < 0) m.early_routed_prep = 0;
+        if (m.early_routed_prep > 3) m.early_routed_prep = 3;
+    }
+    {
+        const char* ev = std::getenv("RADIANCE_ML5_DUAL_LANE_MIN_T");
+        m.dl_min_t = (ev && *ev) ? std::max<int64_t>(0, (int64_t)std::atoll(ev))
+                                 : (m.shexp_overlap ? (int64_t)1 : (int64_t)256);
+    }
+    {
+        const char* ev = std::getenv("RADIANCE_ML5_DL_MAX_T");
+        m.dl_max_t = (ev && *ev) ? std::max<int64_t>(0, (int64_t)std::atoll(ev)) : (int64_t)64;
+    }
     m.moe_shape = s.moe;
     const uint32_t kv_dt = rad_kv_cache_dtype(ctx, RAD_BF16);
     if (kv_dt != RAD_BF16 && kv_dt != RAD_F8E4M3) {
@@ -1586,14 +1629,38 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
         }
     }
     if (m.dual_lane) {
+        const bool erp = m.early_routed_prep > 0;
+        const bool erp2 = m.early_routed_prep == 2;
         const rad_buf cbufs[] = {
-            m.S, m.y, m.act.x, m.act.cq(), m.act.cs(),
+            m.S, m.y, m.act.x, m.act.q, m.act.s, m.act.q8, m.act.s8,
             m.moe_wire.moe.edn, m.moe_wire.moe.ew,
             lane1_gather_inv ? m.moe_wire.moe.inv : (rad_buf)0,
             lane1_gather_sorted ? m.moe_wire.moe.sorted : (rad_buf)0,
             m.moe_wire.lat.x,
-            m.moe_wire.ln.x, m.moe_wire.ln.cq(), m.moe_wire.ln.cs(),
+            m.moe_wire.ln.x, m.moe_wire.ln.q, m.moe_wire.ln.s, m.moe_wire.ln.q8, m.moe_wire.ln.s8,
             m.b_row_gates,
+            m.shexp_overlap ? m.moe_wire.sup : (rad_buf)0,
+            m.shexp_overlap ? m.moe_wire.sff.x : (rad_buf)0,
+            m.shexp_overlap ? m.moe_wire.sff.q : (rad_buf)0,
+            m.shexp_overlap ? m.moe_wire.sff.s : (rad_buf)0,
+            m.shexp_overlap ? m.moe_wire.sff.q8 : (rad_buf)0,
+            m.shexp_overlap ? m.moe_wire.sff.s8 : (rad_buf)0,
+            m.shexp_overlap ? m.moe_wire.sout : (rad_buf)0,
+            erp ? m.moe_wire.lat.q : (rad_buf)0,
+            erp ? m.moe_wire.lat.s : (rad_buf)0,
+            erp ? m.moe_wire.lat.q8 : (rad_buf)0,
+            erp ? m.moe_wire.lat.s8 : (rad_buf)0,
+            erp ? m.moe_wire.moe.logits : (rad_buf)0,
+            erp ? m.moe_wire.moe.ids : (rad_buf)0,
+            erp ? m.moe_wire.moe.sorted : (rad_buf)0,
+            erp ? m.moe_wire.moe.eoff : (rad_buf)0,
+            erp ? m.moe_wire.moe.ecnt : (rad_buf)0,
+            erp ? m.moe_wire.moe.inv : (rad_buf)0,
+            erp2 ? m.route.x : (rad_buf)0,
+            erp2 ? m.route.q : (rad_buf)0,
+            erp2 ? m.route.s : (rad_buf)0,
+            erp2 ? m.route.q8 : (rad_buf)0,
+            erp2 ? m.route.s8 : (rad_buf)0,
         };
         for (rad_buf cb : cbufs)
             if (cb) RAD_ARCH_TRY(rad_buf_concurrent(b, cb));
@@ -1846,6 +1913,11 @@ static void step(RadCtx* c, const RadBatch* batch) {
             l.moe.step_routed(c, batch);
             rad_lane(c, 0);
         }
+        const bool can_early_prep =
+            !ov && l.bl.ffn == 'E' && m.early_routed_prep > 0 && m.dual_lane &&
+            T <= m.moe_pass_rows && (m.early_routed_prep != 3 || T > m.dl_max_t) &&
+            l.ffn_junc.op_arw && l.moe.can_overlap();
+        NemoChonkMoe::PrepState early_prep{};
         struct Fc1Ahead {
             const Layer* l;
             int64_t T;
@@ -1856,47 +1928,97 @@ static void step(RadCtx* c, const RadBatch* batch) {
                 s->done = true;
             }
         } fc1_ahead{ &l, T, false };
-        const bool do_fc1_ahead = !ov && l.route_ahead_ok && batch->phase == RAD_PHASE_DECODE &&
+        const bool do_fc1_ahead = !ov && !can_early_prep && l.route_ahead_ok &&
+                                  batch->phase == RAD_PHASE_DECODE &&
                                   T > 0 && T <= route_ahead_max_t;
-        if (l.bl.mixer == 'M')
-            l.gdp.step(c, batch, do_fc1_ahead ? &Fc1Ahead::issue : nullptr, &fc1_ahead);
-        else
-            l.sdsa.step(c, batch);
+        if (can_early_prep) {
+            if (m.early_routed_prep == 2 && T <= m.dl_max_t) {
+                /* Variant B: run routed prep on lane 1 beside mixer on lane 0 (0 collectives). */
+                rad_lane_join(c, 0, 1);
+                rad_lane(c, 1);
+                early_prep = l.moe.step_routed_prep(c, batch, T);
+                rad_lane(c, 0);
+                if (l.bl.mixer == 'M') l.gdp.step(c, batch);
+                else                   l.sdsa.step(c, batch);
+                rad_lane_join(c, 1, 0);
+            } else {
+                /* Variant A: run routed prep before mixer so routing/scatter/CPU-TAIL overlap mixer. */
+                early_prep = l.moe.step_routed_prep(c, batch, T);
+                if (l.bl.mixer == 'M') l.gdp.step(c, batch);
+                else                   l.sdsa.step(c, batch);
+            }
+        } else {
+            if (l.bl.mixer == 'M')
+                l.gdp.step(c, batch, do_fc1_ahead ? &Fc1Ahead::issue : nullptr, &fc1_ahead);
+            else
+                l.sdsa.step(c, batch);
+        }
         if (l.bl.ffn) {
-            if (!ov && batch->phase == RAD_PHASE_DECODE && l.bl.ffn == 'E' &&
+            if (!ov && !can_early_prep && batch->phase == RAD_PHASE_DECODE && l.bl.ffn == 'E' &&
                 l.moe.moe.glm_router.projection)
                 prefetch_beside(c, l.op_pf_router_v && T >= kVerifyRows ? l.op_pf_router_v
                                                                         : l.op_pf_router,
                                 l.moe.moe.glm_router.projection, T);
-            static const int64_t dual_lane_min_t = [] {
-                const char* e = std::getenv("RADIANCE_ML5_DUAL_LANE_MIN_T");
-                return (e && e[0]) ? std::max<int64_t>(0, std::atoll(e)) : 256;
-            }();
-            if (!ov && l.bl.ffn == 'E' && m.dual_lane && batch->phase == RAD_PHASE_PREFILL &&
-                T > dual_lane_min_t && l.ffn_junc.op_arw && l.moe.can_overlap()) {
-                /* Overlap #1: mixer wide-residual all-reduce/read (lane 1) beside routed MoE
-                 * compute over m.route (lane 0). Acyclic cross-join orders m.act into shared and
-                 * routed outputs into the latent collective, then Overlap #2 runs the latent
-                 * collective (lane 1) beside the shared expert (lane 0) before fc2. */
-                rad_lane_join(c, 0, 1);
-                rad_lane(c, 1);
-                l.ffn_junc.step(c, T);
-                rad_lane(c, 0);
-                l.moe.step_routed_compute(c, batch, T, fc1_ahead.done);
-                rad_lane_join(c, 1, 0);
-                rad_lane_join(c, 0, 1);
-                rad_lane(c, 1);
-                l.moe.step_routed_ar_norm(c, T);
-                rad_lane(c, 0);
-                l.moe.step_shared(c, T);
-                rad_lane_join(c, 1, 0);
-                l.moe.step_routed_finish(c, T);
+            const bool use_dl =
+                !ov && l.bl.ffn == 'E' && m.dual_lane && l.ffn_junc.op_arw && l.moe.can_overlap() &&
+                (m.shexp_overlap ? (T >= m.dl_min_t)
+                                 : (batch->phase == RAD_PHASE_PREFILL && T > m.dl_min_t));
+            if (use_dl) {
+                const bool allow_shexp_ovl =
+                    m.shexp_overlap_mode == 1 || (m.shexp_overlap_mode == 2 && T <= m.dl_max_t);
+                if (m.shexp_overlap && allow_shexp_ovl) {
+                    /* Overlap shared expert + ffn_junc (lane 1) beside routed MoE GEMMs (lane 0),
+                     * joining BEFORE step_routed_ar_norm so collectives stay strictly serialized. */
+                    rad_lane_join(c, 0, 1);
+                    rad_lane(c, 1);
+                    l.ffn_junc.step(c, T);
+                    l.moe.step_shared(c, T);
+                    rad_lane(c, 0);
+                    if (can_early_prep) l.moe.step_routed_gemms(c, T, early_prep);
+                    else                l.moe.step_routed_compute(c, batch, T, fc1_ahead.done);
+                    rad_lane_join(c, 1, 0);
+                    l.moe.step_routed_ar_norm(c, T);
+                    l.moe.step_routed_finish(c, T);
+                } else if (m.shexp_overlap) {
+                    /* Prefill gate (mode=2, T > dl_max_t): serialize ffn_junc before MoE so lane-1
+                     * ar_wres never starves WGPs/PCIe behind large prefill MoE GEMMs. */
+                    l.ffn_junc.step(c, T);
+                    l.moe.step_shared(c, T);
+                    if (can_early_prep) l.moe.step_routed_gemms(c, T, early_prep);
+                    else                l.moe.step_routed_compute(c, batch, T, fc1_ahead.done);
+                    l.moe.step_routed_ar_norm(c, T);
+                    l.moe.step_routed_finish(c, T);
+                } else {
+                    /* Overlap #1: mixer wide-residual all-reduce/read (lane 1) beside routed MoE
+                     * compute over m.route (lane 0). Acyclic cross-join orders m.act into shared and
+                     * routed outputs into the latent collective, then Overlap #2 runs the latent
+                     * collective (lane 1) beside the shared expert (lane 0) before fc2. */
+                    rad_lane_join(c, 0, 1);
+                    rad_lane(c, 1);
+                    l.ffn_junc.step(c, T);
+                    rad_lane(c, 0);
+                    if (can_early_prep) l.moe.step_routed_gemms(c, T, early_prep);
+                    else                l.moe.step_routed_compute(c, batch, T, fc1_ahead.done);
+                    rad_lane_join(c, 1, 0);
+                    rad_lane_join(c, 0, 1);
+                    rad_lane(c, 1);
+                    l.moe.step_routed_ar_norm(c, T);
+                    rad_lane(c, 0);
+                    l.moe.step_shared(c, T);
+                    rad_lane_join(c, 1, 0);
+                    l.moe.step_routed_finish(c, T);
+                }
             } else {
                 l.ffn_junc.step(c, T);
                 if (l.bl.ffn == '-') l.dense.step(c, batch);
                 else if (ov) {
                     rad_lane_join(c, 1, 0);
                     l.moe.step_finish(c, batch);
+                } else if (can_early_prep) {
+                    l.moe.step_routed_gemms(c, T, early_prep);
+                    l.moe.step_routed_ar_norm(c, T);
+                    l.moe.step_shared(c, T);
+                    l.moe.step_routed_finish(c, T);
                 } else {
                     l.moe.step(c, batch, fc1_ahead.done);
                 }
@@ -1957,6 +2079,7 @@ static int probe(const RadModelMeta* meta, RadArchProbe* out) {
      * (mtp.n_layers 1) reports its draft depth (mtp.depth, 3 in the release), so `auto` resolves to
      * it; a serial head runs at any depth, so it is not fixed. Without the head, `auto` is 0. */
     out->shape_probe_ok = 1;
+    out->ckpt_snap_ok = 1;
     out->kv_fp8_ok = 1;
     out->ar_slots_bounded = 1;
     out->control_vector_ok = 1;
