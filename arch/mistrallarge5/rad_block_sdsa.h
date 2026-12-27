@@ -655,25 +655,24 @@ struct Sdsa {
             }
         }
         if (w.distributed) {
-            // A slice splits into R query rows per rank (up to kPrefillRows/4). row_part
-            // rebases cu_seqlens for the local selector, even inside a multi-sequence
-            // chunk; M ranges so slices of 128..256 rows (a multiple of 4) all run.
+            // A complete slice splits into 64 query rows per rank. row_part rebases
+            // cu_seqlens for the local selector, even inside a multi-sequence chunk.
             constexpr int64_t R = kPrefillRows / 4;
             op_row_score = rw(b, RAD_OP(b, "dsa_token_score",
-                RAD_PARAMS(RAD_RANGE("M", 1, R), RAD_INT("n", kIdxDim), RAD_INT("heads", kIdxHeads),
+                RAD_PARAMS(RAD_INT("M", R), RAD_INT("n", kIdxDim), RAD_INT("heads", kIdxHeads),
                            RAD_INT("window", 0), RAD_INT("block_size", kKvBlock), RAD_INT("seqs", g.max_seqs),
                            RAD_STR("dtype", "fp8_e4m3"), RAD_INT("row_part", g.rank)), RAD_NOWEIGHTS),
                 { w.iqq, w.iqs, w.gate }, { w.scores, w.row_cu });
             op_row_select = rw(b, RAD_OP(b, "dsa_token_select",
-                RAD_PARAMS(RAD_RANGE("M", 1, R), RAD_INT("topk", kTopk), RAD_INT("window", 0),
+                RAD_PARAMS(RAD_INT("M", R), RAD_INT("topk", kTopk), RAD_INT("window", 0),
                            RAD_INT("block_size", core_bs), RAD_INT("seqs", g.max_seqs)), RAD_NOWEIGHTS),
                 { w.scores, w.row_cu }, { w.row_slots, w.row_lengths });
             // As in the GLM indexer, f32 is a raw four-byte all-gather, without conversion.
             op_row_ids = rw(b, RAD_OP(b, "all_gather",
-                RAD_PARAMS(RAD_INT("world_size", 4), RAD_RANGE("numel", kTopk, R*kTopk), RAD_STR("dtype", "f32")),
+                RAD_PARAMS(RAD_INT("world_size", 4), RAD_INT("numel", R*kTopk), RAD_STR("dtype", "f32")),
                 RAD_NOWEIGHTS), { w.row_slots }, { w.slots });
             op_row_len = rw(b, RAD_OP(b, "all_gather",
-                RAD_PARAMS(RAD_INT("world_size", 4), RAD_RANGE("numel", 1, R), RAD_STR("dtype", "f32")),
+                RAD_PARAMS(RAD_INT("world_size", 4), RAD_INT("numel", R), RAD_STR("dtype", "f32")),
                 RAD_NOWEIGHTS), { w.row_lengths }, { w.length });
             if (!op_row_score || !op_row_select || !op_row_ids || !op_row_len) return RAD_E_INVAL;
             if (multi_chunk) RAD_ARCH_TRY(rad_op_reads(b, op_row_score, RAD_BUFS(w.cu_part)));
@@ -903,10 +902,7 @@ struct Sdsa {
         return w.distributed && rows <= kDecodeRows && cols >= 65536 && cols % 64 == 0;
     }
     bool split_rows(int64_t rows, int64_t cols) const {
-        /* Any multiple-of-4 run of >=128 rows: row_select walks it in <=kPrefillRows
-         * slices, each split evenly across the 4 ranks (R = slice/4 <= 64, the buffer
-         * capacity and the ops' M range). */
-        return w.distributed && rows >= 128 && rows % 4 == 0 && cols >= 16384;
+        return w.distributed && rows == kPrefillRows && cols >= 16384;
     }
 
     // Only the best K candidates from each rank can be in the global top K.
@@ -945,33 +941,22 @@ struct Sdsa {
     }
 
     void row_select(RadCtx* ctx, const RadKVGroupBatch* cb, const RadKVGroupBatch* ib,
-                    int64_t first, int64_t rows, int64_t seqs, const int32_t* positions,
-                    RadOperand cu) const {
+                    int64_t first, int64_t seqs, const int32_t* positions, RadOperand cu) const {
+        constexpr int64_t T = kPrefillRows, R = T / 4;
         const int64_t pages = ib->block_table_pitch;
-        /* Walk the run in slices of at most kPrefillRows rows (split_rows guarantees a
-         * multiple of 4, so every slice, including the last, splits evenly: R = T/4). */
-        for (int64_t off = 0; off < rows; off += kPrefillRows) {
-            const int64_t T = std::min<int64_t>(kPrefillRows, rows - off);
-            const int64_t R = T / 4;
-            const auto scores = brows(w.scores, R * pages * kKvBlock);
-            RAD_ISSUE_N(ctx, op_row_score, R,
-                        brow_slice(w.iqq, (first + off) * idx_heads, T * idx_heads, kIdxDim),
-                        brow_slice(w.iqs, (first + off) * idx_heads, T * idx_heads, 1),
-                        brow_slice(w.gate, first + off, T, idx_heads),
-                        kv_cache(caches.index, layer),
-                        praw2(ib->block_table, RAD_I32, seqs, pages),
-                        praw(positions + first + off, RAD_I32, T), cu,
-                        scores, brows(w.row_cu, seqs + 1));
-            RAD_ISSUE_N(ctx, op_row_select, R, scores,
-                        praw2(cb->block_table, RAD_I32, seqs, cb->block_table_pitch),
-                        praw(positions + first + off + g.rank * R, RAD_I32, R),
-                        brows(w.row_cu, seqs + 1),
-                        brows(w.row_slots, R), brows(w.row_lengths, R));
-            RAD_ISSUE_N(ctx, op_row_ids, R*kTopk, brows(w.row_slots, R),
-                        brow_slice(w.slots, first + off, T, kTopk));
-            RAD_ISSUE_N(ctx, op_row_len, R, brows(w.row_lengths, R),
-                        brow_slice(w.length, first + off, T, 1));
-        }
+        const auto scores = brows(w.scores, R * pages * kKvBlock);
+        RAD_ISSUE_N(ctx, op_row_score, R,
+                    brow_slice(w.iqq, first * idx_heads, T * idx_heads, kIdxDim),
+                    brow_slice(w.iqs, first * idx_heads, T * idx_heads, 1),
+                    brow_slice(w.gate, first, T, idx_heads), kv_cache(caches.index, layer),
+                    praw2(ib->block_table, RAD_I32, seqs, pages), praw(positions, RAD_I32, T), cu,
+                    scores, brows(w.row_cu, seqs + 1));
+        RAD_ISSUE_N(ctx, op_row_select, R, scores,
+                    praw2(cb->block_table, RAD_I32, seqs, cb->block_table_pitch),
+                    praw(positions + g.rank * R, RAD_I32, R), brows(w.row_cu, seqs + 1),
+                    brows(w.row_slots, R), brows(w.row_lengths, R));
+        RAD_ISSUE_N(ctx, op_row_ids, R*kTopk, brows(w.row_slots, R), brow_slice(w.slots, first, T, kTopk));
+        RAD_ISSUE_N(ctx, op_row_len, R, brows(w.row_lengths, R), brow_slice(w.length, first, T, 1));
     }
 
     void step(RadCtx* ctx, const RadBatch* batch) const {
@@ -1118,7 +1103,7 @@ struct Sdsa {
                     key_select(ctx, cb, ib, 0, T, S, praw(batch->positions, RAD_I32, T),
                                praw(batch->cu_seqlens, RAD_I32, S + 1));
                 } else if (split_rows(T, live_cols)) {
-                    row_select(ctx, cb, ib, 0, T, S, batch->positions,
+                    row_select(ctx, cb, ib, 0, S, batch->positions,
                                praw(batch->cu_seqlens, RAD_I32, S + 1));
                 } else if (!w.striped && !split_prefill && T <= single_lim) {
                     const RadOperand sc = brows(w.scores, T * live_cols);
@@ -1148,7 +1133,7 @@ struct Sdsa {
                             ? brows(w.cu_part, S + 1)
                             : praw(batch->cu_seqlens, RAD_I32, S + 1);
                         if (split_rows(rn, live_cols)) {
-                            row_select(ctx, cb, ib, r0, rn, S, batch->positions, cu_opd);
+                            row_select(ctx, cb, ib, r0, S, batch->positions + r0, cu_opd);
                             continue;
                         }
                         if (w.striped) {

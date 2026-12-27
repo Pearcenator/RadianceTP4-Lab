@@ -297,9 +297,7 @@ inline int GdpQ::declare(RadBuilder* b, Names& nm, const Geom& geom, const Confi
               (!g.dtype || !std::strcmp(g.dtype, "bf16"));
     fuse_gate = fuse_ab && op_gate_fused != 0 && (H % 2 == 0);
     const char* fuse_conv_env = std::getenv("RADIANCE_ML5_GDP_FUSE_CONV");
-    /* Default on wherever fuse_ab geometry holds (the fused gdp_chunk prep computes
-     * conv + [a | b] from raw w.in / w.h.x); RADIANCE_ML5_GDP_FUSE_CONV=0 escapes. */
-    fuse_prefill = fuse_ab && !(fuse_conv_env && !std::strcmp(fuse_conv_env, "0"));
+    fuse_prefill = fuse_ab && fuse_conv_env && !std::strcmp(fuse_conv_env, "1");
     const bool has_lb = std::isfinite(cfg.lower_bound);
     const RadParam pu_gate[] = {
         RAD_RANGE("M", 1, g.max_tok), RAD_INT("heads", H), RAD_INT("head_k", cfg.head_k),
