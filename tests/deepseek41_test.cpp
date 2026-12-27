@@ -476,7 +476,7 @@ TEST(ds41_sizing_declares_name_the_real_graph_at_a_deep_context) {
  * gather and index_sel, and score a prompt's rows with the kernel the whole step takes. */
 TEST(ds41_rank_split_covers_every_row_once) {
     for (const int64_t aw : { 2, 3, 4, 6 }) for (const int64_t max_tok : { 256, 1024, 4096, 8192 }) {
-        deepseek41::Model m{ deepseek41::CedConfig{} };
+        deepseek41::Model m(deepseek41::CedConfig{});
         m.g.world = (int)aw;
         m.aw = (int)aw;
         m.irows = std::min<int64_t>(max_tok, 256);
@@ -508,10 +508,10 @@ TEST(ds41_rank_split_covers_every_row_once) {
 TEST(ds41_split_index_preserves_run_ownership_and_gather_order) {
     for (int world : { 2, 3, 4, 6 }) for (int rank = 0; rank < world; ++rank) {
         Ds41Meta dm(1);
-        dm.meta.n_expert = 32;
+        dm.meta.n_expert = 48;   /* even whole experts per rank at worlds 2, 3, 4 and 6 */
         for (size_t i = 0; i < dm.k.size(); ++i) {
             if (dm.k[i] == "deepseek41.attention.output_group_count") dm.vp[i] = "4";
-            if (dm.k[i] == "deepseek41.expert_count") dm.vp[i] = "32";
+            if (dm.k[i] == "deepseek41.expert_count") dm.vp[i] = "48";
             if (dm.k[i] == "deepseek41.attention.indexer.top_k") dm.vp[i] = "512";
         }
         RadBuildCtx c = ds41_ctx(RAD_F8E4M3, rank, world);
@@ -2454,10 +2454,12 @@ TEST(ds41_iq8r_head_declares_the_i8a8h_gemm_and_other_heads_declare_as_before) {
         CHECK_EQ(h->issued_cast, 0);
         CHECK_EQ(h->issued_logits_gemm, 1);   /* a decode step issues the trunk's head */
     }
-    /* Golden hashes updated for PR #7 (`mw.inv` expert inverse map + `idx_short` default-on):
+    /* Golden hashes updated for PR #7 (`mw.inv` expert inverse map + `idx_short` default-on),
+     * then for Codeberg #1825 (index_score keep operand) and #1826 (index_sel sel_rows):
      * a bf16 or int8 head's graph is unaffected by the IQ8R head path. */
-    CHECK_EQ(plain->graph, (uint64_t)0xe4bed37474828065ULL);
-    CHECK_EQ(i8->graph, (uint64_t)0x17a9327a7f96df8bULL);
+    CHECK_EQ(plain->graph, (uint64_t)0x1d63b82d110fe06dULL);
+    CHECK_EQ(i8->graph, (uint64_t)0xf2a2cf979e85bdf3ULL);
+    CHECK_EQ(q->graph, (uint64_t)0xc6f08c9515d11a88ULL);
     std::fprintf(stderr, "ds41 head graph hash: bf16 %016llx i8 %016llx iq8r %016llx\n",
                  (unsigned long long)plain->graph, (unsigned long long)i8->graph,
                  (unsigned long long)q->graph);
