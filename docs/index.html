@@ -16,6 +16,7 @@
       --muted: #8b949e;
       --accent: #e5484d;
       --prefill: #f59e0b;
+      --conc: #38bdf8;
       --good: #3fb950;
       --warn: #f85149;
       --grid: #21262d;
@@ -36,6 +37,7 @@
       --muted: #59636e;
       --accent: #cf222e;
       --prefill: #b45309;
+      --conc: #0284c7;
       --good: #1a7f37;
       --warn: #cf222e;
       --grid: #eaeef2;
@@ -703,7 +705,9 @@
               <th class="num"><button type="button" data-sort="code">Code</button></th>
               <th class="num"><button type="button" data-sort="reasoning">Reasoning</button></th>
               <th class="num"><button type="button" data-sort="prefill64">Prefill 64K</button></th>
-              <th class="num"><button type="button" data-sort="prefill16">Prefill 16K</button></th>
+              <th class="num"><button type="button" data-sort="c4">c=4</button></th>
+              <th class="num"><button type="button" data-sort="c8">c=8</button></th>
+              <th class="num"><button type="button" data-sort="c16">c=16</button></th>
               <th class="num"><button type="button" data-sort="ttft">TTFT p50</button></th>
               <th class="num"><button type="button" data-sort="delta">vs Prior</button></th>
             </tr>
@@ -721,16 +725,33 @@
   </div>
 
   <script>
-    const DASHBOARD_DATA_VERSION = "20261227T044823Z-8d333527";
+    const DASHBOARD_DATA_VERSION = "20261227T044823Z-560a7faa";
     const prefill64Tps = r => r?.prefill?.depths?.["64000"]?.pp_tps ?? (r?.prefill?.headline_depth === 64000 ? r.prefill?.headline_tps : null) ?? null;
+
+    function concTps(r, lvl) {
+      const c = r.concurrency;
+      if (c && c[String(lvl)] != null) {
+        const v = c[String(lvl)];
+        const n = typeof v === "number" ? v : v.aggregate_tps;
+        if (n != null && isFinite(n) && n > 0) return n;
+      }
+      const re = new RegExp(`\\bc\\s*=?\\s*${lvl}\\s*[=:]?\\s*([0-9]+(?:\\.[0-9]+)?)`);
+      const m1 = re.exec(r.notes || "");
+      if (m1) return parseFloat(m1[1]);
+      return null;
+    }
 
     const METRICS = [
       { id: "decode", label: "Weighted Decode (tok/s)", unit: "tok/s", higherBetter: true,
         get: r => r.decode?.weighted_tps ?? null, fmt: v => v.toFixed(1) },
       { id: "prefill64", label: "Prefill 64K (tok/s)", unit: "tok/s", higherBetter: true,
         get: r => prefill64Tps(r), fmt: v => Math.round(v).toLocaleString() },
-      { id: "prefill16", label: "Prefill 16K (tok/s)", unit: "tok/s", higherBetter: true,
-        get: r => r.prefill?.depths?.["16000"]?.pp_tps ?? null, fmt: v => Math.round(v).toLocaleString() },
+      { id: "c4", label: "Concurrency c=4 (tok/s)", unit: "tok/s", higherBetter: true,
+        get: r => concTps(r, 4), fmt: v => v.toFixed(1) },
+      { id: "c8", label: "Concurrency c=8 (tok/s)", unit: "tok/s", higherBetter: true,
+        get: r => concTps(r, 8), fmt: v => v.toFixed(1) },
+      { id: "c16", label: "Concurrency c=16 (tok/s)", unit: "tok/s", higherBetter: true,
+        get: r => concTps(r, 16), fmt: v => v.toFixed(1) },
       { id: "code", label: "Code Decode (tok/s)", unit: "tok/s", higherBetter: true,
         get: r => r.decode?.categories?.code?.decode_tps ?? null, fmt: v => v.toFixed(1) },
       { id: "reasoning", label: "Reasoning Decode (tok/s)", unit: "tok/s", higherBetter: true,
@@ -1075,7 +1096,9 @@
               <div class="tt-row"><span>Change</span><span>${esc(deltaStr)}</span></div>
               ${r.decode?.weighted_tps != null ? `<div class="tt-row"><span>Weighted Decode</span><span>${r.decode.weighted_tps.toFixed(1)} tok/s</span></div>` : ""}
               ${r.prefill?.depths?.["64000"]?.pp_tps != null ? `<div class="tt-row"><span>Prefill 64K</span><span>${Math.round(r.prefill.depths["64000"].pp_tps).toLocaleString()} tok/s</span></div>` : ""}
-              ${r.prefill?.depths?.["16000"]?.pp_tps != null ? `<div class="tt-row"><span>Prefill 16K</span><span>${Math.round(r.prefill.depths["16000"].pp_tps).toLocaleString()} tok/s</span></div>` : ""}
+              ${concTps(r, 4) != null ? `<div class="tt-row"><span>Concurrency c=4</span><span>${concTps(r, 4).toFixed(1)} tok/s</span></div>` : ""}
+              ${concTps(r, 8) != null ? `<div class="tt-row"><span>Concurrency c=8</span><span>${concTps(r, 8).toFixed(1)} tok/s</span></div>` : ""}
+              ${concTps(r, 16) != null ? `<div class="tt-row"><span>Concurrency c=16</span><span>${concTps(r, 16).toFixed(1)} tok/s</span></div>` : ""}
               ${r.decode?.ttft_p50_ms != null ? `<div class="tt-row"><span>TTFT p50</span><span>${r.decode.ttft_p50_ms.toFixed(0)} ms</span></div>` : ""}
               ${r.label ? `<div class="tt-meta" style="margin-top:6px;margin-bottom:0">${esc(r.label)}</div>` : ""}
             `;
@@ -1118,16 +1141,21 @@
       const maxDec = Math.max(...latest.map(r => r.decode?.weighted_tps ?? 0), 100);
       const maxPf = Math.max(
         ...latest.map(r => prefill64Tps(r) ?? 0),
-        ...latest.map(r => r.prefill?.depths?.["16000"]?.pp_tps ?? 0),
         1000
+      );
+      const maxConc = Math.max(
+        ...latest.map(r => Math.max(concTps(r, 4) ?? 0, concTps(r, 8) ?? 0, concTps(r, 16) ?? 0)),
+        200
       );
 
       box.innerHTML = "";
       for (const r of latest) {
         const meta = modelMeta(r.model_key);
         const dec = r.decode?.weighted_tps ?? null;
-        const pf16 = r.prefill?.depths?.["16000"]?.pp_tps ?? null;
         const pf64 = prefill64Tps(r);
+        const c4 = concTps(r, 4);
+        const c8 = concTps(r, 8);
+        const c16 = concTps(r, 16);
         const row = document.createElement("div");
         row.className = `snap-row${r.model_key === state.focusedModel ? " active" : ""}`;
         row.tabIndex = 0;
@@ -1148,10 +1176,20 @@
             <div class="bar-track"><div class="bar-fill" style="width:${(pf64 / maxPf * 100).toFixed(1)}%;background:var(--prefill)"></div></div>
             <span class="bar-val">${Math.round(pf64).toLocaleString()} t/s</span>
           </div>` : ""}
-          ${pf16 != null ? `<div class="bar-pair">
-            <span class="bar-lbl">PF 16K</span>
-            <div class="bar-track"><div class="bar-fill" style="width:${(pf16 / maxPf * 100).toFixed(1)}%;background:var(--prefill);opacity:0.75"></div></div>
-            <span class="bar-val">${Math.round(pf16).toLocaleString()} t/s</span>
+          ${c4 != null ? `<div class="bar-pair">
+            <span class="bar-lbl">c=4</span>
+            <div class="bar-track"><div class="bar-fill" style="width:${(c4 / maxConc * 100).toFixed(1)}%;background:var(--conc);opacity:0.7"></div></div>
+            <span class="bar-val">${c4.toFixed(1)} t/s</span>
+          </div>` : ""}
+          ${c8 != null ? `<div class="bar-pair">
+            <span class="bar-lbl">c=8</span>
+            <div class="bar-track"><div class="bar-fill" style="width:${(c8 / maxConc * 100).toFixed(1)}%;background:var(--conc);opacity:0.88"></div></div>
+            <span class="bar-val">${c8.toFixed(1)} t/s</span>
+          </div>` : ""}
+          ${c16 != null ? `<div class="bar-pair">
+            <span class="bar-lbl">c=16</span>
+            <div class="bar-track"><div class="bar-fill" style="width:${(c16 / maxConc * 100).toFixed(1)}%;background:var(--conc)"></div></div>
+            <span class="bar-val">${c16.toFixed(1)} t/s</span>
           </div>` : ""}
         `;
         const select = () => { state.focusedModel = r.model_key; renderAll(); };
@@ -1244,7 +1282,7 @@
       document.getElementById("ledgerCount").textContent =
         `${visibleBase.length} run${visibleBase.length === 1 ? "" : "s"}${q ? ` matching "${state.search.trim()}"` : ""}`;
       if (!visibleBase.length) {
-        tbody.innerHTML = `<tr><td colspan="10" style="text-align:center;color:var(--muted);padding:24px;">No runs match the current filters.</td></tr>`;
+        tbody.innerHTML = `<tr><td colspan="13" style="text-align:center;color:var(--muted);padding:24px;">No runs match the current filters.</td></tr>`;
         moreWrap.innerHTML = "";
         return;
       }
@@ -1260,7 +1298,9 @@
           case "code": return r.decode?.categories?.code?.decode_tps ?? -1;
           case "reasoning": return r.decode?.categories?.reasoning?.decode_tps ?? -1;
           case "prefill64": return prefill64Tps(r) ?? -1;
-          case "prefill16": return r.prefill?.depths?.["16000"]?.pp_tps ?? -1;
+          case "c4": return concTps(r, 4) ?? -1;
+          case "c8": return concTps(r, 8) ?? -1;
+          case "c16": return concTps(r, 16) ?? -1;
           case "ttft": return r.decode?.ttft_p50_ms ?? 999999;
           case "delta": {
             const p = priors.get(r.id);
@@ -1298,7 +1338,9 @@
             <td class="num">${r.decode?.categories?.code?.decode_tps != null ? r.decode.categories.code.decode_tps.toFixed(1) : "—"}</td>
             <td class="num">${r.decode?.categories?.reasoning?.decode_tps != null ? r.decode.categories.reasoning.decode_tps.toFixed(1) : "—"}</td>
             <td class="num">${prefill64Tps(r) != null ? Math.round(prefill64Tps(r)).toLocaleString() : "—"}</td>
-            <td class="num">${r.prefill?.depths?.["16000"]?.pp_tps != null ? Math.round(r.prefill.depths["16000"].pp_tps).toLocaleString() : "—"}</td>
+            <td class="num">${concTps(r, 4) != null ? concTps(r, 4).toFixed(1) : "—"}</td>
+            <td class="num">${concTps(r, 8) != null ? concTps(r, 8).toFixed(1) : "—"}</td>
+            <td class="num">${concTps(r, 16) != null ? concTps(r, 16).toFixed(1) : "—"}</td>
             <td class="num">${r.decode?.ttft_p50_ms != null ? `${r.decode.ttft_p50_ms.toFixed(0)} ms` : "—"}</td>
             <td class="num">${deltaHtml}</td>
           </tr>
