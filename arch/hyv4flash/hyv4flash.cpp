@@ -120,6 +120,7 @@ struct Model {
     std::vector<Engram*> eg_all;
     Tap t_embed{}, t_hc_head{}, t_final{};
     bool force_absorbed = false;
+    bool prefill_pipe = false;   /* FFN-side two-half prefill pipe (RADIANCE_HY4_PREFILL_PIPE) */
     Calib calib{};   /* --calib-dir: the trunk's Hessians (hyv4flash_calib.h) */
     Codes codes{};   /* int8 and FP8 activation pairs (hyv4flash_common.h, Lin) */
     Vision vision{}; /* the tower, served on encoder passes (hyv4flash_vision.h) */
@@ -732,6 +733,11 @@ static int buffers(RadBuilder* b, Model& m) {
          * way -- both are the model's, because a plane in a wire is charged for the whole program. */
         m.dense_out = bf("dense_out", { T, E });
         if (!m.dense_gu || !m.dense_out) return RAD_E_INVAL;
+        /* Dense layer 0 is the pipe's other arm: its junction_a is dense_out, not w.routed,
+         * so the lane-1 join + all_reduce and lane 0's down projection touch it concurrently,
+         * on disjoint row ranges -- the same mark w.routed carries in MoeWire::declare. */
+        if (g.world > 1 && prefill_pipe_on())
+            RAD_ARCH_TRY(rad_buf_concurrent(b, m.dense_out));
     }
     m.ew.all = &m.eg_all;
     if (!s.engram_layers.empty()) RAD_ARCH_TRY(m.ew.declare(b, nm, s, g));
@@ -1008,6 +1014,7 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
     {
         const char* e = std::getenv("RADIANCE_HY4_PREFILL");
         m.force_absorbed = e && !std::strcmp(e, "absorbed");
+        m.prefill_pipe = g.world > 1 && prefill_pipe_on();
         /* The indexer's numerics: HF's (the default) or vLLM's FWHT + FP8 (hyv4flash_indexer.h). */
         const char* ix = std::getenv("RADIANCE_HY4_INDEXER");
         if (ix && *ix && std::strcmp(ix, "exact") && std::strcmp(ix, "fp8") &&
@@ -1476,10 +1483,35 @@ static void step(RadCtx* c, const RadBatch* batch) {
             RAD_ISSUE_N(c, l.op_ffn_norm, rows.n, brows(m.tr.x, rows.n), RAD_W(l.ffn_gain), brows(m.tr.xn, rows.n));
         l.t_ffn_in.step(c, brows(m.tr.xn, rows.n), rows.n);
         m.calib.after_ffn_norm(c, (int)i, rows.n);
-        if (!l.ffn.step(c, queries, je)) return;
-        if (je) {
-            l.j_end.step(c, rows.n);
+        const bool pipe_ffn = je && l.j_end.op_ar_ov && m.g.world > 1 && m.prefill_pipe &&
+                              batch->phase == RAD_PHASE_PREFILL && T >= 512 && (T & 127) == 0 &&
+                              !taps_on() && !m.calib.on() && !batch->ckpt_cut &&
+                              rows.ids == nullptr && rows.n == batch->n_tok;
+        if (pipe_ffn) {
+            const int64_t R0 = (T / 2) & ~127, R1 = T - R0;   /* both >= 128, 128-aligned */
+            auto on1 = [&](auto&& issue) {
+                rad_lane(c, 1);
+                rad_lane_join(c, 0, 1);
+                issue();
+                rad_lane(c, 0);
+            };
+            auto wait1 = [&] { rad_lane_join(c, 1, 0); };
+            l.ffn.body(c, T, 0, R0);
+            on1([&] { l.j_end.add_reduce(c, 0, R0, /*ov=*/true); });
+            l.ffn.body(c, T, R0, R1);
+            wait1();
+            on1([&] { l.j_end.add_reduce(c, R0, R1, /*ov=*/true); });
+            l.j_end.junction_only(c, 0, R0);
+            wait1();
+            l.j_end.junction_only(c, R0, R1);
+            l.ffn.route_report(c);   /* once, after both passes */
             l.ffn.tail_taps(c, rows.n);
+        } else {
+            if (!l.ffn.step(c, queries, je)) return;
+            if (je) {
+                l.j_end.step(c, rows.n);
+                l.ffn.tail_taps(c, rows.n);
+            }
         }
         m.calib.after_ffn(c, (int)i, rows.n);
         if (!je) l.hc_ffn.post_add(c, m.tr.y, m.tr.post, m.tr.h, rows.n);

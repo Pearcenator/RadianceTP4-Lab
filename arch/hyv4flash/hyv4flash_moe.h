@@ -236,6 +236,13 @@ struct MoeWire {
          * it at the first layer that needs it. Declared on the wire it was charged for the whole
          * program, and the fixed region carried it at every step size. */
         sout = bf("moe.shared_out", { T, s.n_embd });
+        /* The prefill pipe's lane 1 runs the join add + all_reduce on half the rows while
+         * lane 0 computes the other half: both the join's destination (routed) and its
+         * addend (sout) are touched from both lanes, on disjoint row ranges. */
+        if (g.world > 1 && prefill_pipe_on()) {
+            if (routed) RAD_ARCH_TRY(rad_buf_concurrent(b, routed));
+            if (sout) RAD_ARCH_TRY(rad_buf_concurrent(b, sout));
+        }
         auto& w = moe;
         w.logits = decl_b(b, nm.f("moe.router_logits"), RAD_F32, { T, s.n_expert });
         w.ids = decl_b(b, nm.f("moe.expert_ids"), RAD_I32, { T, k });

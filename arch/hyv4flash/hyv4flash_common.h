@@ -183,6 +183,14 @@ inline void issue_all_reduce(RadCtx* c, rad_op op, rad_buf x, int64_t rows, int6
     if (op && rows > 0) RAD_ISSUE_N(c, op, rows * n, brows(x, rows), RAD_NONE);
 }
 
+/* RADIANCE_HY4_PREFILL_PIPE: the FFN-side two-half prefill pipe (hyv4flash.cpp step). On by
+ * default; '0' disables. The world>1 half of the gate lives at the call sites, which know the
+ * rank count; this reads only the switch, so a shape_probe declare and the real declare agree. */
+inline bool prefill_pipe_on() {
+    const char* e = std::getenv("RADIANCE_HY4_PREFILL_PIPE");
+    return !e || std::strcmp(e, "0") != 0;
+}
+
 /* A plain bf16 weight that an op other than a linear reads (kv_b, the Engram table's bf16 form). */
 inline bool is_plain_bf16(RadBuilder* b, const char* name) {
     RadEncoding e{};
@@ -654,6 +662,7 @@ inline int64_t junction_ar_rows(int world, int64_t max_tok) {
 struct Junction {
     rad_op op = 0, op_ar = 0;
     rad_op op_add = 0, op_reduce = 0;   /* the chain's add and all_reduce, for TP > 1 */
+    rad_op op_ar_ov = 0;   /* overlap twin of op_reduce, for the prefill pipe's lane 1 */
     int64_t ar_rows = 0, n = 0, hc = 0, hc_n = 0;
     int world = 1;
     bool tail = true;
@@ -679,6 +688,11 @@ struct Junction {
         if (taps_on()) { y = tr.y; x = tail ? tr.x : 0; }
         op_add = add_;
         op_reduce = reduce_;
+        if (world > 1 && op_reduce) {
+            int rc = RAD_OK;
+            op_ar_ov = decl_all_reduce(bl, g, n, a, &rc, /*overlap=*/1);
+            if (rc != RAD_OK) op_ar_ov = 0;
+        }
         const int64_t rows = tail && next->head ? s.hc : 2 * s.hc;
         std::vector<RadParam> ps = { RAD_RANGE("M", 1, T), RAD_INT("n", n), RAD_INT("hc", s.hc),
                                      RAD_INT("rows", rows), RAD_F64("eps", s.eps),
@@ -730,6 +744,33 @@ struct Junction {
             codes.q8_fed = codes.q8_rot = true;
         }
         return RAD_OK;
+    }
+    /* Rows [r0, r0 + n): the join add and the all_reduce of one pipe piece, on lane 1 while
+     * the compute lane runs the other piece. `ov` picks the overlap twin; never the 4-rank
+     * fused op_ar (capped at kjRows4 rows, below every pipe slice). */
+    void add_reduce(RadCtx* c, int64_t r0, int64_t n, bool ov) const {
+        if (n <= 0) return;
+        if (b && op_add)
+            RAD_ISSUE_N(c, op_add, n, brow_slice(a, r0, n, n), brow_slice(b, r0, n, n),
+                        brow_slice(a, r0, n, n));
+        const rad_op op = ov ? op_ar_ov : op_reduce;
+        if (op) RAD_ISSUE_N(c, op, n * n, brow_slice(a, r0, n, n), RAD_NONE);
+    }
+    /* Rows [r0, r0 + n) of the junction launch only: step()'s issue with every operand sliced,
+     * after that piece's add_reduce has joined. */
+    void junction_only(RadCtx* c, int64_t r0, int64_t n) const {
+        if (!op || n <= 0) return;
+        /* `b` is RAD_NONE: add_reduce already folded it into `a` (step()'s world>1 path
+         * likewise issues the junction with no addend). */
+        RAD_ISSUE_N(c, op, n, brow_slice(a, r0, n, n), RAD_NONE, RAD_W(w_post),
+                    brow_slice(post, r0, n, hc), brow_slice(h, r0, n, hc_n),
+                    tail ? RAD_W(fn) : RAD_NONE, tail ? RAD_W(scale) : RAD_NONE,
+                    tail ? RAD_W(base) : RAD_NONE, tail ? RAD_W(w_next) : RAD_NONE,
+                    xn ? brow_slice(xn, r0, n, n) : RAD_NONE,
+                    y ? brow_slice(y, r0, n, n) : RAD_NONE,
+                    x ? brow_slice(x, r0, n, n) : RAD_NONE,
+                    codes.q8 ? brow_slice(codes.q8, r0, n, n) : RAD_NONE,
+                    codes.s8 ? brow_slice(codes.s8, r0, n, n / 128) : RAD_NONE);
     }
     void step(RadCtx* c, int64_t T) const {
         const RadOperand B = b ? brows(b, T) : RAD_NONE;
