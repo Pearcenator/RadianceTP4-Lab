@@ -1256,6 +1256,26 @@ static const RadConstraint cAttnPrefillH128G16Bf16[] = {
     C_EQ("window", 0), C_EQ("head_dim", 128), C_EQ("gqa", 16), C_EQ("block_size", 16),
     C_EQ("causal", 1), C_IN("q_dtype", "bf16"), C_IN("kv_dtype", "bf16"),
 };
+/* 32-wave FlashAttention prefill (r4d_attn_flash_h128.hip, KTQuant PR #617): Muse Glimmer
+ * causal prefill at head_dim 128, gqa 16 (TP1/TP2) or 8 (TP4), full or sliding window.
+ * q_len >= 64 keeps the 512-row workgroup (32 positions at gqa 16, 64 at gqa 8) from
+ * starving; shorter bands stay on the tiled prefill rows. No split scratch: one KV pass. */
+static const RadConstraint cAttnFlashH128G16I8[] = {
+    C_GE("window", 0), C_EQ("head_dim", 128), C_EQ("gqa", 16), C_EQ("block_size", 16),
+    C_EQ("causal", 1), C_GE("q_len", 64), C_IN("q_dtype", "bf16"), C_IN("kv_dtype", "i8"),
+};
+static const RadConstraint cAttnFlashH128G16Bf16[] = {
+    C_GE("window", 0), C_EQ("head_dim", 128), C_EQ("gqa", 16), C_EQ("block_size", 16),
+    C_EQ("causal", 1), C_GE("q_len", 64), C_IN("q_dtype", "bf16"), C_IN("kv_dtype", "bf16"),
+};
+static const RadConstraint cAttnFlashH128G8I8[] = {
+    C_GE("window", 0), C_EQ("head_dim", 128), C_EQ("gqa", 8), C_EQ("block_size", 16),
+    C_EQ("causal", 1), C_GE("q_len", 64), C_IN("q_dtype", "bf16"), C_IN("kv_dtype", "i8"),
+};
+static const RadConstraint cAttnFlashH128G8Bf16[] = {
+    C_GE("window", 0), C_EQ("head_dim", 128), C_EQ("gqa", 8), C_EQ("block_size", 16),
+    C_EQ("causal", 1), C_GE("q_len", 64), C_IN("q_dtype", "bf16"), C_IN("kv_dtype", "bf16"),
+};
 static const RadConstraint cAttnDecodeH128G16I8[] = {
     C_EQ("window", 0), C_EQ("head_dim", 128), C_EQ("gqa", 16), C_EQ("block_size", 16),
     C_GE("causal", 0), C_LE("q_len", 16), C_IN("q_dtype", "bf16"), C_IN("kv_dtype", "i8"),
@@ -5095,6 +5115,33 @@ ROW_DEV_NOTUNE("attn_prefill_h128_gqa16_bf16kv", "attn_paged", "attn",
     "head_dim 128, 16 queries per kv head, paged block 16, varlen",
     "bf16 query, bf16 kv cache, bf16 out",
     R4D_PRIO_ATTN_PREFILL, cAttnPrefillH128G16Bf16, r4d_rad_attn_prefill_h128_gqa16_bf16, r4d_rad_attn_prefill_h128_gqa16_scratch, nullptr, nullptr, r4d_shape_attn_paged, nullptr, nullptr, RAD_KERNEL_CAP_DYNAMIC_PREFILL_SPLIT),
+
+/* 32-wave FlashAttention prefill (KTQuant PR #617, r4d_attn_flash_h128.hip): 512 query
+ * rows per 1024-thread workgroup, causal, q_len >= 64, full or sliding window. Outranks
+ * the tiled prefill rows in its band; dispatch is shape-only, chain picks the wrapper. */
+ROW_DEV_NOTUNE("attn_flash_h128_gqa16_i8", "attn_paged", "attn",
+    D_0,
+    "head_dim 128, 16 queries per kv head, paged block 16, q_len >= 64, causal, window >= 0, 32-wave FlashAttention prefill",
+    D_2,
+    R4D_PRIO_ATTN_FLASH, cAttnFlashH128G16I8, r4d_rad_attn_flash_h128_gqa16_i8, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, 0),
+
+ROW_DEV_NOTUNE("attn_flash_h128_gqa16_bf16kv", "attn_paged", "attn",
+    D_0,
+    "head_dim 128, 16 queries per kv head, paged block 16, q_len >= 64, causal, window >= 0, 32-wave FlashAttention prefill",
+    "bf16 query, bf16 kv cache, bf16 out",
+    R4D_PRIO_ATTN_FLASH, cAttnFlashH128G16Bf16, r4d_rad_attn_flash_h128_gqa16_bf16, nullptr, nullptr, nullptr, r4d_shape_attn_paged, nullptr, nullptr, 0),
+
+ROW_DEV_NOTUNE("attn_flash_h128_gqa8_i8", "attn_paged", "attn",
+    D_0,
+    "head_dim 128, 8 queries per kv head, paged block 16, q_len >= 64, causal, window >= 0, 32-wave FlashAttention prefill",
+    D_2,
+    R4D_PRIO_ATTN_FLASH, cAttnFlashH128G8I8, r4d_rad_attn_flash_h128_gqa8_i8, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, 0),
+
+ROW_DEV_NOTUNE("attn_flash_h128_gqa8_bf16kv", "attn_paged", "attn",
+    D_0,
+    "head_dim 128, 8 queries per kv head, paged block 16, q_len >= 64, causal, window >= 0, 32-wave FlashAttention prefill",
+    "bf16 query, bf16 kv cache, bf16 out",
+    R4D_PRIO_ATTN_FLASH, cAttnFlashH128G8Bf16, r4d_rad_attn_flash_h128_gqa8_bf16, nullptr, nullptr, nullptr, r4d_shape_attn_paged, nullptr, nullptr, 0),
 
 ROW_DEV("attn_decode_h128_gqa16_i8", "attn_paged", "attn",
     D_16,
