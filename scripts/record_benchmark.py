@@ -41,7 +41,7 @@ MODEL_CATALOG: dict[str, dict[str, Any]] = {
         "color": "#e5484d",
         "role": "35B-A3B MoE (`IQ6R` + MTP-11 + OpenCast `4.1.0`)",
         "weights_md": "Local IQ6R + `.ocast` v2 (or [StillDeadcode IQ8R-RTN](https://huggingface.co/StillDeadcode/qwen4-35b-a3b-iq8r-rtn))",
-        "readme_notes": "5p (`4K/48G/tip-only`, `HC_QUANT_E4M3=1`), `p99 12.0 ms`, `16K PF 11,388`, `19.57 GiB` KV",
+        "readme_notes": "5p (`4K/48G/tip-only`, `HC_QUANT_E4M3=1`), `p99 12.0 ms`, `19.57 GiB` KV",
     },
     "qwen38-flash-next": {
         "name": "Qwen 3.8 Flash Next",
@@ -53,7 +53,7 @@ MODEL_CATALOG: dict[str, dict[str, Any]] = {
         "color": "#f97316",
         "role": "MoE (`IQR-V4`, 114 GiB, `all_vram`, i8 KV)",
         "weights_md": "[StillDeadcode/qwen3.8-next-flash-iqr-v4](https://huggingface.co/StillDeadcode/qwen3.8-next-flash-iqr-v4)",
-        "readme_notes": "5p (`4K/n9`, `prefill-span: 4`, `tip-only`, `checkpoint-interval` default), `10.58 GiB/card` KV, `p99 14.9 ms`, `c=8 767.8`, `16K PF 8,573`, `64K PF 8,536`",
+        "readme_notes": "5p (`4K/n9`, `prefill-span: 4`, `tip-only`), `10.58 GiB/card` KV, `p99 14.9 ms`, `c=8 767.8`",
     },
     "mistral-nano-95b": {
         "name": "Mistral Nano 95B",
@@ -65,7 +65,7 @@ MODEL_CATALOG: dict[str, dict[str, Any]] = {
         "color": "#38bdf8",
         "role": "95B-A7B latent MoE (`IQ8R`, `all_vram`, MTP-4, 512K KV)",
         "weights_md": "[StillDeadcode/mistral-5-nano-iq8r-rtn](https://huggingface.co/StillDeadcode/mistral-5-nano-iq8r-rtn) or [Pearcenator TP4 RAD](https://huggingface.co/Pearcenator/NemoChonk-Nano-95B-IQ8R-Head-TP4-RAD)",
-        "readme_notes": "5p Dec 26 (Hero #549 prefetch + GDP route-ahead, multi-block `sample_topk`, `512K` ctx), `p99 9.1 ms`, `c=8 943.6`, `16K PF 13,562`, `64K PF 13,490`",
+        "readme_notes": "5p Dec 26 (Hero #549 prefetch + GDP route-ahead, multi-block `sample_topk`, `512K` ctx), `p99 9.1 ms`, `c=8 943.6`",
     },
     "hy4.1-flash": {
         "name": "Hy4.1 Flash",
@@ -78,7 +78,7 @@ MODEL_CATALOG: dict[str, dict[str, Any]] = {
         "default_live": True,
         "role": "220B MoE + Engram + DFly2.1 (`4.66 bpw` IQR-V4 `v2`, 154 GiB, 256K i8 KV)",
         "weights_md": "[`hy41-flash-iqr-v4-4.66bpw.rad`](https://huggingface.co/Pearcenator/Hy4.1-flash-IQR-V4-4.66bpw-RAD)",
-        "readme_notes": "5p Dec 26 (PR #24 + Keptn #550 chained `dsa_score_fp8` + `sample_topk`, `spec=5`, `mb=8k`, `hp=24576`, `RADIANCE_HY4_INDEXER=fp8`), `p99 16.6 ms`, `c=8 447.5`, `16K PF 6,211`, `64K PF 5,952`, `mean KLD 0.07703` / `94.35%` top-1",
+        "readme_notes": "5p (`spec=5`, `mb=8k`, `hp=24576`, `RADIANCE_HY4_INDEXER=fp8`), `p99 16.6 ms`, `mean KLD 0.07703` / `94.35%` top-1",
     },
     "hy4-flash-ar": {
         "name": "Hy4 Flash Auto Router",
@@ -100,7 +100,7 @@ MODEL_CATALOG: dict[str, dict[str, Any]] = {
         "color": "#a78bfa",
         "role": "MoE (`IQ8R` + `IQR-V4`, 121 GiB, DSpark-7)",
         "weights_md": "Local `ernie55-u21.rad` (or [gostar77 IQ8R + DSpark](https://huggingface.co/gostar77/ernie-5.5-flash-iq8r-dspark-radiance))",
-        "readme_notes": "5p (`prefill-span: 4`, `copyless-residents`, `shadow=4`, TP4 `ar_mhc_post`), `p99 32.5 ms`, `16K PF 2,607`, `3.78 GiB/card` KV",
+        "readme_notes": "5p (`prefill-span: 4`, `copyless-residents`, `shadow=4`, TP4 `ar_mhc_post`), `p99 32.5 ms`, `3.78 GiB/card` KV",
     },
     "mistral-flash-422b": {
         "name": "Mistral Flash 422B",
@@ -113,7 +113,7 @@ MODEL_CATALOG: dict[str, dict[str, Any]] = {
         "role": "422B-A24B latent MoE (`IQ3R` `u3`/`u4` GPTQ, 165.6 GiB, MTP-3 + Suffix)",
         "weights_md": "[Pearcenator/NemoChonk-Flash-422B-Pruned-IQ3R-GPTQ-RAD](https://huggingface.co/Pearcenator/NemoChonk-Flash-422B-Pruned-IQ3R-GPTQ-RAD)",
         "extra_config_md": " / [`1M Streaming`](configs/tp4-nemochonk-flash-1m-8lane-256gib.yaml) / [`TP2 192G`](configs/tp2-nemochonk-flash-192gib.yaml)",
-        "readme_notes": "5p Dec 26 (PR #24 + Candidate 1B 1M shared mirror + Hero #549 + `sample_topk`, `4K`, `hp=65536`), `p99 22.0 ms`, `c=4 274.6`, `c=8 314.2`, `16K PF 4,635`, `64K PF 4,592`",
+        "readme_notes": "5p Wave 3 (`copyless-residents`, `144G` host, `32K` vocab, `8` lanes), `p99 20.7 ms`, `c=4 300.4`, `c=8 371.6`",
     },
     "hemmingway-1.5": {
         "name": "Hemmingway 1.5",
@@ -125,7 +125,7 @@ MODEL_CATALOG: dict[str, dict[str, Any]] = {
         "color": "#14b8a6",
         "role": "27B fine-tune (`IQ4R-S`, 14 GiB, TP2 `all_vram`)",
         "weights_md": "[gostar77/hemmingway-1.5-iq4r-s-tool-tail-mtp-gptq](https://huggingface.co/gostar77/hemmingway-1.5-iq4r-s-tool-tail-mtp-gptq)",
-        "readme_notes": "TP2 `all_vram` with adaptive MTP-5 (`16K PF 3,870`, retained from v2.11.0 baseline)",
+        "readme_notes": "TP2 `all_vram` with adaptive MTP-5 (retained from v2.11.0 baseline)",
     },
     "deepseek-v41-flash": {
         "name": "DeepSeek V4.1 Flash 1214",
@@ -135,10 +135,10 @@ MODEL_CATALOG: dict[str, dict[str, Any]] = {
         "tp": 4,
         "config": "configs/tp4-ds41-256gib.yaml",
         "color": "#f59e0b",
-        "role": "MoE + MLA + Engram + MXFP4 DSpark (`1.83 bpw` IQR-V4, 236.1 GiB, 512K fp8 KV)",
+        "role": "MoE + MLA + Engram + MXFP4 DSpark (`1.83 bpw` IQR-V4, 236.2 GiB, 512K fp8 KV)",
         "weights_md": "[Pearcenator/DeepSeek-V4.1-Flash-1214-V2-IQR-V4-1.83bpw-RAD](https://huggingface.co/Pearcenator/DeepSeek-V4.1-Flash-1214-V2-IQR-V4-1.83bpw-RAD)",
         "extra_config_md": " / [21-preset matrix](configs/tp2-ds41-128gib.yaml)",
-        "readme_notes": "5p Dec 26 (PR #24 + PR #11 Engram + `512K fp8 KV`, `draft-suffix: on`, `conf_resolve` fix, `U1_PACK10`, `INDEX_SHORT`), `p99 28.6 ms`, `16K PF 6,620`, `64K PF 7,620` (20p Batch 5: `121.9` dec, `c=8 240.3`)",
+        "readme_notes": "5p (`512K fp8 KV`, `copyless-residents`, `dspark-walk: on`, `ROUTER_FUSE`, `ENGRAM_ASYNC`), `p99 28.4 ms`",
     },
     "muse-glimmer-1.5": {
         "name": "Muse Glimmer 1.5 30B",
@@ -150,7 +150,7 @@ MODEL_CATALOG: dict[str, dict[str, Any]] = {
         "color": "#94a3b8",
         "role": "30B multimodal (`IQ8R`, `all_vram`, DFlash2-15 + coupling, `bf16` KV)",
         "weights_md": "[Danielkgr/Muse-Glimmer-1.5-30B-IQ8R-Radiance](https://huggingface.co/Danielkgr/Muse-Glimmer-1.5-30B-IQ8R-Radiance)",
-        "readme_notes": "5p Dec 26 (PR #24 + Keptn #558 prefetch + `sample_topk`, `thr_sp=512`, `int4` sandwich, RAM vision tower), `p99 21.8 ms`, `c=8 658.6`, `16K PF 5,605`, `64K PF 5,424`",
+        "readme_notes": "5p Dec 26 (PR #24 + Keptn #558 prefetch + `sample_topk`, `thr_sp=512`, `int4` sandwich, RAM vision tower), `p99 21.8 ms`, `c=8 658.6`",
     },
 }
 
@@ -318,6 +318,48 @@ def extract_prefill(data: dict[str, Any]) -> dict[str, Any] | None:
     }
 
 
+def extract_concurrency(data: dict[str, Any]) -> dict[str, dict[str, Any]] | None:
+    raw = data.get("concurrency")
+    if not isinstance(raw, list) or not raw:
+        return None
+    out: dict[str, dict[str, Any]] = {}
+    for row in raw:
+        if not isinstance(row, dict):
+            continue
+        lvl = row.get("level") or row.get("concurrency")
+        agg = row.get("aggregate_tps") or row.get("aggregate_tok_s")
+        if lvl is None or agg is None or float(agg) <= 0:
+            continue
+        ttfts = row.get("ttft_ms")
+        dtps = row.get("decode_tps")
+        entry: dict[str, Any] = {
+            "aggregate_tps": r1(float(agg)),
+            "ok": int(row.get("ok") or 0),
+            "requests": int(row.get("requests") or 0),
+        }
+        if isinstance(ttfts, list) and ttfts:
+            entry["ttft_p50_ms"] = r1(percentile([float(x) for x in ttfts if x], 50))
+        if isinstance(dtps, list) and dtps:
+            entry["per_req_tps"] = r1(percentile([float(x) for x in dtps if x], 50))
+        out[str(int(lvl))] = entry
+    return out or None
+
+
+def run_conc_tps(run: dict[str, Any], level: int, fallback_text: str = "") -> float | None:
+    conc = run.get("concurrency") or {}
+    if isinstance(conc, dict):
+        v = conc.get(str(level))
+        if isinstance(v, dict) and v.get("aggregate_tps") is not None:
+            return float(v["aggregate_tps"])
+        if isinstance(v, (int, float)):
+            return float(v)
+    for txt in (run.get("notes") or "", fallback_text or ""):
+        m = re.search(rf"\bc\s*=?\s*{level}\s*[=:]?\s*([0-9]+(?:\.[0-9]+)?)", txt)
+        if m:
+            return float(m.group(1))
+    return None
+
+
 def build_entry(
     model_key: str,
     radiance_version: str,
@@ -340,9 +382,12 @@ def build_entry(
     prefill_block = extract_prefill(prefill_data) if prefill_data else None
     if prefill_block is None and decode_data is not None:
         prefill_block = extract_prefill(decode_data)
+    conc_block = extract_concurrency(decode_data) if decode_data else None
+    if conc_block is None and prefill_data is not None:
+        conc_block = extract_concurrency(prefill_data)
 
     eid = run_id or f"{model_key}__{utc_dt.strftime('%Y%m%dT%H%MZ')}__{radiance_version.replace(' ', '_')}"
-    return {
+    entry = {
         "id": eid,
         "model_key": model_key,
         "timestamp_utc": utc_dt.strftime("%Y-%m-%dT%H:%M:%SZ"),
@@ -356,6 +401,9 @@ def build_entry(
         "decode": decode_block,
         "prefill": prefill_block,
     }
+    if conc_block:
+        entry["concurrency"] = conc_block
+    return entry
 
 
 def load_history(path: Path) -> dict[str, Any]:
@@ -456,6 +504,9 @@ def render_summary_svg_text(hist: dict[str, Any], highlights: dict[str, Any] | N
                 "prefill_16k": pf16,
                 "prefill_64k": pf64,
                 "ttft": ttft,
+                "c4": run_conc_tps(run, 4, meta.get("readme_notes", "")),
+                "c8": run_conc_tps(run, 8, meta.get("readme_notes", "")),
+                "c16": run_conc_tps(run, 16, meta.get("readme_notes", "")),
                 "version": run.get("radiance_version") or "",
                 "default_live": bool(meta.get("default_live")),
             }
@@ -546,10 +597,16 @@ def render_summary_svg_text(hist: dict[str, Any], highlights: dict[str, Any] | N
         if dec_bw > 0:
             parts.append(f'<rect x="{dec_x}" y="{bar_y}" width="{dec_bw:.1f}" height="{bar_h}" rx="4" fill="#e5484d" />')
         dec_lbl = f'{r["decode"]:.1f}' if r["decode"] > 0 else "—"
-        ttft_lbl = f'TTFT {r["ttft"]:.0f} ms' if r["ttft"] is not None else ""
+        sub_bits = []
+        if r["ttft"] is not None:
+            sub_bits.append(f'TTFT {r["ttft"]:.0f} ms')
+        for lv, key in ((4, "c4"), (8, "c8"), (16, "c16")):
+            if r.get(key) is not None:
+                sub_bits.append(f'c{lv} {r[key]:.0f}')
+        ttft_lbl = " · ".join(sub_bits)
         parts.append(f'<text class="val" x="{dec_x + dec_w + 10}" y="{ry + 30}">{dec_lbl}</text>')
         if ttft_lbl:
-            parts.append(f'<text class="valm" x="{dec_x}" y="{ry + 46}">{ttft_lbl}</text>')
+            parts.append(f'<text class="valm" x="{dec_x}" y="{ry + 46}">{html.escape(ttft_lbl)}</text>')
 
         # Prefill bar
         pf_bw = max(4.0, (r["prefill"] / max_pf) * pf_w) if r["prefill"] > 0 else 0.0
@@ -560,12 +617,7 @@ def render_summary_svg_text(hist: dict[str, Any], highlights: dict[str, Any] | N
         parts.append(f'<text class="val" x="{pf_x + pf_w + 10}" y="{ry + 30}">{pf_lbl}</text>')
         if r["prefill"] > 0:
             depth_k = int(round(r["prefill_depth"] / 1000))
-            sec_lbl = ""
-            if depth_k == 64 and r.get("prefill_16k") is not None:
-                sec_lbl = f' · 16K: {r["prefill_16k"]:,.0f}'
-            elif r.get("prefill_64k") and r["prefill_64k"] > r["prefill"] * 1.01:
-                sec_lbl = f' · 64K: {r["prefill_64k"]:,.0f}'
-            parts.append(f'<text class="valm" x="{pf_x}" y="{ry + 46}">@{depth_k}K prompt{sec_lbl}</text>')
+            parts.append(f'<text class="valm" x="{pf_x}" y="{ry + 46}">@{depth_k}K cold prompt</text>')
 
     fy = height - 16
     parts.append(f'<line class="grid" x1="{pad_x}" y1="{height - footer_h + 4}" x2="{width - pad_x}" y2="{height - footer_h + 4}" />')
@@ -642,6 +694,17 @@ def render_readme_table(hist: dict[str, Any], highlights: dict[str, Any] | None 
             name_md += " *(default live)*"
         dec_md = f"**{wtps:.1f} tok/s**" if wtps else "—"
         pf_md = f"**{pf64:,.0f} tok/s**" if pf64 else "—"
+        c4 = run_conc_tps(run, 4, meta.get("readme_notes", ""))
+        c8 = run_conc_tps(run, 8, meta.get("readme_notes", ""))
+        c16 = run_conc_tps(run, 16, meta.get("readme_notes", ""))
+        c_bits = []
+        if c4 is not None:
+            c_bits.append(f"c4 {c4:.0f}")
+        if c8 is not None:
+            c_bits.append(f"c8 {c8:.0f}")
+        if c16 is not None:
+            c_bits.append(f"c16 {c16:.0f}")
+        conc_md = " / ".join(c_bits) if c_bits else "—"
         cr_md = (
             f"{code_tps:.1f} / {reas_tps:.1f}"
             if code_tps is not None and reas_tps is not None
@@ -654,7 +717,7 @@ def render_readme_table(hist: dict[str, Any], highlights: dict[str, Any] | None 
         line = (
             f"| {name_md} | {meta.get('role', meta['quant'])} | "
             f"{meta.get('weights_md', meta.get('file', ''))} | "
-            f"{dec_md} | {pf_md} | {cr_md} | {ttft_md} | {notes} | {cfg_md} |"
+            f"{dec_md} | {pf_md} | {conc_md} | {cr_md} | {ttft_md} | {notes} | {cfg_md} |"
         )
         rows.append((wtps, line))
 
@@ -665,8 +728,8 @@ def render_readme_table(hist: dict[str, Any], highlights: dict[str, Any] | None 
         README_START,
         f"Measured on **{build_label}** (`BetterBench v26.12.2.2`, `210 W` per card, `tp-wire: exact`, PCIe 4.0 x16 root ports; auto-synced from [`docs/benchmarks/history.json`](docs/benchmarks/history.json) via [`scripts/record_benchmark.py`](scripts/record_benchmark.py) · updated {updated_cst}):",
         "",
-        "| Model | Role / Quant | Container / Weights | Weighted Decode | Prefill 64K | Code / Reasoning | TTFT p50 | Notes / Required Env | TP4 Config |",
-        "| --- | --- | --- | ---: | ---: | ---: | ---: | --- | --- |",
+        "| Model | Role / Quant | Container / Weights | Weighted Decode | Prefill 64K | Concurrency (c4 / c8 / c16) | Code / Reasoning | TTFT p50 | Notes / Required Env | TP4 Config |",
+        "| --- | --- | --- | ---: | ---: | ---: | ---: | ---: | --- | --- |",
     ]
     return "\n".join(header + [line for _, line in rows] + [README_END])
 
