@@ -36,6 +36,7 @@
 #include <algorithm>
 #include <cmath>
 #include <cstdio>
+#include <cstdlib>
 #include <stdexcept>
 #include <vector>
 
@@ -1429,6 +1430,22 @@ AVX_KERNEL(embed_lookup)   { return embed_impl<false>(a); }
  * cache path and the contiguous mmap/RAM path). Vectorises both u4+table (iq4_nl) and fp8_e4m3
  * (DeepSeek-V4.1 native Engram) at AVX-512 and AVX2 with zero f32 scratch bounce, matching
  * libref's two-multiply order (v * scale) * mult to the bit. */
+/* Minimum row count for the OpenMP decode gate in decode_planes_rows_bf16 / the non-dense
+ * FP8 path. One Engram row is E bytes of decode work (E ~256-4096), so decode-sized calls
+ * (M ~24-96) are worth parallelising well below the old 192-row gate. Env override,
+ * parsed once; default 8. Rows are disjoint dst[r] writes under a static schedule, so
+ * the result is thread-count independent. */
+static int64_t engram_par_min() {
+    static const int64_t par_min = [] {
+        const char* s = std::getenv("RADIANCE_ENGRAM_PAR_MIN");
+        if (!s || !*s) return (int64_t)8;
+        char* end = nullptr;
+        const long v = std::strtol(s, &end, 10);
+        return end != s && *end == '\0' && v >= 1 ? (int64_t)v : (int64_t)8;
+    }();
+    return par_min;
+}
+
 static void decode_planes_rows_bf16(const uint8_t* const* csrc, const uint8_t* const* ssrc,
                                     uint16_t* const* dst, int64_t count,
                                     const PlanesDecodeCtx* ctx) {
@@ -1451,7 +1468,7 @@ static void decode_planes_rows_bf16(const uint8_t* const* csrc, const uint8_t* c
 
 #ifdef _OPENMP
     const int ep_team = ctx->omp_threads > 1 ? ctx->omp_threads : 1;
-    const bool par = count >= 192 && count * E >= 30720 && ep_team > 1;
+    const bool par = count >= engram_par_min() && count * E >= 16384 && ep_team > 1;
     #pragma omp parallel for schedule(static) if(par || avx_par_forced()) num_threads(ep_team)
 #endif
     for (int64_t r = 0; r < count; ++r) {
@@ -1624,10 +1641,15 @@ static int embed_planes_impl(const RadArgs* a) {
         for (int64_t m = 0; m < M; ++m)
             if (ldi(tok, offlin(tok, m)) >= V) return RAD_E_INVAL;
 
-    /* Reuse the existing ISA tables. Force the actual scalar implementation, even when the
-     * process selected AVX-512. Native Engram uses the AVX2 loop on both AVX2 and AVX-512. */
+    /* Reuse the existing ISA tables. Only force the AVX2 table when the vector FP8 path
+     * cannot run (E%16 or G%16); when it can, keep this compilation's level, so an AVX-512
+     * build (selected only when the runtime CPU has AVX-512, via avx_table_live) uses its
+     * 16-wide vec_fp8 branch and an AVX2 build keeps its 8-wide branch. Never dispatch a
+     * level above the compile-time AVX_LEVEL, which the dispatcher only reaches on a CPU
+     * that can execute it. */
+    const bool vec_align = E % 16 == 0 && G % 16 == 0;
     const int level = config.level >= 0 ? config.level :
-                      fp8 && AVX_LEVEL >= 2 ? AVX_LEVEL_AVX2 : AVX_LEVEL;
+                      fp8 && AVX_LEVEL >= 2 && !vec_align ? AVX_LEVEL_AVX2 : AVX_LEVEL;
     if (level != AVX_LEVEL)
         return avx_table_for(level)->embed_lookup_planes(a, nullptr);
 
@@ -1690,7 +1712,9 @@ static int embed_planes_impl(const RadArgs* a) {
 #if AVX_LEVEL >= 2
     const bool vec = cdt == RAD_U4 && tab && E % 16 == 0 && G % 16 == 0;
 #endif
-    const bool par_decode = M >= 192 && M * E >= 30720 && ep_team > 1;
+    const bool par_decode = ep_team > 1 && (fp8
+        ? (M >= engram_par_min() && M * E >= 16384)
+        : (M >= 192 && M * E >= 30720));
 #if AVX_LEVEL >= 1
     const int64_t sb_bytes = ss > 0
         ? ((E / G - 1) * ss + 1) * std::max<int64_t>(1, rad_dtype_bits(sc->dtype) / 8)
