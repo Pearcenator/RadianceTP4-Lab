@@ -204,6 +204,11 @@ struct Sdsa {
     static int64_t plane_rows(const Geom& g) {
         const int64_t c = ((g.max_ctx + kKvBlock - 1) / kKvBlock) * kKvBlock;
         const int64_t row_bytes = std::max<int64_t>(1, c * (int64_t)sizeof(float));
+        /* RAD_NEMO_DISTRIBUTED slices prefill in kPrefillRows (256) batches across 4 ranks,
+         * so it requires the full kScoreMaxBytes (256 MiB) plane when opted in. */
+        const char* dist = std::getenv("RAD_NEMO_DISTRIBUTED");
+        if (dist && !std::strcmp(dist, "1"))
+            return std::max<int64_t>(1, kScoreMaxBytes / row_bytes);
         /* step() always slices scoring to at most kScoreL3Bytes (64 MiB, aligned to
          * kScoreSliceAlign rows). Capping the arena plane to max(64 MiB, 64 rows) reclaims
          * 192 MiB/card at <=256K context while keeping the full 256 MiB plane at 1M context. */

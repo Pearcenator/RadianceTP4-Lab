@@ -400,6 +400,43 @@ int sink_rope(const RadArgs* a, int nt, const RadTensor& src, int64_t rows, int6
             for (int64_t c = 0; c < R; ++c)
                 stt(&q, (r * H + h) * R + c,
                     ldt(&src, r * src.stride[0] + h * src.stride[1] + c * src.stride[2]));
+    if (!std::strcmp(mode, "imrope_gptj")) {
+        const char* sec = p_str(a, "rope_sections", nullptr);
+        long s0 = 0, s1 = 0, s2 = 0;
+        if (!sec || std::sscanf(sec, "%ld %ld %ld", &s0, &s1, &s2) != 3 ||
+            s0 <= 0 || s1 <= 0 || s2 <= 0 || s0 + s1 + s2 != R / 2)
+            return RAD_E_SHAPE;
+        const bool multi = p.rank >= 2;
+        if (multi && (p.shape[0] < 3 || p.shape[1] < rows)) return RAD_E_SHAPE;
+        const double theta = (double)p_f32(a, "rope_theta", 10000.0f);
+        const float rscale = p_f32(a, "rope_scale", 1.0f);
+        if (!std::isfinite(theta) || theta <= 0.0 || !std::isfinite(rscale) || rscale <= 0.0f)
+            return RAD_E_SHAPE;
+        const double inv_scale = 1.0 / (double)rscale;
+        for (int64_t r = 0; r < rows; ++r) {
+            double pos3[3];
+            if (multi) {
+                for (int c = 0; c < 3; ++c)
+                    pos3[c] = (double)ld_int(p.dtype, p.data, c * p.stride[0] + r * p.stride[1]) * inv_scale;
+            } else {
+                const double pv0 = (double)ld_int(p.dtype, p.data, offlin(&p, r)) * inv_scale;
+                pos3[0] = pos3[1] = pos3[2] = pv0;
+            }
+            for (int64_t h = 0; h < H; ++h) {
+                for (int64_t j = 0; j < R / 2; ++j) {
+                    const int comp = (j % 3 == 1 && j < 3 * s1) ? 1 : (j % 3 == 2 && j < 3 * s2) ? 2 : 0;
+                    const double ang = pos3[comp] * std::pow(theta, -2.0 * (double)j / (double)R);
+                    const float cc = (float)std::cos(ang), sn = (float)std::sin(ang);
+                    const int64_t i0 = (r * H + h) * R + 2 * j;
+                    const float x0 = ldt(&q, i0), x1 = ldt(&q, i0 + 1);
+                    stt(&q, i0, x0 * cc - x1 * sn);
+                    stt(&q, i0 + 1, x0 * sn + x1 * cc);
+                }
+            }
+        }
+        *dst = q;
+        return RAD_OK;
+    }
     /* The rope op's own geometry, [rows, heads * width]: its head pitch is the head's width, so a
      * rank-3 view (heads one rank down) would only be read right where the two agree. */
     RadTensor qe = q;

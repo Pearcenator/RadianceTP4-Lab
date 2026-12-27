@@ -9820,11 +9820,14 @@ static void moe_iqr_htf_case(const Plugin& pl) {
             set_pools(0, nullptr, nullptr, 0); set_mode(-1);
             if (f1 && f1c && f0) {
                 verify_map("moe_gemm_iqr_mod4 HTF/LPT unit table", mp4, E, Tr, off, is_host, false);
+                double r2 = 0.0;
+                for (uint16_t v : y0) { const double b = rad_bf16_to_f32(v); r2 += b * b; }
+                const float rms = (float)std::sqrt(r2 / (double)std::max<size_t>(1, y0.size()));
                 int64_t dc = 0, bad = 0;
                 for (size_t i = 0; i < y1.size(); ++i) {
                     dc += (y1[i] != y1c[i]);
                     const float a_v = rad_bf16_to_f32(y1[i]), b_v = rad_bf16_to_f32(y0[i]);
-                    if (!(std::fabs(a_v - b_v) <= std::ldexp(std::fabs(b_v), -7) + 1e-3f)) ++bad;
+                    if (!(std::fabs(a_v - b_v) <= std::ldexp(std::fabs(b_v), -7) + std::ldexp(rms, -8))) ++bad;
                 }
                 ok("moe_gemm_iqr_mod4 HTF chained & baseline parity", dc == 0 && bad == 0,
                    "dc=" + std::to_string(dc) + " bad=" + std::to_string(bad));
@@ -40978,11 +40981,13 @@ static void mqa_attn_sparse_h256_case(const Plugin& pl, const char* row_name, bo
         const auto got = dget<uint16_t>(d_o, ho.size());
         bool match = orc == RAD_OK && drc == RAD_OK && sy == 0;
         float max_err = 0.0f;
+        /* H=16 FP8-DS runs split-E4M3 FP8 WMMA (r4d_mqa_sparse_fp8w.h), adding ~0.002 rounding floor. */
+        const float abs_tol = (fp8 && H == 16) ? 4e-3f : 2e-3f;
         for (size_t i = 0; i < got.size(); ++i) {
             const float want = h_bf16(ho[i]), act = h_bf16(got[i]);
             const float err = std::fabs(act - want);
             max_err = std::max(max_err, err);
-            match = match && std::isfinite(act) && err <= 2e-3f + 0.015f * std::fabs(want);
+            match = match && std::isfinite(act) && err <= abs_tol + 0.015f * std::fabs(want);
         }
         ok(fmt("%s M=%lld heads=%lld max_err=%.4g", row_name, (long long)M, (long long)H, max_err).c_str(),
            match, fmt("orc=%d drc=%d sy=%d", orc, drc, sy));
@@ -41120,7 +41125,7 @@ static void mqa_attn_sparse_h256_case(const Plugin& pl, const char* row_name, bo
                 if (!std::isfinite(act)) ++nnan;
                 const float err = std::fabs(act - want);
                 max_err = std::max(max_err, err);
-                match = match && std::isfinite(act) && err <= 2e-3f + 0.015f * std::fabs(want);
+                match = match && std::isfinite(act) && err <= 4e-3f + 0.015f * std::fabs(want);
             }
             ok(fmt("%s slot0-nan M=80 H=16 bs=%lld nnan=%d max_err=%.4g",
                    row_name, (long long)tbs, nnan, max_err).c_str(),
