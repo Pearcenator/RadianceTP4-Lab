@@ -19,12 +19,15 @@ Operator rule (Dec 26, 2026): **"make rules that everytime we push, my dashboard
 3. Keep the tracked `.githooks/pre-push` hook enabled (`git config core.hooksPath .githooks`). It automatically runs `scripts/record_benchmark.py --check`, `./scripts/pr_gate.sh`, and blocks pushing significant code/config/benchmark commits to `main` if `docs/highlights.json` and `README.md` were not updated.
 4. After every push to `github main`, confirm `HEAD == origin/main == github/main` and verify GitHub Pages (`gh api repos/Pearcenator/RadianceTP4-Lab/pages/builds/latest`) completes with `status: built`.
 
-## Mandatory Native-Reference KLD Rule
+## Mandatory Native-Reference KLD Rule & 0.035 Ceiling
 
-Operator rule (Dec 27, 2026): **"kld mean should ALWAYS be measured against reference file. not from quant to quant. the whole idea of kld mean to me is a measurement of how close I am to just the original model file"**
+Operator rules (Dec 27, 2026):
+- **"kld mean should ALWAYS be measured against reference file. not from quant to quant. the whole idea of kld mean to me is a measurement of how close I am to just the original model file"**
+- **"0.035 is the max ceiling make it a hard concrete rule in this project"**
 
 1. Every published or headline **mean KLD** and **Top-1 agreement** figure (in `README.md`, dashboards, Hugging Face model cards, and comparison charts) must be measured against the **original native unquantized release checkpoint** (native BF16 or native FP8/MXFP4 release weights), never quant-to-quant and never component-only (such as an Engram-only delta).
 2. If a quant-to-quant or hybrid-oracle delta is temporarily used internally during quantization experiments, label it explicitly as an internal proxy delta and never publish it as full-model KLD or plot it on a native-reference Pareto chart.
+3. **Hard `0.035` max mean KLD ceiling (`>= 96.56%` fidelity):** No quantized model may be promoted, recommended, or shipped as a production daily driver if its true native-reference **mean KLD exceeds `0.035`** (`scripts/pr_gate.sh` enforces `<= 0.035` on recorded benchmark/highlight/README KLD claims). Any existing or experimental quant above `0.035` must be flagged as `FAIL` / non-production (or explicitly qualified if an architectural sparse-indexer boundary artifact at 64K is measured separately from standard-position KLD) and replaced with a cleaner quant.
 
 ## Mandatory Push Hygiene & Release Standards
 

@@ -299,6 +299,8 @@ if have_base:
 else:
     runs_to_check = cur_runs
 
+MAX_KLD_MEAN = 0.035
+
 hist_errors = []
 for run in runs_to_check:
     rid = run.get("id", "<missing-id>")
@@ -306,10 +308,18 @@ for run in runs_to_check:
         hist_errors.append(f"docs/benchmarks/history.json run '{rid}': power_w={run.get('power_w')!r} (must be 210)")
     if not str(run.get("betterbench_version") or "").strip():
         hist_errors.append(f"docs/benchmarks/history.json run '{rid}': missing non-empty betterbench_version")
+    for kld_key in ("kld_mean", "mean_kld", "native_kld_mean"):
+        val = run.get(kld_key)
+        if isinstance(val, (int, float)) and val > MAX_KLD_MEAN:
+            hist_errors.append(
+                f"docs/benchmarks/history.json run '{rid}': {kld_key}={val:.6f} exceeds hard {MAX_KLD_MEAN:.3f} max ceiling"
+            )
 
-# Native-Reference KLD text lint on docs/highlights.json and README.md RECENT-HIGHLIGHTS + BENCHMARKS-TABLE blocks
+# Native-Reference KLD text lint & 0.035 hard ceiling on docs/highlights.json and README.md
 banned_kld_re = re.compile(r"\b(?:median\s+kld|quant-to-quant|q2q\s+kld)\b", re.I)
 exempt_kld_re = re.compile(r"\b(?:internal(?:\s+proxy|\s+only)?|excluded|never|banned|not)\b", re.I)
+kld_val_re = re.compile(r"(?:mean\s+kld[^0-9\n]{0,16}|kld(?:\s+mean)?\s*[:=]\s*)(0\.\d+)", re.I)
+kld_fail_ok_re = re.compile(r"\b(?:fail|rejected|exceeds|above|ceiling|superseded|archived|non-production|legacy|proxy|sparse-dsa)\b", re.I)
 kld_errors = []
 
 for idx, item in enumerate(items):
@@ -320,6 +330,12 @@ for idx, item in enumerate(items):
             kld_errors.append(
                 f"docs/highlights.json highlights[{idx}].{field} contains banned KLD phrase '{m.group(0)}' without internal/excluded qualifier"
             )
+        for vm in kld_val_re.finditer(text):
+            v = float(vm.group(1))
+            if v > MAX_KLD_MEAN and not kld_fail_ok_re.search(text):
+                kld_errors.append(
+                    f"docs/highlights.json highlights[{idx}].{field} publishes mean KLD {v} > {MAX_KLD_MEAN:.3f} hard ceiling without fail/rejected qualifier"
+                )
 
 for start_m, end_m, label in (
     ("<!-- RECENT-HIGHLIGHTS:START -->", "<!-- RECENT-HIGHLIGHTS:END -->", "README.md RECENT-HIGHLIGHTS"),
@@ -334,6 +350,12 @@ for start_m, end_m, label in (
             kld_errors.append(
                 f"{label} contains banned KLD phrase '{m.group(0)}' without internal/excluded qualifier: {line.strip()[:120]}"
             )
+        for vm in kld_val_re.finditer(line):
+            v = float(vm.group(1))
+            if v > MAX_KLD_MEAN and not kld_fail_ok_re.search(line):
+                kld_errors.append(
+                    f"{label} publishes mean KLD {v} > {MAX_KLD_MEAN:.3f} hard ceiling without fail/rejected qualifier: {line.strip()[:120]}"
+                )
 
 all_errs = hist_errors + kld_errors
 if all_errs:
