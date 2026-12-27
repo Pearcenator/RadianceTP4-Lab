@@ -3132,9 +3132,6 @@ inline MoeQ::PassPrepState MoeQ::pass_prep(RadCtx* c_, int64_t T, int64_t r0, in
     if (sh_first && !sh_router)
         shared_up(c_, T, r0, rows,
                   (rfused && router_fused_gate) || (sfused && sigmoid_scatter_gate));
-    /* Apply the previous layer's prefetch prediction: substitute the copied experts into the
-     * tables. */
-    (void)rad_expert_prefetch_step(c_, layer);
     /* The CPU tail: host-pool experts leave the GEMMs' runs and are computed on the CPU. */
     bool ct_posted = false;
     if (ct_ok && rows <= 16 && rows * k <= 256 && !op_pgu && rad_cpu_tail_on(c_)) {
@@ -3158,6 +3155,9 @@ inline MoeQ::PassPrepState MoeQ::pass_prep(RadCtx* c_, int64_t T, int64_t r0, in
 
 inline void MoeQ::pass_gemms(RadCtx* c_, int64_t T, int64_t r0, int64_t rows, bool own_ar,
                              const Beside* beside, const PassPrepState& ps) const {
+    /* Apply the previous layer's / router-before-mixer prefetch prediction here (right before
+     * the GEMMs) so SDMA copies overlap the entire mixer window when pass_prep ran early. */
+    (void)rad_expert_prefetch_step(c_, layer);
     const int64_t ne = c.n_expert, k = c.top_k;
     const bool shared = op_sgate != 0;
     const bool rot = c.expert_rot != 0;

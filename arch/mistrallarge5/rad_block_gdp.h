@@ -79,7 +79,6 @@
 
 #include <arch/rad_linear.h>
 
-#include <array>
 #include <cmath>
 #include <cstdio>
 #include <cstdlib>
@@ -130,7 +129,8 @@ struct GdpQ {
         rad_buf core = 0;   /* [pass, z_dim]         the recurrence's output o */
         ActQ    o{};        /* [pass, z_dim]         the gated norm's output, wo's input */
         rad_buf out  = 0;   /* [max_tok, n_embd]     wo's output (this rank's partial sum) */
-        rad_buf cu_chunk = 0; /* [max_chunks * 2]    1D i32 {0, rn} slices when pass_rows > 0 */
+        rad_buf cu_iota  = 0; /* [pass + 1]          1D i32 [0..pass] for device cu_chunk fill */
+        rad_buf cu_chunk = 0; /* [2]                 1D i32 {0, rn} built on device (zero H2D sync) */
         int64_t pass = 0;   /* declared chunk rows (0 -> max_tok) */
     };
 
@@ -171,7 +171,7 @@ struct GdpQ {
     rad_weight w_ab = 0, w_conv = 0, w_a_log = 0, w_dt_bias = 0, w_gain = 0;
     rad_op     op_ab = 0, op_conv = 0, op_update = 0, op_chunk = 0;
     rad_op     op_gate = 0, op_norm = 0, op_gain = 0, op_gate_fused = 0, op_ar = 0;
-    mutable std::vector<std::array<int32_t, 2>> h_cu_slots;
+    rad_op     op_cu_iota = 0, op_cu_set = 0;
     int64_t    pass = 0;
     /* Set before declare when the caller reduces `w.out` itself (a fused residual write). */
     bool       own_reduce = true;
@@ -198,13 +198,12 @@ struct GdpQ {
         w->o.x  = decl_b(b, nm.f("gdp_o"),    RAD_BF16, { T, c.z_dim() });
         if (!w->in || !w->ab || !w->qkv || !w->core || !w->o.x) return RAD_E_INVAL;
         if (c.pass_rows > 0) {
-            /* Always declare 1D cu_chunk when pass_rows > 0 so buffer count stays constant across
-             * arena plan_level() probes and 1D shape stays safe for seqs_of(). */
-            const int64_t max_chunks = std::max<int64_t>(
-                32, (g.max_tok + T - 1) / T + g.max_seqs * 2 + 12);
-            w->cu_chunk = decl_b(b, nm.f("gdp_cu_chunk"), RAD_I32, { max_chunks * 2 },
-                                 RAD_BUF_PERSIST);
-            if (!w->cu_chunk) return RAD_E_INVAL;
+            /* Always declare 1D cu_iota/cu_chunk when pass_rows > 0 so buffer count stays constant
+             * across arena plan_level() probes and chunk cu_seqlens {0, rn} are built purely on
+             * device via iota + sub_i32 (zero pageable H2D copies, zero stream_drain). */
+            w->cu_iota  = decl_b(b, nm.f("gdp_cu_iota"),  RAD_I32, { T + 1 });
+            w->cu_chunk = decl_b(b, nm.f("gdp_cu_chunk"), RAD_I32, { 2 });
+            if (!w->cu_iota || !w->cu_chunk) return RAD_E_INVAL;
         }
         if (!i8 && !g.w_bf16) return RAD_OK;
         Geom gp = g;
@@ -217,9 +216,11 @@ struct GdpQ {
                  rad_kvgroup state, rad_kvgroup conv, const Wire& wire, const Src& s);
     /* `beside(c, arg)`: independent work issued right behind the fused decode update (whose
      * serial recurrence leaves most of the card idle), so a recorded pass runs it beside the
-     * recurrence on lane 0 without lane-1 overhead. */
+     * recurrence on lane 0 without lane-1 overhead.
+     * `host_prefill_cu`: optional pre-read host copy of batch->cu_seqlens[D..S] hoisted once per
+     * step by the caller for multi-seq chunked prefill (T > pass_rows, S - D > 1). */
     void step(RadCtx* c, const RadBatch* batch, void (*beside)(RadCtx*, void*) = nullptr,
-              void* arg = nullptr) const;
+              void* arg = nullptr, const int32_t* host_prefill_cu = nullptr) const;
 };
 
 inline int GdpQ::declare(RadBuilder* b, Names& nm, const Geom& geom, const Config& c, int l,
@@ -275,10 +276,18 @@ inline int GdpQ::declare(RadBuilder* b, Names& nm, const Geom& geom, const Confi
 
     const int64_t P = (wire.pass > 0 && wire.pass < g.max_tok) ? wire.pass : g.max_tok;
     pass = P;
-    if (P < g.max_tok) {
-        const int64_t max_chunks = std::max<int64_t>(
-            32, (g.max_tok + P - 1) / P + g.max_seqs * 2 + 12);
-        h_cu_slots.assign((size_t)max_chunks, { 0, 0 });
+    op_cu_iota = op_cu_set = 0;
+    if (w.cu_iota && w.cu_chunk) {
+        op_cu_iota = rw(b, RAD_OP(b, "iota",
+                                  RAD_PARAMS(RAD_RANGE("M", 1, P + 1), RAD_INT("start", 0),
+                                             RAD_INT("step", 1)),
+                                  RAD_NOWEIGHTS),
+                        {}, { w.cu_iota });
+        op_cu_set = rw(b, RAD_OP(b, "sub_i32",
+                                 RAD_PARAMS(RAD_RANGE("M", 1, 1)),
+                                 RAD_NOWEIGHTS),
+                       { w.cu_iota }, { w.cu_chunk });
+        if (!op_cu_iota || !op_cu_set) return RAD_E_INVAL;
     }
     Geom gp = g;
     gp.max_tok = P;
@@ -404,14 +413,18 @@ inline int GdpQ::declare(RadBuilder* b, Names& nm, const Geom& geom, const Confi
     RAD_ARCH_TRY(out.declare(b, nm, gp, on, g.n_embd, zd, RAD_SHARD_COL, grp, { s.wo }, w.o,
                              w.out, P));
     if (P < g.max_tok) {
-        /* Chunked prefill re-reads `w.h` and preserves prior chunks' `w.out` across slices:
-         * keep `w.h` live through `out.op` and `w.out` live from `in.op` so chunk-sized scratch
-         * (`in`, `ab`, `qkv`, `core`, `o`) never aliases either across chunks. */
-        rad_buf keep_h[5];
+        /* Chunked prefill re-reads `w.h` and `w.cu_iota`/`w.cu_chunk`, and preserves prior chunks'
+         * `w.out` across slices: keep `w.h`, `w.cu_iota`, and `w.cu_chunk` live through `out.op`
+         * and `w.out` live from `in.op` so chunk-sized scratch never aliases them across chunks. */
+        rad_buf keep_h[7];
         int n_h = 0;
-        for (rad_buf hb : { w.h.x, w.h.q, w.h.s, w.h.q8, w.h.s8 })
+        for (rad_buf hb : { w.h.x, w.h.q, w.h.s, w.h.q8, w.h.s8, w.cu_iota, w.cu_chunk })
             if (hb) keep_h[n_h++] = hb;
         if (out.op && n_h > 0) RAD_ARCH_TRY(rad_op_reads(b, out.op, keep_h, n_h));
+        if (w.cu_chunk) {
+            RAD_ARCH_TRY(rad_op_reads(b, op_conv, &w.cu_chunk, 1));
+            RAD_ARCH_TRY(rad_op_reads(b, op_chunk, &w.cu_chunk, 1));
+        }
         if (in.op) RAD_ARCH_TRY(rad_op_writes(b, in.op, &w.out, 1));
     }
     if (own_reduce && g.world > 1) {
@@ -422,7 +435,7 @@ inline int GdpQ::declare(RadBuilder* b, Names& nm, const Geom& geom, const Confi
 }
 
 inline void GdpQ::step(RadCtx* c, const RadBatch* batch, void (*beside)(RadCtx*, void*),
-                       void* arg) const {
+                       void* arg, const int32_t* host_prefill_cu) const {
     const RadKVGroupBatch *st = kv_batch(batch, kv_state), *cv = kv_batch(batch, kv_conv);
     if (!st || !cv || !st->state_index || !cv->state_index) {
         rad_step_fail(c, "mistrallarge5 GDP requires recurrent and convolution state indices");
@@ -453,18 +466,24 @@ inline void GdpQ::step(RadCtx* c, const RadBatch* batch, void (*beside)(RadCtx*,
             rad_step_fail(c, "mistrallarge5 GDP verify rows exceed chunk pass_rows");
             return;
         }
+        if (!op_cu_iota || !op_cu_set || !w.cu_iota || !w.cu_chunk) {
+            rad_step_fail(c, "mistrallarge5 GDP chunked step requires device cu_iota/cu_chunk ops");
+            return;
+        }
+        /* Build [0..P] once on device and initialize cu_chunk[0] = 0; each slice sets cu_chunk[1]
+         * = rn purely on device (zero H2D memcpy, zero stream_drain, PassTape-safe). */
+        RAD_ISSUE_N(c, op_cu_iota, P + 1, brows(w.cu_iota, P + 1));
+        RAD_ISSUE_N(c, op_cu_set, 1, brow_slice(w.cu_iota, 0, 1, 1),
+                    brow_slice(w.cu_iota, 0, 1, 1), brow_slice(w.cu_chunk, 0, 1, 1));
         auto run_chunk_slice = [&](int64_t r0, int64_t rn, int64_t seq_i, int64_t seq_start,
-                                   int64_t slot, int snap_k) {
-            if (slot >= (int64_t)h_cu_slots.size()) {
-                rad_step_fail(c, "mistrallarge5 GDP chunk slot overflow");
+                                   int snap_k) {
+            if (rn <= 0 || rn > P) {
+                rad_step_fail(c, "mistrallarge5 GDP chunk slice length out of range");
                 return;
             }
-            h_cu_slots[(size_t)slot] = { 0, (int32_t)rn };
-            void* cu_dev = rad_buf_ptr(c, w.cu_chunk);
-            if (cu_dev)
-                (void)rad_memcpy_async((int32_t*)cu_dev + slot * 2, h_cu_slots[(size_t)slot].data(),
-                                       2 * (int64_t)sizeof(int32_t), rad_stream(c));
-            const RadOperand cu_op = brow_slice(w.cu_chunk, slot * 2, 2, 1);
+            RAD_ISSUE_N(c, op_cu_set, 1, brow_slice(w.cu_iota, rn, 1, 1),
+                        brow_slice(w.cu_iota, 0, 1, 1), brow_slice(w.cu_chunk, 1, 1, 1));
+            const RadOperand cu_op = brows(w.cu_chunk, 2);
             const RadOperand init_op = (r0 == seq_start)
                 ? praw(batch->ctx_lens + seq_i, RAD_I32, 1)
                 : praw(batch->positions + r0, RAD_I32, 1);
@@ -566,9 +585,8 @@ inline void GdpQ::step(RadCtx* c, const RadBatch* batch, void (*beside)(RadCtx*,
             out.step(c, w.o, w.out, DT, 0, DT, 0);
         }
         /* Prefill sequences [D, S): single-seq zero-sync with full multi-cut rad_ckpt_cuts;
-         * multi-seq reads small cu_seqlens host copy (ABI-53 safe). */
+         * multi-seq uses caller-hoisted host_prefill_cu (1 sync/step max, ABI-53 safe). */
         const int64_t p_seqs = S - D;
-        int64_t slot = 0;
         if (p_seqs == 1) {
             int ci = 0;
             for (int64_t r0 = DT; r0 < T;) {
@@ -579,22 +597,31 @@ inline void GdpQ::step(RadCtx* c, const RadBatch* batch, void (*beside)(RadCtx*,
                     r1 = cuts[ci];
                     snap_k = ci++;
                 }
-                run_chunk_slice(r0, r1 - r0, D, DT, slot++, snap_k);
+                run_chunk_slice(r0, r1 - r0, D, DT, snap_k);
                 r0 = r1;
             }
         } else if (p_seqs > 1) {
-            std::vector<int32_t> h_cu((size_t)(p_seqs + 1), 0);
-            if (rad_memcpy_async(h_cu.data(), batch->cu_seqlens + D,
-                                 (p_seqs + 1) * (int64_t)sizeof(int32_t), rad_stream(c)) < 0 ||
-                rad_stream_sync(rad_stream(c)) < 0) {
-                rad_step_fail(c, "mistrallarge5 GDP failed to read multi-seq cu_seqlens");
-                return;
+            std::vector<int32_t> h_cu_local;
+            const int32_t* h_cu = host_prefill_cu;
+            if (!h_cu) {
+                h_cu_local.assign((size_t)(p_seqs + 1), 0);
+                if (rad_memcpy_async(h_cu_local.data(), batch->cu_seqlens + D,
+                                     (p_seqs + 1) * (int64_t)sizeof(int32_t), rad_stream(c)) < 0 ||
+                    rad_stream_sync(rad_stream(c)) < 0) {
+                    rad_step_fail(c, "mistrallarge5 GDP failed to read multi-seq cu_seqlens");
+                    return;
+                }
+                h_cu = h_cu_local.data();
             }
             for (int64_t si = 0; si < p_seqs; ++si) {
                 const int64_t s0 = h_cu[(size_t)si], s1 = h_cu[(size_t)(si + 1)];
+                if (s0 < 0 || s1 < s0 || s1 > T) {
+                    rad_step_fail(c, "mistrallarge5 GDP multi-seq cu_seqlens out of range");
+                    return;
+                }
                 for (int64_t r0 = s0; r0 < s1;) {
                     const int64_t r1 = std::min<int64_t>(s1, r0 + P);
-                    run_chunk_slice(r0, r1 - r0, D + si, s0, slot++, -1);
+                    run_chunk_slice(r0, r1 - r0, D + si, s0, -1);
                     r0 = r1;
                 }
             }

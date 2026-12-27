@@ -389,8 +389,8 @@ __device__ __forceinline__ void dot_run(const Ctx& c, uint32_t rt, uint32_t kph,
             if (!zskip || __builtin_amdgcn_ballot_w32(nxt_live) != 0u)
                 nxt = D::fetch(c, rt, kb + KW, lane, nxt_live);
         }
-        uint32_t xnn[NR];
-        float xsnn[NR];
+        uint32_t xnn[NR]{};
+        float xsnn[NR]{};
         bool nn_nz = false;
         if (kb + 2u * KW < c.nkb) {
 #pragma unroll
@@ -862,78 +862,52 @@ __device__ __forceinline__ void moe_iqr_body(R4D_MOEIQR_PARAMS, uint32_t bx, uin
          * way: its next activation tile is needed only after the current WMMA accumulations retire,
          * so it is issued at the end of the iteration (LateActivation). */
         constexpr bool LateActivation = !XO && MAP && NT == 4u && F::L == 16u && F::B >= 4u;
-        typename D::Raw cur{}, nxt{};
+        typename D::Raw cur = D::fetch(c, rt, kph, lane, kph < c.nkb), nxt;
         i2v bq[2][8];
         [[maybe_unused]] i2v bn[(XO || LateActivation) ? 1 : 8];
         float xsv_q[2];
         [[maybe_unused]] float xsv_n = 0.0f;
-        auto tile_nz = [&](const i2v (&b)[8], float sv) -> bool {
-            if (col >= nrows || sv == 0.0f) return false;
-            uint32_t acc_or = 0u;
-#pragma unroll
-            for (uint32_t ks = 0; ks < 8; ++ks)
-                acc_or |= (uint32_t)b[ks][0] | (uint32_t)b[ks][1];
-            return acc_or != 0u;
-        };
-        bool cur_nz = true;
-        if constexpr (NT == 1u) {
+        if constexpr (!XO) {
             if (kph < c.nkb) bload(0u, kph, bq[0], xsv_q[0]);
-            cur_nz = !zskip || (kph < c.nkb && __builtin_amdgcn_ballot_w32(tile_nz(bq[0], xsv_q[0])) != 0u);
-            if (kph < c.nkb && cur_nz) cur = D::fetch(c, rt, kph, lane, true);
-        } else {
-            cur = D::fetch(c, rt, kph, lane, kph < c.nkb);
-            if constexpr (!XO) {
-                if (kph < c.nkb) bload(0u, kph, bq[0], xsv_q[0]);
-            }
         }
         for (uint32_t kb = kph; kb < c.nkb; kb += KW) {
-            bool nxt_nz = true;
             if (kb + KW < c.nkb) {
-                if constexpr (NT == 1u) {
-                    bload(0u, kb + KW, bn, xsv_n);
-                    nxt_nz = !zskip || (__builtin_amdgcn_ballot_w32(tile_nz(bn, xsv_n)) != 0u);
-                    if (nxt_nz) nxt = D::fetch(c, rt, kb + KW, lane, true);
-                } else {
-                    nxt = D::fetch(c, rt, kb + KW, lane, true);
-                    if constexpr (!XO && !LateActivation) bload(0u, kb + KW, bn, xsv_n);
-                }
+                nxt = D::fetch(c, rt, kb + KW, lane, true);
+                if constexpr (!XO && !LateActivation) bload(0u, kb + KW, bn, xsv_n);
             }
             if constexpr (XO) bload(0u, kb, bq[0], xsv_q[0]);
-            if (NT != 1u || cur_nz) {
-                uint32_t w[16];
-                D::rows_mad(cur, mad_A, mad_Bc, w);
-                Stage8 a8[2];
-                frag(w, s_tr + wave * kTrBytes, lane, a8);
-                const float fb = cf_ptr[kb];
+            uint32_t w[16];
+            D::rows_mad(cur, mad_A, mad_Bc, w);
+            Stage8 a8[2];
+            frag(w, s_tr + wave * kTrBytes, lane, a8);
+            const float fb = cf_ptr[kb];
 #pragma unroll
-                for (uint32_t j = 0; j < NT; ++j) {
-                    if (j * kRows < nrows) {
-                        if (j + 1u < NT && (j + 1u) * kRows < nrows)
-                            bload(j + 1u, kb, bq[(j + 1u) & 1u], xsv_q[(j + 1u) & 1u]);
-                        f8v raw = __builtin_bit_cast(f8v, (i8v)(kRbBias));
+            for (uint32_t j = 0; j < NT; ++j) {
+                if (j * kRows < nrows) {
+                    if (j + 1u < NT && (j + 1u) * kRows < nrows)
+                        bload(j + 1u, kb, bq[(j + 1u) & 1u], xsv_q[(j + 1u) & 1u]);
+                    f8v raw = __builtin_bit_cast(f8v, (i8v)(kRbBias));
 #pragma unroll
-                        for (uint32_t ks = 0; ks < kBlock / kK; ++ks)
-                            raw = mma_i8(frag_of(a8[ks / 4u], ks % 4u), bq[j & 1u][ks], raw);
-                        const float sb = fb * xsv_q[j & 1u];
-                        corr[j] += sb;
+                    for (uint32_t ks = 0; ks < kBlock / kK; ++ks)
+                        raw = mma_i8(frag_of(a8[ks / 4u], ks % 4u), bq[j & 1u][ks], raw);
+                    const float sb = fb * xsv_q[j & 1u];
+                    corr[j] += sb;
 #pragma unroll
-                        for (uint32_t t = 0; t < 8; ++t)
-                            out[j][t] = __builtin_fmaf(raw[t], sb, out[j][t]);
-                    }
-                }
-                if (++nflush == kRbFlush) {
-#pragma unroll
-                    for (uint32_t j = 0; j < NT; ++j) {
-#pragma unroll
-                        for (uint32_t t = 0; t < 8; ++t)
-                            out[j][t] = __builtin_fmaf(-kRbBiasF, corr[j], out[j][t]);
-                        corr[j] = 0.0f;
-                    }
-                    nflush = 0;
+                    for (uint32_t t = 0; t < 8; ++t)
+                        out[j][t] = __builtin_fmaf(raw[t], sb, out[j][t]);
                 }
             }
+            if (++nflush == kRbFlush) {
+#pragma unroll
+                for (uint32_t j = 0; j < NT; ++j) {
+#pragma unroll
+                    for (uint32_t t = 0; t < 8; ++t)
+                        out[j][t] = __builtin_fmaf(-kRbBiasF, corr[j], out[j][t]);
+                    corr[j] = 0.0f;
+                }
+                nflush = 0;
+            }
             cur = nxt;
-            cur_nz = nxt_nz;
             if constexpr (LateActivation) {
                 if (kb + KW < c.nkb) bload(0u, kb + KW, bq[0], xsv_q[0]);
             } else if constexpr (!XO) {
@@ -1483,8 +1457,8 @@ static inline long long moe_iqr_dec_map_min(long long n_expert, long long top_k)
 
 /* ReLU^2 zero-skipping kill switch for moe_gemm_iqr (RADIANCE_MOE_IQR_ZSKIP):
  *   0: disabled (default until silicon-verified spill-free & beneficial on live models)
- *   1: enabled on sorted-order (down_proj) decode-band launches (dot_run + NT=1 WMMA tile)
- *   2: forced on all decode-band launches (any a_order; used by selftests) */
+ *   1: enabled on sorted-order (down_proj) decode-band dot_run (NR <= 2, bit-exact int32 dot)
+ *   2: forced on all decode-band dot_run launches (any a_order; used by selftests) */
 static std::atomic<int> g_moe_iqr_zskip_pin{-1};
 static inline int moe_iqr_zskip_mode() {
     const int pin = g_moe_iqr_zskip_pin.load(std::memory_order_relaxed);

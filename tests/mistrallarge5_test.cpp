@@ -2166,6 +2166,32 @@ TEST(mistrallarge5_v24_chunked_vram_reclaim_ckpt_and_early_prep) {
         auto vd = run_passes(b, mistrallarge5::step, { kd.get() }, 0, 2);
         CHECK_PASSES(b, vd);
     }
+
+    /* 4. Variant B (early_routed_prep=2) caps Lane-1 prep at T <= 64 even when DL_MAX_T=512. */
+    {
+        RadBuilder b;
+        native_encs(b);
+        setenv("RADIANCE_ML5_EARLY_ROUTED_PREP", "2", 1);
+        setenv("RADIANCE_ML5_SHEXP_OVERLAP", "2", 1);
+        setenv("RADIANCE_ML5_DL_MAX_T", "512", 1);
+        RadBuildCtx ctx = build_ctx(0, 2);
+        ctx.max_tok = 128;
+        const int rc = mistrallarge5::declare(&b, f.meta(), &ctx);
+        unsetenv("RADIANCE_ML5_EARLY_ROUTED_PREP");
+        unsetenv("RADIANCE_ML5_SHEXP_OVERLAP");
+        unsetenv("RADIANCE_ML5_DL_MAX_T");
+        REQUIRE_EQ(rc, RAD_OK);
+        auto k96 = kit(b, {}, { 96 });
+        auto v96 = run_passes(b, mistrallarge5::step, { k96.get() }, 0, 2);
+        CHECK_PASSES(b, v96);
+        /* Verify no Lane-1 router/fc1 prep ran beside mixer at T=96 (> 64 cap). */
+        int lane1_router = 0;
+        for (const auto& is : v96[0]->issues) {
+            if (is.lane == 1 && b.ops[(size_t)(is.op - 1)].op.find("router") != std::string::npos)
+                ++lane1_router;
+        }
+        CHECK_EQ(lane1_router, 0);
+    }
 }
 
 RAD_TEST_MAIN()

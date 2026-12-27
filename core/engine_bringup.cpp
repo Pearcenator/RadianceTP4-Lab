@@ -2623,7 +2623,9 @@ void Engine::probe_arena_levels() {
     if (const char* ev = std::getenv("RADIANCE_ARENA_MIN_LEVEL")) {
         char* endp = nullptr;
         const long long v = std::strtoll(ev, &endp, 10);
-        if (endp != ev && v >= 1) min_level = (int64_t)v;
+        /* Clamp lower bound to 64 rows so tiny levels never proliferate arena ladder probes or
+         * drop below the narrow decode/verify band. */
+        if (endp != ev && v >= 1) min_level = std::max<int64_t>(64, (int64_t)v);
     }
     lo = std::max<int64_t>(lo, min_level);
     arena_span_rows_ = 0;

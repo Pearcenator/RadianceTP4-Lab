@@ -10166,15 +10166,17 @@ static void moe_iqr_zskip_case(const Plugin& pl) {
                     for (int64_t c = 0; c < 128; ++c)
                         ha[(size_t)(row * cfg.K + kb * 128 + c)] = (int8_t)((int)(rnd() % 255) - 127);
                 } else if (roll < 88) {
-                    /* partial-lane zero block (even lanes zero, odd lanes active) */
-                    has[(size_t)(row * nkb + kb)] = std::ldexp(1.0f + (float)(rnd() % 64) / 64.0f, -7);
+                    /* partial-lane zero block with full-mantissa non-dyadic scale */
+                    has[(size_t)(row * nkb + kb)] =
+                        (float)(1 + (int)(rnd() % 10000)) / 127.0f * 1e-2f;
                     for (int64_t lane = 0; lane < 32; ++lane)
                         if (lane & 1)
                             for (int64_t c = 0; c < 4; ++c)
                                 ha[(size_t)(row * cfg.K + kb * 128 + lane * 4 + c)] =
                                     (int8_t)((int)(rnd() % 127) - 63);
                 } else {
-                    has[(size_t)(row * nkb + kb)] = std::ldexp(1.0f + (float)(rnd() % 64) / 64.0f, -7);
+                    has[(size_t)(row * nkb + kb)] =
+                        (float)(1 + (int)(rnd() % 10000)) / 127.0f * 1e-2f;
                     for (int64_t c = 0; c < 128; ++c)
                         ha[(size_t)(row * cfg.K + kb * 128 + c)] = (int8_t)((int)(rnd() % 127) - 63);
                 }

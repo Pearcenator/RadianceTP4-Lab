@@ -1863,6 +1863,26 @@ static void step(RadCtx* c, const RadBatch* batch) {
         if (e && e[0]) return std::max<int64_t>(0, std::atoll(e));
         return int64_t{ 64 };
     }();
+    /* Hoist multi-seq cu_seqlens D2H copy once per step when chunked GDP prefill (T > pass_rows)
+     * sees >1 prefill sequence, avoiding 32-60 redundant per-layer stream syncs. Single-seq and
+     * decode steps take zero syncs. */
+    std::vector<int32_t> h_gdp_prefill_cu;
+    const int32_t* gdp_prefill_cu = nullptr;
+    if (m.s.n_gdp > 0 && m.gdp_cfg.pass_rows > 0 && T > m.gdp_cfg.pass_rows) {
+        int64_t D = 0, DT = 0;
+        batch_split(batch, &D, &DT);
+        const int64_t p_seqs = batch->n_seq - D;
+        if (p_seqs > 1) {
+            h_gdp_prefill_cu.assign((size_t)(p_seqs + 1), 0);
+            if (rad_memcpy_async(h_gdp_prefill_cu.data(), batch->cu_seqlens + D,
+                                 (p_seqs + 1) * (int64_t)sizeof(int32_t), rad_stream(c)) < 0 ||
+                rad_stream_sync(rad_stream(c)) < 0) {
+                rad_step_fail(c, "mistrallarge5: failed to read multi-seq GDP cu_seqlens");
+                return;
+            }
+            gdp_prefill_cu = h_gdp_prefill_cu.data();
+        }
+    }
     for (size_t li = 0; li < m.layers.size(); ++li) {
         const Layer& l = m.layers[li];
         const bool ov = m.lane1_overlap && l.bl.ffn == 'E' && T <= 128;
@@ -1932,24 +1952,29 @@ static void step(RadCtx* c, const RadBatch* batch) {
                                   batch->phase == RAD_PHASE_DECODE &&
                                   T > 0 && T <= route_ahead_max_t;
         if (can_early_prep) {
-            if (m.early_routed_prep == 2 && T <= m.dl_max_t) {
+            /* Variant B (Lane 1 beside mixer) is strictly capped at T <= 64 (< GlmTp::kSplitRows
+             * = 256) even if RADIANCE_ML5_DL_MAX_T is raised, keeping Lane 1 collective-free and
+             * matching cbufs[]; larger T falls back cleanly to Variant A on Lane 0 before mixer. */
+            const int64_t erp2_max_t = std::min<int64_t>(m.dl_max_t, 64);
+            if (m.early_routed_prep == 2 && T <= erp2_max_t) {
                 /* Variant B: run routed prep on lane 1 beside mixer on lane 0 (0 collectives). */
                 rad_lane_join(c, 0, 1);
                 rad_lane(c, 1);
                 early_prep = l.moe.step_routed_prep(c, batch, T);
                 rad_lane(c, 0);
-                if (l.bl.mixer == 'M') l.gdp.step(c, batch);
+                if (l.bl.mixer == 'M') l.gdp.step(c, batch, nullptr, nullptr, gdp_prefill_cu);
                 else                   l.sdsa.step(c, batch);
                 rad_lane_join(c, 1, 0);
             } else {
                 /* Variant A: run routed prep before mixer so routing/scatter/CPU-TAIL overlap mixer. */
                 early_prep = l.moe.step_routed_prep(c, batch, T);
-                if (l.bl.mixer == 'M') l.gdp.step(c, batch);
+                if (l.bl.mixer == 'M') l.gdp.step(c, batch, nullptr, nullptr, gdp_prefill_cu);
                 else                   l.sdsa.step(c, batch);
             }
         } else {
             if (l.bl.mixer == 'M')
-                l.gdp.step(c, batch, do_fc1_ahead ? &Fc1Ahead::issue : nullptr, &fc1_ahead);
+                l.gdp.step(c, batch, do_fc1_ahead ? &Fc1Ahead::issue : nullptr, &fc1_ahead,
+                           gdp_prefill_cu);
             else
                 l.sdsa.step(c, batch);
         }
