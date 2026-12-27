@@ -3133,11 +3133,12 @@ template <> struct Wq<GG_Q5_K> : WqBase {
     __device__ static __forceinline__ void table(uint8_t*) {}
 };
 
-/* IQ4_NL. Slab s is blocks 4s .. 4s + 3 (18 bytes each: d, then qs[16]); K step J is block J >> 1,
- * half (J & 1) of its 32 values: position p = 16 (J & 1) + 8h + t reads qs byte p >> 1, low
- * nibble for even p and high for odd -- the same interleaving Gg<GG_IQ4_NL>::dec reads, whose
- * groups G = 0, 1 take the low nibbles of qs[0..7] and qs[8..15] and G = 2, 3 the high. The
- * scale is the block's d, per two K steps. Table: the 16 kvalues as bf16 (all exact integers);
+/* IQ4_NL. Slab s is blocks 4s .. 4s + 3 (18 bytes each: d, then qs[16]); K step J is block
+ * b = J >> 1, half SUB = J & 1 of its 32 values: SUB 0 is elements 0..15 (low nibbles of
+ * qs[0..15]), SUB 1 is elements 16..31 (high nibbles) -- exactly Gg<GG_IQ4_NL>::dec, whose
+ * groups G = 0, 1 read low nibbles and G = 2, 3 read high nibbles of the same words. Element
+ * e = 8h + t inside the half reads word 5*b + 1 + e/4, byte lane e & 3, nibble SUB. The scale
+ * is the block's d, per two K steps. Table: the 16 kvalues as bf16 (all exact integers);
  * pre() gathers the step's eight into packed bf16-pair dwords. */
 template <> struct Wq<GG_IQ4_NL> : WqBase {
     static constexpr int RAW = 20, SPG = 2, TB = 64, PF = 0;
@@ -3155,7 +3156,7 @@ template <> struct Wq<GG_IQ4_NL> : WqBase {
     struct Pf { r4d_u32x4 v; };
     template <int J>
     __device__ static __forceinline__ void pre(const uint32_t* r, int h, const uint8_t* tab, Pf& f) {
-        constexpr int SUB = J & 1;
+        constexpr int B = 5 * (J >> 1), SUB = J & 1;
         const uint16_t* kv = (const uint16_t*)(const void*)tab;
         r4d_u32x4 v;
 #pragma unroll
@@ -3163,9 +3164,9 @@ template <> struct Wq<GG_IQ4_NL> : WqBase {
             uint32_t p[2] = { 0u, 0u };
 #pragma unroll
             for (int t = 0; t < 4; ++t) {
-                const int tt = 4 * w + t;
-                const uint32_t by = gg_byte(r[1 + 2 * SUB + h], tt / 2);
-                const uint32_t nib = (tt & 1) ? (by >> 4) : (by & 0xFu);
+                const int tt = 4 * w + t;   /* element 8h + tt inside the half */
+                const uint32_t by = gg_byte(r[B + 1 + 2 * h + (tt >> 2)], tt & 3);
+                const uint32_t nib = SUB ? (by >> 4) : (by & 0xFu);
                 p[t / 2] |= (uint32_t)kv[nib] << (16 * (t & 1));
             }
             v[2 * w] = p[0];
@@ -3832,8 +3833,12 @@ int gg_launch_wm(RadStream s, int ty, int mt, bool moe, bool f32out, const GgTil
                                     : gg_launch_wm_t<GG_IQ2_XXS>(moe, f32out, s, A, grid);
     case GG_IQ1_S: return gg_launch_wm_t<GG_IQ1_S>(moe, f32out, s, A, grid);
     case GG_Q8_0: return gg_launch_wm_t<GG_Q8_0>(moe, f32out, s, A, grid);
-    case GG_Q6_K: return gg_launch_wm_t<GG_Q6_K>(moe, f32out, s, A, grid);
-    case GG_Q5_K: return gg_launch_wm_t<GG_Q5_K>(moe, f32out, s, A, grid);
+    /* MT=4 (BM=64) LDS: 2*64*136*2 = 34,816 B of staged slabs + XG sums (Q6_K 4,096 B,
+     * Q5_K 2,048 B) = 38,912 / 36,864 B, under the 64 KiB workgroup limit. */
+    case GG_Q6_K: return mt == 4 ? gg_launch_wm_t<GG_Q6_K, 4>(moe, f32out, s, A, grid)
+                                 : gg_launch_wm_t<GG_Q6_K>(moe, f32out, s, A, grid);
+    case GG_Q5_K: return mt == 4 ? gg_launch_wm_t<GG_Q5_K, 4>(moe, f32out, s, A, grid)
+                                 : gg_launch_wm_t<GG_Q5_K>(moe, f32out, s, A, grid);
     case GG_IQ4_NL: return gg_launch_wm_t<GG_IQ4_NL>(moe, f32out, s, A, grid);
     case GG_IQ3_XXS: return gg_launch_wm_t<GG_IQ3_XXS>(moe, f32out, s, A, grid);
     default: return R4D_NO(RAD_E_DTYPE);
@@ -4029,7 +4034,8 @@ int gg_moe(const RadArgs* a, RadStream s, bool gemv) {
      * Every kernel reachable at tokens <= 16 here is a CH-templated form (gg_md / gg_mdd /
      * gg_gemv, plus r4d_ggml_wmma_moe) with r4d_chain_wait() / r4d_chain_done(); gg_wm_kernel
      * takes no chain flag and is only reached past the decode bands. */
-    const bool chain = r4d_geti_or(a, "chain", 0) != 0 && tokens <= 16 && r4d_chain_rows_ok(tokens);
+    const bool chain = r4d_geti_or(a, "chain", 0) != 0 && tokens <= 16 && T <= kMdMaxT &&
+                       r4d_chain_rows_ok(tokens);
     /* The decode kernel (gg_md_kernel) when the routing fits its lists and a row fits LDS (64 KiB). */
     /* The I-quants' dot path: bf16 rows, each with its unit sums for IQ1_S. */
     /* Every pass whose sorted rows fit the decode kernels' lists takes them, whichever row (gemv or
@@ -4186,7 +4192,9 @@ int gg_moe(const RadArgs* a, RadStream s, bool gemv) {
     A.x_al = gg_al16(A_->data, x_ld) ? 1 : 0;
     A.tab_bytes = (int)tb;
     /* The WMMA kernel for the I-quants (DeepSeek-V4.1's experts among them): 16 MT-row tiles. */
-    if (A.x_al && (ty == GG_IQ1_S || ty == GG_IQ2_XXS || ty == GG_IQ3_XXS || ty == GG_IQ4_NL) &&
+    /* gg_wm_kernel is unchained: only take it when chain is off, so a chained pass never
+     * reaches a kernel without r4d_chain_wait()/r4d_chain_done(). */
+    if (!chain && A.x_al && (ty == GG_IQ1_S || ty == GG_IQ2_XXS || ty == GG_IQ3_XXS || ty == GG_IQ4_NL) &&
         K % (2 * kWmS) == 0) {
         const int mt = gg_wm_mt(ty, true, T, L, N, K), bmw = 16 * mt;
         const long long gx = (T + bmw - 1) / bmw + L, gy = (N + kWmBN - 1) / kWmBN;

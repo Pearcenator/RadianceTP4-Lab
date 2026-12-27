@@ -1135,15 +1135,16 @@ static inline long long moe_iqr_dec_map_min(long long n_expert, long long top_k,
      * unchanged. Wide-K (nkb >= 16, e.g. the u3 down projection K=2048 -> N=7168) drops
      * the gate to 12: the run map's dcap / gx are computed from T (no >= 32 sizing
      * assumption anywhere), and the dispatch already requires (N / 16) % 4 == 0. */
-    if (nkb >= 16 && N > 0 && (N / 16) % 4 == 0) return 12;
-    if (n_expert >= 512 && top_k >= 8) return 32;
     static const long long env_min = []() -> long long {
         const char* s = std::getenv("RADIANCE_DS41_DEC_MAP_MIN");
-        if (!s || !*s) return 32;
+        if (!s || !*s) return -1;   /* unset: fall through to the shape rules */
         long long v = std::atoll(s);
         return (v >= 16 && v <= 240) ? v : 32;
     }();
-    return env_min;
+    if (env_min >= 0) return env_min;   /* explicit override wins over the wide-K floor */
+    if (nkb >= 16 && N > 0 && (N / 16) % 4 == 0) return 12;
+    if (n_expert >= 512 && top_k >= 8) return 32;
+    return 32;
 }
 
 /* moe_gemm_q's operands (r4d_moe.hip's moe_gemm_launch): [0] a [1] a_scale [2] w [3] w_scale
