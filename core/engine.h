@@ -777,9 +777,28 @@ private:
      * release must set it; a stale value would make a draft pass issue only its sampler. */
     /* kIssueEarlyModel is model-only, with the matching sampler's tiering tick moved
      * ahead of the residency snapshot. Only issue_ahead can arm that release. */
-    enum { kIssueAll = 0, kIssueModel = 1, kIssueSampler = 2, kIssueEarlyModel = 3 };
+    enum { kIssueAll = 0, kIssueModel = 1, kIssueSampler = 2, kIssueEarlyModel = 3,
+           kIssueDraft = 4 };
     std::atomic<int>              issue_what_{kIssueAll};
     std::atomic<int>              step_status_{RAD_OK};
+    /* Draft-pass release (release_draft_pass): one barrier crossing plus per-rank epoch
+     * handshakes instead of the step pair. draft_epoch_ is published before the crossing;
+     * each rank records draft_taken_[rank] once it has captured batch_for() (so the next
+     * build may replace out_last_) and draft_done_[rank] once it has finished issuing.
+     * The scheduler spins on the taken handshake before building the next pass and on
+     * the done handshake only for the last pass of a driver (join_draft_pass). */
+    std::atomic<uint64_t>         draft_epoch_{0};
+    std::unique_ptr<std::atomic<uint64_t>[]> draft_taken_;
+    std::unique_ptr<std::atomic<uint64_t>[]> draft_done_;
+    uint64_t                      draft_pending_epoch_ = 0;
+    bool                          draft_pending_ = false;
+    /* --checkpoint-draft-window deferral: per-rank events recorded by rank_loop right
+     * after a block context pass issues. save_checkpoints() waits on them (rad_event_wait)
+     * so its copies are ordered after the context pass even when issued after the query
+     * pass. ckpt_ctx_fence_ is set by the scheduler before the context release and
+     * cleared after the deferred save. */
+    std::vector<RadEvent>         ckpt_ctx_ev_;
+    std::atomic<bool>             ckpt_ctx_fence_{false};
     /* Per-Engine collective abort latch (Fix #2): packed (epoch<<32)|status for this Engine's TP
      * steps only. Bound on the stepper thread and each rank thread via collective_abort_bind();
      * two Engines in one process keep independent latches. */
@@ -1217,12 +1236,19 @@ private:
      * rows carried a bound state, the kernel and its domain. Read from the sampler's build
      * snapshot after collect_step's wait, so it reports a finished verify, not an enqueue. */
     void couple_verify_evidence(int step);
-    /* Release one drafter pass to the rank threads and join them: publish the batch, then the
-     * two barrier crossings rank_loop serves (release, then join). The batch must be the
-     * scheduler's latest build when published -- rank_loop reads batch_for(), which serves only
-     * out_last_ -- so passes cannot be prebuilt or batched behind one crossing without a
-     * scheduler-side queue. Returns step_status_ after the join (negative on rank failure). */
-    int  release_draft_pass(const RadBatch* db);
+    /* Release one drafter pass to the rank threads: publish the batch, one barrier
+     * crossing, then wait until every rank has captured batch_for() (the taken
+     * handshake), so the next build may replace out_last_ while ranks still issue.
+     * With join=false the done handshake is deferred (draft_pending_) and RAD_OK is
+     * returned; join_draft_pending() collects it. With join=true (the default) the
+     * done handshake is waited here and step_status_ returned (negative on rank
+     * failure). */
+    int  release_draft_pass(const RadBatch* db, bool join = true);
+    int  join_draft_pass(uint64_t epoch);
+    int  join_draft_pending();
+    /* Allocate the per-rank context-pass fence events (first deferred save) and arm
+     * ckpt_ctx_fence_ for the context pass about to be released. */
+    int  arm_ckpt_ctx_fence();
 
     /* Step-time attribution, Debug only (see the barrier in step_loop): time per scheduler phase.
      * The nine phases sum to the whole step, including the readback, commit and drafter after the
@@ -1250,7 +1276,7 @@ private:
     int  trunk_shard_ = 0;
     /* RadBuildCtx::attn_shard for every declare: attention head sharding over attn_world. */
     int  attn_shard_ = 0;
-    int  block_pass(const RadBatch* db, const char* what, int step);
+    int  block_pass(const RadBatch* db, const char* what, int step, bool join = true);
     /* A program's block drafter rides its window in the window snapshot: it stores its context
      * in the context pass right behind the trunk step, and the snapshot is saved after that. Only
      * where the trunk's window is snapshotted at all (window_snapshots): a full-attention trunk
