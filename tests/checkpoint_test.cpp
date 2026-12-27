@@ -3505,7 +3505,7 @@ TEST(a_gguf_states_its_sampling_as_a_checkpoint_does) {
     CHECK_EQ(sp.top_k, 20);
     CHECK_NEAR(sp.top_p, 0.95, 1e-6);
     CHECK_NEAR(sp.min_p, 0.0, 1e-6);
-    CHECK(line.find("temperature 1.00, top_k 20, top_p 0.95, min_p 0.00 (from the checkpoint)") !=
+    CHECK(line.find("temperature 1.00, top_k 20, top_p 0.95, min_p 0.000 (from the checkpoint)") !=
           std::string::npos);
     write_file(dir + "/m.generation.json", R"({"top_k": 40})");
     cfg.sample_temp = 0.6f;
