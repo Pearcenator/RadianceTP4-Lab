@@ -3,6 +3,7 @@
 
 #include <algorithm>
 #include <cmath>
+#include <cstdlib>
 
 namespace rad {
 
@@ -282,10 +283,16 @@ void HeatEngine::observe(int32_t layer, const int32_t* counts, int32_t n_expert,
     int64_t total = 0;
     for (int32_t j = 0; j < n; ++j) total += counts[j] > 0 ? counts[j] : 0;
     const float cap = params_.credit_cap;
-    /* A rank sees about four selections per verification step. A large histogram is
-     * stronger evidence of a new prompt. Retain its ranking and discount the old history.
-     * On small histograms prefer repeat routes to experts the profile also found hot. */
-    const bool burst = prefill && !profile_bonus_.empty() && (float)total >= cap;
+    /* A rank sees about four selections per verification step. A 0.30x burst decay on prefill
+     * chunks multiplies existing decode heats by 0.30^16 (4.3e-9) over a 64K prefill and wipes
+     * out the warm working set, so keep gentle params_.decay with capped credit unless
+     * RADIANCE_HEAT_PREFILL_BURST=1 opts back in. */
+    static const bool allow_prefill_burst = [] {
+        const char* v = std::getenv("RADIANCE_HEAT_PREFILL_BURST");
+        return v && v[0] == '1' && v[1] == '\0';
+    }();
+    const bool burst = allow_prefill_burst && prefill && !profile_bonus_.empty() &&
+                       (float)total >= cap;
     const float d = burst ? 0.30f : params_.decay;
     const float w = cap > 0.0f && (float)total > cap ? weight * cap / (float)total : weight;
 

@@ -103,9 +103,10 @@ struct SchedReq {
      * per request with speculation on. */
     void drafter_reset() {
         conf.reset();
-        n_draft      = 0;
-        draft_next   = 0;
-        draft_suffix = false;
+        n_draft       = 0;
+        draft_next    = 0;
+        draft_evicted = false;
+        draft_suffix  = false;
         suffix_hot   = false;
         conv_cursor  = 0;
         draft_filled = 0;
@@ -120,7 +121,11 @@ struct SchedReq {
      * drafter_reset(): it describes the text, which preemption does not change. */
     DraftAdapt adapt;
     /* The proposal the step being planned carries came from prompt lookup (StepEntry::ngram). */
-    bool       draft_ngram = false;
+    bool       draft_ngram   = false;
+    /* Set when the drafter explicitly evicted this sequence's draft to 0 (EVICT d=0), so a
+     * non-ahead Scheduler::step() honors the 1-token plain verify instead of falling back to
+     * ungated prompt-lookup n-gram drafting. */
+    bool       draft_evicted = false;
     /* --draft-suffix (suffix.h): the proposal the step being planned carries is a suffix chain
      * (StepEntry::suffix); and whether the last commit left the sequence's history ending in a
      * recurring pattern, which keeps the next step from being issued ahead (it is built after the

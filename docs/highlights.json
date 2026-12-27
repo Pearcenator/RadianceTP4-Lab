@@ -1,8 +1,14 @@
 {
   "schema_version": 1,
-  "build_label": "Radiance v2.13.0 + TP4-Lab (Dec 26: ML5 Wave 1 Lossless Fixes, PR #24, PR #11, 1M KV Streaming, Hero #549)",
-  "updated_cst": "Dec 26, 2026 · 7:38 p.m. CST",
+  "build_label": "Radiance v2.13.0 + TP4-Lab (Dec 26: ML5 Wave 2 Arena Aliasing & Concurrency, Wave 1, PR #24, 1M KV)",
+  "updated_cst": "Dec 26, 2026 · 8:42 p.m. CST",
   "highlights": [
+    {
+      "date_cst": "Dec 26, 2026",
+      "category": "Speed",
+      "title": "Mistral Flash 422B Wave 2 reaches 163.8 tok/s decode and 353.0 tok/s at c=8",
+      "summary": "Replaced stacked global layer wires with per-layer transient arena handles in mistrallarge5 (cutting 4K activation arena from 2.14 to 1.42 GiB per card and 8K from 3.78 to 2.22 GiB per card), stopped 64K prefill heat bursts from wiping decode expert warmth, rescued c=4/c=8 suffix pipelining, and added opt-in lock-free adaptive depth and EVICT selective speculation. On identical 4x R9700 210 W config, Mistral Flash 422B decode climbed from 159.4 to 163.8 tok/s (+5.9 over baseline), c=4 reached 290.4 tok/s, c=8 climbed from 342.7 to 353.0 tok/s (+12.3% over baseline), and 64K cold prefill rose from 4,600.2 to 4,627.9 tok/s."
+    },
     {
       "date_cst": "Dec 26, 2026",
       "category": "Speed",

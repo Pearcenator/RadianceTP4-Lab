@@ -870,6 +870,32 @@ void Engine::depth_log_step(const RadBatch* b, const StepOut& so) {
                  serial_done_, serial_rows_, (int)depth_load_step_, e.c_str(), d.c_str());
 }
 
+/* Wave 2C: lock-free serial adaptive depth (RADIANCE_ML5_SERIAL_NOSYNC=1) and EVICT selective
+ * speculation (RADIANCE_ML5_EVICT_STOP=<0..1>, default 0=off). Both preserve 0.0000-KLD exactness:
+ * - serial_nosync uses each sequence's previous completed step's EMA depth (updated in
+ *   finish_serial_drafter after step_end_ has already landed couple_readback_) so
+ *   issue_serial_drafter never blocks on rad_event_sync(depth_ev_).
+ * - evict_stop drops hopeless round-1 drafts to d=0 (while rd==0 still runs so mtp_sdsa KV stays
+ *   caught up) reading DRAFT_DEPTH_TOP ONLY (never DRAFT_DEPTH_PATH). */
+static bool serial_depth_nosync_on() {
+    static const bool on = [] {
+        const char* v = std::getenv("RADIANCE_ML5_SERIAL_NOSYNC");
+        return v && v[0] == '1' && v[1] == '\0';
+    }();
+    return on;
+}
+static double serial_evict_stop() {
+    static const double stop = [] {
+        const char* v = std::getenv("RADIANCE_ML5_EVICT_STOP");
+        if (!v || !*v) return 0.0;
+        char* end = nullptr;
+        const double x = std::strtod(v, &end);
+        if (end == v || !std::isfinite(x) || x <= 0.0 || x >= 1.0) return 0.0;
+        return x;
+    }();
+    return stop;
+}
+
 /* Issue the step's draft passes behind it, without waiting. After the trunk's ranks join: the
  * acceptance on every rank, the sampled-id readback (before a round can overwrite them), the
  * history pass and every round, then the final proposal into the slots and their readback.
@@ -913,38 +939,63 @@ int Engine::issue_serial_drafter(int step, StepOut& so) {
 
     /* --draft-depth adaptive: every row starts a chain; a greedy row (no draw) has no law. */
     const bool adepth = depth_cfg_.on && n > 0;
+    const bool snosync = adepth && serial_depth_nosync_on() && mtp_couple_;
+    const double ev_stop = adepth ? serial_evict_stop() : 0.0;
+    int snosync_max_rd = rounds;
     depth_load_step_ = false;
     if (adepth) {
         depth_seen_ = 0;
         for (bool& b : depth_issued_) b = false;
+        snosync_max_rd = 0;
         for (int i = 0; i < n; ++i) {
             const uint32_t dm = couple_draw_stage_[couple_stage_slot_][(size_t)i].mode & 0xFFu;
-            draft_depth_begin(depth_cfg_, &depth_row_[(size_t)i], dm != 0u && dm != 1u);
+            const bool lawless = dm != 0u && dm != 1u;
+            draft_depth_begin(depth_cfg_, &depth_row_[(size_t)i], lawless);
             depth_of_[(size_t)i] = 0;
+            if (snosync) {
+                int target = rounds;
+                if (lawless) {
+                    target = std::min(rounds, depth_cfg_.lawless > 0 ? depth_cfg_.lawless : 1);
+                } else {
+                    const int mn = ev_stop > 0.0 ? 0 : depth_cfg_.min;
+                    auto it = depth_ema_.find(serial_row_[(size_t)i].seq);
+                    if (it != depth_ema_.end())
+                        target = std::min(rounds, std::max(mn, (int)std::lround(it->second)));
+                }
+                depth_row_[(size_t)i].depth = target;
+                depth_row_[(size_t)i].done = true;
+                snosync_max_rd = std::max(snosync_max_rd, target);
+            }
         }
         /* --draft-depth-load: the next verify's rows beside the drafting sequences' (the plan's
          * other token rows), and whether this step has the sequences for the load-aware rule. */
         depth_other_rows_ = 0;
         for (const StepEntry& pe : sched_.plan().e) depth_other_rows_ += pe.produces_token;
         depth_other_rows_ = std::max(0, depth_other_rows_ - n);
-        depth_load_step_ = depth_cfg_.load && n >= depth_cfg_.load_from;
+        depth_load_step_ = !snosync && depth_cfg_.load && n >= depth_cfg_.load_from;
     }
 
     /* Pass 0, then rounds 2..rounds: round 1 has no pass of its own. */
     for (int rd = 0; rd <= rounds; rd += rd == 0 ? 2 : 1) {
         if (rd > 0 && n <= 0) break;
         /* The adaptive chain: round rd runs only for a row whose confidence up to round
-         * rd - 1 - lag holds (sched/draft_depth.h); the pass runs while any row goes on. */
+         * rd - 1 - lag holds (sched/draft_depth.h); the pass runs while any row goes on.
+         * Under serial_nosync, rd == 0 still runs so mtp_sdsa KV stays caught up, and
+         * rd >= 2 runs up to snosync_max_rd with zero host event syncs. */
         if (adepth && rd >= 2) {
-            const int need = draft_depth_need(depth_cfg_, rd);
-            if (need >= 1) RAD_TRY(depth_observe_upto(need, n, so));
-            bool any = false;
-            if (depth_load_step_)
-                any = draft_depth_go_load(depth_cfg_, depth_row_.data(), n, rd, depth_other_rows_);
-            else
-                for (int i = 0; i < n; ++i)
-                    any = draft_depth_go(depth_cfg_, &depth_row_[(size_t)i], rd) || any;
-            if (!any) break;
+            if (snosync) {
+                if (rd > snosync_max_rd) break;
+            } else {
+                const int need = draft_depth_need(depth_cfg_, rd);
+                if (need >= 1) RAD_TRY(depth_observe_upto(need, n, so));
+                bool any = false;
+                if (depth_load_step_)
+                    any = draft_depth_go_load(depth_cfg_, depth_row_.data(), n, rd, depth_other_rows_);
+                else
+                    for (int i = 0; i < n; ++i)
+                        any = draft_depth_go(depth_cfg_, &depth_row_[(size_t)i], rd) || any;
+                if (!any) break;
+            }
         }
         const auto tA = std::chrono::steady_clock::now();
         BatchBuilder::BuildFault df;
@@ -1023,28 +1074,44 @@ int Engine::issue_serial_drafter(int step, StepOut& so) {
         if (rd > 0) serial_done_ = rd;
         else if (drafted > 0) serial_done_ = 1;
         /* This round's states to the host, when a later round's decision reads them. */
-        /* The late choice reads every round but the last. */
-        if (adepth && serial_done_ == (rd > 0 ? rd : 1) &&
+        /* The late choice reads every round but the last; EVICT needs round 1 in sync mode. */
+        if (adepth && !snosync && serial_done_ == (rd > 0 ? rd : 1) &&
             (serial_done_ <= draft_depth_need(depth_cfg_, rounds) ||
-             (depth_load_step_ && depth_cfg_.late)))
+             (depth_load_step_ && depth_cfg_.late) ||
+             (ev_stop > 0.0 && serial_done_ == 1)))
             RAD_TRY(depth_readback_issue(serial_done_, n));
     }
     if (serial_done_ <= 0 || n <= 0) return RAD_OK;
     /* The late choice (--draft-depth-load-late): every row's verified prefix again, from the
      * rounds read by now and the wait for all but the last (it is still running, so the card is
      * not held up as long as the wait and the next step's issue fit in it). */
-    if (adepth && depth_load_step_ && depth_cfg_.late && serial_done_ >= 2) {
+    if (adepth && !snosync && depth_load_step_ && depth_cfg_.late && serial_done_ >= 2) {
         const int upto = std::max(depth_seen_, serial_done_ - std::max(0, depth_cfg_.late_lag));
         if (upto > depth_seen_) RAD_TRY(depth_observe_upto(upto, n, so));
         draft_depth_select(depth_cfg_, depth_row_.data(), n, serial_done_, depth_other_rows_);
     }
+    if (adepth && !snosync && ev_stop > 0.0 && depth_seen_ < 1 && depth_issued_[0])
+        RAD_TRY(depth_observe_upto(1, n, so));
     if (adepth) {
         DepthStats& ds = depth_stats_;
         ++ds.steps;
         ds.rounds += (uint64_t)serial_done_;
         for (int i = 0; i < n; ++i) {
             const DraftDepthRow& row = depth_row_[(size_t)i];
-            const int d = std::max(1, std::min(row.depth, serial_done_));
+            int d = snosync
+                ? std::max(ev_stop > 0.0 ? 0 : 1, std::min(row.depth, serial_done_))
+                : std::max(1, std::min(row.depth, serial_done_));
+            /* EVICT d>=1 -> 0 drop in sync mode: only read DRAFT_DEPTH_TOP (never DRAFT_DEPTH_PATH)
+             * from already-landed round-1 state in depth_rb_ so 0.0000-KLD exactness holds. */
+            if (!snosync && ev_stop > 0.0 && d >= 1 && !row.lawless && depth_seen_ >= 1 &&
+                depth_issued_[0]) {
+                const RadMtpCoupleState& cs = depth_rb_[i];
+                if (!std::memcmp(&cs.draw, &couple_draw_stage_[couple_stage_slot_][(size_t)i],
+                                 sizeof cs.draw)) {
+                    const double top1 = draft_depth_stat(cs, 1, DRAFT_DEPTH_TOP);
+                    if (top1 >= 0.0 && top1 < ev_stop) d = 0;
+                }
+            }
             depth_of_[(size_t)i] = d;
             ++ds.rows;
             ds.drafts += (uint64_t)d;
@@ -1175,6 +1242,54 @@ int Engine::finish_serial_drafter(const StepOut& so) {
         }
         if (mtp_couple_)
             RAD_TRY(bind_couple(seq, i, row_nodes, rc == RAD_OK, serial_row_[(size_t)i].card));
+        /* Lock-free serial EMA update (RADIANCE_ML5_SERIAL_NOSYNC=1): couple_readback_ has already
+         * landed behind step_end_ (zero extra sync), so update each sequence's adaptive depth cut
+         * for the NEXT step AFTER set_draft/bind_couple consumed this step's depth_of_[i].
+         * When RADIANCE_ML5_EVICT_STOP > 0, round-1 eviction reads DRAFT_DEPTH_TOP ONLY. */
+        if (depth_cfg_.on && serial_depth_nosync_on() && mtp_couple_ && couple_readback_ &&
+            !depth_row_[(size_t)i].lawless) {
+            const double ev_stop = serial_evict_stop();
+            const int ran = std::min(done, (int)std::min<int64_t>(RAD_MTP_COUPLE_MAX_ROUNDS, couple_planes_));
+            const int mx = std::min(rounds, depth_cfg_.max > 0 ? depth_cfg_.max : rounds);
+            const int mn = ev_stop > 0.0 ? 0 : std::min(std::max(depth_cfg_.min, 1), mx);
+            int k_eff = mn;
+            double conf = 1.0;
+            bool valid = true;
+            for (int r = 1; r <= ran; ++r) {
+                const RadMtpCoupleState& cs = couple_readback_[(int64_t)(r - 1) * couple_rows_ + i];
+                if (std::memcmp(&cs.draw, &couple_draw_stage_[couple_stage_slot_][(size_t)i],
+                                sizeof cs.draw) != 0) {
+                    valid = false;
+                    break;
+                }
+                if (r == 1 && ev_stop > 0.0) {
+                    const double top1 = draft_depth_stat(cs, 1, DRAFT_DEPTH_TOP);
+                    if (top1 < 0.0) { valid = false; break; }
+                    if (top1 < ev_stop) { k_eff = 0; break; }
+                }
+                const double st = draft_depth_stat(cs, r, depth_cfg_.stat);
+                if (st < 0.0) { valid = false; break; }
+                conf *= st;
+                if (r <= depth_cfg_.min) {
+                    k_eff = r;
+                } else if (conf >= depth_cfg_.stop) {
+                    k_eff = r;
+                } else {
+                    break;
+                }
+            }
+            /* If every round that ran stayed above stop and ran < mx, allow EMA to probe +1 deeper
+             * so a sequence that dropped to d=1 can recover back up to mx on confident stretches. */
+            if (valid && k_eff == ran && ran < mx && conf >= depth_cfg_.stop)
+                k_eff = std::min(mx, ran + 1);
+            if (valid) {
+                if (depth_ema_.size() > 1024) depth_ema_.clear();
+                auto it = depth_ema_.find(seq);
+                depth_ema_[seq] = it == depth_ema_.end()
+                    ? (double)k_eff
+                    : (0.7 * it->second + 0.3 * (double)k_eff);
+            }
+        }
     }
     return RAD_OK;
 }

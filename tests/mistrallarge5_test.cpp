@@ -257,7 +257,18 @@ TEST(mistrallarge5_declares_and_steps_lint_clean) {
             CHECK_EQ(stream_writes, 9 + extra);
             CHECK_EQ(second, world == 4 ? 3 : 2);
             /* The dense FFN is TP-sharded across ranks when divisible by the quant group. */
-            const int up = buf_named(b, "mistrallarge5_dense.up");
+            int up = buf_named(b, "mistrallarge5_dense.up");
+            if (!up) {
+                for (size_t bi = 0; bi < b.bufs.size(); ++bi) {
+                    const std::string& bn = b.bufs[bi].name;
+                    const char kSuf[] = ".mistrallarge5_dense.up";
+                    if (bn.size() >= sizeof kSuf - 1 &&
+                        bn.compare(bn.size() - (sizeof kSuf - 1), sizeof kSuf - 1, kSuf) == 0) {
+                        up = (int)bi + 1;
+                        break;
+                    }
+                }
+            }
             REQUIRE(up != 0);
             CHECK_EQ(b.bufs[(size_t)up - 1].d.shape[1], (int64_t)12288 / world);
             /* All-reduces at world > 1: embedding + latent and shared per MoE (4), plus the 7
@@ -1622,7 +1633,7 @@ TEST(mistrallarge5_per_layer_pruned_expert_widths) {
             ctx.max_spec = 0;
             REQUIRE_EQ(mistrallarge5::declare(&b, f.meta(), &ctx), RAD_OK);
             const auto& m = *mistrallarge5::models[rank];
-            CHECK_EQ((int)m.moe_exp_wires.size(), tc.expect_wires);
+            CHECK_EQ((int)m.uniq_eff_w_count, tc.expect_wires);
 
             /* Verify every MoE layer uses the exact egu buffer matching its local expert width
              * and keeps shared_ff at 7168. */

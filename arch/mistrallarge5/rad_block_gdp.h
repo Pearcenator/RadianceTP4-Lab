@@ -189,6 +189,7 @@ struct GdpQ {
         w->core = decl_b(b, nm.f("gdp_core"), RAD_BF16, { T, c.z_dim() });
         w->o.x  = decl_b(b, nm.f("gdp_o"),    RAD_BF16, { T, c.z_dim() });
         if (!w->in || !w->ab || !w->qkv || !w->core || !w->o.x) return RAD_E_INVAL;
+        if (!i8 && !g.w_bf16) return RAD_OK;
         return w->o.declare_pair(b, nm, g, "gdp_o", c.z_dim(), 0, i8, g8,
                                  "gdp_gate_norm_had_quant_i8g");
     }

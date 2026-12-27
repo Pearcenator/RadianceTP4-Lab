@@ -1120,6 +1120,7 @@ int Scheduler::set_draft(uint64_t id, const int32_t* tokens, int n, const int32_
         }
         for (int i = 0; i < n; ++i) s.draft[i] = tokens[i];
         s.n_draft = n;
+        s.draft_evicted = (n == 0);
         s.req->n_draft = n;
         s.req->draft = n ? s.draft : nullptr;
         return RAD_OK;
@@ -1129,7 +1130,7 @@ int Scheduler::set_draft(uint64_t id, const int32_t* tokens, int n, const int32_
      * as without a drafter. See Request::may_speculate, and step() for the gate that also catches
      * the n-gram fallback. */
     if (!s.req->may_speculate) {
-        s.n_draft = 0; s.req->n_draft = 0; s.req->draft = nullptr;
+        s.n_draft = 0; s.draft_evicted = false; s.req->n_draft = 0; s.req->draft = nullptr;
         return RAD_OK;
     }
 
@@ -1138,8 +1139,9 @@ int Scheduler::set_draft(uint64_t id, const int32_t* tokens, int n, const int32_
     if (n > RAD_SCHED_MAX_SPEC) n = RAD_SCHED_MAX_SPEC;
     for (int i = 0; i < n; ++i) s.draft[i] = tokens[i];
     s.n_draft = n;
+    s.draft_evicted = (n == 0);
     s.req->n_draft = n;
-    s.req->draft = s.draft;
+    s.req->draft = n ? s.draft : nullptr;
     return RAD_OK;
 }
 
@@ -3886,9 +3888,9 @@ const RadBatch* Scheduler::step(int* status) {
             }
             if (suffix) ngram = true;
             else if (!can_spec) s.n_draft = 0;
-            else if (s.n_draft == 0 && conf_on_) {
-                /* --draft-confidence: a window of 0 (or a sequence the head did not draft for) takes
-                 * the plain row; a lookup's drafts have no head logits to price them by. */
+            else if (s.n_draft == 0 && (conf_on_ || s.draft_evicted)) {
+                /* --draft-confidence or EVICT (set_draft(..., 0)): a window of 0 takes the plain
+                 * row; a lookup's drafts have no head logits to price them by. */
             }
             else if (s.n_draft == 0) {
                 /* As the only drafter under the adaptive window, the lookup is the head: its
@@ -4843,6 +4845,27 @@ const RadBatch* Scheduler::step_next_locked() {
 
     plan_next_.reset();
     plan_next_.spec_is_tree = tree_;
+    /* --draft-suffix: a sequence whose history ended in a recurring pattern at the last commit
+     * is likely to continue it; its next step is built after the commit, where the lookup can
+     * read the committed end (a step issued ahead is made on the card from the head's drafts).
+     * Hold back ahead-issue for single-stream decode (c=1) or when at least half the active
+     * batch is suffix-hot, so one recurring lane does not stall pipelining across c=4/c=8. */
+    if (cfg_.draft_suffix) {
+        int n_active = 0;
+        int n_hot = 0;
+        for (const StepEntry& e : plan_.e) {
+            if (e.slot < 0 || (size_t)e.slot >= reqs_.size()) return nullptr;
+            const SchedReq& s = *reqs_[(size_t)e.slot];
+            if (!s.req || s.req->state != ReqState::Running || !s.running) return nullptr;
+            if (!e.produces_token || !s.req->speculation_fixed) return nullptr;
+            ++n_active;
+            if (s.suffix_hot) ++n_hot;
+        }
+        if (n_hot > 0 && (n_active <= 1 || n_hot * 2 >= n_active)) {
+            ++m_.suffix_held_ahead;
+            return nullptr;
+        }
+    }
     for (const StepEntry& e : plan_.e) {
         if (e.slot < 0 || (size_t)e.slot >= reqs_.size()) return nullptr;
         SchedReq& s = *reqs_[(size_t)e.slot];
@@ -4852,10 +4875,6 @@ const RadBatch* Scheduler::step_next_locked() {
          * that cannot rewind decides at commit whether the next step may speculate; one that can,
          * or no grammar, keeps its answer. */
         if (!e.produces_token || !r.speculation_fixed) return nullptr;
-        /* --draft-suffix: a sequence whose history ended in a recurring pattern at the last commit
-         * is likely to continue it; its next step is built after the commit, where the lookup can
-         * read the committed end (a step issued ahead is made on the card from the head's drafts). */
-        if (cfg_.draft_suffix && s.suffix_hot) { ++m_.suffix_held_ahead; return nullptr; }
         /* A prefill-only request generates nothing, and a decode row ahead of its last chunk would
          * move the recurrent state its parcel is about to be given. */
         if (r.parcel_out) return nullptr;
@@ -5219,6 +5238,7 @@ int Scheduler::commit(StepResult& res) {
         }
         s.n_draft = 0;
         r.n_draft = 0;
+        s.draft_evicted = false;
         s.draft_suffix = false;
         r.draft_suffix = false;
         r.draft_ngram  = false;
