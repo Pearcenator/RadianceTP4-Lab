@@ -1648,8 +1648,13 @@ static int embed_planes_impl(const RadArgs* a) {
      * level above the compile-time AVX_LEVEL, which the dispatcher only reaches on a CPU
      * that can execute it. */
     const bool vec_align = E % 16 == 0 && G % 16 == 0;
-    const int level = config.level >= 0 ? config.level :
+    int level = config.level >= 0 ? config.level :
                       fp8 && AVX_LEVEL >= 2 && !vec_align ? AVX_LEVEL_AVX2 : AVX_LEVEL;
+    /* Belt and braces: the thunk already entered via avx_table_live() (runtime
+     * avx_isa_detect()), so this TU's AVX_LEVEL is what the CPU can execute -- a Zen 3
+     * AVX2 host runs the v2 TU and never sees _mm512. Clamp anyway so a forced
+     * config.level can never dispatch above the detected ISA. */
+    if (level > avx_isa_detect()) level = avx_isa_detect();
     if (level != AVX_LEVEL)
         return avx_table_for(level)->embed_lookup_planes(a, nullptr);
 

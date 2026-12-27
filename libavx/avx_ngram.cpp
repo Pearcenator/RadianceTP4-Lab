@@ -1205,7 +1205,12 @@ int bind_planes(NgramInst& inst, const avx::PlanesGather& q, PlanesRing* pr,
         } else if (p == 0) {
             /* Non-strict (Lab) code plane: honour cfg.code_bytes outside strict() too,
              * falling back to the widened 2^21-row default when unset or not an exact
-             * power-of-2 row count for this unit width. Scales keep kRows. */
+             * power-of-2 row count for this unit width. Scales keep kRows. The fallback
+             * is never an error and never divides unchecked: the division is guarded by
+             * b.unit && cache_rows_ok, and 2^21 is a power of two and a multiple of
+             * kWays (8), so set_mask = rows/kWays - 1 stays exact. TP4 is one process
+             * with one thread per rank, and cache_for() dedups by (n, rows, width) on
+             * the process-wide OpenFile, so all 4 ranks share one cache, not 4x. */
             slots = (code_env && b.unit && cache_rows_ok(cfg.code_bytes, b.unit))
                         ? cfg.code_bytes / b.unit : kHybridRows;
         }
