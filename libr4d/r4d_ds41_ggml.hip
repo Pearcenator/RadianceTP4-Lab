@@ -3811,7 +3811,7 @@ int gg_wm_mt(int ty, bool moe, long long M, long long L, long long N, long long 
     if (ty == GG_IQ1_S) return 4;
     /* Q6_K / Q5_K at K >= 1536: four 16-row tiles share each B fragment and the staged slab;
      * with the long K loop the fourth tile's extra block a WGP pays, as for IQ2_XXS. */
-    if ((ty == GG_Q6_K || ty == GG_Q5_K) && K >= 1536) return 4;
+    if ((ty == GG_Q6_K || ty == GG_Q5_K || ty == GG_IQ4_NL || ty == GG_Q8_0) && K >= 1536) return 4;
     if (ty != GG_IQ2_XXS || K < 1536) return 3;
     if (moe) return M >= 48 * L ? 4 : 3;
     const long long cols = (N + kWmBN - 1) / kWmBN, wgp = gg_cu_count();
@@ -3832,14 +3832,18 @@ int gg_launch_wm(RadStream s, int ty, int mt, bool moe, bool f32out, const GgTil
     case GG_IQ2_XXS: return mt == 4 ? gg_launch_wm_t<GG_IQ2_XXS, 4>(moe, f32out, s, A, grid)
                                     : gg_launch_wm_t<GG_IQ2_XXS>(moe, f32out, s, A, grid);
     case GG_IQ1_S: return gg_launch_wm_t<GG_IQ1_S>(moe, f32out, s, A, grid);
-    case GG_Q8_0: return gg_launch_wm_t<GG_Q8_0>(moe, f32out, s, A, grid);
+    case GG_Q8_0: return mt == 4 ? gg_launch_wm_t<GG_Q8_0, 4>(moe, f32out, s, A, grid)
+                                 : gg_launch_wm_t<GG_Q8_0>(moe, f32out, s, A, grid);
     /* MT=4 (BM=64) LDS: 2*64*136*2 = 34,816 B of staged slabs + XG sums (Q6_K 4,096 B,
-     * Q5_K 2,048 B) = 38,912 / 36,864 B, under the 64 KiB workgroup limit. */
+     * Q5_K 2,048 B) = 38,912 / 36,864 B, under the 64 KiB workgroup limit. IQ4_NL (TB 64 B)
+     * and Q8_0 (TB 0, XG 0) at MT=4: 34,880 / 34,816 B, also under 64 KiB; both share the
+     * Q6_K/Q5_K fragment shape, so the same VGPR bound applies. */
     case GG_Q6_K: return mt == 4 ? gg_launch_wm_t<GG_Q6_K, 4>(moe, f32out, s, A, grid)
                                  : gg_launch_wm_t<GG_Q6_K>(moe, f32out, s, A, grid);
     case GG_Q5_K: return mt == 4 ? gg_launch_wm_t<GG_Q5_K, 4>(moe, f32out, s, A, grid)
                                  : gg_launch_wm_t<GG_Q5_K>(moe, f32out, s, A, grid);
-    case GG_IQ4_NL: return gg_launch_wm_t<GG_IQ4_NL>(moe, f32out, s, A, grid);
+    case GG_IQ4_NL: return mt == 4 ? gg_launch_wm_t<GG_IQ4_NL, 4>(moe, f32out, s, A, grid)
+                                   : gg_launch_wm_t<GG_IQ4_NL>(moe, f32out, s, A, grid);
     case GG_IQ3_XXS: return gg_launch_wm_t<GG_IQ3_XXS>(moe, f32out, s, A, grid);
     default: return R4D_NO(RAD_E_DTYPE);
     }
