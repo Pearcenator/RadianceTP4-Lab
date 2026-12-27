@@ -1038,8 +1038,10 @@ static inline uint32_t moe_iqr_decode_ny(const Launch& g) {
     const bool two = !wide_k && g.nkb < 8u && g.N % (16u * 8u) == 0u &&
                      g.T >= kTwoTileMinRows && g.T <= kTwoTileMaxRows;
     const bool dot_wide = g.dot_wide && !g.map && !wide_k && g.nkb >= 8u && g.T >= kOneWaveMinRows;
+    const bool kw2 = !wide_k && !two && !dot_wide && g.nkb >= 8u && g.T >= 7u;
     const bool rtb2 = (g.N % 32u) == 0u;
     if (dot_wide || wide_k) return g.N / (rtb2 ? 32u : 16u);
+    if (kw2) return g.N / (rtb2 ? 32u : 64u);  /* GO(2,2) when rtb2, else KW=1/RTB=4 */
     return g.N / (two ? 128u : 64u);
 }
 
@@ -1118,6 +1120,12 @@ int launch_form(const Launch& g, RadStream stream) {
     else if (dot_wide)             R4D_MOEIQR_PAIRS(4u, 1u);
     else if (wide_k && rtb2)       R4D_MOEIQR_GO(4u, 2u, false, 1u, 1u);
     else if (wide_k)               R4D_MOEIQR_GO(4u, 1u, false, 1u, 1u);
+    /* KW=2 K-split middle form: NW = KW*RTB = 4 waves, same LDS as KW=1/RTB=4
+     * (4 * kTrBytes = 4 * 2176 B = 8704 B), but each wave's dot_run K-loop halves
+     * (kb += KW) and the existing KW>1 LDS partial reduction sums 2 waves in kph
+     * order. VGPRs are KW-independent (acc[NR][16], cw/mw arrays); chain form via GO. */
+    else if (!two && g.nkb >= 8u && g.T >= 7u && rtb2)
+                                     R4D_MOEIQR_GO(2u, 2u, false, 1u, 1u);
     else if (!two)                 R4D_MOEIQR_GO(1u, 4u, false, 1u, 1u);
     else                           R4D_MOEIQR_GO(1u, 4u, false, 1u, 2u);
 #undef R4D_MOEIQR_PAIRS
@@ -1142,6 +1150,7 @@ static inline long long moe_iqr_dec_map_min(long long n_expert, long long top_k,
         return (v >= 16 && v <= 240) ? v : 32;
     }();
     if (env_min >= 0) return env_min;   /* explicit override wins over the wide-K floor */
+    if (nkb >= 16 && N == 7168) return 8;  /* u3 down (K=2048->N=7168) only */
     if (nkb >= 16 && N > 0 && (N / 16) % 4 == 0) return 12;
     if (n_expert >= 512 && top_k >= 8) return 32;
     return 32;
@@ -1349,7 +1358,8 @@ int moe_iqr_launch(const RadArgs* a, RadStream stream, int ncls) {
                        (1ull << 32) &&
                    (unsigned long long)Ms * (unsigned long long)as_ld < (1ull << 32) &&
                    a->scratch_bytes >= r4d_moe_blockmap_bytes(capp);
-        const uint32_t auto_pt = ((!low || u1_pack10) && K >= 1024 && T >= n_expert * 64) ? 10u : kPackTiles;
+        const uint32_t auto_pt = ((!low || u1_pack10) && K >= 1024 && T >= n_expert * 64)
+            ? (fm.bits >= 3 ? 8u : 10u) : kPackTiles;  /* u3 (bits>=3) prefill: 8 tiles; u2 keeps 10 */
         g.pack_tiles = (pin == kPackTiles) ? kPackTiles : auto_pt;
         /* Chain the run-map pair (blockmap + moe_iqr_kernel) for decode/verify steps on small
          * mixed-rate cohorts (e.g. 24-32 U3/U4 experts), matching r4d_moe.hip's T <= 1024 gate. */
@@ -1393,10 +1403,10 @@ int64_t moe_iqr_scratch(const RadArgs* a) {
     if (n_expert <= 0 || n_expert > (long long)kMaxExpert || top_k <= 0 || M <= 0) return 0;
     const long long T = M * top_k;
     if (r4d_moe_in_decode_band(T, n_expert)) {
-        /* No N / K here: reserve for the wide-K floor (12) as well as the general one --
-         * a superset of what the dispatch can use, so the scratch check never falls
-         * short when the wide-K gate applies. */
-        const long long dec_map_min = 12;
+        /* No N / K here: reserve for the u3-down floor (8) as well as the wide-K
+         * (12) and general (32) floors -- a superset of what the dispatch can use
+         * (env override is >= 16), so the scratch check never falls short. */
+        const long long dec_map_min = 8;
         if (T >= dec_map_min) return r4d_moe_blockmap_bytes(r4d_moe_blockmap_cap(T, n_expert, kRows));
         return 0;
     }

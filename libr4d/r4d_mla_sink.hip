@@ -1574,7 +1574,9 @@ int sink_body(const RadArgs* a, RadStream stream) {
     bool last_reduce = false;
     static const bool s_last_reduce_env = []() {
         const char* e = std::getenv("RADIANCE_MLA_LAST_REDUCE");
-        return e && e[0] == '1';
+        /* Default ON: the gate below still requires splits>1 && !fused &&
+         * rows<=32 && rows*grid_y<=kMaxMlaSinkCtr. =0 is the kill-switch. */
+        return !e || e[0] != '0';
     }();
     if (s_last_reduce_env && splits > 1 && !fused && rows <= kMaxMlaSinkRows &&
         rows * (long)grid_y <= kMaxMlaSinkCtr) {
@@ -1592,11 +1594,12 @@ int sink_body(const RadArgs* a, RadStream stream) {
             return !e || e[0] == '2' ? 2 : e[0] == '4' || e[0] == '1' ? 4 : 0;
         }();
         /* BQ=2 only: dead rows are guarded (row_live / rr >= m.rows) and the rtile grid
-         * uses ceil(rows / BQ), so 6..15 rows tile cleanly; BQ=4 keeps its >= 16 gate.
+         * uses ceil(rows / BQ), so 2..15 rows tile cleanly (rows 2..5: a dead row in
+         * the last rtile, mine-guarded loads/writes, empty grp range); BQ=4 keeps >= 16.
          * !stable and every other alignment/bounds check above are unchanged. */
         const bool use_bq4 = s_bq4_env != 0 && !form && !r4d_geti_or(a, "hg", 0) &&
                              splits == 1 && !fused && !stable &&
-                             rows >= (s_bq4_env == 2 ? 6 : 16);
+                             rows >= (s_bq4_env == 2 ? 2 : 16);
         if (use_bq4) {
             const unsigned n_rtiles = (unsigned)((rows + s_bq4_env - 1) / s_bq4_env);
             const unsigned n_htiles = (unsigned)((heads + 15) / 16);
