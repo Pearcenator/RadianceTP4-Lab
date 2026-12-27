@@ -4098,20 +4098,25 @@ int Engine::start() {
                 if (n > 0) r->ctx.ct_open(lo, hi, n);
             }
     }
-    /* Register each rank's pinned host-pool extents with libr4d's IQR MoE 1-WG unit-table
-     * builder (Host-Tier-First scheduling). Always called (n=0 clears stale pools on all_vram). */
+    /* Register each rank's pinned host-pool extents keyed by its device activation arena
+     * [arena_lo, arena_hi) with libr4d's IQR MoE 1-WG unit-table builder (Host-Tier-First
+     * scheduling). Evicted automatically on Arena::release() via rad_plugin_freed. */
     {
-        using MoeIqrSetHostPoolsFn = void (*)(int, const uint64_t*, const uint64_t*, int);
-        MoeIqrSetHostPoolsFn set_iqr_pools = nullptr;
+        using MoeIqrSetArenaPoolsFn =
+            void (*)(uint64_t, uint64_t, const uint64_t*, const uint64_t*, int);
+        MoeIqrSetArenaPoolsFn set_arena_pools = nullptr;
         for (const Plugin& pl : reg_->plugins()) {
-            void* f = pl.handle ? dlsym(pl.handle, "r4d_moe_iqr_set_host_pools") : nullptr;
-            if (f) { set_iqr_pools = reinterpret_cast<MoeIqrSetHostPoolsFn>(f); break; }
+            void* f = pl.handle ? dlsym(pl.handle, "r4d_moe_iqr_set_arena_host_pools") : nullptr;
+            if (f) { set_arena_pools = reinterpret_cast<MoeIqrSetArenaPoolsFn>(f); break; }
         }
-        if (set_iqr_pools) {
+        if (set_arena_pools) {
             for (auto& r : ranks_) {
+                const uint64_t a_lo = (uint64_t)(uintptr_t)r->ctx.arena_base();
+                const int64_t  a_sz = r->ctx.arena_bytes();
+                if (!a_lo || a_sz <= 0) continue;
                 uint64_t lo[kXpMaxPools], hi[kXpMaxPools];
                 const int n = r->mover.pool_extents(lo, hi, kXpMaxPools);
-                set_iqr_pools(r->ctx.rank(), lo, hi, n);
+                set_arena_pools(a_lo, a_lo + (uint64_t)a_sz, lo, hi, n);
             }
         }
     }

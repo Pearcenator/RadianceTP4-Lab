@@ -9234,10 +9234,14 @@ static void moe_iqr_htf_case(const Plugin& pl) {
     const RadKernelInfo* r6 = find(pl, "moe_gemm_iqr_sparse6");
     const RadKernelInfo* rd = find(pl, "gemm_iqr_nt_m64");
     typedef void (*SetPoolsFn)(int, const uint64_t*, const uint64_t*, int);
+    typedef void (*SetArenaPoolsFn)(uint64_t, uint64_t, const uint64_t*, const uint64_t*, int);
     typedef void (*SetModeFn)(int);
-    const SetPoolsFn set_pools = (SetPoolsFn)dlsym_plugin(pl.h, "r4d_moe_iqr_set_host_pools");
-    const SetModeFn  set_mode  = (SetModeFn)dlsym_plugin(pl.h, "r4d_moe_iqr_set_htf_mode");
-    if (!r || !rd || !r->layout || !r->relayout || !set_pools || !set_mode) {
+    typedef void (*FreedFn)(const void*, int64_t);
+    const SetPoolsFn      set_pools       = (SetPoolsFn)dlsym_plugin(pl.h, "r4d_moe_iqr_set_host_pools");
+    const SetArenaPoolsFn set_arena_pools = (SetArenaPoolsFn)dlsym_plugin(pl.h, "r4d_moe_iqr_set_arena_host_pools");
+    const SetModeFn       set_mode        = (SetModeFn)dlsym_plugin(pl.h, "r4d_moe_iqr_set_htf_mode");
+    const FreedFn         plugin_freed    = (FreedFn)dlsym_plugin(pl.h, "rad_plugin_freed");
+    if (!r || !rd || !r->layout || !r->relayout || !set_pools || !set_arena_pools || !set_mode) {
         ok("moe_gemm_iqr HTF unit-table hooks present", false,
            "row, dense ref, or HTF hooks absent");
         return;
@@ -9315,6 +9319,10 @@ static void moe_iqr_htf_case(const Plugin& pl) {
                 err = "invalid entry (" + std::to_string(e) + "," + std::to_string(rs) + ")";
                 break;
             }
+            if (rs > lo && !(i > 0u && mp[1u + 2u * (i - 1u)] == e && mp[2u + 2u * (i - 1u)] == rs - 16u)) {
+                err = "non-contiguous multi-chunk entry (" + std::to_string(e) + "," + std::to_string(rs) + ")";
+                break;
+            }
             const uint32_t re = std::min<uint32_t>(rs + 16u, hi);
             for (uint32_t row = rs; row < re; ++row) ++row_hits[row];
             const bool eh = is_host[e] != 0 && !(skip_mod6 >= 0 && (int)(e % 6u) == skip_mod6);
@@ -9358,10 +9366,11 @@ static void moe_iqr_htf_case(const Plugin& pl) {
         bool plant_multi;
     };
     const HtfCfg cfgs[] = {
-        { "c1 T=10 u3 ML5 w1",          3, 16, 128, 512, 10,  1, 1024, 1024,  768,  768, 1, false,  0, false },
-        { "c1 T=10 u4 ML5 w2 (wide_k)", 4, 16, 256, 512, 10,  1,  768,  768, 1024, 1024, 1, true,   0, false },
-        { "c1 T=10 u4 QFN w1 (wide_k)", 4, 16, 128, 512, 10,  1,  768,  512, 2560, 2560, 2, false,  0, false },
-        { "MTP3/c4 T=40 u3 ML5 w1",     3, 16, 128, 512, 10,  4, 1024,  768,  768,  768, 1, false,  3, true  },
+        { "c1 T=10 u3 ML5 w1",              3, 16, 128, 512, 10,  1, 1024, 1024,  768,  768, 1, false,  0, false },
+        { "c1 T=10 u4 ML5 w2 (wide_k)",     4, 16, 256, 512, 10,  1,  768,  768, 1024, 1024, 1, true,   0, false },
+        { "c1 T=10 u4 QFN w1 (wide_k)",     4, 16, 128, 512, 10,  1,  768,  512, 2560, 2560, 2, false,  0, false },
+        { "c1 T=10 u4 wide_k N%32=16 RTB1", 4, 16,  16, 512, 10,  1,  272,  272, 1024, 1024, 1, false,  0, false },
+        { "MTP3/c4 T=40 u3 ML5 w1",         3, 16, 128, 512, 10,  4, 1024,  768,  768,  768, 1, false,  3, true  },
         { "MTP3/c4 T=40 u4 ML5 w2",     4, 16, 256, 512, 10,  4,  768,  768, 1024,  768, 1, true,   5, true  },
         { "T=64 u3 gate_up 2-part",     3, 16, 128, 512,  8,  8,  768,  512, 2560, 2560, 2, false,  7, true  },
         { "T=160 u4 down multi-chunk",  4, 16, 256, 512, 10, 16, 2560, 2560,  512,  256, 1, true,  11, true  },
@@ -9921,6 +9930,139 @@ static void moe_iqr_htf_case(const Plugin& pl) {
             } else {
                 ok("moe_gemm_iqr_sparse6 HTF launch", false, "launch failed");
             }
+            (void)hipHostFree(h_slab);
+        } else if (h_slab) {
+            (void)hipHostFree(h_slab);
+        }
+        dfree_all();
+    }
+
+    /* Edge case: E=513 (> kMaxExpert) must report scratch==0 and launch==RAD_E_UNSUPPORTED. */
+    {
+        std::vector<RadParam> ps513 = { PI("M", 1), PI("N", 512), PI("K", 768),
+            PI("n_expert", 513), PI("top_k", 10), PI("group", 128), PS("a_order", "token"),
+            PS("dtype", "i8a8h"), PI("N_odd", 512), PI("K_odd", 768), PI("parts", 1),
+            PI("a_group", 128) };
+        uint64_t dummy = 0;
+        std::vector<RadTensor> ts513(9);
+        for (auto& tt : ts513) { tt = T(&dummy, RAD_I8, { 1, 1 }); }
+        RadArgs a513{};
+        a513.t = ts513.data(); a513.n_t = (int)ts513.size();
+        a513.p = ps513.data(); a513.n_p = (int)ps513.size();
+        set_mode(1);
+        const int64_t sc513 = r->scratch ? r->scratch(&a513) : -1;
+        const int rc513 = r->launch(&a513, (RadStream)nullptr);
+        set_mode(-1);
+        ok("moe_gemm_iqr HTF edge: E=513 scratch==0 and launch==RAD_E_UNSUPPORTED",
+           sc513 == 0 && rc513 == RAD_E_UNSUPPORTED,
+           "scratch=" + std::to_string(sc513) + " rc=" + std::to_string(rc513));
+    }
+
+    /* Edge case: E=64, T=16 verifies htf_elig gating (off when pools.n==0, on when pools.n>0)
+     * plus arena-keyed registration (r4d_moe_iqr_set_arena_host_pools) and rad_plugin_freed eviction. */
+    {
+        StSplitMix64 rnd(0x55AA33CC77EE1199ull);
+        const int64_t E = 64, top_k = 4, Mtok = 4, Tr = Mtok * top_k;
+        const int64_t N = 512, K = 768, nkb = K / 128;
+        std::vector<RadParam> lp = { PI("N", N), PI("K", K), PI("N_odd", N), PI("K_odd", K),
+                                     PI("group", 128), PS("dtype", "i8a8h"), PI("parts", 1) };
+        std::vector<uint8_t> wq, wsc;
+        RadLayout lw, ls;
+        void* h_slab = nullptr; void* h_dev = nullptr;
+        if (make_trellis_buf(r, lp, 2, 3, 4, 16, 128, N, K, rnd, &wq, &wsc, &lw, &ls) &&
+            hipHostMalloc(&h_slab, wq.size() + wsc.size() + 128, hipHostMallocMapped) == hipSuccess &&
+            hipHostGetDevicePointer(&h_dev, h_slab, 0) == hipSuccess) {
+            const size_t soff = (wq.size() + 63u) & ~size_t(63u);
+            std::memcpy(h_slab, wq.data(), wq.size());
+            std::memcpy((uint8_t*)h_slab + soff, wsc.data(), wsc.size());
+            void* vw = dput(wq); void* vs = dput(wsc);
+            void* hw = h_dev; void* hs = (uint8_t*)h_dev + soff;
+            std::vector<uint8_t> is_host((size_t)E, 0);
+            for (int64_t e = 0; e < E; ++e) is_host[(size_t)e] = (e % 3 == 0) ? 1u : 0u;
+            void* wt[2]{}; void* stb[2]{};
+            for (int q = 0; q < 2; ++q) {
+                const int64_t cntq = (E + 1 - q) / 2;
+                std::vector<const void*> wp((size_t)cntq), sp((size_t)cntq);
+                for (int64_t j = 0; j < cntq; ++j) {
+                    const int64_t e = j * 2 + q;
+                    wp[(size_t)j] = is_host[(size_t)e] ? hw : vw;
+                    sp[(size_t)j] = is_host[(size_t)e] ? hs : vs;
+                }
+                wt[q] = dput(wp); stb[q] = dput(sp);
+            }
+            std::vector<int32_t> off((size_t)E + 1, 0), sorted((size_t)Tr, -1);
+            int64_t o = 0;
+            for (int64_t e = 0; e < E; ++e) {
+                off[(size_t)e] = (int32_t)o;
+                if ((e == 0 || e == 7 || e == 18 || e == 31 || e == 45 || e == 63) && o < Tr) {
+                    const int64_t take = std::min<int64_t>(e == 18 ? 4 : 2, Tr - o);
+                    for (int64_t j = 0; j < take; ++j) { sorted[(size_t)o] = (int32_t)o; ++o; }
+                }
+            }
+            off[(size_t)E] = (int32_t)o;
+            std::vector<int8_t> ha((size_t)(Mtok * K), 5);
+            std::vector<float> has((size_t)(Mtok * nkb), 0.125f);
+            void* d_a = dput(ha); void* d_as = dput(has);
+            void* d_so = dput(sorted); void* d_of = dput(off);
+            void* d_y = dalloc((size_t)(Tr * N) * 2);
+            std::vector<RadTensor> ts = { T(d_a, RAD_I8, { Mtok, K }), T(d_as, RAD_F32, { Mtok, nkb }),
+                T(wt[0], lw.dtype, { (E + 1) / 2, N, K }), T(stb[0], ls.dtype, { (E + 1) / 2, N, nkb }),
+                T(d_so, RAD_I32, { Tr }), T(d_of, RAD_I32, { E + 1 }),
+                T(wt[1], lw.dtype, { E / 2, N, K }), T(stb[1], ls.dtype, { E / 2, N, nkb }),
+                T(d_y, RAD_BF16, { Tr, N }) };
+            for (int i : { 2, 3, 6, 7 }) ts[(size_t)i].stride[0] = 0;
+            std::vector<RadParam> ps = { PI("M", Mtok), PI("N", N), PI("K", K),
+                PI("n_expert", E), PI("top_k", top_k), PI("group", 128), PS("a_order", "token"),
+                PS("dtype", "i8a8h"), PI("N_odd", N), PI("K_odd", K), PI("parts", 1),
+                PI("a_group", 128) };
+            set_mode(1);
+            RadArgs a = make_args(ts, ps, r);
+            const uint32_t kSentinel = 0xDEADBEEFu;
+            const uint64_t hlo = (uint64_t)(uintptr_t)h_dev, hhi = hlo + soff + wsc.size();
+            auto run_e64 = [&](std::vector<uint16_t>& out, uint32_t* word0,
+                               std::vector<uint32_t>* mp) -> bool {
+                if (a.scratch) st_memcpy(a.scratch, &kSentinel, 4, hipMemcpyHostToDevice);
+                const int rc = r->launch(&a, (RadStream)nullptr);
+                const bool fine = rc == RAD_OK && st_stream_sync(nullptr) == hipSuccess;
+                if (fine) {
+                    dget_into(d_y, out);
+                    if (word0 && a.scratch) st_memcpy(word0, a.scratch, 4, hipMemcpyDeviceToHost);
+                    if (mp && a.scratch && a.scratch_bytes >= 4) {
+                        mp->resize((size_t)(a.scratch_bytes / 4));
+                        st_memcpy(mp->data(), a.scratch, mp->size() * 4, hipMemcpyDeviceToHost);
+                    }
+                }
+                return fine;
+            };
+            std::vector<uint16_t> y_off((size_t)(Tr * N)), y_on((size_t)(Tr * N)),
+                                  y_evict((size_t)(Tr * N));
+            uint32_t w_off = 0u, w_on = 0u, w_evict = 0u;
+            std::vector<uint32_t> mp_on;
+            /* 1) pools.n == 0: E=64, T=16 stays off HTF (scratch untouched). */
+            set_pools(0, nullptr, nullptr, 0);
+            const bool f_off = run_e64(y_off, &w_off, nullptr);
+            ok("moe_gemm_iqr HTF edge: E=64 T=16 pools.n==0 stays off HTF",
+               f_off && w_off == kSentinel, "word0=" + std::to_string(w_off));
+            /* 2) Arena-keyed registration with pools.n == 1: HTF engages and passes verify_map. */
+            const uint64_t a_lo = (uint64_t)(uintptr_t)a.scratch;
+            const uint64_t a_hi = a_lo + (uint64_t)a.scratch_bytes;
+            set_arena_pools(a_lo, a_hi, &hlo, &hhi, 1);
+            const bool f_on = run_e64(y_on, &w_on, &mp_on);
+            ok("moe_gemm_iqr HTF edge: E=64 T=16 arena pools.n>0 engages HTF",
+               f_on && w_on != kSentinel, "word0=" + std::to_string(w_on));
+            if (f_on && w_on != kSentinel)
+                verify_map("moe_gemm_iqr HTF edge: E=64 T=16 arena unit table",
+                           mp_on, E, Tr, off, is_host, false);
+            /* 3) rad_plugin_freed evicts [a_lo, a_hi) so next launch reverts to pools.n==0. */
+            if (plugin_freed) {
+                plugin_freed(a.scratch, a.scratch_bytes);
+                const bool f_ev = run_e64(y_evict, &w_evict, nullptr);
+                ok("moe_gemm_iqr HTF edge: rad_plugin_freed evicts arena host-pool slot",
+                   f_ev && w_evict == kSentinel, "word0=" + std::to_string(w_evict));
+            } else {
+                set_arena_pools(a_lo, a_hi, nullptr, nullptr, 0);
+            }
+            set_mode(-1);
             (void)hipHostFree(h_slab);
         } else if (h_slab) {
             (void)hipHostFree(h_slab);

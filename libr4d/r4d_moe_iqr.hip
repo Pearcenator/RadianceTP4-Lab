@@ -45,6 +45,7 @@
 #include "r4d_q8.h"
 #include "r4d_iqr.h"
 #include "r4d_iqr_dec.h"
+#include "r4d_keyed.h"
 #include "r4d_moe_iqr_shape.h"
 #include "r4d_moe_sort.h"
 
@@ -136,40 +137,146 @@ __device__ __forceinline__ uint64_t iqr_vload_u64(const void* p) {
     return *(const __attribute__((address_space(1))) uint64_t*)((const uint8_t*)p + zv);
 }
 
-/* Pinned host-RAM pool extents registered per TP rank by the engine (Mover::pool_extents via
- * r4d_moe_iqr_set_host_pools). Passed by value in kernarg to moe_iqr_htf_map_kernel so every
- * pool bound loads at a compile-time constant offset from s[0:1] (audit-safe, tape-replay-safe,
- * zero global-memory traffic). */
-constexpr uint32_t kHtfMaxPools = 8u;
-constexpr uint32_t kHtfMaxRanks = 16u;
+/* Pinned host-RAM pool extents registered per device activation arena by the engine
+ * (Mover::pool_extents via r4d_moe_iqr_set_arena_host_pools, evicted automatically via
+ * r4d::on_freed on Arena::release()), with a per-rank fallback (r4d_moe_iqr_set_host_pools) for
+ * standalone selftests whose scratch lives outside an engine arena. Passed by value in kernarg to
+ * moe_iqr_htf_map_kernel so every pool bound loads at a compile-time constant offset from s[0:1]
+ * (audit-safe, tape-replay-safe, zero global-memory traffic). */
+constexpr uint32_t kHtfMaxPools  = 16u;
+constexpr uint32_t kHtfMaxRanks  = 16u;
+constexpr uint32_t kHtfMaxArenas = 32u;
 struct HtfPools {
     uint32_t n;
     uint32_t pad_;
     uint64_t lo[kHtfMaxPools];
     uint64_t hi[kHtfMaxPools];
 };
-static_assert(sizeof(HtfPools) + 128u <= RAD_CHAIN_KARG_OFF,
-              "moe_iqr_htf_map_kernel kernargs must fit ahead of RAD_CHAIN_KARG_OFF");
+static_assert(sizeof(HtfPools) + 128u <= 768u && sizeof(HtfPools) + 128u <= RAD_CHAIN_KARG_OFF,
+              "moe_iqr_htf_map_kernel kernargs must fit ahead of kKargMax / RAD_CHAIN_KARG_OFF");
 
-struct HtfRankPools {
+/* Data-race-free Boehm C++17 seqlock slot: all shared payload fields are std::atomic accessed
+ * with memory_order_relaxed, bracketed by fetch_add(1, acq_rel) / store(s + 2, release) on
+ * writers and load(acquire) / fence(acquire) / load(relaxed) on readers. */
+struct HtfSlot {
     std::atomic<uint32_t> seq{0};
-    HtfPools data{};
+    std::atomic<uint64_t> arena_lo{0};
+    std::atomic<uint64_t> arena_hi{0};
+    std::atomic<uint32_t> n{0};
+    std::atomic<uint64_t> lo[kHtfMaxPools]{};
+    std::atomic<uint64_t> hi[kHtfMaxPools]{};
 };
-static HtfRankPools g_htf_pools[kHtfMaxRanks];
+static HtfSlot g_htf_arenas[kHtfMaxArenas];
+static HtfSlot g_htf_pools[kHtfMaxRanks];
+static std::atomic<uint32_t> g_htf_arena_count{0};
+static uint32_t g_htf_arena_cursor = 0u;
 static std::mutex g_htf_pools_mu;
 
-static inline HtfPools htf_pools_for_rank(int rank) {
-    HtfPools out{};
-    if (rank < 0 || rank >= (int)kHtfMaxRanks) return out;
-    const HtfRankPools& slot = g_htf_pools[rank];
+static inline HtfPools htf_build_pools(const uint64_t* lo, const uint64_t* hi, int n) {
+    HtfPools next{};
+    if (lo && hi && n > 0) {
+        for (int i = 0; i < n && next.n < kHtfMaxPools; ++i) {
+            if (hi[i] <= lo[i]) continue;
+            next.lo[next.n] = lo[i];
+            next.hi[next.n] = hi[i];
+            ++next.n;
+        }
+    }
+    return next;
+}
+
+static inline void htf_slot_write(HtfSlot& slot, uint64_t a_lo, uint64_t a_hi,
+                                  const HtfPools& next) {
+    const uint32_t s = slot.seq.fetch_add(1u, std::memory_order_acq_rel);
+    slot.arena_lo.store(a_lo, std::memory_order_relaxed);
+    slot.arena_hi.store(a_hi, std::memory_order_relaxed);
+    slot.n.store(next.n, std::memory_order_relaxed);
+    for (uint32_t i = 0u; i < kHtfMaxPools; ++i) {
+        slot.lo[i].store(next.lo[i], std::memory_order_relaxed);
+        slot.hi[i].store(next.hi[i], std::memory_order_relaxed);
+    }
+    slot.seq.store(s + 2u, std::memory_order_release);
+}
+
+static inline void htf_slot_read(const HtfSlot& slot, HtfPools* out) {
     for (;;) {
         const uint32_t s0 = slot.seq.load(std::memory_order_acquire);
         if (s0 & 1u) continue;
-        out = slot.data;
+        HtfPools tmp{};
+        const uint32_t cnt = slot.n.load(std::memory_order_relaxed);
+        tmp.n = cnt <= kHtfMaxPools ? cnt : kHtfMaxPools;
+        for (uint32_t i = 0u; i < tmp.n; ++i) {
+            tmp.lo[i] = slot.lo[i].load(std::memory_order_relaxed);
+            tmp.hi[i] = slot.hi[i].load(std::memory_order_relaxed);
+        }
         std::atomic_thread_fence(std::memory_order_acquire);
-        const uint32_t s1 = slot.seq.load(std::memory_order_relaxed);
-        if (s0 == s1) return out;
+        if (s0 == slot.seq.load(std::memory_order_relaxed)) {
+            *out = tmp;
+            return;
+        }
     }
+}
+
+static inline bool htf_slot_try_match(const HtfSlot& slot, uint64_t addr, HtfPools* out) {
+    for (;;) {
+        const uint32_t s0 = slot.seq.load(std::memory_order_acquire);
+        if (s0 & 1u) continue;
+        const uint64_t alo = slot.arena_lo.load(std::memory_order_relaxed);
+        const uint64_t ahi = slot.arena_hi.load(std::memory_order_relaxed);
+        if (ahi <= alo || addr < alo || addr >= ahi) {
+            std::atomic_thread_fence(std::memory_order_acquire);
+            if (s0 == slot.seq.load(std::memory_order_relaxed)) return false;
+            continue;
+        }
+        HtfPools tmp{};
+        const uint32_t cnt = slot.n.load(std::memory_order_relaxed);
+        tmp.n = cnt <= kHtfMaxPools ? cnt : kHtfMaxPools;
+        for (uint32_t i = 0u; i < tmp.n; ++i) {
+            tmp.lo[i] = slot.lo[i].load(std::memory_order_relaxed);
+            tmp.hi[i] = slot.hi[i].load(std::memory_order_relaxed);
+        }
+        std::atomic_thread_fence(std::memory_order_acquire);
+        if (s0 == slot.seq.load(std::memory_order_relaxed)) {
+            *out = tmp;
+            return true;
+        }
+    }
+}
+
+static void htf_arena_recount_locked() {
+    uint32_t live = 0u;
+    for (uint32_t i = 0u; i < kHtfMaxArenas; ++i) {
+        const uint64_t alo = g_htf_arenas[i].arena_lo.load(std::memory_order_relaxed);
+        const uint64_t ahi = g_htf_arenas[i].arena_hi.load(std::memory_order_relaxed);
+        if (ahi > alo) ++live;
+    }
+    g_htf_arena_count.store(live, std::memory_order_release);
+}
+
+static void htf_arena_freed(const char* lo_p, const char* hi_p) {
+    const uint64_t flo = (uint64_t)(uintptr_t)lo_p;
+    const uint64_t fhi = (uint64_t)(uintptr_t)hi_p;
+    if (fhi <= flo) return;
+    std::lock_guard<std::mutex> lk(g_htf_pools_mu);
+    const HtfPools empty{};
+    for (uint32_t i = 0u; i < kHtfMaxArenas; ++i) {
+        const uint64_t alo = g_htf_arenas[i].arena_lo.load(std::memory_order_relaxed);
+        const uint64_t ahi = g_htf_arenas[i].arena_hi.load(std::memory_order_relaxed);
+        if (ahi > alo && alo < fhi && ahi > flo) htf_slot_write(g_htf_arenas[i], 0u, 0u, empty);
+    }
+    htf_arena_recount_locked();
+}
+[[maybe_unused]] static const int g_htf_arena_reg = r4d::on_freed(htf_arena_freed);
+
+static inline HtfPools htf_pools_for_launch(const void* scratch, int rank) {
+    HtfPools out{};
+    if (scratch && g_htf_arena_count.load(std::memory_order_acquire) > 0u) {
+        const uint64_t addr = (uint64_t)(uintptr_t)scratch;
+        for (uint32_t i = 0u; i < kHtfMaxArenas; ++i)
+            if (htf_slot_try_match(g_htf_arenas[i], addr, &out)) return out;
+    }
+    if (rank >= 0 && rank < (int)kHtfMaxRanks) htf_slot_read(g_htf_pools[rank], &out);
+    return out;
 }
 
 __device__ __forceinline__ bool htf_is_host(uint64_t addr, const HtfPools& pl) {
@@ -1479,7 +1586,7 @@ int moe_iqr_launch(const RadArgs* a, RadStream stream, int ncls) {
         g.dot_wide = r4d_geti_or(a, "dot_wide", 0) != 0;
         const bool wide_k = moe_iqr_wide_k(g);
         const int htf_mode = moe_iqr_htf_mode();
-        const HtfPools pools = htf_mode > 0 ? htf_pools_for_rank(a->rank) : HtfPools{};
+        const HtfPools pools = htf_mode > 0 ? htf_pools_for_launch(a->scratch, a->rank) : HtfPools{};
         const long long dcap = r4d_moe_blockmap_cap(T, n_expert, kRows);
         const bool htf_elig = htf_mode >= 2 ||
                               (htf_mode == 1 && (pools.n > 0u || n_expert >= 256 ||
@@ -1623,26 +1730,43 @@ extern "C" void r4d_moe_iqr_pin_map_tiles(int nt) {
     g_moe_iqr_map_tiles.store(nt == (int)kMapTiles || nt == (int)kPackTiles ? nt : 0,
                               std::memory_order_relaxed);
 }
-/* Registers a TP rank's pinned host-pool extents [lo, hi) for Host-Tier-First decode scheduling.
- * Called once per rank at bringup by Engine (core/engine_bringup.cpp); optional, zero ABI bump. */
+/* Registers a device activation arena [arena_lo, arena_hi) with its pinned host-pool extents
+ * [lo, hi) for Host-Tier-First decode scheduling (multi-model fleet safe; evicted automatically
+ * on Arena::release() via r4d::on_freed). Called once per rank at bringup by Engine
+ * (core/engine_bringup.cpp); optional, zero ABI bump. */
+extern "C" void r4d_moe_iqr_set_arena_host_pools(uint64_t arena_lo, uint64_t arena_hi,
+                                                 const uint64_t* lo, const uint64_t* hi, int n) {
+    if (arena_hi <= arena_lo) return;
+    const HtfPools next = htf_build_pools(lo, hi, n);
+    std::lock_guard<std::mutex> lk(g_htf_pools_mu);
+    int target = -1;
+    int first_free = -1;
+    for (uint32_t i = 0u; i < kHtfMaxArenas; ++i) {
+        const uint64_t alo = g_htf_arenas[i].arena_lo.load(std::memory_order_relaxed);
+        const uint64_t ahi = g_htf_arenas[i].arena_hi.load(std::memory_order_relaxed);
+        if (ahi > alo) {
+            if (alo < arena_hi && ahi > arena_lo) {
+                if (target < 0) target = (int)i;
+                else htf_slot_write(g_htf_arenas[i], 0u, 0u, HtfPools{});
+            }
+        } else if (first_free < 0) {
+            first_free = (int)i;
+        }
+    }
+    if (target < 0) {
+        target = first_free >= 0 ? first_free : (int)(g_htf_arena_cursor++ % kHtfMaxArenas);
+    }
+    htf_slot_write(g_htf_arenas[(uint32_t)target], arena_lo, arena_hi, next);
+    htf_arena_recount_locked();
+}
+/* Fallback per-rank registration for standalone callers (e.g. r4d_selftest) whose scratch lives
+ * outside any registered engine activation arena. */
 extern "C" void r4d_moe_iqr_set_host_pools(int rank, const uint64_t* lo, const uint64_t* hi,
                                            int n) {
     if (rank < 0 || rank >= (int)kHtfMaxRanks) return;
-    HtfPools next{};
-    if (lo && hi && n > 0) {
-        for (int i = 0; i < n && next.n < kHtfMaxPools; ++i) {
-            if (hi[i] <= lo[i]) continue;
-            next.lo[next.n] = lo[i];
-            next.hi[next.n] = hi[i];
-            ++next.n;
-        }
-    }
+    const HtfPools next = htf_build_pools(lo, hi, n);
     std::lock_guard<std::mutex> lk(g_htf_pools_mu);
-    HtfRankPools& slot = g_htf_pools[rank];
-    const uint32_t s = slot.seq.load(std::memory_order_relaxed);
-    slot.seq.store(s + 1u, std::memory_order_release);
-    slot.data = next;
-    slot.seq.store(s + 2u, std::memory_order_release);
+    htf_slot_write(g_htf_pools[rank], 0u, 0u, next);
 }
 /* Pins the decode HTF/LPT unit-table mode for tests (-1: env var, 0: off, 1: default, 2: force). */
 extern "C" void r4d_moe_iqr_set_htf_mode(int mode) {
