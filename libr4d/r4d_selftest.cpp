@@ -12463,6 +12463,55 @@ void attn_case(const Plugin& pl, int64_t M, int64_t H, int64_t ratio, int64_t to
     }
 }
 
+/* index_score under keep: a kept position scores as without it, every other one -inf. */
+void score_keep_case(const Plugin& pl, int64_t M, int64_t ratio, int64_t NE, int64_t part) {
+    FIND_ROW_OR_RETURN(r, pl, "ds41_index_score_d128_bf16");
+    const int64_t D = 128, H = 32, Mq = part > 0 ? (part + 1) * M : M, kw = ((NE + 7) / 8 + 31) / 32;
+    const std::vector<int32_t> perm = perm_of(NE);
+    const Caches c = store(pl, "index keys", RAD_KVF_E4M3_UE8M0_32, NE, D, ratio, perm);
+    if (!c.ok) return;
+    std::vector<float> q = randv((size_t)(Mq * H * D), 1.0f), w = randv((size_t)(Mq * H), 1.0f);
+    std::vector<int32_t> pos((size_t)Mq), cu = { 0, (int32_t)Mq }, keep((size_t)(M * kw));
+    for (int64_t m = 0; m < Mq; ++m) pos[(size_t)m] = (int32_t)(NE * ratio - 40 + m % 40);
+    for (size_t i = 0; i < keep.size(); ++i)       /* sparse, with empty and full words */
+        keep[i] = i % 5 == 1 ? 0 : i % 7 == 3 ? -1 : (int32_t)(0x9E3779B1u * (uint32_t)(i + 1) & 0x11204081u);
+    void* dq = up_bf16(q), *dw = up_bf16(w), *dbt = up_i32(perm), *dpos = up_i32(pos), *dcu = up_i32(cu);
+    void* dk = up_i32(keep), *sc = dalloc((size_t)(M * NE * 4));
+    const std::string nm = fmt("ds41 index_score under keep: M %lld, ratio %lld, run %lld", (long long)M,
+                               (long long)ratio, (long long)part);
+    if (!dq || !dw || !dbt || !dpos || !dcu || !dk || !sc) { ok(nm.c_str(), false, "alloc"); return; }
+    auto run = [&](bool kept, bool chain) {
+        std::vector<RadParam> ps = { PI("M", M), PI("heads", H), PI("dim", D), PI("ratio", ratio), PI("width", NE),
+                                     PF("wscale", 0.125), PS("dtype", "bf16"), PI("row_part", part),
+                                     PS("key_format", "e4m3_ue8m0_32"), PI("block", 8) };
+        if (chain) ps.push_back(PI("chain", 1));
+        std::vector<RadTensor> ts = { T(dq, RAD_BF16, { Mq, H * D }), T(dw, RAD_BF16, { Mq, H }),
+                                      T(c.f, RAD_F8E4M3, { NE, 1, ratio, c.eb / ratio }), T(dbt, RAD_I32, { 1, NE }),
+                                      T(dpos, RAD_I32, { Mq }), T(dcu, RAD_I32, { 2 }), T(sc, RAD_F32, { M, NE }) };
+        if (kept) ts.push_back(T(dk, RAD_I32, { M, kw }));
+        st_memset(sc, 0xff, (size_t)(M * NE * 4));
+        return launch(r, ts, ps);
+    };
+    int rc = run(false, false);
+    if (rc != RAD_OK) { ok(nm.c_str(), false, fmt("rc %d", rc)); return; }
+    const std::vector<float> all = down_f32(sc, (size_t)(M * NE));
+    for (const bool chain : { false, true }) {
+        if (chain && M > 32) break;
+        rc = run(true, chain);
+        const std::vector<float> got = down_f32(sc, (size_t)(M * NE));
+        int64_t bad = 0, in = 0, out = 0;
+        for (int64_t m = 0; m < M && rc == RAD_OK; ++m)
+            for (int64_t j = 0; j < NE; ++j) {
+                const bool k = (uint32_t)keep[(size_t)(m * kw + j / 256)] >> (j / 8 % 32) & 1u;
+                const float want = k ? all[(size_t)(m * NE + j)] : -INFINITY;
+                bad += std::memcmp(&want, &got[(size_t)(m * NE + j)], 4) != 0;
+                ++(k ? in : out);
+            }
+        ok((nm + (chain ? ", chained" : "")).c_str(), rc == RAD_OK && !bad && in && out,
+           fmt("rc %d, %lld differ of %lld kept and %lld not", rc, (long long)bad, (long long)in, (long long)out));
+    }
+}
+
 /* index_score at M rows of H index heads over NE compressed keys. */
 void score_case(const Plugin& pl, int64_t M, int64_t H, int64_t ratio, int64_t NE = 600, int64_t P0 = 2000) {
     FIND_ROW_OR_RETURN(r, pl, "ds41_index_score_d128_bf16");
@@ -12529,6 +12578,10 @@ void ds41_fp8_kv_cases(const Plugin& pl, bool attn, bool score) {
             kvf8::attn_case(pl, 49, 16, ratio, 512, true);
         }
         if (score) {
+            kvf8::score_keep_case(pl, 4, ratio, 2051, 0);    /* the streamed form, WMMA, the scalar one */
+            kvf8::score_keep_case(pl, 3, ratio, 2051, 2);
+            kvf8::score_keep_case(pl, 80, ratio, 2051, 1);
+            kvf8::score_keep_case(pl, 5, ratio, 601, 0);
             kvf8::score_case(pl, 1, 32, ratio);
             /* Streamed FP8 decode, including unreachable keys and a partial block. */
             kvf8::score_case(pl, 3, 32, ratio, 2051);

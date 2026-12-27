@@ -2368,7 +2368,13 @@ static int layer(RadBuilder* b, Model& m, Layer& L, int l) {
                                              RAD_F64("wscale", 1.0 / std::sqrt((double)c.idim * (double)c.ih)),
                                              RAD_STR("dtype", "bf16"), RAD_INT("row_part", p) };
                 if (ikf) ps.push_back(RAD_STR("key_format", ikf));
-                const rad_op h = op(b, "index_score", ps, {}, { m.iq, m.iw }, { m.score });
+                /* Under a candidate layer only the kept blocks are scored: index_topk takes no
+                 * other position, and they are at most cand_blocks however long the context. */
+                const bool kept = m.keep && c.cand >= 0 && c.cand < l;
+                if (kept) ps.push_back(RAD_INT("block", c.cand_block));
+                const rad_op h = op(b, "index_score", ps, {},
+                                    kept ? std::initializer_list<rad_buf>{ m.iq, m.iw, m.keep }
+                                         : std::initializer_list<rad_buf>{ m.iq, m.iw }, { m.score });
                 if (!h) return RAD_E_INVAL;
                 L.i_runs.push_back(h);
             }
@@ -5081,7 +5087,8 @@ static void step(RadCtx* x, const RadBatch* batch) {
                     RAD_ISSUE_N(x, L.i_runs[(size_t)p], R, rw(part, m.iq), rw(part, m.iw),
                                 kv_cache(m.index[r], src),
                                 praw2(ib->block_table, RAD_I32, S, ib->block_table_pitch), pos, cu,
-                                bcol(m.score, 0, live, R));
+                                bcol(m.score, 0, live, R),
+                                uses ? bcol_at(m.keep, abs_r0, m.kwords, 0, kw, rows) : RAD_NONE);
                     if (L.i_cand)
                         RAD_ISSUE_N(x, L.i_cand, rows, bcol(m.score, 0, live, rows), prow,
                                     bcol_at(m.keep, abs_r0, m.kwords, 0, kw, rows));

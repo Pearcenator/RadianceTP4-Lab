@@ -293,6 +293,12 @@ int ref_index_score(const RadArgs* a, RadStream) {
         cbs = kc.shape[2];
     const int64_t row0 = part > 0 ? part * M : 0;
     const uint32_t dt = q.dtype;
+    /* keep: index_candidates' bits over blocks of `block`, a row a score row */
+    const RadTensor* kp = a->n_t > 7 && a->t[7].data ? &a->t[7] : nullptr;
+    const int64_t kblk = p_int(a, "block", 0);
+    if (kp && (kblk < 1 || kp->rank != 2 || kp->shape[0] < std::min(M, Mq - row0) ||
+               kp->shape[1] != ref_keep_words(C, kblk)))
+        return RAD_E_SHAPE;
 #pragma omp parallel for schedule(dynamic)
     for (int64_t i = 0; i < M; ++i) {
         const int64_t m = row0 + i;
@@ -307,7 +313,9 @@ int ref_index_score(const RadArgs* a, RadStream) {
         for (int64_t j = 0; j < C; ++j) {
             float v = -INFINITY;
             const int64_t col = (j * ratio) / cbs;
-            if (j < reach && col < bt.shape[1]) {
+            const bool in = !kp || ((uint32_t)ld_int(kp->dtype, kp->data, rowoff(kp, i, kp->shape[1]) +
+                                    j / kblk / 32 * laststride(kp)) >> (j / kblk % 32) & 1u);
+            if (in && j < reach && col < bt.shape[1]) {
                 const int64_t blk = ld_int(bt.dtype, bt.data,
                                            rowoff(&bt, s, bt.shape[1]) + col * laststride(&bt));
                 if (blk >= 0 && blk < kc.shape[0]) {
