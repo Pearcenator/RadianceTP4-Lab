@@ -1256,6 +1256,34 @@ void attempt_queue_abort() {
     }
 }
 
+/* Last chance before fatal(): destroy the wedged queues so MES releases their slots before
+ * the process exits. _exit(70) in fatal() runs no destructors and would otherwise leave the
+ * dirty queue state for the next process to inherit (the written 1, read 0 bringup hang).
+ * hsa_queue_destroy on a queue with packets in flight can block in MES, so run it on a
+ * detached thread and give it up to 2 s: join if it finishes, detach and exit anyway if not.
+ * dump_queues() above already logged the full dep[0..4] handles+values for the stall. */
+void destroy_wedged_queues_guarded() {
+    std::vector<hsa_queue_t*> wedged;
+    {
+        std::lock_guard<std::mutex> lk(G().streams_mu);
+        for (Stream* s : G().streams)
+            if (hsa_queue_load_read_index_relaxed(s->q) <
+                hsa_queue_load_write_index_relaxed(s->q))
+                wedged.push_back(s->q);
+    }
+    if (wedged.empty()) return;
+    std::atomic<bool> done{false};
+    std::thread t([&wedged, &done]() {
+        for (hsa_queue_t* q : wedged) hsa_queue_destroy(q);
+        done.store(true, std::memory_order_release);
+    });
+    const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(2);
+    while (!done.load(std::memory_order_acquire) &&
+           std::chrono::steady_clock::now() < deadline)
+        std::this_thread::sleep_for(std::chrono::milliseconds(5));
+    if (done.load(std::memory_order_acquire)) t.join(); else t.detach();
+}
+
 void stuck_watch() {
     for (;;) {
         std::this_thread::sleep_for(std::chrono::seconds(1));
@@ -1268,6 +1296,7 @@ void stuck_watch() {
             first_packet_wedged()) {
             dump_queues("the device");
             attempt_queue_abort();
+            destroy_wedged_queues_guarded();
             fatal("the device has not retired its first packet in 15 s during bringup "
                   "(written 1, read 0): the card is wedged in firmware and a process restart "
                   "will not clear it -- a host GPU reset is required");
@@ -1277,6 +1306,7 @@ void stuck_watch() {
         if (limit > 0 && ms >= limit && rad::dev_engine_ready.load(std::memory_order_acquire)) {
             dump_queues("the device");
             attempt_queue_abort();
+            destroy_wedged_queues_guarded();
             fatal("the device has advanced nothing for %lld s (the queue dumps above name the "
                   "packets it is stuck on); exiting so a restart can bring the server back",
                   (long long)(ms / 1000));
@@ -4879,9 +4909,26 @@ int a_memcpy_list_async(const RadCopySeg* segs, int n, unsigned flags, RadStream
             /* `in` is read by the engine, which is done with it once `out` is written. */
             in->waiters.emplace_back(s->id, idx);
             out->waiters.emplace_back(s->id, idx);
+            sig_retire(in);
+            sig_retire(out);
+        } else {
+            /* The barrier was never enqueued, so no waiter was recorded for either signal.
+             * Retiring `in` unconditionally would let sig_get hand it out (and re-arm it to 1)
+             * while a live SDMA poll is still reading it, or while its first barrier has not
+             * yet taken it from 1 to 0 -- the poll would then wait on the next user's 1, or
+             * see a spurious 0. Retire only what is provably done with: `out`, once it reads
+             * 0 (the fence wrote it, or the release above did), and `in` only when no DMA
+             * queue has a live poll mark on it. A signal left in use is a one-signal leak on
+             * an error path, not a race. */
+            if (hsa_signal_load_relaxed(out->h) == 0) sig_retire(out);
+            bool poll_live = false;
+            for (int i = 0; i < 2; ++i) {
+                const DmaQueue* dq = in->poll_q[i].load(std::memory_order_acquire);
+                if (dq && !dma_list_finished(dq, in->poll_list[i].load(std::memory_order_relaxed)))
+                    poll_live = true;
+            }
+            if (!poll_live) sig_retire(in);
         }
-        sig_retire(in);
-        sig_retire(out);
         if (closed && br == RAD_OK) {
             for (const DmaCopy& c : dma) RAD_TRY(a_memcpy_async(c.seg->dst, c.seg->src, c.seg->bytes, rs));
             dma.clear();
