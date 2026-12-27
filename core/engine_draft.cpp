@@ -1483,20 +1483,6 @@ int Engine::join_draft_pass(uint64_t epoch) {
     return step_status_.load(std::memory_order_acquire);
 }
 
-int Engine::join_draft_pending() {
-    if (!draft_pending_) return RAD_OK;
-    return join_draft_pass(draft_pending_epoch_);
-}
-
-int Engine::arm_ckpt_ctx_fence() {
-    if (ckpt_ctx_ev_.size() != ranks_.size()) {
-        ckpt_ctx_ev_.assign(ranks_.size(), nullptr);
-        for (auto& e : ckpt_ctx_ev_) RAD_TRY(rad_event_create(&e));
-    }
-    ckpt_ctx_fence_.store(true, std::memory_order_release);
-    return RAD_OK;
-}
-
 int Engine::release_draft_pass(const RadBatch* db, bool join) {
     const uint64_t epoch = draft_epoch_.fetch_add(1, std::memory_order_acq_rel) + 1;
     issue_what_.store(kIssueDraft, std::memory_order_release);
@@ -1519,7 +1505,7 @@ int Engine::release_draft_pass(const RadBatch* db, bool join) {
 
 /* One drafter pass through the barrier. Neither pass samples (no logits in the context pass; the
  * query pass has its own selector), so the sampler chain is zero rows. */
-int Engine::block_pass(const RadBatch* db, const char* what, int step, bool join) {
+int Engine::block_pass(const RadBatch* db, const char* what, int step) {
     for (auto& rk : ranks_) {
         int s = rk->sampler.build_greedy(0);
         if (s < 0) {
@@ -1527,7 +1513,7 @@ int Engine::block_pass(const RadBatch* db, const char* what, int step, bool join
             return s;
         }
     }
-    const int s = release_draft_pass(db, join);
+    const int s = release_draft_pass(db);
     if (s < 0)
         RAD_ERR("drafter '%s': %s pass of step %d failed: %s -- the engine cannot continue",
                 drafter_.name, what, step, rad_strerror(s));
@@ -1631,26 +1617,17 @@ int Engine::issue_block_drafter(int step, StepOut& so) {
                 cf.why ? cf.why : rad_strerror(cf.status));
         return cf.status;
     }
-    /* Defer the drafter-window snapshot off the context->query critical path: the save is
-     * issued after the query pass, fenced behind the context pass by the per-rank events
-     * rank_loop records (ckpt_ctx_fence_), so its copies see exactly the post-context state.
-     * The copied window rows are those behind the checkpoint position (KVManager::window_rows:
-     * blocks [lo, pos/block_size)); the query pass writes only at the committed end, at or
-     * past that position, so it cannot touch a copied block. A stateful (LINEAR/CONV)
-     * drafter group, whose state the query pass may move, keeps the old synchronous save:
-     * its live state is copied whole, not by block range. */
-    bool defer_ckpt = false;
-    if (drafter_snap_ && cb && !ranks_.empty()) {
-        defer_ckpt = true;
-        for (const KVGroupPlan& p : ranks_[0]->kv.plans())
-            if (p.drafter && p.stateful()) { defer_ckpt = false; break; }
-    }
     if (cb) {
-        if (defer_ckpt) RAD_TRY(arm_ckpt_ctx_fence());
         if (tree_) RAD_TRY(advance_all(ADV_CTXTREE, 0, false));
-        RAD_TRY(block_pass(cb, "context", step, /*join=*/!defer_ckpt));
+        RAD_TRY(block_pass(cb, "context", step));
     }
-    if (drafter_snap_ && !defer_ckpt) {
+    /* A snapshot carrying the drafter's window is saved now, with the step's context rows stored
+     * and before the query pass (save_checkpoints). It cannot be deferred past the query pass:
+     * the query block starts at the committed end, which is behind the checkpoint position
+     * whenever a draft is rejected, so the query pass writes K and V into the same drafter
+     * window blocks the snapshot copies -- a save behind it would snapshot draft rows, not
+     * the trunk rows the context pass stored. */
+    if (drafter_snap_) {
         /* This skip applies only under --checkpoint-draft-window. No context pass behind a step
          * that saves a snapshot (every row reaped or cancelled, a step --draft-max-lanes gated off
          * whole, say) would leave the drafter's window in the slot as the previous tenant's pages.
@@ -1677,27 +1654,9 @@ int Engine::issue_block_drafter(int step, StepOut& so) {
         ckpt_save_skip_ = false;
         RAD_TRY(ss);
     }
-    if (n <= 0) {
-        if (defer_ckpt) {
-            RAD_TRY(join_draft_pending());
-            const int ss = save_checkpoints();
-            ckpt_ctx_fence_.store(false, std::memory_order_release);
-            RAD_TRY(ss);
-        }
-        return RAD_OK;
-    }
+    if (n <= 0) return RAD_OK;
     BatchBuilder::BuildFault qf;
     const RadBatch* qb = sched_.block_query(step, &qf);
-    /* The query build overlapped the context pass's issue (taken handshake only);
-     * collect the context pass now, before ADV_BLOCK / the query release enqueue
-     * anything on the rank streams behind it. */
-    if (defer_ckpt || draft_pending_) RAD_TRY(join_draft_pending());
-    if (defer_ckpt) {
-        /* No query pass: the deferred save still runs, behind the context pass. */
-        const int ss = save_checkpoints();
-        ckpt_ctx_fence_.store(false, std::memory_order_release);
-        RAD_TRY(ss);
-    }
     if (!qb) {
         if (qf.status < 0) {
             if (qf.seq != 0) {
@@ -1726,15 +1685,6 @@ int Engine::issue_block_drafter(int step, StepOut& so) {
     }
     RAD_TRY(advance_all(ADV_BLOCK, 0, false));
     RAD_TRY(block_pass(qb, "query", step));
-    if (defer_ckpt) {
-        /* The query pass is issued; the save now runs behind it on each rank's stream,
-         * fenced behind the context pass by ckpt_ctx_ev_, so the query build above was
-         * not stalled on the host save. Still inside issue_block_drafter, so the
-         * scheduler plan is the step's and finish_block_drafter has not published. */
-        const int ss = save_checkpoints();
-        ckpt_ctx_fence_.store(false, std::memory_order_release);
-        RAD_TRY(ss);
-    }
     RAD_TRY(advance_all(ADV_BTAKE, steps, true, n));
     Rank& r0 = *ranks_[0];
     auto issue_couple = [&]() -> int {
