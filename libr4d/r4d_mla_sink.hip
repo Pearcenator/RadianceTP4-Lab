@@ -1592,11 +1592,12 @@ int sink_body(const RadArgs* a, RadStream stream) {
             return !e || e[0] == '2' ? 2 : e[0] == '4' || e[0] == '1' ? 4 : 0;
         }();
         /* BQ=2 only: dead rows are guarded (row_live / rr >= m.rows) and the rtile grid
-         * uses ceil(rows / BQ), so 6..15 rows tile cleanly; BQ=4 keeps its >= 16 gate.
+         * uses ceil(rows / BQ), so 2..15 rows tile cleanly (rows 2..5: a dead row in
+         * the last rtile, mine-guarded loads/writes, empty grp range); BQ=4 keeps >= 16.
          * !stable and every other alignment/bounds check above are unchanged. */
         const bool use_bq4 = s_bq4_env != 0 && !form && !r4d_geti_or(a, "hg", 0) &&
                              splits == 1 && !fused && !stable &&
-                             rows >= (s_bq4_env == 2 ? 6 : 16);
+                             rows >= (s_bq4_env == 2 ? 2 : 16);
         if (use_bq4) {
             const unsigned n_rtiles = (unsigned)((rows + s_bq4_env - 1) / s_bq4_env);
             const unsigned n_htiles = (unsigned)((heads + 15) / 16);
