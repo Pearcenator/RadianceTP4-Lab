@@ -1148,7 +1148,7 @@ struct Sdsa {
                             ? brows(w.cu_part, S + 1)
                             : praw(batch->cu_seqlens, RAD_I32, S + 1);
                         if (split_rows(rn, live_cols)) {
-                            row_select(ctx, cb, ib, r0, S, batch->positions + r0, cu_opd);
+                            row_select(ctx, cb, ib, r0, rn, S, batch->positions, cu_opd);
                             continue;
                         }
                         if (w.striped) {
