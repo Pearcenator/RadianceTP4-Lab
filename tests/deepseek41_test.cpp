@@ -3540,3 +3540,82 @@ TEST(ds41_glp_vector_is_refused_beside_the_dspark_drafter) {
             CHECK(deepseek41::models[(size_t)rank]->dsp.on);
         }
 }
+
+/* KTQuant PR #611: the fast DSA sparse indexer at > 256K and 1M context.
+ * index_runs() caps the score plane at 256 MiB (min 256 rows), so max_ctx = 1048576 keeps
+ * 256-row runs, four to a 1024-token step; the shape probe keeps the same op graph at 48 rows.
+ * Each run's index_topk takes the register-held 3-stage radix path (<= 4.4 KiB LDS) rather than
+ * the cache-bound fallback, so the 1M width works without RAD_E_SHAPE or > 32 KiB LDS. */
+TEST(ds41_fast_dsa_indexer_past_256k_to_1m_context) {
+    Ds41Meta dm(1);
+    dm.meta.n_expert = 32;
+    for (size_t i = 0; i < dm.k.size(); ++i) {
+        if (dm.k[i] == "deepseek41.expert_count") dm.vp[i] = "32";
+        if (dm.k[i] == "deepseek41.attention.indexer.top_k") dm.vp[i] = "512";
+        if (dm.k[i] == "deepseek41.attention.indexer.candidate_top_k_blocks") dm.vp[i] = "16";
+        if (dm.k[i] == "deepseek41.attention.indexer.candidate_block_size") dm.vp[i] = "64";
+    }
+    const int rank = 0, world = 8;
+    RadBuildCtx c = ds41_ctx(RAD_F8E4M3, rank, world);
+    c.max_tok = 1024;
+    c.max_ctx = 1048576;
+    RadBuilder full;
+    full.kv_block = 1;
+    ds41_encs(full);
+    REQUIRE_EQ(deepseek41::declare(&full, &dm.meta, &c), RAD_OK);
+    const auto* m = deepseek41::models[(size_t)rank].get();
+    REQUIRE(m != nullptr);
+    CHECK_EQ(m->cmax, 1048577);
+    CHECK_EQ(m->irows, 256);
+    CHECK_EQ(m->iparts, 4);
+    const RecBuf* score = find_b(full, "index_score");
+    REQUIRE(score != nullptr);
+    CHECK_EQ(score->d.shape[0], 256);
+    CHECK_EQ(score->d.shape[1], 1048577);
+
+    /* Shape probe at 48 rows must name the same graph and shrink only the run height. */
+    RadBuildCtx probe = c;
+    probe.max_tok = 48;
+    probe.shape_probe = 1;
+    RadBuilder small;
+    small.kv_block = 1;
+    ds41_encs(small);
+    REQUIRE_EQ(deepseek41::declare(&small, &dm.meta, &probe), RAD_OK);
+    CHECK_EQ(ops_differing(full, small, 48), 0);
+    CHECK_EQ(deepseek41::models[(size_t)rank].get(), m);
+    const RecBuf* pscore = find_b(small, "index_score");
+    REQUIRE(pscore != nullptr);
+    CHECK_EQ(pscore->d.shape[0], 48);
+    CHECK_EQ(pscore->d.shape[1], 1048577);
+
+    /* The 1M keep/sel plane shapes and the register split reach (16 * 16 * 8192 > 1M). */
+    {
+        const int64_t W = 1048577, K = 512, blk = 64;
+        const int64_t exp_kw = ((W + blk - 1) / blk + 31) / 32;
+        REQUIRE(m->sel >= 1 && (size_t)m->sel <= full.bufs.size());
+        CHECK(full.bufs[(size_t)m->sel - 1].d.shape[1] >= K);
+        const rad_op h = m->layers[1].i_topk;
+        REQUIRE(h >= 1 && (size_t)h <= full.ops.size());
+        const RecOp* top = &full.ops[(size_t)h - 1];
+        CHECK_EQ(top->op, "index_topk");
+        CHECK_EQ(pint(top, "width"), W);
+        CHECK_EQ(pint(top, "topk"), K);
+        CHECK(W <= 16 * 16 * 8192);
+    }
+
+    /* Step parity and lint at half-million and million positions. */
+    for (int64_t T : { 64, 256 }) {
+        const int64_t ctx = (T == 64) ? 524288 : 1048320;
+        auto k = kit(full, {}, { (int)T }, (int32_t)ctx);
+        auto passes = run_passes(full, deepseek41::step, { k.get() }, rank, world);
+        REQUIRE(steps_ok(passes));
+    }
+    {
+        auto k = kit(full, { 1 }, {}, 0);
+        k->pos[0] = 1048570;
+        k->ctxl[0] = 1048570;
+        k->used[0] = 1048571;
+        auto passes = run_passes(full, deepseek41::step, { k.get() }, rank, world);
+        REQUIRE(steps_ok(passes));
+    }
+}

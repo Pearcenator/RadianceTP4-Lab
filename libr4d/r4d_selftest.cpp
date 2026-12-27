@@ -1583,8 +1583,9 @@ static void kvq_fill_rows(std::vector<uint8_t>& kv, int64_t nelem, int64_t rowe,
  * attn_paged_qrow row reads it at that pitch, as from a fused q|k|v projection). */
 static void attn_numeric_case(const Plugin& pl, const char* name, int64_t head_dim, int64_t gqa,
                               int64_t q_len, const char* kv_dtype, int window, int64_t ctx = 64,
-                              int64_t bs = 16, int64_t q_extra = 0, int causal = 1) {
-    if (!sel(name)) return;
+                              int64_t bs = 16, int64_t q_extra = 0, int causal = 1,
+                              bool force = false) {
+    if (!force && !sel(name)) return;
     FIND_ROW_OR_RETURN(r, pl, name);
     const int64_t seqs = 1, kv_heads = 2;
     const int64_t q_heads = kv_heads * gqa;
@@ -1674,6 +1675,97 @@ static void attn_numeric_case(const Plugin& pl, const char* name, int64_t head_d
     }
     std::snprintf(nm, sizeof nm, "%s numeric-negctl", name);
     ok(nm, nbadc > 0, fmt("corrupted ref must fail: max_err=%.5g bad=%d", nmax, nbadc));
+}
+
+/* Gemma 4 32-wave FlashAttention mixed-batch !pf_flash fallback (r4d_attn_flash_g4.hip):
+ * a ragged step with 3 decode sequences (q_len=1) + 1 prefill chunk (q_len=73) has rows=76 < n_seq*32=128
+ * with q_len=73 >= 65, so the row table selects attn_flash_h{256,512}_* while pf_flash is false.
+ * The flash entry point must delegate cleanly to the window kernel (using the max scratch sizing)
+ * and match the paged oracle on every sequence instead of aborting with RAD_E_SHAPE. */
+static void attn_flash_g4_mixed_fallback_case(const Plugin& pl, const char* name, int64_t head_dim,
+                                              int64_t gqa, const char* kv_dtype, int window) {
+    FIND_ROW_OR_RETURN(r, pl, name);
+    const int64_t kv_heads = 2, bs = 16;
+    const int64_t q_heads = kv_heads * gqa;
+    const std::vector<int64_t> ql = { 1, 1, 1, 73 };
+    const std::vector<int64_t> cx = { 200, 315, 145, 277 };
+    const int64_t n_seq = (int64_t)ql.size();
+    std::vector<int32_t> cu(1, 0), used;
+    int64_t mb = 0;
+    for (int64_t s = 0; s < n_seq; ++s) {
+        cu.push_back(cu.back() + (int32_t)ql[(size_t)s]);
+        used.push_back((int32_t)cx[(size_t)s]);
+        mb = std::max(mb, (cx[(size_t)s] + bs - 1) / bs);
+    }
+    const int64_t total_q = cu.back();
+    const int kv_is_fp8 = std::strcmp(kv_dtype, "bf16") != 0;
+    const int kvq = kvq_of(kv_dtype);
+    const uint32_t kvdt = kvq == 3 ? RAD_I8 : kv_is_fp8 ? RAD_F8E4M3 : RAD_BF16;
+    const int ew = kv_is_fp8 ? 1 : 2;
+    const int64_t rowe = kvq_row_bytes(head_dim, kvq);
+    const float scale = 1.0f / std::sqrt((float)head_dim);
+
+    std::vector<uint16_t> qh((size_t)(total_q * q_heads * head_dim));
+    for (size_t i = 0; i < qh.size(); ++i) qh[i] = st_rand_bf16(i + 17);
+    const int64_t nelem = n_seq * mb * kv_heads * bs * rowe;
+    std::vector<uint8_t> kv((size_t)nelem * ew);
+    for (int64_t e = 0; e < nelem; ++e) {
+        const size_t bo = (size_t)e * ew;
+        if (kv_is_fp8) kv[bo] = st_rand_e4m3(e + 31);
+        else { const uint16_t h = st_rand_bf16(e + 31); kv[bo] = (uint8_t)h; kv[bo + 1] = (uint8_t)(h >> 8); }
+    }
+    if (kvq != 0) kvq_fill_rows(kv, nelem, rowe, head_dim, kvq);
+    const std::vector<int32_t> bt = iota_i32(n_seq * mb);
+
+    void* d_q = dput(qh), *d_kv = dput(kv);
+    void* d_out = dalloc((size_t)(total_q * q_heads * head_dim) * 2);
+    if (!d_q || !d_kv || !d_out) {
+        ok(fmt("%s mixed-fallback alloc", name).c_str(), false, "hipMalloc failed");
+        dfree_all();
+        return;
+    }
+    st_memset(d_out, 0xff, (size_t)(total_q * q_heads * head_dim) * 2);
+
+    std::vector<RadTensor> ts = {
+        T(d_q, RAD_BF16, { total_q, q_heads, head_dim }),
+        T(d_kv, kvdt, { n_seq * mb, kv_heads, bs, rowe }),
+        TI32({ n_seq, mb }, bt), TI32({ n_seq }, used),
+        TF32({ n_seq, kv_heads }, 1.0f), TF32({ n_seq, kv_heads }, 1.0f),
+        TI32({ n_seq + 1 }, cu),
+        T(d_out, RAD_BF16, { total_q, q_heads, head_dim }),
+    };
+    if (kvdt == RAD_BF16) { absent(ts[4]); absent(ts[5]); }
+    std::vector<RadParam> ps = {
+        PI("q_len", 73), PI("head_dim", head_dim), PI("gqa", gqa),
+        PI("block_size", bs), PI("causal", 1), PI("window", window),
+        PS("q_dtype", "bf16"), PS("kv_dtype", kv_dtype),
+    };
+    run_case(r, ts, ps);
+
+    const auto oh = dget<uint16_t>(d_out, (size_t)(total_q * q_heads * head_dim));
+    const float abs_tol = 1e-3f, rel_tol = 2e-2f;
+    std::vector<float> oref((size_t)(total_q * q_heads * head_dim));
+    st_par_for(total_q * q_heads, [&](int64_t th) {
+        const int64_t tok = th / q_heads, h = th % q_heads;
+        int64_t seq = 0;
+        while (seq + 1 < n_seq && tok >= cu[(size_t)(seq + 1)]) ++seq;
+        const int64_t local_i = tok - cu[(size_t)seq];
+        attn_oracle_one(&qh[(size_t)((tok * q_heads + h) * head_dim)], kv.data(), kv_is_fp8,
+                        head_dim, kv_heads, bs, h / gqa, bt.data() + seq * mb, mb,
+                        (int)cx[(size_t)seq], 1.0f, 1.0f, 1, window, scale, ql[(size_t)seq],
+                        local_i, &oref[(size_t)((tok * q_heads + h) * head_dim)], kvq);
+    });
+    float max_err = 0.0f;
+    int nbad = 0;
+    for (size_t idx = 0; idx < oref.size(); ++idx) {
+        const float got = h_bf16(oh[idx]);
+        const float diff = std::fabs(got - oref[idx]);
+        if (!std::isfinite(got) || diff > abs_tol + rel_tol * std::fabs(oref[idx])) ++nbad;
+        if (diff > max_err) max_err = diff;
+    }
+    ok(fmt("%s mixed-fallback numeric", name).c_str(), nbad == 0,
+       fmt("max_err=%.5g bad=%d/%d", max_err, nbad, (int)oref.size()));
+    dfree_all();
 }
 
 /* The sliding layers' windowed decode (attn_decode_h128_gqa16w_*, the WMMA split-KV kernel with
@@ -12298,6 +12390,45 @@ void ds41_topk_cases(const Plugin& pl) {
                                     PI("block", 8), PI("chain", chain) });
             ok(fmt("ds41 index_topk width %d chain %d", width, chain).c_str(),
                rc == RAD_OK && down_i32(out, M * K) == want, fmt("rc %d", rc));
+        }
+    }
+    /* KTQuant PR #611: M = 64 (> 32, <= 256) across 17 chunks (131073 > 16*8192) exercises the
+     * 3-stage register-held radix topk (stage 1 -> stage 3 group merge -> stage 2 final merge). */
+    {
+        constexpr int M64 = 64;
+        const int width = 131073;
+        const int words = (width + 255) / 256;
+        std::vector<int32_t> mask(M64 * words, 0x55555555);
+        std::vector<int32_t> pos(M64);
+        std::vector<float> scores((size_t)M64 * width);
+        std::vector<int32_t> want(M64 * K, -1);
+        for (int m = 0; m < M64; ++m)
+            pos[m] = (m == 0) ? 127 : (width - 1 - (m % 7));
+        st_par_for(M64, [&](int64_t m) {
+            std::vector<int32_t> ids;
+            ids.reserve((size_t)width / 2);
+            float* row = scores.data() + m * width;
+            for (int j = 0; j < width; ++j) {
+                row[j] = (m & 1) ? ((j + (int)m * 17) % 7997) * 0.00001f : (float)((j + (int)m) % 13 - 6);
+                if (j % 71 == 0) row[j] = -std::numeric_limits<float>::infinity();
+                if (j % 97 == 0) row[j] = std::numeric_limits<float>::quiet_NaN();
+                if (j <= pos[(size_t)m] && (j / 8) % 2 == 0 && std::isfinite(row[j])) ids.push_back(j);
+            }
+            std::stable_sort(ids.begin(), ids.end(), [&](int a, int b) { return row[a] > row[b]; });
+            if (ids.size() > K) ids.resize(K);
+            std::sort(ids.begin(), ids.end());
+            std::copy(ids.begin(), ids.end(), want.begin() + m * K);
+        });
+        void* ds = up_f32(scores), *dk = up_i32(mask), *dp = up_i32(pos), *out = dalloc(M64 * K * 4);
+        if (!ds || !dk || !dp || !out) { ok("ds41 index_topk M=64", false, "alloc"); return; }
+        for (int chain : { 0, 1 }) {
+            st_memset(out, 0x55, M64 * K * 4);
+            const int rc = launch(r, { T(ds, RAD_F32, { M64, width }), T(dk, RAD_I32, { M64, words }),
+                                       T(dp, RAD_I32, { M64 }), T(out, RAD_I32, { M64, K }) },
+                                  { PI("M", M64), PI("width", width), PI("topk", K), PI("ratio", 1),
+                                    PI("block", 8), PI("chain", chain) });
+            ok(fmt("ds41 index_topk M=64 width %d chain %d", width, chain).c_str(),
+               rc == RAD_OK && down_i32(out, M64 * K) == want, fmt("rc %d", rc));
         }
     }
 }
@@ -39814,7 +39945,7 @@ static void mqa_attn_sparse_h256_case(const Plugin& pl, const char* row_name, bo
     if (!r || !oracle || !store) { ok(row_name, false, "kernel or oracle missing"); return; }
     const int64_t D = 256, bs = 16, pages = 6, slots_n = pages * bs, row = fp8 ? 528 : 2 * D;
     const int64_t sel = 80;
-    for (int64_t M : { 2, 20 }) for (int64_t H : { 16, 8, 6, 4 }) {
+    for (int64_t M : { 2, 20, 80 }) for (int64_t H : { 16, 8, 6, 4 }) {
         std::vector<uint16_t> kvb((size_t)(slots_n * 2 * D)), q((size_t)(M * H * D));
         for (size_t i = 0; i < kvb.size(); ++i)
             kvb[i] = h_to_bf16(((int)(st_mix32((uint32_t)i * 3 + 1) % 2001) - 1000) * 0.002f);
@@ -39927,6 +40058,97 @@ static void mqa_attn_sparse_h256_case(const Plugin& pl, const char* row_name, bo
             }
         }
         dfree_all();
+    }
+    /* FP8 WMMA M>=65 slot-0 E4M3 NaN regression (r4d_mqa_sparse_fp8w.h + bs==1 NEAR guard):
+     * poison slot 0 with 0x7f (E4M3 NaN) across K/V and quiet_NaN scales, keep all valid slot
+     * indices in [1, slots_n - 1], and exercise partial len % 16 != 0 tails, -1 holes, an all--1
+     * 16-key step, an empty row (len=0), and an all--1 row at M=80, H=16 for both bs=16 and bs=1. */
+    if (fp8) {
+        const int64_t M = 80, H = 16;
+        for (int64_t tbs : { int64_t(16), int64_t(1) }) {
+            const int64_t tpages = (tbs == 16) ? 6 : 96;
+            const int64_t tslots = tpages * tbs;
+            std::vector<uint16_t> kvb((size_t)(tslots * 2 * D)), q((size_t)(M * H * D));
+            for (size_t i = 0; i < kvb.size(); ++i)
+                kvb[i] = h_to_bf16(((int)(st_mix32((uint32_t)i * 3 + 11) % 2001) - 1000) * 0.002f);
+            for (size_t i = 0; i < q.size(); ++i)
+                q[i] = h_to_bf16(((int)(st_mix32((uint32_t)i * 5 + 19) % 2001) - 1000) * 0.003f);
+            std::vector<uint8_t> hkv((size_t)(tslots * row), 0);
+            std::vector<int32_t> sm((size_t)tslots);
+            for (int64_t i = 0; i < tslots; ++i) sm[(size_t)i] = (int32_t)i;
+            RadTensor tk = T(kvb.data(), RAD_BF16, { tslots, D }); tk.stride[0] = 2 * D;
+            RadTensor tv = T(kvb.data() + D, RAD_BF16, { tslots, D }); tv.stride[0] = 2 * D;
+            std::vector<RadTensor> st = { tk, tv, T(sm.data(), RAD_I32, { tslots }),
+                                          T(hkv.data(), RAD_U8, { tpages, 1, tbs, row }) };
+            std::vector<RadParam> sp = { PI("M", tslots), PI("head_dim", D), PI("block_size", tbs) };
+            RadArgs sa{ st.data(), 4, sp.data(), (int)sp.size(), nullptr, 0, nullptr };
+            if (store->launch(&sa, nullptr) != RAD_OK) { ok(row_name, false, "fp8 slot0 fill"); return; }
+            /* Poison slot 0 with E4M3 0x7f NaNs and qNaN float scales. */
+            std::memset(hkv.data(), 0x7f, (size_t)(2 * D));
+            const float qnan = std::numeric_limits<float>::quiet_NaN();
+            for (int s = 0; s < 4; ++s)
+                std::memcpy(hkv.data() + 2 * D + s * 4, &qnan, 4);
+
+            std::vector<int32_t> slots((size_t)(M * sel), -1), len((size_t)M);
+            for (int64_t m = 0; m < M; ++m) {
+                if (m == 0) {
+                    len[(size_t)m] = 0;
+                } else if (m == 1) {
+                    len[(size_t)m] = 19; /* all -1 holes across 2 steps */
+                } else if (m == 2) {
+                    len[(size_t)m] = 37; /* valid step 0, all--1 step 1, partial 5-key step 2 */
+                    for (int64_t k = 0; k < 37; ++k) {
+                        if (k >= 16 && k < 32) continue;
+                        slots[(size_t)(m * sel + k)] = (int32_t)(1 + ((m * 31 + k * 7) % (tslots - 1)));
+                    }
+                } else {
+                    int64_t L = 1 + ((m * 17) % (sel - 1));
+                    if ((L % 16) == 0) L = (L > 1) ? (L - 1) : 1;
+                    len[(size_t)m] = (int32_t)L;
+                    for (int64_t k = 0; k < L; ++k)
+                        slots[(size_t)(m * sel + k)] = (k % 7 == 3)
+                            ? -1 : (int32_t)(1 + ((m * 31 + k * 7) % (tslots - 1)));
+                }
+            }
+            std::vector<uint16_t> ho((size_t)(M * H * D), 0x7fc1);
+            void* dkv = dput(hkv); void* dq = dput(q); void* dsl = dput(slots); void* dl = dput(len);
+            void* d_o = dput(ho);
+            std::vector<RadParam> ps = { PI("M", M), PI("heads", H), PI("head_dim", D), PI("block_size", tbs),
+                                         PF("scale", 0.0625), PS("dtype", "bf16"), PS("kv_dtype", "fp8_ds") };
+            RadArgs probe{};
+            probe.p = ps.data(); probe.n_p = (int)ps.size();
+            const int64_t sb = r->scratch ? r->scratch(&probe) : 0;
+            void* dsc = sb > 0 ? dalloc((size_t)sb) : nullptr;
+            if (!dkv || !dq || !dsl || !dl || !d_o || (sb > 0 && !dsc)) {
+                ok(fmt("%s slot0-nan bs=%lld alloc", row_name, (long long)tbs).c_str(), false, "hipMalloc failed");
+                dfree_all(); return;
+            }
+            std::vector<RadTensor> ht = { T(q.data(), RAD_BF16, { M, H, D }), T(hkv.data(), RAD_U8, { tpages, 1, tbs, row }),
+                                          T(slots.data(), RAD_I32, { M, sel }), T(len.data(), RAD_I32, { M }),
+                                          T(ho.data(), RAD_BF16, { M, H * D }) };
+            std::vector<RadTensor> dt = { T(dq, RAD_BF16, { M, H, D }), T(dkv, RAD_U8, { tpages, 1, tbs, row }),
+                                          T(dsl, RAD_I32, { M, sel }), T(dl, RAD_I32, { M }),
+                                          T(d_o, RAD_BF16, { M, H * D }) };
+            RadArgs oa{ ht.data(), 5, ps.data(), (int)ps.size(), nullptr, 0, nullptr };
+            RadArgs ga{ dt.data(), 5, ps.data(), (int)ps.size(), dsc, sb, nullptr };
+            const int orc = oracle->launch(&oa, nullptr), drc = r->launch(&ga, nullptr);
+            const int sy = st_stream_sync(nullptr);
+            const auto got = dget<uint16_t>(d_o, ho.size());
+            bool match = orc == RAD_OK && drc == RAD_OK && sy == 0;
+            float max_err = 0.0f;
+            int nnan = 0;
+            for (size_t i = 0; i < got.size(); ++i) {
+                const float want = h_bf16(ho[i]), act = h_bf16(got[i]);
+                if (!std::isfinite(act)) ++nnan;
+                const float err = std::fabs(act - want);
+                max_err = std::max(max_err, err);
+                match = match && std::isfinite(act) && err <= 2e-3f + 0.015f * std::fabs(want);
+            }
+            ok(fmt("%s slot0-nan M=80 H=16 bs=%lld nnan=%d max_err=%.4g",
+                   row_name, (long long)tbs, nnan, max_err).c_str(),
+               match, fmt("orc=%d drc=%d sy=%d", orc, drc, sy));
+            dfree_all();
+        }
     }
 }
 
@@ -41151,6 +41373,58 @@ static void device_phase(const Plugin& pl) {
             { "attn_decode_h128_gqa16w_bf16kv", 128, 16, 16, "bf16", 2048, 2060 },
         };
         for (const auto& c : kNum) attn_numeric_case(pl, c.nm, c.hd, c.gqa, c.q, c.kv, c.win, c.ctx, c.bs, c.qex, c.causal);
+        /* 32-wave FlashAttention prefill (KTQuant PR #617, r4d_attn_flash_h128.hip):
+         * q_len >= 65, gqa 16/8, bf16 and i8 KV, partial blocks (ctx % 16 != 0), full & windowed causal. */
+        {
+            const bool flash_h128_all = sel("attn_flash_h128");
+            static const AttnNum kFlashH128[] = {
+                { "attn_flash_h128_gqa16_i8",     128, 16, 73, "i8",   0,   277 },
+                { "attn_flash_h128_gqa16_i8",     128, 16, 73, "i8",   128, 277 },
+                { "attn_flash_h128_gqa16_bf16kv", 128, 16, 73, "bf16", 0,   277 },
+                { "attn_flash_h128_gqa16_bf16kv", 128, 16, 73, "bf16", 128, 277 },
+                { "attn_flash_h128_gqa8_i8",      128, 8,  73, "i8",   0,   277 },
+                { "attn_flash_h128_gqa8_i8",      128, 8,  73, "i8",   128, 277 },
+                { "attn_flash_h128_gqa8_bf16kv",  128, 8,  73, "bf16", 0,   277 },
+                { "attn_flash_h128_gqa8_bf16kv",  128, 8,  73, "bf16", 128, 277 },
+            };
+            for (const auto& c : kFlashH128)
+                if (flash_h128_all || sel(c.nm))
+                    attn_numeric_case(pl, c.nm, c.hd, c.gqa, c.q, c.kv, c.win, c.ctx, c.bs, c.qex, c.causal, true);
+        }
+        /* Gemma 4 32-wave FlashAttention prefill (KTQuant PR #613, r4d_attn_flash_g4.hip):
+         * h256 windowed (gqa 4/8) + h512 full multi-split (ctx=1013 triggers ns>1 merge) and windowed,
+         * bf16 and i8 KV, partial blocks, plus mixed-batch !pf_flash window fallback. */
+        {
+            const bool flash_g4_all = sel("attn_flash_g4");
+            static const AttnNum kFlashG4[] = {
+                { "attn_flash_h256_gqa4_bf16kv",  256, 4,  73, "bf16", 128, 277 },
+                { "attn_flash_h256_gqa4_i8kv",    256, 4,  73, "i8",   128, 277 },
+                { "attn_flash_h256_gqa8_bf16kv",  256, 8,  73, "bf16", 128, 277 },
+                { "attn_flash_h256_gqa8_i8kv",    256, 8,  73, "i8",   128, 277 },
+                { "attn_flash_h512_gqa2_bf16kv",  512, 2,  73, "bf16", 0,   1013 },
+                { "attn_flash_h512_gqa2_bf16kv",  512, 2,  73, "bf16", 128, 277 },
+                { "attn_flash_h512_gqa2_i8kv",    512, 2,  73, "i8",   0,   1013 },
+                { "attn_flash_h512_gqa2_i8kv",    512, 2,  73, "i8",   128, 277 },
+                { "attn_flash_h512_gqa4_bf16kv",  512, 4,  73, "bf16", 0,   1013 },
+                { "attn_flash_h512_gqa4_i8kv",    512, 4,  73, "i8",   0,   1013 },
+                { "attn_flash_h512_gqa8_bf16kv",  512, 8,  73, "bf16", 0,   277 },
+                { "attn_flash_h512_gqa8_i8kv",    512, 8,  73, "i8",   0,   277 },
+                { "attn_flash_h512_gqa16_bf16kv", 512, 16, 73, "bf16", 0,   277 },
+                { "attn_flash_h512_gqa16_i8kv",   512, 16, 73, "i8",   0,   277 },
+            };
+            for (const auto& c : kFlashG4)
+                if (flash_g4_all || sel(c.nm))
+                    attn_numeric_case(pl, c.nm, c.hd, c.gqa, c.q, c.kv, c.win, c.ctx, c.bs, c.qex, c.causal, true);
+            static const struct { const char* nm; int64_t hd, gqa; const char* kv; int win; } kFlashG4Mix[] = {
+                { "attn_flash_h256_gqa4_i8kv",   256, 4, "i8",   128 },
+                { "attn_flash_h256_gqa8_bf16kv", 256, 8, "bf16", 128 },
+                { "attn_flash_h512_gqa4_bf16kv", 512, 4, "bf16", 0 },
+                { "attn_flash_h512_gqa8_i8kv",   512, 8, "i8",   0 },
+            };
+            for (const auto& c : kFlashG4Mix)
+                if (flash_g4_all || sel(c.nm))
+                    attn_flash_g4_mixed_fallback_case(pl, c.nm, c.hd, c.gqa, c.kv, c.win);
+        }
         /* ...and the windowed decode against the scalar kernel on the same operands, at every
          * segment count it may take. */
         for (const char* kvd : { "i8", "bf16" }) {
@@ -43112,7 +43386,7 @@ static void device_phase(const Plugin& pl) {
     if (sel("breeze_reference") || sel("vq_euclidean_f32") || sel("elu_f32") ||
         sel("gemm_f32_nt") || sel("layernorm_f32") || sel("gelu_f32") || sel("attn_dense_h64_f32"))
         au::breeze_reference_cases(pl);
-    if (sel("ds41_index_topk")) au::ds41_topk_cases(pl);
+    if (sel("ds41_index_topk") || sel("ds41_sparse")) au::ds41_topk_cases(pl);
     if (sel("frame_store")) au::frame_store_cases(pl);
     /* DeepSeek-V4.1's E4M3 KV cache entries against its bf16 cache, bit for bit */
     {

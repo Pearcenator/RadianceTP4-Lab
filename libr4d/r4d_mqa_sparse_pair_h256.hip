@@ -25,6 +25,7 @@
 #include <cstdint>
 #include <cstdlib>
 #include <cstring>
+#include <type_traits>
 
 #include "r4d_args.h"
 #include "r4d_common.h"
@@ -283,10 +284,10 @@ __device__ __forceinline__ void mqa_emit_had_i8g_head(
 /* Write normalized BF16 output directly from WMMA accumulators (coalesced 16-byte stores),
  * and when o_q/o_scale are bound, reuse the dead per-wave s_q LDS (zero __syncthreads()) to
  * emit Hadamard-128 rotated int8 codes and f32 scales bit-identical to had_quant_act_i8g. */
-template <int HSHIFT>
+template <int HSHIFT, class Q>
 __device__ __forceinline__ void mqa_store_out(
     const MqaArgs& a, v8f (&acc)[16], float l_i,
-    uint32_t (&sq)[16][4][32], int r0, int tok, int hi, bool valid_row, int lane, int c, int h)
+    Q& sq, int r0, int tok, int hi, bool valid_row, int lane, int c, int h)
 {
     sched_barrier();
     /* Keep all 16 PV WMMA accumulators materialized under full EXEC before divergent store masks. */
@@ -558,12 +559,16 @@ void nemo_mqa_sparse_bq4_h256_kernel(const MqaArgs a) {
     mqa_store_out<2>(a, acc, l_i, s_q[warp], r0, tok, hi, valid_row, lane, c, h);
 }
 
+#include "r4d_mqa_sparse_fp8w.h"
+
 /* ============================================================================
  * Kernel 3: BQ=1 Single-Row Per-Wave-LDS Sparse MQA Prefill (heads=16, TP1)
+ * E4M3 keys and values go into the FP8 WMMA directly (r4d_mqa_sparse_fp8w.h).
  * ============================================================================ */
+template <bool NEAR>
 __global__ __launch_bounds__(kWavesPerWg * 32)
 void nemo_mqa_sparse_bq1_h256_kernel(const MqaArgs a) {
-    __shared__ alignas(16) uint32_t s_q[kWavesPerWg][16][4][32];
+    __shared__ alignas(16) uint32_t s_q[kWavesPerWg][16][32][4];
     const int tid  = (int)threadIdx.x;
     const int lane = tid & 31;
     const int warp = __builtin_amdgcn_readfirstlane(tid >> 5);
@@ -574,24 +579,30 @@ void nemo_mqa_sparse_bq1_h256_kernel(const MqaArgs a) {
     if (r0 >= a.rows) return;
     const int len0 = min(max(__builtin_amdgcn_readfirstlane(a.len[(long)r0 * a.ln_s]), 0), a.max_sel);
 
-    mqa_stage_q_lds(s_q[warp], a.q + (long)r0 * a.q_r + (long)c * a.q_h, lane, h);
+    const uint16_t* const qp = a.q + (long)r0 * a.q_r + (long)c * a.q_h;
+    fp8frag qh[kQReg8], ql[kQReg8];
+    const float qscale = a.sscale * fp8_query(qp, lane, h, qh, ql, s_q[warp]);
 
-    v8f acc[16];
+    Fp8Row R;
 #pragma unroll
-    for (int dt = 0; dt < 16; ++dt) acc[dt] = (v8f){ 0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f };
-    float m_ref = -3.0e38f;
-    float l_i   = 0.0f;
+    for (int dt = 0; dt < 16; ++dt) R.acc[dt] = (v8f){ 0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f };
+    R.m_ref = -3.0e38f; R.l = 0.0f;
 
+    /* a step's slots are asked for one step ahead, at places inside the list */
     const int32_t* sl0 = a.slots + (long)r0 * a.sl_r;
+    const int at = c ^ (8 * h);
+    auto slot = [&](int i) __attribute__((always_inline)) {
+        if constexpr (NEAR) return *(__attribute__((address_space(1))) const int32_t*)(fp8_shared(sl0) + fp8_mul24((uint32_t)min(i, len0 - 1), (uint32_t)a.sl_c * 4u));
+        else return sl0[(long)min(i, len0 - 1) * a.sl_c];
+    };
+    int next = len0 > 0 ? slot(at) : -1;
     for (int k0 = 0; k0 < len0; k0 += 16) {
-        const int raw_sl = load_slot_clamped(sl0, a.sl_c, k0 + c, len0);
-        const bool ok_c  = (raw_sl >= 0 && raw_sl < a.max_slots);
-        const uint32_t my_mask = (uint32_t)(__ballot(lane < 16 && ok_c) & 0xFFFFu);
-        const int my_sl = ok_c ? raw_sl : 0;
-        mqa_step_16keys_fp8(a, my_sl, my_mask, s_q[warp], acc, m_ref, l_i, lane, c, h);
+        const int raw = k0 + at < len0 ? next : -1;
+        next = slot(k0 + 16 + at);
+        mqa_step_16keys_fp8w<NEAR>(a, raw, qh, ql, s_q[warp], qscale, R, lane, c, h);
     }
 
-    mqa_store_out<4>(a, acc, l_i, s_q[warp], r0, r0, c, true, lane, c, h);
+    mqa_store_out<4>(a, R.acc, 256.0f * R.l, s_q[warp], r0, r0, c, true, lane, c, h);
 }
 
 /* ============================================================================
@@ -1562,5 +1573,8 @@ extern "C" int r4d_rad_nemo_mqa_sparse_pair_h256(const RadArgs* a, RadStream s) 
         return R4D_EMIT(st, nemo_mqa_sparse_h16_bq2_h256_kernel, grid, dim3(128u), 0, m);
     }
     const dim3 grid((unsigned)((M + kWavesPerWg - 1) / kWavesPerWg), 1u, 1u);
-    return R4D_EMIT(st, nemo_mqa_sparse_bq1_h256_kernel, grid, dim3(kWavesPerWg * 32), 0, m);
+    /* offsets in 32 bits, products of numbers below 2^24 */
+    const bool near = (((long long)m.max_slots + 15) >> 4) * m.kv_p < (1LL << 32) && m.kv_p < (1L << 24) && (long long)m.max_sel * m.sl_c < (1LL << 30) && m.sl_c < (1L << 22) && m.max_sel < (1 << 24);
+    return near ? R4D_EMIT(st, (nemo_mqa_sparse_bq1_h256_kernel<true>), grid, dim3(kWavesPerWg * 32), 0, m)
+                : R4D_EMIT(st, (nemo_mqa_sparse_bq1_h256_kernel<false>), grid, dim3(kWavesPerWg * 32), 0, m);
 }
