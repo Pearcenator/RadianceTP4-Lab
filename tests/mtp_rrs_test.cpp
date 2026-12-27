@@ -2145,4 +2145,325 @@ TEST(draft_depth_tracks_rounds_past_eight) {
     CHECK(sum_round_15 > 0.0);
 }
 
+TEST(evict_load_min_zero_and_concave_cold_union_cost_model) {
+    /* 1. draft_depth_load_min: load_min == 0 yields 0 even while c.min == 1 (c=1 stays >= 1). */
+    DraftDepthCfg c = depth_cfg(3, 1, DRAFT_DEPTH_TOP, 0.85, /*min=*/1);
+    draft_depth_load_tiered_defaults(&c);
+    c.load = true;
+    c.load_from = 2;
+    c.load_min = 0;
+    c.late = true;
+    CHECK_EQ(draft_depth_load_min(c), 0);
+    CHECK_EQ(c.min, 1);
+    CHECK(c.load_conc_fit);
+    CHECK_NEAR(c.load_conc_tau, 16.0, 1e-12);
+    CHECK(c.load_conc_ms[8] > 2.0);
+
+    /* 2. Strict concavity of cold-union cost: marginal verify row cost drops as R increases. */
+    const double d4  = draft_depth_load_cost(c, 8, 5)  - draft_depth_load_cost(c, 8, 4);
+    const double d8  = draft_depth_load_cost(c, 8, 9)  - draft_depth_load_cost(c, 8, 8);
+    const double d12 = draft_depth_load_cost(c, 8, 13) - draft_depth_load_cost(c, 8, 12);
+    const double d24 = draft_depth_load_cost(c, 8, 25) - draft_depth_load_cost(c, 8, 24);
+    CHECK(d4 > d8 && d8 > d12 && d12 > d24 && d24 > c.load_row_ms[8]);
+    /* At R=8 on tiered Flash priors, marginal cost is ~1.8-2.0 ms/row (not Qwen3.8's 0.43 ms/row). */
+    CHECK(d8 > 1.7 && d8 < 2.2);
+
+    /* 3. Selective speculation d in {0, 1, 2, 3}: at c=8, uncertain rows evict to d=0 while
+     * confident rows keep d=2..3, and lawless rows stay >= 1. */
+    DraftDepthRow rows[8];
+    /* 4 confident sequences, 3 uncertain sequences, 1 lawless (greedy) sequence */
+    const double s1[8] = { 0.99, 0.98, 0.97, 0.96, 0.30, 0.35, 0.40, 0.99 };
+    const double s2[8] = { 0.99, 0.98, 0.95, 0.60, 0.30, 0.35, 0.40, 0.99 };
+    for (int i = 0; i < 8; ++i) {
+        draft_depth_begin(c, &rows[i], /*lawless=*/i == 7);
+        if (i == 7) { rows[i].depth = 3; continue; }
+        draft_depth_observe(&rows[i], 1, s1[i]);
+        draft_depth_observe(&rows[i], 2, s2[i]);
+    }
+    draft_depth_select(c, rows, 8, /*rounds=*/3);
+    CHECK_EQ(rows[0].depth, 3);
+    CHECK_EQ(rows[1].depth, 3);
+    CHECK(rows[2].depth >= 2);
+    CHECK_EQ(rows[4].depth, 0);
+    CHECK_EQ(rows[5].depth, 0);
+    CHECK_EQ(rows[6].depth, 0);
+    CHECK_EQ(rows[7].depth, 3);   /* lawless row preserved */
+
+    /* 4. Single-stream (c=1, below load_from=2) still uses draft_depth_go with min=1 (never d=0):
+     * lag=1 runs round 2 before reading round 1 (depth 2); lag=0 stops at depth 1, never 0. */
+    const double low_s[2] = { 0.15, 0.15 };
+    CHECK_EQ(draft_depth_of(c, low_s, 2), 2);
+    DraftDepthCfg c_lag0 = c;
+    c_lag0.lag = 0;
+    CHECK_EQ(draft_depth_of(c_lag0, low_s, 2), 1);
+
+    /* 5. All-uncertain batch at rounds==1: every sampled row evicts to d=0. */
+    DraftDepthRow all_low[4];
+    for (int i = 0; i < 4; ++i) {
+        draft_depth_begin(c, &all_low[i], false);
+        draft_depth_observe(&all_low[i], 1, 0.25);
+    }
+    draft_depth_select(c, all_low, 4, /*rounds=*/1);
+    for (int i = 0; i < 4; ++i) CHECK_EQ(all_low[i].depth, 0);
+}
+
+TEST(concave_online_calibration_adapts_rapidly_for_expert_tiered_and_falls_back_on_linear) {
+    /* 1. Expert-tiered Flash 422B synthetic steps: true model has row_ms=0.50, conc_ms=2.40 (tau=16),
+     * round_ms=0.80, starting from Qwen3.8 all-VRAM priors (row_ms=0.432, conc_ms=0.0) with
+     * load_conc_fit enabled. Must adapt rapidly within 64 steps AND not drop fast d=0 steps. */
+    DraftDepthCfg c = depth_cfg(3, 1, DRAFT_DEPTH_TOP, 0.85);
+    draft_depth_load_defaults(&c);
+    c.load = true;
+    c.load_min = 0;
+    c.load_conc_fit = true;
+    c.load_conc_tau = 16.0;
+    for (auto& jm : c.load_jump_ms) for (double& v : jm) v = 0.0;
+    DraftDepthOnline o;
+    draft_depth_online_begin(c, &o);
+
+    uint64_t rng = 0x517cc1b727220a95ull;
+    auto rnd = [&]() {
+        rng ^= rng << 13; rng ^= rng >> 7; rng ^= rng << 17;
+        return (double)(rng >> 11) / 9007199254740992.0;
+    };
+    auto truth_cost = [&](int R) {
+        return 0.50 * (double)R + 2.40 * draft_depth_conc_phi(R, 16.0);
+    };
+    for (int i = 0; i < 64; ++i) {
+        const int R = 8 + (int)(rnd() * 25.0);  /* 8..32 (d=0..3 at c=8) */
+        const int D = R <= 10 ? 1 : (R <= 20 ? 2 : 3);
+        const double ms = 12.0 + truth_cost(R) + 0.80 * D + (rnd() - 0.5) * 0.4;
+        const int tk = 8 + (int)((R - 8) * 0.6);
+        draft_depth_online_step(c, &o, 8, R, D, ms, tk);
+    }
+    /* Fast d=0 step (~26 ms when avg is ~45 ms, ratio ~0.58) and even 0.25x avg must NOT be dropped. */
+    const int64_t out_before = o.outliers;
+    draft_depth_online_step(c, &o, 8, 8, 1, 12.0 + truth_cost(8) + 0.80, 8);
+    CHECK_EQ(o.outliers, out_before);
+    draft_depth_online_refresh(&c, &o);
+
+    /* Within 64 steps, marginal cost at R=8..9 and R=24..25 must move well away from Qwen3.8 0.432 ms/row. */
+    const double est_m8  = draft_depth_load_cost(c, 8, 9)  - draft_depth_load_cost(c, 8, 8);
+    const double tru_m8  = truth_cost(9) - truth_cost(8);
+    const double est_m24 = draft_depth_load_cost(c, 8, 25) - draft_depth_load_cost(c, 8, 24);
+    const double tru_m24 = truth_cost(25) - truth_cost(24);
+    std::printf("  concave 64-step fit: row=%.3f conc=%.3f | m8=%.3f (tru %.3f) m24=%.3f (tru %.3f)\n",
+                c.load_row_ms[8], c.load_conc_ms[8], est_m8, tru_m8, est_m24, tru_m24);
+    CHECK(std::fabs(est_m8 - tru_m8) < 0.35);
+    CHECK(std::fabs(est_m24 - tru_m24) < 0.35);
+    CHECK(est_m8 > est_m24);   /* fitted curve is genuinely concave */
+
+    /* After more steps, both row_ms and conc_ms converge tightly. */
+    for (int i = 0; i < 1500; ++i) {
+        const int R = 8 + (int)(rnd() * 25.0);
+        const int D = R <= 10 ? 1 : (R <= 20 ? 2 : 3);
+        const double ms = 12.0 + truth_cost(R) + 0.80 * D + (rnd() - 0.5) * 0.4;
+        draft_depth_online_step(c, &o, 8, R, D, ms, 8 + (int)((R - 8) * 0.6));
+    }
+    draft_depth_online_refresh(&c, &o);
+    CHECK(std::fabs(c.load_row_ms[8] - 0.50) < 0.15);
+    CHECK(std::fabs(c.load_conc_ms[8] - 2.40) < 0.35);
+
+    /* 2. Linear-only data with load_conc_fit=true: concave term stays near 0 without biasing row_ms. */
+    DraftDepthCfg lin = depth_cfg(3, 1, DRAFT_DEPTH_TOP, 0.85);
+    draft_depth_load_tiered_defaults(&lin);
+    lin.load = true;
+    for (auto& jm : lin.load_jump_ms) for (double& v : jm) v = 0.0;
+    DraftDepthOnline olin;
+    draft_depth_online_begin(lin, &olin);
+    for (int i = 0; i < 2000; ++i) {
+        const int R = 8 + (int)(rnd() * 25.0);
+        const int D = 1 + (i % 3);
+        const double ms = 10.0 + 0.60 * R + 0.70 * D + (rnd() - 0.5) * 0.2;
+        draft_depth_online_step(lin, &olin, 8, R, D, ms, 12);
+    }
+    draft_depth_online_refresh(&lin, &olin);
+    CHECK(lin.load_conc_ms[8] >= 0.0 && lin.load_conc_ms[8] < 0.25);
+    CHECK(std::fabs(lin.load_row_ms[8] - 0.60) < 0.10);
+
+    /* 3. Round-1 online calibration (cal_p[2][1]) and depth=0 late-cut feedback into table 0. */
+    DraftDepthCfg cal_c = depth_cfg(3, 1, DRAFT_DEPTH_TOP, 0.85);
+    draft_depth_load_defaults(&cal_c);
+    cal_c.load = true; cal_c.late = true; cal_c.load_min = 0;
+    DraftDepthOnline ocal;
+    draft_depth_online_begin(cal_c, &ocal);
+    const float s_hi[3] = { 0.99f, 0.99f, 0.99f };
+    const float s_lo[3] = { 0.30f, 0.30f, 0.30f };
+    for (int i = 0; i < 400; ++i) {
+        draft_depth_online_chain(cal_c, &ocal, /*depth=*/1, /*rule=*/1, /*acc=*/(i % 4 == 0 ? 0 : 1), s_hi, 1);
+        draft_depth_online_chain(cal_c, &ocal, /*depth=*/0, /*rule=*/3, /*acc=*/0, s_lo, 2);
+    }
+    /* Table 0 counted the 400 late-cut rounds 2 and 3; tables 1 and 2 did not count unverified depth=0. */
+    double t0_j2 = 0.0, t0_j3 = 0.0, t2_j1_hi = 0.0;
+    for (int k = 0; k < DraftDepthOnline::kK; ++k) {
+        t0_j2 += ocal.cn[0][2][k];
+        t0_j3 += ocal.cn[0][3][k];
+        t2_j1_hi += ocal.cn[2][1][k];
+    }
+    CHECK_NEAR(t0_j2, 400.0, 1e-6);
+    CHECK_NEAR(t0_j3, 400.0, 1e-6);
+    CHECK_NEAR(t2_j1_hi, 400.0, 1e-6);
+    draft_depth_online_refresh(&cal_c, &ocal);
+    CHECK(cal_c.cal_p[2][1][6] > 0.72 && cal_c.cal_p[2][1][6] < 0.82);  /* moved from 0.955 toward 0.75 */
+}
+
+TEST(serial_nosync_load_targets_throttle_uncertain_and_probe_up_confident) {
+    DraftDepthCfg c = depth_cfg(3, 1, DRAFT_DEPTH_TOP, 0.85);
+    draft_depth_load_tiered_defaults(&c);
+    c.load = true;
+    c.load_from = 2;
+    c.load_min = 0;
+    c.late = true;
+
+    /* Previous step ran only ran=1 round: very confident row 0 (top1=1.0, cal[1][2]=0.89 > 0.727)
+     * selects 1 and probes up to 2, while uncertain rows 1..3 evict to 0. */
+    DraftDepthRow r[4];
+    const double s1[4] = { 1.00, 0.25, 0.30, 0.20 };
+    for (int i = 0; i < 4; ++i) {
+        draft_depth_begin(c, &r[i], false);
+        draft_depth_observe(&r[i], 1, s1[i]);
+    }
+    int targets[4] = { -1, -1, -1, -1 };
+    draft_depth_nosync_targets(c, r, 4, /*ran=*/1, /*max_rounds=*/3, /*other_rows=*/0, /*ev_stop=*/0.0, targets);
+    CHECK_EQ(targets[0], 2);   /* probed up from ran=1 to 2 */
+    CHECK_EQ(targets[1], 0);
+    CHECK_EQ(targets[2], 0);
+    CHECK_EQ(targets[3], 0);
+
+    /* With hard ev_stop=0.90, even a moderately confident row (0.85) is dropped to 0. */
+    DraftDepthRow r2[2];
+    draft_depth_begin(c, &r2[0], false); draft_depth_observe(&r2[0], 1, 0.85);
+    draft_depth_begin(c, &r2[1], false); draft_depth_observe(&r2[1], 1, 0.99);
+    int t2[2] = { -1, -1 };
+    draft_depth_nosync_targets(c, r2, 2, /*ran=*/1, /*max_rounds=*/3, 0, /*ev_stop=*/0.90, t2);
+    CHECK_EQ(t2[0], 0);
+    CHECK(t2[1] >= 1);
+}
+
+TEST(evict_load_min_zero_with_concave_cost_keeps_the_exact_target_law) {
+    /* 0.0000-KLD statistical exactness proof for EVICT selective speculation (d in {0, 1, 2, 3})
+     * with load_min=0, concave cold-union cost, and online calibration under both traversal and
+     * row-wise verification. */
+    const int trials = 160000;
+    const int n_seq = 3;
+    g_sharp = 2.0;
+    DraftDepthCfg cfg0 = depth_cfg(3, 1, DRAFT_DEPTH_TOP, 0.40);
+    draft_depth_load_defaults(&cfg0);
+    cfg0.load = true;
+    cfg0.load_from = 2;
+    cfg0.load_min = 0;
+    cfg0.late = true;
+    cfg0.late_lag = 1;
+    cfg0.load_conc_tau = 6.0;
+    cfg0.load_conc_fit = true;
+    for (int n = 0; n <= DraftDepthCfg::kLoadSeqs; ++n) {
+        cfg0.load_lam[n] = 1.0;
+        cfg0.load_row_ms[n] = 0.06;
+        cfg0.load_round_ms[n] = 0.04;
+        cfg0.load_conc_ms[n] = 0.96;
+        for (int k = 0; k < DraftDepthCfg::kJumps; ++k) cfg0.load_jump_ms[n][k] = 0.0;
+    }
+    for (int trav = 1; trav >= 0; --trav) {
+        DraftDepthCfg cfg = cfg0;
+        DraftDepthOnline on;
+        draft_depth_online_begin(cfg, &on);
+        std::vector<std::vector<double>> cnt3((size_t)n_seq, std::vector<double>((size_t)V * V * V, 0)),
+                                         cnt1((size_t)n_seq, std::vector<double>((size_t)V, 0));
+        double share[4] = {}, rows_tot = 0;
+        long fed = 0;
+        for (int s = 0; s < trials; ++s) {
+            uint64_t seed[3], h[3];
+            int out[3][16], len[3];
+            for (int q = 0; q < n_seq; ++q) {
+                seed[q] = 0x7d3a5ull + (uint64_t)s * 104729ull + (uint64_t)q * 0x9e3779b97f4a7c15ull;
+                h[q] = 1; len[q] = 0;
+            }
+            for (;;) {
+                int act[3], n = 0;
+                for (int q = 0; q < n_seq; ++q) if (len[q] < 3) act[n++] = q;
+                if (n == 0) break;
+                std::vector<Tree> t((size_t)n);
+                DraftDepthRow row[3];
+                for (int i = 0; i < n; ++i) {
+                    draft_chain(&t[(size_t)i], seed[act[i]], (uint64_t)len[act[i]], cfg.max, 0, 0.6, h[act[i]]);
+                    draft_depth_begin(cfg, &row[i], false);
+                }
+                int ran = 1;
+                for (int j = 2; j <= cfg.max; ++j) {
+                    const int need = draft_depth_need(cfg, j);
+                    for (int i = 0; i < n; ++i)
+                        while (row[i].seen < need)
+                            draft_depth_observe(&row[i], row[i].seen + 1,
+                                                draft_depth_stat(t[(size_t)i].st[row[i].seen], row[i].seen + 1, DRAFT_DEPTH_TOP));
+                    bool any = false;
+                    if (n >= cfg.load_from) any = draft_depth_go_load(cfg, row, n, j, 0);
+                    else for (int i = 0; i < n; ++i) any = draft_depth_go(cfg, &row[i], j) || any;
+                    if (!any) break;
+                    ran = j;
+                }
+                if (n >= cfg.load_from) {
+                    const int upto = std::max(1, ran - cfg.late_lag);
+                    for (int i = 0; i < n; ++i)
+                        while (row[i].seen < upto)
+                            draft_depth_observe(&row[i], row[i].seen + 1,
+                                                draft_depth_stat(t[(size_t)i].st[row[i].seen], row[i].seen + 1, DRAFT_DEPTH_TOP));
+                    draft_depth_select(cfg, row, n, ran, 0);
+                }
+                for (int i = 0; i < n; ++i) {
+                    const int q = act[i];
+                    const int D = n >= cfg.load_from ? std::max(0, row[i].depth) : std::max(1, row[i].depth);
+                    Tree& tr = t[(size_t)i];
+                    float sv[8];
+                    int ns = 0;
+                    for (; ns < ran && ns < 8; ++ns) {
+                        const double x = draft_depth_stat(tr.st[ns], ns + 1, DRAFT_DEPTH_TOP);
+                        if (x < 0) break;
+                        sv[ns] = (float)x;
+                    }
+                    for (int j = D; j < 64; ++j) tr.st[j] = RadMtpCoupleState{};
+                    tr.n = D;
+                    ++share[D < 4 ? D : 3]; ++rows_tot;
+                    int step_out[64], accepted = 0;
+                    const int m = trav ? walk_trav(tr, seed[q], (uint64_t)len[q], 0.6, 0, step_out, &accepted, RadMtpTravOpt{})
+                                       : walk(tr, seed[q], (uint64_t)len[q], 0.6, 0, step_out, &accepted);
+                    for (int k = 0; k < m && len[q] < 16; ++k) {
+                        out[q][len[q]++] = step_out[k];
+                        h[q] = child_hash(h[q], step_out[k]);
+                    }
+                    draft_depth_online_chain(cfg, &on, D, n >= cfg.load_from ? row[i].rule : 0, accepted, sv, ns);
+                }
+                if ((++fed & 31) == 0) draft_depth_online_refresh(&cfg, &on);
+            }
+            for (int q = 0; q < n_seq; ++q) {
+                ++cnt1[(size_t)q][(size_t)out[q][0]];
+                ++cnt3[(size_t)q][(size_t)((out[q][0] * V + out[q][1]) * V + out[q][2])];
+            }
+        }
+        std::vector<double> e1((size_t)V, 0), e3((size_t)V * V * V, 0);
+        const Law l0 = law_at(1, 0.6);
+        for (int a = 0; a < V; ++a) {
+            e1[(size_t)a] = l0.p[a];
+            const uint64_t ha = child_hash(1, a);
+            const Law l1 = law_at(ha, 0.6);
+            for (int b = 0; b < V; ++b) {
+                const Law l2 = law_at(child_hash(ha, b), 0.6);
+                for (int c = 0; c < V; ++c) e3[(size_t)((a * V + b) * V + c)] = l0.p[a] * l1.p[b] * l2.p[c];
+            }
+        }
+        double worst_z3 = 0.0, worst_z1 = 0.0;
+        for (int q = 0; q < n_seq; ++q) {
+            worst_z3 = std::max(worst_z3, zscore(cnt3[(size_t)q], e3, trials));
+            worst_z1 = std::max(worst_z1, zscore(cnt1[(size_t)q], e1, trials));
+        }
+        for (double& x : share) x /= rows_tot;
+        std::printf("  evict load_min=0 + concave (%s): worst z3=%.2f z1=%.2f shares d0=%.2f d1=%.2f d2=%.2f d3=%.2f\n",
+                    trav ? "trav   " : "rowwise", worst_z3, worst_z1, share[0], share[1], share[2], share[3]);
+        CHECK(worst_z3 < 4.5);
+        CHECK(worst_z1 < 4.5);
+        CHECK(share[0] > 0.05);   /* EVICT d=0 genuinely fires on uncertain rows */
+        CHECK(share[3] > 0.05);   /* confident rows still reach full d=3 */
+    }
+    g_sharp = 1.0;
+}
+
 RAD_TEST_MAIN()

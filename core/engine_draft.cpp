@@ -214,30 +214,62 @@ int Engine::step_state_init() {
         /* --draft-depth-load: the rule's tables (built in, or the configured lists) and the online
          * calibration that keeps them. */
         if (cfg_.draft_depth_load) {
-            draft_depth_load_defaults(&depth_cfg_);
+            bool use_tiered = cfg_.draft_depth_load_tiered;
+            if (const char* e = std::getenv("RADIANCE_ML5_LOAD_CONC"); e && *e) {
+                if (!std::strcmp(e, "1") || !std::strcmp(e, "on") || !std::strcmp(e, "tiered"))
+                    use_tiered = true;
+                else if (!std::strcmp(e, "0") || !std::strcmp(e, "off"))
+                    use_tiered = false;
+            }
+            if (use_tiered) draft_depth_load_tiered_defaults(&depth_cfg_);
+            else            draft_depth_load_defaults(&depth_cfg_);
             depth_cfg_.load      = true;
             depth_load_on_       = true;
             depth_cfg_.load_from = std::max(1, cfg_.draft_depth_load_from);
-            depth_cfg_.load_min  = std::min(std::max(cfg_.draft_depth_load_min, 1), depth_cfg_.max);
+            int load_min = cfg_.draft_depth_load_min;
+            if (const char* e = std::getenv("RADIANCE_ML5_LOAD_MIN"); e && *e) {
+                char* end = nullptr;
+                const long v = std::strtol(e, &end, 10);
+                if (end != e && *end == '\0' && v >= 0 && v <= 16) load_min = (int)v;
+            }
+            depth_cfg_.load_min  = std::min(std::max(load_min, 0), depth_cfg_.max);
             depth_cfg_.late      = cfg_.draft_depth_load_late;
             depth_cfg_.late_lag  = 1;
+            depth_cfg_.load_conc_tau = cfg_.draft_depth_load_conc_tau;
             const int kN = DraftDepthCfg::kLoadSeqs, kJ = DraftDepthCfg::kJumps;
             /* a list by drafting rows 1 .. 8; a short one repeats its last number */
             auto by_rows = [&](const std::string& l, double* dst) {
                 double v[DraftDepthCfg::kLoadSeqs];
                 const int k = l.empty() ? 0 : draft_depth_parse_list(l.c_str(), v, kN, 0.0, 1000.0);
                 for (int i = 0; i < kN && k > 0; ++i) dst[1 + i] = v[std::min(i, k - 1)];
-                dst[0] = dst[1];
+                if (k > 0) dst[0] = dst[1];
+                return k;
             };
             by_rows(cfg_.draft_depth_load_tok_ms, depth_cfg_.load_lam);
             by_rows(cfg_.draft_depth_load_row_ms, depth_cfg_.load_row_ms);
             by_rows(cfg_.draft_depth_load_round_ms, depth_cfg_.load_round_ms);
+            if (by_rows(cfg_.draft_depth_load_conc_ms, depth_cfg_.load_conc_ms) > 0) {
+                bool any_pos = false;
+                for (int i = 1; i <= kN; ++i) any_pos = any_pos || depth_cfg_.load_conc_ms[i] > 0.0;
+                depth_cfg_.load_conc_fit = any_pos;
+            }
+            if (const char* e = std::getenv("RADIANCE_ML5_LOAD_CONC_MS"); e && *e) {
+                char* end = nullptr;
+                const double v = std::strtod(e, &end);
+                if (end != e && *end == '\0' && std::isfinite(v) && v >= 0.0 && v <= 1000.0) {
+                    for (int i = 0; i <= kN; ++i) depth_cfg_.load_conc_ms[i] = v;
+                    depth_cfg_.load_conc_fit = v > 0.0;
+                }
+            }
             if (!cfg_.draft_depth_load_jump_ms.empty()) {
                 double v[DraftDepthCfg::kJumps] = {};
                 const int k = draft_depth_parse_list(cfg_.draft_depth_load_jump_ms.c_str(), v, kJ, 0.0, 1000.0);
                 for (int nn = 0; nn <= kN && k > 0; ++nn)
                     for (int j = 0; j < kJ; ++j) depth_cfg_.load_jump_ms[nn][j] = j < k ? v[j] : 0.0;
             }
+            if (depth_cfg_.load_min == 0 && !depth_cfg_.late)
+                RAD_WARN("--draft-depth-load-min 0 needs --draft-depth-load-late on to evict "
+                         "low-confidence round-1 drafts to d=0");
             depth_online_on_ = cfg_.draft_depth_load_online;
             draft_depth_online_begin(depth_cfg_, &depth_online_);
             depth_pend_.assign((size_t)n_slot, DepthPend{});
@@ -265,11 +297,14 @@ int Engine::step_state_init() {
             RAD_INFO("draft depth load-aware: a step drafting for %d sequence(s) or more runs a round "
                      "for the rows whose expected accepted drafts pay their verify rows, the tile "
                      "they open and the round (%d round(s) always run; late choice of the verify's "
-                     "rows %s); tables %s (at 8 sequences: %.3f tok/ms, a row %.3f ms, a round "
-                     "%.3f ms, past %d/%d/%d/%d rows +%.2f/%.2f/%.2f/%.2f ms)",
+                     "rows %s; concave cold-union %s); tables %s (at 8 sequences: %.3f tok/ms, a row "
+                     "%.3f ms, conc %.3f ms @ tau %.0f, a round %.3f ms, past %d/%d/%d/%d rows "
+                     "+%.2f/%.2f/%.2f/%.2f ms)",
                      depth_cfg_.load_from, depth_cfg_.load_min, depth_cfg_.late ? "on" : "off",
+                     depth_cfg_.load_conc_fit ? "on" : "off",
                      depth_online_on_ ? "calibrated online from these" : "static",
-                     depth_cfg_.load_lam[8], depth_cfg_.load_row_ms[8], depth_cfg_.load_round_ms[8],
+                     depth_cfg_.load_lam[8], depth_cfg_.load_row_ms[8], depth_cfg_.load_conc_ms[8],
+                     depth_cfg_.load_conc_tau, depth_cfg_.load_round_ms[8],
                      depth_cfg_.load_jump_at[0], depth_cfg_.load_jump_at[1], depth_cfg_.load_jump_at[2],
                      depth_cfg_.load_jump_at[3], depth_cfg_.load_jump_ms[8][0],
                      depth_cfg_.load_jump_ms[8][1], depth_cfg_.load_jump_ms[8][2],
@@ -713,7 +748,7 @@ int Engine::depth_observe_upto(int round, int n, const StepOut& so) {
              * no decode cycle (an idle engine, or the next request's prefill, in between). */
             if (r == 1) {
                 const double us = std::chrono::duration<double, std::micro>(t2 - depth_e1_).count();
-                if (q == 1 && depth_last_ >= 1 && depth_last_ <= (int)RAD_MTP_COUPLE_MAX_ROUNDS &&
+                if (q == 1 && depth_last_ >= 0 && depth_last_ <= (int)RAD_MTP_COUPLE_MAX_ROUNDS &&
                     us > 0 && us < 30000.0) {
                     depth_stats_.cyc_us[depth_last_] += us;
                     ++depth_stats_.cyc_n[depth_last_];
@@ -744,9 +779,10 @@ void Engine::depth_log_stats(const char* when) {
     const DepthStats& ds = depth_stats_;
     if (!depth_cfg_.on || ds.rows == 0 || (depth_logged_ == ds.rows && !std::strcmp(when, "final"))) return;
     depth_logged_ = ds.rows;
+    const int d_lo = (ds.hist[0] > 0 || depth_cfg_.load_min == 0) ? 0 : 1;
     std::string h;
-    for (int d2 = 1; d2 <= depth_cfg_.max; ++d2)
-        h += fmt("%s%d:%.3f", d2 > 1 ? " " : "", d2, (double)ds.hist[d2] / (double)ds.rows);
+    for (int d2 = d_lo; d2 <= depth_cfg_.max; ++d2)
+        h += fmt("%s%d:%.3f", d2 > d_lo ? " " : "", d2, (double)ds.hist[d2] / (double)ds.rows);
     RAD_INFO("draft depth adaptive (%s): %llu drafting step(s), drafts/row %.3f, rounds/step %.3f, "
              "depth shares [%s], lawless rows %llu; host waits %llu (%.1f us each, %llu ended "
              "blocked), statistics already there %llu",
@@ -756,8 +792,8 @@ void Engine::depth_log_stats(const char* when) {
              ds.waits + ds.late ? ds.wait_us / (double)(ds.waits + ds.late) : 0.0,
              (unsigned long long)ds.blocked, (unsigned long long)ds.late);
     std::string by;
-    for (int d2 = 1; d2 <= depth_cfg_.max; ++d2)
-        by += fmt("%s%d: %.0f us (%llu), %.3f accepted (%llu)", d2 > 1 ? "; " : "", d2,
+    for (int d2 = d_lo; d2 <= depth_cfg_.max; ++d2)
+        by += fmt("%s%d: %.0f us (%llu), %.3f accepted (%llu)", d2 > d_lo ? "; " : "", d2,
                  ds.cyc_n[d2] ? ds.cyc_us[d2] / (double)ds.cyc_n[d2] : 0.0,
                  (unsigned long long)ds.cyc_n[d2],
                  ds.acc_n[d2] ? (double)ds.acc[d2] / (double)ds.acc_n[d2] : 0.0,
@@ -792,17 +828,23 @@ void Engine::depth_step_note(const RadBatch* b, const StepOut& so) {
     depth_note_step_ = pure ? b->step : -2;
     depth_note_rows_ = n;
     if (depth_log_) depth_log_step(b, so);
-    if (depth_online_on_ && (++depth_note_n_ & 63u) == 0) {
+    const uint64_t note_n = ++depth_note_n_;
+    const bool do_refresh = note_n <= 256 ? (note_n & 15u) == 0 : (note_n & 63u) == 0;
+    if (depth_online_on_ && do_refresh) {
         draft_depth_online_refresh(&depth_cfg_, &depth_online_);
-        if ((depth_note_n_ & 32767u) == 0) depth_load_log("running");
+        if ((note_n & 32767u) == 0) depth_load_log("running");
         if (depth_log_) {
             /* K: the tables after a refresh, at the step's drafting rows */
             const int nn = draft_depth_seqs(std::max(n, 1));
             std::string k = fmt("K %d %d %.4f %.4f %.4f", b->step, nn, depth_cfg_.load_lam[nn],
                                 depth_cfg_.load_row_ms[nn], depth_cfg_.load_round_ms[nn]);
             for (int j = 0; j < DraftDepthCfg::kJumps; ++j) k += fmt(" %.3f", depth_cfg_.load_jump_ms[nn][j]);
+            if (depth_cfg_.load_conc_fit || depth_cfg_.load_conc_ms[nn] > 0.0)
+                k += fmt(" conc=%.4f", depth_cfg_.load_conc_ms[nn]);
+            const int j_lo = depth_cfg_.load_min == 0 ? 1 : 2;
             for (int t = 0; t < 3; ++t)
-                for (int j = 2; j <= depth_cfg_.max && j <= DraftDepthCfg::kCalRounds; ++j) {
+                for (int j = j_lo; j <= depth_cfg_.max && j <= DraftDepthCfg::kCalRounds; ++j) {
+                    if (j == 1 && t == 0) continue;
                     k += fmt(" | %d,%d", t, j);
                     for (int x = 0; x < draft_depth_knots(depth_cfg_); ++x)
                         k += fmt(" %.3f", depth_cfg_.cal_p[t][j][x]);
@@ -817,16 +859,27 @@ void Engine::depth_load_log(const char* when) const {
     const DraftDepthOnline& o = depth_online_;
     std::string t;
     for (int n = 1; n <= DraftDepthCfg::kLoadSeqs; ++n) {
-        if (o.reg[n].n < 64 && o.lam[n].n < 32) continue;
-        t += fmt("%s%d seq: %.3f tok/ms, row %.3f ms, round %.3f ms, tiles +%.2f/%.2f/%.2f/%.2f ms "
-                 "(%lld steps)", t.empty() ? "" : "; ", n, depth_cfg_.load_lam[n],
-                 depth_cfg_.load_row_ms[n], depth_cfg_.load_round_ms[n], depth_cfg_.load_jump_ms[n][0],
-                 depth_cfg_.load_jump_ms[n][1], depth_cfg_.load_jump_ms[n][2],
-                 depth_cfg_.load_jump_ms[n][3], (long long)o.reg[n].n);
+        if (o.reg[n].n < o.reg_min_steps && o.lam[n].n < 32) continue;
+        if (depth_cfg_.load_conc_fit || depth_cfg_.load_conc_ms[n] > 0.0) {
+            t += fmt("%s%d seq: %.3f tok/ms, row %.3f ms, conc %.3f ms (tau %.0f), round %.3f ms, "
+                     "tiles +%.2f/%.2f/%.2f/%.2f ms (%lld steps)", t.empty() ? "" : "; ", n,
+                     depth_cfg_.load_lam[n], depth_cfg_.load_row_ms[n], depth_cfg_.load_conc_ms[n],
+                     depth_cfg_.load_conc_tau, depth_cfg_.load_round_ms[n],
+                     depth_cfg_.load_jump_ms[n][0], depth_cfg_.load_jump_ms[n][1],
+                     depth_cfg_.load_jump_ms[n][2], depth_cfg_.load_jump_ms[n][3],
+                     (long long)o.reg[n].n);
+        } else {
+            t += fmt("%s%d seq: %.3f tok/ms, row %.3f ms, round %.3f ms, tiles +%.2f/%.2f/%.2f/%.2f ms "
+                     "(%lld steps)", t.empty() ? "" : "; ", n, depth_cfg_.load_lam[n],
+                     depth_cfg_.load_row_ms[n], depth_cfg_.load_round_ms[n], depth_cfg_.load_jump_ms[n][0],
+                     depth_cfg_.load_jump_ms[n][1], depth_cfg_.load_jump_ms[n][2],
+                     depth_cfg_.load_jump_ms[n][3], (long long)o.reg[n].n);
+        }
     }
     std::string c;
-    for (int j = 2; j <= depth_cfg_.max && j <= DraftDepthCfg::kCalRounds; ++j) {
-        c += fmt("%sdraft %d:", j > 2 ? "; " : "", j);
+    const int j_lo = depth_cfg_.load_min == 0 ? 1 : 2;
+    for (int j = j_lo; j <= depth_cfg_.max && j <= DraftDepthCfg::kCalRounds; ++j) {
+        c += fmt("%sdraft %d:", j > j_lo ? "; " : "", j);
         for (int x = 0; x < draft_depth_knots(depth_cfg_); ++x) c += fmt(" %.2f", depth_cfg_.cal_p[2][j][x]);
     }
     RAD_INFO("draft depth load-aware (%s): %s calibration, %lld chain(s) and %lld step(s) counted "
@@ -946,6 +999,17 @@ int Engine::issue_serial_drafter(int step, StepOut& so) {
     if (adepth) {
         depth_seen_ = 0;
         for (bool& b : depth_issued_) b = false;
+        /* --draft-depth-load: the next verify's rows beside the drafting sequences' (the plan's
+         * other token rows), and whether this step has the sequences for the load-aware rule.
+         * Works both in sync mode and alongside RADIANCE_ML5_SERIAL_NOSYNC=1. */
+        depth_other_rows_ = 0;
+        for (const StepEntry& pe : sched_.plan().e) depth_other_rows_ += pe.produces_token;
+        depth_other_rows_ = std::max(0, depth_other_rows_ - n);
+        depth_load_step_ = depth_cfg_.load && n >= depth_cfg_.load_from;
+        const uint64_t ema_bucket = depth_load_step_ ? (uint64_t)draft_depth_seqs(n) : 0ULL;
+        const int snosync_mn = depth_load_step_
+            ? (ev_stop > 0.0 ? 0 : draft_depth_load_min(depth_cfg_))
+            : (ev_stop > 0.0 ? 0 : depth_cfg_.min);
         snosync_max_rd = 0;
         for (int i = 0; i < n; ++i) {
             const uint32_t dm = couple_draw_stage_[couple_stage_slot_][(size_t)i].mode & 0xFFu;
@@ -953,26 +1017,21 @@ int Engine::issue_serial_drafter(int step, StepOut& so) {
             draft_depth_begin(depth_cfg_, &depth_row_[(size_t)i], lawless);
             depth_of_[(size_t)i] = 0;
             if (snosync) {
-                int target = rounds;
+                int target = depth_load_step_ ? std::min(rounds, std::max(snosync_mn, 2)) : rounds;
                 if (lawless) {
                     target = std::min(rounds, depth_cfg_.lawless > 0 ? depth_cfg_.lawless : 1);
                 } else {
-                    const int mn = ev_stop > 0.0 ? 0 : depth_cfg_.min;
-                    auto it = depth_ema_.find(serial_row_[(size_t)i].seq);
+                    const uint64_t key = (serial_row_[(size_t)i].seq << 4) | ema_bucket;
+                    auto it = depth_ema_.find(key);
                     if (it != depth_ema_.end())
-                        target = std::min(rounds, std::max(mn, (int)std::lround(it->second)));
+                        target = std::min(rounds, std::max(snosync_mn, (int)std::lround(it->second)));
                 }
                 depth_row_[(size_t)i].depth = target;
+                depth_row_[(size_t)i].rule = target;
                 depth_row_[(size_t)i].done = true;
                 snosync_max_rd = std::max(snosync_max_rd, target);
             }
         }
-        /* --draft-depth-load: the next verify's rows beside the drafting sequences' (the plan's
-         * other token rows), and whether this step has the sequences for the load-aware rule. */
-        depth_other_rows_ = 0;
-        for (const StepEntry& pe : sched_.plan().e) depth_other_rows_ += pe.produces_token;
-        depth_other_rows_ = std::max(0, depth_other_rows_ - n);
-        depth_load_step_ = !snosync && depth_cfg_.load && n >= depth_cfg_.load_from;
     }
 
     /* Pass 0, then rounds 2..rounds: round 1 has no pass of its own. */
@@ -1084,9 +1143,14 @@ int Engine::issue_serial_drafter(int step, StepOut& so) {
     if (serial_done_ <= 0 || n <= 0) return RAD_OK;
     /* The late choice (--draft-depth-load-late): every row's verified prefix again, from the
      * rounds read by now and the wait for all but the last (it is still running, so the card is
-     * not held up as long as the wait and the next step's issue fit in it). */
-    if (adepth && !snosync && depth_load_step_ && depth_cfg_.late && serial_done_ >= 2) {
-        const int upto = std::max(depth_seen_, serial_done_ - std::max(0, depth_cfg_.late_lag));
+     * not held up as long as the wait and the next step's issue fit in it). When load_min == 0,
+     * also run at serial_done_ == 1 and observe at least round 1 so hopeless rows can evict to d=0. */
+    const bool allow_d0 = depth_load_step_ && draft_depth_load_min(depth_cfg_) == 0;
+    if (adepth && !snosync && depth_load_step_ && depth_cfg_.late &&
+        (serial_done_ >= 2 || (allow_d0 && serial_done_ >= 1))) {
+        const int min_upto = allow_d0 ? 1 : 0;
+        const int upto = std::max(std::max(depth_seen_, min_upto),
+                                  serial_done_ - std::max(0, depth_cfg_.late_lag));
         if (upto > depth_seen_) RAD_TRY(depth_observe_upto(upto, n, so));
         draft_depth_select(depth_cfg_, depth_row_.data(), n, serial_done_, depth_other_rows_);
     }
@@ -1096,11 +1160,11 @@ int Engine::issue_serial_drafter(int step, StepOut& so) {
         DepthStats& ds = depth_stats_;
         ++ds.steps;
         ds.rounds += (uint64_t)serial_done_;
+        const int d_floor = (ev_stop > 0.0 || allow_d0) ? 0 : 1;
         for (int i = 0; i < n; ++i) {
             const DraftDepthRow& row = depth_row_[(size_t)i];
-            int d = snosync
-                ? std::max(ev_stop > 0.0 ? 0 : 1, std::min(row.depth, serial_done_))
-                : std::max(1, std::min(row.depth, serial_done_));
+            const int row_floor = row.lawless ? 1 : d_floor;
+            int d = std::max(row_floor, std::min(row.depth, serial_done_));
             /* EVICT d>=1 -> 0 drop in sync mode: only read DRAFT_DEPTH_TOP (never DRAFT_DEPTH_PATH)
              * from already-landed round-1 state in depth_rb_ so 0.0000-KLD exactness holds. */
             if (!snosync && ev_stop > 0.0 && d >= 1 && !row.lawless && depth_seen_ >= 1 &&
@@ -1218,76 +1282,128 @@ int Engine::finish_serial_drafter(const StepOut& so) {
         const int row_nodes = depth_cfg_.on ? depth_row_nodes(i) : done;
         const int rc = sched_.set_draft(seq, &draft_out_[(size_t)i * (size_t)rounds], row_nodes);
         /* --draft-depth-load: the chain as the next verify will settle it -- its depth, the round
-         * the rule sent it to, and the statistics of the rounds that ran for it. */
-        if (depth_online_on_ && rc == RAD_OK && mtp_couple_ && couple_readback_ && row_nodes >= 1 &&
+         * the rule sent it to, and the statistics of the rounds that ran for it. When late choice
+         * evicted a row to 0 after the rule ran round >= 2, record the cut rounds into table 0. */
+        if (depth_online_on_ && rc == RAD_OK && mtp_couple_ && couple_readback_ &&
             !depth_row_[(size_t)i].lawless) {
-            const int32_t card = serial_row_[(size_t)i].card;
-            if (card >= 0 && (size_t)card < depth_pend_.size()) {
-                DepthPend& pd = depth_pend_[(size_t)card];
-                pd.seq = seq;
-                pd.depth = row_nodes;
-                pd.rule = depth_load_step_ ? depth_row_[(size_t)i].rule : 0;
-                pd.n_s = 0;
-                const int ran = std::min(done, (int)std::min<int64_t>(RAD_MTP_COUPLE_MAX_ROUNDS, couple_planes_));
-                for (int r = 1; r <= ran; ++r) {
-                    const RadMtpCoupleState& cs = couple_readback_[(int64_t)(r - 1) * couple_rows_ + i];
-                    if (std::memcmp(&cs.draw, &couple_draw_stage_[couple_stage_slot_][(size_t)i], sizeof cs.draw)) break;
-                    const double st = draft_depth_stat(cs, r, DRAFT_DEPTH_TOP);
-                    if (st < 0.0) break;
-                    pd.s[r - 1] = (float)st;
-                    pd.n_s = r;
+            const int ran = std::min(done, (int)std::min<int64_t>(RAD_MTP_COUPLE_MAX_ROUNDS, couple_planes_));
+            float s_top[RAD_MTP_COUPLE_MAX_ROUNDS] = {};
+            int n_s = 0;
+            for (int r = 1; r <= ran; ++r) {
+                const RadMtpCoupleState& cs = couple_readback_[(int64_t)(r - 1) * couple_rows_ + i];
+                if (std::memcmp(&cs.draw, &couple_draw_stage_[couple_stage_slot_][(size_t)i], sizeof cs.draw)) break;
+                const double st = draft_depth_stat(cs, r, DRAFT_DEPTH_TOP);
+                if (st < 0.0) break;
+                s_top[r - 1] = (float)st;
+                n_s = r;
+            }
+            if (row_nodes >= 1) {
+                const int32_t card = serial_row_[(size_t)i].card;
+                if (card >= 0 && (size_t)card < depth_pend_.size()) {
+                    DepthPend& pd = depth_pend_[(size_t)card];
+                    pd.seq = seq;
+                    pd.depth = n_s >= row_nodes ? row_nodes : 0;
+                    pd.rule = depth_load_step_ ? depth_row_[(size_t)i].rule : 0;
+                    pd.n_s = n_s;
+                    for (int r = 0; r < n_s; ++r) pd.s[r] = s_top[r];
                 }
-                if (pd.n_s < row_nodes) pd.depth = 0;   /* a round with no law: not counted */
+            } else if (depth_load_step_ && depth_cfg_.late && depth_row_[(size_t)i].rule >= 2 && n_s >= 1) {
+                draft_depth_online_chain(depth_cfg_, &depth_online_, 0, depth_row_[(size_t)i].rule,
+                                         0, s_top, n_s);
             }
         }
         if (mtp_couple_)
             RAD_TRY(bind_couple(seq, i, row_nodes, rc == RAD_OK, serial_row_[(size_t)i].card));
-        /* Lock-free serial EMA update (RADIANCE_ML5_SERIAL_NOSYNC=1): couple_readback_ has already
-         * landed behind step_end_ (zero extra sync), so update each sequence's adaptive depth cut
-         * for the NEXT step AFTER set_draft/bind_couple consumed this step's depth_of_[i].
-         * When RADIANCE_ML5_EVICT_STOP > 0, round-1 eviction reads DRAFT_DEPTH_TOP ONLY. */
-        if (depth_cfg_.on && serial_depth_nosync_on() && mtp_couple_ && couple_readback_ &&
-            !depth_row_[(size_t)i].lawless) {
-            const double ev_stop = serial_evict_stop();
-            const int ran = std::min(done, (int)std::min<int64_t>(RAD_MTP_COUPLE_MAX_ROUNDS, couple_planes_));
-            const int mx = std::min(rounds, depth_cfg_.max > 0 ? depth_cfg_.max : rounds);
-            const int mn = ev_stop > 0.0 ? 0 : std::min(std::max(depth_cfg_.min, 1), mx);
-            int k_eff = mn;
-            double conf = 1.0;
-            bool valid = true;
-            for (int r = 1; r <= ran; ++r) {
-                const RadMtpCoupleState& cs = couple_readback_[(int64_t)(r - 1) * couple_rows_ + i];
-                if (std::memcmp(&cs.draw, &couple_draw_stage_[couple_stage_slot_][(size_t)i],
-                                sizeof cs.draw) != 0) {
-                    valid = false;
-                    break;
+    }
+    /* Lock-free serial EMA update (RADIANCE_ML5_SERIAL_NOSYNC=1): couple_readback_ has already
+     * landed behind step_end_ (zero extra sync), so update each sequence's adaptive depth cut
+     * for the NEXT step AFTER set_draft/bind_couple consumed this step's depth_of_[i].
+     * When depth_load_step_ is active, evaluate all rows jointly with draft_depth_nosync_targets()
+     * so RADIANCE_ML5_SERIAL_NOSYNC=1 works alongside --draft-depth-load (including concave
+     * cold-union cost and load_min=0 EVICT) instead of disabling load throttling. */
+    if (depth_cfg_.on && serial_depth_nosync_on() && mtp_couple_ && couple_readback_) {
+        const double ev_stop = serial_evict_stop();
+        const int ran = std::min(done, (int)std::min<int64_t>(RAD_MTP_COUPLE_MAX_ROUNDS, couple_planes_));
+        const int mx = std::min(rounds, depth_cfg_.max > 0 ? depth_cfg_.max : rounds);
+        const uint64_t ema_bucket = depth_load_step_ ? (uint64_t)draft_depth_seqs(serial_rows_) : 0ULL;
+        if (depth_ema_.size() > 1024) depth_ema_.clear();
+        if (depth_load_step_) {
+            enum { kMaxRows = 64 };
+            const int n_eval = std::min(serial_rows_, (int)kMaxRows);
+            DraftDepthRow eval_rows[kMaxRows];
+            bool row_valid[kMaxRows] = {};
+            for (int i = 0; i < n_eval; ++i) {
+                const bool lawless = depth_row_[(size_t)i].lawless ||
+                                     !r0.sampler.allows_speculation(serial_row_[(size_t)i].seq);
+                draft_depth_begin(depth_cfg_, &eval_rows[i], lawless);
+                if (lawless) {
+                    eval_rows[i].depth = ran;
+                    continue;
                 }
-                if (r == 1 && ev_stop > 0.0) {
-                    const double top1 = draft_depth_stat(cs, 1, DRAFT_DEPTH_TOP);
-                    if (top1 < 0.0) { valid = false; break; }
-                    if (top1 < ev_stop) { k_eff = 0; break; }
+                bool valid = true;
+                for (int r = 1; r <= ran; ++r) {
+                    const RadMtpCoupleState& cs = couple_readback_[(int64_t)(r - 1) * couple_rows_ + i];
+                    if (std::memcmp(&cs.draw, &couple_draw_stage_[couple_stage_slot_][(size_t)i],
+                                    sizeof cs.draw) != 0) {
+                        valid = false;
+                        break;
+                    }
+                    const double st = draft_depth_stat(cs, r, DRAFT_DEPTH_TOP);
+                    if (st < 0.0) { valid = false; break; }
+                    draft_depth_observe(&eval_rows[i], r, st);
                 }
-                const double st = draft_depth_stat(cs, r, depth_cfg_.stat);
-                if (st < 0.0) { valid = false; break; }
-                conf *= st;
-                if (r <= depth_cfg_.min) {
-                    k_eff = r;
-                } else if (conf >= depth_cfg_.stop) {
-                    k_eff = r;
-                } else {
-                    break;
+                row_valid[i] = valid && eval_rows[i].seen >= 1;
+                if (!row_valid[i]) {
+                    eval_rows[i].lawless = true;
+                    eval_rows[i].depth = ran;
                 }
             }
-            /* If every round that ran stayed above stop and ran < mx, allow EMA to probe +1 deeper
-             * so a sequence that dropped to d=1 can recover back up to mx on confident stretches. */
-            if (valid && k_eff == ran && ran < mx && conf >= depth_cfg_.stop)
-                k_eff = std::min(mx, ran + 1);
-            if (valid) {
-                if (depth_ema_.size() > 1024) depth_ema_.clear();
-                auto it = depth_ema_.find(seq);
-                depth_ema_[seq] = it == depth_ema_.end()
-                    ? (double)k_eff
-                    : (0.7 * it->second + 0.3 * (double)k_eff);
+            int targets[kMaxRows] = {};
+            draft_depth_nosync_targets(depth_cfg_, eval_rows, n_eval, ran, mx,
+                                       depth_other_rows_, ev_stop, targets);
+            for (int i = 0; i < n_eval; ++i) {
+                if (!row_valid[i]) continue;
+                const uint64_t key = (serial_row_[(size_t)i].seq << 4) | ema_bucket;
+                auto it = depth_ema_.find(key);
+                depth_ema_[key] = it == depth_ema_.end()
+                    ? (double)targets[i]
+                    : (0.5 * it->second + 0.5 * (double)targets[i]);
+            }
+        } else {
+            const int mn = ev_stop > 0.0 ? 0 : std::min(std::max(depth_cfg_.min, 1), mx);
+            for (int i = 0; i < serial_rows_; ++i) {
+                if (depth_row_[(size_t)i].lawless ||
+                    !r0.sampler.allows_speculation(serial_row_[(size_t)i].seq)) continue;
+                int k_eff = mn;
+                double conf = 1.0;
+                bool valid = true;
+                for (int r = 1; r <= ran; ++r) {
+                    const RadMtpCoupleState& cs = couple_readback_[(int64_t)(r - 1) * couple_rows_ + i];
+                    if (std::memcmp(&cs.draw, &couple_draw_stage_[couple_stage_slot_][(size_t)i],
+                                    sizeof cs.draw) != 0) {
+                        valid = false;
+                        break;
+                    }
+                    if (r == 1 && ev_stop > 0.0) {
+                        const double top1 = draft_depth_stat(cs, 1, DRAFT_DEPTH_TOP);
+                        if (top1 < 0.0) { valid = false; break; }
+                        if (top1 < ev_stop) { k_eff = 0; break; }
+                    }
+                    const double st = draft_depth_stat(cs, r, depth_cfg_.stat);
+                    if (st < 0.0) { valid = false; break; }
+                    conf *= st;
+                    if (r <= depth_cfg_.min || conf >= depth_cfg_.stop) k_eff = r;
+                    else break;
+                }
+                if (valid && k_eff == ran && ran < mx && conf >= depth_cfg_.stop)
+                    k_eff = std::min(mx, ran + 1);
+                if (valid) {
+                    const uint64_t key = (serial_row_[(size_t)i].seq << 4) | ema_bucket;
+                    auto it = depth_ema_.find(key);
+                    depth_ema_[key] = it == depth_ema_.end()
+                        ? (double)k_eff
+                        : (0.7 * it->second + 0.3 * (double)k_eff);
+                }
             }
         }
     }

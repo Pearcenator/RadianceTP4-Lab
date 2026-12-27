@@ -1583,13 +1583,16 @@ struct Config {
      * Lossless: the rule reads draft-side laws of the step and tables fixed before it. */
     bool        draft_depth_load = false;
     int         draft_depth_load_from = 5;
-    int         draft_depth_load_min = 2;
+    int         draft_depth_load_min = 2;       /* 0 permits EVICT selective speculation (d=0) */
     bool        draft_depth_load_late = true;
     bool        draft_depth_load_online = true;
+    bool        draft_depth_load_tiered = false;
     std::string draft_depth_load_tok_ms;
     std::string draft_depth_load_row_ms;
     std::string draft_depth_load_round_ms;
     std::string draft_depth_load_jump_ms;
+    std::string draft_depth_load_conc_ms;
+    double      draft_depth_load_conc_tau = 16.0;
     /* --draft-suffix on (core/sched/suffix.h): SuffixDecoding as a step SELECTOR on a serial head's
      * chain. On a host-built step, when the sequence's own history (prompt ++ output) ends in a
      * pattern of at least `draft_suffix_min_match` tokens that occurred before, the step verifies

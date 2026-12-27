@@ -12331,6 +12331,39 @@ TEST(a_draft_of_another_depth_than_the_step_issued_ahead_was_planned_with_is_ref
     CHECK_OK(f.sch.set_draft(ids[0], d, 2));
 }
 
+/* EVICT selective speculation (d in {0, 1, ..., n_spec}): a step issued ahead with some rows at
+ * d=0 (plain 1-row decode) and sibling rows at d=1..3 must equal the non-pipelined step built
+ * after the commit row-for-row, with q_lens == 1 on evicted rows and zero card/host disagrees. */
+namespace {
+int depth_at_with_evict(uint64_t seq, int t, int n_spec) {
+    return (int)(ahead_mix(seq * 31 + 19, (uint64_t)t) % (uint32_t)(n_spec + 1));
+}
+}  /* namespace */
+
+TEST(evict_d0_interleaved_with_d1_to_d3_matches_non_pipelined_step) {
+    const int n_spec = 3, T = 32;
+    std::vector<int> rows;
+    const AheadRun a = ahead_reference(n_spec, T, depth_at_with_evict);
+    const AheadRun b = ahead_pipelined(n_spec, T, depth_at_with_evict, &rows);
+    CHECK_EQ(b.ahead, T);
+    CHECK_EQ(b.card_host_disagree, 0);
+    REQUIRE_EQ(a.steps.size(), b.steps.size());
+    REQUIRE_EQ(a.steps.size(), (size_t)T + 1);
+    for (size_t t = 0; t < a.steps.size(); ++t) {
+        const bool same = a.steps[t] == b.steps[t];
+        CHECK(same);
+        if (!same) std::fprintf(stderr, "    evict d=0 adaptive depth: step %zu differs\n", t);
+        CHECK_EQ(a.steps[t].bad_slots, 0);
+        CHECK_EQ(b.steps[t].bad_slots, 0);
+    }
+    CHECK(a.out == b.out);
+    /* Every depth 0..n_spec was verified (1..n_spec+1 rows), including plain 1-row EVICT steps. */
+    for (int d = 0; d <= n_spec; ++d)
+        CHECK(std::count(rows.begin(), rows.end(), d + 1) > 0);
+    CHECK_EQ(std::count_if(rows.begin(), rows.end(), [&](int r) { return r < 1 || r > n_spec + 1; }),
+             (std::ptrdiff_t)0);
+}
+
 /* ================================================================== control-vector slots */
 namespace {
 

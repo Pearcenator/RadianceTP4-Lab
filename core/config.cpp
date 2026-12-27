@@ -380,14 +380,16 @@ ConfigOpt opt_samp_oi(const char* n, const char* a, const char* h, const char* f
              },
              [m](const Config& c) { return opt_s(c.*m, "the request default"); } };
 }
-ConfigOpt opt_load_list(const char* n, const char* h, std::string Config::*m, bool jump = false) {
+ConfigOpt opt_load_list(const char* n, const char* h, std::string Config::*m, bool jump = false,
+                        bool nonneg = false) {
+    const bool allow_zero = jump || nonneg;
     return { n, "LIST", h,
-             [m, jump](const char* f, const char* v, Config* c, ParseCtx*) {
+             [m, jump, allow_zero](const char* f, const char* v, Config* c, ParseCtx*) {
                  double probe[DraftDepthCfg::kLoadSeqs];
                  const int cap = jump ? (int)DraftDepthCfg::kJumps : (int)DraftDepthCfg::kLoadSeqs;
-                 if (*v && draft_depth_parse_list(v, probe, cap, jump ? 0.0 : 1e-6, 1000.0) < 1) {
+                 if (*v && draft_depth_parse_list(v, probe, cap, allow_zero ? 0.0 : 1e-6, 1000.0) < 1) {
                      RAD_ERR("%s takes 1..%d comma-separated %s numbers, not '%s'", f, cap,
-                             jump ? "non-negative" : "positive", v);
+                             allow_zero ? "non-negative" : "positive", v);
                      return false;
                  }
                  c->*m = v;
@@ -1424,8 +1426,9 @@ const std::vector<ConfigOpt>& config_opts() {
                 "--draft-depth-load: the fewest drafting sequences of a step the\nload-aware rule decides (default 5)",
                 &Config::draft_depth_load_from, 1, 64),
         opt_int("--draft-depth-load-min", "N",
-                "--draft-depth-load: rounds a load-aware step always runs (default 2)",
-                &Config::draft_depth_load_min, 1, 16),
+                "--draft-depth-load: rounds a load-aware step always runs (default 2;\n"
+                "0 allows evicting low-confidence rows to d=0)",
+                &Config::draft_depth_load_min, 0, 16),
         opt_bool("--draft-depth-load-late", "MODE",
                 "on (default) | off -- --draft-depth-load: choose each row's verified\n"
                 "drafts again when the next verify is issued, from the laws read by then",
@@ -1435,6 +1438,10 @@ const std::vector<ConfigOpt>& config_opts() {
                 "                                    throughput and row/round/tile prices follow the running server) |\n"
                 "                                    static (the built-in or given tables only)",
                 &Config::draft_depth_load_online, "online", "static"),
+        opt_bool("--draft-depth-load-profile", "MODE",
+                "default (all-VRAM linear cost) | tiered (expert-tiered PCIe concave\n"
+                "cold-union priors + online concave fitting)",
+                &Config::draft_depth_load_tiered, "tiered", "default", "default or tiered"),
         opt_load_list("--draft-depth-load-tok-ms",
                 "--draft-depth-load: tokens a millisecond by drafting sequences\n"
                 "1..8, comma-separated (a short list repeats its last; default built in)", &Config::draft_depth_load_tok_ms),
@@ -1445,6 +1452,23 @@ const std::vector<ConfigOpt>& config_opts() {
         opt_load_list("--draft-depth-load-jump-ms",
                 "--draft-depth-load: what a verify of more than 16, 32, 48, 64\nrows costs on top, in milliseconds (four numbers)",
                 &Config::draft_depth_load_jump_ms, /*jump=*/true),
+        opt_load_list("--draft-depth-load-conc-ms",
+                "--draft-depth-load: concave cold-union verify cost scale (ms at R->0 slope)\n"
+                "by drafting sequences 1..8, non-negative (0 disables; positive enables concave fit)",
+                &Config::draft_depth_load_conc_ms, /*jump=*/false, /*nonneg=*/true),
+        { "--draft-depth-load-conc-tau", "T",
+          "--draft-depth-load: concave cold-union saturation scale tau in [1, 256] (default 16)",
+          [](const char* f, const char* v, Config* c, ParseCtx*) {
+              char* e = nullptr;
+              const double d = std::strtod(v, &e);
+              if (e == v || *e || !(d >= 1.0 && d <= 256.0)) {
+                  RAD_ERR("%s takes a number in [1, 256], not '%s'", f, v);
+                  return false;
+              }
+              c->draft_depth_load_conc_tau = d;
+              return true;
+          },
+          [](const Config& c) { return fnum(c.draft_depth_load_conc_tau); } },
         opt_bool("--draft-suffix", "MODE",
                 "off (default) | on -- SuffixDecoding as a step selector on a serial head's chain: when the\n"
                 "sequence's last --draft-suffix-min-match tokens occurred earlier in\n"

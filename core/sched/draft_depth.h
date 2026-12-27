@@ -96,10 +96,16 @@ struct DraftDepthCfg {
     enum { kLoadSeqs = 8, kCalKnots = 8, kCalRounds = RAD_MTP_COUPLE_MAX_ROUNDS, kJumps = 4 };
     bool   load      = false;
     int    load_from = 5;        /* the fewest drafting rows of a load-aware step */
-    int    load_min  = 2;        /* rounds a load-aware step always runs and drafts it never cuts */
+    int    load_min  = 2;        /* rounds a load-aware step always runs (0 allows EVICT d=0) */
     double load_lam[kLoadSeqs + 1]      = {};   /* by drafting rows n, [0] unused; n > kLoadSeqs takes the last */
     double load_row_ms[kLoadSeqs + 1]   = {};
     double load_round_ms[kLoadSeqs + 1] = {};
+    /* Concave cold-union verify cost for expert-tiered MoE: adds
+     * load_conc_ms[n] * tau * (1 - exp(-R / tau)) ms to a verify of R rows, capturing the
+     * coupon-collector union of cold host-RAM experts fetched over PCIe. 0 = off (all-VRAM). */
+    double load_conc_ms[kLoadSeqs + 1]  = {};
+    double load_conc_tau                = 16.0;
+    bool   load_conc_fit                = false;
     int    load_jump_at[kJumps] = { 16, 32, 48, 64 };          /* a verify of more rows than this ... */
     double load_jump_ms[kLoadSeqs + 1][kJumps] = {};           /* ... costs this much more, once */
     double cal_x[kCalKnots] = {};            /* ascending conf knots */
@@ -233,12 +239,28 @@ inline int draft_depth_seqs(int n) {
     return n < 1 ? 1 : (n > DraftDepthCfg::kLoadSeqs ? (int)DraftDepthCfg::kLoadSeqs : n);
 }
 
+/* Effective floor for a load-aware step: 0 explicitly permits EVICT selective speculation
+ * (d = 0 on concurrent steps) while single-stream steps (n < load_from) keep c.min >= 1. */
+inline int draft_depth_load_min(const DraftDepthCfg& c) {
+    return c.load_min <= 0 ? 0 : (c.min > c.load_min ? c.min : c.load_min);
+}
+
+/* Concave cold-expert union basis phi(R) = tau * (1 - exp(-R / tau)): phi(0) = 0, phi'(0) = 1,
+ * strictly increasing and strictly concave (marginal cold-expert PCIe cost drops as R grows
+ * because concurrent rows share cold experts in the batch union). */
+inline double draft_depth_conc_phi(int R, double tau) {
+    if (R <= 0 || !(tau > 0.0)) return 0.0;
+    return tau * (1.0 - std::exp(-(double)R / tau));
+}
+
 /* What a verify of R query rows costs under the load-aware rule's model, in milliseconds past a
  * constant. */
 inline double draft_depth_load_cost(const DraftDepthCfg& c, int n, int R) {
     const int nn = draft_depth_seqs(n);
     if (R < 0) R = 0;
     double ms = c.load_row_ms[nn] * (double)R;
+    if (c.load_conc_ms[nn] > 0.0 && c.load_conc_tau > 0.0)
+        ms += c.load_conc_ms[nn] * draft_depth_conc_phi(R, c.load_conc_tau);
     for (int k = 0; k < DraftDepthCfg::kJumps; ++k)
         if (R > c.load_jump_at[k]) ms += c.load_jump_ms[nn][k];
     return ms;
@@ -253,7 +275,7 @@ inline double draft_depth_load_cost(const DraftDepthCfg& c, int n, int R) {
 inline bool draft_depth_go_load(const DraftDepthCfg& c, DraftDepthRow* r, int n, int j, int other_rows = 0) {
     const int nn = draft_depth_seqs(n);
     const double lam = c.load_lam[nn];
-    const int lmin = c.min > c.load_min ? c.min : c.load_min;
+    const int lmin = draft_depth_load_min(c);
     enum { kMaxRows = 64 };
     int    cand[kMaxRows], n_cand = 0;
     double p[kMaxRows];
@@ -301,12 +323,14 @@ inline bool draft_depth_go_load(const DraftDepthCfg& c, DraftDepthRow* r, int n,
  * step whose `rounds` rounds were issued, from the statistics observed so far (each row's `seen`;
  * the driver observes every row up to rounds - late_lag). Level by level: draft j of the rows
  * still in at j - 1 by the best prefix of their p under the cost model, with no round's price.
+ * When draft_depth_load_min(c) == 0, level j starts at 1 (reading Q_1's top mass only, never x_1
+ * and never Q_2), so low-confidence rows can be evicted to depth = 0 (plain 1-row decode).
  * A row with no law keeps the depth the rule gave it (at most `rounds`).
  * Leaves each row's answer in depth / done. */
 inline void draft_depth_select(const DraftDepthCfg& c, DraftDepthRow* r, int n, int rounds, int other_rows = 0) {
     const int nn = draft_depth_seqs(n);
     const double lam = c.load_lam[nn];
-    const int lmin = c.min > c.load_min ? c.min : c.load_min;
+    const int lmin = draft_depth_load_min(c);
     enum { kMaxRows = 64 };
     if (n > kMaxRows) n = kMaxRows;
     int R = other_rows < 0 ? 0 : other_rows;
@@ -315,19 +339,22 @@ inline void draft_depth_select(const DraftDepthCfg& c, DraftDepthRow* r, int n, 
             if (r[i].depth > rounds) r[i].depth = rounds;
             if (r[i].depth < 1) r[i].depth = 1;
         } else {
-            r[i].depth = 1;
+            r[i].depth = lmin >= 1 ? 1 : 0;
         }
         r[i].done = r[i].lawless;
         R += 1 + r[i].depth;
     }
-    for (int j = 2; j <= rounds && j <= c.max; ++j) {
+    const int j_start = lmin >= 1 ? 2 : 1;
+    for (int j = j_start; j <= rounds && j <= c.max; ++j) {
         int    cand[kMaxRows], n_cand = 0;
         double p[kMaxRows];
         for (int i = 0; i < n; ++i) {
             if (r[i].done || r[i].depth != j - 1) continue;
             /* the confidence read: conf(min(j, seen)), never a round past j */
             const int m = r[i].seen < j ? r[i].seen : j;
-            p[i] = j <= lmin ? 2.0 : draft_depth_cal(c, j, draft_depth_conf(r[i], m), m - (j - 2));
+            const int t = m - (j - 2);
+            p[i] = j <= lmin ? 2.0
+                             : draft_depth_cal(c, j, draft_depth_conf(r[i], m), t < 0 ? 0 : t);
             cand[n_cand++] = i;
         }
         for (int a = 1; a < n_cand; ++a) {
@@ -354,6 +381,43 @@ inline void draft_depth_select(const DraftDepthCfg& c, DraftDepthRow* r, int n, 
     for (int i = 0; i < n; ++i) r[i].done = true;
 }
 
+/* Lock-free load-aware depth targets (RADIANCE_ML5_SERIAL_NOSYNC=1 beside --draft-depth-load on):
+ * evaluates the previous completed step's landed draft laws (`r[0..n-1]`, observed up to `ran`
+ * rounds) with draft_depth_select(), applies an optional hard round-1 EVICT floor `ev_stop`, and
+ * probes +1 round deeper when a row saturated `ran < max_rounds` and its expected next-round
+ * acceptance still pays the marginal verify-row cost. Writes each row's target depth in
+ * `targets[0..n-1]`. Because every input is from a completed earlier step, the output is causally
+ * independent of the next step's draws and target outputs (0.0000 KLD). */
+inline void draft_depth_nosync_targets(const DraftDepthCfg& c, DraftDepthRow* r, int n, int ran,
+                                       int max_rounds, int other_rows, double ev_stop, int* targets) {
+    enum { kMaxRows = 64 };
+    if (n > kMaxRows) n = kMaxRows;
+    if (n <= 0) return;
+    const int mx = max_rounds < c.max ? max_rounds : c.max;
+    draft_depth_select(c, r, n, ran, other_rows);
+    int R = other_rows < 0 ? 0 : other_rows;
+    for (int i = 0; i < n; ++i) {
+        int d = r[i].depth;
+        if (!r[i].lawless && ev_stop > 0.0 && d >= 1 && r[i].seen >= 1 && (double)r[i].s[0] < ev_stop)
+            d = 0;
+        targets[i] = d;
+        R += 1 + d;
+    }
+    if (ran >= mx) return;
+    const int nn = draft_depth_seqs(n);
+    const double lam = c.load_lam[nn];
+    const int next_j = ran + 1;
+    for (int i = 0; i < n; ++i) {
+        if (r[i].lawless || targets[i] != ran || r[i].seen < ran) continue;
+        const double p_next = draft_depth_cal(c, next_j, draft_depth_conf(r[i], ran), 1);
+        const double marg = lam * (draft_depth_load_cost(c, n, R + 1) - draft_depth_load_cost(c, n, R));
+        if (p_next > marg) {
+            targets[i] = next_j;
+            ++R;
+        }
+    }
+}
+
 /* The rule's tables as measured once: Qwen3.8-Flash-Next IQR-V4 on two R9700 (tensor parallel),
  * sampled at temperature 1.0, MTP head with coupling and traversal verify. They are where the
  * online calibration starts from and what `--draft-depth-load-calib static` serves. By drafting
@@ -365,6 +429,7 @@ inline void draft_depth_load_defaults(DraftDepthCfg* c) {
     static const double round[8] = { 0.470, 0.540, 0.570, 0.600, 0.645, 0.690, 0.735, 0.780 };
     static const double jump[DraftDepthCfg::kJumps] = { 1.30, 1.40, 2.30, 1.00 };
     static const double x[8] = { 0, 0.3, 0.5, 0.7, 0.85, 0.95, 0.99, 1 };
+    static const double cal1_t2[8] = { 0.280, 0.360, 0.490, 0.640, 0.770, 0.890, 0.955, 0.988 };
     static const double cal[3][4][8] = {
         { { 0.575, 0.575, 0.575, 0.575, 0.575, 0.575, 0.575, 0.575 },
           { 0.239, 0.239, 0.239, 0.279, 0.337, 0.420, 0.546, 0.809 },
@@ -380,15 +445,47 @@ inline void draft_depth_load_defaults(DraftDepthCfg* c) {
           { 0.063, 0.142, 0.352, 0.478, 0.594, 0.769, 0.899, 0.968 } } };
     for (int n = 1; n <= DraftDepthCfg::kLoadSeqs; ++n) {
         c->load_lam[n] = lam[n - 1]; c->load_row_ms[n] = row[n - 1]; c->load_round_ms[n] = round[n - 1];
+        c->load_conc_ms[n] = 0.0;
         for (int k = 0; k < DraftDepthCfg::kJumps; ++k) c->load_jump_ms[n][k] = jump[k];
     }
     c->load_lam[0] = lam[0]; c->load_row_ms[0] = row[0]; c->load_round_ms[0] = round[0];
+    c->load_conc_ms[0] = 0.0;
+    c->load_conc_tau = 16.0;
+    c->load_conc_fit = false;
     c->load_jump_at[0] = 16; c->load_jump_at[1] = 32; c->load_jump_at[2] = 48; c->load_jump_at[3] = 64;
     for (int k = 0; k < DraftDepthCfg::kCalKnots; ++k) c->cal_x[k] = x[k];
     for (int t = 0; t < 3; ++t)
         for (int j = 0; j <= DraftDepthCfg::kCalRounds; ++j)
-            for (int k = 0; k < DraftDepthCfg::kCalKnots; ++k)
-                c->cal_p[t][j][k] = j < 2 ? 1.0 : cal[t][(j > 5 ? 5 : j) - 2][k];
+            for (int k = 0; k < DraftDepthCfg::kCalKnots; ++k) {
+                if (j == 0) c->cal_p[t][j][k] = 1.0;
+                else if (j == 1) c->cal_p[t][j][k] = t == 2 ? cal1_t2[k] : 0.720;
+                else c->cal_p[t][j][k] = cal[t][(j > 5 ? 5 : j) - 2][k];
+            }
+}
+
+/* Expert-tiered PCIe cold-union priors (--draft-depth-load-profile tiered): starts from realistic
+ * host-RAM-tiered MoE verify costs (~1.8-2.5 ms/row marginal at R=4..8 tapering concavely as the
+ * cold-expert batch union saturates over tau = 16 rows) and enables online concave fitting. */
+inline void draft_depth_load_tiered_defaults(DraftDepthCfg* c) {
+    draft_depth_load_defaults(c);
+    static const double lam[8]   = { 0.160, 0.220, 0.260, 0.300, 0.320, 0.340, 0.360, 0.372 };
+    static const double row[8]   = { 1.400, 1.000, 0.800, 0.650, 0.580, 0.520, 0.480, 0.450 };
+    static const double conc[8]  = { 2.500, 2.500, 2.500, 2.500, 2.500, 2.500, 2.500, 2.500 };
+    static const double round[8] = { 0.600, 0.650, 0.700, 0.750, 0.800, 0.850, 0.900, 0.950 };
+    static const double jump[DraftDepthCfg::kJumps] = { 0.50, 0.50, 0.50, 0.50 };
+    for (int n = 1; n <= DraftDepthCfg::kLoadSeqs; ++n) {
+        c->load_lam[n] = lam[n - 1];
+        c->load_row_ms[n] = row[n - 1];
+        c->load_conc_ms[n] = conc[n - 1];
+        c->load_round_ms[n] = round[n - 1];
+        for (int k = 0; k < DraftDepthCfg::kJumps; ++k) c->load_jump_ms[n][k] = jump[k];
+    }
+    c->load_lam[0] = lam[0];
+    c->load_row_ms[0] = row[0];
+    c->load_conc_ms[0] = conc[0];
+    c->load_round_ms[0] = round[0];
+    c->load_conc_tau = 16.0;
+    c->load_conc_fit = true;
 }
 
 /* "a,b,c" into out[0 .. cap): the count read, or -1 when a word is no number in [lo, hi], or the
@@ -434,7 +531,8 @@ inline int draft_depth_parse_list(const char* s, double* out, int cap, double lo
  * and takes the new tables between steps (draft_depth_online_refresh): see the exactness note at
  * DraftDepthCfg::load. Plain arithmetic; a few hundred flops a step. */
 struct DraftDepthOnline {
-    enum { kF = 3 + DraftDepthCfg::kJumps, kR = DraftDepthCfg::kCalRounds, kK = DraftDepthCfg::kCalKnots,
+    enum { kConc = 3 + DraftDepthCfg::kJumps, kF = 4 + DraftDepthCfg::kJumps,
+           kR = DraftDepthCfg::kCalRounds, kK = DraftDepthCfg::kCalKnots,
            kN = DraftDepthCfg::kLoadSeqs };
     double  prior_w  = 48.0;                 /* the static table's weight, in verified drafts a knot */
     double  cal_keep = 0.98923;              /* a refresh keeps this much of the counts: half in 64 */
@@ -442,16 +540,26 @@ struct DraftDepthOnline {
     double  cn[3][kR + 1][kK]   = {}, ca[3][kR + 1][kK] = {};
     struct Lam { double tok = 0, ms = 0; int64_t n = 0; } lam[kN + 1];
     struct Reg { double S[kF][kF] = {}; double b[kF] = {}; double ms_avg = 0; int64_t n = 0; } reg[kN + 1];
-    double  theta0[kN + 1][kF] = {};         /* the static prices: (base, row, round, jumps) */
+    double  theta0[kN + 1][kF] = {};         /* static prices: (base, row, round, jumps[4], conc) */
     double  theta[kN + 1][kF]  = {};         /* the last fit, for the log */
-    double  prec[kF]   = { 1e-4, 200.0, 600.0, 20.0, 20.0, 20.0, 20.0 };   /* the prior's weight */
+    /* Moderate ridge precision so new models (e.g. expert-tiered Flash 422B at ~1.8-2.0 ms/row)
+     * adapt within 32-64 steps instead of staying pinned to Qwen3.8 all-VRAM priors. */
+    double  prec[kF]   = { 1e-4, 24.0, 72.0, 20.0, 20.0, 20.0, 20.0, 16.0 };
     double  reg_keep   = 1.0 - 1.0 / 2048.0; /* a step keeps this much of the sums */
+    int64_t reg_min_steps = 32;              /* steps before fitting prices (> 20) */
     int64_t chains = 0, steps = 0, outliers = 0, refreshes = 0;
 };
 
 /* Start from the tables `c` holds (the static ones, or the configured). */
 inline void draft_depth_online_begin(const DraftDepthCfg& c, DraftDepthOnline* o) {
     *o = DraftDepthOnline{};
+    if (c.load_conc_fit) {
+        /* Concave phi(R) has small orthogonal variance against (1, R) on short 64-step runs,
+         * so keep prior precision light enough that both slope and curvature adapt rapidly. */
+        o->prec[1] = 8.0;
+        o->prec[2] = 32.0;
+        o->prec[DraftDepthOnline::kConc] = 1.5;
+    }
     for (int t = 0; t < 3; ++t)
         for (int j = 0; j <= DraftDepthOnline::kR; ++j)
             for (int k = 0; k < DraftDepthOnline::kK; ++k) o->cal0[t][j][k] = c.cal_p[t][j][k];
@@ -460,28 +568,32 @@ inline void draft_depth_online_begin(const DraftDepthCfg& c, DraftDepthOnline* o
         o->theta0[n][1] = c.load_row_ms[n];
         o->theta0[n][2] = c.load_round_ms[n];
         for (int k = 0; k < DraftDepthCfg::kJumps; ++k) o->theta0[n][3 + k] = c.load_jump_ms[n][k];
+        o->theta0[n][DraftDepthOnline::kConc] = c.load_conc_ms[n];
         for (int f = 0; f < DraftDepthOnline::kF; ++f) o->theta[n][f] = o->theta0[n][f];
     }
 }
 
 /* One verified chain: it carried `depth` drafts of which the verify accepted `accepted`; `s` are
  * the statistics of its rounds 1 .. n_s (the `top` ones). `rule_depth` is the round the load-aware
- * rule sent the chain to before the late choice (0: a step the stop rule decided). */
+ * rule sent the chain to before the late choice (0: a step the stop rule decided). When `depth` is
+ * 0 and the late choice cut rounds `2 .. rule_depth`, only table 0 records those cut rounds as
+ * unaccepted (never tables 1/2, since draft 1 was not verified). */
 inline void draft_depth_online_chain(const DraftDepthCfg& c, DraftDepthOnline* o, int depth, int rule_depth,
                                      int accepted, const float* s, int n_s) {
-    if (depth < 1 || n_s < 0) return;
-    ++o->chains;
+    if (n_s < 0) return;
     const int rule_t = c.lag > 0 ? 0 : 1;
     const bool rule_cut = rule_depth > 0 && c.late && rule_t == 0;   /* table 0 is the rule's alone */
+    if (depth < 1 && !(rule_cut && rule_depth >= 2)) return;
+    ++o->chains;
     const int top = depth > rule_depth ? depth : rule_depth;
-    for (int j = 2; j <= top && j <= DraftDepthOnline::kR; ++j) {
+    for (int j = 1; j <= top && j <= DraftDepthOnline::kR; ++j) {
         const bool verified = j <= depth;
         const double y = verified && accepted >= j ? 1.0 : 0.0;
         for (int t = 0; t < 3; ++t) {
             const int m = j - 2 + t;
-            /* that round's statistic was not kept */
-            if (m > n_s || m > RAD_MTP_COUPLE_MAX_ROUNDS) continue;
-            if (t == 0 && rule_cut ? rule_depth < j : !verified) continue;
+            /* that round's statistic does not exist or was not kept */
+            if (m < 0 || m > n_s || m > RAD_MTP_COUPLE_MAX_ROUNDS) continue;
+            if (t == 0 && rule_cut ? (j < 2 || rule_depth < j) : !verified) continue;
             double conf = 1.0;
             for (int i = 0; i < m; ++i) conf *= (double)s[i];
             int k0; double w1;
@@ -500,8 +612,9 @@ inline void draft_depth_online_step(const DraftDepthCfg& c, DraftDepthOnline* o,
     if (!(ms > 0.0) || ms > 500.0 || n < 1 || R < 1 || tokens < 1) return;
     const int nn = draft_depth_seqs(n);
     DraftDepthOnline::Reg& G = o->reg[nn];
-    /* a stall (a client arriving, a page fault) is no price of a row */
-    if (G.n >= 32 && (ms > 2.5 * G.ms_avg || ms < 0.4 * G.ms_avg)) { ++o->outliers; return; }
+    /* a stall (a client arriving, a page fault) is no price of a row; lower bound 0.15x allows
+     * legitimate fast d=0 (R=n) batches alongside d=3 (R=4n) batches without dropping them */
+    if (G.n >= 32 && (ms > 2.5 * G.ms_avg || ms < 0.15 * G.ms_avg)) { ++o->outliers; return; }
     ++o->steps;
     const double wa = 1.0 / (double)(G.n + 1);
     G.ms_avg += (wa > 1.0 / 64.0 ? wa : 1.0 / 64.0) * (ms - G.ms_avg);
@@ -515,6 +628,7 @@ inline void draft_depth_online_step(const DraftDepthCfg& c, DraftDepthOnline* o,
     double x[DraftDepthOnline::kF];
     x[0] = 1.0; x[1] = (double)R; x[2] = (double)D;
     for (int k = 0; k < DraftDepthCfg::kJumps; ++k) x[3 + k] = R > c.load_jump_at[k] ? 1.0 : 0.0;
+    x[DraftDepthOnline::kConc] = c.load_conc_fit ? draft_depth_conc_phi(R, c.load_conc_tau) : 0.0;
     for (int a = 0; a < DraftDepthOnline::kF; ++a) {
         G.b[a] = G.b[a] * o->reg_keep + x[a] * ms;
         for (int b = 0; b < DraftDepthOnline::kF; ++b) G.S[a][b] = G.S[a][b] * o->reg_keep + x[a] * x[b];
@@ -523,11 +637,12 @@ inline void draft_depth_online_step(const DraftDepthCfg& c, DraftDepthOnline* o,
 
 /* The tables from what was fed so far, into `c`. Between steps only. */
 inline void draft_depth_online_refresh(DraftDepthCfg* c, DraftDepthOnline* o) {
-    enum { kF = DraftDepthOnline::kF, kK = DraftDepthOnline::kK };
+    enum { kF = DraftDepthOnline::kF, kConc = DraftDepthOnline::kConc, kK = DraftDepthOnline::kK };
     ++o->refreshes;
     const int K = draft_depth_knots(*c);
     for (int t = 0; t < 3; ++t)
-        for (int j = 2; j <= DraftDepthOnline::kR; ++j) {
+        for (int j = 1; j <= DraftDepthOnline::kR; ++j) {
+            if (j == 1 && t == 0) continue;   /* m = -1: never observed */
             /* each knot's estimate with the static table as pseudo-observations, then pooled
              * until it does not fall as the confidence rises (pool adjacent violators) */
             double v[kK], w[kK];
@@ -549,45 +664,56 @@ inline void draft_depth_online_refresh(DraftDepthCfg* c, DraftDepthOnline* o) {
             }
             for (int k = 0; k < K; ++k) { o->cn[t][j][k] *= o->cal_keep; o->ca[t][j][k] *= o->cal_keep; }
         }
-    for (int n = 1; n <= DraftDepthOnline::kN; ++n) {
-        const DraftDepthOnline::Lam& L = o->lam[n];
-        if (L.n >= 32 && L.ms > 0.0 && L.tok > 0.0) c->load_lam[n] = L.tok / L.ms;
-        const DraftDepthOnline::Reg& G = o->reg[n];
-        if (G.n < 64) continue;
-        /* (S + P) theta = b + P theta0, by Cholesky: S + P is positive definite */
+    auto solve_cholesky = [](const DraftDepthOnline::Reg& G, const double* prec,
+                             const double* theta0, int dim, double* y_out) -> bool {
         double A[kF][kF], y[kF];
-        for (int a = 0; a < kF; ++a) {
-            y[a] = G.b[a] + o->prec[a] * o->theta0[n][a];
-            for (int b = 0; b < kF; ++b) A[a][b] = G.S[a][b] + (a == b ? o->prec[a] : 0.0);
+        for (int a = 0; a < dim; ++a) {
+            y[a] = G.b[a] + prec[a] * theta0[a];
+            for (int b = 0; b < dim; ++b) A[a][b] = G.S[a][b] + (a == b ? prec[a] : 0.0);
         }
-        bool ok = true;
-        for (int a = 0; a < kF && ok; ++a) {
+        for (int a = 0; a < dim; ++a) {
             for (int b = 0; b <= a; ++b) {
                 double sum = A[a][b];
                 for (int q = 0; q < b; ++q) sum -= A[a][q] * A[b][q];
-                if (a == b) { if (!(sum > 1e-12)) { ok = false; break; } A[a][a] = std::sqrt(sum); }
+                if (a == b) { if (!(sum > 1e-12)) return false; A[a][a] = std::sqrt(sum); }
                 else A[a][b] = sum / A[b][b];
             }
         }
-        if (!ok) continue;
-        for (int a = 0; a < kF; ++a) {
+        for (int a = 0; a < dim; ++a) {
             double sum = y[a];
             for (int q = 0; q < a; ++q) sum -= A[a][q] * y[q];
             y[a] = sum / A[a][a];
         }
-        for (int a = kF - 1; a >= 0; --a) {
+        for (int a = dim - 1; a >= 0; --a) {
             double sum = y[a];
-            for (int q = a + 1; q < kF; ++q) sum -= A[q][a] * y[q];
+            for (int q = a + 1; q < dim; ++q) sum -= A[q][a] * y[q];
             y[a] = sum / A[a][a];
         }
-        bool finite = true;
-        for (int a = 0; a < kF; ++a) finite = finite && y[a] == y[a] && y[a] > -1e6 && y[a] < 1e6;
-        if (!finite) continue;
+        for (int a = 0; a < dim; ++a)
+            if (!(y[a] == y[a] && y[a] > -1e6 && y[a] < 1e6)) return false;
+        for (int a = 0; a < dim; ++a) y_out[a] = y[a];
+        return true;
+    };
+    for (int n = 1; n <= DraftDepthOnline::kN; ++n) {
+        const DraftDepthOnline::Lam& L = o->lam[n];
+        if (L.n >= 32 && L.ms > 0.0 && L.tok > 0.0) c->load_lam[n] = L.tok / L.ms;
+        const DraftDepthOnline::Reg& G = o->reg[n];
+        if (G.n < o->reg_min_steps) continue;
+        double y[kF] = {};
+        const int dim = c->load_conc_fit ? kF : kConc;
+        if (!solve_cholesky(G, o->prec, o->theta0[n], dim, y)) continue;
+        /* Non-negativity constraint on concave slope: if data is linear/convex (y[kConc] < 0),
+         * re-solve the linear-only subspace so row_ms is not biased upward by clamping conc_ms. */
+        if (c->load_conc_fit && y[kConc] < 0.0) {
+            if (!solve_cholesky(G, o->prec, o->theta0[n], kConc, y)) continue;
+            y[kConc] = 0.0;
+        }
         auto clamp = [](double v, double lo_, double hi_) { return v < lo_ ? lo_ : (v > hi_ ? hi_ : v); };
-        for (int a = 0; a < kF; ++a) o->theta[n][a] = y[a];
-        c->load_row_ms[n]   = clamp(y[1], 0.05, 5.0);
-        c->load_round_ms[n] = clamp(y[2], 0.10, 5.0);
+        for (int a = 0; a < kF; ++a) o->theta[n][a] = a < dim ? y[a] : o->theta0[n][a];
+        c->load_row_ms[n]   = clamp(y[1], 0.05, 15.0);
+        c->load_round_ms[n] = clamp(y[2], 0.10, 10.0);
         for (int k = 0; k < DraftDepthCfg::kJumps; ++k) c->load_jump_ms[n][k] = clamp(y[3 + k], 0.0, 20.0);
+        if (c->load_conc_fit) c->load_conc_ms[n] = clamp(y[kConc], 0.0, 20.0);
     }
 }
 
