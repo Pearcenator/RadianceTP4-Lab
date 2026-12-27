@@ -894,7 +894,8 @@ int Engine::copy_slots_span(Rank& r0, int lo, int hi) {
     if (hi > cfg_.max_seqs) hi = cfg_.max_seqs;
     if (hi <= lo) { slots_lo_ = lo; return RAD_OK; }
     slots_lo_ = lo;
-    return rad_memcpy_async(slots_host_ + lo,
+    /* Destination is slots_host_ itself: readers index card - slots_lo_. */
+    return rad_memcpy_async(slots_host_,
                             reinterpret_cast<const char*>(r0.step_slots) + (int64_t)lo * sizeof(StepSlot),
                             (int64_t)(hi - lo) * (int64_t)sizeof(StepSlot), r0.ctx.stream());
 }
