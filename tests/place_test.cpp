@@ -1158,7 +1158,7 @@ TEST(heat_is_off_when_nothing_is_movable) {
 TEST(heat_draft_mult_defaults_to_one_and_scales_draft_layers_only) {
     Fixture f;
     build_moe_layers(f, 2, 8, 1 * MiB, 1 * MiB);
-    Config c = make_config("expert_tiered", 8);
+    Config c = make_config("expert_tiered", 8, 32);
     Plan p;
     CHECK_OK(run_plan(f.prog, c, &p));
     /* Mark layer 1's expert units as draft_head (e.g., MTP L92). */
