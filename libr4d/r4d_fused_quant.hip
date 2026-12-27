@@ -4706,7 +4706,7 @@ __global__ __launch_bounds__(THR) void ar_rmsnorm_post_had_quant_i8g_2rank_kerne
         const int4* const m4 = (const int4*)ms;
         for (int k = r0 * wpr + (int)tid; k < r1 * wpr; k += (int)THR)
             h += r4d_archk_u4(r4d_archk_keep(&m4[k], md), 4u * (unsigned)k);
-    });
+    }, md != 0);
     ms = r4d_archk_moved(ms, md);
     const uint16_t* __restrict__ P = (const uint16_t*)ms;
 

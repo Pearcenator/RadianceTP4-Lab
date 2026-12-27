@@ -239,6 +239,7 @@ __device__ __forceinline__ void arwi_archk_wait(
         if (s_ck_ok) return;
         r4d_lds_barrier();
         __builtin_amdgcn_fence(__ATOMIC_ACQUIRE, "");
+        r4d_chain_flush_scalar();
         __builtin_amdgcn_s_sleep(2);
     }
 }
@@ -314,6 +315,7 @@ __device__ __forceinline__ void arwi_word_handshake_prefetch(
         if (s_wok) return;
         r4d_lds_barrier();
         __builtin_amdgcn_fence(__ATOMIC_ACQUIRE, "");
+        r4d_chain_flush_scalar();
         __builtin_amdgcn_s_sleep(2);
     }
 }

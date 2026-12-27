@@ -723,7 +723,11 @@ extern "C" int r4d_rad_ar_wres_write_read_had_quant_i8g(const RadArgs* a, RadStr
     R4dArCfg cfgv;
     r4d_cfg_ar(a, &cfgv);
     const int coded = ((n % 256) == 0) ? (int)ar_coded(a, in, words16) : 0;
-    const int chain = (r4d_geti_or(a, "chain", 0) != 0 && M <= 64) ? 1 : 0;
+    /* Keep chained launches inside the 384-wave AQL chain_room on 64 CUs:
+     *   - n > 6144 && M > 48 would exceed max_rpb == 4 at nb = 12 (or exceed 384 waves at nb > 12)
+     *   - coded_direct uses up to 32 waves/block x 32 blocks, so never chain coded wide launches. */
+    const int chain = (r4d_geti_or(a, "chain", 0) != 0 && M <= 64 &&
+                       !(M > 48 && n > 6144) && !(coded && n > 2048)) ? 1 : 0;
     const int overlap = r4d_geti_or(a, "overlap", 0) != 0 ? 1 : 0;
     int nblocks = 1;
     if (cfgv.nblocks > 0) {
@@ -736,13 +740,14 @@ extern "C" int r4d_rad_ar_wres_write_read_had_quant_i8g(const RadArgs* a, RadStr
         const int nbc = nb_for(words16, coded_cap);
         nblocks = nbc < (int)M ? nbc : (int)M;
     } else if (!in->host && M <= 64) {
-        /* Cap chained wide-row decode grids so nb * (n / 256) stays inside the AQL unbarred
-         * occupancy budget (<= 384-wave chain_room on 64 CUs) while keeping <= 2 rows/block with
-         * S preloaded in registers. */
+        /* Cap chained wide-row decode grids across all M <= 64 so nb * (n / 256) never exceeds
+         * the 384-wave AQL chain_room on 64 CUs while keeping max_rpb <= 4:
+         *   - 2048 < n <= 6144 (nw_row <= 24): nb <= 16 -> <= 384 waves, max_rpb <= 4 for M <= 64
+         *   - 6144 < n <= 8192 (nw_row <= 32): nb <= 12 -> <= 384 waves, max_rpb <= 4 for M <= 48. */
         const int nb_dec_cap =
-            (chain && M <= 32 && n > 6144 && n <= 8192 && (n % 256) == 0) ? 12
-          : (chain && M <= 32 && n > 2048 && n <= 6144 && (n % 256) == 0) ? 16
-                                                                          : 32;
+            (chain && n > 6144 && n <= 8192 && (n % 256) == 0) ? 12
+          : (chain && n > 2048 && n <= 6144 && (n % 256) == 0) ? 16
+                                                               : 32;
         nblocks = (M <= nb_dec_cap) ? (int)M : nb_dec_cap;
     } else {
         const int nbp = nb_for(words16, in->nb_cap);

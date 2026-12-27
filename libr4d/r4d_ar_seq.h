@@ -208,10 +208,14 @@ __device__ __forceinline__ void r4d_archk_put(unsigned int h, unsigned int* peer
 
 // Reader: every thread of the block calls this after the handshake; `rehash(h)` adds the thread's
 // share of the bytes the block is about to read, with the same loads the kernel then makes.
+// When `host_mirror` is true (host-mailbox `md != 0`, where `rehash` writes 16B words to `my_stage`
+// that other waves read across CU boundaries), drain vector stores and invalidate GL0 via
+// `__syncthreads()` once `s_ckok` succeeds; over P2P (`host_mirror == false`), stay LDS-only.
 template <typename F>
 __device__ __forceinline__ void r4d_archk_wait(unsigned int* my_flags, unsigned int nbw,
                                                unsigned int slot, unsigned int b,
-                                               unsigned int seq, const F& rehash) {
+                                               unsigned int seq, const F& rehash,
+                                               bool host_mirror = true) {
   __shared__ unsigned int s_ckw[32];
   __shared__ unsigned int s_ckok;
   const unsigned int tid = threadIdx.x, nt = blockDim.x;
@@ -235,10 +239,17 @@ __device__ __forceinline__ void r4d_archk_wait(unsigned int* my_flags, unsigned 
       s_ckok = ok ? 1u : 0u;
     }
     r4d_archk_lds_barrier();
-    if (s_ckok) return;
+    if (s_ckok) {
+      if (host_mirror) __syncthreads();
+      return;
+    }
     r4d_archk_lds_barrier();   // s_ckw and s_ckok are rewritten by the next try
-    /* Drop the vector caches, so the next try reads the bytes from where the push lands. */
+    /* Drop the vector and scalar caches, so the next try reads fresh bytes and metadata from where
+     * the push lands (global_inv alone leaves gfx1201 K$ stale on wave-uniform scalar loads). */
     __builtin_amdgcn_fence(__ATOMIC_ACQUIRE, "");
+#if defined(__GFX12__)
+    asm volatile("s_dcache_inv\n\ts_wait_kmcnt 0x0" ::: "memory");
+#endif
     __builtin_amdgcn_s_sleep(2);
   }
 }
@@ -360,8 +371,12 @@ __device__ __forceinline__ void r4d_ar_word_handshake(unsigned int* peer_flags,
     r4d_lds_barrier();
     if (s_wok) return;
     r4d_lds_barrier();   // s_wchk and s_wok are rewritten by the next try
-    /* Drop the vector caches, so the next try reads the bytes from where the push lands. */
+    /* Drop the vector and scalar caches, so the next try reads fresh bytes and metadata from where
+     * the push lands (global_inv alone leaves gfx1201 K$ stale on wave-uniform scalar loads). */
     __builtin_amdgcn_fence(__ATOMIC_ACQUIRE, "");
+#if defined(__GFX12__)
+    asm volatile("s_dcache_inv\n\ts_wait_kmcnt 0x0" ::: "memory");
+#endif
     __builtin_amdgcn_s_sleep(2);
   }
 }
