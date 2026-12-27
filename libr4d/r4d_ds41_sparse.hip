@@ -2171,7 +2171,7 @@ long lin_stride(const RadTensor& t) {
 bool aligned(const void* p, unsigned bytes) { return ((uintptr_t)p & (uintptr_t)(bytes - 1)) == 0; }
 
 constexpr int kDsChunk = 8192;                       /* index_topk's split: positions a chunk */
-constexpr int kDsSplitRows = 96;                     /* ... at up to this many rows (covers c1..c16) */
+constexpr int kDsSplitRows = 256;                    /* ... at up to a full index_score run (1M ctx) */
 constexpr int kDsSplitMinChunks = 4;                 /* ... over at least this many chunks */
 constexpr int kDsSplitMaxK = 2048;
 constexpr int kDsMergeCh = 16;                       /* chunks' top 512 one merge workgroup holds */
@@ -2569,7 +2569,7 @@ __global__ __launch_bounds__(NT) void ds_topk_select_512(DsSplitArgs a) {
     const unsigned m = blockIdx.y, t = threadIdx.x, c = blockIdx.x;
     const int first = STAGE == 3 ? c * kDsMergeCh : c;
     const long off = (m * a.nch + first) * 512L;
-    const int base = c * 8192;
+    const long base = (long)c * (long)kDsChunk;       /* long: 1M+ positions never wrap */
     __shared__ DsTopkHist<REP> s;
     unsigned key[U];
     if constexpr (STAGE < 2) {
@@ -2584,7 +2584,7 @@ __global__ __launch_bounds__(NT) void ds_topk_select_512(DsSplitArgs a) {
 #pragma unroll
         for (int i = 0; i < U; i++) {
             const unsigned j = i * NT + t;
-            key[i] = (base + j < reach) ? get(j) : 0;
+            key[i] = (base + (long)j < reach) ? get(j) : 0;
         }
     } else {
         const unsigned n = (STAGE == 3 ? min(a.nch - first, kDsMergeCh) : a.nch) * 512;
@@ -2598,7 +2598,7 @@ __global__ __launch_bounds__(NT) void ds_topk_select_512(DsSplitArgs a) {
     ds_topk_pick<NT, REP>(key, &s);
     if constexpr (STAGE == 1) {
         const unsigned n = ds_topk_emit_keys<NT, REP>(key, &s, [&](unsigned j, unsigned rank, unsigned k) {
-            a.cand[off + rank] = ((unsigned long long)k << 32) | (base + j);
+            a.cand[off + rank] = ((unsigned long long)k << 32) | (unsigned long long)(uint32_t)(base + (long)j);
         });
         if (!t) a.cnt[m * a.nch + c] = n;
     } else if constexpr (STAGE == 3) {
@@ -2680,8 +2680,12 @@ int index_topk_body(const RadArgs* a, RadStream stream) {
      * longer row merges groups of sixteen first (up to 16 * 16 chunks, 2 Mi positions). Use only the
      * split scratch, with the usual fallback when unavailable. */
     // The ordinary path wins at 2048 columns on gfx1201, including chained launches.
-    const bool reg = t.K == 512 && t.M <= 32 && t.C > 2048 && t.C <= kDsMergeCh * kDsMergeCh * kDsChunk &&
-                     (t.ratio == 1 || t.ratio == 2);
+    /* PR #611: register-held 8-key/thread radix select (4.4 KiB LDS) for every C > 2048 up to
+     * 2 Mi positions, including full 256-row index_score runs at > 256K / 1M context; stage 2
+     * merges <= 16 chunks in registers and groups of 16 in a third launch beyond that. The
+     * cacheless radix fallback keeps kDsCache (16 KiB) + DsSelShared (8.3 KiB) < 32 KiB LDS. */
+    const bool reg = t.K == 512 && t.M <= kDsSplitRows && t.C > 2048 &&
+                     t.C <= kDsMergeCh * kDsMergeCh * kDsChunk && (t.ratio == 1 || t.ratio == 2);
     if (reg && t.C <= kDsChunk) {
         DsSplitArgs sp{ t, nullptr, nullptr, 1, kDsChunk };
         if (chain) return ds_topk_radix_go<1024, 4, r4dchain>(stream, sp);

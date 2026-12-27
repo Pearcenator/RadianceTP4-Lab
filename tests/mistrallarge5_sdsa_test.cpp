@@ -331,8 +331,9 @@ TEST(sdsa_fp8_row_i8g128_fuses_attn_quant) {
     CHECK_EQ(n_had_long, 3);
 }
 
-/* The score buffer is flat 1D (256 MiB = 128 * 524288 floats at 524288 max_ctx) and packs rows
- * against live_cols: short contexts fit in one slice, while full-context steps slice at 128 rows. */
+/* The score buffer is flat 1D (64 MiB = 64 * 524288 floats at 524288 max_ctx, capped by
+ * Sdsa::plane_rows) and packs rows against live_cols: short contexts fit in one slice, while
+ * full-context steps slice at kScoreSliceAlign rows. */
 TEST(sdsa_slices_scoring_past_the_plane) {
     const Geom g = sdsa_geom(false, 1, 0, 512, 524288);
     auto x = build(g, false);
@@ -341,7 +342,7 @@ TEST(sdsa_slices_scoring_past_the_plane) {
     const RecBuf* sbuf = find_b(B.b, "sdsa.scores");
     REQUIRE(sbuf);
     CHECK_EQ(sbuf->d.rank, 1);
-    CHECK_EQ(sbuf->d.shape[0], (int64_t)128 * 524288);
+    CHECK_EQ(sbuf->d.shape[0], (int64_t)64 * 524288);
     std::vector<std::string> ops;
     run_step(B, {}, { 256, 256 }, 512, &ops, 2500);
     int n_score = 0;
@@ -882,8 +883,10 @@ TEST(nemo_tp4_stripes_own_one_quarter_index_and_merge_every_slice) {
         std::vector<std::string> ops;
         run_step(*x, { 1 }, { 258 }, 260, &ops, 5000);
         CHECK_EQ(std::count(ops.begin(), ops.end(), "nemo_tp4_index_store"), 2);
-        CHECK_EQ(std::count(ops.begin(), ops.end(), "nemo_tp4_candidates"), 4);
-        CHECK_EQ(std::count(ops.begin(), ops.end(), "nemo_tp4_merge_plane"), 4);
+        /* 64 MiB score arena / 262144 cols = 64 rows a slice: 128 rows a rank = 2 slices a step,
+         * two steps of 512 rows over two layers = 10 full slices (plus the partial tail). */
+        CHECK_EQ(std::count(ops.begin(), ops.end(), "nemo_tp4_candidates"), 10);
+        CHECK_EQ(std::count(ops.begin(), ops.end(), "nemo_tp4_merge_plane"), 10);
         for (size_t i = 0; i < ops.size(); ++i) {
             if (ops[i] != "nemo_tp4_candidates") continue;
             REQUIRE(i + 3 < ops.size());
