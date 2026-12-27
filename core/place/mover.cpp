@@ -3747,8 +3747,34 @@ int Mover::dma_batch(const RadCopySeg* segs, const int32_t* recs, int k, int* wo
     /* The engine reads and writes memory past the L2, in both directions: a source on this card
      * may hold a copy kernel's writes in the L2, and a dirty line of a destination on this card
      * could be written back over the copied bytes later. A system-scope release ahead of the
-     * patch the ride completes on writes both back first. */
-    if (rad_event_record(wb_, compute_) < 0) {
+     * patch the ride completes on writes both back first. A host-pinned source (a pool_ptr
+     * range) has no L2-resident copy-kernel writes, and destination slots are invalidated in
+     * retire() once the copy lands, so when every segment in this batch is host->device the
+     * write-back is redundant; record it only when at least one source is a device slot.
+     * (Contiguous segments are deliberately not merged into one rad_xp_list: a list clears
+     * a single completion word, but every move owns its own event/word, so a merged list
+     * would leave the other events uncompleted -- and RAD_E_FULL partial handling is
+     * per-move. One list per move stays atomic.) */
+    bool any_device_src = false;
+    for (int i = 0; i < k && !any_device_src; ++i) {
+        const uintptr_t s = (uintptr_t)segs[i].src;
+        bool host_pinned = false;
+        for (const ClassPools& cp : pools_) {
+            uintptr_t lo = 0, hi = 0;
+            if (cp.host_arena && cp.host_arena->base && cp.host_arena->own_bytes > 0) {
+                lo = (uintptr_t)cp.host_arena->base;
+                hi = lo + (uintptr_t)cp.host_arena->own_bytes;
+            } else if (cp.pool_base && cp.stride > 0 && cp.pool.capacity() > 0) {
+                lo = (uintptr_t)cp.pool_base;
+                hi = lo + (uintptr_t)(cp.pool.capacity() * cp.stride);
+            } else {
+                continue;
+            }
+            if (s >= lo && s < hi) { host_pinned = true; break; }
+        }
+        any_device_src = !host_pinned;
+    }
+    if (any_device_src && rad_event_record(wb_, compute_) < 0) {
         if (!chained) rad_ride_release(mark, compute_, 1);
         complete_unhanded(0, armed);
         *words = 0;
