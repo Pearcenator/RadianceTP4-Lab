@@ -170,6 +170,7 @@ private:
     RadTensor               t_[kRowTablesMax]{};
     int64_t                 m_ = 0, pages_ = 0;
     RowPrefetchScratch      s_;
+    RowPrefetchScratch      s2_;   /* second shard's scratch, only for m_ > 4096 */
 };
 
 /* ------------------------------------------------------------------ implementation */
@@ -182,7 +183,7 @@ void row_runs_merge(std::vector<PageRun>* runs);
 
 template <class Emit>
 int64_t row_page_runs(const RowPrefetch& rp, const RadTensor& ids, int64_t m, const RadTensor* t,
-                      int64_t page, RowPrefetchScratch* s, Emit&& emit) {
+                      int64_t page, RowPrefetchScratch* s, Emit&& emit, int64_t begin = 0) {
     if (rp.n <= 0 || m <= 0 || page <= 0 || !ids.data) return 0;
     int64_t probe;
     if (!row_id_at(ids, 0, &probe)) return -1;
@@ -205,7 +206,7 @@ int64_t row_page_runs(const RowPrefetch& rp, const RadTensor& ids, int64_t m, co
     const size_t cap = s->cap ? s->cap : 1024;
     const bool remember = !s->recent.empty() && (uint64_t)m > cap / (unsigned)rp.n;
     if (remember) std::fill(s->recent.begin(), s->recent.end(), -1);
-    for (int64_t i = 0; i < m && go; ++i) {
+    for (int64_t i = begin; i < m && go; ++i) {
         int64_t id;
         row_id_at(ids, i, &id);
         id -= rp.voff;
