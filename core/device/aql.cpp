@@ -255,6 +255,7 @@ struct Dev {
     uint32_t    kfd_id = 0;             /* the driver's gpu_id: its sysfs and ioctls name it so */
     int         process_vram_fd = -1;   /* passive KFD counter, held for the backend's lifetime */
     uint32_t    n_cu = 0;               /* compute unit count (HSA_AMD_AGENT_INFO_COMPUTE_UNIT_COUNT) */
+    int         cp_queues = 0;          /* hardware compute HQDs (KFD topology `num_cp_queues`) */
     bool        host_kargs = false;     /* no large BAR: the argument ring lives in host memory */
     /* The card's host data path flush register (HSA_AMD_AGENT_INFO_HDP_FLUSH), where the host
      * writes arguments into VRAM; see host_writes_out. */
@@ -368,6 +369,24 @@ int vram_host_writable(uint32_t gpu_id) {
     return banks == 0 ? -1 : priv ? 0 : 1;
 }
 
+/* Hardware compute queue slots (HQDs) on card `gpu_id` from KFD topology (`num_cp_queues`), or 0
+ * when unreadable. Opening more compute queues than this forces MES to time-slice them. */
+int topo_cp_queues(uint32_t gpu_id) {
+    const int n = gpu_id ? topo_node(gpu_id) : -1;
+    if (n < 0) return 0;
+    char path[96];
+    std::snprintf(path, sizeof path, "/sys/class/kfd/kfd/topology/nodes/%d/properties", n);
+    FILE* f = std::fopen(path, "r");
+    if (!f) return 0;
+    char key[128];
+    unsigned long long v = 0;
+    int queues = 0;
+    while (std::fscanf(f, "%127s %llu", key, &v) == 2)
+        if (!std::strcmp(key, "num_cp_queues")) { queues = (int)v; break; }
+    std::fclose(f);
+    return queues > 0 ? queues : 0;
+}
+
 hsa_status_t collect_gpu(hsa_agent_t a, void* data) {
     hsa_device_type_t t;
     if (hsa_agent_get_info(a, HSA_AGENT_INFO_DEVICE, &t) != HSA_STATUS_SUCCESS) return HSA_STATUS_SUCCESS;
@@ -479,6 +498,7 @@ bool init_devices() {
             return false;
         }
         Dev& dev = g.dev[(size_t)i];
+        dev.cp_queues = dev.kfd_id ? topo_cp_queues(dev.kfd_id) : 0;
         if (host_pid && dev.kfd_id) {
             char path[128];
             std::snprintf(path, sizeof path, "/sys/class/kfd/kfd/proc/%ld/vram_%u",
@@ -2607,6 +2627,11 @@ int a_stream_create_impl(RadStream* out, int high_priority, bool auxiliary) {
     if (ord < kMaxDevices) {
         Stream* r = nullptr;
         {
+            /* Pipe parity is q_seq & 1 (creation order). Priority is fixed at creation, so
+             * only a spare with the requested priority can be reused; among those, prefer the
+             * pipe the caller asks for (lane 1 / high -> parity 1, lane 0 / normal -> parity 0),
+             * then the parity with fewer live queues on the card, then oldest-first. */
+            const uint8_t want_pipe = high_priority ? 1u : 0u;
             std::lock_guard<std::mutex> lk(g_spare_mu);
             auto& v = g_spare[ord];
             if (!v.empty()) {
@@ -2636,10 +2661,10 @@ int a_stream_create_impl(RadStream* out, int high_priority, bool auxiliary) {
                 for (auto it = v.begin(); it != v.end(); ++it) {
                     if ((*it)->high != want_high) continue;
                     if (fallback == v.end()) fallback = it;
-                    if (prefer_parity < 0 || (int)((*it)->q_seq & 1u) == prefer_parity) {
+                    if ((int)((*it)->q_seq & 1u) == (int)want_pipe) { chosen = it; break; }
+                    if (chosen == v.end() && prefer_parity >= 0 &&
+                        (int)((*it)->q_seq & 1u) == prefer_parity)
                         chosen = it;
-                        break;
-                    }
                 }
                 if (chosen == v.end()) chosen = fallback;
                 if (chosen != v.end()) {
@@ -2894,6 +2919,11 @@ void a_stream_counts(int ord, int* open, int* idle) {
     if (idle) *idle = k;
 }
 
+int a_cp_queues(int ord) {
+    if (ord < 0 || ord >= (int)G().dev.size()) return 0;
+    return G().dev[(size_t)ord].cp_queues;
+}
+
 /* Card `ord`'s kept queues destroyed until `keep` are left, the number destroyed. A queue takes
  * about 41 MiB of the card (its context save area, mostly), and the kept ones are what a model
  * that needs nearly all of a card is short of.
@@ -2924,11 +2954,17 @@ int a_stream_trim(int ord, int keep) {
         }
         left = g_spare[ord].size();
         auto& v = g_spare[ord];
+        size_t parity_cnt[2] = { 0, 0 };
+        for (const Stream* s : v) ++parity_cnt[s->q_seq & 1u];
+        const bool keep_both_pipes = keep >= 2 && parity_cnt[0] > 0 && parity_cnt[1] > 0;
         for (size_t i = v.size(); i > 0 && left > (size_t)std::max(keep, 0); --i) {
             Stream* cand = v[i - 1];
             if (cand->drain_refs.load(std::memory_order_acquire) > 0) continue;
+            const uint8_t p = cand->q_seq & 1u;
+            if (keep_both_pipes && parity_cnt[p] <= 1) continue;
             go.push_back(cand);
             v.erase(v.begin() + (long)(i - 1));
+            --parity_cnt[p];
             --left;
         }
     }
@@ -7107,6 +7143,7 @@ const DeviceBackend* aql_backend_if_present(void) {
         g_aql.vmem_trim = a_vmem_trim;
         g_aql.vmem_trim_bytes = a_vmem_trim_bytes;
         g_aql.stream_counts = a_stream_counts;
+        g_aql.cp_queues = a_cp_queues;
         g_aql.stream_trim = a_stream_trim;
         g_aql.trim_idle = a_trim_idle;
         g_aql.process_vram = a_process_vram;

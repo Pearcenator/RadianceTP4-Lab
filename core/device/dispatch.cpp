@@ -617,6 +617,10 @@ void dev_stream_counts(int device, int* open, int* idle) {
     if (dev()->stream_counts) dev()->stream_counts(device, open, idle);
 }
 
+int dev_cp_queues(int device) {
+    return dev()->cp_queues ? dev()->cp_queues(device) : 0;
+}
+
 int dev_stream_trim(int device, int keep) {
     return dev()->stream_trim ? dev()->stream_trim(device, keep) : 0;
 }
