@@ -1574,7 +1574,9 @@ int sink_body(const RadArgs* a, RadStream stream) {
     bool last_reduce = false;
     static const bool s_last_reduce_env = []() {
         const char* e = std::getenv("RADIANCE_MLA_LAST_REDUCE");
-        return e && e[0] == '1';
+        /* Default ON: the gate below still requires splits>1 && !fused &&
+         * rows<=32 && rows*grid_y<=kMaxMlaSinkCtr. =0 is the kill-switch. */
+        return !e || e[0] != '0';
     }();
     if (s_last_reduce_env && splits > 1 && !fused && rows <= kMaxMlaSinkRows &&
         rows * (long)grid_y <= kMaxMlaSinkCtr) {
