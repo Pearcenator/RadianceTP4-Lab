@@ -423,7 +423,7 @@ int Engine::conf_decide() {
     std::vector<Scheduler::ConfRow> rows((size_t)n);
     Sampler& smp = ranks_[0]->sampler;
     for (int i = 0; i < n; ++i) {
-        const StepSlot& S = slots_host_[block_row_[(size_t)i].card];
+        const StepSlot& S = slots_host_[block_row_[(size_t)i].card - slots_lo_];
         float* z = &conf_z_[(size_t)i * DraftConfSeq::kPos];
         conf_got_[(size_t)i] = conf_logits(i, S, steps, z);
         Scheduler::ConfRow& r = rows[(size_t)i];
@@ -870,7 +870,8 @@ void Engine::depth_log_step(const RadBatch* b, const StepOut& so) {
                  serial_done_, serial_rows_, (int)depth_load_step_, e.c_str(), d.c_str());
 }
 
-/* Wave 2C: lock-free serial adaptive depth (RADIANCE_ML5_SERIAL_NOSYNC=1) and EVICT selective
+/* Wave 2C: lock-free serial adaptive depth (default on; RADIANCE_ML5_SERIAL_NOSYNC=0 restores
+ * the strict sync law, mirroring the block path's depth_nosync_) and EVICT selective
  * speculation (RADIANCE_ML5_EVICT_STOP=<0..1>, default 0=off). Both preserve 0.0000-KLD exactness:
  * - serial_nosync uses each sequence's previous completed step's EMA depth (updated in
  *   finish_serial_drafter after step_end_ has already landed couple_readback_) so
@@ -880,9 +881,22 @@ void Engine::depth_log_step(const RadBatch* b, const StepOut& so) {
 static bool serial_depth_nosync_on() {
     static const bool on = [] {
         const char* v = std::getenv("RADIANCE_ML5_SERIAL_NOSYNC");
-        return v && v[0] == '1' && v[1] == '\0';
+        return !(v && *v && std::strcmp(v, "0") == 0);
     }();
     return on;
+}
+
+/* Read back only StepSlots [lo, hi): the drafting rows' span, widened by the caller over
+ * the current plan's cards, instead of all cfg_.max_seqs slots. finish_* and conf_decide
+ * read only drafting-row and plan-entry cards, all inside the span. */
+int Engine::copy_slots_span(Rank& r0, int lo, int hi) {
+    if (lo < 0) lo = 0;
+    if (hi > cfg_.max_seqs) hi = cfg_.max_seqs;
+    if (hi <= lo) { slots_lo_ = lo; return RAD_OK; }
+    slots_lo_ = lo;
+    return rad_memcpy_async(slots_host_ + lo,
+                            reinterpret_cast<const char*>(r0.step_slots) + (int64_t)lo * sizeof(StepSlot),
+                            (int64_t)(hi - lo) * (int64_t)sizeof(StepSlot), r0.ctx.stream());
 }
 static double serial_evict_stop() {
     static const double stop = [] {
@@ -1130,17 +1144,32 @@ int Engine::issue_serial_drafter(int step, StepOut& so) {
      * history (Scheduler::serial_batch). */
     RAD_TRY(advance_all(ADV_TAKE, serial_done_, true, n));
     Rank& r0 = *ranks_[0];
-    if (mtp_couple_) {
+    auto issue_couple = [&]() -> int {
+        if (!mtp_couple_) return RAD_OK;
         /* Rounds 1..done of the drafting rows, on the same stream as the slots below. */
         const void* state = r0.ctx.buf_ptr(couple_state_buf_);
         if (!state || serial_done_ > (int)drafter_.depth) return RAD_E_STATE;
         const int64_t pitch = couple_rows_ * (int64_t)sizeof(RadMtpCoupleState);
-        RAD_TRY(rad_memcpy_2d_async(couple_readback_, pitch, state, pitch,
-                                    (int64_t)n * (int64_t)sizeof(RadMtpCoupleState), serial_done_,
-                                    r0.ctx.stream()));
+        return rad_memcpy_2d_async(couple_readback_, pitch, state, pitch,
+                                   (int64_t)n * (int64_t)sizeof(RadMtpCoupleState), serial_done_,
+                                   r0.ctx.stream());
+    };
+    /* Only the drafting rows and the current plan's cards are ever read back; copy that
+     * span. Under nosync the couple plane only feeds the EMA in finish_serial_drafter,
+     * so defer it behind the slots the acceptance check reads first. */
+    int lo = cfg_.max_seqs, hi = 0;
+    for (int i = 0; i < n; ++i) {
+        lo = std::min(lo, (int)serial_row_[(size_t)i].card);
+        hi = std::max(hi, (int)serial_row_[(size_t)i].card + 1);
     }
-    RAD_TRY(rad_memcpy_async(slots_host_, r0.step_slots,
-                             (int64_t)cfg_.max_seqs * (int64_t)sizeof(StepSlot), r0.ctx.stream()));
+    for (const StepEntry& e : sched_.plan().e) {
+        if (e.card >= 0) { lo = std::min(lo, (int)e.card); hi = std::max(hi, (int)e.card + 1); }
+    }
+    if (hi <= lo) { lo = 0; hi = 0; }
+    const bool defer_couple = depth_cfg_.on && serial_depth_nosync_on();
+    if (!defer_couple) RAD_TRY(issue_couple());
+    RAD_TRY(copy_slots_span(r0, lo, hi));
+    if (defer_couple) RAD_TRY(issue_couple());
     return RAD_OK;
 }
 
@@ -1159,7 +1188,7 @@ int Engine::finish_serial_drafter(const StepOut& so) {
         for (size_t i = 0; i < plan.e.size(); ++i) {
             const StepEntry& e = plan.e[i];
             if (so.first_row[i] < 0) continue;
-            const StepSlot& S = slots_host_[e.card];   /* in range: the builder refuses others */
+            const StepSlot& S = slots_host_[e.card - slots_lo_];   /* in range: the builder refuses others */
             if (S.acc != so.accepted[i] || S.tok[0] != so.token[i]) {
                 const int32_t d0 = (e.n_spec > 0 && e.draft) ? e.draft[0] : -1;
                 const int32_t y0 = (so.first_row[i] >= 0 && (size_t)so.first_row[i] < so.rows.size())
@@ -1204,7 +1233,7 @@ int Engine::finish_serial_drafter(const StepOut& so) {
     const int rounds = serial_rounds_, done = serial_done_;
     draft_out_.assign((size_t)serial_rows_ * (size_t)rounds, 0);
     for (int i = 0; i < serial_rows_; ++i) {
-        const StepSlot& S = slots_host_[serial_row_[(size_t)i].card];
+        const StepSlot& S = slots_host_[serial_row_[(size_t)i].card - slots_lo_];
         for (int rd = 1; rd <= done; ++rd)
             draft_out_[(size_t)i * (size_t)rounds + (size_t)(rd - 1)] = S.tok[rd];
     }
@@ -1242,7 +1271,7 @@ int Engine::finish_serial_drafter(const StepOut& so) {
         }
         if (mtp_couple_)
             RAD_TRY(bind_couple(seq, i, row_nodes, rc == RAD_OK, serial_row_[(size_t)i].card));
-        /* Lock-free serial EMA update (RADIANCE_ML5_SERIAL_NOSYNC=1): couple_readback_ has already
+        /* Lock-free serial EMA update (default; RADIANCE_ML5_SERIAL_NOSYNC=0 restores sync law): couple_readback_ has already
          * landed behind step_end_ (zero extra sync), so update each sequence's adaptive depth cut
          * for the NEXT step AFTER set_draft/bind_couple consumed this step's depth_of_[i].
          * When RADIANCE_ML5_EVICT_STOP > 0, round-1 eviction reads DRAFT_DEPTH_TOP ONLY. */
@@ -1314,7 +1343,7 @@ int Engine::bind_couple(uint64_t seq, int i, int done, bool drafted, int32_t car
     std::string why;
     const int bs = mtp_couple_bind_rounds(bp, couple_draw_stage_[couple_stage_slot_][(size_t)i],
                                           &couple_readback_[(size_t)i], (int)couple_rows_, done,
-                                          slots_host_[card], meta_.n_vocab, couple_bound_,
+                                          slots_host_[card - slots_lo_], meta_.n_vocab, couple_bound_,
                                           &n_bound, &why, &n_malformed);
     if (bs < 0) { RAD_ERR("%s", why.c_str()); return bs; }
     if (n_malformed > 0 && !couple_malformed_note_) {
@@ -1613,17 +1642,31 @@ int Engine::issue_block_drafter(int step, StepOut& so) {
     RAD_TRY(block_pass(qb, "query", step));
     RAD_TRY(advance_all(ADV_BTAKE, steps, true, n));
     Rank& r0 = *ranks_[0];
-    if (mtp_couple_) {
+    auto issue_couple = [&]() -> int {
+        if (!mtp_couple_) return RAD_OK;
         /* Positions 1..steps of the drafting rows, on the stream of the slots below. */
         const void* state = r0.ctx.buf_ptr(couple_state_buf_);
         if (!state || steps > (int)drafter_.depth) return RAD_E_STATE;
         const int64_t pitch = couple_rows_ * (int64_t)sizeof(RadMtpCoupleState);
-        RAD_TRY(rad_memcpy_2d_async(couple_readback_, pitch, state, pitch,
-                                    (int64_t)n * (int64_t)sizeof(RadMtpCoupleState), steps,
-                                    r0.ctx.stream()));
+        return rad_memcpy_2d_async(couple_readback_, pitch, state, pitch,
+                                   (int64_t)n * (int64_t)sizeof(RadMtpCoupleState), steps,
+                                   r0.ctx.stream());
+    };
+    int lo = cfg_.max_seqs, hi = 0;
+    for (int i = 0; i < n; ++i) {
+        lo = std::min(lo, (int)block_row_[(size_t)i].card);
+        hi = std::max(hi, (int)block_row_[(size_t)i].card + 1);
     }
-    RAD_TRY(rad_memcpy_async(slots_host_, r0.step_slots,
-                             (int64_t)cfg_.max_seqs * (int64_t)sizeof(StepSlot), r0.ctx.stream()));
+    for (const StepEntry& e : sched_.plan().e) {
+        if (e.card >= 0) { lo = std::min(lo, (int)e.card); hi = std::max(hi, (int)e.card + 1); }
+    }
+    if (hi <= lo) { lo = 0; hi = 0; }
+    /* Under depth_nosync_ the couple plane only feeds the EMA in finish_block_drafter,
+     * so defer it behind the slots the acceptance check reads first. */
+    const bool defer_couple = depth_nosync_ && depth_cfg_.on;
+    if (!defer_couple) RAD_TRY(issue_couple());
+    RAD_TRY(copy_slots_span(r0, lo, hi));
+    if (defer_couple) RAD_TRY(issue_couple());
     block_rows_ = n;
     /* --draft-confidence: the head rows of the query pass, behind the slots, then the fence
      * conf_decide waits on. Only what the pass wrote: n sequences of `block` rows. */
@@ -1744,7 +1787,7 @@ int Engine::finish_block_drafter(const StepOut& so) {
         for (size_t i = 0; i < plan.e.size(); ++i) {
             const StepEntry& e = plan.e[i];
             if (so.first_row[i] < 0) continue;
-            const StepSlot& S = slots_host_[e.card];   /* in range: the builder refuses others */
+            const StepSlot& S = slots_host_[e.card - slots_lo_];   /* in range: the builder refuses others */
             if (S.acc != so.accepted[i] || S.tok[0] != so.token[i]) {
                 const int32_t d0 = (e.n_spec > 0 && e.draft) ? e.draft[0] : -1;
                 const int32_t y0 = (so.first_row[i] >= 0 && (size_t)so.first_row[i] < so.rows.size())
@@ -1767,7 +1810,7 @@ int Engine::finish_block_drafter(const StepOut& so) {
     const int steps = block_steps_;
     draft_out_.assign((size_t)block_rows_ * (size_t)steps, 0);
     for (int i = 0; i < block_rows_; ++i) {
-        const StepSlot& S = slots_host_[block_row_[(size_t)i].card];
+        const StepSlot& S = slots_host_[block_row_[(size_t)i].card - slots_lo_];
         for (int j = 0; j < steps; ++j)
             draft_out_[(size_t)i * (size_t)steps + (size_t)j] = S.tok[1 + j];
     }
@@ -1788,7 +1831,7 @@ int Engine::finish_block_drafter(const StepOut& so) {
          * tree's parents come from the same slot, as ADV_BTAKE took them. */
         if (!r0.sampler.allows_speculation(block_row_[(size_t)i].seq)) continue;
         const uint64_t seq = block_row_[(size_t)i].seq;
-        const StepSlot& S = slots_host_[block_row_[(size_t)i].card];
+        const StepSlot& S = slots_host_[block_row_[(size_t)i].card - slots_lo_];
         /* --draft-confidence: the window conf_decide chose (0 = a plain row), the one the step issued
          * ahead was planned with. */
         const int k_conf = conf_on_ && (size_t)i < conf_k_.size() ? conf_k_[(size_t)i] : -1;

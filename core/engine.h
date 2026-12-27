@@ -1109,6 +1109,14 @@ private:
     int  step_state_init();
     void step_state_fini();
     StepSlot*            slots_host_ = nullptr;
+    int                  slots_lo_ = 0;   /* first card copied into slots_host_ this issue:
+                                           * only the span covering the drafting rows and
+                                           * the current plan's cards is read back, so
+                                           * finish_* / conf_decide index slots_host_
+                                           * by card - slots_lo_ */
+    /* Read back only StepSlots [lo, hi) instead of all cfg_.max_seqs slots; the
+     * caller bounds the span by the drafting rows and the current plan's cards. */
+    int                  copy_slots_span(Rank& r0, int lo, int hi);
 
     /* --draft-coupling (engine_draft.cpp). The head declares `mtp_couple_draws` and
      * `mtp_couple_state`; the engine stages one draw per drafting row before the serial passes and
