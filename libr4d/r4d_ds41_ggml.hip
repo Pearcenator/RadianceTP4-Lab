@@ -4102,6 +4102,7 @@ int gg_moe(const RadArgs* a, RadStream s, bool gemv) {
      * pass (decode, a speculative verify pass and a short prefill agree). */
     /* IQ2_XXS experts over the decode band: the bf16 WMMA of r4d_ggml_wmma.hip. An expert's row has
      * the bits of gemm_nt_ggml's for that row (the same tile code), whatever the pass holds. */
+    bool wmma_declined = false;
     if (T <= kMdMaxT && ty == GG_IQ2_XXS && gg_al16(A_->data, x_ld)) {
         const int wr = r4d_ggml_wmma_moe(table ? nullptr : W->data, table ? (const void* const*)W->data : nullptr,
                                          w_ld, w_es, A_->data, x_ld, (const int32_t*)so->data,
@@ -4109,8 +4110,13 @@ int gg_moe(const RadArgs* a, RadStream s, bool gemv) {
                                          a_sorted ? 1 : 0, (int)AR, Y->data, y_ld, (int)N, (int)K, s,
                                          chain ? 1 : 0);
         if (wr != 1) return wr;
+        wmma_declined = true;
     }
-    if (T <= kMdMaxT && (ty == GG_IQ1_S || ty == GG_IQ2_XXS)) {
+    /* Layer-0 IQ2_XXS at tokens >= 2: prefer the multi-row gg_md below (XM up to kMdXM)
+     * over the single-row gg_launch_mdd when the WMMA band declines (unaligned x, or
+     * wr == 1). tokens == 1 keeps mdd. The generic band keeps the same chain gate. */
+    const bool iq2_md_first = ty == GG_IQ2_XXS && tokens >= 2 && (!gg_al16(A_->data, x_ld) || wmma_declined);
+    if (T <= kMdMaxT && (ty == GG_IQ1_S || ty == GG_IQ2_XXS) && !iq2_md_first) {
         const long long tbd = gg_r16(ty == GG_IQ1_S ? kMddTab1 : kMddTab2);
         const long long meta = gg_r16(8LL * kMdMaxT + 4LL * (3 * kMdMaxT + 1 + 3));
         const long long temp = gg_r16(8 * ne + 4 * (ne + 1) + 12 * T);
