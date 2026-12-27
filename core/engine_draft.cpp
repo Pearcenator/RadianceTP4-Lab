@@ -1505,7 +1505,7 @@ int Engine::release_draft_pass(const RadBatch* db, bool join) {
 
 /* One drafter pass through the barrier. Neither pass samples (no logits in the context pass; the
  * query pass has its own selector), so the sampler chain is zero rows. */
-int Engine::block_pass(const RadBatch* db, const char* what, int step) {
+int Engine::block_pass(const RadBatch* db, const char* what, int step, bool join) {
     for (auto& rk : ranks_) {
         int s = rk->sampler.build_greedy(0);
         if (s < 0) {
@@ -1513,12 +1513,19 @@ int Engine::block_pass(const RadBatch* db, const char* what, int step) {
             return s;
         }
     }
-    const int s = release_draft_pass(db);
+    /* join=false (context pass): the done handshake is deferred (draft_pending_) so the
+     * checkpoint save between the passes overlaps the ranks issuing it; the query pass's own
+     * join subsumes it, and join_pending_draft() covers early returns with no query pass.
+     * Rank threads issue passes sequentially on one stream each, so the query pass's K/V
+     * reads are stream-ordered behind the context pass's writes on every rank -- no host
+     * wait is needed for buffer safety. A rank failure surfaces in step_status_ at the
+     * next join (join=false always returns RAD_OK). */
+    const int s = release_draft_pass(db, join);
     if (s < 0)
         RAD_ERR("drafter '%s': %s pass of step %d failed: %s -- the engine cannot continue",
                 drafter_.name, what, step, rad_strerror(s));
-    /* Probe after each pass; by the step loop's dump these buffers hold stale values. */
-    if (s >= 0) dump_buffers(ranks_[0]->ctx, step, what);
+    /* Probe after each joined pass; by the step loop's dump these buffers hold stale values. */
+    if (join && s >= 0) dump_buffers(ranks_[0]->ctx, step, what);
     return s;
 }
 
@@ -1619,7 +1626,7 @@ int Engine::issue_block_drafter(int step, StepOut& so) {
     }
     if (cb) {
         if (tree_) RAD_TRY(advance_all(ADV_CTXTREE, 0, false));
-        RAD_TRY(block_pass(cb, "context", step));
+        RAD_TRY(block_pass(cb, "context", step, /*join=*/false));
     }
     /* A snapshot carrying the drafter's window is saved now, with the step's context rows stored
      * and before the query pass (save_checkpoints). It cannot be deferred past the query pass:
@@ -1652,9 +1659,12 @@ int Engine::issue_block_drafter(int step, StepOut& so) {
         ckpt_save_skip_ = !cb;
         const int ss = save_checkpoints();
         ckpt_save_skip_ = false;
+        /* The snapshot copy is stream-ordered behind the context pass, but a failure in the
+         * unjoined context pass must surface here rather than be lost with no query pass. */
+        if (const int js = join_pending_draft(); js < 0) return js;
         RAD_TRY(ss);
     }
-    if (n <= 0) return RAD_OK;
+    if (n <= 0) { (void)join_pending_draft(); return RAD_OK; }
     BatchBuilder::BuildFault qf;
     const RadBatch* qb = sched_.block_query(step, &qf);
     if (!qb) {
@@ -1666,12 +1676,15 @@ int Engine::issue_block_drafter(int step, StepOut& so) {
                 (void)sched_.fail_request(qf.seq, qf.status, qf.why);
                 sched_.block_cancel();
                 block_rows_ = 0;
+                (void)join_pending_draft();
                 return RAD_OK;
             }
             RAD_ERR("drafter '%s': block query pass %d: %s", drafter_.name, step,
                     qf.why ? qf.why : rad_strerror(qf.status));
-            return qf.status;
+            const int js = join_pending_draft();
+            return js < 0 ? js : qf.status;
         }
+        (void)join_pending_draft();
         return RAD_OK;
     }
     /* --draft-coupling: stage draws only once a query batch will actually run. */
@@ -1684,7 +1697,7 @@ int Engine::issue_block_drafter(int step, StepOut& so) {
         for (int i = 0; i < n; ++i) block_row_[(size_t)i].coupled = false;
     }
     RAD_TRY(advance_all(ADV_BLOCK, 0, false));
-    RAD_TRY(block_pass(qb, "query", step));
+    RAD_TRY(block_pass(qb, "query", step, /*join=*/true));
     RAD_TRY(advance_all(ADV_BTAKE, steps, true, n));
     Rank& r0 = *ranks_[0];
     auto issue_couple = [&]() -> int {
