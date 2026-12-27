@@ -1038,8 +1038,10 @@ static inline uint32_t moe_iqr_decode_ny(const Launch& g) {
     const bool two = !wide_k && g.nkb < 8u && g.N % (16u * 8u) == 0u &&
                      g.T >= kTwoTileMinRows && g.T <= kTwoTileMaxRows;
     const bool dot_wide = g.dot_wide && !g.map && !wide_k && g.nkb >= 8u && g.T >= kOneWaveMinRows;
+    const bool kw2 = !wide_k && !two && !dot_wide && g.nkb >= 8u && g.T >= 7u;
     const bool rtb2 = (g.N % 32u) == 0u;
     if (dot_wide || wide_k) return g.N / (rtb2 ? 32u : 16u);
+    if (kw2) return g.N / (rtb2 ? 32u : 64u);  /* GO(2,2) when rtb2, else KW=1/RTB=4 */
     return g.N / (two ? 128u : 64u);
 }
 
@@ -1118,6 +1120,12 @@ int launch_form(const Launch& g, RadStream stream) {
     else if (dot_wide)             R4D_MOEIQR_PAIRS(4u, 1u);
     else if (wide_k && rtb2)       R4D_MOEIQR_GO(4u, 2u, false, 1u, 1u);
     else if (wide_k)               R4D_MOEIQR_GO(4u, 1u, false, 1u, 1u);
+    /* KW=2 K-split middle form: NW = KW*RTB = 4 waves, same LDS as KW=1/RTB=4
+     * (4 * kTrBytes = 4 * 2176 B = 8704 B), but each wave's dot_run K-loop halves
+     * (kb += KW) and the existing KW>1 LDS partial reduction sums 2 waves in kph
+     * order. VGPRs are KW-independent (acc[NR][16], cw/mw arrays); chain form via GO. */
+    else if (!two && g.nkb >= 8u && g.T >= 7u && rtb2)
+                                     R4D_MOEIQR_GO(2u, 2u, false, 1u, 1u);
     else if (!two)                 R4D_MOEIQR_GO(1u, 4u, false, 1u, 1u);
     else                           R4D_MOEIQR_GO(1u, 4u, false, 1u, 2u);
 #undef R4D_MOEIQR_PAIRS
