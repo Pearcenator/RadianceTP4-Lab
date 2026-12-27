@@ -1824,7 +1824,8 @@ static void step(RadCtx* c, const RadBatch* batch) {
             return !e || !*e || std::strcmp(e, "0") != 0;
         }();
         if (router_prefetch_on && batch->phase == RAD_PHASE_DECODE && l.bl.ffn == 'E' &&
-            T > 0 && T <= 32 && m.route.x && l.moe.moe.xp.n_parts > 0 &&  /* 32: rad::kXpMaxRows */
+            T > 0 && T <= (l.moe.moe.xp.n_parts > 0 ? kVerifyRows : 32) && m.route.x &&
+            l.moe.moe.xp.n_parts > 0 &&  /* 32: rad::kXpMaxRows; partitioned descriptors: kVerifyRows */
             l.moe.moe.xp.n_expert > 0 && l.moe.moe.xp.top_k > 0) {
             (void)rad_expert_prefetch(c, &l.moe.moe.xp, m.route.x, 0, T, E);
             (void)rad_expert_prefetch_mark(c);

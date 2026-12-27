@@ -201,6 +201,15 @@ struct Sdsa {
     rad_buf gate_pruned = 0;
     rad_op op_sel_gate = 0;
 
+    /* Default-on TP4 distributed sharding: world 4, FP8 KV, resident (unstreamed) KV, on the
+     * Nano geometry the distributed validation below requires. RAD_NEMO_DISTRIBUTED=1 forces
+     * it on, =0 is the kill-switch; either overrides this default. */
+    static bool distributed_default(const Geom& g) {
+        const int64_t heads_all = g.n_head_all > 0 ? g.n_head_all : kHeads;
+        return g.world == 4 && g.rank >= 0 && g.rank < 4 && g.wire_exact &&
+               g.kv_resident <= 0 && g.n_embd == kEmbd && heads_all == kHeads &&
+               g.max_ctx == 262144 && fp8_kv_default(g);
+    }
     static int64_t plane_rows(const Geom& g) {
         const int64_t c = ((g.max_ctx + kKvBlock - 1) / kKvBlock) * kKvBlock;
         const int64_t row_bytes = std::max<int64_t>(1, c * (int64_t)sizeof(float));
@@ -208,7 +217,7 @@ struct Sdsa {
          * kScoreSliceAlign rows). Capping the arena plane to max(64 MiB, 64 rows) reclaims
          * 192 MiB/card at <=256K context while keeping the full 256 MiB plane at 1M context. */
         const char* dist = std::getenv("RAD_NEMO_DISTRIBUTED");
-        if (dist && !std::strcmp(dist, "1"))
+        if ((dist && !std::strcmp(dist, "1")) || (!dist || !*dist) && distributed_default(g))
             return std::max<int64_t>(1, kScoreMaxBytes / row_bytes);
         const int64_t cap = std::max<int64_t>(kScoreL3Bytes, kScoreSliceAlign * row_bytes);
         const int64_t budget = std::min<int64_t>(kScoreMaxBytes, cap);
@@ -267,7 +276,11 @@ struct Sdsa {
         };
         w->striped = enabled("RAD_NEMO_INDEX_SHARD");
         w->shared = enabled("RAD_NEMO_SHARED_MIRROR");
-        w->distributed = enabled("RAD_NEMO_DISTRIBUTED");
+        {
+            const char* dist = std::getenv("RAD_NEMO_DISTRIBUTED");
+            w->distributed = dist ? !std::strcmp(dist, "1")
+                                  : distributed_default(g) && !w->striped && !w->shared;
+        }
         if (w->distributed && (w->striped || w->shared || g.kv_resident > 0 || sc_rows != kPrefillRows)) {
             std::fprintf(stderr, "mistrallarge5: RAD_NEMO_DISTRIBUTED needs resident KV, a replicated "
                                  "index, and at least 256 batched tokens\n");
