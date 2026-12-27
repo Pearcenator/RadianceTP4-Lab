@@ -1237,8 +1237,6 @@ private:
      * step_status_ returned (negative on rank failure). */
     int  release_draft_pass(const RadBatch* db, bool join = true);
     int  join_draft_pass(uint64_t epoch);
-    /* Join a pass released with join=false (draft_pending_); no-op if none pending. */
-    int  join_pending_draft() { return draft_pending_ ? join_draft_pass(draft_pending_epoch_) : RAD_OK; }
 
     /* Step-time attribution, Debug only (see the barrier in step_loop): time per scheduler phase.
      * The nine phases sum to the whole step, including the readback, commit and drafter after the
@@ -1266,7 +1264,7 @@ private:
     int  trunk_shard_ = 0;
     /* RadBuildCtx::attn_shard for every declare: attention head sharding over attn_world. */
     int  attn_shard_ = 0;
-    int  block_pass(const RadBatch* db, const char* what, int step, bool join = true);
+    int  block_pass(const RadBatch* db, const char* what, int step);
     /* A program's block drafter rides its window in the window snapshot: it stores its context
      * in the context pass right behind the trunk step, and the snapshot is saved after that. Only
      * where the trunk's window is snapshotted at all (window_snapshots): a full-attention trunk
