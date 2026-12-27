@@ -540,6 +540,9 @@ struct MoeQ {
      * (the down table is then one run); 0 where undeclared. Kill-switch
      * RADIANCE_ROUTED_PREFETCH=0 (host side, libr4d/r4d_prefetch.hip). */
     rad_op op_pf_routed_hi = 0, op_pf_routed_lo = 0;
+    /* Scale-plane twin of the routed prefetch: same eoff, over the w_dns table, 64 KiB cap.
+     * 0 where the down weights carry no separate scale plane. */
+    rad_op op_pf_routed_sc = 0;
     /* Every cohort declared the ML5 fused IQR-V4 w1 op (default on; env RADIANCE_ML5_FUSED_W1=0
      * opts out): decode passes of <= 4 rows take it and skip gq_exp; all other passes keep
      * op[0] + gq_exp. */
@@ -2387,6 +2390,24 @@ inline int MoeQ::declare(RadBuilder* b, Names& nm, const Geom& geom, int l,
                              {w.eoff}, {});
         op_pf_routed_lo = rw(b, rad_decl_op(b, "prefetch", pr_lo, 2, w_dn.data(), (int)ne),
                              {w.eoff}, {});
+        /* Scale plane beside the codes: the down GEMM reads w_dns scales from the same
+         * expert's run, so warming only the codes left them cold. Same eoff and the same
+         * routed kernel (r4dchain_prefetch_routed: full r4d_chain_wait() + r4d_chain_done(),
+         * 16B alignment guard); the entry clamps `bytes` by n * (bits > 0 ? bits : 1) / 8 for
+         * the scale table's own shape/dtype, so 64 KiB never reads past one expert's scales.
+         * Only for sgk >= 32 (single-plane scales: MXFP4 E8M0, GGML BF16, i8a8h, fp8a8),
+         * where the stored byte size equals the logical tensor size the clamp uses. The
+         * sgk=1 two-plane forms (kMoeFmts 5,6,7,11,12) store their first plane at [rows, K/64]
+         * -- 64x smaller than the logical n_embd*ew product -- so the clamp would over-read
+         * past the expert's buffer; their scales are ~2 KiB, so skipping them is 100% safe.
+         * No RAD_INT("chain") here: libr4d lists "prefetch" in rad_kernel_chain
+         * (libr4d/r4d_rows.cpp), so core/plugin/select.cpp injects chain=1 whenever
+         * rad_dev_chain_enabled(); declaring it would chain even when chaining is off. */
+        if (!w_dns.empty() && cohorts[0].s[1].ef.sgk >= 32) {
+            const RadParam pr_sc[] = { RAD_INT("bytes", 64 * 1024), RAD_INT("routed", 1) };
+            op_pf_routed_sc = rw(b, rad_decl_op(b, "prefetch", pr_sc, 2, w_dns.data(), (int)ne),
+                                 {w.eoff}, {});
+        }
     }
     /* ---- The protected experts' own GEMM pair. Their weights belong to the layer group, not to
      * expert slots: each container expert unit has a fixed size and these are four times larger, so
@@ -3260,9 +3281,13 @@ inline void MoeQ::pass(RadCtx* c_, int64_t T, int64_t r0, int64_t rows, bool own
      * single cohort, and no CPU tail (whose post permutes sorted/eoff). Writes nothing, so
      * bit-exact; RADIANCE_ROUTED_PREFETCH=0 disables it in the kernel entry. */
     if ((op_pf_routed_hi || op_pf_routed_lo) && rows <= 64 && !ct_posted && !c.cyclic6 &&
-        cohorts.size() == 1)
+        cohorts.size() == 1) {
         RAD_ISSUE(c_, rows <= 8 ? op_pf_routed_hi : op_pf_routed_lo,
                   RAD_WTAB(w_dn[0], ne), brows(w.eoff, ne + 1));
+        /* Scale plane beside the codes, same gate and eoff; reads only, bit-exact. */
+        if (op_pf_routed_sc)
+            RAD_ISSUE(c_, op_pf_routed_sc, RAD_WTAB(w_dns[0], ne), brows(w.eoff, ne + 1));
+    }
     /* The shared arm's down projection in front of the routed down GEMM on a step of
      * [sh_down_first_lo, sh_down_first_hi] rows. Behind it (below) the two still run together,
      * but the card launches the arm only once every block of the routed GEMM is on it; at a
