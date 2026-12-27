@@ -217,4 +217,85 @@ TEST(cpu_container_sweep_preserves_strides_and_clipped_layout_without_gpu_resour
         for (int64_t col = 0; col < 6; ++col)
             CHECK_EQ(verbatim[(size_t)(row * 6 + col)], input[(size_t)(4 + row * 16 + col)]);
 }
+
+TEST(router_storage_is_narrowed_only_for_a_whole_exact_tensor) {
+    using namespace rad;
+    const auto path = radtest::tmp_path("router.rad");
+    struct Remove {
+        const std::string& path;
+        ~Remove() { std::remove(path.c_str()); }
+    } remove{path};
+    RadWriter writer;
+    REQUIRE_EQ(writer.begin(path.c_str()), RAD_OK);
+    writer.set_arch("deepseek41");
+    RadWriter::Weight src;
+    src.enc = rad_enc_plain(RAD_F32);
+    src.rank = 2;
+    src.shape[0] = src.shape[1] = 2;
+    float data[] = { -0.0f, -2.5f, 0.125f, 1.0f };
+    const void* planes[] = { data };
+    src.name = "exact";
+    REQUIRE(writer.add_weight(src, planes) >= 0);
+    data[3] += 0x1p-20f;
+    src.name = "inexact";
+    REQUIRE(writer.add_weight(src, planes) >= 0);
+    REQUIRE_EQ(writer.finish(), RAD_OK);
+    RadFile file;
+    REQUIRE_EQ(file.open(path.c_str()), RAD_OK);
+
+    RadKernelInfo info{};
+    info.name = "gemm_nt_f32_bf16";
+    KernelRow row{&info, "libgeneric"};
+    Program p;
+    p.weights.resize(2);
+    auto& w = p.weights[1];
+    w.name = "blk.0.glm_router.weight";
+    w.tier = Tier::VRAM;
+    w.site = Site::Device;
+    w.decl.access = RAD_ACCESS_PER_TOKEN;
+    w.decl.shard = RAD_SHARD_NONE;
+    w.decl.rank = 2;
+    w.decl.dtype = w.stored_dtype = RAD_F32;
+    w.stored_bytes = sizeof data;
+    w.enc = src.enc;
+    w.identity = true;
+    w.n_sel = 1;
+    w.sel[0] = 0;
+    w.sel_rows[0] = w.sel_cols[0] = 2;
+    p.ops.resize(2);
+    for (auto& op : p.ops) {
+        op.op = "gemm_nt_f32";
+        op.weights = {1};
+        op.bands.resize(2);
+        for (auto& b : op.bands) b.dom[RAD_DOMAIN_DEVICE].row = &row;
+    }
+
+    for (bool exact : {false, true}) {
+        const auto* e = file.find(exact ? "exact" : "inexact");
+        REQUIRE(e);
+        REQUIRE_EQ(pack_router(p, 1, file, *e), exact);
+        CHECK_EQ(w.narrow, exact);
+        CHECK_EQ(w.stored_dtype, exact ? RAD_BF16 : RAD_F32);
+        CHECK_EQ(w.stored_bytes, exact ? 8 : 16);
+        for (auto& op : p.ops)
+            for (auto& b : op.bands) {
+                const auto* dt = b.dom[RAD_DOMAIN_DEVICE].geom.get_s("w_dtype");
+                CHECK(exact ? dt && !std::strcmp(dt, "bf16") : !dt);
+            }
+        const auto* in = file.data(file.plane(*e, 0));
+        uint8_t out[sizeof data]{};
+        std::vector<loader_test::StagedWeight> staged(1);
+        auto& item = staged[0];
+        item.prog = &p;
+        item.wi = 1;
+        item.dst = out;
+        item.dev = false;
+        loader_test::RelayoutPool pool(staged);
+        CHECK_OK(loader_test::LoaderTransferTestAccess::run(pool, item, in));
+        for (int i = 0; i < 4; ++i) {
+            const float x = rad_load_f32(out, w.stored_dtype, i);
+            CHECK(!std::memcmp(&x, in + i * sizeof x, sizeof x));
+        }
+    }
+}
 RAD_TEST_MAIN()
