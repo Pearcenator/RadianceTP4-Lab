@@ -1413,7 +1413,8 @@ TEST(ds41_short_index_only_bypasses_when_all_positions_fit) {
  * tape boundary after the last layer's ids have been computed. */
 TEST(ds41_async_engram_declares_private_gather_storage) {
     const char* setting = std::getenv("RADIANCE_DS41_ENGRAM_ASYNC");
-    const bool async = setting && *setting && std::strcmp(setting, "0") != 0;
+    /* Default ON since Wave 15: only an explicit "0" turns it off. */
+    const bool async = !(setting && *setting && std::strcmp(setting, "0") == 0);
     Ds41Meta dm(2, false, false, 4, true);
     MetaKV mk(dm.meta);
     mk.set("deepseek41.ple.layers", "1,2");
