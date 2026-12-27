@@ -2825,10 +2825,11 @@ static int gemm_i8a8_nt_m16_emit(long a, long ascale, long wq, long ws, long c,
         /* Wide (g256) decode at M <= 16: pair two 16-row weight tiles per wave with the
          * SB=256 kpar2 kernel (NT=1 only; NT>=2 keeps the single-tile path below, whose
          * SB=256 epilogue is the proven form for two token tiles). Grid is N/32, so N must
-         * be a multiple of 32; KW follows the SB=128 kpar2 branch (SINGLE exactly when
-         * KW == ngrp). Chain/unchained selection mirrors R4D_I8K2_E above. */
+         * be a multiple of 32; KW follows the SB=128 kpar2 branch, plus exact KW=11
+         * (2 iters/wave) for ngrp == 22 (K = 5632) and KW=7 SINGLE for ngrp == 7
+         * (K = 1792). Chain/unchained selection mirrors R4D_I8K2_E above. */
         if (wide && i8_sb256_kpar2_enabled() && knt == 1u && N >= 2048 && (N % 32) == 0 &&
-            ngrp >= 8u) {
+            ngrp >= 7u) {
             const uint32_t nblk2 = (uint32_t)N / 32u;
 #define R4D_I8K2_256_C(kw_, sg_, ch_, gr_)                                                   \
             emit_rc = R4D_EMIT(stream, (gemm_i8_kpar2_kernel<kw_, 1u, sg_, ch_, 256u>),      \
@@ -2844,10 +2845,12 @@ static int gemm_i8a8_nt_m16_emit(long a, long ascale, long wq, long ws, long c,
                 R4D_I8K2_256_C(kw_, sg_, R4dUnchained,                                        \
                                dim3(r4d_cliff_rows(nblk2, 1u, kw_)));                         \
 } while (0)
-            if (ngrp == 12u)           R4D_I8K2_256(12u, true);
+            if (ngrp == 12u)             R4D_I8K2_256(12u, true);
             else if ((ngrp % 12u) == 0u) R4D_I8K2_256(12u, false);
-            else if (ngrp == 8u)       R4D_I8K2_256(8u, true);
-            else                       R4D_I8K2_256(8u, false);
+            else if (ngrp == 22u)        R4D_I8K2_256(11u, false);
+            else if (ngrp == 8u)         R4D_I8K2_256(8u, true);
+            else if (ngrp == 7u)         R4D_I8K2_256(7u, true);
+            else                         R4D_I8K2_256(8u, false);
 #undef R4D_I8K2_256
 #undef R4D_I8K2_256_C
             if (emit_rc != RAD_OK || hipGetLastError() != hipSuccess) return -6;

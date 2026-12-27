@@ -648,7 +648,7 @@ int build(ArInst* in, int rank, int world, long long max_numel, int dtype_code, 
     const int  nslots     = (world == 2) ? 2 : 2 * world;
     const long flag_words = (long)maxb * ((world == 2) ? 1 : world);
     const long sc_bytes   = host ? 0L : (long)nslots * in->slot_bytes;
-    const long lp_bytes   = in->dtype != 2
+    const long lp_bytes   = (in->dtype != 2 && world == 2)
                                 ? in->slot_bytes / 2 + in->slot_bytes / kLocpackScaleDiv + 4096
                                 : 0L;
 #if RAD_AR_EXTENDED
@@ -712,12 +712,10 @@ int build(ArInst* in, int rank, int world, long long max_numel, int dtype_code, 
     }
 
 #endif
-    /* This rank's own packed copy, for the rotated 6-bit wire only: the reduce must fold exactly
-     * the bytes it sent. The 6-bit payload is 3/8 of the bf16 message and the f32 scales 1/32 of
-     * it, laid out from half the slot; a row padded to whole 512-element chunks
-     * (ar_rmsnorm_quant_fp8) adds up to 7 groups' scales a row, so the scales get a sixteenth
-     * (enough for any row of 512 or more) plus a page. ar_rmsnorm_quant checks the fit. */
-    if (in->dtype != 2) {
+    /* This rank's own packed copy, for the rotated 6-bit 2-rank wire only (world == 2): the
+     * reduce must fold exactly the bytes it sent. TP4/wide instances never read locpack, so skip
+     * allocating it on world != 2 to save VRAM on every TP4 collective instance. */
+    if (lp_bytes > 0) {
         RAD_AR_TRY("ar_ipc_alloc(locpack)",
             lp = RAD_AR_FN(ar_ipc_alloc)(lp_bytes, 0, nullptr, nullptr);
             in->locpack = lp);
