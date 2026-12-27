@@ -775,12 +775,16 @@ static int ar_mhc_pcn_launch(const long* ps, const long* pf, R4D_AMP_REST_DECL) 
 #define R4D_AMPT_K(WF, T, HM)                                                                      \
         do { if (chain_ok) R4D_AMPT_L((r4dchain_ar_mhc_pcn_tail<WF, T, HM, WS>), T);               \
              else          R4D_AMPT_L((ar_mhc_pcn_tail_kernel<WF, T, HM, WS>), T); } while (0)
+#define R4D_AMPT_T(WF, HM)                                                                         \
+        do { if (thr == 1024) R4D_AMPT_K(WF, 1024, HM);                                            \
+             else             R4D_AMPT_K(WF, 512, HM); } while (0)
 #define R4D_AMPT_W(WF)                                                                             \
-        do { if (hc <= 4) R4D_AMPT_K(WF, thr == 1024 ? 1024 : 512, 4);                            \
-             else       R4D_AMPT_K(WF, thr == 1024 ? 1024 : 512, 8); } while (0)
+        do { if (hc <= 4) R4D_AMPT_T(WF, 4);                                                       \
+             else         R4D_AMPT_T(WF, 8); } while (0)
         if (w_f32) R4D_AMPT_W(true);
         else       R4D_AMPT_W(false);
 #undef R4D_AMPT_W
+#undef R4D_AMPT_T
 #undef R4D_AMPT_K
 #undef R4D_AMPT_L
         return hipGetLastError() == hipSuccess ? 0 : -4;
