@@ -1262,15 +1262,30 @@ void attempt_queue_abort() {
  * hsa_queue_destroy on a queue with packets in flight can block in MES, so run it on a
  * detached thread and give it up to 2 s: join if it finishes, detach and exit anyway if not.
  * dump_queues() above already logged the full dep[0..4] handles+values for the stall. */
-void destroy_wedged_queues_guarded() {
-    std::vector<hsa_queue_t*> wedged;
-    {
-        std::lock_guard<std::mutex> lk(G().streams_mu);
-        for (Stream* s : G().streams)
-            if (hsa_queue_load_read_index_relaxed(s->q) <
-                hsa_queue_load_write_index_relaxed(s->q))
-                wedged.push_back(s->q);
+void destroy_wedged_queues_guarded(hsa_queue_t* only = nullptr) {
+    /* Only stuck queues: `only` when the caller knows it (bringup first-packet queue);
+     * otherwise queues with packets outstanding whose read index does not advance over
+     * a 200 ms re-sample, so healthy in-flight queues are left alone. Deduped, so a
+     * queue handle listed twice in G().streams is destroyed exactly once. */
+    std::set<hsa_queue_t*> wedged_set;
+    if (only) {
+        wedged_set.insert(only);
+    } else {
+        std::vector<std::pair<hsa_queue_t*, uint64_t>> cand;
+        {
+            std::lock_guard<std::mutex> lk(G().streams_mu);
+            for (Stream* s : G().streams) {
+                const uint64_t rd = hsa_queue_load_read_index_relaxed(s->q);
+                if (rd < hsa_queue_load_write_index_relaxed(s->q)) cand.emplace_back(s->q, rd);
+            }
+        }
+        std::this_thread::sleep_for(std::chrono::milliseconds(200));
+        for (auto& [q, rd0] : cand)
+            if (hsa_queue_load_read_index_relaxed(q) == rd0 &&
+                rd0 < hsa_queue_load_write_index_relaxed(q))
+                wedged_set.insert(q);
     }
+    const std::vector<hsa_queue_t*> wedged(wedged_set.begin(), wedged_set.end());
     if (wedged.empty()) return;
     std::atomic<bool> done{false};
     std::thread t([&wedged, &done]() {
@@ -1296,7 +1311,15 @@ void stuck_watch() {
             first_packet_wedged()) {
             dump_queues("the device");
             attempt_queue_abort();
-            destroy_wedged_queues_guarded();
+            {
+                hsa_queue_t* first = nullptr;
+                std::lock_guard<std::mutex> lk(G().streams_mu);
+                for (Stream* s : G().streams)
+                    if (hsa_queue_load_write_index_relaxed(s->q) == 1 &&
+                        hsa_queue_load_read_index_relaxed(s->q) == 0)
+                        first = s->q;
+                destroy_wedged_queues_guarded(first);
+            }
             fatal("the device has not retired its first packet in 15 s during bringup "
                   "(written 1, read 0): the card is wedged in firmware and a process restart "
                   "will not clear it -- a host GPU reset is required");
@@ -4880,6 +4903,7 @@ int a_memcpy_list_async(const RadCopySeg* segs, int n, unsigned flags, RadStream
             return rc;
         }
         bool closed = false;
+        bool poll_kicked = false;   /* the SDMA list (and its poll of `in`) was kicked */
         {
             std::lock_guard<std::mutex> lk(dq->mu);
             if (!dq->ok.load(std::memory_order_acquire) || !dq->rb || !dq->rptr) {
@@ -4888,12 +4912,17 @@ int a_memcpy_list_async(const RadCopySeg* segs, int n, unsigned flags, RadStream
             } else {
                 const uint64_t saved_w = dq->w;
                 rc = dma_poll(dq, in);
+                /* Mark `in` now (like a_memcpy_list_event / a_xp_after): the poll is in
+                 * the ring before dma_copies/dma_name, and dma_name will make dq->lists
+                 * this value, so reusable() holds `in` until the engine is past it. */
+                if (rc == RAD_OK) set_mark(in, dq, dq->lists + 1);
                 if (rc == RAD_OK) rc = dma_copies(dq, dma, flags);
                 /* The low half of `out`'s value; the high half is already zero. */
                 if (rc == RAD_OK) rc = dma_fence(dq, sig_value_addr(out), 0u);
                 if (rc == RAD_OK) rc = dma_name(dq);
                 if (rc == RAD_OK) {
                     dma_kick(dq);
+                    poll_kicked = true;
                 } else {
                     /* Roll back the write pointer so a truncated packet list is never kicked. */
                     dq->w = saved_w;
@@ -4927,7 +4956,10 @@ int a_memcpy_list_async(const RadCopySeg* segs, int n, unsigned flags, RadStream
                 if (dq && !dma_list_finished(dq, in->poll_list[i].load(std::memory_order_relaxed)))
                     poll_live = true;
             }
-            if (!poll_live) sig_retire(in);
+            /* Never retire `in` while SDMA may still be polling it: poll_kicked means the
+             * list was kicked (mark set above); poll_live re-checks the mark via
+             * dma_list_finished. A leaked in_use signal on this error path beats a race. */
+            if (!poll_kicked && !poll_live) sig_retire(in);
         }
         if (closed && br == RAD_OK) {
             for (const DmaCopy& c : dma) RAD_TRY(a_memcpy_async(c.seg->dst, c.seg->src, c.seg->bytes, rs));
