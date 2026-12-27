@@ -3702,7 +3702,7 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
         m.prefill_pipe = real ? real->prefill_pipe
                               : (pp_env && !std::strcmp(pp_env, "1") &&
                                  (m.g.world == 4 || m.g.world == 2) &&
-                                 m.aw == m.g.world && m.g.wire_exact && m.g.max_tok >= 2048);
+                                 m.aw == m.g.world && m.g.wire_exact && m.g.max_tok >= 512);
     }
     DS_TRY(dsp_config(b, m, meta, ctx));
     const auto& c = m.c;
@@ -5250,7 +5250,7 @@ static void step(RadCtx* x, const RadBatch* batch) {
         const bool ar_f = L.ar_pcn_f && T <= ar_pcn_cap(m) && !cv_w;
         const bool hand_ar_pre = L.moe.ar_out && T <= L.moe.ar_out_rows;
         const bool pipe_step = m.prefill_pipe && batch->phase == RAD_PHASE_PREFILL && !part &&
-                               !m.zero && T >= 2048 && (T & 15) == 0 && L.ar_attn_ov && L.ar_moe_ov &&
+                               !m.zero && T >= 512 && (T & 15) == 0 && L.ar_attn_ov && L.ar_moe_ov &&
                                !ar_f && !hand_ar_pre && m.calib_hi <= m.calib_lo && !L.moe.c.calib &&
                                !batch->lora_slot && !batch->control_vector;
         if (!m.zero && !pipe_step) {
@@ -5286,9 +5286,9 @@ static void step(RadCtx* x, const RadBatch* batch) {
             lin_issue(x, m, L.o_b, N, rw(part, m.oa), L.wo_b, rw(part, m.attn_out));
         }
         if (pipe_step) {
-            /* Two-lane row-pipelined prefill AllReduce overlap: split only dense output/residual
-             * passes into two halves [0, R0) and [R0, T) while running L.moe.pass ONCE over all T
-             * rows so host-RAM expert streaming never doubles. */
+            /* Two-lane row-pipelined prefill AllReduce overlap: split the dense output/residual
+             * passes and the MoE pass into two halves [0, R0) and [R0, T), overlapping each
+             * half's all-reduce on lane 1 with the next half's work on lane 0. */
             const int64_t R0 = (T / 2) & ~(int64_t)15;
             const int64_t R1 = T - R0;
             const int64_t gd = HD / m.gr;
@@ -5376,7 +5376,26 @@ static void step(RadCtx* x, const RadBatch* batch) {
             const bool cut = ck > 0 && ck < T && batch->ckpt_cu;
             L.moe.vl_mask_ = batch->vl_mask;
             L.moe.split_tok = cut ? batch->ckpt_cu + 1 : nullptr;
-            L.moe.pass(x, T, 0, T, /*own_ar=*/true, &bs, false);
+            /* Split the MoE pass across the same halves as the dense passes above, so
+             * L.ar_moe_ov (the MoE all-reduce on m.act.x) overlaps the second half's pass
+             * instead of running serially after it. Each half passes with own_ar=false and
+             * the caller issues its ar on lane 1. Bit-exact: a pass writes only its own row
+             * slices of the [max_tok] planes (shared arm, h.x) and reuses the pass-tall
+             * sorted/eoff/egu/edn scratch from offset 0, which the lane-1 ar never touches;
+             * the first half's gather is fully issued on lane 0 before its ar joins lane 1.
+             * A checkpoint cut keeps the single pass: split_tok only takes effect on a pass
+             * spanning the whole step (MoeQ::pass split_on), and L.moe.issues_ar(T) guards
+             * the shapes whose single pass would not have issued an ar at all. */
+            if (!cut && L.moe.issues_ar(T, T)) {
+                L.moe.pass(x, T, 0, R0, /*own_ar=*/false, &bs, false);
+                on1([&] { RAD_ISSUE_N(x, L.ar_moe_ov, R0 * D, sl(m.act.x, 0, R0), RAD_NONE); });
+                L.moe.pass(x, T, R0, R1, /*own_ar=*/false, nullptr, false);
+                wait1();
+                on1([&] { RAD_ISSUE_N(x, L.ar_moe_ov, R1 * D, sl(m.act.x, R0, R1), RAD_NONE); });
+                wait1();
+            } else {
+                L.moe.pass(x, T, 0, T, /*own_ar=*/true, &bs, false);
+            }
             L.moe.split_tok = nullptr;
             L.moe.route_report(x);
 
