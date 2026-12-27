@@ -265,7 +265,8 @@ struct Sdsa {
         w->striped = enabled("RAD_NEMO_INDEX_SHARD");
         w->shared = enabled("RAD_NEMO_SHARED_MIRROR");
         w->distributed = enabled("RAD_NEMO_DISTRIBUTED");
-        if (w->distributed && (w->striped || w->shared || g.kv_resident > 0 || sc_rows != kPrefillRows)) {
+        if (w->distributed && (w->striped || w->shared || g.kv_resident > 0 ||
+                               g.max_tok < kPrefillRows || sc_rows < kPrefillRows / 4)) {
             std::fprintf(stderr, "mistrallarge5: RAD_NEMO_DISTRIBUTED needs resident KV, a replicated "
                                  "index, and at least 256 batched tokens\n");
             return RAD_E_UNSUPPORTED;
