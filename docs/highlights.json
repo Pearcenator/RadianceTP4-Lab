@@ -1,8 +1,14 @@
 {
   "schema_version": 1,
-  "build_label": "Radiance v2.13.0 + TP4-Lab (Dec 27: c=4/c=8/c=16 Concurrency Dashboard, Native-Ref KLD Policy)",
-  "updated_cst": "Dec 27, 2026 · 12:27 p.m. CST",
+  "build_label": "Radiance v2.13.0 + TP4-Lab (v2.13.0-tp4lab.1: Wave 11 PR #28, Hy4.1 191.6/c8 459.8, DrWolfen Lossless Picks, Push/Release Gates)",
+  "updated_cst": "Dec 27, 2026 · 1:32 p.m. CST",
   "highlights": [
+    {
+      "date_cst": "Dec 27, 2026",
+      "category": "Speed",
+      "title": "Wave 11 (PR #28), Hy4.1 Flash 191.6 tok/s / c=8 459.8 tok/s, 6 lossless DrWolfen picks, and automated v2.13.0-tp4lab.1 release gates",
+      "summary": "Landed PR #28 (KTQuant r0.7.10 RDNA4 Flash/GQA/FP8W sparse attention and DS41 sparse top-k kernels with 5 Carbon audit fixes, credited to goodman-b, @keptn42, and @Hero), added Hy4.1 PAIR=2 page-union mla_attn_sel_sink prefill lifting Hy4.1 Flash from 189.1 to 191.6 tok/s decode and c=8 from 447.5 to 459.8 tok/s (with opt-in RADIANCE_MOE_IQR_HTF=1; default kept at 0 so Mistral Flash c=8 stays at 370.1 tok/s), added Lever 2 EVICT selective speculation and 6 Carbon-verified lossless ABI-53 cherry-picks from drwolfen (#1716, #1758), and wired Tier 1/2 automated Git push, CI, and release tooling (scripts/pr_gate.sh 6-gate suite, .github/workflows/pr-gate.yml, scripts/push_main.sh, scripts/release_check.py, scripts/cut_release.sh)."
+    },
     {
       "date_cst": "Dec 27, 2026",
       "category": "Dashboard",
