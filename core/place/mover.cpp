@@ -152,7 +152,7 @@ namespace {
 /* Lists the prefetch DMA queue may hold before a mover batch goes to the compute stream instead:
  * a soft limit that keeps the ring from filling. The hard one is RAD_XP_NO_WAIT, which refuses a
  * list the ring has no room for. */
-constexpr int64_t kDmaBehindMax = 2048;
+constexpr int64_t kDmaBehindMax = 3584;
 
 }  /* namespace */
 
@@ -3776,6 +3776,13 @@ int Mover::dma_batch(const RadCopySeg* segs, const int32_t* recs, int k, int* wo
          * are never coalesced across moves, cards, or directions. */
         if (rad_event_record(dma_after_, compute_) < 0 ||
             rad_xp_after(device_, dma_after_) < 0) {
+            /* Clear every armed-but-unhanded word here, not in the overflow path: this is
+             * the only place that knows `armed`. rad_event_dma_complete takes each word
+             * from 1 to 0 in stream order behind the patch and clears its dma_pending
+             * (aql.cpp), so a subsequent dma_copy / rad_event_dma_complete sees no stale
+             * dma_pending word at 1. *words = 0 makes the overflow path re-record those
+             * events with rad_event_record (adopting a fresh signal, dma_pending=false)
+             * instead of trusting a word no list will write. */
             complete_unhanded(0, armed);
             *words = 0;
             refuse("the chained batch could not be ordered behind its arming patch");

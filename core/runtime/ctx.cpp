@@ -1101,7 +1101,12 @@ int Ctx::lane_init() {
     /* High priority on the collective overlap lane so small TP all-reduce grids dispatch across
      * all ranks in lockstep instead of stalling behind thousands of normal-priority compute
      * workgroups on lane 0 (lane 0 stays normal priority so it never preempts the mover). */
-    RAD_TRY(rad_stream_create(&lane1_, 1));
+    /* RADIANCE_LANE1_NORMAL_PRIO=1 (default 0): create lane1_ at normal priority instead of
+     * high. GFX1201 CWSR A/B escape for hy4.1-flash-TP4: a >192-VGPR kernel preempted by a
+     * high-priority overlap stream can corrupt VGPRs, and lane 1 is the only high-priority
+     * production stream (see tp4-core-scout CWSR audit). Default preserves lockstep AR dispatch. */
+    const char* lane1_prio = std::getenv("RADIANCE_LANE1_NORMAL_PRIO");
+    RAD_TRY(rad_stream_create(&lane1_, lane1_prio && lane1_prio[0] == '1' ? 0 : 1));
     own_lane1_ = true;
     /* Local scope: a lane join only orders this card's two queues. */
     for (int i = 0; i < 2; ++i) {
