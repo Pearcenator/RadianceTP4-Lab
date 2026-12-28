@@ -39,6 +39,7 @@
 #include <climits>
 #include <cmath>
 #include <cstdint>
+#include <cstdlib>
 
 extern __shared__ __align__(16) unsigned char r4d_ds41_sparse_dyn[];
 
@@ -2827,6 +2828,16 @@ __host__ __device__ constexpr unsigned verify_latent(unsigned m, unsigned k, boo
 // A descriptor carries the origin (uint4s) and stride (uint4s per 8 channels).
 // A zero stride selects a 512-byte all-zero strip after the 120 descriptors.
 static constexpr unsigned verify_stage_end = 3840u * 64u, verify_empty = verify_stage_end + 64u;
+/* Per-sequence stage stride. The empty strip lives at verify_empty..+31
+ * (stage_end+64..+95); with S > 1 a stage_end stride would let sequence s's
+ * empty strip clobber sequence s+1's stage bytes 64..95 (and the last
+ * sequence's strip clobber desc), so S > 1 uses a stride that reserves the
+ * whole empty strip. S == 1 keeps the original stride: its desc reservation
+ * (3840 ints) already covers the empty strip, so S == 1 is unchanged. */
+__host__ __device__ constexpr unsigned verify_stage_stride_for(unsigned seqs) {
+    return seqs > 1u ? verify_stage_end + 96u : verify_stage_end;
+}
+static_assert(verify_empty + 32u <= verify_stage_end + 96u);
 static_assert(verify_stage_end < (1u << 20));
 static_assert(120u * sizeof(uint2) <= 64u * sizeof(uint4));
 static_assert(96u * sizeof(uint4) <= 3840u * sizeof(int));
@@ -2903,14 +2914,17 @@ __device__ __forceinline__ void verify_qk_scalar(float (&acc)[2], const uint32_t
 
 template <class CH> __global__ __launch_bounds__(256) void verify_scores(DsAttnArgs a, uint4* stage) {
     if (CH::on) r4d_chain_wait();
-    const unsigned t = threadIdx.x, lane = t & 31u, m = blockIdx.y, g = blockIdx.x;
+    const unsigned t = threadIdx.x, lane = t & 31u, gm = blockIdx.y, g = blockIdx.x;
+    const unsigned m = gm % 6u, seq = gm / 6u;
     const unsigned wave = __builtin_amdgcn_readfirstlane(t >> 5);
     const unsigned k = 32u * g + lane;
     __shared__ __align__(16) uint4 tile[64 * 32];
-    uint2* desc = (uint2*)(stage + verify_stage_end);
-    float* score = (float*)((int*)desc + 3840u);
-    float* bmax = score + 6u * a.H * 640u;
-    if (!blockIdx.z && !m && !g && t < 32u) stage[verify_empty + t] = make_uint4(0, 0, 0, 0);
+    const unsigned stage_stride = verify_stage_stride_for((unsigned)a.S);
+    uint4* stage_seq = stage + (size_t)seq * stage_stride;
+    uint2* desc = (uint2*)(stage + (size_t)a.S * stage_stride);
+    float* score = (float*)((int*)desc + 3840u * (unsigned)a.S);
+    float* bmax = score + 6u * (unsigned)a.S * a.H * 640u;
+    if (!blockIdx.z && !m && !g && t < 32u) stage_seq[verify_empty + t] = make_uint4(0, 0, 0, 0);
     const uint16_t* ptr = nullptr;
     unsigned origin = 0;
     bool write = false;
@@ -2918,8 +2932,9 @@ template <class CH> __global__ __launch_bounds__(256) void verify_scores(DsAttnA
         // Lane i holds position i. All needed positions arrive in one
         // coalesced read and every lane checks linearity against a 64-bit
         // expected index, including positions near INT_MIN and INT_MAX.
-        const int val = a.pos[lane < 6u ? lane : 0u];
-        const int last = a.cu[1], used = a.wused[0];
+        const int val = a.pos[((long)seq * 6u + (lane < 6u ? lane : 0u)) * a.ps];
+        const int last = a.cu[(long)(seq + 1u) * a.cs] - a.cu[(long)seq * a.cs],
+                  used = a.wused[(long)seq * a.wus];
         const long p0 = __builtin_amdgcn_readlane(val, 0);
         const bool linear = __builtin_amdgcn_ballot_w32(lane < 6u && (long)val != p0 + lane) == 0;
         const unsigned lr = last <= 0 ? 0u : (last >= 6 ? 5u : (unsigned)last - 1u);
@@ -2929,25 +2944,25 @@ template <class CH> __global__ __launch_bounds__(256) void verify_scores(DsAttnA
         origin = verify_window(m, 32u * g, linear);
         write = !linear || !m || k == 127u;
         if (j >= 0 && r >= 0 && r < 16L * a.nwbt) {
-            const long blk = a.wbt[r >> 4];
+            const long blk = a.wbt[(long)seq * a.wbtr + (r >> 4) * a.wbtc];
             if (blk >= 0 && blk < a.nwblk) ptr = a.wc + (blk * 16L + (r & 15L)) * (long)(a.wslot ? a.wslot : 264);
         }
     } else {
         const unsigned col = k - 128u;
-        const int c = a.sel[m * a.selr + col];
-        const int ref = a.sel[col];
+        const int c = a.sel[(long)gm * a.selr + col];
+        const int ref = a.sel[(long)seq * 6u * a.selr + col];
         const bool same = m != 0u && __builtin_amdgcn_ballot_w32(c != ref) == 0u;
         origin = verify_latent(m, 32u * g, same);
         write = !same;
         if ((unsigned)c < (unsigned)a.ncbt) {
-            const long blk = a.cbt[c];
+            const long blk = a.cbt[(long)seq * a.cbtr + (long)c * a.cbtc];
             if (blk >= 0 && blk < a.ncblk)
                 ptr = (const uint16_t*)((const unsigned char*)a.cc + blk * (long)a.cbs * (long)a.cslot);
         }
     }
     const unsigned mask = __builtin_amdgcn_ballot_w32(ptr != nullptr);
     if (!blockIdx.z && !t)
-        desc[20u * m + g] =
+        desc[20u * gm + g] =
             make_uint2(mask ? verify_offset<1>(origin, 0) | (160u << 20) : verify_empty, mask);
     if (g < 4u || mask) {
         // Empty lanes read the original 1 KiB all-zero key. Its zero code
@@ -2965,7 +2980,7 @@ template <class CH> __global__ __launch_bounds__(256) void verify_scores(DsAttnA
             const unsigned base = verify_offset<1>(origin + lane, wave * 8u);
 #pragma unroll
             for (unsigned i = 0; i < 8; ++i)
-                stage[base + i * 160u] = widened[i];
+                stage_seq[base + i * 160u] = widened[i];
         }
     }
     lds_barrier();
@@ -2974,7 +2989,7 @@ template <class CH> __global__ __launch_bounds__(256) void verify_scores(DsAttnA
     // key stage. The next launch observes every group through the stream.
     const unsigned head = 16u * blockIdx.z + 2u * wave;
     if (mask && head < (unsigned)a.H) {
-        const uint32_t* q = (const uint32_t*)(a.q + m * a.qr) + 256u * head;
+        const uint32_t* q = (const uint32_t*)(a.q + (long)gm * a.qr) + 256u * head;
         uint4 vk[2][4];
 #pragma unroll
         for (unsigned i = 0; i < 4; ++i)
@@ -2994,7 +3009,7 @@ template <class CH> __global__ __launch_bounds__(256) void verify_scores(DsAttnA
 #pragma unroll
     for (unsigned j = 0; j < 2; ++j) {
         if (head >= (unsigned)a.H) continue;
-        const unsigned row = m * a.H + head + j;
+        const unsigned row = gm * a.H + head + j;
         const float v = ptr ? acc[j] * a.scale : -kDsInf;
         // Unconditional writes enable independent, unpredicated raw loads
         // before the descriptor and maximum reductions in the next launch.
@@ -3074,8 +3089,10 @@ __global__ __launch_bounds__(256 * H + 32 * AUX) void verify_output(DsAttnArgs a
     __shared__ __align__(16) float prob[640 * H];
     __shared__ float sink_weight[H], divisor[H];
     const uint2* table = (const uint2*)a.cbt + 20u * m;
-    const float* score = (const float*)(a.cbt + 3840u);
-    const float* bmax = score + 6u * a.H * 640u;
+    const float* score = (const float*)(a.cbt + 3840u * (unsigned)a.S);
+    const float* bmax = score + 6u * (unsigned)a.S * a.H * 640u;
+    const uint16_t* cc_seq = a.cc + (size_t)(m / 6u) * verify_stage_stride_for((unsigned)a.S) *
+                                 sizeof(uint4) / sizeof(uint16_t);
     const uint2 desc = table[lane < 20u ? lane : 0u];
     const unsigned live = __builtin_amdgcn_ballot_w32(lane < 20u && desc.y);
     const unsigned first = live ? (unsigned)__builtin_ctz(live) : 0u;
@@ -3095,7 +3112,7 @@ __global__ __launch_bounds__(256 * H + 32 * AUX) void verify_output(DsAttnArgs a
         raw[2] = src[k0 < 128u ? k0 + 512u : k0];
         const float high = bmax[20u * row + (lane < 20u ? lane : 0u)];
         sink = a.sink[(h0 + h) * a.sks];
-        verify_load<H>(tile[0], a.cc, __builtin_amdgcn_readlane(desc.x, first), tid);
+        verify_load<H>(tile[0], cc_seq, __builtin_amdgcn_readlane(desc.x, first), tid);
         mx = r4d_wave_max(lane < 20u ? high : -1e30f);
     }
     if (tid < 32u) tab[tid] = kDsExp2fTab[tid];
@@ -3119,10 +3136,10 @@ __global__ __launch_bounds__(256 * H + 32 * AUX) void verify_output(DsAttnArgs a
 #pragma unroll 1
         for (unsigned b = first; b < end; b += 2u) {
             const unsigned i1 = b + 1u < end ? b + 1u : first;
-            verify_load<H>(tile[1], a.cc, __builtin_amdgcn_readlane(desc.x, i1), tid);
+            verify_load<H>(tile[1], cc_seq, __builtin_amdgcn_readlane(desc.x, i1), tid);
             verify_fold<H, AUX>(acc, den, tile[0], prob + 32u * b);
             const unsigned i2 = b + 2u < end ? b + 2u : first;
-            verify_load<H>(tile[0], a.cc, __builtin_amdgcn_readlane(desc.x, i2), tid);
+            verify_load<H>(tile[0], cc_seq, __builtin_amdgcn_readlane(desc.x, i2), tid);
             if (b + 1u < end) verify_fold<H, AUX>(acc, den, tile[1], prob + 32u * (b + 1u));
         }
         if (end < 20u) {
@@ -3167,16 +3184,26 @@ template <int H, bool AUX, class CH>
 static int verify_issue(RadStream stream, DsAttnArgs s, uint16_t* scratch) {
     constexpr unsigned nt = 256 * H + 32 * AUX;
     static_assert(sizeof(DsAttnArgs) + sizeof(uint4*) <= RAD_CHAIN_KARG_OFF);
-    const int rc = R4D_EMIT(stream, (verify_scores<CH>), dim3(20, 6, (s.H + 15) / 16), dim3(256), 0, s,
-                            (uint4*)scratch);
+    const int rc = R4D_EMIT(stream, (verify_scores<CH>), dim3(20, 6u * (unsigned)s.S, (s.H + 15) / 16),
+                            dim3(256), 0, s, (uint4*)scratch);
     if (rc != RAD_OK) return rc;
     s.cc = scratch;
-    s.cbt = (const int*)(scratch + 3840u * 512u);
-    return R4D_EMIT(stream, (verify_output<H, AUX, CH>), dim3(s.H / H, 6), dim3(nt), 0, s);
+    s.cbt = (const int*)(scratch + (size_t)s.S * verify_stage_stride_for((unsigned)s.S) *
+                             sizeof(uint4) / sizeof(uint16_t));
+    return R4D_EMIT(stream, (verify_output<H, AUX, CH>), dim3(s.H / H, 6u * (unsigned)s.S), dim3(nt), 0, s);
 }
 
-static constexpr int64_t verify_bytes(int heads) {
-    return 3840LL * (1024 + sizeof(int)) + 6LL * heads * 660 * sizeof(float);
+/* Opt-in multi-sequence verify: S == 1 stays default-on; S > 1 needs this
+ * and exactly six rows per sequence (enforced in attn_body). */
+static const int RADIANCE_DS41_VERIFY_MULTI = [] {
+    const char* e = std::getenv("RADIANCE_DS41_VERIFY_MULTI");
+    return e && std::atoi(e) != 0 ? 1 : 0;
+}();
+static constexpr int64_t verify_bytes(int heads, int seqs = 1) {
+    if (seqs == 1) return 3840LL * (1024 + sizeof(int)) + 6LL * heads * 660 * sizeof(float);
+    return (int64_t)seqs * ((int64_t)verify_stage_stride_for((unsigned)seqs) * 16LL +
+                            3840LL * sizeof(int)) +
+           6LL * seqs * heads * 660 * sizeof(float);
 }
 
 int attn_body(const RadArgs* a, RadStream stream) {
@@ -3278,11 +3305,24 @@ int attn_body(const RadArgs* a, RadStream stream) {
     // including a partially occupied last group. Fall back for odd counts.
     // UP-02: the staged loader is parameterized on the latent entry size
     // (288B E2M1, 544B E4M3, 1024B BF16), not hard-coded to packed E2M1.
-    if (wf8 && (lf8 || lf == RAD_KVF_BF16) && S == 1 && s.M == 6 && H >= 2 && H <= 96 && !(H % 2) && s.nk == 640 &&
-        s.win == 128 && (ratio == 1 || ratio == 2) && cbs == ratio &&
-        (cslots == 288 || cslots == 544 || cslots == 1024) && s.ncbt > 0 &&
-        s.bs == 16 && cs == 1 && ps == 1 && s.selc == 1 && s.wbtc == 1 && s.cbtc == 1 && a->scratch &&
-        aligned(a->scratch, 16) && a->scratch_bytes >= verify_bytes(s.H)) {
+    /* S == 1 is default-on. S > 1 is opt-in (RADIANCE_DS41_VERIFY_MULTI=1)
+     * and requires exactly six rows per sequence, so grid.y / 6 is the
+     * sequence and % 6 the local row in both kernels. Anything else, or a
+     * scratch buffer sized for fewer sequences, falls through to the
+     * attn_dec_emit / ds_window_widen path below. */
+    /* Uniformity is a host guarantee, not a device check: the caller sets
+     * the optional uniform_6 param only when it has already enforced
+     * exactly six rows per sequence (deepseek41's dsp_query enforces
+     * T == S * d.block before issuing ops), so no sync is needed here.
+     * M == 6*S alone would not imply it (spans 5 and 7 also sum to 12).
+     * Absent uniform_6 defaults to 0: all existing callers stay S == 1. */
+    const bool verify_multi = S > 1 && RADIANCE_DS41_VERIFY_MULTI && S <= 8 && s.M == 6 * S &&
+                              r4d_geti_or(a, "uniform_6", 0) != 0;
+    if (wf8 && (lf8 || lf == RAD_KVF_BF16) && (S == 1 || verify_multi) && s.M == 6 * S && H >= 2 &&
+        H <= 96 && !(H % 2) && s.nk == 640 && s.win == 128 && (ratio == 1 || ratio == 2) && cbs == ratio &&
+        (cslots == 288 || cslots == 544 || cslots == 1024) && s.ncbt > 0 && s.bs == 16 && cs == 1 &&
+        ps == 1 && s.selc == 1 && s.wbtc == 1 && s.cbtc == 1 && a->scratch && aligned(a->scratch, 16) &&
+        a->scratch_bytes >= verify_bytes(s.H, (int)S)) {
         auto* stage = (uint16_t*)a->scratch;
         return ds_chain(a, s.M) ? verify_issue<1, true, r4dchain>(stream, s, stage)
                                 : verify_issue<1, true, R4dUnchained>(stream, s, stage);
@@ -3433,6 +3473,10 @@ extern "C" int64_t r4d_ds41_window_scratch(const RadArgs* a) {
      * Larger configurations must still fit the checked runtime view. */
     const int64_t cap=80*1024;
     const int64_t rows=win>0 && m>0 && m<=cap/win ? m*win : cap;
-    if (win == 128 && m >= 6 && rows * 1024 < verify_bytes(96)) return verify_bytes(96);
+    /* Multi-sequence reservation only when the opt-in is on: default-off
+     * reserves exactly the HEAD S == 1 size. */
+    const int64_t seqs = RADIANCE_DS41_VERIFY_MULTI && m >= 6 && m % 6 == 0 && m <= 48 ? m / 6 : 1;
+    if (win == 128 && m >= 6 && rows * 1024 < verify_bytes(96, (int)seqs))
+        return verify_bytes(96, (int)seqs);
     return rows*1024;
 }

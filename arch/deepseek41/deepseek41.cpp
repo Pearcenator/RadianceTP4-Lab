@@ -2981,6 +2981,11 @@ static int dsp_stage_ops(RadBuilder* b, Model& m, Layer& L, int st_idx) {
                       RAD_INT("window", c.window + d.block), RAD_INT("ratio", 0), RAD_INT("topk", 0),
                       RAD_F64("scale", 1.0 / std::sqrt((double)hd)), RAD_STR("dtype", "bf16") };
         if (m.packed_window) dsp_attn.push_back(RAD_STR("window_format", m.window_type()));
+        /* dsp_query enforces T == S * d.block on the host before issuing any
+         * op, so with d.block == 6 every runtime pass has exactly six rows
+         * per sequence: the kernel's multi-sequence verify may take
+         * seq = grid.y / 6 with no device-side cu check (zero sync). */
+        if (d.block == 6) dsp_attn.push_back(RAD_INT("uniform_6", 1));
         L.attn = op(b, m.packed_window ? "attn_sparse_sink_packed" : "attn_sparse_sink", dsp_attn,
                     { L.sinks }, { d.q, d.apos }, { d.o });
         L.o_f = rope_rt(b, m, Q, g.n_head, hd, 1, 32, "fp8_e4m3", "ue8m0", d.o, m.cs_a);
