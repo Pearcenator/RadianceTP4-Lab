@@ -1579,8 +1579,64 @@ int Ctx::play_pass(PassTape& t) {
         play_a = play_b = -1;
         return r;
     };
-    for (const TapeStep& st : t.steps) {
+    /* RADIANCE_TAPE_WTAB_COALESCE (default 1): a run of consecutive kTapeTable/kTapeCtTable
+     * steps is refreshed with one flush_play() and one gathered wtab_flush() instead of one
+     * submission and one patch dispatch per dirty table. 0 restores the per-table path. */
+    static const bool tape_wtab_coalesce = [] {
+        const char* v = std::getenv("RADIANCE_TAPE_WTAB_COALESCE");
+        return !v || std::strcmp(v, "0") != 0;
+    }();
+    for (size_t si = 0; si < t.steps.size(); ++si) {
+        const TapeStep& st = t.steps[si];
         int rc = RAD_OK;
+        if (tape_wtab_coalesce && (st.kind == kTapeTable || st.kind == kTapeCtTable)) {
+            size_t run_end = si + 1;
+            while (run_end < t.steps.size() &&
+                   (t.steps[run_end].kind == kTapeTable || t.steps[run_end].kind == kTapeCtTable))
+                ++run_end;
+            if (run_end - si >= 2) {
+                bool any_dirty = false;
+                for (size_t k = si; k < run_end; ++k) {
+                    const WeightTable& wt = wtabs_[(size_t)t.steps[k].a];
+                    if (wt.full || !wt.pend.empty()) { any_dirty = true; break; }
+                }
+                if (!any_dirty) { si = run_end - 1; continue; }
+                rc = flush_play();
+                if (rc >= 0) {
+                    /* Gathered patches accumulate in wtab_acc_ in tape order and split at
+                     * kWtabPatch (wtab.h) exactly as the per-table path did; full-block
+                     * dispatches land on the stream in the same order, and `cur` commits only
+                     * on dispatch success (wtab_dispatch). First-issue uploads (unchecked
+                     * tables) and ct_refresh_live dispatch directly on the stream, so stream
+                     * order against every reader is unchanged. A Ct step flushes the gather
+                     * first: ct_refresh_live uses its own batch and must not see a gathered
+                     * entry as already committed in `cur`. Dirty state is re-tested per step,
+                     * as the per-table path did (a Table refresh clears full/pend). */
+                    const bool was_gather = wtab_gather_;
+                    wtab_gather_ = true;
+                    for (size_t k = si; k < run_end; ++k) {
+                        const TapeStep& rs = t.steps[k];
+                        WeightTable& wt = wtabs_[(size_t)rs.a];
+                        if (!(wt.full || !wt.pend.empty())) continue;
+                        lane_ = rs.lane;
+                        int rrc = RAD_OK;
+                        if (rs.kind == kTapeCtTable) {
+                            rrc = wtab_flush();
+                            if (rrc >= 0) rrc = ct_refresh_live(wt);
+                        } else {
+                            rrc = table_refresh((rad_op)rs.b, rs.opd, wt);
+                        }
+                        lane_ = l0;
+                        if (rc >= 0 && rrc < 0) rc = rrc;
+                    }
+                    const int frc = wtab_flush();
+                    wtab_gather_ = was_gather;
+                    if (rc >= 0 && frc < 0) rc = frc;
+                }
+                si = run_end - 1;
+                continue;
+            }
+        }
         switch (st.kind) {
         case kTapePlay:
             if (play_a < 0) {
