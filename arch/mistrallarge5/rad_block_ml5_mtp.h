@@ -88,6 +88,7 @@ struct Ml5Mtp {
     rad_weight en = 0, hn = 0, an = 0, fn = 0, sn = 0, norm = 0;
     rad_weight sl_head = 0;
     rad_buf    sl_logits = 0, sl_ids = 0;
+    int64_t    sl_lo = 0, sl_n = 0;  /* this rank's slice of w.vocab (sharded shortlist) */
     mutable bool sl_uploaded = false;
     LinearQ eh{};
     DraftHeadQ2 dhead{};
@@ -470,22 +471,33 @@ struct Ml5Mtp {
             const bool dh_shard = sl ? (g.world > 1 && w.dpair && w.dgath)
                                      : (vocab_head_sharded(g) && w.dpair && w.dgath);
             const int dh_split = dh_shard ? RAD_SHARD_ROW : RAD_SHARD_NONE;
-            const int64_t hrows = sl ? (int64_t)w.vocab.size()
+            /* A sharded shortlist splits the selection itself, not the entry's rows:
+             * rad_weight_row_order needs RAD_SHARD_NONE, so each rank declares only its
+             * split_span slice of w.vocab (remainder to the first ranks) and loads just
+             * those rows; row_topk reports the slice's global ids, and the gather/merge
+             * below restores the global top-R. Unsharded, every rank keeps the full list. */
+            const Span sl_span = (sl && dh_shard)
+                                     ? split_span((int64_t)w.vocab.size(), g.world, g.rank)
+                                     : Span{0, (int64_t)w.vocab.size()};
+            const int64_t hrows = sl ? sl_span.count
                                      : (dh_shard ? g.n_vocab : g.n_vocab_all);
             sl_head = 0;
             sl_logits = 0;
             sl_ids = 0;
+            sl_lo = sl_span.first;
+            sl_n = sl_span.count;
             sl_uploaded = false;
             dhead.topk.ids = 0;
             if (sl) {
-                const int64_t n = (int64_t)w.vocab.size();
+                const int64_t n = sl_span.count;
+                if (n <= 0) return RAD_E_UNSUPPORTED;
                 sl_head = decl_view(b, nm.f("draft_head.weight"), w.head_src, nullptr,
                                     weight_codes_dtype(b, w.head_src, RAD_BF16), { n, E },
                                     RAD_ACCESS_PER_TOKEN, RAD_SHARD_NONE, grp_model());
                 sl_logits = decl_b(b, nm.f("draft_logits"), RAD_F32, { g.max_logit_rows, n });
                 sl_ids = decl_b(b, nm.f("draft_vocab"), RAD_I32, { n }, RAD_BUF_PERSIST);
                 if (!sl_head || !sl_logits || !sl_ids) return RAD_E_INVAL;
-                RAD_ARCH_TRY(rad_weight_row_order(b, sl_head, w.vocab.data(), n));
+                RAD_ARCH_TRY(rad_weight_row_order(b, sl_head, w.vocab.data() + sl_lo, n));
                 dhead.topk.ids = sl_ids;
                 RAD_ARCH_TRY(dhead.declare_gemm(b, g, Hmax, hrows, hidden_r, w.dq, w.ds,
                                                 w.dsum, sl_logits, sl_head));
@@ -511,10 +523,11 @@ struct Ml5Mtp {
                 if (bytes > 0)
                     op_head_pf = decl_prefetch(b, head_pf_w, std::min<int64_t>(bytes, 8LL << 20));
             }
-            /* The coarse U2 head is reranked against the exact trunk head; a shortlist head already
-             * reads the exact head, and a split shortlist's global ids cross rank shards, so only
-             * single-rank shortlist reranks. */
-            if ((!sl && (dh_shard || g.world <= 1)) || (sl && g.world <= 1))
+            /* The coarse U2 head is reranked against the exact trunk head; a split
+             * shortlist reranks too: logit_rerank drops candidates outside this rank's
+             * vocab shard (loc = id - vocab_off, own check) and the merge below keeps
+             * the global top-R, so each rank only scores its own shard's candidates. */
+            if ((!sl && (dh_shard || g.world <= 1)) || sl)
                 RAD_ARCH_TRY(dhead.declare_rerank(b, g, Hmax, kDraftTopR, g.n_vocab,
                                                   dh_shard, w.head, hidden_r, w.didx, w.dval,
                                                   w.dpair));
@@ -582,8 +595,7 @@ struct Ml5Mtp {
     void upload_vocab(RadCtx* c) const {
         if (!sl_ids || sl_uploaded) return;
         void* dst = rad_buf_ptr(c, sl_ids);
-        if (!dst || rad_memcpy_async(dst, w.vocab.data(), (int64_t)(w.vocab.size() * 4),
-                                     rad_stream(c)) < 0) {
+        if (!dst || rad_memcpy_async(dst, w.vocab.data() + sl_lo, sl_n * 4, rad_stream(c)) < 0) {
             rad_step_fail(c, "mistrallarge5: the draft vocabulary's table did not upload");
             return;
         }

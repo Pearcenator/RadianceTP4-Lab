@@ -332,7 +332,8 @@ extern "C" int rad_xp_logits_launch(const uint16_t* h, const uint16_t* w, float*
 
 extern "C" int rad_xp_logits_f32_launch(const uint16_t* h, const float* w, float* logits, uint32_t rows,
                                         uint32_t n_embd, uint32_t ne, void* stream) {
-    if (rows == 0 || rows > (uint32_t)rad::kXpMaxRows || n_embd % 4u) return -1;
+    if (rows == 0 || rows > (uint32_t)rad::kXpMaxRows || n_embd % 4u ||
+        n_embd > (uint32_t)rad::kXpMaxEmbd) return -1;
     hipLaunchKernelGGL(xp_logits_f32, dim3((ne + 7u) / 8u), dim3(256), 0, (hipStream_t)stream, h, w, logits,
                        rows, n_embd, ne);
     return hipGetLastError() == hipSuccess ? 0 : -1;

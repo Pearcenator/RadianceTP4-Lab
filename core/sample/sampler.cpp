@@ -1465,8 +1465,12 @@ int Sampler::run(RadCtx* c, rad_buf logits, rad_buf out_tokens) {
     // Each rank contributes at most top_k live entries. Make the collective
     // choice from the same staged request metadata on every rank. Keep the
     // full planes for unrestricted top-k, extra filters and logprob readback.
+    /* Greedy rows need no gate here: the argmax above already ran first when any_greedy
+     * (and over a split vocabulary greedy rows are unflagged top_k == 1 chain rows, which
+     * compact_traversal admits), so the compact stages -- which skip RAD_SP_GREEDY rows --
+     * leave their tokens alone and only the chain rows take the compact path. */
     const bool compact = has_compact_traversal() && cur_stage_ == params_stage_ &&
-        any_couple_ && any_chain && !any_greedy && !any_mask && !any_penalty && !any_dry &&
+        any_couple_ && any_chain && !any_mask && !any_penalty && !any_dry &&
         !any_ngram && !any_minp && !any_typ && !any_xtc && !late && lp_rows_.empty() &&
         compact_traversal(cur_stage_, n_seq_, couple_build_.rows, couple_build_.seqs.size());
     if (compact) {

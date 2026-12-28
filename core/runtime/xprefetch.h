@@ -35,7 +35,7 @@ namespace rad {
 
 constexpr int kXpSlots    = 2;    /* copies a layer: the link fits about two units between the marks */
 constexpr int kXpGroups   = 3;
-constexpr int kXpMaxRows  = 16;   /* decode passes; a wider pass makes no prediction */
+constexpr int kXpMaxRows  = 32;   /* decode passes; a wider pass makes no prediction */
 constexpr int kXpMaxK     = 16;
 constexpr int kXpMaxNe    = 512;
 constexpr int kXpMaxEmbd  = 8192;  /* widest router input xp_logits serves (5632 Flash, 6656, 8192) */
