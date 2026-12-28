@@ -47,6 +47,21 @@ struct Engram;
  * output depends on them; a device gather ignores them, so step() hashes them only when the
  * gather dispatches to the host domain (rad_op_domain) -- disk placement, or a locked RAM copy
  * a card cannot read zero-copy. */
+/* RADIANCE_HY4_ENGRAM_AHEAD_CHUNKS (1..4, default 2): the ahead queue's depth in steps, matching
+ * core/sched/batch.cpp's k_ahead_chunks; a larger offer is clamped to the declared buffer; 1 is
+ * the smallest ahead buffer for RAM-constrained BF16-Engram runs; exact output unchanged. */
+inline int64_t engram_ahead_chunks() {
+    static const int64_t n = []() -> int64_t {
+        const char* v = std::getenv("RADIANCE_HY4_ENGRAM_AHEAD_CHUNKS");
+        if (!v || !*v) return 2;
+        long long x = std::atoll(v);
+        if (x < 1) return 1;
+        if (x > 4) return 4;
+        return x;
+    }();
+    return n;
+}
+
 struct EngramWire {
     /* The ahead queue's depth in steps: core/sched/batch.cpp's k_ahead_chunks (as kAheadChunks in
      * rad_block_ple.h); a larger offer is clamped to the buffer. */
@@ -134,7 +149,7 @@ struct EngramWire {
         }
         multi = (K >= 2) && maps_same && rad_op_declared(b, "engram_ids_multi");
         const int64_t id_rows = (multi ? K : 1) * T;
-        const int64_t ah_rows = (multi ? K : 1) * kAheadChunks * T;
+        const int64_t ah_rows = (multi ? K : 1) * engram_ahead_chunks() * T;
         ids = decl_b(b, nm.f("eg.ids"), RAD_I32, { id_rows, H }, RAD_BUF_TRANSIENT,
                      RAD_DOMAIN_HOST);
         ahead = decl_b(b, nm.f("eg.ids_ahead"), RAD_I32, { ah_rows, H }, RAD_BUF_TRANSIENT,
@@ -566,7 +581,7 @@ struct Engram {
         };
         const int64_t A =
             P > 0 && any_host_gather()
-                ? std::min<int64_t>(batch->n_ahead, EngramWire::kAheadChunks * g.max_tok)
+                ? std::min<int64_t>(batch->n_ahead, engram_ahead_chunks() * g.max_tok)
                 : 0;
         if (w.multi) {
             if (layer == hist_layer) {
