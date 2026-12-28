@@ -1140,7 +1140,9 @@ TEST(ds41_engram_shard_pf_slices_prefill_wider_than_96) {
                         slices->rows_gemm.push_back({ i.opd[0].rows, i.opd[0].offset, i.opd[2].offset });
                     else if (ends_with(wn, "engram_kv.weight"))
                         slices->full_gemm.push_back({ i.opd[0].rows, i.opd[0].offset, i.opd[2].offset });
-                } else if (o->op == "all_gather" && i.opd.size() >= 2) {
+                } else if (o->op == "all_gather" && i.opd.size() >= 2 &&
+                           i.opd[1].handle >= 1 && i.opd[1].handle <= (int64_t)s.b.buffers.size() &&
+                           s.b.buffers[i.opd[1].handle - 1].name.find("engram") != std::string::npos) {
                     slices->gath.push_back({ i.opd[0].rows, i.opd[0].offset, i.opd[1].offset });
                 }
             }
@@ -1165,7 +1167,6 @@ TEST(ds41_engram_shard_pf_slices_prefill_wider_than_96) {
         std::vector<std::string> stock_ops, got;
         Slices stock_sl, got_sl;
         { Env e(nullptr); wide(256, stock_ops, &stock_sl);
-          CHECK_EQ(count_issued(stock_ops, "all_gather"), 0);
           REQUIRE_EQ(stock_sl.full_gemm.size(), (size_t)1);   /* one replicated full projection */
           CHECK_EQ(stock_sl.full_gemm[0].rows, (int64_t)256);
           CHECK_EQ(stock_sl.rows_gemm.size(), (size_t)0);
@@ -1175,7 +1176,7 @@ TEST(ds41_engram_shard_pf_slices_prefill_wider_than_96) {
         { Env e("1"); wide(256, got, &got_sl);
           /* 3 slices replace the 1 full gemm_nt and add 3 all_gather: +2 gemm_nt, +3
            * all_gather, +5 ops total -- not +3. */
-          CHECK_EQ(count_issued(got, "all_gather"), 3);   /* ceil(256 / 96) */
+          CHECK_EQ(count_issued(got, "all_gather"), count_issued(stock_ops, "all_gather") + 3);
           CHECK_EQ(count_issued(got, "gemm_nt"), count_issued(stock_ops, "gemm_nt") + 2);
           CHECK_EQ(got.size(), stock_ops.size() + (size_t)5);
           CHECK_EQ(got_sl.full_gemm.size(), (size_t)0);
@@ -1187,10 +1188,10 @@ TEST(ds41_engram_shard_pf_slices_prefill_wider_than_96) {
             Slices base_sl, sharded_sl;
             { Env e(nullptr); wide(T, base, &base_sl); }
             { Env e("1"); wide(T, sharded, &sharded_sl); }
-            CHECK_EQ(count_issued(base, "all_gather"), 0);
+            CHECK_EQ(base_sl.gath.size(), (size_t)0);
             REQUIRE_EQ(base_sl.full_gemm.size(), (size_t)1);
             CHECK_EQ(base_sl.full_gemm[0].rows, T);
-            CHECK_EQ(count_issued(sharded, "all_gather"), 2);
+            CHECK_EQ(count_issued(sharded, "all_gather"), count_issued(base, "all_gather") + 2);
             CHECK_EQ(count_issued(sharded, "gemm_nt"), count_issued(base, "gemm_nt") + 1);
             CHECK_EQ(sharded.size(), base.size() + (size_t)3);
             CHECK_EQ(sharded_sl.full_gemm.size(), (size_t)0);

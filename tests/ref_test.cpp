@@ -3616,7 +3616,7 @@ TEST(op_vocabulary) {
         "relu2_clamped_quant_fp8", "relu2_clamped_had_quant_i8g",
         "wres_read_had_quant_i8g", "gdp_gate_norm_had_quant_i8g",
         /* The GEMMs and the gather over llama.cpp's native blocks (a GGUF's own block types). */
-        "gemm_nt_ggml", "moe_gemm_ggml", "logits_gemm_ggml", "embed_lookup_ggml",
+        "gemm_nt_ggml", "gemm_nt_ggml_gated", "moe_gemm_ggml", "logits_gemm_ggml", "embed_lookup_ggml",
         /* ERNIE-5.5 HCA & VHA ops. */
         "vha_postmix", "vha_postmix_partial", "vha_postmix_finish", "hca_compress", "hca_attn",
         /* ERNIE-5.5 DSA & Sparse MLA ops. */
@@ -16159,6 +16159,7 @@ std::vector<Geo> geometries() {
         G("gemm_nt_multi", "M", 3, a.i("M", R).i("K", 40).i("N0", 16).i("N1", 12)
                                     .s("dtype", "f32").i("src1", 1)),
         G("gemm_nt_ggml", "M", 3, a.i("M", R).i("N", 5).i("K", 64).s("type", "q8_0").s("dtype", "bf16")),
+        G("gemm_nt_ggml_gated", "M", 3, a.i("M", R).i("N", 4).i("K", 64).s("type", "q8_0").s("dtype", "bf16")),
         G("gemm_nt_bias", "M", 3, a.i("M", R).i("N", 20).i("K", 40).s("dtype", "f32")),
         G("gemm_nt_q", "M", 3, a.i("M", R).i("N", 20).i("K", 256).i("group", 128).s("dtype", "fp8a8")),
         G("gemm_nt_q_bias", "M", 3, a.i("M", R).i("N", 20).i("K", 256).i("group", 128)
@@ -16225,6 +16226,7 @@ std::vector<Geo> geometries() {
         G("entry_store", "M", 3, a.i("M", R).i("n", 8).i("block_size", 2).s("dtype", "bf16")),
         G("token_map", "M", 3, a.i("M", R).i("n_vocab", 11)),
         G("gemm_nt_ggml", "M", 3, a.i("M", R).i("N", 5).i("K", 64).s("type", "q8_0").s("dtype", "bf16")),
+        G("gemm_nt_ggml_gated", "M", 3, a.i("M", R).i("N", 4).i("K", 64).s("type", "q8_0").s("dtype", "bf16")),
         G("stream_gate_add", "M", 3, a.i("M", R).i("n", 8).i("hc", 4).d("eps", 1e-6).d("gate_eps", 1e-6)
                                      .s("dtype", "bf16")),
         G("ds41_rope_rows", "M", 3, a.i("M", R).i("n_head", 2).i("head_dim", 12).i("rot", 8).i("off", 4)
