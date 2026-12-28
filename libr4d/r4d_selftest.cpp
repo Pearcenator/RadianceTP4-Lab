@@ -9122,7 +9122,7 @@ static void moe_iqr_pack_case(const Plugin& pl, int64_t Mtok, bool down, int bit
             Planes pp;
             rad_enc_clear(&pp.enc);
             rad_enc_copy_str(pp.enc.scheme, "trellis");
-            rad_enc_add_plane(&pp.enc, "codes", bits == 1 ? RAD_U1 : bits == 2 ? RAD_U2 : RAD_U4, 1, 1);
+            rad_enc_add_plane(&pp.enc, "codes", bits == 1 ? RAD_U1 : bits == 2 ? RAD_U2 : bits == 3 ? RAD_U3 : RAD_U4, 1, 1);
             rad_enc_add_plane(&pp.enc, "scale", RAD_F32, 1, 0);
             const int t = rad_enc_add_table(&pp.enc, "trellis", RAD_I8, (int64_t)1 << L, 1);
             pp.enc.plane[t].block[0] = run;
@@ -46795,6 +46795,9 @@ static void device_phase(const Plugin& pl) {
             /* DSpark shares the continuous gate/up and has five 1024-row runs down. */
             moe_iqr_case(pl, { "draft gate/up", 2, 15, 512, 4, 3, 2, 4608, 4608, 5120, 5120, 2, false, 1 });
             moe_iqr_case(pl, { "draft down", 3, 16, 1024, 4, 3, 2, 5120, 5120, 2304, 2304, 1, true, 1 });
+            /* The 3-bit 32768-state trellis (tcq=15, mad): decode and prefill down, as (3, 16). */
+            moe_iqr_case(pl, { "decode gate/up", 3, 15, 128, 32, 4, 2, 256, 256, 1280, 1280, 2, false, 0 });
+            moe_iqr_case(pl, { "prefill down", 3, 15, 256, 8, 2, 96, 512, 512, 256, 256, 1, true, 0 });
             /* a large prefill pass: the packed map's bytes against the run map's */
             moe_iqr_pack_case(pl, 2048, false);
             moe_iqr_pack_case(pl, 4096, false);
@@ -46803,6 +46806,7 @@ static void device_phase(const Plugin& pl) {
             moe_iqr_pack_case(pl, 4096, false, 1, 15);
             moe_iqr_pack_case(pl, 4096, true, 2, 15);
             moe_iqr_pack_case(pl, 4096, true, 2, 16);
+            moe_iqr_pack_case(pl, 4096, true, 3, 15);
             moe_iqr_htf_case(pl);
             moe_iqr_zskip_case(pl);
             moe_iqr_multiwidth_case(pl);

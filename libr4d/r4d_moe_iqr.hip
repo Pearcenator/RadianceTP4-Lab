@@ -1479,7 +1479,7 @@ constexpr uint32_t kOneWaveMinRows = 20;
 /* The forms built: the computed trellis under one f32 scale a row at one to six bits; the 1-bit
  * form is last so every existing form keeps its word index. */
 #define R4D_MOEIQR_FORMS(X)                                                                       \
-    X(2, 15) X(2, 16) X(3, 16) X(4, 16) X(5, 16) X(6, 16) X(1, 15)
+    X(2, 15) X(3, 15) X(2, 16) X(3, 16) X(4, 16) X(5, 16) X(6, 16) X(1, 15)
 
 /* The 2- to 6-bit L=15/16 forms (full 8/10-tile packed map) and the 1-bit low-rate form. */
 constexpr bool pack_map_form(uint32_t bits, uint32_t L) {
