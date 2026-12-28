@@ -73,6 +73,12 @@ struct Sdsa {
     static constexpr int64_t kHeadDim  = 256;              /* q, k and v (v_head_dim == head_dim) */
     static constexpr int64_t kQDim     = kHeads * kHeadDim; /* 4096 */
     static constexpr int64_t kIdxHeads = 4;
+    /* Flash 422B geometry (tests/mistrallarge5_test.cpp: n_embd 5632, n_head 32,
+     * dsa.n_heads 8). The distributed guards accept Nano or Flash (see
+     * distributed_default); the striped index shard remains Nano-only. */
+    static constexpr int64_t kEmbdFlash     = 5632;
+    static constexpr int64_t kHeadsFlash    = 32;
+    static constexpr int64_t kIdxHeadsFlash = 8;
     static constexpr int64_t kIdxDim   = 128;
     static constexpr int64_t kIdxKW    = kIdxDim + kIdxHeads; /* merged [wk; weights_proj] rows */
     static constexpr int64_t kTopk     = 2048;
@@ -201,6 +207,21 @@ struct Sdsa {
     rad_buf gate_pruned = 0;
     rad_op op_sel_gate = 0;
 
+    /* Default-on TP4 distributed sharding: world 4, FP8 KV, resident (unstreamed) KV, on
+     * Nano (kEmbd/kHeads/kIdxHeads) or Flash 422B (kEmbdFlash/kHeadsFlash/kIdxHeadsFlash)
+     * geometry. RAD_NEMO_DISTRIBUTED=1 forces it on, =0 is the kill-switch; either
+     * overrides this default. Flash's decode half is nemo_local_candidates' generic
+     * dsa_token_score at heads=8 (score8 at rows < 64); its prefill half is the same
+     * generic score at rows >= 64 (score8_reg) with row_part/cu_part rebasing, and
+     * nemo_tp4_key_merge is geometry-free (kTopk/kPage only). */
+    static bool distributed_default(const Geom& g) {
+        const int64_t heads_all = g.n_head_all > 0 ? g.n_head_all : kHeads;
+        const bool nano = g.n_embd == kEmbd && heads_all == kHeads;
+        const bool flash = g.n_embd == kEmbdFlash && heads_all == kHeadsFlash;
+        return g.world == 4 && g.rank >= 0 && g.rank < 4 && g.wire_exact &&
+               g.kv_resident <= 0 && (nano || flash) &&
+               g.max_ctx == 262144 && g.max_tok >= kPrefillRows && fp8_kv_default(g);
+    }
     static int64_t plane_rows(const Geom& g) {
         const int64_t c = ((g.max_ctx + kKvBlock - 1) / kKvBlock) * kKvBlock;
         const int64_t row_bytes = std::max<int64_t>(1, c * (int64_t)sizeof(float));
@@ -270,12 +291,20 @@ struct Sdsa {
                                  "index, and at least 256 batched tokens\n");
             return RAD_E_UNSUPPORTED;
         }
-        if ((w->striped || w->distributed) &&
-            (g.world != 4 || g.rank < 0 || g.rank >= 4 || idx_heads != kIdxHeads ||
-             g.n_embd != kEmbd || heads_all != kHeads || g.max_ctx != 262144 ||
-             !g.wire_exact)) {
-            std::fprintf(stderr, "mistrallarge5: TP4 index shard/distributed options require Nano, "
-                                 "exact TP4, and 262144-token context\n");
+        const bool nano_geo = g.n_embd == kEmbd && heads_all == kHeads && idx_heads == kIdxHeads;
+        const bool flash_geo = g.n_embd == kEmbdFlash && heads_all == kHeadsFlash &&
+                               idx_heads == kIdxHeadsFlash;
+        if ((w->striped && !nano_geo) || (w->distributed && !nano_geo && !flash_geo) ||
+            ((w->striped || w->distributed) &&
+             (g.world != 4 || g.rank < 0 || g.rank >= 4 || g.max_ctx != 262144 ||
+              !g.wire_exact))) {
+            std::fprintf(stderr, "mistrallarge5: TP4 index shard requires Nano (n_embd %lld, "
+                                 "%lld heads, %lld idx heads); distributed requires Nano or "
+                                 "Flash 422B (%lld/%lld/%lld), exact TP4, and 262144-token "
+                                 "context\n",
+                         (long long)kEmbd, (long long)kHeads, (long long)kIdxHeads,
+                         (long long)kEmbdFlash, (long long)kHeadsFlash,
+                         (long long)kIdxHeadsFlash);
             return RAD_E_UNSUPPORTED;
         }
         if (w->shared &&
@@ -448,9 +477,13 @@ struct Sdsa {
          * block-granular kv_resolve's ids. */
         const bool stream_core =
             cfg.stream_ok && g.kv_resident > 0 && rad_op_declared(b, "kv_store_streamed") != 0;
-        if ((w.striped || w.distributed) && idx_heads != kIdxHeads) {
-            std::fprintf(stderr, "mistrallarge5: TP4 index shard/distributed options require four "
-                                 "index heads on every layer, including MTP\n");
+        const bool nano_geo = g.n_embd == kEmbd && heads_all == kHeads && idx_heads == kIdxHeads;
+        const bool flash_geo = g.n_embd == kEmbdFlash && heads_all == kHeadsFlash &&
+                               idx_heads == kIdxHeadsFlash;
+        if ((w.striped && !nano_geo) || (w.distributed && !nano_geo && !flash_geo)) {
+            std::fprintf(stderr, "mistrallarge5: TP4 index shard requires four index heads on "
+                                 "every layer (including MTP); distributed requires Nano's four "
+                                 "or Flash's eight\n");
             return RAD_E_UNSUPPORTED;
         }
         if (w.shared && (!stream_core || !cfg.fp8_kv)) {
@@ -680,7 +713,8 @@ struct Sdsa {
         if (w.striped || w.distributed) {
             const int64_t rows = w.striped ? score_rows : kDecodeRows;
             op_candidates = rw(b, RAD_OP(b, w.striped ? "nemo_tp4_candidates" : "nemo_tp4_key_candidates",
-                RAD_PARAMS(RAD_RANGE("M", 1, rows), RAD_INT("stripe", g.rank)), RAD_NOWEIGHTS),
+                RAD_PARAMS(RAD_RANGE("M", 1, rows), RAD_INT("stripe", g.rank),
+                           RAD_INT("heads", idx_heads)), RAD_NOWEIGHTS),
                 { w.iqq, w.iqs, w.gate }, { w.scores, w.pairs, w.local_map, w.local_len, w.logical_bt });
             op_gather = rw(b, RAD_OP(b, "all_gather",
                 RAD_PARAMS(RAD_INT("world_size", 4), RAD_RANGE("numel", 2*kTopk, rows*2*kTopk),
