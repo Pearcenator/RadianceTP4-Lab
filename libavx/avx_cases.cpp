@@ -1709,6 +1709,9 @@ std::vector<Case> build_cases() {
         add("index_score", { HI("M", 4), HI("heads", 4), HI("dim", 64), HI("ratio", 4),
                              HI("width", 13), HF("wscale", 0.25), HS("dtype", dt),
                              HI("row_part", 2) });
+        /* Under index_candidates' bits: only a kept block's positions are scored. */
+        add("index_score", { HI("M", 9), HI("heads", 4), HI("dim", 64), HI("ratio", 4),
+                             HI("width", 140), HF("wscale", 0.25), HS("dtype", dt), HI("block", 4) });
         add("entry_store", { HI("M", 5), HI("n", 128), HI("block_size", 4), HS("dtype", dt) });
         /* Block-scaled E4M3 entries (rad_kv_fp8.h): stored, attended and scored. */
         for (const char* kf : { "e4m3_e4m3_16", "e4m3_ue8m0_32" }) {

@@ -273,7 +273,17 @@ struct DsScoreArgs {
     long qr, wr, wc, btr, btc, nblk, ps, cs, sr, scs, row0;
     int nbt, S, M, Mv, C, H, ratio, cbs, slot;     /* slot: cache elements (KF8: bytes) a slot */
     float wscale;
+    const int* keep;                               /* null, or index_candidates' bits, a row a score row */
+    long kr;
+    int block;
 };
+
+/* Whether keep holds entry j of row m. */
+__device__ __forceinline__ bool ds_kept(const DsScoreArgs& a, long m, long j) {
+    if (!a.keep) return true;
+    const uint32_t b = a.block == 8 ? (uint32_t)j >> 3 : (uint32_t)j / (uint32_t)a.block;
+    return ((uint32_t)a.keep[m * a.kr + (long)(b >> 5)] >> (b & 31u)) & 1u;
+}
 
 /* Entry j's key at block blk: bf16 elements, or (KF8) the E4M3 entry's bytes. */
 template <bool KF8>
@@ -282,7 +292,8 @@ __device__ __forceinline__ const uint16_t* ds_iptr(const DsScoreArgs& a, long bl
     return KF8 ? (const uint16_t*)((const unsigned char*)a.kc + off) : a.kc + off;
 }
 
-/* Single-sequence FP8 verification with one compressed entry per block. Keep
+/* FP8 verification with one compressed entry per block, of a whole step or a run of its rows
+ * (row_part; a row from Mv on scores -inf). Keep
  * eight dots in flight and stream the key eight values at a time instead of
  * holding 128 floats per lane. Four waves share 32 entries. Preserve the
  * scalar kernel's FMA order, bf16 rounding points and head reduction order. */
@@ -293,12 +304,13 @@ __global__ __launch_bounds__(256) void ds41_index_score_decode(DsScoreArgs a) {
     const int wave = __builtin_amdgcn_readfirstlane((int)(threadIdx.x >> 5));
     const int e = wave / 4 * 32 + (threadIdx.x & 31), h0 = (wave % 4) * N;
     const long j = (long)blockIdx.x * EPB + e, m = blockIdx.y;
-    const long reach = ((long)a.pos[m * a.ps] + 1) / a.ratio;
-    const int seq = a.S == 1 ? 0 : ds_seq_of_row(a.cu, a.cs, a.S, m);
+    const long reach = m < a.Mv ? ((long)a.pos[m * a.ps] + 1) / a.ratio : 0;
+    const int seq = a.S == 1 || m >= a.Mv ? 0 : ds_seq_of_row(a.cu, a.cs, a.S, a.row0 + m);
     const long blk = j < a.C && j < reach && j < a.nbt ? a.bt[(long)seq * a.btr + j] : -1;
     const bool valid = blk >= 0 && blk < a.nblk;
     float* part = (float*)r4d_ds41_sparse_dyn;
-    if (valid) {
+    const bool live = valid && ds_kept(a, m, j);
+    if (live) {
         const auto* b = (const unsigned char*)ds_iptr<true>(a, blk, j);
         const uint32_t s4 = *(const uint32_t*)(b + (PACKED ? 64 : kDsIdxScales));
         /* q and w are the same for the whole wave, and the plain form loads them as scalars. Behind
@@ -352,9 +364,9 @@ __global__ __launch_bounds__(256) void ds41_index_score_decode(DsScoreArgs a) {
     __syncthreads();
     if (h0 == 0 && j < a.C) {
         float acc = 0.0f;
-        if (valid)
+        if (live)
             for (int h = 0; h < 32; ++h) acc += part[h * EPB + e];
-        a.sc[m * a.sr + j] = valid ? ds_round_bf16(acc) : -kDsInf;
+        a.sc[m * a.sr + j] = live ? ds_round_bf16(acc) : -kDsInf;
     }
     if (CH::on) r4d_chain_done();
 }
@@ -384,7 +396,7 @@ __global__ __launch_bounds__(256) void ds41_index_score_kernel(DsScoreArgs a) {
         }
         const int s = ds_seq_of_row(a.cu, a.cs, a.S, a.row0 + m);
         const uint16_t* kp = nullptr;
-        if (j < a.C && j < reach) {
+        if (j < a.C && j < reach && ds_kept(a, m, j)) {
             const long col = (j * a.ratio) / a.cbs;
             if (col < a.nbt) {
                 const long blk = a.bt[(long)s * a.btr + col * a.btc];
@@ -2111,7 +2123,12 @@ __global__ __launch_bounds__(256) void ds41_index_score_wm_kernel(DsScoreArgs a)
         }
         const long j = j0 + (lane & 15);
         const uint16_t* kp = nullptr;
-        if (j < jend && j < reach) {
+        /* a tile wholly outside keep: no key read, no dot */
+        if (a.keep && !__builtin_amdgcn_ballot_w32(j < jend && j < reach && ds_kept(a, m, j))) {
+            if (hf == 1 && j < jend) srow[j * a.scs] = -kDsInf;
+            continue;
+        }
+        if (j < jend && j < reach && ds_kept(a, m, j)) {
             const long col = (j * a.ratio) / a.cbs;
             if (col < a.nbt) {
                 const long blk = a.bt[(long)s * a.btr + col * a.btc];
@@ -2336,6 +2353,17 @@ int index_score_body(const RadArgs* a, RadStream stream) {
     s.cs = cs;
     s.sr = (long)sc.stride[0];
     s.scs = (long)sc.stride[1];
+    if (a->n_t > 7 && a->t[7].data) {
+        const RadTensor& kp = a->t[7];
+        const long long block = r4d_geti_or(a, "block", 0);
+        if (block < 1 || block > INT_MAX || kp.rank != 2 || kp.shape[0] < Mv || kp.stride[1] != 1 ||
+            kp.shape[1] != keep_words(sc.shape[1], block))
+            return R4D_NO(RAD_E_SHAPE);
+        if (kp.dtype != RAD_I32) return R4D_NO(RAD_E_DTYPE);
+        s.keep = (const int*)kp.data;
+        s.kr = (long)kp.stride[0];
+        s.block = (int)block;
+    }
     s.nbt = (int)bt.shape[1];
     s.S = (int)(r4d_numel(&cu) - 1);
     s.M = (int)sc.shape[0];
@@ -2346,7 +2374,7 @@ int index_score_body(const RadArgs* a, RadStream stream) {
     s.cbs = (int)kc.shape[2];
     s.slot = (int)(kslots / ratio);
     s.wscale = wscale;
-    if (ds_kvf_index(kf) && s.S >= 1 && s.M == s.Mv && !s.row0 && s.M <= kWmRows && H == 32 &&
+    if (ds_kvf_index(kf) && s.S >= 1 && s.M <= kWmRows && H == 32 &&
         s.C >= 2048 && s.C <= 65535 * 64 && s.cbs == ratio && ratio <= 2 &&
         s.btc == 1 && s.wc == 1 && s.scs == 1 && s.qr % 8 == 0 && aligned(s.q, 16)) {
         const dim3 grid((unsigned)((s.C + 63) / 64), (unsigned)s.M);

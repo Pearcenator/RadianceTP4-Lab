@@ -276,6 +276,38 @@ void run_post_collapse(Fn fn) {
     }
 }
 
+/* Same F32 router, once as stored and once with just its exact BF16 operand.
+ * Six rows takes the paired path, 64 the tiled prefill path. */
+void check_router_operand(Fn fn) {
+    constexpr int N = 384, K = 5120;
+    auto w = bf_vec(N * K, 73, 1.0f);
+    std::vector<float> f(w.size());
+    for (size_t i = 0; i < w.size(); ++i) {
+        const uint32_t bits = (uint32_t)w[i] << 16;
+        std::memcpy(&f[i], &bits, sizeof bits);
+    }
+    Device<uint16_t> dw(w);
+    Device<float> df(f);
+    set_pf_small(true);
+    for (long M : { 1L, 6L, 64L }) {
+        Device<uint16_t> x(bf_vec(M * K, 71, 1.0f));
+        Device<float> y(std::vector<float>(M * N, -1.0f)), z(std::vector<float>(M * N, 1.0f));
+        RadParam ps[] = { pint("N", N), pint("K", K), pint("chain", 1), pstr("w_dtype", "bf16") };
+        RadTensor ts[] = { tens(x.p, RAD_BF16, { M, K }, { K, 1 }),
+                           tens(df.p, RAD_F32, { N, K }, { K, 1 }),
+                           tens(y.p, RAD_F32, { M, N }, { N, 1 }) };
+        RadArgs a{};
+        a.t = ts; a.n_t = 3; a.p = ps; a.n_p = 3;
+        const int rc = fn(&a, nullptr);
+        ts[1] = tens(dw.p, RAD_BF16, { N, K }, { K, 1 });
+        ts[2].data = z.p;
+        a.n_p = 4;
+        exact_rc("router operand", M, rc, fn(&a, nullptr));
+        hipcheck(hipDeviceSynchronize(), "sync router operand");
+        exact_bytes("router operand", M, "y", y.p, z.p, M * N * sizeof(float));
+    }
+}
+
 void run_gemm(Fn fn, int N, int K, bool w_bf16, const char* label) {
     for (long M : { 1L, 6L, 4096L, 8192L }) {
         Device<uint16_t> dx(bf_vec((size_t)M * K, 0xa0a + (uint64_t)M + (uint64_t)N, 1.0f));
@@ -480,6 +512,7 @@ int main(int argc, char** argv) {
     if (want("mhc_mix")) run_mhc_mix(f_mix, sc_mix);
     if (want("mhc_post_collapse_rmsnorm")) run_post_collapse(f_post);
     if (want("gemm_nt_f32")) {
+        check_router_operand(f_gemm);
         run_gemm(f_gemm, 1024, 5120, true, "N=1024 K=5120 bf16");
         run_gemm(f_gemm, 96, 5120, true, "N=96 K=5120 bf16");
         run_gemm(f_gemm, 96, 5120, false, "N=96 K=5120 f32");

@@ -472,13 +472,46 @@ TEST(ds41_sizing_declares_name_the_real_graph_at_a_deep_context) {
     }
 }
 
+/* rank_split: the ranks' runs cover a step's rows once and in order, stay within the runs declared, the
+ * gather and index_sel, and score a prompt's rows with the kernel the whole step takes. */
+TEST(ds41_rank_split_covers_every_row_once) {
+    for (const int64_t aw : { 2, 3, 4, 6 }) for (const int64_t max_tok : { 256, 1024, 4096, 8192 }) {
+        deepseek41::Model m(deepseek41::CedConfig{});
+        m.g.world = (int)aw;
+        m.aw = (int)aw;
+        m.irows = std::min<int64_t>(max_tok, 256);
+        m.iparts = (max_tok + m.irows - 1) / m.irows;
+        m.sel_rows = max_tok;
+        for (int64_t T = 1; T <= max_tok; ++T) {
+            int64_t k = -1, R = -1;
+            deepseek41::rank_split(m, T, 1 << 20, &k, &R);
+            if (!k) {
+                CHECK_EQ(R, 0);
+                continue;
+            }
+            REQUIRE(R >= 1 && R <= m.irows);
+            CHECK(T >= 2 && k * R * aw >= T && k * aw <= m.iparts);
+            CHECK(k * R <= 1024 && k * R * aw <= m.sel_rows);
+            CHECK_EQ(R > deepseek41::kIndexDecodeRows, T > deepseek41::kIndexDecodeRows);
+        }
+        int64_t k = -1, R = -1;
+        deepseek41::rank_split(m, 200, 100, &k, &R);      /* less work than a gather */
+        CHECK_EQ(k, 0);
+        if (max_tok >= 4096) {
+            deepseek41::rank_split(m, 12, 230000, &k, &R);   /* a decode step, long context */
+            CHECK_EQ(k, 1);
+            CHECK_EQ(R, (12 + aw - 1) / aw);
+        }
+    }
+}
+
 TEST(ds41_split_index_preserves_run_ownership_and_gather_order) {
     for (int world : { 2, 3, 4, 6 }) for (int rank = 0; rank < world; ++rank) {
         Ds41Meta dm(1);
-        dm.meta.n_expert = 24;
+        dm.meta.n_expert = 48;   /* even whole experts per rank at worlds 2, 3, 4 and 6 */
         for (size_t i = 0; i < dm.k.size(); ++i) {
             if (dm.k[i] == "deepseek41.attention.output_group_count") dm.vp[i] = "4";
-            if (dm.k[i] == "deepseek41.expert_count") dm.vp[i] = "24";
+            if (dm.k[i] == "deepseek41.expert_count") dm.vp[i] = "48";
             if (dm.k[i] == "deepseek41.attention.indexer.top_k") dm.vp[i] = "512";
         }
         RadBuildCtx c = ds41_ctx(RAD_F8E4M3, rank, world);
@@ -501,21 +534,25 @@ TEST(ds41_split_index_preserves_run_ownership_and_gather_order) {
         ds41_encs(small);
         REQUIRE_EQ(deepseek41::declare(&small, &dm.meta, &probe), RAD_OK);
         CHECK_EQ(ops_differing(b, small, 256), 0);
-        for (int t : { 1024, 2048, 2049, 4096, 8192 }) {
+        for (int t : { 700, 1024, 2048, 2049, 4096, 8192 }) {
             auto k = kit(b, {}, { t });
             const auto steps = run_passes(b, deepseek41::step, { k.get() }, rank, world);
             REQUIRE(steps_ok(steps));
-            const int passes = (t == 2048 || t == 4096 || t == 8192)
-                                   ? (t + aw * 1024 - 1) / (aw * 1024)
-                                   : 0;
-            const int part = passes ? t / (aw * passes) : 0;
+            /* One gather of equal runs a rank up to 1024 rows each, the last ranks short; past it
+             * whole runs in several gathers; an uneven taller step on every rank. */
+            const bool one = t <= aw * 1024, even = !one && (t == 4096 || t == 8192);
+            const int k_one = (t + aw * 256 - 1) / (aw * 256);
+            const int R = one ? (t + aw * k_one - 1) / (aw * k_one) : 256;
+            const int passes = one ? 1 : even ? (t + aw * 1024 - 1) / (aw * 1024) : 0;
+            const int part = one ? k_one * R : even ? t / (aw * passes) : 0;
+            const int mine = one ? std::max(0, std::min(part, t - rank * part)) : part;
             int joins = 0, scores = 0, selected = 0;
             for (const auto& issue : steps[0]->issues) {
                 if (issue.op == L.i_join) {
                     CHECK_EQ(issue.n, part * 512);
                     CHECK_EQ(issue.opd[1].offset, joins * part * aw * 512);
                     CHECK_EQ(issue.opd[1].rows, world * part);
-                    if (rank < aw) CHECK_EQ(selected, (joins + 1) * part);
+                    if (rank < aw) CHECK_EQ(selected, (joins + 1) * mine);
                     ++joins;
                 }
                 if (passes && rank < aw && issue.op == L.i_topk) {
@@ -525,7 +562,7 @@ TEST(ds41_split_index_preserves_run_ownership_and_gather_order) {
                 }
                 if (std::find(L.i_runs.begin(), L.i_runs.end(), issue.op) != L.i_runs.end()) {
                     if (passes) {
-                        const int p = (joins * aw + rank) * (part / 256) + scores % (part / 256);
+                        const int p = (joins * aw + rank) * (part / R) + scores % (part / R);
                         REQUIRE(p < (int)L.i_runs.size());
                         CHECK_EQ(issue.op, L.i_runs[(size_t)p]);
                     }
@@ -533,7 +570,8 @@ TEST(ds41_split_index_preserves_run_ownership_and_gather_order) {
                 }
             }
             CHECK_EQ(joins, passes);
-            CHECK_EQ(scores, rank >= aw ? 0 : passes ? t / (256 * aw) : (t + 255) / 256);
+            CHECK_EQ(scores, rank >= aw ? 0 : one ? (mine + R - 1) / R
+                                            : even ? t / (256 * aw) : (t + 255) / 256);
         }
     }
 }
@@ -2417,10 +2455,12 @@ TEST(ds41_iq8r_head_declares_the_i8a8h_gemm_and_other_heads_declare_as_before) {
         CHECK_EQ(h->issued_cast, 0);
         CHECK_EQ(h->issued_logits_gemm, 1);   /* a decode step issues the trunk's head */
     }
-    /* Golden hashes updated for PR #7 (`mw.inv` expert inverse map + `idx_short` default-on):
+    /* Golden hashes updated for PR #7 (`mw.inv` expert inverse map + `idx_short` default-on),
+     * then for Codeberg #1825 (index_score keep operand) and #1826 (index_sel sel_rows):
      * a bf16 or int8 head's graph is unaffected by the IQ8R head path. */
-    CHECK_EQ(plain->graph, (uint64_t)0xe4bed37474828065ULL);
-    CHECK_EQ(i8->graph, (uint64_t)0x17a9327a7f96df8bULL);
+    CHECK_EQ(plain->graph, (uint64_t)0x1d63b82d110fe06dULL);
+    CHECK_EQ(i8->graph, (uint64_t)0xf2a2cf979e85bdf3ULL);
+    CHECK_EQ(q->graph, (uint64_t)0xc6f08c9515d11a88ULL);
     std::fprintf(stderr, "ds41 head graph hash: bf16 %016llx i8 %016llx iq8r %016llx\n",
                  (unsigned long long)plain->graph, (unsigned long long)i8->graph,
                  (unsigned long long)q->graph);

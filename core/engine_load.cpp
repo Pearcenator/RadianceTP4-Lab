@@ -1713,7 +1713,50 @@ static int plan_container_weight(RadFile& file, const RadFileEntry& ent, const P
     }
     return RAD_OK;
 }
+#endif /* !RAD_LOADER_INTERNALS_TEST */
+/* The generic tile widens each BF16 load before the same lane FMA and xor fold.
+ * Re-selecting a row for BF16 here could instead bind a split-K WMMA reduction. */
+static bool pack_router(Program& p, size_t i, const RadFile& file, const RadFileEntry& entry) {
+    WeightInfo& w = p.weights[i];
+    if (w.tier != Tier::VRAM || w.site != Site::Device || w.decl.access != RAD_ACCESS_PER_TOKEN ||
+        w.decl.shard != RAD_SHARD_NONE || w.decl.rank != 2 || w.decl.dtype != RAD_F32 ||
+        !w.identity || w.narrow || w.widen || w.select_of || w.alias_of ||
+        !w.name.ends_with(".glm_router.weight") || !p.lora_sites.empty()) return false;
+    const RadEncoding f32 = rad_enc_plain(RAD_F32);
+    if (!rad_enc_equal(&w.enc, &f32) || w.stored_dtype != RAD_F32) return false;
+    const auto& plane = file.plane(entry, 0);
+    if (w.stored_bytes <= 0 || w.stored_bytes % 4 || plane.bytes != (uint64_t)w.stored_bytes) return false;
+    for (const auto& v : p.weights)
+        if (v.alias_of == i) return false;
 
+    std::vector<Resolved*> readers;
+    for (auto& op : p.ops) {
+        if (std::find(op.weights.begin(), op.weights.end(), i) == op.weights.end()) continue;
+        if (op.op != "gemm_nt_f32" || op.weights.size() != 1 || op.bands.empty()) return false;
+        for (auto& band : op.bands) {
+            auto& r = band.dom[RAD_DOMAIN_DEVICE];
+            if (!r || r.instance || r.row->plugin != "libgeneric" || r.geom.get_s("w_dtype") ||
+                std::strcmp(r.row->info->name, "gemm_nt_f32_bf16")) return false;
+            readers.push_back(&r);
+        }
+    }
+    if (readers.empty()) return false;
+
+    const auto* data = file.data(plane);
+    for (uint64_t j = 0; j < plane.bytes; j += sizeof(float)) {
+        float x;
+        std::memcpy(&x, data + j, sizeof(x));
+        const uint16_t b = rad_f32_to_bf16(x);
+        const float y = rad_bf16_to_f32(b);
+        if ((b & 0x7f80u) == 0x7f80u || std::memcmp(&x, &y, sizeof(x))) return false;
+    }
+    for (auto* r : readers) r->geom.set_s("w_dtype", "bf16");
+    w.narrow = true;
+    w.stored_dtype = RAD_BF16;
+    w.stored_bytes /= 2;
+    return true;
+}
+#ifndef RAD_LOADER_INTERNALS_TEST
 int Engine::load_weights() {
     int64_t total = 0, n_loaded = 0, n_missing = 0;
     /* Counted apart from `n_loaded`: mapped weights are published in place, not loaded. */
@@ -2041,6 +2084,11 @@ int Engine::load_weights() {
                 continue;
             }
 
+            /* Other architectures can read the F32 pointer outside the op table (xprefetch). */
+            if (dev && meta_.arch_id && !std::strcmp(meta_.arch_id, "deepseek41") &&
+                !cfg_.lora.enabled() && log_level() != Log::Trace &&
+                pack_router(r->program, i, *file_, *e))
+                RAD_INFO("rank %d: packed exact F32 router %s", r->index, w.name.c_str());
             RAD_TRY(plan_container_weight(*file_, *e, r->program, i, sh, r->index, r->device,
                                           (uint8_t*)slot->ptr, dev, runs, staged, &total));
             ++n_loaded;
