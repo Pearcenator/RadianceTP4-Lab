@@ -1206,7 +1206,7 @@ inline int MoeQ::declare(RadBuilder* b, Names& nm, const Geom& geom, int l,
             const char* names[2];
             fmt_of(e, enc, fe, names);
             int64_t eff_full = 0;
-            if (fe[0] == 8 && fe[1] == 8) {
+            if ((fe[0] == 8 && fe[1] == 8) || (fe[0] == 11 && fe[1] == 11)) {
                 int64_t sh0[8]{}, sh1[8]{};
                 uint32_t rk0 = 0, rk1 = 0;
                 RadEncoding e0{}, e1{};
