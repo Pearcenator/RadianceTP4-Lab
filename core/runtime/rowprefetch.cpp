@@ -167,6 +167,7 @@ void RowPrefetchWorker::start(const RowPrefetch& rp, const RadTensor& ids, int64
     busy_.store(true, std::memory_order_release);
     if (!th_.joinable()) {
         s_.reserve(4096);
+        s2_.reserve(4096);
         th_ = std::thread([this] { loop(); });
     }
     {
@@ -184,12 +185,28 @@ void RowPrefetchWorker::loop() {
             if (quit_) return;
             have_ = false;
         }
-        const int64_t pages = row_page_runs(rp_, ids_, m_, t_, row_prefetch_page(), &s_,
-                                            [&](const PageRun& r) {
+        auto emit = [&](const PageRun& r) {
             if (stop_.load(std::memory_order_relaxed)) return false;
             (void)::madvise((void*)r.first, (size_t)(r.second - r.first), MADV_WILLNEED);
             return true;
-        });
+        };
+        int64_t pages = 0;
+        if (m_ > 4096) {
+            /* Two id shards, each with its own scratch: row_page_runs only reads ids_/t_ and
+             * writes its scratch, and madvise hints are idempotent, so the shards are
+             * independent. Same merged-run hints as one walk; finish() still waits on busy_
+             * only after both shards join. */
+            const int64_t half = m_ / 2;
+            int64_t p2 = 0;
+            std::thread shard([&] {
+                p2 = row_page_runs(rp_, ids_, m_, t_, row_prefetch_page(), &s2_, emit, half);
+            });
+            pages = row_page_runs(rp_, ids_, half, t_, row_prefetch_page(), &s_, emit);
+            shard.join();
+            pages += p2 > 0 ? p2 : 0;
+        } else {
+            pages = row_page_runs(rp_, ids_, m_, t_, row_prefetch_page(), &s_, emit);
+        }
         pages_ = pages > 0 ? pages : 0;
         /* Release: pages_ is published, and the ids are no longer read. */
         busy_.store(false, std::memory_order_release);

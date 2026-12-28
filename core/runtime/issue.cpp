@@ -1617,9 +1617,21 @@ void Ctx::ahead_run(const RowPrefetch& rp, const RadTensor* t) {
     RowPrefetch r = rp;
     r.ahead_buf = -1;
     std::lock_guard<std::mutex> lk(ahead_mu_);
-    if (!ahead_worker_) ahead_worker_ = std::make_unique<RowPrefetchWorker>();
-    if (ahead_worker_->busy()) return;   /* one walk is enough for both layers */
-    ahead_worker_->start(r, id, m, t);
+    /* Distinct ahead_buf (one Engram layer/table) gets its own worker so a busy walk for the
+     * first layer no longer drops the second; the same layer reuses its worker, and a busy
+     * worker means that layer's walk is already in flight. Capped at 4 workers; beyond the
+     * cap, fall back to a free worker or skip (hint only). */
+    RowPrefetchWorker* w = nullptr;
+    for (size_t i = 0; i < ahead_workers_.size(); ++i)
+        if (ahead_worker_keys_[i] == rp.ahead_buf) { w = ahead_workers_[i].get(); break; }
+    if (!w && ahead_workers_.size() < 4) {
+        ahead_workers_.push_back(std::make_unique<RowPrefetchWorker>());
+        ahead_worker_keys_.push_back(rp.ahead_buf);
+        w = ahead_workers_.back().get();
+    }
+    if (!w) for (auto& cand : ahead_workers_) if (!cand->busy()) { w = cand.get(); break; }
+    if (!w || w->busy()) return;
+    w->start(r, id, m, t);
     ++ahead_calls_;
 }
 
@@ -1811,11 +1823,12 @@ void Ctx::async_drain() {
     }
     async_used_ = 0;
     async_ev_on_[0] = async_ev_on_[1] = false;
-    /* The next chunk's ids were walked on their own helper; stop it here, before the next pass's
-     * ngram_ids may write that buffer again. A hint only, so its page count is all it leaves. */
+    /* The next chunk's ids were walked on their own helpers; stop them here, before the next
+     * pass's ngram_ids may write those buffers again. Hints only, so page counts are all left. */
     {
         std::lock_guard<std::mutex> lk(ahead_mu_);
-        if (ahead_worker_ && ahead_worker_->busy()) ahead_pages_ += ahead_worker_->finish();
+        for (auto& w : ahead_workers_)
+            if (w && w->busy()) ahead_pages_ += w->finish();
     }
     ahead_ids_ = 0;   /* the next chunk's ids are the next pass's business */
 }
@@ -1863,7 +1876,8 @@ static bool ga_whole_bytes(uint32_t dt, int64_t* eb) {
 void Ctx::live_pass_done() {
     {
         std::lock_guard<std::mutex> lk(ahead_mu_);
-        if (ahead_worker_ && ahead_worker_->busy()) ahead_pages_ += ahead_worker_->finish();
+        for (auto& w : ahead_workers_)
+            if (w && w->busy()) ahead_pages_ += w->finish();
     }
     ahead_ids_ = 0;
 }

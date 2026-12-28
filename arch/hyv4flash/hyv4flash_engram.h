@@ -32,6 +32,21 @@ inline double engram_eps() {
 
 struct Engram;
 
+/* RADIANCE_HY4_ENGRAM_ASYNC: the host gather's read-ahead leaves the lane (core runtime,
+ * kTapeFlush and TapeHost::async in core/runtime/ctx.h), as arch/deepseek41's
+ * RADIANCE_DS41_ENGRAM_ASYNC. Default ON; '0' is the kill-switch. The flags are read from the
+ * op params at recording, and issue.cpp honours `host_async` only on host-domain ops, so a
+ * VRAM/ram-resident table (device-domain gather) takes the synchronous path unchanged and the
+ * per-layer persistent rows below are simply unused. With it on the ids, the logprobs and the
+ * step's output bytes are unchanged. */
+inline bool engram_async_on() {
+    static const bool on = [] {
+        const char* v = std::getenv("RADIANCE_HY4_ENGRAM_ASYNC");
+        return !v || !*v || std::strcmp(v, "0") != 0;
+    }();
+    return on;
+}
+
 /* The planes every Engram layer shares.
  *
  * The ids and the gathered rows are host-domain buffers, as rad_block_ple.h declares its own: the
@@ -175,6 +190,10 @@ struct Engram {
      * step hashes is the one the step opened with. */
     int hist_layer = 0;
     bool hist_advance = true;
+    /* Per-layer gathered rows, declared only when engram_async_on(): the shared w.raw is
+     * liveness-shared, so an asynchronous gather landing while another layer's cast still
+     * reads it would race. Persistent and host-domain, as DS41's per-layer eng_rows. */
+    rad_buf raw_l = 0;
     bool table_bf16 = true, table_eblock = false, roundtrip = false;
     bool hashless = false;   /* the container lacks the hash constants (an optional --add) */
     rad_weight table = 0, table_scale = 0, table_header = 0, table_exc = 0, map = 0, mult = 0,
@@ -361,6 +380,10 @@ struct Engram {
          * the single launch at `hist_layer` commits the step (`advance` 1); on the legacy path
          * (`!w.multi`), only the last Engram layer commits the step so earlier layers read the
          * window the step opened with. */
+        if (engram_async_on())
+            raw_l = decl_b(b, nm.f("blk.%d.eg.rows_l", l), RAD_BF16, { T, W }, RAD_BUF_PERSIST,
+                           RAD_DOMAIN_HOST);
+        if (engram_async_on() && !raw_l) return RAD_E_INVAL;
         if (w.multi) {
             if (l == hist_layer) {
                 std::vector<rad_weight> ws;
@@ -369,58 +392,70 @@ struct Engram {
                 ws.insert(ws.end(), w.mults.begin(), w.mults.end());
                 ws.insert(ws.end(), w.vszs.begin(), w.vszs.end());
                 ws.insert(ws.end(), w.offs.begin(), w.offs.end());
-                const RadParam ps[] = { RAD_RANGE("M", 1, T), RAD_INT("heads", H),
+                std::vector<RadParam> ps = { RAD_RANGE("M", 1, T), RAD_INT("heads", H),
                                         RAD_INT("ngram", s.engram_ngram),
                                         RAD_INT("pad", s.engram_pad),
                                         RAD_INT("map_size", w.map_size), RAD_INT("n_layers", w.K),
                                         RAD_INT("image", s.image_token),
                                         RAD_INT("video", s.video_token), RAD_INT("advance", 1) };
-                op_ids_multi_dec = rw(b, rad_decl_op(b, "engram_ids_multi", ps, 9, ws.data(),
-                                                     (int)ws.size()),
+                /* The one ids launch covers every layer, so its flush is the one that
+                 * leaves all layers' ids behind it and the gathers in front. */
+                if (engram_async_on()) ps.push_back(RAD_STR("tape_flush", "1"));
+                op_ids_multi_dec = rw(b, rad_decl_op(b, "engram_ids_multi", ps.data(),
+                                                     (int)ps.size(), ws.data(), (int)ws.size()),
                                       {}, { w.ids, w.mask });
-                op_ids_multi = rw(b, rad_decl_op(b, "engram_ids_multi", ps, 9, ws.data(),
-                                                 (int)ws.size()),
+                op_ids_multi = rw(b, rad_decl_op(b, "engram_ids_multi", ps.data(), (int)ps.size(),
+                                                 ws.data(), (int)ws.size()),
                                   {}, { w.ids, w.mask, w.ahead });
                 HY4_NEED(op_ids_multi_dec && op_ids_multi, "engram_ids_multi");
             }
         } else {
             const int64_t adv = hist_advance ? 1 : 0;
             for (int dec = 0; dec < 2; ++dec) {
-                const RadParam ps[] = { RAD_RANGE("M", 1, T), RAD_INT("heads", H),
+                std::vector<RadParam> ps = { RAD_RANGE("M", 1, T), RAD_INT("heads", H),
                                         RAD_INT("ngram", s.engram_ngram),
                                         RAD_INT("pad", s.engram_pad),
                                         RAD_INT("map_size", s.engram_map),
                                         RAD_INT("image", s.image_token),
                                         RAD_INT("video", s.video_token), RAD_INT("advance", adv) };
+                /* Legacy layers each issue their own engram_ids into the shared w.ids, so
+                 * only the last layer's (hist_advance) cut has every layer's ids behind
+                 * it; the play launches all async gathers at the last kTapeFlush. */
+                if (engram_async_on() && hist_advance) ps.push_back(RAD_STR("tape_flush", "1"));
                 const rad_weight ws[] = { map, mult, vsz, off };
                 rad_op& op = dec ? op_ids_dec : op_ids;
                 /* The prefill form also writes the following prompt's ids (`ahead`). */
-                op = dec ? rw(b, rad_decl_op(b, "engram_ids", ps, 8, ws, 4), {}, { w.ids, w.mask })
-                         : rw(b, rad_decl_op(b, "engram_ids", ps, 8, ws, 4), {},
-                              { w.ids, w.mask, w.ahead });
+                op = dec ? rw(b, rad_decl_op(b, "engram_ids", ps.data(), (int)ps.size(), ws, 4),
+                              {}, { w.ids, w.mask })
+                         : rw(b, rad_decl_op(b, "engram_ids", ps.data(), (int)ps.size(), ws, 4),
+                              {}, { w.ids, w.mask, w.ahead });
                 HY4_NEED(op, "engram_ids");
             }
         }
         if (table_eblock) {
             const rad_weight ws[3] = { table, table_header, table_exc };
-            const RadParam ps[] = { RAD_RANGE("M", 1, T * H), RAD_INT("n_embd", HD),
+            std::vector<RadParam> ps = { RAD_RANGE("M", 1, T * H), RAD_INT("n_embd", HD),
                                     RAD_INT("n_vocab", rows), RAD_STR("dtype", "bf16") };
-            op_gather = rw(b, rad_decl_op(b, "embed_lookup_eblock", ps, 4, ws, 3),
-                           { w.ids, w.ahead }, { w.raw });
+            if (engram_async_on()) ps.push_back(RAD_STR("host_async", "1"));
+            op_gather = rw(b, rad_decl_op(b, "embed_lookup_eblock", ps.data(), (int)ps.size(),
+                                          ws, 3),
+                           { w.ids, w.ahead }, { raw_l ? raw_l : w.raw });
             HY4_NEED(op_gather, "embed_lookup_eblock");
         } else {
             const rad_weight ws[2] = { table, table_scale };
-            const RadParam ps[] = { RAD_RANGE("M", 1, T * H), RAD_INT("n_embd", HD),
+            std::vector<RadParam> ps = { RAD_RANGE("M", 1, T * H), RAD_INT("n_embd", HD),
                                     RAD_INT("n_vocab", rows), RAD_STR("dtype", "bf16") };
-            op_gather = rw(b, rad_decl_op(b, "embed_lookup_q", ps, 4, ws, table_bf16 ? 1 : 2),
-                           { w.ids, w.ahead }, { w.raw });
+            if (engram_async_on()) ps.push_back(RAD_STR("host_async", "1"));
+            op_gather = rw(b, rad_decl_op(b, "embed_lookup_q", ps.data(), (int)ps.size(), ws,
+                                          table_bf16 ? 1 : 2),
+                           { w.ids, w.ahead }, { raw_l ? raw_l : w.raw });
             HY4_NEED(op_gather, "embed_lookup_q");
         }
         if (roundtrip) {
             op_quant = mk(b, "quant_act_fp8",
                           { RAD_RANGE("M", 1, T * H), RAD_INT("n", HD), RAD_INT("group", HD),
                             RAD_STR("dtype", "bf16") },
-                          {}, { w.raw }, { w.q, w.qs });
+                          {}, { raw_l ? raw_l : w.raw }, { w.q, w.qs });
             op_dequant = mk(b, "dequant",
                             { RAD_RANGE("M", 1, T * H), RAD_INT("n", HD), RAD_INT("group", HD),
                               RAD_STR("dtype", "bf16") },
@@ -428,7 +463,7 @@ struct Engram {
             HY4_NEED(op_quant && op_dequant, "the Engram rows' E4M3 round trip (quant_act_fp8, "
                                              "dequant)");
         }
-        const rad_buf normed_in = roundtrip ? w.rt : w.raw;
+        const rad_buf normed_in = roundtrip ? w.rt : (raw_l ? raw_l : w.raw);
         op_norm = mk(b, "engram_norm",
                      { RAD_RANGE("M", 1, T), RAD_INT("heads", H), RAD_INT("n", HD),
                        RAD_F64("eps", eps), RAD_STR("dtype", "bf16") },
@@ -619,20 +654,23 @@ struct Engram {
             want_ah ? (w.multi ? brow_slice(w.ahead, (int64_t)idx * A, A, H) : brows(w.ahead, A))
                     : RAD_NONE;
         t_ids.step(c, ids_k, T);
+        /* The async gather lands in this layer's own persistent rows (raw_l); the shared
+         * w.raw stays for the synchronous path. Same kernel, same bytes. */
+        const rad_buf raw = raw_l ? raw_l : w.raw;
         if (table_eblock) {
             RAD_ISSUE_N(c, op_gather, T * H, ids_k, RAD_W(table), RAD_W(table_header),
-                        RAD_W(table_exc), brows(w.raw, T), ah_k);
+                        RAD_W(table_exc), brows(raw, T), ah_k);
         } else {
             RAD_ISSUE_N(c, op_gather, T * H, ids_k, RAD_W(table),
-                        table_bf16 ? RAD_NONE : RAD_W(table_scale), brows(w.raw, T), ah_k);
+                        table_bf16 ? RAD_NONE : RAD_W(table_scale), brows(raw, T), ah_k);
         }
         if (roundtrip) {
-            RadOperand raw = brows(w.raw, T);
-            RAD_ISSUE_N(c, op_quant, T * H, raw, brows(w.q, T * H), brows(w.qs, T * H));
+            RadOperand raw_op = brows(raw, T);
+            RAD_ISSUE_N(c, op_quant, T * H, raw_op, brows(w.q, T * H), brows(w.qs, T * H));
             RAD_ISSUE_N(c, op_dequant, T * H, brows(w.q, T * H), brows(w.qs, T * H),
                         brows(w.rt, T));
         }
-        RAD_ISSUE_N(c, op_norm, T, brows(roundtrip ? w.rt : w.raw, T), RAD_W(head_gain),
+        RAD_ISSUE_N(c, op_norm, T, brows(roundtrip ? w.rt : raw, T), RAD_W(head_gain),
                     brows(w.e, T));
         RAD_ISSUE_N(c, op_key, T, brows(w.e, T), RAD_W(key_w), RAD_W(key_b), RAD_NONE,
                     brows(w.key, T));

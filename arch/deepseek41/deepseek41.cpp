@@ -1919,12 +1919,13 @@ static void moe_names(Model& m, int l, MoeQ::Src* s) {
  * kTapeFlush and TapeHost::async in runtime/ctx.h). The ids op of the last engram layer asks for a
  * submission boundary, so a play posts the pre-gather stretch there and runs both gathers -- same
  * join, same read-ahead over the same rows, same kernel into the same buffer -- on a thread under
- * the dispatches of layers 0 and up instead of stalling an empty lane at seq 55. Off by default;
- * with it on the tokens, the logprobs and the step's output bytes are unchanged. */
+ * the dispatches of layers 0 and up instead of stalling an empty lane at seq 55. On by default;
+ * RADIANCE_DS41_ENGRAM_ASYNC=0 turns it off. With it on the tokens, the logprobs and the step's
+ * output bytes are unchanged. */
 static bool engram_async_on() {
     static const bool on = [] {
         const char* v = std::getenv("RADIANCE_DS41_ENGRAM_ASYNC");
-        return v && *v && std::strcmp(v, "0") != 0;
+        return !v || !*v || std::strcmp(v, "0") != 0;
     }();
     return on;
 }

@@ -1052,10 +1052,13 @@ private:
      * to the end of the pass, because the kernel that hashes them is the only one that can, and the
      * pages they name are the *next* chunk's gather. Hint only; stopped by async_drain(). */
     int64_t   ahead_calls_ = 0, ahead_pages_ = 0, ahead_ids_ = 0;
-    std::unique_ptr<RowPrefetchWorker> ahead_worker_;
+    /* One helper per distinct Engram layer/table (keyed by RowPrefetch::ahead_buf), capped at
+     * 4: a shared helper dropped the second layer whenever the first was still walking, so the
+     * second layer's next-chunk pages were cold. Rank 0 only (shared page cache). */
+    std::vector<std::unique_ptr<RowPrefetchWorker>> ahead_workers_;
+    std::vector<int32_t> ahead_worker_keys_;
     /* Two gathers of one pass can issue on two lanes at once when the asynchronous gather is on,
-     * so the helper is started and stopped under a lock. One walk at a time is enough: it is a
-     * hint, and the second layer's ids sit in the same pages as the first's. */
+     * so the helpers are started and stopped under a lock. */
     std::mutex ahead_mu_;
     void      ahead_run(const RowPrefetch& rp, const RadTensor* t);
     void      row_prefetch_plan(const RadArgs& a, const RadOperand* opd, int n_opd,

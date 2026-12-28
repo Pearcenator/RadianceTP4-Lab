@@ -115,10 +115,12 @@ void Ctx::shutdown() {
     ct_close();
     row_prefetch_done();
     rowpf_worker_.reset();   /* joins the read-ahead helper, if one started */
-    if (ahead_worker_) {
+    if (!ahead_workers_.empty()) {
         std::lock_guard<std::mutex> lk(ahead_mu_);
-        ahead_pages_ += ahead_worker_->finish();
-        ahead_worker_.reset();
+        for (auto& w : ahead_workers_)
+            if (w && w->busy()) ahead_pages_ += w->finish();
+        ahead_workers_.clear();
+        ahead_worker_keys_.clear();
     }
     /* Teardown sync, before freeing memory the streams may still use: the routing staging is the
      * destination of unwaited copies (spec §5.5) and the arena holds every kernel's operands.

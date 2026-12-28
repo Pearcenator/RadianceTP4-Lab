@@ -148,8 +148,11 @@ int read_config(PlanesConfig& cfg) {
         }
         cfg.stats = *s == '1';
     }
-    if (cfg.strict() && !cache_capacity("RADIANCE_ENGRAM_CODE_CACHE_MIB",
-                                        "RADIANCE_AVX_DIRECT_CACHE_MIB", cfg.code_bytes))
+    /* Parse the code cache size for every reader, not only strict ones: the non-strict
+     * (Lab) binding below also honours it, and the hybrid default widening keys off
+     * whether the env was set at all. */
+    if (!cache_capacity("RADIANCE_ENGRAM_CODE_CACHE_MIB",
+                        "RADIANCE_AVX_DIRECT_CACHE_MIB", cfg.code_bytes))
         return RAD_E_INVAL;
     if (cfg.reader == Reader::TwoFile &&
         (!cache_capacity("RADIANCE_ENGRAM_SCALE_CACHE_MIB", nullptr, cfg.scale_bytes) ||
@@ -1173,15 +1176,43 @@ int bind_planes(NgramInst& inst, const avx::PlanesGather& q, PlanesRing* pr,
          * code/scale rows in the same sector share the claim and the cached payload. */
         b.unit = cfg.reader == Reader::TwoFile ? std::max(b.width, b.align) : b.width;
         uint64_t slots = RowCache::kRows;
+        /* Hybrid default when RADIANCE_ENGRAM_CODE_CACHE_MIB is unset: 2^21 rows (power of
+         * two, so set_mask = rows/kWays - 1 and the slot index stay exact, as with kRows;
+         * ~1 GiB/rank at a 512 B row). cache_for() rejects rows that overflow rows*unit.
+         * An explicit env value still goes through cache_rows_ok (power-of-2 rows,
+         * rows*unit == bytes) in the strict branch below. */
+        static constexpr uint64_t kHybridRows = 1ull << 21;
+        const bool code_env = std::getenv("RADIANCE_ENGRAM_CODE_CACHE_MIB") ||
+                              std::getenv("RADIANCE_AVX_DIRECT_CACHE_MIB");
         if (cfg.strict()) {
-            const uint64_t bytes = p ? cfg.scale_bytes : cfg.code_bytes;
-            if (!b.align || b.align > INT32_MAX || b.base % b.align ||
-                (b.width % b.align && b.align % b.width) || b.unit > INT32_MAX ||
-                !cache_rows_ok(bytes, b.unit))
-                return refuse(p, RAD_E_UNSUPPORTED, "invalid alignment or cache geometry");
-            slots = bytes / b.unit;
-            const int rc = bind_tail(b, p, *pr, stats);
-            if (rc != RAD_OK) return refuse(p, rc, "EOF fragment verification");
+            if (p == 0 && cfg.reader == Reader::Hybrid && !code_env) {
+                if (!b.unit || b.unit > INT32_MAX ||
+                    kHybridRows > SIZE_MAX / (size_t)b.unit)
+                    return refuse(p, RAD_E_UNSUPPORTED, "invalid alignment or cache geometry");
+                slots = kHybridRows;
+                const int rc = bind_tail(b, p, *pr, stats);
+                if (rc != RAD_OK) return refuse(p, rc, "EOF fragment verification");
+            } else {
+                const uint64_t bytes = p ? cfg.scale_bytes : cfg.code_bytes;
+                if (!b.align || b.align > INT32_MAX || b.base % b.align ||
+                    (b.width % b.align && b.align % b.width) || b.unit > INT32_MAX ||
+                    !cache_rows_ok(bytes, b.unit))
+                    return refuse(p, RAD_E_UNSUPPORTED, "invalid alignment or cache geometry");
+                slots = bytes / b.unit;
+                const int rc = bind_tail(b, p, *pr, stats);
+                if (rc != RAD_OK) return refuse(p, rc, "EOF fragment verification");
+            }
+        } else if (p == 0) {
+            /* Non-strict (Lab) code plane: honour cfg.code_bytes outside strict() too,
+             * falling back to the widened 2^21-row default when unset or not an exact
+             * power-of-2 row count for this unit width. Scales keep kRows. The fallback
+             * is never an error and never divides unchecked: the division is guarded by
+             * b.unit && cache_rows_ok, and 2^21 is a power of two and a multiple of
+             * kWays (8), so set_mask = rows/kWays - 1 stays exact. TP4 is one process
+             * with one thread per rank, and cache_for() dedups by (n, rows, width) on
+             * the process-wide OpenFile, so all 4 ranks share one cache, not 4x. */
+            slots = (code_env && b.unit && cache_rows_ok(cfg.code_bytes, b.unit))
+                        ? cfg.code_bytes / b.unit : kHybridRows;
         }
         b.cache = file.cache_for(b.unit, slots, b.width).get();
         if (!b.cache) return refuse(p, RAD_E_NOMEM, "cache allocation");
