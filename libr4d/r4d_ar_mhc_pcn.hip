@@ -17,8 +17,8 @@
 //     re-read of `x` and needing only `lds_barrier()`), then runs the exact `post_collapse_norm`
 //     arithmetic (`f32_to_bf16` for `out` and `y`, NaN-quieted RNE `pcn_bf16` for `xc`, and
 //     `pcn_block_sum` wave-by-wave reduction).
-//   * Two-shot tail (`ar_mhc_pcn_tail_kernel`, nbt transport blocks + M epilogue blocks of 1024
-//     threads for M in [5, 32]): blocks `[0, nbt)` run the exact two-shot over `x`, release the
+//   * Two-shot tail (`ar_mhc_pcn_tail_kernel`, nbt transport blocks + M epilogue blocks of
+//     r4d_act_threads(M, n) threads (512 or 1024) for M in [5, 96]): blocks `[0, nbt)` run the exact two-shot over `x`, release the
 //     link gate, write all shards to `x`, and release `tail[0]`; blocks `[nbt, nbt + M)` wait for
 //     `tail[0] >= nbt`, acquire, and run `post_collapse_norm` on row `b - nbt`.
 //
@@ -493,10 +493,9 @@ __global__ __launch_bounds__(THR) void r4dchain_ar_mhc_pcn_wide(R4D_ARMHC_ARGS_D
     r4d_chain_done();
 }
 
-template <bool WF32, int HCM, int WS, bool DoWake = true>
+template <bool WF32, uint32_t THR, int HCM, int WS, bool DoWake = true>
 __device__ __forceinline__ void ar_mhc_pcn_tail_body(
     R4D_ARMHC_ARGS_DECL, unsigned int* __restrict__ tail, int nbt) {
-    constexpr uint32_t THR = 1024;
     constexpr int NPEERS = WS - 1;
     __shared__ float lds_sum[THR / kPcnWave];
     __shared__ unsigned int s_seq, s_slot;
@@ -595,19 +594,19 @@ __device__ __forceinline__ void ar_mhc_pcn_tail_body(
     }
 }
 
-template <bool WF32, int HCM, int WS>
-__global__ __launch_bounds__(1024) void ar_mhc_pcn_tail_kernel(
+template <bool WF32, uint32_t THR, int HCM, int WS>
+__global__ __launch_bounds__(THR) void ar_mhc_pcn_tail_kernel(
     R4D_ARMHC_ARGS_DECL, unsigned int* __restrict__ tail, int nbt) {
-    ar_mhc_pcn_tail_body<WF32, HCM, WS>(R4D_ARMHC_ARGS_PASS, tail, nbt);
+    ar_mhc_pcn_tail_body<WF32, THR, HCM, WS>(R4D_ARMHC_ARGS_PASS, tail, nbt);
 }
 
-template <bool WF32, int HCM, int WS>
-__global__ __launch_bounds__(1024) void r4dchain_ar_mhc_pcn_tail(
+template <bool WF32, uint32_t THR, int HCM, int WS>
+__global__ __launch_bounds__(THR) void r4dchain_ar_mhc_pcn_tail(
     R4D_ARMHC_ARGS_DECL, unsigned int* __restrict__ tail, int nbt) {
     r4d_chain_flush_scalar();
     if ((int)blockIdx.x < nbt) pcn_ar_wide_link_wake<WS>(peers);
     r4d_chain_wait();
-    ar_mhc_pcn_tail_body<WF32, HCM, WS, false>(R4D_ARMHC_ARGS_PASS, tail, nbt);
+    ar_mhc_pcn_tail_body<WF32, THR, HCM, WS, false>(R4D_ARMHC_ARGS_PASS, tail, nbt);
     r4d_chain_done();
 }
 
@@ -743,7 +742,11 @@ static int ar_mhc_pcn_launch(const long* ps, const long* pf, R4D_AMP_REST_DECL) 
     const int thr = r4d_act_threads(M, n);
     const long n16 = ((long)M * n) >> 3;
     const long sh_max = n16 / WS + (n16 % WS ? 1 : 0);
-    if (tail_nbt > 0 && tail_ctr && thr == 1024 && M >= 5 && M <= 96 &&
+    /* thr >= 512: the 512-thread tail form mirrors the 1024 one (same ascending-rank
+     * fp32 fold, same chain_wait/done symmetry, lds_sum sized THR/kPcnWave); a 512-wide
+     * tail row is bit-identical to the 512-wide wide row it replaces. thr is only ever
+     * 256/512/1024 (r4d_act_threads), so 256 falls through to wide as before. */
+    if (tail_nbt > 0 && tail_ctr && thr >= 512 && M >= 5 && M <= 96 &&
         tail_nbt < R4D_AR_WIDE_MAX_BLOCKS && 2L * sh_max <= slot_stride16) {
         const int ep = (tail_nbt + M <= R4D_AR_WIDE_MAX_BLOCKS) ? M
                                                                  : (R4D_AR_WIDE_MAX_BLOCKS - tail_nbt);
@@ -759,9 +762,9 @@ static int ar_mhc_pcn_launch(const long* ps, const long* pf, R4D_AMP_REST_DECL) 
         } catch (...) {
             return -8;
         }
-#define R4D_AMPT_L(FN)                                                                             \
+#define R4D_AMPT_L(FN, T)                                                                          \
         hipLaunchKernelGGL(FN,                                                                     \
-                           dim3((uint32_t)(tail_nbt + ep)), dim3(1024), 0, (hipStream_t)stream,    \
+                           dim3((uint32_t)(tail_nbt + ep)), dim3(T), 0, (hipStream_t)stream,       \
                            (uint16_t*)x, (const uint16_t*)h, hp, (const float*)post, ptp,          \
                            (const float*)comb, cbp, (uint16_t*)out, op, (const float*)pre, pp,     \
                            pst, (uint16_t*)xc, (uint32_t)xc_ld, (const void*)w, (uint16_t*)y,      \
@@ -769,14 +772,19 @@ static int ar_mhc_pcn_launch(const long* ps, const long* pf, R4D_AMP_REST_DECL) 
                            (unsigned int*)seq_ctrs, M, (uint32_t)n, hc, eps, wadd, mult,           \
                            (int)slot_stride16, rank, drain, acq, pub, (long long*)gate,            \
                            (unsigned int*)gate_ctr, (unsigned int*)tail_ctr, tail_nbt)
-#define R4D_AMPT_K(WF, HM)                                                                         \
-        do { if (chain_ok) R4D_AMPT_L((r4dchain_ar_mhc_pcn_tail<WF, HM, WS>));                     \
-             else          R4D_AMPT_L((ar_mhc_pcn_tail_kernel<WF, HM, WS>)); } while (0)
+#define R4D_AMPT_K(WF, T, HM)                                                                      \
+        do { if (chain_ok) R4D_AMPT_L((r4dchain_ar_mhc_pcn_tail<WF, T, HM, WS>), T);               \
+             else          R4D_AMPT_L((ar_mhc_pcn_tail_kernel<WF, T, HM, WS>), T); } while (0)
+#define R4D_AMPT_T(WF, HM)                                                                         \
+        do { if (thr == 1024) R4D_AMPT_K(WF, 1024, HM);                                            \
+             else             R4D_AMPT_K(WF, 512, HM); } while (0)
 #define R4D_AMPT_W(WF)                                                                             \
-        do { if (hc <= 4) R4D_AMPT_K(WF, 4); else R4D_AMPT_K(WF, 8); } while (0)
+        do { if (hc <= 4) R4D_AMPT_T(WF, 4);                                                       \
+             else         R4D_AMPT_T(WF, 8); } while (0)
         if (w_f32) R4D_AMPT_W(true);
         else       R4D_AMPT_W(false);
 #undef R4D_AMPT_W
+#undef R4D_AMPT_T
 #undef R4D_AMPT_K
 #undef R4D_AMPT_L
         return hipGetLastError() == hipSuccess ? 0 : -4;

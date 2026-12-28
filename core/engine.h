@@ -777,9 +777,17 @@ private:
      * release must set it; a stale value would make a draft pass issue only its sampler. */
     /* kIssueEarlyModel is model-only, with the matching sampler's tiering tick moved
      * ahead of the residency snapshot. Only issue_ahead can arm that release. */
-    enum { kIssueAll = 0, kIssueModel = 1, kIssueSampler = 2, kIssueEarlyModel = 3 };
+    enum { kIssueAll = 0, kIssueModel = 1, kIssueSampler = 2, kIssueEarlyModel = 3,
+           kIssueDraft = 4 };
     std::atomic<int>              issue_what_{kIssueAll};
     std::atomic<int>              step_status_{RAD_OK};
+    /* Draft-pass release (release_draft_pass): one barrier crossing plus a per-rank
+     * draft_done_ epoch handshake instead of a second RankBarrier crossing. draft_epoch_
+     * is published before the crossing; each rank stores draft_done_[rank] = draft_ep
+     * (release) once it has finished issuing (including on !b or error), and the scheduler
+     * spins on draft_done_ before returning. */
+    std::atomic<uint64_t>         draft_epoch_{0};
+    std::unique_ptr<std::atomic<uint64_t>[]> draft_done_;
     /* Per-Engine collective abort latch (Fix #2): packed (epoch<<32)|status for this Engine's TP
      * steps only. Bound on the stepper thread and each rank thread via collective_abort_bind();
      * two Engines in one process keep independent latches. */
@@ -1209,11 +1217,12 @@ private:
      * rows carried a bound state, the kernel and its domain. Read from the sampler's build
      * snapshot after collect_step's wait, so it reports a finished verify, not an enqueue. */
     void couple_verify_evidence(int step);
-    /* Release one drafter pass to the rank threads and join them: publish the batch, then the
-     * two barrier crossings rank_loop serves (release, then join). The batch must be the
-     * scheduler's latest build when published -- rank_loop reads batch_for(), which serves only
-     * out_last_ -- so passes cannot be prebuilt or batched behind one crossing without a
-     * scheduler-side queue. Returns step_status_ after the join (negative on rank failure). */
+    /* Release one drafter pass to the rank threads and join host enqueue completion: publish
+     * the batch and draft_epoch_, cross the release barrier once, then spin on draft_done_
+     * until every rank finishes issuing (avoiding a second RankBarrier crossing). The batch
+     * must be the scheduler's latest build when published -- rank_loop reads batch_for()
+     * (out_last_ only) -- so each pass joins synchronously before the next build. Returns
+     * step_status_ after the join (negative on rank failure or ranks_stopping_ abort). */
     int  release_draft_pass(const RadBatch* db);
 
     /* Step-time attribution, Debug only (see the barrier in step_loop): time per scheduler phase.

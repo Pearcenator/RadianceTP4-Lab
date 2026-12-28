@@ -1445,12 +1445,14 @@ int launch_form(const Launch& g, RadStream stream) {
 }
 
 static inline long long moe_iqr_dec_map_min(long long n_expert, long long top_k) {
-    if (n_expert >= 512 && top_k >= 8) return 64;
+    /* Pin 512-expert TP1 models and Mistral Large 5 TP4 (top_k == 10, n_expert == 128) at 64
+     * so c=1 verify stays on the single-kernel kShortRuns path; DS41 (top_k == 8) drops to 32. */
+    if ((n_expert >= 512 && top_k >= 8) || top_k == 10) return 64;
     static const long long env_min = []() -> long long {
         const char* s = std::getenv("RADIANCE_DS41_DEC_MAP_MIN");
-        if (!s || !*s) return 64;
+        if (!s || !*s) return 32;
         long long v = std::atoll(s);
-        return (v >= 16 && v <= 240) ? v : 64;
+        return (v >= 16 && v <= 240) ? v : 32;
     }();
     return env_min;
 }

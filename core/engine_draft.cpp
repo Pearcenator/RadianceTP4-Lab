@@ -20,6 +20,7 @@
 #include <cstdlib>
 #include <cstring>
 #include <string>
+#include <thread>
 #include <vector>
 
 
@@ -1538,14 +1539,45 @@ int Engine::stage_couple_draws(const Row* rows, int n) {
  * serial driver's are (sched/advance.h), so the next step can be issued ahead of the commit.
  */
 
+namespace {
+/* Spin on the per-rank draft_done_ epoch handshake. The release barrier already synchronises
+ * ranks for issue; this only waits for host-side enqueue completion, so a pause loop with
+ * yield fallback avoids a second RankBarrier crossing. Polls ranks_stopping_ (never stopping_,
+ * which is set by serve() while stepper and ranks are still mid-step). */
+bool draft_handshake_wait(const std::atomic<uint64_t>* arr, size_t n, uint64_t epoch,
+                          const std::atomic<bool>* ranks_stopping) {
+    for (int spin = 0;; ++spin) {
+        bool all = true;
+        for (size_t i = 0; i < n; ++i)
+            if (arr[i].load(std::memory_order_acquire) != epoch) { all = false; break; }
+        if (all) return true;
+        if (ranks_stopping->load(std::memory_order_acquire)) return false;
+#if defined(__x86_64__) || defined(__i386__)
+        if (spin < 4096) __builtin_ia32_pause();
+        else std::this_thread::yield();
+#elif defined(__aarch64__)
+        if (spin < 4096) asm volatile("yield" ::: "memory");
+        else std::this_thread::yield();
+#else
+        std::this_thread::yield();
+#endif
+    }
+}
+}  /* namespace */
+
 int Engine::release_draft_pass(const RadBatch* db) {
-    issue_what_.store(kIssueAll, std::memory_order_release);
+    const uint64_t epoch = draft_epoch_.fetch_add(1, std::memory_order_acq_rel) + 1;
+    issue_what_.store(kIssueDraft, std::memory_order_release);
     step_batch_.store(db, std::memory_order_release);
-    /* First crossing releases the parked ranks; second waits for them to finish issuing.
-     * rank_loop serves exactly one batch per pair, reading batch_for() (out_last_ only),
-     * so this pair cannot be collapsed or batched without a scheduler-side pass queue. */
+    /* One crossing releases the parked ranks; draft_done_ then proves every rank finished
+     * host enqueueing this pass (so out_last_, sampler, and device staging are idle) without
+     * paying a second RankBarrier crossing. */
     barrier_->arrive_and_wait();
-    barrier_->arrive_and_wait();
+    if (draft_done_ &&
+        !draft_handshake_wait(draft_done_.get(), ranks_.size(), epoch, &ranks_stopping_)) {
+        const int st = step_status_.load(std::memory_order_acquire);
+        return st < 0 ? st : RAD_E_STATE;
+    }
     return step_status_.load(std::memory_order_acquire);
 }
 

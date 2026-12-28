@@ -98,10 +98,12 @@ constexpr int kSelUnionSlots = 1024;
 constexpr int kSelMaxUnion = 2 * kSelUnionBlocks;
 constexpr int kRopePitch = RD + 8; /* 72 bf16 (144 B): 16-byte aligned, bank-conflict free */
 constexpr float kLog2E = 1.4426950408889634f;
-/* Fuse merge_sink into the last-arriving split block for M <= 8 (at most 8 * 4 = 32
- * (row, head-group) counters <= kMaxMlaSinkCtr). */
-constexpr int kMaxMlaSinkRows = 8;
-constexpr int kMaxMlaSinkCtr  = 64;
+/* Fuse merge_sink into the last-arriving split block for M <= 24 (at most 24 * 4 = 96
+ * (row, head-group) counters <= kMaxMlaSinkCtr; the LAST_REDUCE counter index is
+ * r * gridDim.y + blockIdx.y < rows * grid_y <= kMaxMlaSinkCtr, and the keyed block is
+ * allocated at exactly kMaxMlaSinkCtr counters, so no OOB). */
+constexpr int kMaxMlaSinkRows = 24;
+constexpr int kMaxMlaSinkCtr  = 96;
 
 struct SinkMeta {
     long qr, qh, rr, rh, kp, kt, bp, bc, lp, orr, oh, ss;
@@ -2128,8 +2130,12 @@ int sink_body(const RadArgs* a, RadStream stream) {
              * disables the bq4 path. */
             return !e || e[0] == '2' ? 2 : e[0] == '4' || e[0] == '1' ? 4 : 0;
         }();
+        /* BQ=2 only: dead rows are guarded (row_live / rr >= m.rows) and the rtile grid
+         * uses ceil(rows / BQ), so 6..15 rows tile cleanly; BQ=4 keeps its >= 16 gate.
+         * !stable and every other alignment/bounds check above are unchanged. */
         const bool use_bq4 = s_bq4_env != 0 && !form && !r4d_geti_or(a, "hg", 0) &&
-                             splits == 1 && !fused && !stable && rows >= 16;
+                             splits == 1 && !fused && !stable &&
+                             rows >= (s_bq4_env == 2 ? 6 : 16);
         if (use_bq4) {
             const unsigned n_rtiles = (unsigned)((rows + s_bq4_env - 1) / s_bq4_env);
             const unsigned n_htiles = (unsigned)((heads + 15) / 16);

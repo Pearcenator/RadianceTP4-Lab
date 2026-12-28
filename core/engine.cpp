@@ -1723,6 +1723,10 @@ void Engine::rank_loop(int index) {
         barrier_->arrive_and_wait();                    /* released against this step's batch */
         if (ranks_stopping_.load(std::memory_order_acquire)) break;
 
+        const int release = issue_what_.load(std::memory_order_acquire);
+        const bool is_draft = release == kIssueDraft;
+        const uint64_t draft_ep =
+            is_draft ? draft_epoch_.load(std::memory_order_acquire) : 0;
         const RadBatch* b = step_batch_.load(std::memory_order_acquire);
         if (b) {
             /* This rank's view of the step, pointing at this card's staging. Its upload was issued
@@ -1732,11 +1736,14 @@ void Engine::rank_loop(int index) {
                 RAD_ERR("rank %d: the builder has no batch for this rank", index);
                 collective_abort_set(b->step, RAD_E_STATE);
                 step_status_.store(RAD_E_STATE, std::memory_order_release);
+                if (is_draft) {
+                    if (draft_done_) draft_done_[(size_t)index].store(draft_ep, std::memory_order_release);
+                    continue;
+                }
                 barrier_->arrive_and_wait();
                 continue;
             }
             b = mine;
-            const int release = issue_what_.load(std::memory_order_acquire);
             const bool early = release == kIssueEarlyModel;
             const int what = early ? kIssueModel : release;
             const bool paired = tiering.take(b->step, what == kIssueSampler);
@@ -1797,7 +1804,13 @@ void Engine::rank_loop(int index) {
             /* Behind the pass, once a step: see tiering_dispatch. */
             if (s >= 0 && b->draft_pass == 0 && what != kIssueModel && !paired)
                 tiering_dispatch(r, b->step);
-
+        }
+        if (is_draft) {
+            /* One-crossing draft release: release_draft_pass waits on draft_done_
+             * instead of a second RankBarrier crossing. Stored unconditionally so even
+             * a null batch or rank error completes the handshake. */
+            if (draft_done_) draft_done_[(size_t)index].store(draft_ep, std::memory_order_release);
+            continue;
         }
         barrier_->arrive_and_wait();                    /* joined; the scheduler may read */
     }
@@ -4772,6 +4785,10 @@ int Engine::serve(std::unique_ptr<StallWatch> watch) {
     if (serving) prefix_file_load();
 
     barrier_ = std::make_unique<RankBarrier>(cfg_.tp + 1);
+    const size_t n_draft_slots = cfg_.tp > 0 ? (size_t)cfg_.tp : 1;
+    draft_done_ = std::make_unique<std::atomic<uint64_t>[]>(n_draft_slots);
+    for (size_t i = 0; i < n_draft_slots; ++i)
+        draft_done_[i].store(0, std::memory_order_relaxed);
     stopping_.store(false, std::memory_order_release);
     ranks_stopping_.store(false, std::memory_order_release);
     step_status_.store(RAD_OK, std::memory_order_release);
