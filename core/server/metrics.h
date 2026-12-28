@@ -200,6 +200,7 @@ private:
     Counter c_prefix_checkpoint_tokens_, c_prefix_trace_pairs_, c_prefix_trace_common_tokens_;
     Counter c_prefix_trace_prompt_tokens_;
     Counter c_prefix_trace_attn_tokens_, c_prefix_trace_checkpoint_tokens_, c_prefix_trace_covered_tokens_;
+    Counter c_prefill_share_waits_, c_prefill_share_tokens_, c_prefill_share_misses_;
     Counter c_prefix_queries_;
     Counter c_prefix_evict_, c_prefix_ckpt_evict_;
     Counter c_prefix_expired_, c_prefix_ckpt_expired_;

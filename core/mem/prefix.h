@@ -456,6 +456,13 @@ public:
     /* The chained hash of the first `pos` tokens (whole entries), the key a snapshot there has. */
     BlockHash prefix_key(const std::vector<int32_t>& tokens, const std::vector<MMContentKey>& mm,
                          int64_t pos) const;
+    /* Length of the leading whole entries whose chain hashes and token ids match in two prompts,
+     * using the same chain_block_hash and media keys as lookup and publish. */
+    int64_t shared_prefix(const std::vector<int32_t>& ta, const std::vector<MMContentKey>& ma,
+                          const std::vector<int32_t>& tb, const std::vector<MMContentKey>& mb) const;
+    /* Whether this cache can write a linear or window snapshot: a linear/window cache with a store. */
+    bool can_snapshot() const { return enabled_ && has_linear_ && interval_ > 0 && kv_ &&
+                                       kv_->checkpoint_slots() > 0; }
 
     /* ---------------- the linear half of an idle session ----------------
      *

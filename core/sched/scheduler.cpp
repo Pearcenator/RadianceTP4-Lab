@@ -745,6 +745,16 @@ int Scheduler::init(Program& prog, const Config& cfg, IKVManager* kv, IPrefixCac
         committed_ix_used_.reserve((size_t)cfg.max_seqs);
     }
     by_id_.reserve((size_t)cfg.max_seqs * 2);
+    /* Bounded common-prefix memo: steady-state steps only hit it, so no allocation under the
+     * lock; a full table replaces its least recently used pair. */
+    {
+        const size_t ms = cfg.max_seqs > 0 ? (size_t)cfg.max_seqs : 1;
+        share_pair_cap_ = std::clamp<size_t>(ms * ms, 64, 8192);
+        share_pairs_.clear();
+        share_pairs_.reserve(share_pair_cap_);
+        share_pair_clock_ = 0;
+        share_epoch_ = 0;
+    }
     max_in_flight_.store(cfg.max_seqs, std::memory_order_relaxed);
     hit_blocks_.resize(prog.kv_groups.size());
     for (auto& v : hit_blocks_) v.reserve(64);
@@ -754,8 +764,19 @@ int Scheduler::init(Program& prog, const Config& cfg, IKVManager* kv, IPrefixCac
 void Scheduler::fini() {
     prefix_runs_.clear();
     clear_tps_pending();
-    for (auto& s : reqs_)
-        if (s && s->req && (s->running || s->pending_free)) kv_->free_sequence(s->req->id);
+    for (auto& s : reqs_) {
+        if (!s || !s->req) continue;
+        if (s->running || s->pending_free) kv_->free_sequence(s->req->id);
+        if (s->share_leader) { s->share_leader = 0; s->share_at = 0; }
+        if (cfg_.prefill_share) {
+            s->share_publish_at = 0;
+            s->share_snap_ok = false;
+            share_restore_checkpoint(*s);
+        }
+    }
+    share_pairs_.clear();
+    share_pair_clock_ = 0;
+    share_epoch_ = 0;
     builder_.fini();
     reqs_.clear();
     committed_ix_used_.clear();
@@ -953,6 +974,18 @@ int Scheduler::add_locked(std::unique_ptr<Request> r) {
     s.hit_attn = 0;
     s.hit_checkpoint = 0;
     s.hit_owed = false;
+    s.share_leader = 0;
+    s.share_at = 0;
+    s.share_reuse = 0;
+    s.share_end_hit = false;
+    s.share_publish_at = 0;
+    s.share_snap_ok = false;
+    s.share_reuse_epoch = 0;
+    s.share_reuse_val = 0;
+    s.share_cp_set = false;
+    s.share_cp_used = false;
+    s.share_cp_old = 0;
+    s.cp_from_head = false;
     /* Slots are reused: a request that inherited `restore_waited` would never wait for a deferred
      * release and its restore would be cut. */
     s.restore_waited = false;
@@ -1306,7 +1339,7 @@ void Scheduler::trim_prefix_cache(const Request* spare, int64_t spare_tokens) {
 /* What a request computed, into the prefix cache, while it still owns the blocks: at its close,
  * and at a preemption, whose recompute then adopts its prompt instead of computing it again.
  * True when published. */
-bool Scheduler::publish_prefix(SchedReq& s) {
+bool Scheduler::publish_prefix(SchedReq& s, int64_t upto) {
     if (cfg_.prefix_cache && pc_ && kv_->has_sequence(s.req->id) &&
         s.req->n_computed > 0 && !kv_->has_runtime_window(s.req->id)) {
         /* R-SWA: a sequence with a runtime window is not published (KVManager::set_window). Its
@@ -1325,6 +1358,7 @@ bool Scheduler::publish_prefix(SchedReq& s) {
         }
         if (ok) {
             int64_t n_pub = s.req->n_computed;
+            if (upto > 0 && n_pub > upto) n_pub = upto;
             if (geo_.exact) {
                 /* --prefix-resume exact: publish only prefixes computed in whole cold-prefill
                  * grid chunks (up to grid_floor of the computed prompt). Short prompts, partial
@@ -1353,6 +1387,406 @@ bool Scheduler::publish_prefix(SchedReq& s) {
     return false;
 }
 
+/* ------------------------------------------------------------------ --prefill-share */
+/* A follower waits for a start a prefilling leader is already computing. The leader snapshots
+ * at a boundary on the resume grid (--prefix-resume exact uses its grid, nearest the quantum)
+ * when the model needs linear or window state, and publishes that prefix as soon as its step
+ * commits past the boundary. The target is chosen over all waiting followers of the leader by
+ * the total tokens saved (boundary - reuse), with one snapshot per leader. The wait costs no
+ * blocks, card or state slot: the follower stays in the waiting queue, is skipped by admission
+ * while it waits, and lets unrelated requests pass. A wait ends early when the leader closes or
+ * preempts, when no snapshot can be taken, or when the leader's remaining work to the boundary
+ * exceeds the tokens the follower would avoid. */
+bool Scheduler::share_needs_snapshot() const {
+    return has_linear_state_ || hit_needs_window_ ||
+           (geo_.checkpoints() && kv_ && kv_->has_window_snapshot());
+}
+
+int64_t Scheduler::share_boundary(int64_t common) const {
+    if (common <= 0) return 0;
+    const int64_t Q = std::max<int64_t>(geo_.quantum, 1);
+    return geo_.exact ? geo_.grid_floor(common) : common / Q * Q;
+}
+
+int64_t Scheduler::share_reuse_of(SchedReq& s) {
+    if (!s.req) return 0;
+    if (s.share_reuse_epoch != share_epoch_) {
+        s.share_reuse_val = media_prefix_reuse(*s.req);
+        s.share_reuse_epoch = share_epoch_;
+    }
+    return s.share_reuse_val;
+}
+
+int64_t Scheduler::share_leader_start(SchedReq& l) {
+    int64_t start = (int64_t)l.req->n_computed;
+    if (start == 0 && l.req->state != ReqState::Running) start = share_reuse_of(l);
+    return start;
+}
+
+int64_t Scheduler::share_extra_cut(const SchedReq& l) const {
+    if (!cfg_.prefill_share || !l.cp_from_head || !l.req || l.share_publish_at <= 0)
+        return 0;
+    return l.share_publish_at == l.req->checkpoint_at ? 0 : l.share_publish_at;
+}
+
+int64_t Scheduler::share_common(const SchedReq& a, const SchedReq& b) {
+    uint64_t x = a.req->id, y = b.req->id;
+    if (x > y) std::swap(x, y);
+    const uint64_t tick = ++share_pair_clock_;
+    for (SharePair& p : share_pairs_) {
+        if (p.a == x && p.b == y) {
+            p.used = tick;
+            return p.common;
+        }
+    }
+    const int64_t common = pc_->shared_prefix(*a.req, *b.req);
+    if (share_pair_cap_ > 0) {
+        if (share_pairs_.size() < share_pair_cap_) {
+            share_pairs_.push_back({ x, y, common, tick });
+        } else {
+            size_t oldest = 0;
+            for (size_t i = 1; i < share_pairs_.size(); ++i)
+                if (share_pairs_[i].used < share_pairs_[oldest].used) oldest = i;
+            share_pairs_[oldest] = { x, y, common, tick };
+        }
+    }
+    return common;
+}
+
+void Scheduler::share_drop_pairs(uint64_t id) {
+    size_t w = 0;
+    for (size_t i = 0; i < share_pairs_.size(); ++i) {
+        const SharePair& p = share_pairs_[i];
+        if (p.a == id || p.b == id) continue;
+        if (w != i) share_pairs_[w] = p;
+        ++w;
+    }
+    share_pairs_.resize(w);
+}
+
+bool Scheduler::share_basic_ok(const SchedReq& f, const SchedReq& l) const {
+    if (!cfg_.prefill_share || !cfg_.prefix_cache || !pc_ || !kv_) return false;
+    if (!f.req || !l.req || &f == &l) return false;
+    if (f.share_leader || f.share_end_hit) return false;
+    /* Only ordinary waiting requests follow; preemption has its own room and overdue rules. */
+    if (f.req->state != ReqState::Waiting) return false;
+    if (l.req->state == ReqState::Finished || l.req->state == ReqState::Failed ||
+        l.req->state == ReqState::Cancelled)
+        return false;
+    if (l.exporting || l.req->embed || f.req->embed) return false;
+    if (l.req->n_computed >= (int64_t)l.req->prompt.size()) return false;
+    if (kv_->has_runtime_window(l.req->id) || kv_->has_runtime_window(f.req->id)) return false;
+    if (hit_holes_trunk_) return false;
+    if (hit_needs_window_ && !kv_->has_window_snapshot()) return false;
+    if (share_needs_snapshot() && (!geo_.checkpoints() || !pc_->can_snapshot())) return false;
+    /* A higher-priority follower must not wait behind a lower-priority leader. */
+    if (l.req->priority < f.req->priority) return false;
+    if (f.req->prompt.empty() || l.req->prompt.empty()) return false;
+    return true;
+}
+
+bool Scheduler::share_pair_limit(SchedReq& f, SchedReq& l, int64_t* limit) {
+    if (!share_basic_ok(f, l)) return false;
+    const int64_t lsize = (int64_t)l.req->prompt.size();
+    const int64_t fsize = (int64_t)f.req->prompt.size();
+    if (lsize <= 0 || fsize <= 1) return false;
+    const int64_t natural = share_boundary(std::min(lsize, fsize - 1));
+    int64_t max_t = natural;
+    if (share_needs_snapshot() && !l.cp_from_head && l.req->checkpoint_at > 0) {
+        const int64_t Q = std::max<int64_t>(geo_.quantum, 1);
+        max_t = l.req->checkpoint_at / Q * Q;
+        if (geo_.exact && !geo_.on_grid(max_t)) return false;
+        if (max_t > natural) return false;
+    }
+    if (max_t < kSharedHeadMin) return false;
+    const int64_t leader_start = share_leader_start(l);
+    if (max_t <= leader_start) return false;
+    const int64_t reuse = share_reuse_of(f);
+    /* Wait cost: the leader may compute no more tokens to the boundary than the follower saves. */
+    if (leader_start < reuse) return false;
+    if (max_t - reuse < kSharedHeadMin) return false;
+    *limit = max_t;
+    return true;
+}
+
+bool Scheduler::share_can_follow(SchedReq& f, SchedReq& l, int64_t at) {
+    if (at <= 0 || at < kSharedHeadMin) return false;
+    if (!share_basic_ok(f, l)) return false;
+    const int64_t lsize = (int64_t)l.req->prompt.size();
+    const int64_t fsize = (int64_t)f.req->prompt.size();
+    if (at > lsize || at >= fsize) return false;
+    if (l.share_publish_at > 0 && l.share_publish_at != at) return false;
+    if (geo_.exact && !geo_.on_grid(at)) return false;
+    if (share_needs_snapshot() && !l.cp_from_head && l.req->checkpoint_at > 0) {
+        const int64_t Q = std::max<int64_t>(geo_.quantum, 1);
+        if (l.req->checkpoint_at / Q * Q != at) return false;
+    }
+    const int64_t leader_start = share_leader_start(l);
+    if (at <= leader_start) return false;
+    const int64_t max_t = share_boundary(std::min(lsize, fsize - 1));
+    if (max_t < at || max_t <= leader_start) return false;
+    const int64_t reuse = share_reuse_of(f);
+    if (leader_start < reuse) return false;
+    if (at - reuse < kSharedHeadMin) return false;
+    const int64_t common = share_common(f, l);
+    if (common < at) return false;
+    return true;
+}
+
+bool Scheduler::share_choose_target(SchedReq& l, int64_t* at) {
+    if (!cfg_.prefill_share || !cfg_.prefix_cache || !pc_ || !kv_ || !l.req) return false;
+    if (l.req->embed || l.exporting) return false;
+    if (l.share_publish_at > 0) {
+        *at = l.share_publish_at;
+        return true;
+    }
+    const bool snap = share_needs_snapshot();
+    if (snap && (!geo_.checkpoints() || !pc_->can_snapshot())) return false;
+    if (snap && !l.cp_from_head && l.req->checkpoint_at > 0) {
+        const int64_t Q = std::max<int64_t>(geo_.quantum, 1);
+        const int64_t T = l.req->checkpoint_at / Q * Q;
+        if (T <= 0 || (geo_.exact && !geo_.on_grid(T))) return false;
+        int64_t total = 0;
+        for (int32_t fslot : waiting_) {
+            if (fslot < 0 || (size_t)fslot >= reqs_.size() || !reqs_[(size_t)fslot]) continue;
+            SchedReq& f = *reqs_[(size_t)fslot];
+            if (&f == &l) continue;
+            if (!share_can_follow(f, l, T)) continue;
+            total += T - share_reuse_of(f);
+        }
+        if (total <= 0) return false;
+        *at = T;
+        return true;
+    }
+    int64_t best_t = 0, best_total = 0;
+    for (int32_t fslot : waiting_) {
+        if (fslot < 0 || (size_t)fslot >= reqs_.size() || !reqs_[(size_t)fslot]) continue;
+        SchedReq& f = *reqs_[(size_t)fslot];
+        if (&f == &l) continue;
+        int64_t limit = 0;
+        if (!share_pair_limit(f, l, &limit)) continue;
+        const int64_t common = share_common(f, l);
+        const int64_t cap = std::min<int64_t>({ common, (int64_t)l.req->prompt.size(),
+                                                 (int64_t)f.req->prompt.size() - 1 });
+        const int64_t B = share_boundary(cap);
+        if (B < kSharedHeadMin || B > limit) continue;
+        if (B <= share_leader_start(l)) continue;
+        if (B - share_reuse_of(f) < kSharedHeadMin) continue;
+        int64_t total = 0;
+        for (int32_t gslot : waiting_) {
+            if (gslot < 0 || (size_t)gslot >= reqs_.size() || !reqs_[(size_t)gslot]) continue;
+            SchedReq& g = *reqs_[(size_t)gslot];
+            if (&g == &l) continue;
+            if (!share_can_follow(g, l, B)) continue;
+            total += B - share_reuse_of(g);
+        }
+        if (total > best_total || (total == best_total && total > 0 && B > best_t)) {
+            best_total = total;
+            best_t = B;
+        }
+    }
+    if (best_total <= 0 || best_t <= 0) return false;
+    *at = best_t;
+    return true;
+}
+
+bool Scheduler::share_set_leader_target(SchedReq& l, int64_t at) {
+    if (!l.req || at <= 0) return false;
+    if (l.share_publish_at > 0) return l.share_publish_at == at;
+    const int64_t Q = std::max<int64_t>(geo_.quantum, 1);
+    if (share_needs_snapshot() && !l.cp_from_head) {
+        if (l.req->checkpoint_at == 0) {
+            l.share_cp_old = l.req->checkpoint_at;
+            l.req->checkpoint_at = at;
+            l.share_cp_set = true;
+            l.share_cp_used = false;
+        } else if (l.req->checkpoint_at / Q * Q != at) {
+            return false;
+        }
+    }
+    l.share_publish_at = at;
+    l.share_snap_ok = false;
+    return true;
+}
+
+void Scheduler::share_restore_checkpoint(SchedReq& l) {
+    if (l.req && l.share_cp_set && !l.share_cp_used)
+        l.req->checkpoint_at = l.share_cp_old;
+    l.share_cp_set = false;
+    l.share_cp_used = false;
+    l.share_cp_old = 0;
+}
+
+void Scheduler::share_clear_target(SchedReq& l) {
+    l.share_publish_at = 0;
+    l.share_snap_ok = false;
+    share_restore_checkpoint(l);
+}
+
+void Scheduler::share_start_wait(SchedReq& f, SchedReq& l, int64_t at) {
+    if (!f.req || !l.req) return;
+    f.share_leader = l.req->id;
+    f.share_at = at;
+    f.share_reuse = share_reuse_of(f);
+    f.share_end_hit = false;
+    ++m_.prefill_share_waits;
+    RAD_DEBUG("prefill-share: request %llu waits for request %llu at %lld tokens (%lld already "
+              "cached)", (unsigned long long)f.req->id, (unsigned long long)l.req->id,
+              (long long)at, (long long)f.share_reuse);
+}
+
+void Scheduler::share_end_wait(SchedReq& f, bool hit, const char* why) {
+    if (!f.share_leader || !f.req) return;
+    const uint64_t leader = f.share_leader;
+    f.share_leader = 0;
+    f.share_at = 0;
+    if (hit) {
+        f.share_end_hit = true;
+        RAD_DEBUG("prefill-share: request %llu stops waiting for request %llu: %s",
+                  (unsigned long long)f.req->id, (unsigned long long)leader, why);
+    } else {
+        f.share_end_hit = false;
+        ++m_.prefill_share_misses;
+        RAD_DEBUG("prefill-share: request %llu stops waiting for request %llu without a hit: %s",
+                  (unsigned long long)f.req->id, (unsigned long long)leader, why);
+    }
+    /* The last follower going drops the leader's unused snapshot target and restores the
+     * caller's checkpoint_at before it can steer a later publish. */
+    for (int32_t slot : waiting_) {
+        if (slot < 0 || (size_t)slot >= reqs_.size() || !reqs_[(size_t)slot]) continue;
+        if (reqs_[(size_t)slot]->share_leader == leader) return;
+    }
+    auto it = by_id_.find(leader);
+    if (it == by_id_.end()) return;
+    if ((size_t)it->second >= reqs_.size() || !reqs_[(size_t)it->second]) return;
+    SchedReq& l = *reqs_[(size_t)it->second];
+    if (l.req && l.share_publish_at > 0) share_clear_target(l);
+}
+
+void Scheduler::share_end_waits_for_leader(uint64_t leader_id, bool hit, const char* why) {
+    for (int32_t slot : waiting_) {
+        if (slot < 0 || (size_t)slot >= reqs_.size() || !reqs_[(size_t)slot]) continue;
+        SchedReq& f = *reqs_[(size_t)slot];
+        if (f.share_leader == leader_id) share_end_wait(f, hit, why);
+    }
+}
+
+void Scheduler::share_assign_leader_locked(SchedReq& l) {
+    if (!cfg_.prefill_share || !l.req || !l.running ||
+        l.req->state != ReqState::Running || l.exporting)
+        return;
+    int64_t at = l.share_publish_at;
+    const bool fixed = at > 0;
+    if (!fixed) {
+        if (!share_choose_target(l, &at)) return;
+        if (!share_set_leader_target(l, at)) return;
+    }
+    for (int32_t fslot : waiting_) {
+        if (fslot < 0 || (size_t)fslot >= reqs_.size() || !reqs_[(size_t)fslot]) continue;
+        SchedReq& f = *reqs_[(size_t)fslot];
+        if (&f == &l || !f.req || f.share_leader) continue;
+        if (!share_can_follow(f, l, at)) continue;
+        share_start_wait(f, l, at);
+    }
+}
+
+void Scheduler::share_prepare_running_locked() {
+    if (!cfg_.prefill_share || !cfg_.prefix_cache || !pc_) return;
+    /* Drop waits whose leader is gone, no longer prefilling, or no longer has the target. */
+    for (int32_t slot : waiting_) {
+        if (slot < 0 || (size_t)slot >= reqs_.size() || !reqs_[(size_t)slot]) continue;
+        SchedReq& f = *reqs_[(size_t)slot];
+        if (!f.share_leader) continue;
+        auto it = by_id_.find(f.share_leader);
+        if (it == by_id_.end()) { share_end_wait(f, false, "leader gone"); continue; }
+        SchedReq& l = *reqs_[(size_t)it->second];
+        if (!l.req || l.req->state != ReqState::Running || !l.running || l.exporting ||
+            l.req->n_computed >= (int64_t)l.req->prompt.size() ||
+            l.share_publish_at != f.share_at || l.req->priority < f.req->priority ||
+            f.req->state != ReqState::Waiting)
+            share_end_wait(f, false, "leader finished or changed");
+    }
+    /* For each prefilling leader choose the best target over all still-unassigned waiting
+     * followers; a follower not served by one stays available to another leader. */
+    for (int32_t lslot : running_) {
+        if (lslot < 0 || (size_t)lslot >= reqs_.size() || !reqs_[(size_t)lslot]) continue;
+        SchedReq& l = *reqs_[(size_t)lslot];
+        if (!l.req || !l.running || l.req->state != ReqState::Running) continue;
+        share_assign_leader_locked(l);
+    }
+}
+
+void Scheduler::share_collect_waits_locked(SchedReq& leader) {
+    if (!cfg_.prefill_share || leader.share_publish_at <= 0 || !leader.req) return;
+    const int64_t at = leader.share_publish_at;
+    if (share_needs_snapshot()) {
+        if (leader.entry >= 0 && (size_t)leader.entry < plan_.e.size()) {
+            const StepEntry& e = plan_.e[(size_t)leader.entry];
+            if (e.is_prefill && (int64_t)e.ctx_len < at &&
+                (int64_t)e.ctx_len + e.n_tokens >= at &&
+                (e.ckpt_slot < 0 || (int64_t)e.ctx_len + e.ckpt_tok + 1 != at)) {
+                RAD_DEBUG("prefill-share: request %llu cannot snapshot at %lld; no followers wait",
+                          (unsigned long long)leader.req->id, (long long)at);
+                share_clear_target(leader);
+                return;
+            }
+        } else if ((int64_t)leader.req->n_computed >= at) {
+            share_clear_target(leader);
+            return;
+        }
+    }
+    for (int32_t fslot : waiting_) {
+        if (fslot < 0 || (size_t)fslot >= reqs_.size() || !reqs_[(size_t)fslot]) continue;
+        SchedReq& f = *reqs_[(size_t)fslot];
+        if (!f.req || f.share_leader || &f == &leader) continue;
+        if (!share_can_follow(f, leader, at)) continue;
+        share_start_wait(f, leader, at);
+    }
+}
+
+void Scheduler::share_validate_leaders_locked() {
+    if (!cfg_.prefill_share) return;
+    for (int32_t slot : running_) {
+        if (slot < 0 || (size_t)slot >= reqs_.size() || !reqs_[(size_t)slot]) continue;
+        SchedReq& l = *reqs_[(size_t)slot];
+        if (l.share_publish_at <= 0 || !l.req) continue;
+        const int64_t at = l.share_publish_at;
+        if (!l.running || l.req->state != ReqState::Running || l.exporting ||
+            (int64_t)l.req->n_computed >= (int64_t)l.req->prompt.size()) {
+            share_end_waits_for_leader(l.req->id, false, "leader has no prefill left");
+            share_clear_target(l);
+            continue;
+        }
+        if (!share_needs_snapshot() || l.entry < 0 ||
+            (size_t)l.entry >= plan_.e.size())
+            continue;
+        const StepEntry& e = plan_.e[(size_t)l.entry];
+        if (!e.is_prefill || (int64_t)e.ctx_len >= at ||
+            (int64_t)e.ctx_len + e.n_tokens < at)
+            continue;
+        if (e.ckpt_slot < 0 || (int64_t)e.ctx_len + e.ckpt_tok + 1 != at) {
+            RAD_DEBUG("prefill-share: request %llu could not reserve a snapshot at %lld; "
+                      "followers stop waiting", (unsigned long long)l.req->id, (long long)at);
+            share_end_waits_for_leader(l.req->id, false, "no snapshot at shared start");
+            share_clear_target(l);
+        }
+    }
+}
+
+void Scheduler::share_leader_progress_locked(SchedReq& l) {
+    if (!cfg_.prefill_share || l.share_publish_at <= 0 || !l.req) return;
+    const int64_t at = l.share_publish_at;
+    if ((int64_t)l.req->n_computed < at) return;
+    const bool can = !share_needs_snapshot() || l.share_snap_ok;
+    const bool published = can && publish_prefix(l, at);
+    l.share_publish_at = 0;
+    l.share_snap_ok = false;
+    share_restore_checkpoint(l);
+    share_end_waits_for_leader(l.req->id, published,
+                               published ? "shared start published"
+                                         : "shared start could not be published");
+}
+
 void Scheduler::close_request(SchedReq& s, ReqState st, const char* reason, bool defer_free,
                               bool publish, int status, const char* why) {
     ++step_finished_;
@@ -1371,6 +1805,14 @@ void Scheduler::close_request(SchedReq& s, ReqState st, const char* reason, bool
      * stopping) leaves a parcel nobody may read: say so to whoever waits on it. finish_export
      * marks a good one Ready before it closes the request. */
     export_end(s);
+    if (cfg_.prefill_share) {
+        if (s.share_leader) share_end_wait(s, false, "request closed");
+        if (s.share_publish_at > 0)
+            share_end_waits_for_leader(s.req->id, false, "leader closed");
+        share_clear_target(s);
+        s.share_end_hit = false;
+        share_drop_pairs(s.req->id);
+    }
     if (s.req->parcel_out) {
         int filling = KVParcel::Filling;
         (void)s.req->parcel_out->state.compare_exchange_strong(
@@ -1855,6 +2297,7 @@ void Scheduler::take_completed(std::vector<uint64_t>* out) {
 void Scheduler::release_locked(SchedReq& s) {
     if (s.pending_free) { free_kv(s); s.pending_free = false; --n_deferred_; }
     if (s.reap_pending) { s.reap_pending = false; --n_deferred_; }
+    if (cfg_.prefill_share) share_drop_pairs(s.req->id);
     by_id_.erase(s.req->id);
     s.req.reset();
     free_slots_.push_back(s.slot);
@@ -1924,6 +2367,10 @@ void Scheduler::shutdown(const char* reason, int status) {
         if (!s.req) continue;
         close_request(s, ReqState::Failed, closed_reason_, /*defer_free=*/false,
                       /*publish=*/false, closed_status_, closed_reason_);
+    }
+    if (cfg_.prefill_share) {
+        for (auto& up : reqs_)
+            if (up) { up->share_leader = 0; up->share_at = 0; }
     }
     /* Nothing will commit again, so no entry of the last step still owns its slot. */
     step_open_ = false;
@@ -2125,12 +2572,13 @@ int64_t Scheduler::chunk_end(const Request& r, int64_t n_target) const {
  * would be rounded down and miss the boundary. */
 int64_t Scheduler::plan_chunk(int64_t n_computed, int64_t n_target, int64_t budget,
                               int64_t* checkpoint_pos, int64_t keep_at, const Request* r,
-                              InsideCkpts* more) const {
+                              InsideCkpts* more, int64_t share_at) const {
     if (more) more->n = 0;
     /* A prefill alone in its step whose checkpoints may lie inside its chunk: its own rule. */
     if (inside_cuts_ > 0 && inside_now_ && geo_.inside > 0 && geo_.checkpoints() &&
         !geo_.window_ckpt)
-        return plan_inside(n_computed, n_target, budget, checkpoint_pos, keep_at, r, more);
+        return plan_inside(n_computed, n_target, budget, checkpoint_pos, keep_at, r, more,
+                           share_at);
     if (checkpoint_pos) *checkpoint_pos = -1;
     int64_t remaining = n_target - n_computed;
     if (remaining <= 0 || budget <= 0) return 0;
@@ -2171,11 +2619,14 @@ int64_t Scheduler::plan_chunk(int64_t n_computed, int64_t n_target, int64_t budg
             if (checkpoint_pos) *checkpoint_pos = n_computed + want;
         }
         /* A request's own checkpoint (Request::checkpoint_at), wherever it falls, as nearest
-         * takes it: the head the request shares with others resumes there by design. */
-        const int64_t keep = keep_at / geo_.quantum * geo_.quantum;
-        if (keep > n_computed && keep <= n_computed + want && keep <= n_target) {
-            want = keep - n_computed;
-            if (checkpoint_pos) *checkpoint_pos = keep;
+         * takes it: the head the request shares with others resumes there by design. A sharing
+         * target beside a shared-head checkpoint is cut too, earliest crossed first. */
+        for (const int64_t at : { keep_at / geo_.quantum * geo_.quantum,
+                                  share_at / geo_.quantum * geo_.quantum }) {
+            if (at > n_computed && at <= n_computed + want && at <= n_target) {
+                want = at - n_computed;
+                if (checkpoint_pos) *checkpoint_pos = at;
+            }
         }
     } else if (geo_.checkpoints()) {
         /* --prefix-resume nearest, or no prefix cache: interval checkpoints, and a tail snapshot
@@ -2335,7 +2786,8 @@ int64_t Scheduler::plan_chunk(int64_t n_computed, int64_t n_target, int64_t budg
          * checkpoint_at, and a chat request's head and history end are different points that
          * serve different requests. Whichever of the two this chunk crosses first cuts it; the
          * other is the next chunk's. */
-        for (const int64_t at : { hist_cut, keep_at / geo_.quantum * geo_.quantum }) {
+        for (const int64_t at : { hist_cut, keep_at / geo_.quantum * geo_.quantum,
+                                  share_at / geo_.quantum * geo_.quantum }) {
             if (at > n_computed && at <= n_computed + want && at <= n_target) {
                 want = at - n_computed;
                 if (checkpoint_pos) *checkpoint_pos = at;
@@ -2433,7 +2885,7 @@ bool Scheduler::bidi_cuts_run(const Request& r, int64_t end, int64_t n_target) c
  * not end there either, bidi_fit), and the chunk itself ends as bidi_fit has it. */
 int64_t Scheduler::plan_inside(int64_t n_computed, int64_t n_target, int64_t budget,
                                int64_t* checkpoint_pos, int64_t keep_at, const Request* r,
-                               InsideCkpts* more) const {
+                               InsideCkpts* more, int64_t share_at) const {
     if (checkpoint_pos) *checkpoint_pos = -1;
     if (more) more->n = 0;
     const int64_t remaining = n_target - n_computed;
@@ -2461,12 +2913,13 @@ int64_t Scheduler::plan_inside(int64_t n_computed, int64_t n_target, int64_t bud
     int n = 0;
     for (int64_t p = (n_computed / I + 1) * I; p <= upto && n <= inside_cuts_; p += I)
         pts[n++] = p;
-    int64_t extra[3] = { -1, -1, -1 };
+    int64_t extra[4] = { -1, -1, -1, -1 };
     if (!geo_.exact && chat)
         extra[0] = tail_checkpoint(r->history_end, true);
     else if (!geo_.exact && cfg_.prefill_tail_snapshot)
         extra[0] = tail_checkpoint(n_target, true);
     extra[1] = keep_at / Q * Q;
+    extra[2] = share_at / Q * Q;
     for (const int64_t x : extra) {
         if (x <= n_computed || x > end || x > n_target) continue;
         int at = n;
@@ -2731,6 +3184,11 @@ Scheduler::PreemptResult Scheduler::preempt_back() {
      * is the tail of its token sequence, so it simply re-prefills prompt ++ output. What it computed
      * is published first: the recompute adopts it from the cache, and under pressure the cache gives
      * the blocks back (the newest entries last). */
+    if (cfg_.prefill_share) {
+        if (s.share_publish_at > 0)
+            share_end_waits_for_leader(r.id, false, "leader preempted");
+        share_clear_target(s);
+    }
     const bool published = publish_prefix(s);
     /* Lost only when not published: published KV is the cache's now, counted if it gives it up. */
     if (!published) m_.preempted_tokens += r.n_computed;
@@ -3099,8 +3557,17 @@ int Scheduler::admit_one(SchedReq& s, int64_t budget, int64_t reserve,
                     head = tools - tools % geo_.quantum;
             }
         }
-        if (geo_.checkpoints() && r.checkpoint_at == 0 && head - reuse >= kSharedHeadMin) {
+        const bool share_cp = cfg_.prefill_share && s.share_cp_set && s.share_cp_old == 0;
+        if (geo_.checkpoints() && (r.checkpoint_at == 0 || share_cp) &&
+            head - reuse >= kSharedHeadMin) {
             r.checkpoint_at = head;
+            s.cp_from_head = true;
+            if (share_cp) {
+                /* The sharing target stays in share_publish_at and is cut beside this head. */
+                s.share_cp_set = false;
+                s.share_cp_used = false;
+                s.share_cp_old = 0;
+            }
             RAD_DEBUG("admit %llu: a head other prompts share ends at %lld; a snapshot there",
                       (unsigned long long)r.id, (long long)head);
         }
@@ -3213,13 +3680,16 @@ int Scheduler::admit_one(SchedReq& s, int64_t budget, int64_t reserve,
         const int64_t cap = busy_cap(r.n_computed, target, budget, reserve, !plan_.e.empty(),
                                      false, mixed_target_shares, 0);
         const int64_t end = chunk_end(r, target);
-        want = plan_chunk(r.n_computed, end, cap, &ckpt, r.checkpoint_at, &r, &more);
+        const int64_t share_cut = share_extra_cut(s);
+        want = plan_chunk(r.n_computed, end, cap, &ckpt, r.checkpoint_at, &r, &more, share_cut);
         /* A run read both ways (bidi_fit) the share cannot hold takes the step instead. */
         if (want <= 0 && cap < budget && prog_->encoder.bidirectional &&
             (!mixed_target_active_ || r.media))
-            want = plan_chunk(r.n_computed, end, budget, &ckpt, r.checkpoint_at, &r, &more);
+            want = plan_chunk(r.n_computed, end, budget, &ckpt, r.checkpoint_at, &r, &more,
+                              share_cut);
         else if (cap < budget && want > 0)
-            admit_full_ = plan_chunk(r.n_computed, end, budget, nullptr, r.checkpoint_at, &r);
+            admit_full_ = plan_chunk(r.n_computed, end, budget, nullptr, r.checkpoint_at, &r,
+                                     nullptr, share_cut);
     }
     int rc = RAD_OK;
     if (want <= 0)                                          rc = RAD_E_FULL;
@@ -3287,6 +3757,12 @@ int Scheduler::admit_one(SchedReq& s, int64_t budget, int64_t reserve,
             }
         }
         s.hit_owed = false;
+    }
+    if (cfg_.prefill_share && s.share_end_hit) {
+        const int64_t gained = std::max<int64_t>(0, (int64_t)r.n_cached - s.share_reuse);
+        m_.prefill_share_tokens += gained;
+        if (gained <= 0) ++m_.prefill_share_misses;
+        s.share_end_hit = false;
     }
 
     if (s.card < 0) { s.card = free_cards_.back(); free_cards_.pop_back(); }
@@ -3546,6 +4022,10 @@ const RadBatch* Scheduler::step(int* status) {
     std::lock_guard<std::mutex> lk(mu_);
     /* A cycle opens here, so its head depth is chosen here (scheduler.h, draft_cycle). */
     draft_cycle();
+    if (cfg_.prefill_share) {
+        ++share_epoch_;
+        if (share_epoch_ == 0) share_epoch_ = 1;
+    }
 
     /* The drafter's snapshots describe the previous step and nothing reads them now. block_end()
      * and serial_end() normally clear them; this covers a drafter that stopped part way, so a
@@ -3642,6 +4122,8 @@ const RadBatch* Scheduler::step(int* status) {
             if (preempt_back() == PreemptResult::PreemptedPublished) evict_rounds = 0;   /* its blocks stay in the cache: evict them first */
         }
     }
+
+    if (cfg_.prefill_share) share_prepare_running_locked();
 
     int64_t budget = cfg_.max_tok;
     bool preempted_here = false;
@@ -3947,14 +4429,17 @@ const RadBatch* Scheduler::step(int* status) {
             const int64_t cap = busy_cap(r.n_computed, target, budget, reserve, !plan_.e.empty(),
                                          /*rows_only=*/shares == 0, mixed_target_shares, behind_dec);
             const int64_t end = chunk_end(r, target);
-            want = plan_chunk(r.n_computed, end, cap, &ckpt, r.checkpoint_at, &r, &more);
+            const int64_t share_cut = share_extra_cut(s);
+            want = plan_chunk(r.n_computed, end, cap, &ckpt, r.checkpoint_at, &r, &more,
+                              share_cut);
             /* A run read both ways (bidi_fit) the share cannot hold takes the step instead. */
             if (want <= 0 && cap < budget && prog_->encoder.bidirectional &&
                 (!mixed_target_active_ || r.media))
-                want = plan_chunk(r.n_computed, end, budget, &ckpt, r.checkpoint_at, &r, &more);
+                want = plan_chunk(r.n_computed, end, budget, &ckpt, r.checkpoint_at, &r, &more,
+                                  share_cut);
             else if (cap < budget && want > 0 && capped_at < 0) {
                 const int64_t full = plan_chunk(r.n_computed, end, budget, nullptr,
-                                                r.checkpoint_at, &r);
+                                                r.checkpoint_at, &r, nullptr, share_cut);
                 if (want < full) { capped_at = (int32_t)plan_.e.size(); capped_full = full; }
             }
             /* A prefill with no room left does not end the walk: it takes nothing this step, but
@@ -4185,6 +4670,8 @@ const RadBatch* Scheduler::step(int* status) {
         ++i;
     }
 
+    if (cfg_.prefill_share) share_validate_leaders_locked();
+
     /* ---------------------------------------------------------- admission */
     /* Skipped in a step that preempted: the pool just refused a request that already had blocks,
      * so it would refuse a new one, and the queue's front is now the preempted request. */
@@ -4229,11 +4716,21 @@ const RadBatch* Scheduler::step(int* status) {
             }
             /* Media first: a request whose items are not encoded keeps its place and the next is
              * asked; the engine encodes before the next step (encodes_pending). */
+            if (s.share_leader) { ++at; continue; }
             if (s.req->media && !media_ready(s)) { ++at; continue; }
             const int64_t cost = limits.limit ? limits.charge(*s.req, ctx_limit_) : 0;
             if (cost && (short_turn || !credits.allows(cost, limits.limit))) {
                 ++at;
                 continue;
+            }
+            /* A waiting request about to be admitted may lead others: choose its shared target
+             * over all waiting candidates and plan the snapshot before its first chunk. */
+            bool share_target_set = false;
+            if (cfg_.prefill_share && !s.req->embed && !s.share_leader &&
+                s.share_publish_at <= 0) {
+                int64_t sat = 0;
+                if (share_choose_target(s, &sat) && share_set_leader_target(s, sat))
+                    share_target_set = true;
             }
             /* Leave one share for the next queued request when there is one and a slot for it
              * (busy_cap). Embed inputs are whole-or-nothing, so a share could only turn their
@@ -4256,6 +4753,7 @@ const RadBatch* Scheduler::step(int* status) {
                 : 0;
             const int as = admit_one(s, budget, areserve,
                                      std::max<int64_t>(0, mixed_target_shares));
+            if (as != RAD_OK && share_target_set) share_clear_target(s);
             /* An idle engine that cannot start this request will not be able to on the next
              * step either: nothing is running to free a block or a slot. Fail it and ask the
              * next, instead of returning an empty plan forever (every waiter stays Waiting,
@@ -4364,6 +4862,8 @@ const RadBatch* Scheduler::step(int* status) {
             if (mixed_target_active_) {
                 mixed_target_prefill_planned_ += s.sched_tokens;
             }
+            if (cfg_.prefill_share && s.share_publish_at > 0)
+                share_collect_waits_locked(s);
             budget -= s.sched_tokens;
             credits.use(cost);
             took_.push_back(at);
@@ -4424,7 +4924,7 @@ const RadBatch* Scheduler::step(int* status) {
         InsideCkpts more;
         const int64_t grown = e.ckpt_slot < 0 && e.n_ckpt_more == 0 && limit > had
             ? plan_chunk(r.n_computed, chunk_end(r, s.seq_len()), limit, &ckpt, r.checkpoint_at,
-                         &r, &more)
+                         &r, &more, share_extra_cut(s))
             : had;
         if (grown > had && kv_->ensure_from(r.id, r.n_computed + grown, r.n_computed) >= 0) {
             e.n_tokens = (int32_t)grown;
@@ -5170,6 +5670,10 @@ int Scheduler::commit(StepResult& res) {
                     pc_->abort_checkpoint(r, cpos);
                 } else {
                     pc_->commit_checkpoint(r, cpos);
+                    if (cfg_.prefill_share && s.share_publish_at == cpos) {
+                        s.share_snap_ok = true;
+                        if (s.share_cp_set) s.share_cp_used = true;
+                    }
                 }
             });
 
@@ -5181,6 +5685,8 @@ int Scheduler::commit(StepResult& res) {
             step_prefill_tok_ += e.n_tokens;
             server::sink_prompt_progress(r.sink, r.n_computed, (int32_t)r.prompt.size(),
                                          r.n_cached);
+            if (cfg_.prefill_share && s.share_publish_at > 0)
+                share_leader_progress_locked(s);
             /* Once, when the prompt is fully placed: the usage block's admission accounting.
              * `n_cached` is what the prefix cache supplied. */
             if (r.n_computed >= (int64_t)r.prompt.size()) {

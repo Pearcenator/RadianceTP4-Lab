@@ -1212,6 +1212,42 @@ reservation or a lookup resuming from it. A tip has no further protection: a rew
 leaves one tip per turn that no later turn reaches, while the snapshot every turn resumes from is
 used every turn.
 
+**Sharing a start in flight (`prefill-share`).** Off by default; on lets a waiting request (the
+follower) whose prompt shares a start of at least `Scheduler::kSharedHeadMin` (256 tokens) with a
+request now prefilling (the leader) wait for that start instead of computing it again. "Same"
+uses the prefix cache's own chained block hash and media keys, so token ids, media content,
+LoRA adapter uid, control-vector salt and other request keys must match. Matching checks the
+cheap state, priority (a follower never waits for a lower-priority leader) and target conditions
+before asking the cache for the common length, and memoizes each pair's common length (bounded,
+dropped when either request leaves) with a token comparison before the hash chain. The leader
+chooses one snapshot target over all waiting candidates: the resume-grid boundary with the
+largest total saved tokens (sum over the followers it serves of boundary - reuse), including a
+follower whose common start reaches beyond that target when the target still saves it at least
+256 tokens. A caller-set `checkpoint_at` keeps today's behaviour and caps sharing at that
+boundary; a `checkpoint_at` set by the scheduler's own shared-head rule does not cap the sharing
+target. The leader keeps the shared-head snapshot (it remains useful to later requests) and cuts
+both it and the deeper sharing target, so followers may wait before the shared-head snapshot is
+written because the chunk plan guarantees both. A chain of growing prompts is
+caught one computing hop at a time as the next shared follower is admitted. Followers not served
+by one leader remain available to another leader admitted in the same step. The target boundary
+is the last usable boundary at or below the common start on the resume grid:
+`--prefix-resume exact` rounds to its chunk grid, `nearest` to the chunk quantum; a model with
+no recurrent or window state needs no snapshot. The leader publishes the shared prefix at the
+commit of the step that reaches the boundary, not when its reply ends (the blocks below the
+boundary are complete and immutable, and the snapshot is committed before the publish in the
+same commit). A wait starts only when the shared start improves on what the cache already gives
+the follower by at least 256 tokens and the leader has no more tokens left to reach the boundary
+than the follower would avoid recomputing. A follower holds no KV blocks, card index or state
+slot and is skipped by admission while waiting, so unrelated requests behind it proceed and
+priority order is preserved. Only ordinary waiting requests follow; a preempted request uses
+its own room and overdue rules. The wait ends when the start is published, or without a hit
+when the leader closes, fails, is cancelled or preempted, when no snapshot can be taken, or when
+the leader no longer matches. When a target is cleared before its checkpoint was used, sharing
+restores the request's original `checkpoint_at`; a scheduler-set shared-head checkpoint stays.
+Metrics are
+`radiance:prefill_share_waits_total`, `radiance:prefill_share_tokens_total` and
+`radiance:prefill_share_misses_total`, next to the prefix-cache counters.
+
 ### Idle session tiers
 
 A finished turn's prefix stays in the cache, which makes the next turn cheap; its blocks are dead

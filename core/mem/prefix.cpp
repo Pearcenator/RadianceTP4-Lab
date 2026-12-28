@@ -811,6 +811,34 @@ BlockHash PrefixCache::prefix_key(const std::vector<int32_t>& tokens,
     return h;
 }
 
+int64_t PrefixCache::shared_prefix(const std::vector<int32_t>& ta,
+                                   const std::vector<MMContentKey>& ma,
+                                   const std::vector<int32_t>& tb,
+                                   const std::vector<MMContentKey>& mb) const {
+    if (!enabled_ || block_size_ <= 0) return 0;
+    const int64_t n_full = std::min<int64_t>((int64_t)ta.size(), (int64_t)tb.size()) / block_size_;
+    if (n_full <= 0) return 0;
+    /* Tokens first: a differing block needs no hash, and a difference in the first block costs
+     * nothing at all. The matching prefix still hashes for media/adapter/control-vector keys. */
+    const int64_t n_tok = n_full * block_size_;
+    int64_t diff = n_tok;
+    for (int64_t i = 0; i < n_tok; ++i) {
+        if (ta[(size_t)i] != tb[(size_t)i]) { diff = i; break; }
+    }
+    const int64_t check = diff < n_tok ? diff / block_size_ : n_full;
+    BlockHash ha{}, hb{};
+    int64_t blocks = 0;
+    for (; blocks < check; ++blocks) {
+        const int64_t base = blocks * block_size_;
+        ha = chain_block_hash(ha, ta.data() + base, (int32_t)block_size_, ma.data(),
+                              (int32_t)ma.size(), base);
+        hb = chain_block_hash(hb, tb.data() + base, (int32_t)block_size_, mb.data(),
+                              (int32_t)mb.size(), base);
+        if (ha != hb) break;
+    }
+    return blocks * block_size_;
+}
+
 void PrefixCache::take_over(uint64_t session, const std::vector<BlockHash>& hs,
                             int64_t upto, uint64_t now) const {
     if (block_size_ <= 0 || upto <= 0 || hs.empty() || ck_positions_.empty()) return;

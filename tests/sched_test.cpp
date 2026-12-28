@@ -15133,3 +15133,861 @@ TEST(exact_resume_splits_unaligned_budget_at_grid_boundary) {
     /* Prompts shorter than one grid chunk stay unsplit. */
     CHECK_EQ(f.sch.plan_chunk(0, 12, 19, &ckpt), 12ll);
 }
+/* ================================================================== --prefill-share */
+namespace {
+
+static std::unique_ptr<Request> share_request(int n_prompt, int common, int tail_id,
+                                              int max_tokens = 4) {
+    auto r = std::make_unique<Request>();
+    r->max_tokens = max_tokens;
+    r->ignore_eos = true;
+    r->prompt.resize((size_t)n_prompt);
+    for (int i = 0; i < n_prompt; ++i)
+        r->prompt[(size_t)i] = i < common ? 1000 + i : 5000 + tail_id * 4096 + (i - common);
+    return r;
+}
+
+static void share_commit(Fixture& f) {
+    const StepPlan& p = f.sch.plan();
+    std::vector<int32_t> tok(p.e.size()), acc(p.e.size(), 0);
+    std::vector<uint8_t> eos(p.e.size(), 0);
+    for (size_t i = 0; i < p.e.size(); ++i) tok[i] = 100 + (int32_t)(p.e[i].seq % 1000);
+    Scheduler::StepResult r;
+    r.n_seq = (int)p.e.size();
+    r.n_accepted = acc.data();
+    r.token = tok.data();
+    r.eos = eos.data();
+    CHECK_OK(f.sch.commit(r));
+}
+
+struct ShareRun {
+    std::vector<std::vector<int32_t>> outputs;
+    std::vector<int64_t> first_prefill_ctx;
+    std::vector<int32_t> first_restore;
+    int64_t prefill_tokens = 0;
+};
+
+static ShareRun run_share_scenario(bool share, bool exact, int n_req, int common, int tail) {
+    Fixture f(/*blocks=*/4096, /*states=*/64, /*max_tok=*/2048, /*max_ctx=*/4096,
+              /*windowed=*/false, /*linear=*/true);
+    f.cfg.prefill_share = share;
+    f.cfg.prefix_exact = exact;
+    f.pc.emulate_shared = true;
+    CHECK_OK(f.start());
+    const int plen = common + tail;
+    std::vector<uint64_t> ids;
+    for (int i = 0; i < n_req; ++i) {
+        auto r = share_request(plen, common, i, /*max_tokens=*/4);
+        r->id = f.next_id++;
+        ids.push_back(f.add(std::move(r)));
+    }
+    ShareRun out;
+    out.first_prefill_ctx.assign((size_t)n_req, -1);
+    out.first_restore.assign((size_t)n_req, -2);
+    for (int step = 0; step < 200; ++step) {
+        bool done = true;
+        for (uint64_t id : ids) {
+            const Request* q = f.sch.find(id);
+            if (!q || q->state != ReqState::Finished) { done = false; break; }
+        }
+        if (done) break;
+        const RadBatch* b = f.sch.step();
+        CHECK(b != nullptr);
+        if (!b) return out;
+        for (const StepEntry& e : f.sch.plan().e) {
+            if (!e.is_prefill) continue;
+            out.prefill_tokens += e.n_tokens;
+            for (int i = 0; i < n_req; ++i) {
+                if (ids[(size_t)i] != e.seq) continue;
+                if (out.first_prefill_ctx[(size_t)i] < 0) {
+                    out.first_prefill_ctx[(size_t)i] = e.ctx_len;
+                    out.first_restore[(size_t)i] = e.ckpt_restore;
+                }
+            }
+        }
+        share_commit(f);
+    }
+    for (int i = 0; i < n_req; ++i) {
+        const Request* q = f.sch.find(ids[(size_t)i]);
+        CHECK(q != nullptr);
+        if (!q) return out;
+        CHECK_EQ((int)q->state, (int)ReqState::Finished);
+        out.outputs.push_back(q->output);
+    }
+    if (share) {
+        const SchedMetrics m = f.sch.metrics();
+        CHECK_EQ(m.prefill_share_waits, (int64_t)(n_req - 1));
+        CHECK_EQ(m.prefill_share_tokens, (int64_t)(n_req - 1) * common);
+        CHECK_EQ(m.prefill_share_misses, 0ll);
+    } else {
+        const SchedMetrics m = f.sch.metrics();
+        CHECK_EQ(m.prefill_share_waits, 0ll);
+        CHECK_EQ(m.prefill_share_tokens, 0ll);
+        CHECK_EQ(m.prefill_share_misses, 0ll);
+    }
+    return out;
+}
+
+}  /* namespace */
+
+TEST(prefill_share_simultaneous_requests_compute_one_start_and_match_option_off) {
+    const int N = 3, common = 512, tail = 384;
+    for (const bool exact : { false, true }) {
+        const ShareRun on = run_share_scenario(true, exact, N, common, tail);
+        const ShareRun off = run_share_scenario(false, exact, N, common, tail);
+        CHECK_EQ(on.prefill_tokens, (int64_t)common + (int64_t)N * tail);
+        CHECK_EQ(off.prefill_tokens, (int64_t)N * (common + tail));
+        CHECK(on.outputs == off.outputs);
+        for (int i = 0; i < N; ++i) {
+            if (i == 0) {
+                CHECK_EQ(on.first_prefill_ctx[0], 0ll);
+                CHECK_EQ(on.first_restore[0], -1);
+            } else {
+                CHECK_EQ(on.first_prefill_ctx[(size_t)i], (int64_t)common);
+                CHECK(on.first_restore[(size_t)i] >= 0);
+                CHECK_EQ(off.first_prefill_ctx[(size_t)i], 0ll);
+                CHECK_EQ(off.first_restore[(size_t)i], -1);
+            }
+        }
+    }
+}
+
+TEST(prefill_share_no_snapshot_possible_means_no_waiting) {
+    {
+        Fixture f(/*blocks=*/4096, /*states=*/64, /*max_tok=*/2048, /*max_ctx=*/4096,
+                  /*windowed=*/false, /*linear=*/true);
+        f.cfg.prefill_share = true;
+        f.pc.emulate_shared = true;
+        f.pc.can_snapshot_ = false;
+        CHECK_OK(f.start());
+        const int common = 512, tail = 256;
+        for (int i = 0; i < 2; ++i) {
+            auto r = share_request(common + tail, common, i);
+            r->id = f.next_id++;
+            CHECK(f.add(std::move(r)) != 0);
+        }
+        const RadBatch* b = f.step_req();
+        CHECK_EQ((int)b->n_seq, 2);
+        CHECK_EQ(f.sch.metrics().prefill_share_waits, 0ll);
+        for (const StepEntry& e : f.sch.plan().e) CHECK_EQ(e.ctx_len, 0);
+    }
+    {
+        Fixture f(/*blocks=*/4096, /*states=*/64, /*max_tok=*/512, /*max_ctx=*/4096,
+                  /*windowed=*/false, /*linear=*/true);
+        f.cfg.prefill_share = true;
+        f.pc.emulate_shared = true;
+        f.pc.reserve_fail = true;
+        CHECK_OK(f.start());
+        const int common = 256, tail = 256;
+        for (int i = 0; i < 2; ++i) {
+            auto r = share_request(common + tail, common, i);
+            r->id = f.next_id++;
+            CHECK(f.add(std::move(r)) != 0);
+        }
+        const RadBatch* b = f.step_req();
+        CHECK_EQ((int)b->n_seq, 2);
+        CHECK_EQ(f.sch.metrics().prefill_share_waits, 0ll);
+        f.commit_plain(7);
+    }
+}
+
+TEST(prefill_share_leader_cancel_fail_preempt_releases_followers_without_a_hit) {
+    for (int mode = 0; mode < 3; ++mode) {
+        Fixture f(/*blocks=*/4096, /*states=*/64, /*max_tok=*/256, /*max_ctx=*/4096,
+                  /*windowed=*/false, /*linear=*/true);
+        f.cfg.prefill_share = true;
+        CHECK_OK(f.start());
+        const int common = 512, tail = 256;
+        auto lr = share_request(common + tail, common, 0);
+        lr->id = f.next_id++;
+        const uint64_t leader = f.add(std::move(lr));
+        auto fr = share_request(common + tail, common, 1);
+        fr->id = f.next_id++;
+        const uint64_t follower = f.add(std::move(fr));
+        REQUIRE(f.sch.step() != nullptr);
+        CHECK_EQ(f.sch.metrics().prefill_share_waits, 1ll);
+        CHECK_EQ((int)f.sch.find(follower)->state, (int)ReqState::Waiting);
+        share_commit(f);
+        if (mode == 0) {
+            CHECK_OK(f.sch.cancel(leader));
+        } else if (mode == 1) {
+            CHECK_OK(f.sch.fail_request(leader, RAD_E_STATE, "test failure"));
+        } else {
+            f.sch.find(follower)->priority = 1;
+            CHECK_EQ(f.sch.preempt_until([] { return false; }), 1);
+        }
+        CHECK_EQ(f.sch.metrics().prefill_share_misses, 1ll);
+        const RadBatch* b = f.sch.step();
+        REQUIRE(b != nullptr);
+        CHECK_EQ((int)f.sch.find(follower)->state, (int)ReqState::Running);
+        const Request* frq = f.sch.find(follower);
+        CHECK_EQ(frq->n_computed, 0);
+        CHECK_EQ(f.sch.plan().e[0].ctx_len, 0);
+    }
+}
+
+TEST(prefill_share_follower_can_be_cancelled_while_waiting) {
+    Fixture f(/*blocks=*/4096, /*states=*/64, /*max_tok=*/256, /*max_ctx=*/4096);
+    f.cfg.prefill_share = true;
+    CHECK_OK(f.start());
+    const int common = 512, tail = 256;
+    auto lr = share_request(common + tail, common, 0);
+    lr->id = f.next_id++;
+    const uint64_t leader = f.add(std::move(lr));
+    auto fr = share_request(common + tail, common, 1);
+    fr->id = f.next_id++;
+    const uint64_t follower = f.add(std::move(fr));
+    REQUIRE(f.sch.step() != nullptr);
+    CHECK_EQ(f.sch.metrics().prefill_share_waits, 1ll);
+    CHECK_EQ((int)f.sch.find(follower)->state, (int)ReqState::Waiting);
+    CHECK_OK(f.sch.cancel(follower));
+    CHECK_EQ(f.sch.metrics().prefill_share_misses, 1ll);
+    CHECK_EQ((int)f.sch.find(follower)->state, (int)ReqState::Cancelled);
+    CHECK_EQ((int)f.sch.find(leader)->state, (int)ReqState::Running);
+    share_commit(f);
+    REQUIRE(f.sch.step() != nullptr);
+    CHECK_EQ(f.sch.metrics().queue_depth, 0ll);
+}
+
+TEST(prefill_share_different_media_or_adapter_does_not_match) {
+    {
+        Fixture f(/*blocks=*/4096, /*states=*/64, /*max_tok=*/2048, /*max_ctx=*/4096);
+        f.cfg.prefill_share = true;
+        f.cfg.max_seqs = 1;
+        CHECK_OK(f.start());
+        auto lr = share_request(768, 512, 0);
+        lr->id = f.next_id++;
+        CHECK(f.add(std::move(lr)) != 0);
+        auto fr = share_request(768, 512, 1);
+        fr->id = f.next_id++;
+        fr->lora_uid = 77;
+        CHECK(f.add(std::move(fr)) != 0);
+        const RadBatch* b = f.step_req();
+        CHECK_EQ((int)b->n_seq, 1);
+        CHECK_EQ(f.sch.metrics().prefill_share_waits, 0ll);
+        CHECK_EQ(f.sch.metrics().queue_depth, 1ll);
+    }
+    {
+        Fixture f(/*blocks=*/4096, /*states=*/64, /*max_tok=*/2048, /*max_ctx=*/4096);
+        f.cfg.prefill_share = true;
+        f.cfg.max_seqs = 1;
+        CHECK_OK(f.start());
+        auto lr = share_request(768, 512, 0);
+        lr->id = f.next_id++;
+        CHECK(f.add(std::move(lr)) != 0);
+        auto fr = share_request(768, 512, 1);
+        fr->id = f.next_id++;
+        auto item = std::make_shared<mm::Item>();
+        item->encoded = true;
+        item->key_hi = 11;
+        item->key_lo = 22;
+        fr->media = std::make_shared<mm::PromptMedia>();
+        fr->media->items.push_back(mm::Placed{ item, 16 });
+        mm::RopeLayout::Run run{};
+        run.tok = 16; run.n = 32; run.w = 32; run.base = 16; run.item = 0;
+        fr->media->rope.runs.push_back(run);
+        CHECK(f.add(std::move(fr)) != 0);
+        const RadBatch* b = f.step_req();
+        CHECK_EQ((int)b->n_seq, 1);
+        CHECK_EQ(f.sch.metrics().prefill_share_waits, 0ll);
+        CHECK_EQ(f.sch.metrics().queue_depth, 1ll);
+    }
+}
+
+TEST(prefill_share_waiter_does_not_block_unrelated_behind_it_and_keeps_priority) {
+    Fixture f(/*blocks=*/4096, /*states=*/64, /*max_tok=*/1024, /*max_ctx=*/4096);
+    f.cfg.prefill_share = true;
+    CHECK_OK(f.start());
+    const int common = 512, tail = 384;
+    auto lr = share_request(common + tail, common, 0);
+    lr->id = f.next_id++;
+    lr->priority = 10;
+    const uint64_t leader = f.add(std::move(lr));
+    auto fr = share_request(common + tail, common, 1);
+    fr->id = f.next_id++;
+    fr->priority = 5;
+    const uint64_t follower = f.add(std::move(fr));
+    auto ur = share_request(128, 0, 2);
+    ur->id = f.next_id++;
+    ur->priority = 0;
+    const uint64_t unrelated = f.add(std::move(ur));
+    const RadBatch* b = f.step_req();
+    CHECK(b != nullptr);
+    CHECK_EQ((int)f.sch.find(leader)->state, (int)ReqState::Running);
+    CHECK_EQ((int)f.sch.find(follower)->state, (int)ReqState::Waiting);
+    CHECK_EQ((int)f.sch.find(unrelated)->state, (int)ReqState::Running);
+    CHECK_EQ(f.sch.metrics().prefill_share_waits, 1ll);
+    CHECK_EQ(f.sch.metrics().queue_depth, 1ll);
+}
+
+TEST(prefill_share_below_minimum_shared_start_does_not_wait) {
+    Fixture f(/*blocks=*/4096, /*states=*/64, /*max_tok=*/1024, /*max_ctx=*/4096);
+    f.cfg.prefill_share = true;
+    CHECK_OK(f.start());
+    const int common = 240, tail = 272;
+    for (int i = 0; i < 2; ++i) {
+        auto r = share_request(common + tail, common, i);
+        r->id = f.next_id++;
+        CHECK(f.add(std::move(r)) != 0);
+    }
+    const RadBatch* b = f.step_req();
+    CHECK_EQ((int)b->n_seq, 2);
+    CHECK_EQ(f.sch.metrics().prefill_share_waits, 0ll);
+}
+
+TEST(prefill_share_option_off_leaves_the_step_plan_unchanged) {
+    struct PlanSig {
+        uint64_t seq;
+        int ctx;
+        int ntok;
+        bool prefill;
+        bool produces;
+        bool operator==(const PlanSig& o) const {
+            return seq == o.seq && ctx == o.ctx && ntok == o.ntok &&
+                   prefill == o.prefill && produces == o.produces;
+        }
+    };
+    auto collect = [](bool shared_tokens) {
+        Fixture f(/*blocks=*/4096, /*states=*/64, /*max_tok=*/512, /*max_ctx=*/4096);
+        CHECK(!f.cfg.prefill_share);
+        CHECK_OK(f.start());
+        for (int i = 0; i < 2; ++i) {
+            auto r = shared_tokens ? share_request(768, 512, i)
+                                   : share_request(768, 0, 10 + i);
+            r->id = f.next_id++;
+            CHECK(f.add(std::move(r)) != 0);
+        }
+        std::vector<std::vector<PlanSig>> sigs;
+        for (int step = 0; step < 4; ++step) {
+            if (!f.sch.step()) break;
+            std::vector<PlanSig> row;
+            for (const StepEntry& e : f.sch.plan().e)
+                row.push_back({ e.seq, e.ctx_len, e.n_tokens, e.is_prefill, e.produces_token });
+            sigs.push_back(row);
+            share_commit(f);
+        }
+        return sigs;
+    };
+    const auto a = collect(true);
+    const auto b = collect(false);
+    CHECK(a == b);
+    CHECK(!a.empty());
+}
+
+TEST(prefill_share_full_attention_model_needs_no_snapshot) {
+    Fixture f(/*blocks=*/4096, /*states=*/64, /*max_tok=*/2048, /*max_ctx=*/4096,
+              /*windowed=*/false, /*linear=*/false);
+    f.cfg.prefill_share = true;
+    f.pc.emulate_shared = true;
+    CHECK_OK(f.start());
+    const int N = 2, common = 512, tail = 384;
+    std::vector<uint64_t> ids;
+    for (int i = 0; i < N; ++i) {
+        auto r = share_request(common + tail, common, i);
+        r->id = f.next_id++;
+        ids.push_back(f.add(std::move(r)));
+    }
+    int64_t prefilled = 0;
+    int64_t follower_ctx = -1;
+    for (int step = 0; step < 50; ++step) {
+        bool done = true;
+        for (uint64_t id : ids) {
+            const Request* q = f.sch.find(id);
+            if (!q || q->state != ReqState::Finished) { done = false; break; }
+        }
+        if (done) break;
+        const RadBatch* b = f.sch.step();
+        CHECK(b != nullptr);
+        if (!b) break;
+        for (const StepEntry& e : f.sch.plan().e) {
+            if (!e.is_prefill) continue;
+            prefilled += e.n_tokens;
+            if (e.seq == ids[1] && follower_ctx < 0) follower_ctx = e.ctx_len;
+        }
+        share_commit(f);
+    }
+    CHECK_EQ(prefilled, (int64_t)common + (int64_t)N * tail);
+    CHECK_EQ(follower_ctx, (int64_t)common);
+    CHECK(f.pc.committed.empty());
+    const SchedMetrics m = f.sch.metrics();
+    CHECK_EQ(m.prefill_share_waits, 1ll);
+    CHECK_EQ(m.prefill_share_tokens, (int64_t)common);
+    CHECK_EQ(m.prefill_share_misses, 0ll);
+}
+
+namespace {
+
+static std::unique_ptr<Request> share_mixed_request(int system, int group_a, bool is_a,
+                                                    int tail_id, int tail = 384,
+                                                    int max_tokens = 4) {
+    auto r = std::make_unique<Request>();
+    r->max_tokens = max_tokens;
+    r->ignore_eos = true;
+    const int total = system + (is_a ? group_a : 0) + tail;
+    r->prompt.resize((size_t)total);
+    for (int i = 0; i < system; ++i) r->prompt[(size_t)i] = 1000 + i;
+    int pos = system;
+    if (is_a) {
+        for (int i = 0; i < group_a; ++i, ++pos) r->prompt[(size_t)pos] = 2000 + pos;
+    }
+    for (int i = 0; i < tail; ++i, ++pos)
+        r->prompt[(size_t)pos] = 12000 + tail_id * 1024 + i;
+    return r;
+}
+
+static void run_mixed_followers(bool b_first, bool exact) {
+    const int system = 512, group_a = 1536, tail = 384;
+    const int common_a = system + group_a;
+    Fixture f(/*blocks=*/8192, /*states=*/64, /*max_tok=*/4096, /*max_ctx=*/8192,
+              /*windowed=*/false, /*linear=*/true);
+    f.cfg.prefill_share = true;
+    f.cfg.prefix_exact = exact;
+    f.pc.emulate_shared = true;
+    CHECK_OK(f.start());
+    std::vector<uint64_t> ids;
+    auto add_one = [&](bool is_a, int tail_id) {
+        auto r = share_mixed_request(system, group_a, is_a, tail_id, tail);
+        r->id = f.next_id++;
+        const uint64_t id = r->id;
+        ids.push_back(id);
+        CHECK(f.add(std::move(r)) != 0);
+        return id;
+    };
+    const uint64_t a1 = add_one(true, 0);
+    uint64_t b1 = 0, b2 = 0;
+    std::vector<uint64_t> a_follow(3);
+    if (b_first) {
+        b1 = add_one(false, 10);
+        b2 = add_one(false, 11);
+        for (int i = 0; i < 3; ++i) a_follow[(size_t)i] = add_one(true, 1 + i);
+    } else {
+        for (int i = 0; i < 3; ++i) a_follow[(size_t)i] = add_one(true, 1 + i);
+        b1 = add_one(false, 10);
+        b2 = add_one(false, 11);
+    }
+    (void)a1; (void)b1; (void)b2;
+    std::vector<int64_t> first_ctx(ids.size(), -1);
+    int64_t steps = 0;
+    for (; steps < 200; ++steps) {
+        bool done = true;
+        for (uint64_t id : ids) {
+            const Request* q = f.sch.find(id);
+            if (!q || q->state != ReqState::Finished) { done = false; break; }
+        }
+        if (done) break;
+        const RadBatch* b = f.sch.step();
+        CHECK(b != nullptr);
+        if (!b) break;
+        for (const StepEntry& e : f.sch.plan().e) {
+            if (!e.is_prefill) continue;
+            for (size_t i = 0; i < ids.size(); ++i)
+                if (ids[i] == e.seq && first_ctx[i] < 0) first_ctx[i] = e.ctx_len;
+        }
+        share_commit(f);
+    }
+    CHECK(steps < 200);
+    const int64_t expect_a = exact ? f.sch.geometry().grid_floor(common_a) : common_a;
+    const int64_t expect_b = exact ? f.sch.geometry().grid_floor(system) : system;
+    CHECK(expect_a >= 256 && expect_b >= 256);
+    CHECK_EQ(first_ctx[0], 0ll);
+    if (b_first) {
+        CHECK_EQ(first_ctx[1], 0ll);
+        CHECK_EQ(first_ctx[2], expect_b);
+        for (int i = 0; i < 3; ++i) CHECK_EQ(first_ctx[(size_t)(3 + i)], expect_a);
+    } else {
+        for (int i = 0; i < 3; ++i) CHECK_EQ(first_ctx[(size_t)(1 + i)], expect_a);
+        CHECK_EQ(first_ctx[4], 0ll);
+        CHECK_EQ(first_ctx[5], expect_b);
+    }
+    const SchedMetrics m = f.sch.metrics();
+    CHECK_EQ(m.prefill_share_waits, 4ll);
+    CHECK_EQ(m.prefill_share_misses, 0ll);
+    CHECK_EQ(m.prefill_share_tokens, 3 * expect_a + expect_b);
+}
+
+static void run_two_leaders_in_one_step() {
+    const int system = 512, group_a = 1536, tail = 384;
+    Fixture f(/*blocks=*/8192, /*states=*/64, /*max_tok=*/4096, /*max_ctx=*/8192,
+              /*windowed=*/false, /*linear=*/true);
+    f.cfg.prefill_share = true;
+    f.pc.emulate_shared = true;
+    CHECK_OK(f.start());
+    auto add_one = [&](bool is_a, int tail_id) {
+        auto r = share_mixed_request(system, group_a, is_a, tail_id, tail);
+        r->id = f.next_id++;
+        const uint64_t id = r->id;
+        CHECK(f.add(std::move(r)) != 0);
+        return id;
+    };
+    const uint64_t a1 = add_one(true, 0);
+    const uint64_t a2 = add_one(true, 1);
+    const uint64_t b1 = add_one(false, 10);
+    const uint64_t b2 = add_one(false, 11);
+    const RadBatch* batch = f.sch.step();
+    REQUIRE(batch != nullptr);
+    int leaders = 0;
+    for (const StepEntry& e : f.sch.plan().e) {
+        if (e.is_prefill && e.ctx_len == 0 && (e.seq == a1 || e.seq == b1)) ++leaders;
+    }
+    CHECK_EQ(leaders, 2);
+    CHECK_EQ(f.sch.find(a1)->checkpoint_at, (int64_t)(system + group_a));
+    CHECK_EQ(f.sch.find(b1)->checkpoint_at, (int64_t)system);
+    CHECK_EQ(f.sch.metrics().prefill_share_waits, 2ll);
+    share_commit(f);
+    std::vector<int64_t> first_ctx(4, -1);
+    first_ctx[0] = 0;
+    first_ctx[2] = 0;
+    const uint64_t ids[4] = { a1, a2, b1, b2 };
+    for (int step = 0; step < 100; ++step) {
+        bool done = true;
+        for (uint64_t id : ids) {
+            const Request* q = f.sch.find(id);
+            if (!q || q->state != ReqState::Finished) { done = false; break; }
+        }
+        if (done) break;
+        const RadBatch* b = f.sch.step();
+        REQUIRE(b != nullptr);
+        for (const StepEntry& e : f.sch.plan().e) {
+            if (!e.is_prefill) continue;
+            for (int i = 0; i < 4; ++i)
+                if (ids[i] == e.seq && first_ctx[(size_t)i] < 0) first_ctx[(size_t)i] = e.ctx_len;
+        }
+        share_commit(f);
+    }
+    CHECK_EQ(first_ctx[0], 0ll);
+    CHECK_EQ(first_ctx[1], (int64_t)(system + group_a));
+    CHECK_EQ(first_ctx[2], 0ll);
+    CHECK_EQ(first_ctx[3], (int64_t)system);
+}
+
+static void run_priority_blocks_wait() {
+    Fixture f(/*blocks=*/4096, /*states=*/64, /*max_tok=*/512, /*max_ctx=*/4096,
+              /*windowed=*/false, /*linear=*/true);
+    f.cfg.prefill_share = true;
+    CHECK_OK(f.start());
+    const int common = 2048, tail = 256;
+    auto lr = share_request(common + tail, common, 0, /*max_tokens=*/1);
+    lr->id = f.next_id++;
+    lr->priority = 0;
+    const uint64_t leader = f.add(std::move(lr));
+    REQUIRE(f.sch.step() != nullptr);
+    share_commit(f);
+    CHECK(f.sch.find(leader)->n_computed < common + tail);
+    auto fr = share_request(common + tail, common, 1, /*max_tokens=*/1);
+    fr->id = f.next_id++;
+    fr->priority = 5;
+    const uint64_t follower = f.add(std::move(fr));
+    int64_t follower_ctx = -1;
+    for (int step = 0; step < 80; ++step) {
+        if (!f.sch.step()) break;
+        for (const StepEntry& e : f.sch.plan().e)
+            if (e.seq == follower && e.is_prefill && follower_ctx < 0) follower_ctx = e.ctx_len;
+        share_commit(f);
+        const Request* q = f.sch.find(follower);
+        if (q && q->state == ReqState::Finished) break;
+    }
+    CHECK_EQ(follower_ctx, 0ll);
+    CHECK_EQ(f.sch.metrics().prefill_share_waits, 0ll);
+}
+
+static void run_preempted_is_not_follower() {
+    Fixture f(/*blocks=*/4096, /*states=*/64, /*max_tok=*/512, /*max_ctx=*/4096,
+              /*windowed=*/false, /*linear=*/true);
+    f.cfg.prefill_share = true;
+    CHECK_OK(f.start());
+    const int common = 2048, tail = 256;
+    auto pr = share_request(common + tail, common, 0);
+    pr->id = f.next_id++;
+    pr->priority = 0;
+    const uint64_t preempted = f.add(std::move(pr));
+    REQUIRE(f.sch.step() != nullptr);
+    share_commit(f);
+    CHECK_EQ(f.sch.preempt_until([] { return false; }), 1);
+    CHECK_EQ((int)f.sch.find(preempted)->state, (int)ReqState::Preempted);
+    auto lr = share_request(common + tail, common, 1);
+    lr->id = f.next_id++;
+    lr->priority = 10;
+    const uint64_t leader = f.add(std::move(lr));
+    REQUIRE(f.sch.step() != nullptr);
+    CHECK_EQ(f.sch.metrics().prefill_share_waits, 0ll);
+    const int pst = (int)f.sch.find(preempted)->state;
+    CHECK(pst == (int)ReqState::Preempted || pst == (int)ReqState::Running);
+    CHECK_EQ((int)f.sch.find(leader)->state, (int)ReqState::Running);
+    share_commit(f);
+}
+
+TEST(prefill_share_mixed_followers_choose_best_target_in_both_queue_orders) {
+    for (const bool exact : { false, true })
+        for (const bool b_first : { false, true })
+            run_mixed_followers(b_first, exact);
+}
+
+TEST(prefill_share_two_leaders_in_one_step) {
+    run_two_leaders_in_one_step();
+}
+
+TEST(prefill_share_priority_refuses_lower_priority_leader) {
+    run_priority_blocks_wait();
+}
+
+TEST(prefill_share_preempted_request_is_not_a_follower) {
+    run_preempted_is_not_follower();
+}
+
+TEST(prefill_share_restores_checkpoint_at_when_target_cleared_unused) {
+    {   /* follower cancelled: the leader's unused target is dropped */
+        Fixture f(/*blocks=*/4096, /*states=*/64, /*max_tok=*/512, /*max_ctx=*/4096,
+                  /*windowed=*/false, /*linear=*/true);
+        f.cfg.prefill_share = true;
+        f.pc.emulate_shared = true;
+        CHECK_OK(f.start());
+        const int common = 2048, tail = 256;
+        auto lr = share_request(common + tail, common, 0);
+        lr->id = f.next_id++;
+        const uint64_t leader = f.add(std::move(lr));
+        auto fr = share_request(common + tail, common, 1);
+        fr->id = f.next_id++;
+        const uint64_t follower = f.add(std::move(fr));
+        REQUIRE(f.sch.step() != nullptr);
+        CHECK_EQ(f.sch.find(leader)->checkpoint_at, (int64_t)common);
+        CHECK_EQ(f.sch.metrics().prefill_share_waits, 1ll);
+        CHECK_OK(f.sch.cancel(follower));
+        CHECK_EQ(f.sch.find(leader)->checkpoint_at, 0ll);
+        share_commit(f);
+        CHECK_EQ(f.sch.find(leader)->checkpoint_at, 0ll);
+    }
+    {   /* leader preempted before reaching the shared boundary */
+        Fixture f(/*blocks=*/4096, /*states=*/64, /*max_tok=*/512, /*max_ctx=*/4096,
+                  /*windowed=*/false, /*linear=*/true);
+        f.cfg.prefill_share = true;
+        f.pc.emulate_shared = true;
+        CHECK_OK(f.start());
+        const int common = 2048, tail = 256;
+        auto lr = share_request(common + tail, common, 0);
+        lr->id = f.next_id++;
+        const uint64_t leader = f.add(std::move(lr));
+        auto fr = share_request(common + tail, common, 1);
+        fr->id = f.next_id++;
+        CHECK(f.add(std::move(fr)) != 0);
+        REQUIRE(f.sch.step() != nullptr);
+        CHECK_EQ(f.sch.find(leader)->checkpoint_at, (int64_t)common);
+        share_commit(f);
+        CHECK(f.sch.find(leader)->n_computed < common);
+        CHECK_EQ(f.sch.preempt_until([] { return false; }), 1);
+        CHECK_EQ(f.sch.find(leader)->checkpoint_at, 0ll);
+    }
+    {   /* snapshot reservation fails: target clears before use */
+        Fixture f(/*blocks=*/4096, /*states=*/64, /*max_tok=*/512, /*max_ctx=*/4096,
+                  /*windowed=*/false, /*linear=*/true);
+        f.cfg.prefill_share = true;
+        f.pc.emulate_shared = true;
+        f.pc.reserve_fail = true;
+        CHECK_OK(f.start());
+        const int common = 256, tail = 256;
+        auto lr = share_request(common + tail, common, 0);
+        lr->id = f.next_id++;
+        const uint64_t leader = f.add(std::move(lr));
+        auto fr = share_request(common + tail, common, 1);
+        fr->id = f.next_id++;
+        CHECK(f.add(std::move(fr)) != 0);
+        REQUIRE(f.sch.step() != nullptr);
+        CHECK_EQ(f.sch.metrics().prefill_share_waits, 0ll);
+        CHECK_EQ(f.sch.find(leader)->checkpoint_at, 0ll);
+        share_commit(f);
+        CHECK_EQ(f.sch.find(leader)->checkpoint_at, 0ll);
+    }
+}
+
+
+TEST(prefill_share_keeps_a_shared_head_snapshot_and_takes_a_deeper_target) {
+    const int short_head = 272;
+    const int common = 20480;
+    const int tail = 256;
+    for (const bool exact : { false, true })
+    for (const bool leader_first : { false, true }) {
+        Fixture f(/*blocks=*/8192, /*states=*/64, /*max_tok=*/2048, /*max_ctx=*/24576,
+                  /*windowed=*/false, /*linear=*/true);
+        f.cfg.prefill_share = true;
+        f.cfg.prefix_exact = exact;
+        f.cfg.checkpoint_interval = 8192;
+        f.pc.emulate_shared = true;
+        CHECK_OK(f.start());
+        const int64_t target = exact ? f.sch.geometry().grid_floor(common) : common;
+        REQUIRE(target >= 256 && target <= common);
+
+        /* A previous request publishes the short head in the cache with no snapshot under it. */
+        auto pr = share_request(short_head, short_head, 99, /*max_tokens=*/1);
+        pr->id = f.next_id++;
+        const uint64_t prior = f.add(std::move(pr));
+        for (int step = 0; step < 50; ++step) {
+            const Request* q = f.sch.find(prior);
+            if (!q || q->state == ReqState::Finished) break;
+            REQUIRE(f.sch.step() != nullptr);
+            share_commit(f);
+        }
+        REQUIRE(f.sch.find(prior) != nullptr);
+        CHECK_EQ((int)f.sch.find(prior)->state, (int)ReqState::Finished);
+        CHECK(f.pc.committed.empty());
+        f.pc.branch_at = short_head;
+
+        std::vector<uint64_t> ids;
+        std::vector<int64_t> first_ctx;
+        int64_t prefilled = 0;
+        auto add_one = [&](int tail_id) {
+            auto r = share_request(common + tail, common, tail_id, /*max_tokens=*/1);
+            r->id = f.next_id++;
+            const uint64_t id = r->id;
+            ids.push_back(id);
+            first_ctx.push_back(-1);
+            CHECK(f.add(std::move(r)) != 0);
+        };
+        auto note_plan = [&]() {
+            for (const StepEntry& e : f.sch.plan().e) {
+                if (!e.is_prefill) continue;
+                prefilled += e.n_tokens;
+                for (size_t i = 0; i < ids.size(); ++i)
+                    if (ids[i] == e.seq && first_ctx[i] < 0) first_ctx[i] = e.ctx_len;
+            }
+        };
+        if (leader_first) {
+            add_one(0);
+            REQUIRE(f.sch.step() != nullptr);
+            const StepEntry& e = f.sch.plan().e.at(0);
+            CHECK_EQ(e.seq, ids[0]);
+            CHECK_EQ(e.ctx_len, 0);
+            note_plan();
+            share_commit(f);
+            const int64_t Q = std::max<int64_t>(f.sch.geometry().quantum, 1);
+            CHECK_EQ(f.sch.find(ids[0])->n_computed, (int64_t)(short_head / Q * Q));
+            CHECK_EQ(f.sch.find(ids[0])->checkpoint_at, (int64_t)short_head);
+            for (int i = 1; i < 6; ++i) add_one(i);
+        } else {
+            for (int i = 0; i < 6; ++i) add_one(i);
+        }
+
+        for (int step = 0; step < 200; ++step) {
+            bool done = true;
+            for (uint64_t id : ids) {
+                const Request* q = f.sch.find(id);
+                if (!q || q->state != ReqState::Finished) { done = false; break; }
+            }
+            if (done) break;
+            const RadBatch* b = f.sch.step();
+            REQUIRE(b != nullptr);
+            note_plan();
+            share_commit(f);
+        }
+        CHECK_EQ(prefilled, (int64_t)(common + tail) +
+                                (int64_t)(ids.size() - 1) * ((int64_t)(common - target) + tail));
+        CHECK_EQ(first_ctx[0], 0ll);
+        for (size_t i = 1; i < ids.size(); ++i) CHECK_EQ(first_ctx[i], target);
+        const int64_t Q = std::max<int64_t>(f.sch.geometry().quantum, 1);
+        const int64_t head_cp = short_head / Q * Q;
+        CHECK(std::find(f.pc.committed.begin(), f.pc.committed.end(), head_cp) !=
+              f.pc.committed.end());
+        CHECK(std::find(f.pc.committed.begin(), f.pc.committed.end(), target) !=
+              f.pc.committed.end());
+        const SchedMetrics m = f.sch.metrics();
+        CHECK_EQ(m.prefill_share_waits, 5ll);
+        CHECK_EQ(m.prefill_share_misses, 0ll);
+        CHECK_EQ(m.prefill_share_tokens, 5ll * target);
+    }
+}
+
+TEST(prefill_share_caller_checkpoint_still_refuses_a_deeper_target) {
+    Fixture f(/*blocks=*/4096, /*states=*/64, /*max_tok=*/512, /*max_ctx=*/8192,
+              /*windowed=*/false, /*linear=*/true);
+    f.cfg.prefill_share = true;
+    f.cfg.checkpoint_interval = 1024;
+    f.pc.emulate_shared = true;
+    CHECK_OK(f.start());
+    const int common = 4096, tail = 384;
+    auto lr = share_request(common + tail, common, 1, /*max_tokens=*/1);
+    lr->id = f.next_id++;
+    lr->checkpoint_at = 512;
+    const uint64_t leader = f.add(std::move(lr));
+    REQUIRE(f.sch.step() != nullptr);
+    CHECK_EQ(f.sch.plan().e.at(0).ctx_len, 0);
+    CHECK_EQ(f.sch.plan().e.at(0).n_tokens, 512);
+    CHECK_EQ(f.sch.find(leader)->checkpoint_at, 512ll);
+    share_commit(f);
+    CHECK_EQ(f.sch.find(leader)->n_computed, 512ll);
+
+    auto fr = share_request(common + tail, common, 2, /*max_tokens=*/1);
+    fr->id = f.next_id++;
+    const uint64_t follower = f.add(std::move(fr));
+    REQUIRE(f.sch.step() != nullptr);
+    int64_t follower_ctx = -1;
+    for (const StepEntry& e : f.sch.plan().e)
+        if (e.seq == follower && e.is_prefill) follower_ctx = e.ctx_len;
+    CHECK_EQ(follower_ctx, 0ll);
+    CHECK_EQ(f.sch.find(leader)->checkpoint_at, 512ll);
+    CHECK_EQ(f.sch.metrics().prefill_share_waits, 0ll);
+    share_commit(f);
+}
+
+TEST(prefill_share_computes_long_pair_common_once_across_steps) {
+    Fixture f(/*blocks=*/8192, /*states=*/64, /*max_tok=*/256, /*max_ctx=*/8192,
+              /*windowed=*/false, /*linear=*/true);
+    f.cfg.prefill_share = true;
+    f.pc.emulate_shared = true;
+    CHECK_OK(f.start());
+    const int common = 4096, tail = 256;
+    auto lr = share_request(common + tail, common, 0, /*max_tokens=*/1);
+    lr->id = f.next_id++;
+    const uint64_t leader = f.add(std::move(lr));
+    auto fr = share_request(common + tail, common, 1, /*max_tokens=*/1);
+    fr->id = f.next_id++;
+    const uint64_t follower = f.add(std::move(fr));
+    int64_t steps = 0;
+    int64_t follower_ctx = -1;
+    for (; steps < 100; ++steps) {
+        const RadBatch* b = f.sch.step();
+        REQUIRE(b != nullptr);
+        for (const StepEntry& e : f.sch.plan().e)
+            if (e.seq == follower && e.is_prefill && follower_ctx < 0) follower_ctx = e.ctx_len;
+        share_commit(f);
+        const Request* q = f.sch.find(follower);
+        if (q && q->state == ReqState::Finished) { ++steps; break; }
+    }
+    (void)leader;
+    CHECK(steps > 16);
+    CHECK_EQ(follower_ctx, (int64_t)common);
+    CHECK_EQ(f.sch.metrics().prefill_share_waits, 1ll);
+    CHECK_EQ(f.sch.metrics().prefill_share_misses, 0ll);
+    CHECK_EQ(f.pc.shared_prefix_calls, 1ll);
+}
+
+TEST(prefill_share_waiting_step_does_not_allocate_in_steady_state) {
+    Fixture f(/*blocks=*/8192, /*states=*/64, /*max_tok=*/256, /*max_ctx=*/8192,
+              /*windowed=*/false, /*linear=*/true);
+    f.cfg.prefill_share = true;
+    CHECK_OK(f.start());
+    const int common = 4096, tail = 256;
+    auto lr = share_request(common + tail, common, 0, /*max_tokens=*/1);
+    lr->id = f.next_id++;
+    CHECK(f.add(std::move(lr)) != 0);
+    auto fr = share_request(common + tail, common, 1, /*max_tokens=*/1);
+    fr->id = f.next_id++;
+    CHECK(f.add(std::move(fr)) != 0);
+    f.pc.committed.reserve(64);
+    REQUIRE(f.sch.step() != nullptr);
+    share_commit(f);
+    g_allocs = 0;
+    g_counting = true;
+    for (int i = 0; i < 8; ++i) {
+        if (!f.sch.step()) break;
+        const StepPlan& p = f.sch.plan();
+        static int32_t acc[64], tok[64];
+        static uint8_t eos[64];
+        for (size_t k = 0; k < p.e.size(); ++k) { acc[k] = 0; tok[k] = 5; eos[k] = 0; }
+        Scheduler::StepResult r;
+        r.n_seq = (int)p.e.size();
+        r.n_accepted = acc; r.token = tok; r.eos = eos;
+        CHECK_OK(f.sch.commit(r));
+    }
+    g_counting = false;
+    CHECK_EQ(g_allocs, 0L);
+}
+
+}  /* namespace */

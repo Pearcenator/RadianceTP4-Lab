@@ -15,6 +15,9 @@
 #include <algorithm>
 #include <cstdlib>
 #include <cstring>
+#include <map>
+#include <numeric>
+#include <set>
 #include <unordered_map>
 #include <vector>
 
@@ -514,10 +517,11 @@ struct FakePC : IPrefixCache {
      * linear state at the deepest checkpoint under that (checkpoints at multiples of `interval`,
      * none below `ckpt_lo`), and the whole hit stands if that gives back too much. */
     int64_t ckpt_lo = 0;
-    CacheHit lookup(const Request&, std::vector<std::vector<int32_t>>* out,
+    CacheHit lookup(const Request& r, std::vector<std::vector<int32_t>>* out,
                     const HitCap* cap) const override {
         ++lookups;
         if (!out && cap) ++capped_probes;
+        if (emulate_shared) return lookup_emulated(r, out, cap);
         if (out) {
             out->resize(groups.size());
             for (size_t i = 0; i < groups.size() && i < seeded.size(); ++i)
@@ -570,6 +574,7 @@ struct FakePC : IPrefixCache {
     int insert(const Request& r, const std::vector<std::vector<int32_t>>& blocks,
                int64_t n_tokens) override {
         published.push_back({ r.id, n_tokens, blocks.size() });
+        if (emulate_shared) record_chain(r, blocks, n_tokens);
         return RAD_OK;
     }
     /* Grants only what a test asked for, so "the cache had nothing to give" is reachable and the
@@ -630,6 +635,13 @@ struct FakePC : IPrefixCache {
     int64_t next_checkpoint_after(int64_t pos) const override {
         return ((pos / interval) + 1) * interval;
     }
+    /* Optional token-aware cache for --prefill-share tests: insert records the published chain
+     * and its blocks, commit_checkpoint records snapshot slots, and lookup matches prompts by the
+     * same media keys the scheduler's shared_prefix() uses. Off by default so existing cases
+     * keep their canned hit. */
+    bool emulate_shared = false;
+    bool can_snapshot_ = true;
+    bool reserve_fail = false;
     std::vector<int64_t> committed;
     int64_t begin_step_calls = 0;
     int64_t reset_calls = 0;
@@ -640,26 +652,198 @@ struct FakePC : IPrefixCache {
         begin_steps_at_reset = begin_step_calls;
         return 0;
     }
-    void commit_checkpoint(const Request&, int64_t pos) override { committed.push_back(pos); }
+    void commit_checkpoint(const Request& r, int64_t pos) override {
+        committed.push_back(pos);
+        if (!emulate_shared) return;
+        auto it = ck_pending[r.id].find(pos);
+        if (it != ck_pending[r.id].end()) {
+            ck_committed[r.id][pos] = it->second;
+            ck_pending[r.id].erase(it);
+        }
+    }
     std::unordered_set<int32_t> wanted;
     /* Positions reserve_checkpoint refuses, as a store with every slot taken this step does, and
      * the ones given back without a save. */
     std::vector<int64_t> refuse;
     std::vector<int64_t> aborted;
     std::vector<int64_t> replies;   /* positions asked for at the end of a reply */
-    void abort_checkpoint(const Request&, int64_t pos) override { aborted.push_back(pos); }
     int reserve_reply_checkpoint(const Request& r, int64_t pos, int32_t* slot_out) override {
         replies.push_back(pos);
         return reserve_checkpoint(r, pos, slot_out);
     }
-    int reserve_checkpoint(const Request&, int64_t pos, int32_t* slot_out,
+    void abort_checkpoint(const Request& r, int64_t pos) override {
+        aborted.push_back(pos);
+        if (emulate_shared) ck_pending[r.id].erase(pos);
+    }
+    int reserve_checkpoint(const Request& r, int64_t pos, int32_t* slot_out,
                            const PrefixCache::QueueProbe& queued = {}) override {
         wanted.clear();
         if (queued) queued(wanted);
         if (std::find(refuse.begin(), refuse.end(), pos) != refuse.end()) return RAD_E_FULL;
         ++reserved;
-        *slot_out = next_slot++;
+        if (reserve_fail) return RAD_E_FULL;
+        const int32_t slot = next_slot++;
+        *slot_out = slot;
+        if (emulate_shared) ck_pending[r.id][pos] = slot;
         return RAD_OK;
+    }
+
+    mutable int64_t shared_prefix_calls = 0;
+    int64_t shared_prefix(const Request& a, const Request& b) const override {
+        ++shared_prefix_calls;
+        std::vector<MMContentKey> ma, mb;
+        media_keys(a, &ma, 0);
+        media_keys(b, &mb, 0);
+        return shared_prefix_vec(a.prompt, ma, b.prompt, mb);
+    }
+    bool can_snapshot() const override { return can_snapshot_; }
+    int64_t block_size() const {
+        int64_t bs = 0;
+        for (int32_t g : groups) {
+            const int64_t b = kv->geom.g[(size_t)g].block_size;
+            if (b > 0) bs = bs > 0 ? std::lcm(bs, b) : b;
+        }
+        return bs > 0 ? bs : 16;
+    }
+    bool model_linear() const {
+        if (!kv) return true;
+        for (size_t i = 0; i < kv->geom.g.size(); ++i)
+            if (!kv->geom.g[i].paged) return true;
+        return false;
+    }
+    int64_t shared_prefix_vec(const std::vector<int32_t>& ta, const std::vector<MMContentKey>& ma,
+                              const std::vector<int32_t>& tb,
+                              const std::vector<MMContentKey>& mb) const {
+        const int64_t bs = block_size();
+        const int64_t n_full = std::min<int64_t>((int64_t)ta.size(), (int64_t)tb.size()) / bs;
+        int64_t blocks = 0;
+        auto same_block_keys = [&](const std::vector<MMContentKey>& a,
+                                   const std::vector<MMContentKey>& b, int64_t base) {
+            size_t ia = 0, ib = 0;
+            const int64_t hi = base + bs;
+            for (;;) {
+                while (ia < a.size() && (a[ia].tok_end <= base || a[ia].tok_begin >= hi)) ++ia;
+                while (ib < b.size() && (b[ib].tok_end <= base || b[ib].tok_begin >= hi)) ++ib;
+                if (ia == a.size() || ib == b.size()) return ia == a.size() && ib == b.size();
+                const MMContentKey& ka = a[ia];
+                const MMContentKey& kb = b[ib];
+                if (ka.hash != kb.hash || ka.tok_begin != kb.tok_begin ||
+                    ka.tok_end != kb.tok_end)
+                    return false;
+                ++ia;
+                ++ib;
+            }
+        };
+        for (; blocks < n_full; ++blocks) {
+            const int64_t base = blocks * bs;
+            if (std::memcmp(ta.data() + base, tb.data() + base,
+                            (size_t)bs * sizeof(int32_t)) != 0 ||
+                !same_block_keys(ma, mb, base))
+                break;
+        }
+        return blocks * bs;
+    }
+    struct Chain {
+        uint64_t seq = 0;
+        std::vector<int32_t> tokens;
+        std::vector<MMContentKey> mm;
+        std::vector<std::vector<int32_t>> blocks;
+        std::vector<std::set<int32_t>> retained;
+        int64_t n_pub = 0;
+    };
+    std::vector<Chain> chains;
+    std::unordered_map<uint64_t, std::map<int64_t, int32_t>> ck_pending, ck_committed;
+    void record_chain(const Request& r, const std::vector<std::vector<int32_t>>& blocks,
+                      int64_t n_tokens) {
+        Chain* c = nullptr;
+        for (Chain& x : chains)
+            if (x.seq == r.id) { c = &x; break; }
+        if (!c) {
+            chains.emplace_back();
+            c = &chains.back();
+            c->seq = r.id;
+            c->blocks.resize(groups.size());
+            c->retained.resize(groups.size());
+        }
+        c->tokens = r.prompt;
+        c->tokens.insert(c->tokens.end(), r.output.begin(), r.output.end());
+        media_keys(r, &c->mm, 0);
+        if (n_tokens > c->n_pub) c->n_pub = n_tokens;
+        for (size_t i = 0; i < groups.size() && i < blocks.size(); ++i) {
+            const int64_t bs = kv->geom.g[(size_t)groups[i]].block_size;
+            const int64_t nb = std::min<int64_t>((int64_t)blocks[i].size(), c->n_pub / bs);
+            if ((int64_t)c->blocks[i].size() < nb) c->blocks[i].resize((size_t)nb);
+            for (int64_t b = 0; b < nb; ++b) {
+                const int32_t id = blocks[i][(size_t)b];
+                c->blocks[i][(size_t)b] = id;
+                if (c->retained[i].insert(id).second) kv->retain(groups[i], id);
+            }
+        }
+    }
+    CacheHit lookup_emulated(const Request& r, std::vector<std::vector<int32_t>>* out,
+                             const HitCap* cap) const {
+        std::vector<MMContentKey> mm;
+        media_keys(r, &mm, 0);
+        const int64_t bs = block_size();
+        const bool linear = model_linear();
+        CacheHit best;
+        const Chain* chosen = nullptr;
+        int64_t best_score = 0;
+        for (const Chain& c : chains) {
+            int64_t common = shared_prefix_vec(r.prompt, mm, c.tokens, c.mm);
+            int64_t avail = std::min<int64_t>(common, c.n_pub);
+            int64_t attn = avail / bs * bs;
+            if (attn >= (int64_t)r.prompt.size() && attn > 0) attn -= bs;
+            if (attn <= 0) continue;
+            int64_t lin = attn;
+            int32_t src = -1;
+            if (linear) {
+                lin = 0;
+                auto it = ck_committed.find(c.seq);
+                if (it != ck_committed.end()) {
+                    for (auto pit = it->second.upper_bound(attn); pit != it->second.begin();) {
+                        --pit;
+                        if (pit->first > 0 && pit->first <= avail) {
+                            lin = pit->first;
+                            src = pit->second;
+                            break;
+                        }
+                    }
+                }
+            }
+            if (cap && attn > cap->tokens / bs * bs) {
+                const int64_t a = cap->tokens / bs * bs;
+                int64_t l = linear ? std::min<int64_t>(lin, a) / interval * interval : a;
+                if (l < ckpt_lo) l = 0;
+                const int64_t whole = linear ? lin : attn;
+                if (whole - l <= cap->max_give_back) {
+                    attn = a;
+                    lin = linear ? l : a;
+                    src = linear && l > 0 ? src : -1;
+                }
+            }
+            const int64_t score = linear ? lin : attn;
+            if (score > best_score) {
+                best_score = score;
+                best.n_attn_tokens = (int32_t)attn;
+                best.n_linear_tokens = (int32_t)lin;
+                best.checkpoint_slot = src;
+                chosen = &c;
+            }
+        }
+        if (chosen && out) {
+            out->resize(groups.size());
+            const int64_t nb_tok = best.n_attn_tokens;
+            for (size_t i = 0; i < groups.size(); ++i) {
+                const int64_t gbs = kv->geom.g[(size_t)groups[i]].block_size;
+                const int64_t nb = std::min<int64_t>((int64_t)chosen->blocks[i].size(),
+                                                     nb_tok / gbs);
+                (*out)[i].assign(chosen->blocks[i].begin(),
+                                 chosen->blocks[i].begin() + (ptrdiff_t)nb);
+            }
+        }
+        if (branch_at > 0) best.branch_at = branch_at;
+        return best;
     }
 };
 

@@ -131,6 +131,11 @@ struct SchedMetricsCommon {
     /* Entries PrefixCache::sweep_dead gave up: cached KV nothing could hit. */
     int64_t prefix_ckpt_dead = 0;
     int64_t checkpoints_written = 0;
+    /* --prefill-share: followers that waited for a leader's shared start, tokens they reused
+     * from it, and waits that ended without a hit. */
+    int64_t prefill_share_waits = 0;
+    int64_t prefill_share_tokens = 0;
+    int64_t prefill_share_misses = 0;
 
     /* Exact cumulative token counts. */
     int64_t prefill_tokens = 0;

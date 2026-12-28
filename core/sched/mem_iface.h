@@ -342,6 +342,14 @@ struct IPrefixCache {
      * are excluded. Separates a working cache from a leak in the pool figures. */
     virtual int64_t held_tokens() const = 0;
 
+    /* Leading tokens that key the same cached blocks for two requests, in whole cache entries.
+     * Uses the cache's own hash chain and media/adapter/control-vector keys. */
+    virtual int64_t shared_prefix(const Request& a, const Request& b) const {
+        (void)a; (void)b; return 0;
+    }
+    /* Whether this cache can write a linear or window snapshot. */
+    virtual bool can_snapshot() const { return true; }
+
     /* The next position strictly after `pos` at which the scheduler must split a chunk so that a
      * checkpoint lands on a boundary. */
     virtual int64_t next_checkpoint_after(int64_t pos) const = 0;
@@ -669,7 +677,7 @@ struct PCBinding final : IPrefixCache {
      * step may differ. */
     uint64_t salt_id = 0;
     /* Scratch for a request's media keys, reused so a text request's lookup allocates nothing. */
-    mutable std::vector<MMContentKey> mm_;
+    mutable std::vector<MMContentKey> mm_, mm_b_;
     explicit PCBinding(PC* p) : m(p) { hash_cache_.reserve(kHashCacheCap); }
 
     CacheHit lookup(const Request& r, std::vector<std::vector<int32_t>>* out,
@@ -683,6 +691,12 @@ struct PCBinding final : IPrefixCache {
         return m->lookup(r.prompt, mm_, out, cap, r.id);
     }
 
+    int64_t shared_prefix(const Request& a, const Request& b) const override {
+        media_keys(a, &mm_, salt_id);
+        media_keys(b, &mm_b_, salt_id);
+        return m->shared_prefix(a.prompt, mm_, b.prompt, mm_b_);
+    }
+    bool can_snapshot() const override { return m->can_snapshot(); }
     CacheHit probe(const Request& r, int64_t* off_device) const override {
         media_keys(r, &mm_, salt_id);
         /* Read-only: waiting-queue scoring must not pin checkpoints in handed_, mutate stats,

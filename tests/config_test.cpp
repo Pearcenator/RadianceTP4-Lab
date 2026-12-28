@@ -738,6 +738,7 @@ const std::map<std::string, std::vector<std::string>>& legal_values() {
         { "--checkpoint-policy", { "tip-only" } },
         { "--checkpoint-dtype", { "bf16" } },
         { "--prefix-resume", { "nearest" } }, { "--reply-snapshot", { "on" } },
+        { "--prefill-share", { "on" } },
         { "--num-speculative-tokens", { "2" } }, { "--spec-ngram", { "4" } },
         { "--spec-ngram-min", { "1" } }, { "--spec-ngram-max", { "6" } },
         { "--spec-ngram-cost", { "10", "--spec-ngram", "4" } },

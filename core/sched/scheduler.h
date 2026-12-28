@@ -207,6 +207,29 @@ struct SchedReq {
      * step forces a victim off for and which must therefore be first to take the room. */
     uint8_t  aged = 0;
 
+    /* --prefill-share: a waiting follower names its leader and the token position it waits for;
+     * share_leader is 0 when not waiting. share_reuse is the cache reuse it already had when the
+     * wait began, for the tokens-served count. share_end_hit is set when the start was published
+     * and cleared when the admission or close counts it. A leader names the position it must
+     * publish once computed; share_snap_ok says its checkpoint at that position committed. */
+    uint64_t share_leader = 0;
+    int64_t  share_at = 0;
+    int64_t  share_reuse = 0;
+    bool     share_end_hit = false;
+    int64_t  share_publish_at = 0;
+    bool     share_snap_ok = false;
+    /* Per-step memo of the follower's cache reuse (media_prefix_reuse), so matching does not
+     * probe the cache once per leader pair; and the caller's Request::checkpoint_at, saved when
+     * sharing writes its target there, restored if the target is cleared before it is used. */
+    uint64_t share_reuse_epoch = 0;
+    int64_t  share_reuse_val = 0;
+    bool     share_cp_set = false;
+    bool     share_cp_used = false;
+    int64_t  share_cp_old = 0;
+    /* Request::checkpoint_at was set by admit_one's shared-head rule, not by the caller. A
+     * sharing target can then be cut beside it; the shared-head snapshot stays in checkpoint_at. */
+    bool     cp_from_head = false;
+
     /* When its wait for admission began: its arrival, or its last preemption. */
     int64_t  wait_since_us() const { return preempted_us > 0 ? preempted_us : arrived_us; }
 
@@ -749,10 +772,12 @@ public:
     /* Visible for tests: the chunk the scheduler would give a request at `n_computed` under a
      * token budget, and the checkpoint position it will land on (-1 for none). `keep_at` is the
      * request's own checkpoint (Request::checkpoint_at), 0 for none; `r`, when given, also names
-     * where its chat history ends (Request::history_end). */
+     * where its chat history ends (Request::history_end); `share_at`, when non-zero, is the
+     * prefill-share target cut beside a scheduler-set shared-head checkpoint. */
     int64_t plan_chunk(int64_t n_computed, int64_t n_target, int64_t budget,
                        int64_t* checkpoint_pos, int64_t keep_at = 0,
-                       const Request* r = nullptr, InsideCkpts* more = nullptr) const;
+                       const Request* r = nullptr, InsideCkpts* more = nullptr,
+                       int64_t share_at = 0) const;
     /* Visible for tests: `want` tokens of `r` from `n_computed` cut so the chunk ends inside no run
      * the language model reads both ways (RadEncoderDecl::bidirectional): before the run on a
      * quantum, or at its end when the chunk starts in it and `budget` holds that, else 0. A run
@@ -1365,7 +1390,7 @@ private:
      * (set_inside_cuts): see the definition. */
     int64_t plan_inside(int64_t n_computed, int64_t n_target, int64_t budget,
                         int64_t* checkpoint_pos, int64_t keep_at, const Request* r,
-                        InsideCkpts* more) const;
+                        InsideCkpts* more, int64_t share_at = 0) const;
     /* Whether a chunk ending at `end` would end inside a run `r` reads both ways (bidi_fit). */
     bool bidi_cuts_run(const Request& r, int64_t end, int64_t n_target) const;
     /* What reap() does once nothing points at the slot: give the blocks back, forget the id,
@@ -1401,7 +1426,41 @@ private:
                                       int32_t n_tokens, int32_t ctx_len);
     enum class PreemptResult { Skipped, Preempted, PreemptedPublished };
     PreemptResult preempt_back();
-    bool publish_prefix(SchedReq& s);
+    /* Publish what the request computed (or at most `upto` tokens of it) into the prefix cache. */
+    bool publish_prefix(SchedReq& s, int64_t upto = -1);
+    /* --prefill-share (scheduler.cpp): a waiting request follows a prefilling leader whose prompt
+     * shares a long enough start, and resumes from that start once the leader publishes it. */
+    struct SharePair {
+        uint64_t a = 0, b = 0;
+        int64_t common = 0;
+        uint64_t used = 0;
+    };
+    std::vector<SharePair> share_pairs_;
+    size_t   share_pair_cap_ = 0;
+    uint64_t share_pair_clock_ = 0;
+    uint64_t share_epoch_ = 0;
+    bool share_needs_snapshot() const;
+    int64_t share_boundary(int64_t common) const;
+    int64_t share_reuse_of(SchedReq& s);
+    int64_t share_leader_start(SchedReq& l);
+    int64_t share_extra_cut(const SchedReq& l) const;
+    int64_t share_common(const SchedReq& a, const SchedReq& b);
+    void    share_drop_pairs(uint64_t id);
+    bool    share_basic_ok(const SchedReq& f, const SchedReq& l) const;
+    bool    share_pair_limit(SchedReq& f, SchedReq& l, int64_t* limit);
+    bool    share_can_follow(SchedReq& f, SchedReq& l, int64_t at);
+    bool    share_choose_target(SchedReq& l, int64_t* at);
+    void    share_assign_leader_locked(SchedReq& l);
+    bool    share_set_leader_target(SchedReq& l, int64_t at);
+    void    share_restore_checkpoint(SchedReq& l);
+    void    share_clear_target(SchedReq& l);
+    void    share_start_wait(SchedReq& f, SchedReq& l, int64_t at);
+    void    share_end_wait(SchedReq& f, bool hit, const char* why);
+    void    share_end_waits_for_leader(uint64_t leader_id, bool hit, const char* why);
+    void    share_prepare_running_locked();
+    void    share_collect_waits_locked(SchedReq& leader);
+    void    share_validate_leaders_locked();
+    void    share_leader_progress_locked(SchedReq& leader);
     /* A preempted request waits until the pool can hold its WHOLE remaining recompute, the rest
      * of every running prefill, and one block of headroom per runner. Admitting it against only
      * the next token steals the blocks a running prefill still needs and preempt_back() resets

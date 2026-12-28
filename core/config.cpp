@@ -1290,6 +1290,12 @@ const std::vector<ConfigOpt>& config_opts() {
                 "                                    carries the reply resumes there instead of computing the\n"
                 "                                    reply again. Needs --prefix-resume nearest; one GPU",
                 &Config::reply_snapshot, "on", "off", "off or on"),
+        opt_bool("--prefill-share", "MODE",
+                "on: a waiting request whose prompt shares a long\n"
+                "                                    enough start with a request now prefilling waits for\n"
+                "                                    that start and resumes from it; off (default) schedules\n"
+                "                                    as before",
+                &Config::prefill_share, "on", "off"),
         opt_str_enum("--checkpoint-policy", "NAME",
                 "which snapshots a session retains: geometric-backoff (default), tip-only, keep-all",
                 &Config::checkpoint_policy, { "geometric-backoff", "tip-only", "keep-all" },

@@ -1428,6 +1428,10 @@ struct Config {
      * declared dtype, and a group already narrower (a bf16 conv window) is stored as it is. */
     std::string checkpoint_dtype = "f32";
     bool    prefix_cache = true;
+    /* --prefill-share on|off (default off): a waiting request whose prompt shares a long enough
+     * start with a request now prefilling waits for that start to be computed and resumes from
+     * it, instead of computing it again. Off leaves scheduling as it was. */
+    bool    prefill_share = false;
     /* Engine-internal, not a flag: plan a checkpoint stage on the card (KVManager::ckpt_stage).
      * The engine sets it at startup where the plugin can cut a step at a tail snapshot and
      * --prefix-resume is nearest; a KVManager planned without it (a test, a tool) carves none. */

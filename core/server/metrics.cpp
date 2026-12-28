@@ -233,6 +233,9 @@ void Metrics::sample(const SchedMetrics& m) {
     c_prefix_trace_attn_tokens_.advance_to(m.prefix_trace_attn_tokens);
     c_prefix_trace_checkpoint_tokens_.advance_to(m.prefix_trace_checkpoint_tokens);
     c_prefix_trace_covered_tokens_.advance_to(m.prefix_trace_covered_tokens);
+    c_prefill_share_waits_.advance_to(m.prefill_share_waits);
+    c_prefill_share_tokens_.advance_to(m.prefill_share_tokens);
+    c_prefill_share_misses_.advance_to(m.prefill_share_misses);
     c_prefix_queries_.advance_to(m.prefix_queries);
     c_checkpoints_.advance_to(m.checkpoints_written);
     /* The cache's own cumulative counts, turned into deltas like the others. */
@@ -622,6 +625,15 @@ std::string Metrics::render() const {
     w.counter("radiance:prefix_trace_covered_tokens_total",
               "Common prefix tokens actually reused for traced pairs.",
               L, c_prefix_trace_covered_tokens_.get());
+    w.counter("radiance:prefill_share_waits_total",
+              "Waiting requests that followed a prefilling leader under --prefill-share.", L,
+              c_prefill_share_waits_.get());
+    w.counter("radiance:prefill_share_tokens_total",
+              "Prompt tokens a waiting follower reused from the shared start.", L,
+              c_prefill_share_tokens_.get());
+    w.counter("radiance:prefill_share_misses_total",
+              "Prefill-share waits that ended without the waiting request gaining cached tokens.",
+              L, c_prefill_share_misses_.get());
     w.counter("radiance:linear_checkpoints_written_total",
               "Linear-state checkpoints written.", L, c_checkpoints_.get());
     /* Leading indicator of prefix-cache collapse: the hit rate falls only after a reusable prefix
