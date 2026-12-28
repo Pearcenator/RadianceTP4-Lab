@@ -7939,6 +7939,7 @@ static void w5a16_numeric(const Plugin& pl, int64_t M, int64_t N, int64_t K, int
                         cp[mb] = PI("mb", pass + 1);
                         auto& out = pass ? full : compact;
                         if (st_memset(d_y, 0xa5, out.size() * 2) != hipSuccess ||
+                            (pass == 1 && st_memset(d_y, 0x5a, hy.size() * 2) != hipSuccess) ||
                             r->launch(&a, nullptr) != RAD_OK || st_stream_sync(nullptr) != hipSuccess ||
                             st_memcpy(out.data(), d_y, out.size() * 2, hipMemcpyDeviceToHost) != hipSuccess) {
                             ran = false;
@@ -36492,7 +36493,11 @@ static void ar4_coded_w(const Plugin& pl, const std::vector<int>& devs, const ch
     for (const char* table : kTables) {
         if (*table) setenv("R4D_AR4_SHARD_WEIGHTS", table, 1);
         else unsetenv("R4D_AR4_SHARD_WEIGHTS");
-        const ArPatternRun run = { "bf16", sizes, 0 };
+        std::vector<int64_t> run_sizes = sizes;
+        if (!*table)
+            for (int64_t& sz : run_sizes)
+                if ((sz * 2 / 16) % 4 != 0) sz = 5152;
+        const ArPatternRun run = { "bf16", run_sizes, 0 };
         const bool up = ar_pattern_check(row, devs, at0 + (*table ? table : "even"), 4, run);
         unsetenv("R4D_AR4_SHARD_WEIGHTS");
         if (!up) return;

@@ -112,6 +112,7 @@ __global__ void r4d_gemm_mxfp4a8_nt_m64_kernel(
 
   const unsigned int* __restrict__ Wp = (const unsigned int*)W;
   const int ksteps = K / 16;
+  const int ncols = WV * NPW;
 
 #pragma unroll 1
   for (int j0 = 0; j0 < NPW; j0 += JC) {
@@ -189,10 +190,12 @@ __global__ void r4d_gemm_mxfp4a8_nt_m64_kernel(
           acc[jj][ii] = __builtin_amdgcn_wmma_f32_16x16x16_fp8_fp8_w32_gfx12(af[ii], wf, acc[jj][ii]);
       }
     }
-    // Stash this chunk's partials (final scur applied, as in the old reduction write).
-    // Distinct (col, ksplit) slots per wave, so no synchronisation is needed between chunks.
+    // Stash and reduce this chunk one M-tile at a time so smem holds one M-tile cleanly
+    // across all WV * JC columns without overwriting earlier M-tiles when MT > 1.
 #pragma unroll
-    for (int ii = 0; ii < nci; ii++)
+    for (int ii = 0; ii < nci; ii++) {
+      const int i = i0 + ii;
+      __syncthreads();
 #pragma unroll
       for (int jj = 0; jj < JC; jj++) {
         const int slot = ((col_local * NPW + (j0 + jj)) * SK + ksplit) * 256;
@@ -200,28 +203,23 @@ __global__ void r4d_gemm_mxfp4a8_nt_m64_kernel(
         for (int e = 0; e < 8; e++)
           red[slot + lane * 8 + e] = ABLK ? acc[jj][ii][e] * scur[ii][e] : acc[jj][ii][e];
       }
-    }  // i0 chunk
-  }
-  __syncthreads();
-
-  // Reduce the SK partial sums in LDS (all chunks stashed above, one sync suffices).
-  const int ncols = WV * NPW;
-#pragma unroll
-  for (int i = 0; i < MT; i++) {
-    // One pass over the block's 256-element tiles; every thread takes a stride.
-    for (int t = tid; t < ncols * 256; t += blockDim.x) {
-      const int col = t >> 8, off = t & 255;
-      // off = lane*8 + e. A lane's N index is lane&15 and its eight elements are M rows
-      // 8*(lane>>4)+e; using the whole lane id for N would write the upper half-wave into the
-      // next column tile.
-      const int n = (blockIdx.x * ncols + col) * 16 + ((off >> 3) & 15);
-      const int m = (mt0 + i) * 16 + ((off >> 7) << 3) + (off & 7);
-      if (n >= N || m >= M) continue;
-      float v = 0.f;
-      for (int s = 0; s < SK; s++) v += red[(col * SK + s) * 256 + off];
-      C[(size_t)m * ldc + n] =
-          (__hip_bfloat16)(v * __int_as_float((int)Wref[n] << 23) * (ABLK ? 1.f : As[m]));
+      __syncthreads();
+      for (int t = tid; t < WV * JC * 256; t += blockDim.x) {
+        const int tcol = t >> 8, off = t & 255;
+        const int col = (tcol / JC) * NPW + j0 + (tcol % JC);
+        // off = lane*8 + e. A lane's N index is lane&15 and its eight elements are M rows
+        // 8*(lane>>4)+e; using the whole lane id for N would write the upper half-wave into the
+        // next column tile.
+        const int n = (blockIdx.x * ncols + col) * 16 + ((off >> 3) & 15);
+        const int m = (mt0 + i) * 16 + ((off >> 7) << 3) + (off & 7);
+        if (n >= N || m >= M) continue;
+        float v = 0.f;
+        for (int s = 0; s < SK; s++) v += red[(col * SK + s) * 256 + off];
+        C[(size_t)m * ldc + n] =
+            (__hip_bfloat16)(v * __int_as_float((int)Wref[n] << 23) * (ABLK ? 1.f : As[m]));
+      }
     }
+    }  // i0 chunk
   }
 }
 

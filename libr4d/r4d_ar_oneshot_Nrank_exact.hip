@@ -16,6 +16,7 @@
 // The IPC helpers live in r4d_ar_oneshot_2rank_exact.hip; this unit links beside it.
 #include "r4d.h"
 #include "r4d_chain.h"
+#include "r4d_common.h"
 #include <cstring>
 #include "r4d_ar_wide.h"
 #include "r4d_ar_hc.h"      // the gather and hc write words, shared with the two-rank fused forms
@@ -397,11 +398,8 @@ __device__ __forceinline__ int4 ar_vsum_words(const R4dArI4 (&wv)[WS]) {
   }
   unsigned int ou[4];
 #pragma unroll
-  for (int q = 0; q < 4; ++q) {
-    const unsigned short lo = f2bf(acc[2 * q + 0]);
-    const unsigned short hi = f2bf(acc[2 * q + 1]);
-    ou[q] = (unsigned int)lo | ((unsigned int)hi << 16);
-  }
+  for (int q = 0; q < 4; ++q)
+    ou[q] = bf16x2_rne_nan(acc[2 * q + 0], acc[2 * q + 1]);
   return make_int4((int)ou[0], (int)ou[1], (int)ou[2], (int)ou[3]);
 }
 

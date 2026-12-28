@@ -504,6 +504,7 @@ if not changed:
 
 selftest_src = Path("libr4d/r4d_selftest.cpp").read_text(errors="replace")
 sel_names = set(re.findall(r'\bsel\("([^"]+)"\)', selftest_src))
+sel_names |= set(re.findall(r'\b(?:gemm_case|require_row)\(\s*pl\s*,\s*"([^"]+)"', selftest_src))
 rows_src = Path("libr4d/r4d_rows.cpp").read_text(errors="replace")
 
 sym_to_rows = {}
