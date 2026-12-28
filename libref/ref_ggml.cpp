@@ -117,7 +117,7 @@ int ref_gemm_nt_ggml_gated(const RadArgs* a, RadStream s) {
     if (!k || M <= 0 || M > 48 || N <= 0 || K <= 0 || K % k->block || x.rank != 2 || x.shape[1] != K ||
         y.rank != 2 || y.shape[1] != N || y.shape[0] < M || w.rank != 2 || w.shape[0] != 2 * N)
         return RAD_E_SHAPE;
-    if (std::strcmp(k->type, "q6_K") && std::strcmp(k->type, "q8_0")) return RAD_E_DTYPE;
+    if (std::strcmp(k->name, "q6_K") && std::strcmp(k->name, "q8_0")) return RAD_E_DTYPE;
     const int64_t rb = K / k->block * (int64_t)k->block_bytes;
     const bool native = w.dtype == RAD_U8;
     if (native ? (w.shape[1] != rb && w.shape[1] != K) : w.shape[1] != K) return RAD_E_SHAPE;
