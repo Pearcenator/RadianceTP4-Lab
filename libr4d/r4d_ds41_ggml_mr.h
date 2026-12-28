@@ -24,6 +24,8 @@ struct R4dGgMrCall {
     long long y_ld;
     int M, N, K;
     bool chain = false;   /* the row's `chain` parameter: the chained form (r4d_chain.h) */
+    bool gated = false;   /* gemm_nt_ggml_gated: N is the half width; the weight holds [2N, K],
+                           * rows [0, N) gate and [N, 2N) up, paired in the epilogue */
 };
 
 /* r4d_gg_mr_gemm's answer for a call the form does not take (a block type other than q5_K / q6_K / q8_0,

@@ -2034,6 +2034,16 @@ SHAPE_FN(gemm_nt_ggml) {
     const uint32_t D = act_dt(p, n_p);
     return Opd().t(D, { M, K }).f32({ N, K }).t(D, { M, N }).finish("gemm_nt_ggml", operand, out);
 }
+SHAPE_FN(gemm_nt_ggml_gated) {
+    const RadParam* t = rad_param_find(p, n_p, "type");
+    const char* ty = t && t->kind == RAD_P_STR ? t->sval : nullptr;
+    const int64_t blk = ref_ggml_block(ty);
+    const int64_t M = G("M"), N = G("N"), K = G("K");
+    if (blk <= 0 || M <= 0 || M > 48 || N <= 0 || K <= 0 || K % blk ||
+        (!ty || (std::strcmp(ty, "q6_K") && std::strcmp(ty, "q8_0")))) return RAD_E_UNSUPPORTED;
+    const uint32_t D = act_dt(p, n_p);
+    return Opd().t(D, { M, K }).f32({ 2 * N, K }).t(D, { M, N }).finish("gemm_nt_ggml_gated", operand, out);
+}
 #endif
 
 SHAPE_FN(token_map) {

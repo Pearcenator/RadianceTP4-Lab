@@ -209,11 +209,14 @@ template <int MT, int R>
 constexpr int mr_pd() { return MT * R >= 24 ? 1 : (MT * R >= 8 ? 2 : 4); }
 
 /* CH `r4dchain`: the chained form (r4d_chain.h); no block returns before its add. */
-template <int T, int H, int R, int MT, typename OT, class CH = R4dUnchained>
+template <int T, int H, int R, int MT, typename OT, class CH = R4dUnchained, bool GATED = false>
 __global__ __launch_bounds__(kMrThreads) void gg_mr_kernel(GgMrArgs A) {
     using Q = Gg<T>;
     if (CH::on) r4d_chain_wait();
     static_assert(H == 1 || H == 2 || H == 4 || H == 8, "row slots a wave");
+    static_assert(!GATED || R == 1, "gated epilogue pairs R=1 gate+up rows");
+    /* GATED: R counts gate/up pairs per lane (2R weight rows, up row A.N past gate). */
+    constexpr int NR2 = GATED ? 2 * R : R;
     constexpr int LPR = 32 / H, VPS = 32 * LPR, PD = mr_pd<MT, R>();
     extern __shared__ __attribute__((aligned(16))) float mr_xs[];
     float* const xs = mr_xs;
@@ -222,26 +225,29 @@ __global__ __launch_bounds__(kMrThreads) void gg_mr_kernel(GgMrArgs A) {
     const int lin = __builtin_amdgcn_readfirstlane((int)blockIdx.x);
     const int nl = ((lin % A.gx) * nw + wave) * (H * R) + g * R;   /* this lane's first weight row */
     const int m0 = (lin / A.gx) * MT, mc = min(MT, A.M - m0);
-    const uint8_t* wr[R];
+    const uint8_t* wr[NR2];
 #pragma unroll
-    for (int r = 0; r < R; ++r) wr[r] = A.w + (long long)min(nl + r, A.N - 1) * A.w_ld;
+    for (int r = 0; r < NR2; ++r) {
+        const int row = GATED && r >= R ? nl + (r - R) + A.N : nl + r;
+        wr[r] = A.w + (long long)min(row, 2 * A.N - 1) * A.w_ld;
+    }
 
-    float acc[R][MT][H];
+    float acc[NR2][MT][H];
 #pragma unroll
-    for (int r = 0; r < R; ++r)
+    for (int r = 0; r < NR2; ++r)
 #pragma unroll
         for (int m = 0; m < MT; ++m)
 #pragma unroll
             for (int j = 0; j < H; ++j) acc[r][m][j] = 0.0f;
 
     /* stage s's words live in raw[s % PD], loaded PD stages ahead */
-    uint32_t raw[PD][R][Q::NR];
-    auto load = [&](int s, uint32_t (&rw)[R][Q::NR]) {
+    uint32_t raw[PD][NR2][Q::NR];
+    auto load = [&](int s, uint32_t (&rw)[NR2][Q::NR]) {
         const int U = s * LPR + i;
         if (s < A.NS && U < A.UK) {
             const int b = U / Q::UPB;
 #pragma unroll
-            for (int r = 0; r < R; ++r) mr_load<T>(wr[r] + (long long)b * Q::BB, U - b * Q::UPB, rw[r]);
+            for (int r = 0; r < NR2; ++r) mr_load<T>(wr[r] + (long long)b * Q::BB, U - b * Q::UPB, rw[r]);
         }
     };
 #pragma unroll
@@ -250,7 +256,7 @@ __global__ __launch_bounds__(kMrThreads) void gg_mr_kernel(GgMrArgs A) {
     auto rotate = [&]() {
         if constexpr (H > 1) {
 #pragma unroll
-            for (int r = 0; r < R; ++r)
+            for (int r = 0; r < NR2; ++r)
 #pragma unroll
                 for (int m = 0; m < MT; ++m) {
                     const float t0 = acc[r][m][0];
@@ -262,14 +268,14 @@ __global__ __launch_bounds__(kMrThreads) void gg_mr_kernel(GgMrArgs A) {
     };
     /* one stage: dequantise this lane's unit of its R rows once (all four groups), put the stage PD ahead in
      * flight in the words just freed, apply the 32 values to the MT staged rows, rotate the partials */
-    auto stage = [&](int s, const float* xb, uint32_t (&rw)[R][Q::NR]) {
+    auto stage = [&](int s, const float* xb, uint32_t (&rw)[NR2][Q::NR]) {
         const int U = s * LPR + i;
         const bool act = U < A.UK;
         const int u = U - (U / Q::UPB) * Q::UPB;
-        float w[R][32];
+        float w[NR2][32];
         if (act) {
 #pragma unroll
-            for (int r = 0; r < R; ++r)
+            for (int r = 0; r < NR2; ++r)
                 gg_for<4>([&](auto gi) {
                     constexpr int G = decltype(gi)::value;
                     Q::template dec<G>(rw[r], u, nullptr, &w[r][8 * G]);
@@ -286,7 +292,7 @@ __global__ __launch_bounds__(kMrThreads) void gg_mr_kernel(GgMrArgs A) {
                     const float4 c = *(const float4*)(xp + ((2 * G + 1) * LPR + i) * 4);
                     const float xv[8] = { a.x, a.y, a.z, a.w, c.x, c.y, c.z, c.w };
 #pragma unroll
-                    for (int r = 0; r < R; ++r)
+                    for (int r = 0; r < NR2; ++r)
 #pragma unroll
                         for (int t = 0; t < 8; ++t) acc[r][m][0] += xv[t] * w[r][8 * G + t];
                 }
@@ -314,13 +320,27 @@ __global__ __launch_bounds__(kMrThreads) void gg_mr_kernel(GgMrArgs A) {
 #pragma unroll 1
         for (int e = 0; e < pad; ++e) rotate();
     }
+    if constexpr (GATED) {
 #pragma unroll
-    for (int r = 0; r < R; ++r) {
-        const int n = nl + r;
+        for (int p = 0; p < R; ++p) {
+            const int n = nl + p;
 #pragma unroll
-        for (int m = 0; m < MT; ++m) {
-            const float v = mr_reduce<H>(acc[r][m]);
-            if (i == 0 && m < mc && n < A.N) gg_put((OT*)A.y + (long long)(m0 + m) * A.y_ld + n, v);
+            for (int m = 0; m < MT; ++m)
+                if (i == 0 && m < mc && n < A.N) {
+                    const float gv = mr_reduce<H>(acc[2 * p][m]);
+                    const float uv = mr_reduce<H>(acc[2 * p + 1][m]);
+                    gg_put((OT*)A.y + (long long)(m0 + m) * A.y_ld + n, gv * (1.0f / (1.0f + expf(-gv))) * uv);
+                }
+        }
+    } else {
+#pragma unroll
+        for (int r = 0; r < R; ++r) {
+            const int n = nl + r;
+#pragma unroll
+            for (int m = 0; m < MT; ++m) {
+                const float v = mr_reduce<H>(acc[r][m]);
+                if (i == 0 && m < mc && n < A.N) gg_put((OT*)A.y + (long long)(m0 + m) * A.y_ld + n, v);
+            }
         }
     }
     if (CH::on) r4d_chain_done();
@@ -345,11 +365,11 @@ __global__ __launch_bounds__(kMrThreads) void gg_mr_kernel(GgMrArgs A) {
     return n;
 }
 
-template <int T, typename OT, class CH = R4dUnchained>
+template <int T, typename OT, class CH = R4dUnchained, bool GATED = false>
 int mr_launch_t(RadStream s, int H, int R, int MT, GgMrArgs A, dim3 grid, unsigned thr, unsigned lds) {
     A.gx = (int)grid.x; grid = dim3(grid.x * grid.y);
 #define MR_CASE(h, r, mt)                                                                                  \
-    if (H == h && R == r && MT == mt) return R4D_EMIT(s, (gg_mr_kernel<T, h, r, mt, OT, CH>), grid, dim3(thr), lds, A);
+    if (H == h && R == r && MT == mt) return R4D_EMIT(s, (gg_mr_kernel<T, h, r, mt, OT, CH, GATED>), grid, dim3(thr), lds, A);
     MR_FORMS(MR_CASE)
 #undef MR_CASE
     return R4D_GG_MR_DECLINE;
@@ -357,8 +377,8 @@ int mr_launch_t(RadStream s, int H, int R, int MT, GgMrArgs A, dim3 grid, unsign
 
 /* `chain`: the chained forms (r4d_chain.h). */
 int mr_launch(RadStream s, int ty, bool f32out, int H, int R, int MT, GgMrArgs A, dim3 grid, unsigned thr,
-              unsigned lds, bool chain = false) {
-#define MR_T(T, OT) (chain ? mr_launch_t<T, OT, r4dchain>(s, H, R, MT, A, grid, thr, lds)                            : mr_launch_t<T, OT>(s, H, R, MT, A, grid, thr, lds))
+              unsigned lds, bool chain = false, bool gated = false) {
+#define MR_T(T, OT) (chain ? (gated ? mr_launch_t<T, OT, r4dchain, true>(s, H, R, MT, A, grid, thr, lds) : mr_launch_t<T, OT, r4dchain>(s, H, R, MT, A, grid, thr, lds)) : (gated ? mr_launch_t<T, OT, R4dUnchained, true>(s, H, R, MT, A, grid, thr, lds) : mr_launch_t<T, OT>(s, H, R, MT, A, grid, thr, lds)))
     if (f32out) return ty == GG_Q6_K ? MR_T(GG_Q6_K, float) : R4D_GG_MR_DECLINE;
     switch (ty) {
     case GG_Q5_K: return MR_T(GG_Q5_K, uint16_t);
@@ -437,13 +457,14 @@ bool mr_pick(const R4dGgMrCall& c, MrForm* f) {
     int H = 4, R = c.N >= 4096 ? 2 : 1, cap = 0, WN = 0;
     /* The switch (no pin): the table's form, or decline to the stock kernel. A pin, and the bench's forced rule
      * (h -1), keep their own form. */
-    if (g_mr_pin_h == 0 && !mr_tab(c, &H, &R, &cap, &WN)) return false;
+    if (!c.gated && g_mr_pin_h == 0 && !mr_tab(c, &H, &R, &cap, &WN)) return false;
     if (g_mr_pin_h > 0) {
         H = g_mr_pin_h;
         R = g_mr_pin_r > 0 ? g_mr_pin_r : 1;
         cap = g_mr_pin_mt;
         WN = g_mr_pin_wn;
     }
+    if (c.gated) { H = 4; R = 1; cap = 8; }  /* 2R accumulators: keep MT<=8 */
     int mts[16];
     const int nmt = mr_mts(H, R, mts);
     if (nmt == 0) return false;
@@ -487,6 +508,7 @@ extern "C" void r4d_gg_mr_set(int on) { g_mr_on = on ? 1 : 0; }
 
 int r4d_gg_mr_gemm(RadStream s, const R4dGgMrCall& c) {
     if (c.ty != GG_Q5_K && c.ty != GG_Q6_K && c.ty != GG_Q8_0) return R4D_GG_MR_DECLINE;
+    if (c.gated && c.ty != GG_Q6_K && c.ty != GG_Q8_0) return R4D_GG_MR_DECLINE;
     if (c.M < 1 || c.M > kMrMaxM || c.N < 1 || c.K < 1) return R4D_GG_MR_DECLINE;
     if (c.ty == GG_Q5_K && ((uintptr_t)c.w & 3u)) return R4D_GG_MR_DECLINE;
     MrForm f{};
@@ -502,7 +524,7 @@ int r4d_gg_mr_gemm(RadStream s, const R4dGgMrCall& c) {
     std::snprintf(g_mr_last, sizeof g_mr_last, "H%d R%d MT%d WN%d SS%d grid %dx%d lds %u", f.H, f.R, f.MT, f.WN,
                   f.SS, f.gx, f.gy, f.lds);
     return mr_launch(s, c.ty, c.f32out, f.H, f.R, f.MT, A, dim3((unsigned)f.gx, (unsigned)f.gy), 32u * f.WN, f.lds,
-                     c.chain);
+                     c.chain, c.gated);
 }
 
 /* r4d_gg_mr_pin (bench / test hook, r4d_selftest --mrcheck / --perfmr): h 0 clears the pin (r4d_gg_mr_set

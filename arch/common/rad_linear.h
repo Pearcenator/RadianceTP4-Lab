@@ -2493,6 +2493,26 @@ inline rad_op decl_gated_fold_i8(RadBuilder* b, int64_t rows, int64_t N, int64_t
     return op;
 }
 
+/* The same fold over a GGML [2n, K] gate_up weight (q6_K / q8_0, bf16 input), up to 48 rows:
+ * gemm_nt_ggml_gated pairs gate and up rows in one lane and writes the bf16 SwiGLU product
+ * directly, so a bf16-reading down projection needs no [M, 2n] plane and no silu_mul launch.
+ * Optional like decl_gated_fold_i8. `dtype` is the activation dtype ("bf16"). */
+inline rad_op decl_gated_fold_ggml(RadBuilder* b, int64_t rows, int64_t N, int64_t K,
+                                   const char* type, rad_weight w,
+                                   std::initializer_list<rad_buf> reads,
+                                   std::initializer_list<rad_buf> writes, int64_t* gated_rows,
+                                   const char* dtype = "bf16") {
+    if (rows <= 0 || N <= 0 || K <= 0 || !type || !w) return 0;
+    const int64_t hi = rows < 48 ? rows : 48;
+    const rad_op op = rw(b, RAD_OP_OPT(b, "gemm_nt_ggml_gated",
+                             RAD_PARAMS(RAD_RANGE("M", 1, hi), RAD_INT("N", N), RAD_INT("K", K),
+                                        RAD_STR("type", type), RAD_STR("dtype", dtype)),
+                             RAD_WEIGHTS(w)),
+                         reads, writes);
+    if (op) *gated_rows = hi;
+    return op;
+}
+
 /* ================================================== a calibration tap */
 /* One tap of the GPTQ calibration (calib_dir): the Gram of a linear's bf16 input, summed over the
  * corpus in a PERSIST [K, K] f32 buffer that calib_write() saves. The buffer is arena memory, which

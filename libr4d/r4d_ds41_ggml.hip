@@ -4154,6 +4154,34 @@ int gg_moe(const RadArgs* a, RadStream s, bool gemv) {
 
 }  // namespace
 
+/* gemm_nt_ggml_gated: y[M, N] = silu(x . w[0:N]^T) * (x . w[N:2N]^T), bf16, M <= 48, q6_K/q8_0
+ * only. The multi-row kernel pairs each gate row with its up row in one lane, so the SwiGLU
+ * epilogue needs no [M, 2N] plane; each half keeps gg_gemm's per-output arithmetic. */
+int gg_gemm_gated(const RadArgs* a, RadStream s) {
+    if (!a || a->n_t < 3) return R4D_NO(RAD_E_INVAL);
+    const RadTensor *x = r4d_opt(a, 0), *w = r4d_opt(a, 1), *y = r4d_opt(a, 2);
+    if (!x || !w || !y || !x->data || !w->data || !y->data) return R4D_NO(RAD_E_INVAL);
+    const GgType* gt = gg_type(r4d_gets(a, "type"));
+    if (!gt) return R4D_NO(RAD_E_DTYPE);
+    const long long N = r4d_geti_or(a, "N", 0), K = r4d_geti_or(a, "K", 0);
+    if (N <= 0 || K <= 0 || K % gt->qk || N > 0x3fffffffLL || K > 0x7fffffffLL) return R4D_NO(RAD_E_SHAPE);
+    if (x->rank != 2 || x->dtype != RAD_BF16 || x->shape[1] != K || !gg_inner1(x)) return R4D_NO(RAD_E_SHAPE);
+    const long long M = x->shape[0], Mb = r4d_geti_or(a, "M", 0);
+    if (M <= 0 || M > 48 || (Mb > 0 && M > Mb)) return R4D_NO(RAD_E_SHAPE);
+    if (y->rank != 2 || y->dtype != (uint32_t)RAD_BF16 || y->shape[1] != N || y->shape[0] < M ||
+        !gg_inner1(y))
+        return R4D_NO(RAD_E_SHAPE);
+    int ty = 0; long long w_ld = 0;
+    const int rc = gg_weight2(w, gt, 2 * N, K, &ty, &w_ld);
+    if (rc != RAD_OK) return rc;
+    if (ty != GG_Q6_K && ty != GG_Q8_0) return R4D_NO(RAD_E_DTYPE);
+    const R4dGgMrCall c{ ty, false, (const uint16_t*)x->data, M > 1 ? x->stride[0] : K,
+                         gg_al16(x->data, M > 1 ? x->stride[0] : K) ? 1 : 0, (const uint8_t*)w->data,
+                         w_ld, y->data, M > 1 ? y->stride[0] : N, (int)M, (int)N, (int)K, false, true };
+    const int mr = r4d_gg_mr_gemm(s, c);
+    return mr == R4D_GG_MR_DECLINE ? R4D_NO(RAD_E_UNSUPPORTED) : mr;
+}
+extern "C" int r4d_rad_gemm_nt_ggml_gated(const RadArgs* a, RadStream s) { return gg_gemm_gated(a, s); }
 extern "C" int r4d_rad_gemm_nt_ggml_gemv(const RadArgs* a, RadStream s) { return gg_gemm(a, s, "N", "K", false, true); }
 extern "C" int r4d_rad_gemm_nt_ggml_tiled(const RadArgs* a, RadStream s) { return gg_gemm(a, s, "N", "K", false, false); }
 extern "C" int r4d_rad_logits_gemm_ggml_gemv(const RadArgs* a, RadStream s) {

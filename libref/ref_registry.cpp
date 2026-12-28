@@ -1052,6 +1052,8 @@ SIMPLE("ref_sub_i32", "sub_i32", "elem", "a device int32 vector less a device sc
 #ifdef REF_HAVE_GGML
 ROW_GGML("ref_gemm_nt_ggml", "gemm_nt_ggml", "gemm", "llama.cpp native-block linear", DT_FLOAT,
          ref_gemm_nt_ggml),
+ROW_GGML("ref_gemm_nt_ggml_gated", "gemm_nt_ggml_gated", "gemm",
+         "silu-gated GEMM over llama.cpp native blocks", DT_FLOAT, ref_gemm_nt_ggml_gated),
 ROW_GGML("ref_moe_gemm_ggml", "moe_gemm_ggml", "moe",
          "grouped GEMM over llama.cpp native-block experts", DT_FLOAT, ref_moe_gemm_ggml),
 ROW_GGML("ref_logits_gemm_ggml", "logits_gemm_ggml", "vocab",

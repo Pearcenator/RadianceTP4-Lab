@@ -34,6 +34,21 @@ extern "C" int r4d_shape_gemm_nt_ggml(const RadParam* p, int n_p, int operand, R
     R4D_PICK(l);
 }
 
+extern "C" int r4d_shape_gemm_nt_ggml_gated(const RadParam* p, int n_p, int operand, RadOpdDesc* out) {
+    const int64_t blk = ds41_ggml_block(p, n_p);
+    const int64_t M = pi(p, n_p, "M"), N = pi(p, n_p, "N"), K = pi(p, n_p, "K");
+    const char* t = r4d_pgets(p, n_p, "type");
+    if (blk <= 0 || M <= 0 || M > 48 || N <= 0 || K <= 0 || K % blk ||
+        (!t || (std::strcmp(t, "q6_K") && std::strcmp(t, "q8_0")))) return RAD_E_UNSUPPORTED;
+    const uint32_t D = dt_act(p, n_p, "dtype");
+    const RadOpdDesc l[] = {
+        opd(D, M, K),                       /* a */
+        opd((uint32_t)RAD_F32, 2 * N, K),   /* w, [gate|up] logical form */
+        opd(D, M, N),                       /* y, the SwiGLU product */
+    };
+    R4D_PICK(l);
+}
+
 extern "C" int r4d_shape_moe_gemm_ggml(const RadParam* p, int n_p, int operand, RadOpdDesc* out) {
     const int64_t blk = ds41_ggml_block(p, n_p);
     const int64_t M = pi(p, n_p, "M"), N = pi(p, n_p, "N"), K = pi(p, n_p, "K");

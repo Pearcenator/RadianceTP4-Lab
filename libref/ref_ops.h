@@ -245,6 +245,7 @@ static inline int64_t ref_keep_words(int64_t width, int64_t block) {
 REF_OP_DECL(ref_entry_store);
 #ifdef REF_HAVE_GGML
 REF_OP_DECL(ref_gemm_nt_ggml);
+REF_OP_DECL(ref_gemm_nt_ggml_gated);
 REF_OP_DECL(ref_moe_gemm_ggml);
 REF_OP_DECL(ref_logits_gemm_ggml);
 REF_OP_DECL(ref_embed_lookup_ggml);

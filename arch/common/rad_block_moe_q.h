@@ -492,6 +492,8 @@ struct MoeQ {
      * it serves; 0 where the pair runs. */
     rad_op     op_sh_gated = 0;
     int64_t    sh_gated_rows = 0;
+    rad_op     op_sh_ggml_gated = 0;
+    int64_t    sh_ggml_gated_rows = 0;
     /* Whether the routed gate_up is a trellis weight (moe_gemm_iqr), and the routed rows from
      * which the shared arm's first stage then runs beside the router instead (pass()). */
     bool       gu_trellis = false;
@@ -2655,6 +2657,21 @@ inline int MoeQ::declare(RadBuilder* b, Names& nm, const Geom& geom, int l,
                 gq_sh.want_x ? std::initializer_list<rad_buf>{ w.sff.q8, w.sff.s8, w.sff.x }
                              : std::initializer_list<rad_buf>{ w.sff.q8, w.sff.s8 },
                 &sh_gated_rows);
+        /* GGML shared experts (q6_K / q8_0 gate_up, a bf16-reading GGML down): fold SwiGLU
+         * into the multi-row GEMM epilogue, writing sff.x directly. Opt-in, default off. */
+        {
+            static const int sh_ggml_env = [] {
+                const char* e = std::getenv("RADIANCE_DS41_SH_GATED_GGML");
+                return e && std::atoi(e) != 0;
+            }();
+            if (sh_ggml_env && sh_limit <= 0 && !c.situ && !op_sh_gated && sh_gate_up.ggml &&
+                (!std::strcmp(sh_gate_up.ggml, "q6_K") || !std::strcmp(sh_gate_up.ggml, "q8_0")) &&
+                sh_gate_up.N == 2 * c.n_ff_shared && sh_gate_up.K % sh_gate_up.ggml_block == 0 &&
+                sh_down.reads_x && !sh_down.probed_i8 && !w.sff.q8_fed && gq_sh.want_x && w.h.x)
+                op_sh_ggml_gated = decl_gated_fold_ggml(
+                    b, c.rows, c.n_ff_shared, sh_gate_up.K, sh_gate_up.ggml, sh_gate_up.w,
+                    { w.h.x }, { w.sff.x }, &sh_ggml_gated_rows);
+        }
         RAD_ARCH_TRY(sh_down.declare(b, nm, g, down_base,
                                      g.n_embd, c.n_ff_shared, RAD_SHARD_COL, grp_layer(l),
                                      { shared_down },
@@ -2961,7 +2978,10 @@ inline void MoeQ::shared_up(RadCtx* c_, int64_t T, int64_t r0, int64_t rows,
         RAD_ISSUE_N(c_, op_sgate, rows, brow_slice(w.h.x, r0, rows, g.n_embd), RAD_W(w_sgate),
                     brow_slice(w.sgate, r0, rows, 1));
     }
-    if (op_sh_gated && rows <= sh_gated_rows)
+    if (op_sh_ggml_gated && rows <= sh_ggml_gated_rows)
+        RAD_ISSUE_N(c_, op_sh_ggml_gated, rows, brow_slice(w.h.x, r0, rows, g.n_embd),
+                    RAD_W(sh_gate_up.w), brow_slice(w.sff.x, r0, rows, c.n_ff_shared));
+    else if (op_sh_gated && rows <= sh_gated_rows)
         RAD_ISSUE_N(c_, op_sh_gated, rows, brow_slice(w.h.cq(), r0, rows, g.n_embd),
                     brow_slice(w.h.cs(), r0, rows, g.n_embd / RAD_SCALE_GROUP), RAD_W(sh_gate_up.w),
                     RAD_W(sh_gate_up.ws), brow_slice(w.sff.cq(), r0, rows, c.n_ff_shared),
@@ -3236,7 +3256,21 @@ inline void MoeQ::pass(RadCtx* c_, int64_t T, int64_t r0, int64_t rows, bool own
     if (!use_gu_fused && !use_gu_fused_iqr)
         gq_exp.step(c_, w.egu, rows * k, 0, rows * k,
                     ep_compact ? brow_slice(w.eoff, n_reg, 1, 1) : RAD_NONE);
-    if (shared && !(op_sh_gated && rows <= sh_gated_rows)) gq_sh.step(c_, w.sgu, T, r0, rows);
+    if (shared && !(op_sh_gated && rows <= sh_gated_rows) &&
+        !(op_sh_ggml_gated && rows <= sh_ggml_gated_rows)) gq_sh.step(c_, w.sgu, T, r0, rows);
+    /* Routed-aware down-expert prefetch: gate_up has written the activations and the scatter
+     * has written eoff, so the down GEMM's routed experts are known; warm their leading bytes
+     * beside the quantisers / shared down that follow. Decode heights only (rows <= 64), a
+     * single cohort, and no CPU tail (whose post permutes sorted/eoff). Writes nothing, so
+     * bit-exact; RADIANCE_ROUTED_PREFETCH=0 disables it in the kernel entry. */
+    if ((op_pf_routed_hi || op_pf_routed_lo) && rows <= 64 && !ct_posted && !c.cyclic6 &&
+        cohorts.size() == 1) {
+        RAD_ISSUE(c_, rows <= 8 ? op_pf_routed_hi : op_pf_routed_lo,
+                  RAD_WTAB(w_dn[0], ne), brows(w.eoff, ne + 1));
+        /* Scale plane beside the codes, same gate and eoff; reads only, bit-exact. */
+        if (op_pf_routed_sc)
+            RAD_ISSUE(c_, op_pf_routed_sc, RAD_WTAB(w_dns[0], ne), brows(w.eoff, ne + 1));
+    }
     /* The shared arm's down projection in front of the routed down GEMM on a step of
      * [sh_down_first_lo, sh_down_first_hi] rows. Behind it (below) the two still run together,
      * but the card launches the arm only once every block of the routed GEMM is on it; at a

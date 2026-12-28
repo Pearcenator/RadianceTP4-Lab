@@ -77,6 +77,14 @@ static const RadConstraint cDs41GgEmbed32[] = {
     C_GE("M", 1), C_GE("n_vocab", 1), C_GE("n_embd", 32), C_DIV("n_embd", 32),
     C_IN("type", R4D_DS41_GG_T32), C_IN("dtype", "bf16"),
 };
+static const RadConstraint cDs41GgGated256[] = {
+    C_GE("M", 1), C_LE("M", 48), C_GE("N", 1), C_GE("K", 256), C_DIV("K", 256),
+    C_IN("type", "q6_K"), C_IN("dtype", "bf16"),
+};
+static const RadConstraint cDs41GgGated32[] = {
+    C_GE("M", 1), C_LE("M", 48), C_GE("N", 1), C_GE("K", 32), C_DIV("K", 32),
+    C_IN("type", "q8_0"), C_IN("dtype", "bf16"),
+};
 #undef R4D_DS41_GG_T256
 #undef R4D_DS41_GG_T32
 
@@ -111,6 +119,18 @@ static const RadConstraint cDs41GgEmbed32[] = {
   "bf16 a and y; q8_0 or iq4_nl blocks (or the f32 logical form)",
   RAD_DOMAIN_DEVICE, 30, ROW(cDs41GgTiled32), NOTUNE,
   nullptr, nullptr, r4d_rad_gemm_nt_ggml_tiled, nullptr, R4D_DS41_GG_HOOKS(r4d_shape_gemm_nt_ggml) },
+
+{ "gemm_nt_ggml_gated_qk256", "gemm_nt_ggml_gated", "gemm",
+  "silu(x . w[gate]^T) * (x . w[up]^T) over q6_K blocks, gate/up paired in one lane of the "
+  "multi-row decode kernel: no [M, 2N] plane, bf16 product",
+  "M 1..48, any N, K a multiple of 256", "bf16 a and y; q6_K blocks (or the f32 logical form)",
+  RAD_DOMAIN_DEVICE, 58, ROW(cDs41GgGated256), NOTUNE,
+  nullptr, nullptr, r4d_rad_gemm_nt_ggml_gated, nullptr, R4D_DS41_GG_HOOKS(r4d_shape_gemm_nt_ggml_gated) },
+{ "gemm_nt_ggml_gated_qk32", "gemm_nt_ggml_gated", "gemm",
+  "gemm_nt_ggml_gated_qk256 over q8_0 blocks", "M 1..48, any N, K a multiple of 32",
+  "bf16 a and y; q8_0 blocks (or the f32 logical form)",
+  RAD_DOMAIN_DEVICE, 58, ROW(cDs41GgGated32), NOTUNE,
+  nullptr, nullptr, r4d_rad_gemm_nt_ggml_gated, nullptr, R4D_DS41_GG_HOOKS(r4d_shape_gemm_nt_ggml_gated) },
 
 { "moe_gemm_ggml_qk256_gemv", "moe_gemm_ggml", "moe",
   "the grouped GEMM over llama.cpp-block experts, each live expert's weight streamed once: a block "
