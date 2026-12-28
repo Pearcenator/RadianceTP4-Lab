@@ -13,6 +13,7 @@
 
 #include <algorithm>
 #include <cmath>
+#include <cstdlib>
 #include <cstring>
 #include <map>
 #include <set>
@@ -1045,20 +1046,104 @@ int Planner::assign_expert_tiered(Plan* p) {
             in_.config && in_.config->place_shadow_slots > 0
                 ? std::min<int64_t>(in_.config->place_shadow_slots, RAD_PLACE_SHADOW_SLOTS)
                 : RAD_PLACE_SHADOW_SLOTS;
+        /* Wave 18 (naghs m2): stride-proportional shadow allocation. The uniform formula
+         * below gives every class resident/4 (or the hot resident bound) shadow slots, so a
+         * heavier class -- naghs m2's 3-bit u3 down experts beside 2-bit u2 ones -- gets the
+         * same spare slots as a lighter class although each promotion of it is a larger, longer
+         * transfer. When the shadow-bearing classes have heterogeneous strides, redistribute
+         * the SAME total shadow-slot count in proportion to class stride (largest remainder,
+         * each class clamped to [1, its uniform upper bound]: shadow_cap, the fast_adapt cap
+         * where that applies, or the resident bound for a hot class). Only the split changes,
+         * never the total, and the byte cost still flows through k.spare into the second fill
+         * pass (room0 - k.spare), so a heavier split is funded out of the shared spare pool
+         * and, if needed, by one resident -- never by stealing hot VRAM directly. n_stage is
+         * deliberately left uniform: finish() recomputes it as min(RAD_PLACE_STAGE_RING,
+         * staged[c]) from the actual staged-unit count, a hard bound, not a budget to split.
+         * Gated by RADIANCE_STRIDE_SHADOW (default on, '0' restores uniform). The planner is
+         * otherwise pure; this is the one env read, taken once per fill so both passes agree.
+         * Uniform-stride models take the early exit and keep bit-identical counts. */
+        const char* ss_env = std::getenv("RADIANCE_STRIDE_SHADOW");
+        const bool stride_on = !ss_env || ss_env[0] != '0';
+        std::vector<int64_t> shadow_base(p->classes.size(), 0), shadow_upper(p->classes.size(), 0);
+        std::vector<int64_t> rings(p->classes.size(), 0);
         for (size_t c = 0; c < p->classes.size(); ++c) {
-            const int64_t ring = std::min<int64_t>(RAD_PLACE_STAGE_RING, staged[c]);
+            rings[c] = std::min<int64_t>(RAD_PLACE_STAGE_RING, staged[c]);
             const int64_t shadow = (p->dynamic && resident[c] > 0)
                 ? std::min<int64_t>(shadow_cap, std::max<int64_t>(1, resident[c] / 4))
                 : 0;
             const int64_t hot = (p->dynamic && on_disk[c] > 0 && resident[c] > 0)
                 ? std::min<int64_t>(shadow_cap, resident[c]) : 0;
-            p->classes[c].n_shadow = std::max(shadow, hot);
-            if (!shadow_caps.empty() && !ring && !hot)
-                p->classes[c].n_shadow = std::min(shadow, shadow_caps[c]);
-            if (p->classes[c].n_shadow + ring <= 0) continue;
+            shadow_base[c] = std::max(shadow, hot);
+            shadow_upper[c] = hot > 0 ? std::min<int64_t>(shadow_cap, resident[c]) : shadow_cap;
+            if (!shadow_caps.empty() && !rings[c] && !hot) {
+                shadow_base[c] = std::min(shadow, shadow_caps[c]);
+                shadow_upper[c] = std::min(shadow_upper[c], shadow_caps[c]);
+            }
+        }
+        std::vector<int64_t> shadow = shadow_base;
+        if (stride_on) {
+            std::vector<size_t> elig;
+            int64_t total = 0, stride_min = INT64_MAX, stride_max = 0;
+            for (size_t c = 0; c < p->classes.size(); ++c) {
+                if (shadow_base[c] <= 0 || p->classes[c].stride <= 0) continue;
+                elig.push_back(c);
+                total += shadow_base[c];
+                stride_min = std::min(stride_min, p->classes[c].stride);
+                stride_max = std::max(stride_max, p->classes[c].stride);
+            }
+            if (elig.size() >= 2 && stride_max > stride_min) {
+                long double stride_sum = 0;
+                for (size_t c : elig) stride_sum += (long double)p->classes[c].stride;
+                std::vector<long double> quota(p->classes.size(), 0);
+                int64_t assigned_sum = 0;
+                for (size_t c : elig) {
+                    quota[c] = (long double)total * (long double)p->classes[c].stride / stride_sum;
+                    shadow[c] = std::min<int64_t>(std::max<int64_t>(1, (int64_t)quota[c]),
+                                                  std::max<int64_t>(1, shadow_upper[c]));
+                    assigned_sum += shadow[c];
+                }
+                /* Largest-remainder fix-up: hand out (or reclaim) the residual one slot at a
+                 * time to the class furthest from its quota, heaviest stride first on ties.
+                 * Feasible: total lies between the sum of the lower bounds (elig.size()) and
+                 * the sum of the uppers (each base <= its upper). */
+                while (assigned_sum < total) {
+                    size_t best = elig[0];
+                    bool found = false;
+                    for (size_t c : elig) {
+                        if (shadow[c] >= shadow_upper[c]) continue;
+                        if (!found || quota[c] - (long double)shadow[c] >
+                                       quota[best] - (long double)shadow[best] ||
+                            (quota[c] - (long double)shadow[c] == quota[best] - (long double)shadow[best] &&
+                             p->classes[c].stride > p->classes[best].stride)) {
+                            best = c; found = true;
+                        }
+                    }
+                    if (!found) break;
+                    ++shadow[best]; ++assigned_sum;
+                }
+                while (assigned_sum > total) {
+                    size_t best = elig[0];
+                    bool found = false;
+                    for (size_t c : elig) {
+                        if (shadow[c] <= 1) continue;
+                        if (!found || (long double)shadow[c] - quota[c] >
+                                       (long double)shadow[best] - quota[best] ||
+                            ((long double)shadow[c] - quota[c] == (long double)shadow[best] - quota[best] &&
+                             p->classes[c].stride < p->classes[best].stride)) {
+                            best = c; found = true;
+                        }
+                    }
+                    if (!found) break;
+                    --shadow[best]; --assigned_sum;
+                }
+            }
+        }
+        for (size_t c = 0; c < p->classes.size(); ++c) {
+            p->classes[c].n_shadow = shadow[c];
+            if (p->classes[c].n_shadow + rings[c] <= 0) continue;
             /* Plus the slab's tail pad: a kernel assembling a packed code window from a wide read
              * reads a few bytes past the last slot, which would fault at the allocation's end. */
-            k.spare += (p->classes[c].n_shadow + ring) * p->classes[c].stride + RAD_ALIGN_UNIT;
+            k.spare += (p->classes[c].n_shadow + rings[c]) * p->classes[c].stride + RAD_ALIGN_UNIT;
         }
 
         /* The file stager's two buffers, each the largest routed layer's file-tier units at the
@@ -1091,6 +1176,30 @@ int Planner::assign_expert_tiered(Plan* p) {
             p->notes.push_back(fmt("the file tier's two layer buffers need %s, beside %s of "
                                    "fixed weights, against a weights pool of %s",
                                    humanb(k.file).c_str(), humanb(fixed).c_str(),
+                                   humanb(p->vram_budget).c_str()));
+            return RAD_E_NOMEM;
+        }
+    }
+    /* Byte-budget safety (Wave 18 review): preserving the shadow SLOT total does not
+     * preserve shadow BYTES. In pass 2 a class can flip to the hot bound (resident/4 ->
+     * resident) and stride-proportional redistribution moves slots from light to heavy
+     * classes, so k.spare can exceed the pass-1 spare the second pass was sized against
+     * (room0 - k.spare) and fixed + k.used + k.spare can overflow vram_budget when
+     * k.file == 0, where the loop above does not run. Re-fit by stepping the resident
+     * cap down one at a time (as for the file buffers). Termination rests on the cap
+     * strictly decreasing, down to 0, with RAD_E_NOMEM returned if still over budget:
+     * resident sets are nested prefixes in rank order and fill() resets tiers and
+     * n_shadow each call, so no state carries between fills and hot-flip oscillation
+     * is impossible. k.spare itself need NOT be monotonic: a class flipping to the
+     * hot bound as the cap falls can raise its shadow base. */
+    if (p->vram_budget > 0 && fixed + k.used + k.spare + k.file > p->vram_budget) {
+        int64_t cap = k.residents;
+        while (fixed + k.used + k.spare + k.file > p->vram_budget && cap > 0)
+            k = fill(uncapped, --cap);
+        if (fixed + k.used + k.spare + k.file > p->vram_budget) {
+            p->notes.push_back(fmt("shadow and staging spares need %s beside %s of fixed "
+                                   "weights, against a weights pool of %s",
+                                   humanb(k.spare + k.file).c_str(), humanb(fixed).c_str(),
                                    humanb(p->vram_budget).c_str()));
             return RAD_E_NOMEM;
         }

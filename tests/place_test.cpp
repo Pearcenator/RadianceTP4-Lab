@@ -386,6 +386,66 @@ TEST(planner_spills_experts_before_dense_weights) {
     CHECK_EQ(zero_copy, 6);
 }
 
+/* Heterogeneous expert strides under a tight budget (Wave 18, naghs m2 shape): two routed
+ * layer groups whose expert units differ in stride (3 MiB heavy vs 1.5 MiB light), with the
+ * budget tight enough that shadow slots are reserved and the second fill pass runs. Preserving
+ * the shadow SLOT total does not preserve shadow BYTES -- a slot moved to the heavy class
+ * costs twice as much -- so the plan must re-fit until resident + shadow + stage + slab
+ * overhead fits the weights budget exactly (the k.file == 0 path, which has no file-buffer
+ * loop to catch the overflow). */
+TEST(stride_proportional_shadow_fits_tight_budget) {
+    Fixture f;
+    const rad_weight m = f.weight("token_embd.weight", 1 * MiB, RAD_ACCESS_VOCAB, -1, -1);
+    f.op("embed", {m}, false);
+    auto layers = [&](int l0, int n_layers, int n, int64_t gu, int64_t dn) {
+        for (int l = l0; l < l0 + n_layers; ++l) {
+            std::vector<rad_weight> g, d;
+            for (int e = 0; e < n; ++e) {
+                const std::string b = "blk." + std::to_string(l) + ".";
+                g.push_back(f.weight(b + "ffn_gate_up_exps." + std::to_string(e) + ".weight", gu,
+                                     RAD_ACCESS_CONDITIONAL, l, e));
+                d.push_back(f.weight(b + "ffn_down_exps." + std::to_string(e) + ".weight", dn,
+                                     RAD_ACCESS_CONDITIONAL, l, e));
+            }
+            f.op("moe_gemm", g, false);
+            f.op("moe_gemm", d, false);
+        }
+    };
+    layers(0, 2, 8, 2 * MiB, 1 * MiB);        /* heavy experts: 3 MiB units */
+    layers(2, 2, 8, 1 * MiB, MiB / 2);       /* light experts: 1.5 MiB units */
+
+    for (int64_t vram_mib : {12, 9}) {
+        Config c = make_config("expert_tiered", vram_mib);
+        c.host_pool_mib = 80;   /* experts total 72 MiB, so every non-resident fits in RAM */
+        Plan p;
+        CHECK_OK(run_plan(f.prog, c, &p));
+        CHECK(p.dynamic);
+        CHECK_EQ(p.file_stage_vram, (int64_t)0);   /* k.file == 0: the re-fit loop under test */
+        /* Two expert classes with distinct strides, and shadow slots actually reserved. */
+        int expert_classes = 0, shadow_total = 0;
+        int64_t stride_min = INT64_MAX, stride_max = 0;
+        for (const SlabClass& sc : p.classes) {
+            if (sc.kind != 2 || sc.n_units == 0) continue;
+            ++expert_classes;
+            stride_min = std::min(stride_min, sc.stride);
+            stride_max = std::max(stride_max, sc.stride);
+            shadow_total += (int)sc.n_shadow;
+        }
+        CHECK_EQ(expert_classes, 2);
+        CHECK(stride_max > stride_min);
+        CHECK(shadow_total > 0);
+        /* Recompute the slab overhead from the classes and check the whole plan against the
+         * budget: resident slots (in totals), shadow and stage slots, and the slab pads. */
+        int64_t slab = 0;
+        for (const SlabClass& sc : p.classes)
+            if (sc.n_slots + sc.n_shadow + sc.n_stage > 0)
+                slab += (sc.n_shadow + sc.n_stage) * sc.stride + RAD_ALIGN_UNIT;
+        CHECK_EQ(slab, p.slab_overhead);
+        CHECK(p.totals.bytes[(int)Tier::VRAM] + p.slab_overhead + p.file_stage_vram <=
+              p.vram_budget);
+    }
+}
+
 /* A re-split rank's Config reaches both readers of the pool sizes. Engine::plan gives a rank whose
  * cache costs less per token its own Config (vram_budget_rank_split); Pools::configure sizes the
  * weights pool and Budgets::from the slab from the same copy, or the pool is wasted or overrun.
