@@ -369,7 +369,8 @@ template <int T, typename OT, class CH = R4dUnchained, bool GATED = false>
 int mr_launch_t(RadStream s, int H, int R, int MT, GgMrArgs A, dim3 grid, unsigned thr, unsigned lds) {
     A.gx = (int)grid.x; grid = dim3(grid.x * grid.y);
 #define MR_CASE(h, r, mt)                                                                                  \
-    if (H == h && R == r && MT == mt) return R4D_EMIT(s, (gg_mr_kernel<T, h, r, mt, OT, CH, GATED>), grid, dim3(thr), lds, A);
+    if constexpr (!GATED || (h == 4 && r == 1 && mt <= 8))                                                 \
+        if (H == h && R == r && MT == mt) return R4D_EMIT(s, (gg_mr_kernel<T, h, r, mt, OT, CH, GATED>), grid, dim3(thr), lds, A);
     MR_FORMS(MR_CASE)
 #undef MR_CASE
     return R4D_GG_MR_DECLINE;
@@ -378,7 +379,13 @@ int mr_launch_t(RadStream s, int H, int R, int MT, GgMrArgs A, dim3 grid, unsign
 /* `chain`: the chained forms (r4d_chain.h). */
 int mr_launch(RadStream s, int ty, bool f32out, int H, int R, int MT, GgMrArgs A, dim3 grid, unsigned thr,
               unsigned lds, bool chain = false, bool gated = false) {
-#define MR_T(T, OT) (chain ? (gated ? mr_launch_t<T, OT, r4dchain, true>(s, H, R, MT, A, grid, thr, lds) : mr_launch_t<T, OT, r4dchain>(s, H, R, MT, A, grid, thr, lds)) : (gated ? mr_launch_t<T, OT, R4dUnchained, true>(s, H, R, MT, A, grid, thr, lds) : mr_launch_t<T, OT>(s, H, R, MT, A, grid, thr, lds)))
+    if (gated) {
+        if (f32out || chain) return R4D_GG_MR_DECLINE;
+        if (ty == GG_Q6_K) return mr_launch_t<GG_Q6_K, uint16_t, R4dUnchained, true>(s, H, R, MT, A, grid, thr, lds);
+        if (ty == GG_Q8_0) return mr_launch_t<GG_Q8_0, uint16_t, R4dUnchained, true>(s, H, R, MT, A, grid, thr, lds);
+        return R4D_GG_MR_DECLINE;
+    }
+#define MR_T(T, OT) (chain ? mr_launch_t<T, OT, r4dchain>(s, H, R, MT, A, grid, thr, lds) : mr_launch_t<T, OT>(s, H, R, MT, A, grid, thr, lds))
     if (f32out) return ty == GG_Q6_K ? MR_T(GG_Q6_K, float) : R4D_GG_MR_DECLINE;
     switch (ty) {
     case GG_Q5_K: return MR_T(GG_Q5_K, uint16_t);
