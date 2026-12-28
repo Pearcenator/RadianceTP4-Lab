@@ -3660,3 +3660,28 @@ TEST(ds41_fast_dsa_indexer_past_256k_to_1m_context) {
         REQUIRE(steps_ok(passes));
     }
 }
+
+/* W25-3: MoeQ::preattn_prefetch fires this layer's own xp prediction + mark only
+ * behind RADIANCE_MOE_PREATTN_PREFETCH=1 with a descriptor and decode rows; unset/0
+ * (or no descriptor, or rows > 32) issues nothing, so the default graph is untouched. */
+TEST(ds41_preattn_prefetch_opt_in_only) {
+    const char* old = std::getenv("RADIANCE_MOE_PREATTN_PREFETCH");
+    const std::string saved = old ? old : "";
+    MoeQ q;
+    q.xp.n_parts = 4;
+    auto run = [&](const char* val, int64_t rows) {
+        if (val) setenv("RADIANCE_MOE_PREATTN_PREFETCH", val, 1);
+        else unsetenv("RADIANCE_MOE_PREATTN_PREFETCH");
+        g_xp_prefetch_calls = g_xp_mark_calls = 0;
+        q.preattn_prefetch(nullptr, 1, 0, rows, 256);
+        return std::pair<int, int>{g_xp_prefetch_calls, g_xp_mark_calls};
+    };
+    CHECK_EQ(run(nullptr, 1), std::pair<int, int>{0, 0});
+    CHECK_EQ(run("0", 1), std::pair<int, int>{0, 0});
+    CHECK_EQ(run("1", 1), std::pair<int, int>{1, 1});
+    CHECK_EQ(run("1", 33), std::pair<int, int>{0, 0});
+    q.xp.n_parts = 0;
+    CHECK_EQ(run("1", 1), std::pair<int, int>{0, 0});
+    if (old) setenv("RADIANCE_MOE_PREATTN_PREFETCH", saved.c_str(), 1);
+    else unsetenv("RADIANCE_MOE_PREATTN_PREFETCH");
+}

@@ -4906,6 +4906,13 @@ static void step(RadCtx* x, const RadBatch* batch) {
                 RAD_ISSUE_N(x, L.norm_a, N, rw(part, m.xcol), RAD_W(L.attn_norm), rw(part, m.xn));
                 fed_q = false;
             }
+            /* W25-3: m.xn (this layer's pre-attention normed input, just written by
+             * norm_a / cn_a / pcn_a) predicts this layer's own experts before the
+             * attention chains below; the DMA then runs under CSA/indexer. Decode
+             * only, whole steps: the helper gates on RADIANCE_MOE_PREATTN_PREFETCH=1,
+             * the xp descriptor and rows <= 32, so unset/0 leaves the graph untouched. */
+            if (batch->phase == RAD_PHASE_DECODE && !part && !ced_stop && N > 0)
+                L.moe.preattn_prefetch(x, m.xn, row0, N, D);
             const rad_buf cs = r > 0 ? m.cs_b : m.cs_a;
             /* The compressor (at a kv source) and the indexer (at an index source) read xn and qrn
              * as the query and key chains do, and their only order with them is the compressed
