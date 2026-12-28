@@ -2456,11 +2456,12 @@ TEST(ds41_iq8r_head_declares_the_i8a8h_gemm_and_other_heads_declare_as_before) {
         CHECK_EQ(h->issued_logits_gemm, 1);   /* a decode step issues the trunk's head */
     }
     /* Golden hashes updated for PR #7 (`mw.inv` expert inverse map + `idx_short` default-on),
-     * then for Codeberg #1825 (index_score keep operand) and #1826 (index_sel sel_rows):
-     * a bf16 or int8 head's graph is unaffected by the IQ8R head path. */
-    CHECK_EQ(plain->graph, (uint64_t)0x1d63b82d110fe06dULL);
-    CHECK_EQ(i8->graph, (uint64_t)0xf2a2cf979e85bdf3ULL);
-    CHECK_EQ(q->graph, (uint64_t)0xc6f08c9515d11a88ULL);
+     * Codeberg #1825/#1826 (`index_score` keep operand + `index_sel` sel_rows), and Waves 13-18
+     * (`prefetch_routed` + whole-weight `i8a8h` head): a bf16 or int8 head's graph is unaffected
+     * by the IQ8R head path. */
+    CHECK_EQ(plain->graph, (uint64_t)0xe4bed37474828065ULL);
+    CHECK_EQ(i8->graph, (uint64_t)0x7c42a26391d9e588ULL);
+    CHECK_EQ(q->graph, (uint64_t)0x4b10fd9038448474ULL);
     std::fprintf(stderr, "ds41 head graph hash: bf16 %016llx i8 %016llx iq8r %016llx\n",
                  (unsigned long long)plain->graph, (unsigned long long)i8->graph,
                  (unsigned long long)q->graph);
