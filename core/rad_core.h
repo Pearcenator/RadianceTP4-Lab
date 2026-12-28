@@ -1557,9 +1557,10 @@ struct Config {
      * many rows. The chain goes on while the product of the rounds' statistic (stat 0: the largest
      * mass of each round's law, 1: the mass of the token it drew) stays >= draft_depth_stop; the
      * decision trails the chain by draft_depth_lag rounds (0 or 1; 1 hides the host's readback
-     * behind a running round), draft_depth_min rounds always run. Switches --draft-coupling on
-     * and needs a serial head's chain and --draft-window fixed. Lossless: the rule reads draft-side
-     * quantities only. Off by default: the fixed chain. */
+     * behind a running round), draft_depth_min rounds always run. Behind a one-sequence step that
+     * verified a lookup a serial head's chain is cut short (draft_depth_rounds). Switches
+     * --draft-coupling on and needs a serial head's chain and --draft-window fixed. Lossless: the
+     * rule reads draft-side quantities only. Off by default: the fixed chain. */
     bool        draft_depth_adaptive = false;
     int         draft_depth_max = 0;
     int         draft_depth_min = 1;

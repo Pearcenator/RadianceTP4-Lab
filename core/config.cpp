@@ -1397,7 +1397,11 @@ const std::vector<ConfigOpt>& config_opts() {
                 &Config::draft_depth_adaptive, "adaptive", "fixed", "fixed or adaptive"),
         opt_int_z("--draft-depth-max", "N", "--draft-depth adaptive: the deepest chain (default 0 =\nnum-speculative-tokens)",
                 &Config::draft_depth_max, 0, 16, "auto"),
-        opt_int("--draft-depth-min", "N", "--draft-depth adaptive: rounds that always run (default 1)",
+        opt_int("--draft-depth-min", "N",
+                "--draft-depth adaptive: rounds that always run (default 1). A\n"
+                "serial head runs no more than these behind a step with one\n"
+                "sequence that verified a lookup (--draft-suffix, --draft-hybrid),\n"
+                "or --draft-depth-load-min, when larger, if the load-aware rule\ndecides it",
                 &Config::draft_depth_min, 1, 16),
         opt_prob("--draft-depth-stop", "P",
                 "--draft-depth adaptive: the chain goes on while its confidence\nis at least P (default 0.85)",

@@ -138,6 +138,9 @@ struct StepPlan {
     int32_t max_q_len = 0;
     int32_t max_ctx_len = 0;
 
+    /* The step has one sequence and verifies a lookup's drafts for it, not the head's. */
+    bool lone_lookup() const { return e.size() == 1 && e.front().ngram; }
+
     void reset() {
         e.clear();
         n_tok = 0; phase = RAD_PHASE_DECODE; draft_pass = 0; tok_shift = 0; n_spec = 0;

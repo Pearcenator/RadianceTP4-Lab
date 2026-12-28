@@ -708,9 +708,9 @@ int Engine::depth_observe_upto(int round, int n, const StepOut& so) {
             RAD_TRY(rad_event_sync(ev));
             const auto t2 = std::chrono::steady_clock::now();
             depth_stats_.wait_us += std::chrono::duration<double, std::micro>(t2 - t0).count();
-            /* The card's cycle by the last step's depth: the host waits for every step's first
-             * statistic, so two of them in a row are one cycle apart. A gap of 30 ms or more is
-             * no decode cycle (an idle engine, or the next request's prefill, in between). */
+            /* The card's cycle by the last step's depth: two first statistics in a row are one
+             * cycle apart. A step too short to read its own leaves depth_last_ 0. A gap of 30 ms or
+             * more is no decode cycle (an idle engine, or the next request's prefill, in between). */
             if (r == 1) {
                 const double us = std::chrono::duration<double, std::micro>(t2 - depth_e1_).count();
                 if (q == 1 && depth_last_ >= 1 && depth_last_ <= (int)RAD_MTP_COUPLE_MAX_ROUNDS &&
@@ -917,9 +917,8 @@ int Engine::issue_serial_drafter(int step, StepOut& so) {
 
     /* serial_begin needs a pass budget even for history alone. The scheduler's speculative
      * depth is still zero there, so it stages history rows but never reserves a proposal row. */
-    int rounds = history_only ? 1 : drafter_.depth;
-    /* --draft-depth-max below the head's declared depth: no round past it is ever asked for. */
-    if (depth_cfg_.on && rounds > depth_cfg_.max) rounds = depth_cfg_.max;
+    int rounds = history_only ? 1 : draft_depth_rounds(depth_cfg_, drafter_.depth,
+                                                       sched_.plan().lone_lookup());
     serial_row_.resize((size_t)cfg_.max_seqs);
     /* `n` counts rows that can draft. It can be zero while the history pass still has work (a
      * mid-prompt sequence has hidden states the head needs but no token to propose from). */
@@ -1081,7 +1080,10 @@ int Engine::issue_serial_drafter(int step, StepOut& so) {
              (ev_stop > 0.0 && serial_done_ == 1)))
             RAD_TRY(depth_readback_issue(serial_done_, n));
     }
-    if (serial_done_ <= 0 || n <= 0) return RAD_OK;
+    if (serial_done_ <= 0 || n <= 0) {
+        depth_last_ = 0;
+        return RAD_OK;
+    }
     /* The late choice (--draft-depth-load-late): every row's verified prefix again, from the
      * rounds read by now and the wait for all but the last (it is still running, so the card is
      * not held up as long as the wait and the next step's issue fit in it). */
@@ -1119,7 +1121,9 @@ int Engine::issue_serial_drafter(int step, StepOut& so) {
             ++ds.hist[std::min(d, (int)RAD_MTP_COUPLE_MAX_ROUNDS)];
         }
         depth_last_ = 0;
-        for (int i = 0; i < n; ++i) depth_last_ = std::max(depth_last_, (int)depth_of_[(size_t)i]);
+        if (depth_seen_ > 0)
+            for (int i = 0; i < n; ++i)
+                depth_last_ = std::max(depth_last_, (int)depth_of_[(size_t)i]);
         if (ds.rows >= depth_logged_ + 4096) depth_log_stats("running");
     } else {
         depth_last_ = 0;

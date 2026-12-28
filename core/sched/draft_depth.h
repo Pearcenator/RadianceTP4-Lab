@@ -11,7 +11,9 @@
  * where s_i is read from round i's coupled state (abi/rad_spechub.h): the largest mass of the law
  * Q_i the round drew from (`top`), or the mass of the token it drew (`path`, the probability of
  * the drafted path). The first round that does not run ends the chain; its depth D is the number
- * of rounds that ran, and the next verify carries D drafts (D + 1 rows).
+ * of rounds that ran, and the next verify carries D drafts (D + 1 rows). Behind a
+ * one-sequence step that verified a lookup a serial head's `max` drops to the rounds that always run
+ * (draft_depth_rounds).
  *
  * `lag` is how many rounds the decision trails the chain: with lag 0 round j is decided by every
  * round before it, so the card waits for the host between two rounds; with lag 1 round j is decided
@@ -58,7 +60,8 @@ struct DraftDepthCfg {
     int    lag     = 1;      /* rounds the decision trails the chain, 0 or more */
     int    stat    = DRAFT_DEPTH_TOP;
     double stop    = 0.85;   /* the chain goes on while conf >= stop */
-    int    lawless = 3;      /* the depth of a row with no law (a greedy request, a malformed round) */
+    int    lawless = 3;      /* the depth of a row with no law (a greedy request, a malformed round), at
+                              * most: draft_depth_rounds may ask for fewer */
 
     /* ---- The load-aware rule (--draft-depth-load on), for a step that drafts for `load_from` or
      * more sequences (draft_depth_go_load, draft_depth_select below).
@@ -149,6 +152,19 @@ inline double draft_depth_stat(const RadMtpCoupleState& s, int round, int stat) 
         if (s.ids[i] == s.x) own = q;
     }
     return stat == DRAFT_DEPTH_PATH ? own : top;
+}
+
+/* The rounds a step asks a serial head of `depth` rounds for. `copying`: the step has one sequence
+ * and verified a lookup for it (--draft-suffix, --draft-hybrid, or the prompt lookup that fills in
+ * where the head proposed nothing), and the next one most likely goes on with the copy and drops the
+ * head's chain, so only the rounds that always run are asked for, of a row with no law too. The
+ * lookup reads the committed text alone, so this is fixed before the chain draws and the verify
+ * stays exact. */
+inline int draft_depth_rounds(const DraftDepthCfg& c, int depth, bool copying) {
+    if (!c.on) return depth;
+    int most = c.max;
+    if (copying) most = c.load && c.load_from <= 1 && c.load_min > c.min ? c.load_min : c.min;
+    return depth < most ? depth : most;
 }
 
 /* The round whose statistic decides round `j` (>= 2); <= 0 when nothing does (conf = 1). */

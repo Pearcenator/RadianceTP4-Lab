@@ -1239,6 +1239,25 @@ DraftDepthCfg depth_cfg(int max, int lag, int stat, double stop, int min = 1) {
 
 }  /* namespace */
 
+/* Behind a step that verified a copy only the rounds that always run are asked for. */
+TEST(draft_depth_rounds_behind_a_copy_are_the_ones_that_always_run) {
+    const DraftDepthCfg c = depth_cfg(5, 1, 0, 0.7);
+    CHECK_EQ(draft_depth_rounds(c, 7, false), 5);
+    CHECK_EQ(draft_depth_rounds(c, 3, false), 3);
+    CHECK_EQ(draft_depth_rounds(c, 7, true), 1);
+    const DraftDepthCfg two = depth_cfg(5, 1, 0, 0.7, 2);
+    CHECK_EQ(draft_depth_rounds(two, 7, true), 2);
+    CHECK_EQ(draft_depth_rounds(two, 1, true), 1);
+    /* the load-aware rule's own floor counts where it decides a step of one sequence */
+    DraftDepthCfg load = c;
+    load.load = true; load.load_min = 3; load.load_from = 2;
+    CHECK_EQ(draft_depth_rounds(load, 7, true), 1);
+    load.load_from = 1;
+    CHECK_EQ(draft_depth_rounds(load, 7, true), 3);
+    /* the fixed chain is never cut */
+    CHECK_EQ(draft_depth_rounds(DraftDepthCfg{}, 7, true), 7);
+}
+
 /* The rule itself: rounds are decided in order, `lag` rounds behind, and the first refusal ends the
  * chain; min rounds always run, max bounds it, a row with no law takes the fixed fallback. */
 TEST(draft_depth_rule_decides_each_round_from_the_rounds_it_may_read) {

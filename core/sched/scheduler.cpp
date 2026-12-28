@@ -3873,9 +3873,11 @@ const RadBatch* Scheduler::step(int* status) {
             bool suffix = false;
             /* --draft-suffix: a sequence whose own history ends in a recurring pattern verifies that
              * pattern's earlier continuation in place of the head's draft (the head still drafted
-             * behind the step before, so a miss costs nothing but that draft). A function of the
-             * committed text alone, so the choice never reads a draw; the rows it verifies carry no
-             * coupled state (Request::draft_suffix below), so each is the target's plain draw. */
+             * behind the step before, so a miss costs nothing but that draft; behind a step that
+             * already verified a lookup the draft may be cut short, draft_depth_rounds). A function
+             * of the committed text alone, so the choice never reads a draw; the rows it verifies
+             * carry no coupled state (Request::draft_suffix below), so each is the target's plain
+             * draw. */
             const bool can_spec = r.may_speculate && !kv_->has_runtime_window(r.id);
             if (cfg_.draft_suffix && can_spec) {
                 int32_t buf[RAD_SCHED_MAX_SPEC];
