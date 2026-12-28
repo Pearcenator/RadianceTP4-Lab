@@ -1940,7 +1940,60 @@ __device__ __forceinline__ void embed_planes_scalar(DS_EMBED_PLANES_PARAMS) {
  * bytes, one uint64 store for the four bf16 outputs. Only entered when the host checked E%4==0,
  * row/output alignment (rb, xp, bases), so the wide accesses are always in bounds and aligned.
  * Per-column arithmetic (table/e4m3 decode, scale, mult, ds_bf16 rounding) is unchanged. */
+/* Two E4M3 codes (bytes 0,1 or, HI, 2,3 of c) to f32 in one v_cvt_pk_f32_fp8, as
+ * r4d_ds41_sparse.hip:135-161. The hardware conversion is exact on the 254 finite bytes
+ * (subnormals included); only the two NaN bytes 0x7f/0xff are patched by the caller, so the
+ * result is bit-identical to ds_e4m3() on all 256 bytes regardless of the hardware NaN payload. */
+template <bool HI>
+__device__ __forceinline__ v2f ds_e4m3_pair(uint32_t c) {
+#if __has_builtin(__builtin_amdgcn_cvt_pk_f32_fp8)
+    return __builtin_amdgcn_cvt_pk_f32_fp8((int)c, HI);
+#else
+    const uint32_t s = HI ? 16u : 0u;
+    v2f r;
+    r[0] = ds_e4m3(c >> s);
+    r[1] = ds_e4m3(c >> (s + 8u));
+    return r;
+#endif
+}
+/* Hot vec4 path: E4M3 codes, no table, scale E8M0/F32/BF16. Two cvt_pk_f32_fp8 per row instead
+ * of four software ds_e4m3() decodes, and the scale (one ds_ld, one dtype switch) is hoisted
+ * when the 4-wide group lies in a single ple_group; a straddling group loads per column, as
+ * before. Products and ds_bf16 rounding are unchanged. */
+__device__ __forceinline__ void embed_planes_vec4_e4m3(DS_EMBED_PLANES_PARAMS) {
+    const int i = (blockIdx.x * 256 + threadIdx.x) * 4;
+    if (i >= E) return;
+    const bool single = ((i % G) + 3 < G);
+    const long soff = single ? (long)(i / G) * ss : 0;
+    for (long m = blockIdx.y; m < M; m += gridDim.y) {
+        const long id = (long)tok[m * ts] - voff;
+        uint64_t packed = 0;
+        if (id >= 0 && id < V) {
+            const uint32_t w = *(const uint32_t*)(codes + id * rb + i);
+            const v2f lo = ds_e4m3_pair<false>(w);
+            const v2f hi = ds_e4m3_pair<true>(w);
+            float vals[4] = {lo[0], lo[1], hi[0], hi[1]};
+#pragma unroll
+            for (int e = 0; e < 4; ++e) {
+                const uint32_t b = (w >> (8 * e)) & 0xffu;
+                if ((b & 0x7fu) == 0x7fu) vals[e] = ds_e4m3(b);
+            }
+            const float sc = single ? ds_ld(sdt, scale, id * sp + soff) : 0.0f;
+#pragma unroll
+            for (int e = 0; e < 4; ++e) {
+                const float s = single ? sc : ds_ld(sdt, scale, id * sp + (long)((i + e) / G) * ss);
+                packed |= (uint64_t)ds_bf16(vals[e] * s * mult) << (16 * e);
+            }
+        }
+        *(uint64_t*)(x + m * xp + i) = packed;
+    }
+}
 __device__ __forceinline__ void embed_planes_vec4(DS_EMBED_PLANES_PARAMS) {
+    if (!table && cdt == RAD_F8E4M3 && (sdt == RAD_E8M0 || sdt == RAD_F32 || sdt == RAD_BF16)) {
+        embed_planes_vec4_e4m3(tok, ts, codes, rb, cdt, scale, sdt, sp, ss, table, tdt, x, xp, E, G,
+            V, voff, mult, M, vec4);
+        return;
+    }
     const int i = (blockIdx.x * 256 + threadIdx.x) * 4;
     if (i >= E) return;
     const bool four = (cdt == RAD_U4 || cdt == RAD_I4);
