@@ -1820,12 +1820,17 @@ TEST(dcut_joint_block_cut_ranks_rows_and_kv_hysteresis_holds) {
     for (int i = 0; i < 4; ++i) build(t, &q[i], 1, hi_s, 4, false);
     (void)draft_depth_block_joint(t, q, 4, 1, 4, 4, 0);
     for (int i = 0; i < 4; ++i) CHECK_EQ(q[i].depth, 4);
-    /* batch size c = 1, 4, 8, 16 at high and low acceptance: same per-row depths */
+    /* batch size c = 1, 4, 8, 16 at high and low acceptance: c<=11 untapered
+     * (hi -> 4, bad -> 1); c=16 tapered (lam x1.6, hi -> 2, bad -> 1) */
+    CHECK(draft_depth_block_taper(11) == 1.0);
+    CHECK(draft_depth_block_taper(12) == 1.0);
+    CHECK(draft_depth_block_taper(16) == 1.6);
+    CHECK(draft_depth_block_taper(32) == 2.0);
     for (int n : { 1, 4, 8, 16 }) {
         DraftDepthRow rows[16];
         for (int i = 0; i < n; ++i) build(c, &rows[i], 1, hi_s, 4, false);
         (void)draft_depth_block_joint(c, rows, n, 1, 4, 4, 0);
-        for (int i = 0; i < n; ++i) CHECK_EQ(rows[i].depth, 4);
+        for (int i = 0; i < n; ++i) CHECK_EQ(rows[i].depth, n >= 12 ? 2 : 4);
         const double bad[4] = { 0.4, 0.4, 0.4, 0.4 };
         for (int i = 0; i < n; ++i) build(c, &rows[i], 1, bad, 4, false);
         (void)draft_depth_block_joint(c, rows, n, 1, 4, 4, 0);

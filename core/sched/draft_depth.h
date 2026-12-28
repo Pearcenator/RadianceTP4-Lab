@@ -480,10 +480,22 @@ inline void draft_depth_nosync_targets(const DraftDepthCfg& c, DraftDepthRow* r,
  * price and R seeded at other_rows + n anchor rows. Rows <= lmin are forced in (sentinel 2.0).
  * Lawless rows keep clamp(lawless_cap, mn, mx) drafts. Leaves depth/done; returns any depth > 1.
  * Exactness as draft_depth_select: reads Q_1..Q_j of own chain and other rows' laws only. */
+/* High-batch taper for the D-Cut joint cut: the load tables are capped at kLoadSeqs
+ * (draft_depth_seqs), so above 8 drafting rows the cost model reuses the n=8 prices
+ * while a verify row is worth less (measured: +6/+8% at c=4/8, -5.5% at c=16,
+ * over-drafted 6572 vs 5687 tokens at 46% vs 53% acceptance). Scale lam up
+ * linearly from 12 rows, capped at 2x, so marginal drafts are cut first and
+ * c<=11 is bit-for-bit unchanged. */
+inline double draft_depth_block_taper(int n) {
+    if (n < 12) return 1.0;
+    const double f = 1.0 + 0.15 * (double)(n - 12);
+    return f > 2.0 ? 2.0 : f;
+}
 inline bool draft_depth_block_joint(const DraftDepthCfg& c, DraftDepthRow* r, int n, int mn, int mx,
                                     int lawless_cap, int other_rows = 0) {
     const int nn = draft_depth_seqs(n);
-    const double lam = c.load_lam[nn] * (c.kv_lam_scale > 0.0 ? c.kv_lam_scale : 1.0);
+    const double lam = c.load_lam[nn] * (c.kv_lam_scale > 0.0 ? c.kv_lam_scale : 1.0)
+                       * draft_depth_block_taper(n);
     const int lmin = c.min > c.load_min ? c.min : c.load_min;
     enum { kMaxRows = 64 };
     if (n > kMaxRows) n = kMaxRows;
