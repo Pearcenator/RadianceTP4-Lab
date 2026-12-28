@@ -2923,7 +2923,7 @@ static int dsp_stage_ops(RadBuilder* b, Model& m, Layer& L, int st_idx) {
         if (d.qkv && ggml_pair_serve(m, L.wq_a, L.wkv) &&
             (L.wq_a_kv = lw_pair(b, m, nm.f("blk.%d.attn_q_a_kv.weight", l),
                                  nm.f("blk.%d.attn_q_a.weight", l), nm.f("blk.%d.attn_kv.weight", l),
-                                 c.q_lora, hd, D, grp)))
+                                 c.q_lora, hd, D, grp_layer(l))))
             L.q_a_kv = linear(b, m, Q, L.wq_a_kv, c.q_lora + hd, D, d.xn, d.qkv);
         if (m.qkv_multi && rad_op_declared(b, "gemm_nt_q_multi")) {
             RadEncoding eq{}, ek{};
