@@ -5,11 +5,13 @@
 #include <algorithm>
 #include <cmath>
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <deque>
 #include <map>
 #include <mutex>
 #include <set>
+#include <sys/stat.h>
 
 namespace lq {
 
@@ -348,8 +350,10 @@ int calib_sum_parts(const char* dir, const std::string& stem, int64_t K, int64_t
     return (int)parts.size();
 }
 
-int calib_sum(const char* dir, const std::string& stem, int64_t K, int64_t domain,
-              std::vector<double>* acc) {
+namespace {
+
+int calib_sum_raw(const char* dir, const std::string& stem, int64_t K, int64_t domain,
+                  std::vector<double>* acc) {
     /* Sum every rank's file. Under expert parallelism a rank's `down` Hessian covers only tokens
      * routed to its own experts, so no single file holds the layer's distribution. The gate_up
      * files are duplicated across ranks; summing them scales H by the rank count, which every
@@ -362,10 +366,156 @@ int calib_sum(const char* dir, const std::string& stem, int64_t K, int64_t domai
     return found;
 }
 
+std::string keep_path(const char* keep_dir, const std::string& own) {
+    return std::string(keep_dir) + "/" + own + ".keep";
+}
+
+bool has_keep_file(const char* keep_dir, const std::string& own) {
+    if (!keep_dir || !*keep_dir) return false;
+    struct stat st {};
+    return ::stat(keep_path(keep_dir, own).c_str(), &st) == 0 && S_ISREG(st.st_mode);
+}
+
+bool read_keep(const char* keep_dir, const std::string& own, int64_t K,
+               std::vector<int32_t>* out) {
+    const std::string path = keep_path(keep_dir, own);
+    struct stat st {};
+    if (::stat(path.c_str(), &st) != 0 || !S_ISREG(st.st_mode)) return false;
+    const int64_t want_bytes = K * (int64_t)sizeof(int32_t);
+    if ((int64_t)st.st_size != want_bytes) {
+        std::fprintf(stderr, "libquant: %s is %lld bytes, expected %lld for K=%lld\n",
+                     path.c_str(), (long long)st.st_size, (long long)want_bytes, (long long)K);
+        return false;
+    }
+    FILE* f = std::fopen(path.c_str(), "rb");
+    if (!f) return false;
+    out->resize((size_t)K);
+    const bool ok = std::fread(out->data(), sizeof(int32_t), (size_t)K, f) == (size_t)K;
+    std::fclose(f);
+    if (!ok) {
+        std::fprintf(stderr, "libquant: %s is short\n", path.c_str());
+        return false;
+    }
+    return true;
+}
+
+int64_t probe_full_k(const char* dir, const std::string& pooled) {
+    for (int r = 0; r < kMaxRanks; ++r) {
+        const std::string path = gram_path(dir, r, pooled);
+        FILE* f = std::fopen(path.c_str(), "rb");
+        if (!f) continue;
+        char hdr[kHdr];
+        uint32_t kk = 0;
+        const bool ok = std::fread(hdr, 1, kHdr, f) == (size_t)kHdr &&
+                        std::memcmp(hdr, "RADGRAM2", 8) == 0;
+        if (ok) std::memcpy(&kk, hdr + 8, 4);
+        std::fclose(f);
+        if (ok && kk > 0) return (int64_t)kk;
+    }
+    return 0;
+}
+
+Gram load_full_pooled_gram(const char* dir, const std::string& pooled, int64_t K_full) {
+    const std::string key = "FULL|" + std::string(dir) + "|" + pooled + "|" +
+                            std::to_string(K_full) + "|0";
+    GramCache& c = gram_cache();
+    std::lock_guard<std::mutex> lk(c.mu);
+    auto it = c.g.find(key);
+    if (it != c.g.end()) return it->second;
+    std::vector<double> acc_full;
+    const int found = calib_sum_raw(dir, pooled, K_full, 0, &acc_full);
+    Gram h;
+    if (found > 0) {
+        auto v = std::make_shared<std::vector<float>>(acc_full.size());
+        for (size_t i = 0; i < acc_full.size(); ++i) (*v)[i] = (float)acc_full[i];
+        h = std::move(v);
+    }
+    while (c.order.size() >= kGrams) {
+        c.g.erase(c.order.front());
+        c.order.pop_front();
+    }
+    c.g.emplace(key, h);
+    c.order.push_back(key);
+    return h;
+}
+
+void note_sliced_once(const std::string& pooled, int64_t K_full, int64_t K) {
+    static std::mutex mu;
+    static std::set<std::string> seen;
+    std::lock_guard<std::mutex> lk(mu);
+    if (seen.insert(pooled).second)
+        std::fprintf(stderr, "libquant: RADIANCE_HESS_KEEP_DIR sliced '%s' (%lld -> %lld)\n",
+                     pooled.c_str(), (long long)K_full, (long long)K);
+}
+
+int calib_sum_sliced(const char* dir, const char* keep_dir, const std::string& own,
+                     const std::string& pooled, int64_t K, int64_t domain,
+                     std::vector<double>* acc) {
+    if (domain != 0 && !(domain >= 2 && (domain & (domain - 1)) == 0 && K % domain == 0)) {
+        std::fprintf(stderr, "libquant: RADIANCE_HESS_KEEP_DIR cannot rotate sliced '%s' to "
+                             "domain %lld for K=%lld\n", own.c_str(), (long long)domain,
+                     (long long)K);
+        return 0;
+    }
+    std::vector<int32_t> keep;
+    if (!read_keep(keep_dir, own, K, &keep)) return 0;
+    const int64_t K_full = probe_full_k(dir, pooled);
+    if (K_full <= 0) {
+        std::fprintf(stderr, "libquant: RADIANCE_HESS_KEEP_DIR found no pooled RADGRAM2 for '%s' "
+                             "in %s\n", pooled.c_str(), dir);
+        return 0;
+    }
+    for (int64_t i = 0; i < K; ++i) {
+        if (keep[(size_t)i] < 0 || (int64_t)keep[(size_t)i] >= K_full) {
+            std::fprintf(stderr, "libquant: %s index [%lld]=%d out of range [0, %lld)\n",
+                         keep_path(keep_dir, own).c_str(), (long long)i, keep[(size_t)i],
+                         (long long)K_full);
+            return 0;
+        }
+    }
+    const Gram full = load_full_pooled_gram(dir, pooled, K_full);
+    if (!full) return 0;
+    const float* fdata = full->data();
+    std::vector<double> sub((size_t)K * (size_t)K);
+#ifdef _OPENMP
+#pragma omp parallel for schedule(static)
+#endif
+    for (int64_t i = 0; i < K; ++i) {
+        const float* row = fdata + (size_t)keep[(size_t)i] * (size_t)K_full;
+        double* dst = sub.data() + (size_t)i * (size_t)K;
+        for (int64_t j = 0; j < K; ++j) dst[j] = (double)row[(size_t)keep[(size_t)j]];
+    }
+    if (domain != 0) {
+        rotate_gram(sub, K, domain);
+        for (double& x : sub) x = (double)(float)x;
+    }
+    if (acc->empty()) {
+        acc->swap(sub);
+    } else {
+        for (size_t i = 0; i < sub.size(); ++i) (*acc)[i] += sub[i];
+    }
+    note_sliced_once(pooled, K_full, K);
+    return 1;
+}
+
+}  /* namespace */
+
+int calib_sum(const char* dir, const std::string& stem, int64_t K, int64_t domain,
+              std::vector<double>* acc) {
+    const char* keep_dir = std::getenv("RADIANCE_HESS_KEEP_DIR");
+    if (keep_dir && *keep_dir && has_keep_file(keep_dir, stem)) {
+        const std::string pooled = calib_stem(stem.c_str());
+        return calib_sum_sliced(dir, keep_dir, stem, pooled, K, domain, acc);
+    }
+    return calib_sum_raw(dir, stem, K, domain, acc);
+}
+
 std::string calib_resolve(const char* dir, const char* name, int64_t K) {
     const std::string pooled = calib_stem(name);
     const std::string own = own_stem(name);
     if (!dir || !*dir || own == pooled) return pooled;
+    const char* keep_dir = std::getenv("RADIANCE_HESS_KEEP_DIR");
+    if (keep_dir && *keep_dir && has_keep_file(keep_dir, own)) return own;
     const int64_t rows = calib_rows(dir, own);
     if (rows >= kOwnRowsPerK * K) return own;
     if (rows >= 0)
@@ -377,6 +527,20 @@ std::string calib_resolve(const char* dir, const char* name, int64_t K) {
 
 Gram calib_gram(const char* dir, const char* name, int64_t K, int64_t domain, const char* who) {
     if (!dir || !*dir || !name || !*name || K <= 0) return nullptr;
+    const char* keep_dir = std::getenv("RADIANCE_HESS_KEEP_DIR");
+    const std::string own = own_stem(name);
+    if (keep_dir && *keep_dir && has_keep_file(keep_dir, own)) {
+        std::vector<double> acc;
+        if (!calib_sum_sliced(dir, keep_dir, own, calib_stem(name), K, domain, &acc)) {
+            note_miss(name);
+            std::fprintf(stderr, "libquant: no calibration for '%s' in %s (RADIANCE_HESS_KEEP_DIR "
+                                 "slice failed); %s rounds it to nearest\n", name, dir, who);
+            return nullptr;
+        }
+        auto h = std::make_shared<std::vector<float>>(acc.size());
+        for (size_t i = 0; i < acc.size(); ++i) (*h)[i] = (float)acc[i];
+        return h;
+    }
     const std::string stem = calib_resolve(dir, name, K);
     int found = 0;
     auto read = [&]() -> Gram {

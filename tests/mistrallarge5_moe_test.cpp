@@ -701,4 +701,73 @@ TEST(mistrallarge5_iq8r_fuses_fc1_quant_fp8_and_up_relu2_at_decode_heights) {
     }
 }
 
+TEST(mistrallarge5_ep_calib_disables_active_rows_buf) {
+    /* Under TP4 EP calibration, relu2_clamped_quant_fp8 must write all rows*top_k rows (no
+     * active_rows_buf) so op_gram_dn does not sum uninitialized tail garbage into b_gram_dn. */
+    auto run_ep = [](bool calib, rad_buf* out) {
+        RadBuilder b;
+        nc_encs(b);
+        MoeRig r;
+        const Geom g = nc_geom(4, 0, 256, true);
+        r.g = g;
+        REQUIRE_EQ(NemoChonkMoe::expert_window(r.s, g.world, g.rank, &r.cfg), RAD_OK);
+        if (calib) {
+            r.cfg.calib = true;
+            r.cfg.calib_dir = "/tmp/calib-dummy";
+        }
+        REQUIRE_EQ(r.in.declare(&b, r.nm, g), RAD_OK);
+        r.w.shortcut = r.in.shortcut;
+        r.w.in = r.in.in;
+        r.w.out = r.in.out;
+        REQUIRE_EQ(NemoChonkMoe::declare_wire(&b, r.nm, g, r.s, r.cfg, &r.w), RAD_OK);
+        r.layers.resize(1);
+        REQUIRE_EQ(r.layers[0].declare(&b, r.nm, g, 1, r.s, r.cfg, r.w, "layers.5"), RAD_OK);
+        *out = r.layers[0].moe.gq_exp.active_rows_buf;
+    };
+    rad_buf off_calib = 0, on_calib = 0;
+    run_ep(false, &off_calib);
+    run_ep(true, &on_calib);
+    CHECK(off_calib != 0);
+    CHECK_EQ(on_calib, (rad_buf)0);
+}
+
+TEST(mistrallarge5_uneven_width_split_skips_prefetch_routed) {
+    /* Under TP4 parity-balanced uneven width-split (e.g. 7168 split by 512 -> 2048 even /
+     * 1536 odd), w_dn entries disagree on shape across parity classes, so prefetch_routed must
+     * not be declared. Uniform width (even split) keeps prefetch_routed enabled. */
+    auto count_pf = [](int64_t expert_ff, int64_t unit, int* out) {
+        RadBuilder b;
+        RadEncoding iqr = rad_enc_affine(RAD_I8, RAD_BF16, 1, 128);
+        rad_enc_copy_str(iqr.transform, "fwht128");
+        b.encs = { { "ffn_gate_up_exps", iqr }, { "ffn_down_exps", iqr } };
+        MoeRig r;
+        r.s.expert_ff = expert_ff;
+        const Geom g = nc_geom(4, 0, 256, true);
+        r.g = g;
+        r.cfg.n_expert = r.s.experts;
+        r.cfg.expert_base = 0;
+        r.cfg.expert_a8 = true;
+        r.cfg.width_split = true;
+        REQUIRE_EQ(NemoChonkMoe::configure_width_split(g, r.s, unit, &r.cfg), RAD_OK);
+        REQUIRE_EQ(r.in.declare(&b, r.nm, g), RAD_OK);
+        r.w.shortcut = r.in.shortcut;
+        r.w.in = r.in.in;
+        r.w.out = r.in.out;
+        REQUIRE_EQ(NemoChonkMoe::declare_wire(&b, r.nm, g, r.s, r.cfg, &r.w), RAD_OK);
+        r.layers.resize(1);
+        REQUIRE_EQ(r.layers[0].declare(&b, r.nm, g, 1, r.s, r.cfg, r.w, "layers.5"), RAD_OK);
+        int n = 0;
+        for (const RecOp& op : b.ops)
+            if (op.op == "prefetch_routed") ++n;
+        *out = n;
+    };
+    int uneven = -1, even = -1;
+    /* 7168 with 512-unit on TP4 -> wq[0]=2048, wq[1]=1536 (uneven): skip prefetch_routed. */
+    count_pf(7168, 512, &uneven);
+    CHECK_EQ(uneven, 0);
+    /* 4096 with 512-unit on TP4 -> wq[0]=1024, wq[1]=1024 (even): keep prefetch_routed. */
+    count_pf(4096, 512, &even);
+    CHECK(even > 0);
+}
+
 RAD_TEST_MAIN()

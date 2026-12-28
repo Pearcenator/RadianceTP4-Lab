@@ -520,4 +520,107 @@ TEST(a_calibrated_quantiser_refuses_a_grid_it_cannot_serve) {
     { Opts o; o.s("codes", "i4").i("act_order", 1).s("transform", "fwht128"); CHECK(refused("gptq", o)); }
 }
 
+TEST(hess_keep_dir_slices_pooled_hessian_for_domain0_and_domain128) {
+    NEED_LIBQUANT();
+    const std::vector<float>& full = H();   /* kC = 256 */
+    const int64_t Ks = 128;
+
+    /* Split H() into two rank files (r0 + r1 = full) to cover multi-rank summing as well. */
+    std::vector<float> r0(full.size()), r1(full.size());
+    for (size_t i = 0; i < full.size(); ++i) {
+        r0[i] = full[i] * 0.375f;
+        r1[i] = full[i] * 0.625f;
+    }
+
+    /* Two distinct pruned index sets of length Ks = 128 inside [0, 256). */
+    std::vector<int32_t> keep0((size_t)Ks), keep1((size_t)Ks);
+    for (int64_t i = 0; i < Ks; ++i) {
+        keep0[(size_t)i] = (int32_t)(i * 2);             /* even indices */
+        keep1[(size_t)i] = (int32_t)((i * 2 + 1) % kC);  /* odd indices */
+    }
+
+    auto make_sub = [&](const std::vector<int32_t>& kp) {
+        std::vector<float> sub((size_t)(Ks * Ks));
+        for (int64_t i = 0; i < Ks; ++i)
+            for (int64_t j = 0; j < Ks; ++j) {
+                const size_t idx = (size_t)kp[(size_t)i] * (size_t)kC + (size_t)kp[(size_t)j];
+                sub[(size_t)(i * Ks + j)] = (float)((double)r0[idx] + (double)r1[idx]);
+            }
+        return sub;
+    };
+    auto write_keep = [&](const std::string& path, const std::vector<int32_t>& kp) {
+        FILE* f = std::fopen(path.c_str(), "wb");
+        if (!f) return false;
+        const bool ok = std::fwrite(kp.data(), sizeof(int32_t), kp.size(), f) == kp.size();
+        return std::fclose(f) == 0 && ok;
+    };
+
+    const TempDir full_dir("rad_hess_keep_full"), keep_dir("rad_hess_keep_idx"),
+                  ref0_dir("rad_hess_keep_ref0"), ref1_dir("rad_hess_keep_ref1");
+    REQUIRE(write_gram(full_dir.path + "/gram.r0.blk.5.ffn_down_exps.bin", kC, kT / 2, r0));
+    REQUIRE(write_gram(full_dir.path + "/gram.r1.blk.5.ffn_down_exps.bin", kC, kT / 2, r1));
+    REQUIRE(write_keep(keep_dir.path + "/blk.5.ffn_down_exps.0.keep", keep0));
+    REQUIRE(write_keep(keep_dir.path + "/blk.5.ffn_down_exps.1.keep", keep1));
+    /* Reference pre-sliced domain-0 files for exact parity checks. */
+    REQUIRE(write_gram(ref0_dir.path + "/gram.r0.blk.5.ffn_down_exps.bin", Ks, kT, make_sub(keep0)));
+    REQUIRE(write_gram(ref1_dir.path + "/gram.r0.blk.5.ffn_down_exps.bin", Ks, kT, make_sub(keep1)));
+
+    const std::vector<float> ws = draw(kR * Ks, 303, 6.0f);
+    const char* e0 = "blk.5.ffn_down_exps.0.weight";
+    const char* e1 = "blk.5.ffn_down_exps.1.weight";
+    const char* e2 = "blk.5.ffn_down_exps.2.weight";   /* unpruned: no .keep file */
+
+    auto run = [&](const std::string& dir, const char* name, int64_t K, bool rotated,
+                   const std::vector<float>& w) {
+        Opts o;
+        o.s("codes", "i4").i("group", rotated ? 128 : 32).s("scale", "f16").i("cd", 1)
+         .s("calib", dir.c_str());
+        if (rotated) o.s("transform", "fwht128");
+        Quantised q = quantise(quantizer("gptq"), o, name, kR, K, w);
+        CHECK_EQ(q.status, RAD_OK);
+        return q;
+    };
+
+    /* Baseline unpruned result with RADIANCE_HESS_KEEP_DIR unset. */
+    unsetenv("RADIANCE_HESS_KEEP_DIR");
+    const Quantised unpruned_ref = run(full_dir.path, e2, kC, true, weight());
+    const Quantised ref0_d0   = run(ref0_dir.path, e0, Ks, false, ws);
+    const Quantised ref1_d0   = run(ref1_dir.path, e1, Ks, false, ws);
+    const Quantised ref0_d128 = run(ref0_dir.path, e0, Ks, true,  ws);
+    const Quantised ref1_d128 = run(ref1_dir.path, e1, Ks, true,  ws);
+
+    /* Enable on-the-fly slicing and verify exact byte-for-byte parity in domain 0 and 128. */
+    setenv("RADIANCE_HESS_KEEP_DIR", keep_dir.path.c_str(), 1);
+    const Quantised got0_d0   = run(full_dir.path, e0, Ks, false, ws);
+    const Quantised got1_d0   = run(full_dir.path, e1, Ks, false, ws);
+    const Quantised got0_d128 = run(full_dir.path, e0, Ks, true,  ws);
+    const Quantised got1_d128 = run(full_dir.path, e1, Ks, true,  ws);
+    const Quantised unpruned_got = run(full_dir.path, e2, kC, true, weight());
+
+    CHECK(same_planes(got0_d0, ref0_d0));
+    CHECK(same_planes(got1_d0, ref1_d0));
+    CHECK(!same_planes(got0_d0, got1_d0));
+    CHECK(same_planes(got0_d128, ref0_d128));
+    CHECK(same_planes(got1_d128, ref1_d128));
+    CHECK(!same_planes(got0_d128, got1_d128));
+    CHECK(same_planes(unpruned_got, unpruned_ref));
+
+    /* Out-of-range keep index must fail cleanly and fall back to RTN. */
+    std::vector<int32_t> bad_keep = keep0;
+    bad_keep[7] = (int32_t)kC;
+    REQUIRE(write_keep(keep_dir.path + "/blk.5.ffn_down_exps.3.keep", bad_keep));
+    Opts ro;
+    ro.s("codes", "i4").i("group", 32).s("scale", "f16");
+    const Quantised rtn_s = quantise(quantizer("rtn"), ro, "blk.5.ffn_down_exps.3.weight",
+                                     kR, Ks, ws);
+    Quantised bad_q;
+    const std::string log = stderr_of([&] {
+        bad_q = run(full_dir.path, "blk.5.ffn_down_exps.3.weight", Ks, false, ws);
+    });
+    unsetenv("RADIANCE_HESS_KEEP_DIR");
+    REQUIRE_EQ(rtn_s.status, RAD_OK);
+    CHECK(has(log, "out of range"));
+    CHECK(same_planes(bad_q, rtn_s));
+}
+
 RAD_TEST_MAIN()
