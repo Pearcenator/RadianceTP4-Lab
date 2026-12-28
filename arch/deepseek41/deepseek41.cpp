@@ -1972,6 +1972,19 @@ static bool engram_async_on() {
     return on;
 }
 
+/* RADIANCE_DS41_ENGRAM_GATH_MULTI=1 (default 0): widen the row-sharded Engram projection's
+ * all_gather fast path from T == 1 to T <= kArPcnMaxRows when the padded odd-world layout
+ * (m.ekv_full) is active, provided the rank-local GEMM supports a pitched output. Bit-exact:
+ * every rank agrees (same m.ekv_full and same weight encoding), the gather moves the same whole
+ * words into the same row blocks, and the gate reads only the first (hc + 1) * D columns. */
+static bool engram_gath_multi_on() {
+    static const bool on = [] {
+        const char* v = std::getenv("RADIANCE_DS41_ENGRAM_GATH_MULTI");
+        return v && *v && std::strcmp(v, "0") != 0;
+    }();
+    return on;
+}
+
 static int layer(RadBuilder* b, Model& m, Layer& L, int l) {
     auto& g = m.g;
     auto& nm = m.nm;
@@ -4850,7 +4863,11 @@ static void step(RadCtx* x, const RadBatch* batch) {
             else
                 RAD_ISSUE_N(x, L.e_emb, T * H, brows(L.ids, T), RAD_W(m.ple_table), brows(rows, T));
             RAD_ISSUE_N(x, L.e_copy, T, brows(rows, T), brows(m.embd, T));
-            const bool use_e_gath = L.e_gath && T <= 16 && (!m.ekv_full || T == 1);
+            /* gemm_nt_q (IQR) refuses a pitched output row, so the padded last rank stays on
+             * the T == 1 path unless the much wider contiguous ekv_full projection is used. */
+            const bool gath_ok = !m.ekv_full || T == 1 ||
+                (engram_gath_multi_on() && !(L.e_kv_rows && m.wsc.count(L.e_kv_rows)));
+            const bool use_e_gath = L.e_gath && T <= kArPcnMaxRows && gath_ok;
             const rad_buf ekv_in = (!use_e_gath && m.ekv_full) ? m.ekv_full : m.ekv;
             const rad_op gate_op = (!use_e_gath && L.e_gate_op_full) ? L.e_gate_op_full : L.e_gate_op;
             if (use_e_gath) {
