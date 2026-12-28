@@ -2390,7 +2390,16 @@ inline int MoeQ::declare(RadBuilder* b, Names& nm, const Geom& geom, int l,
      * RAD_WTAB run and eoff indexes them directly. No liveness writes (it reads only). */
     const char* rp_env = std::getenv("RADIANCE_ROUTED_PREFETCH");
     const bool routed_pf_on = rp_env ? std::strcmp(rp_env, "0") != 0 : c.routed_prefetch != 0;
-    if (cohorts.size() == 1 && !c.cyclic6 && !w_dn.empty() && w.eoff && routed_pf_on &&
+    /* RAD_WTAB(w_dn[0], ne) requires every entry in [0, ne) to share identical shape/stride
+     * (core/runtime/issue.cpp). Uneven TP4 splits (wq[q] != wq[0], e.g. ML5 Flash MTP blk.92),
+     * protected BF16 experts, or EP-sparse tables violate that; guard them out cleanly. */
+    bool pf_uniform = (cohorts.size() == 1 && cohorts[0].base == 0 && cohorts[0].len == ne &&
+                       prot.empty() && !ep && !c.cyclic6 && w_dn.size() == (size_t)ne);
+    if (pf_uniform && cohorts[0].w_local <= 0) {
+        for (int q = 1; q < ncls; ++q)
+            if (wq[q] != wq[0]) { pf_uniform = false; break; }
+    }
+    if (pf_uniform && w.eoff && routed_pf_on &&
         rad_op_declared(b, "prefetch_routed")) {
         const RadParam pr_hi[] = { RAD_INT("bytes", 256 * 1024) };
         const RadParam pr_lo[] = { RAD_INT("bytes", 128 * 1024) };
