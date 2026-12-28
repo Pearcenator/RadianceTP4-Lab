@@ -580,6 +580,39 @@ TEST(ds41_packed_cache_rows_are_rank_independent) {
         }
 }
 
+/* The packed-window kv_store geometry the live M=73 step hit: head_dim 256 (the 512-wide
+ * latent halved into k/v), one kv head, block 16, kv_dtype e4m3_ue8m0_32, M band covering 73.
+ * The cache row is 528 bytes (512 codes + 16 UE8M0 scales), not 2*head_dim. */
+TEST(ds41_packkv_window_kv_store_geometry_m73) {
+    struct Env {
+        const char* key = "RADIANCE_DS41_PACK_KV";
+        bool existed = std::getenv(key) != nullptr;
+        std::string old = existed ? std::getenv(key) : "";
+        ~Env() { if (existed) setenv(key, old.c_str(), 1); else unsetenv(key); }
+    } env;
+    setenv(env.key, "1", 1);
+    Ds41Meta dm(2, false, true, 40, false, 3, 5);
+    dm.meta.n_expert = 72;
+    for (size_t i = 0; i < dm.k.size(); ++i)
+        if (dm.k[i] == "deepseek41.expert_count") dm.vp[i] = "72";
+    RadBuilder b;
+    b.kv_block = 2;
+    ds41_encs(b);
+    auto c = ds41_ctx(RAD_F8E4M3, 0, 1);
+    c.max_spec = 5;
+    REQUIRE_EQ(deepseek41::declare(&b, &dm.meta, &c), RAD_OK);
+    int found = 0;
+    for (const auto& o : b.ops) {
+        if (o.op != "kv_store") continue;
+        if (pint(o, "head_dim") == 256 && pint(o, "n_head_kv") == 1 &&
+            pint(o, "block_size") == 16 && pstr(&o, "kv_dtype") == "e4m3_ue8m0_32") {
+            ++found;
+            CHECK(pmax(o, "M") >= 73);
+        }
+    }
+    CHECK(found >= 1);
+}
+
 /* With 65537 compressed positions the real score plane holds 1023 rows. A
  * smaller step fits in one run, but must still declare the full op list. */
 TEST(ds41_score_plane_follows_the_arena_level_up_to_one_run) {
