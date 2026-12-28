@@ -840,6 +840,10 @@ const std::map<std::string, std::vector<std::string>>& legal_values() {
         { "--place-shadow-slots", { "4" } },
         { "--place-turnover-floor", { "8" } },
         { "--draft-confidence", { "/c.bin" } },
+        { "--draft-depth-load-block", { "on", "--draft-depth", "adaptive", "--draft-depth-load", "on" } },
+        { "--draft-depth-kv", { "on" } },
+        { "--draft-depth-kv-hi", { "0.85" } },
+        { "--draft-depth-kv-lo", { "0.7" } },
     };
     return v;
 }
