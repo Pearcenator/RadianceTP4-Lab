@@ -7035,6 +7035,17 @@ static void with_open_step(SchedMetrics& m, int phase, int64_t start_ns) {
     m.step_open_ns = phase >= 0 ? std::max<int64_t>(0, (int64_t)rad_mono_ns() - start_ns) : 0;
 }
 
+double Scheduler::kv_pressure() const {
+    if (!prog_ || !kv_) return 0.0;
+    double worst = 0.0;
+    for (size_t i = 0; i < prog_->kv_groups.size(); ++i) {
+        if (prog_->kv_groups[i].decl.kind == RAD_KV_WINDOW) continue;
+        const int64_t tot = kv_->total_blocks((int32_t)i);
+        if (tot > 0) worst = std::max(worst, (double)kv_->held_blocks((int32_t)i) / (double)tot);
+    }
+    return worst;
+}
+
 SchedMetrics Scheduler::metrics() const {
     std::lock_guard<std::mutex> lk(mu_);
     SchedMetrics m = with_encode_in_flight(metrics_locked());

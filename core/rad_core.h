@@ -1675,6 +1675,13 @@ struct Config {
     std::string draft_depth_load_jump_ms;
     std::string draft_depth_load_conc_ms;
     double      draft_depth_load_conc_tau = 16.0;
+    /* D-Cut (arXiv 2607.14647): --draft-depth-load-block on = joint block-drafter cut;
+     * --draft-depth-kv on = KV-pressure throttle (hi/lo utilisation bands). Env
+     * RADIANCE_DCUT_SCHED=1 enables both (and loads the load tables if --draft-depth-load is off). */
+    bool   draft_depth_load_block = false;
+    bool   draft_depth_kv = false;
+    double draft_depth_kv_hi = 0.85;
+    double draft_depth_kv_lo = 0.70;
     /* --draft-suffix on (core/sched/suffix.h): SuffixDecoding as a step SELECTOR on a serial head's
      * chain. On a host-built step, when the sequence's own history (prompt ++ output) ends in a
      * pattern of at least `draft_suffix_min_match` tokens that occurred before, the step verifies

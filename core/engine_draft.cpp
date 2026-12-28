@@ -214,7 +214,8 @@ int Engine::step_state_init() {
         }
         /* --draft-depth-load: the rule's tables (built in, or the configured lists) and the online
          * calibration that keeps them. */
-        if (cfg_.draft_depth_load) {
+        if (cfg_.draft_depth_load || draft_depth_dcut_on()) {
+
             bool use_tiered = cfg_.draft_depth_load_tiered;
             if (const char* e = std::getenv("RADIANCE_ML5_LOAD_CONC"); e && *e) {
                 if (!std::strcmp(e, "1") || !std::strcmp(e, "on") || !std::strcmp(e, "tiered"))
@@ -226,6 +227,9 @@ int Engine::step_state_init() {
             else            draft_depth_load_defaults(&depth_cfg_);
             depth_cfg_.load      = true;
             depth_load_on_       = true;
+            /* RADIANCE_DCUT_SCHED=1 (or --draft-depth-load-block) opts the block driver into the
+             * joint D-Cut cut; default-off leaves depth_cfg_.load_block false. */
+            depth_cfg_.load_block = cfg_.draft_depth_load_block || draft_depth_dcut_on();
             depth_cfg_.load_from = std::max(1, cfg_.draft_depth_load_from);
             int load_min = cfg_.draft_depth_load_min;
             if (const char* e = std::getenv("RADIANCE_ML5_LOAD_MIN"); e && *e) {
@@ -279,6 +283,7 @@ int Engine::step_state_init() {
                 if (depth_log_) std::setvbuf(depth_log_, nullptr, _IOFBF, 1 << 20);
             }
         }
+        depth_cfg_.load_block = depth_cfg_.load_block || cfg_.draft_depth_load_block;
         depth_rb_ = static_cast<RadMtpCoupleState*>(rad_dev_alloc(
             (int64_t)RAD_MTP_COUPLE_MAX_ROUNDS * couple_rows_ * (int64_t)sizeof(RadMtpCoupleState),
             RAD_MEM_HOST_PINNED));
@@ -1863,9 +1868,22 @@ int Engine::issue_block_drafter(int step, StepOut& so) {
 
     /* --draft-depth adaptive on a block drafter (DFlash2/DSpark): truncate each row's verified
      * draft count from the draft-head confidence product before issue_ahead launches verify. */
+    dcut_block_used_ = false;
     if (depth_cfg_.on && mtp_couple_ && !tree_) {
-        const int mn = std::min(std::max(depth_cfg_.min, 1), steps);
-        const int mx = std::min(depth_cfg_.max > 0 ? depth_cfg_.max : steps, steps);
+        int mn = std::min(std::max(depth_cfg_.min, 1), steps);
+        int mx = std::min(depth_cfg_.max > 0 ? depth_cfg_.max : steps, steps);
+        /* D-Cut KV throttle (opt-in only): sample once per step, hysteresis in draft_depth.h. */
+        if (cfg_.draft_depth_kv || draft_depth_dcut_on()) {
+            kv_draft_mode_ = draft_depth_kv_next(kv_draft_mode_, &kv_draft_probe_,
+                                                 sched_.kv_pressure(), cfg_.draft_depth_kv_hi,
+                                                 cfg_.draft_depth_kv_lo);
+            if (kv_draft_mode_ == DRAFT_DEPTH_KV_OFF) {
+                for (int i = 0; i < n; ++i) depth_of_[(size_t)i] = 1;
+                return RAD_OK;
+            }
+            if (kv_draft_mode_ == DRAFT_DEPTH_KV_THROTTLE)
+                mx = std::max(mn, std::min(mx, depth_cfg_.load_min + 1));
+        }
         /* min >= max: every row's cut is max whatever the states say, so issue the verify
          * straight behind the drafter instead of waiting on the host for it. */
         if (const int k = draft_depth_block_cut_fixed(mn, mx)) {
@@ -1878,6 +1896,31 @@ int Engine::issue_block_drafter(int step, StepOut& so) {
                 any_coupled = true;
                 break;
             }
+        }
+        /* D-Cut joint block cut: all mx rounds already ran, so rank every row jointly from the
+         * synced readback instead of the per-row EMA / stop walk (opt-in only). */
+        if (depth_cfg_.load && depth_cfg_.load_block && n >= depth_cfg_.load_from && any_coupled) {
+            RAD_TRY(rad_event_record(depth_ev_[0], r0.ctx.stream()));
+            RAD_TRY(rad_event_sync(depth_ev_[0]));
+            std::vector<DraftDepthRow> rows((size_t)n);
+            for (int i = 0; i < n; ++i) {
+                draft_depth_begin(depth_cfg_, &rows[(size_t)i], false);
+                for (int r = 1; r <= mx; ++r) {
+                    const RadMtpCoupleState& cs =
+                        couple_readback_[(size_t)(r - 1) * (size_t)couple_rows_ + (size_t)i];
+                    draft_depth_observe(&rows[(size_t)i], r, draft_depth_stat(cs, r, DRAFT_DEPTH_TOP));
+                }
+            }
+            int other_rows = 0;
+            for (const StepEntry& pe : sched_.plan().e) other_rows += pe.produces_token;
+            other_rows = std::max(0, other_rows - n);
+            DraftDepthCfg jc = depth_cfg_;
+            jc.kv_lam_scale = draft_depth_kv_lam_scale(kv_draft_mode_);
+            (void)draft_depth_block_joint(jc, rows.data(), n, mn, mx,
+                                          df2_lawless_ > 0 ? df2_lawless_ : mx, other_rows);
+            for (int i = 0; i < n; ++i) depth_of_[(size_t)i] = std::max(1, rows[(size_t)i].depth);
+            dcut_block_used_ = true;
+            return RAD_OK;
         }
         /* Greedy / uncoupled batches need no device confidence readback: skip the host GPU sync
          * so issue_ahead overlaps trunk verify dispatch with the running block drafter. */
@@ -1991,7 +2034,7 @@ int Engine::finish_block_drafter(const StepOut& so) {
         /* Lock-free EMA update (default; =0 restores sync law): couple_readback_ has already
          * landed with slots_host_ (zero extra sync), so update the sequence's adaptive cut for
          * the next step AFTER set_draft/bind_couple consumed this step's depth_of_[i]. */
-        if (depth_nosync_ && depth_cfg_.on && mtp_couple_ && !tree_) {
+        if (depth_nosync_ && depth_cfg_.on && mtp_couple_ && !tree_ && !dcut_block_used_) {
             const int mn = std::min(std::max(depth_cfg_.min, 1), steps);
             const int mx = std::min(depth_cfg_.max > 0 ? depth_cfg_.max : steps, steps);
             if (mn < mx) {

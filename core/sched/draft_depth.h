@@ -134,7 +134,38 @@ struct DraftDepthCfg {
      * round j is x_j's). */
     bool   late     = false;
     int    late_lag = 1;      /* rounds the choice does not wait for: 1 = it is made while the last round runs */
+
+    /* D-Cut for block drafters (arXiv 2607.14647; RADIANCE_DCUT_SCHED=1 / --draft-depth-load-block):
+     * a block pass pays for all `mx` rounds at once, so the joint cut (draft_depth_block_joint)
+     * ranks every row's level-j draft by cal(conf(j), t=2) under the same cost model, with no
+     * round price (the pass is sunk). `kv_lam_scale` doubles the effective lam under KV throttle. */
+    bool   load_block  = false;
+    double kv_lam_scale = 1.0;
 };
+
+/* RADIANCE_DCUT_SCHED: unset / "" / 0 is off (bit-for-bit default behaviour); any other
+ * non-zero integer is on. Read once per step by the block driver. */
+inline bool draft_depth_dcut_on() {
+    const char* v = std::getenv("RADIANCE_DCUT_SCHED");
+    return v && *v && std::atoi(v) != 0;
+}
+
+/* KV-pressure hysteresis modes for the block driver (Nightjar 2512.22420v5): 0 full, 1 throttle, 2 off. */
+enum DraftDepthKvMode { DRAFT_DEPTH_KV_FULL = 0, DRAFT_DEPTH_KV_THROTTLE = 1, DRAFT_DEPTH_KV_OFF = 2 };
+inline int draft_depth_kv_next(int mode, int* probe, double pressure, double hi, double lo) {
+    if (mode == DRAFT_DEPTH_KV_OFF) {
+        if (++*probe >= 32) { *probe = 0; return DRAFT_DEPTH_KV_THROTTLE; }
+        return mode;
+    }
+    *probe = 0;
+    if (mode == DRAFT_DEPTH_KV_FULL && pressure >= hi) return DRAFT_DEPTH_KV_THROTTLE;
+    if (mode == DRAFT_DEPTH_KV_THROTTLE) {
+        if (pressure >= 0.95) return DRAFT_DEPTH_KV_OFF;
+        if (pressure <= lo) return DRAFT_DEPTH_KV_FULL;
+    }
+    return mode;
+}
+inline double draft_depth_kv_lam_scale(int mode) { return mode == DRAFT_DEPTH_KV_THROTTLE ? 2.0 : 1.0; }
 
 /* One drafting row's chain while its step is drafted. */
 struct DraftDepthRow {
@@ -443,6 +474,60 @@ inline void draft_depth_nosync_targets(const DraftDepthCfg& c, DraftDepthRow* r,
             ++R;
         }
     }
+/* Block form of the late choice (D-Cut): all `mx` rounds of a one-pass block drafter already ran,
+ * so every row's statistics are known. Level by level (j = 2..mx), take the best prefix of rows
+ * still in at j-1 by p_i(j) = cal(conf_i(j), t=2) under draft_depth_load_cost, with no round
+ * price and R seeded at other_rows + n anchor rows. Rows <= lmin are forced in (sentinel 2.0).
+ * Lawless rows keep clamp(lawless_cap, mn, mx) drafts. Leaves depth/done; returns any depth > 1.
+ * Exactness as draft_depth_select: reads Q_1..Q_j of own chain and other rows' laws only. */
+inline bool draft_depth_block_joint(const DraftDepthCfg& c, DraftDepthRow* r, int n, int mn, int mx,
+                                    int lawless_cap, int other_rows = 0) {
+    const int nn = draft_depth_seqs(n);
+    const double lam = c.load_lam[nn] * (c.kv_lam_scale > 0.0 ? c.kv_lam_scale : 1.0);
+    const int lmin = c.min > c.load_min ? c.min : c.load_min;
+    enum { kMaxRows = 64 };
+    if (n > kMaxRows) n = kMaxRows;
+    if (mx < 1) { for (int i = 0; i < n; ++i) { r[i].depth = 0; r[i].done = true; } return false; }
+    if (mn < 1) mn = 1;
+    if (mn > mx) mn = mx;
+    int R = other_rows < 0 ? 0 : other_rows;
+    for (int i = 0; i < n; ++i) {
+        if (r[i].lawless) {
+            const int cap = lawless_cap < 1 ? mn : (lawless_cap > mx ? mx : lawless_cap);
+            r[i].depth = cap > mn ? cap : mn;
+            r[i].done = true;
+        } else { r[i].depth = 1; r[i].done = false; }
+        R += 1 + r[i].depth;
+    }
+    for (int j = 2; j <= mx; ++j) {
+        int cand[kMaxRows], n_cand = 0; double p[kMaxRows];
+        for (int i = 0; i < n; ++i) {
+            if (r[i].done || r[i].depth != j - 1) continue;
+            const int m = r[i].seen < j ? r[i].seen : j;
+            p[i] = j <= lmin ? 2.0 : draft_depth_cal(c, j, draft_depth_conf(r[i], m), m - (j - 2));
+            cand[n_cand++] = i;
+        }
+        for (int a = 1; a < n_cand; ++a) {
+            const int x = cand[a]; int b = a;
+            for (; b > 0 && p[cand[b - 1]] < p[x]; --b) cand[b] = cand[b - 1];
+            cand[b] = x;
+        }
+        const double base = draft_depth_load_cost(c, n, R);
+        double sum = 0.0, best = 0.0; int take = 0;
+        for (int m = 1; m <= n_cand; ++m) {
+            sum += p[cand[m - 1]];
+            const double v = sum - lam * (draft_depth_load_cost(c, n, R + m) - base);
+            if (v > best || p[cand[m - 1]] > 1.5) { best = v; take = m; }
+        }
+        for (int m = 0; m < n_cand; ++m) {
+            if (m < take) r[cand[m]].depth = j; else r[cand[m]].done = true;
+        }
+        R += take;
+        if (take == 0) break;
+    }
+    bool any = false;
+    for (int i = 0; i < n; ++i) { r[i].done = true; any = any || r[i].depth > 1; }
+    return any;
 }
 
 /* The rule's tables as measured once: Qwen3.8-Flash-Next IQR-V4 on two R9700 (tensor parallel),

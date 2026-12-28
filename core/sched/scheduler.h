@@ -748,6 +748,9 @@ public:
     int64_t  hybrid_unahead() const { return hybrid_unahead_; }
     LookupGate&          lookup_gate() { return lookup_; }
     SchedMetrics         metrics() const;
+    /* Max held/total over non-window KV groups (0 when none): the drafter's window groups slide
+     * and do not signal target KV pressure. Read once per step by the D-Cut KV throttle. */
+    double               kv_pressure() const;
 
     /* The observers' copy. Dashboards, scrapers and admin calls read what the engine thread last
      * published, never the scheduler's state behind the step lock, so an observer cannot slow

@@ -1501,6 +1501,22 @@ const std::vector<ConfigOpt>& config_opts() {
               return true;
           },
           [](const Config& c) { return fnum(c.draft_depth_load_conc_tau); } },
+        opt_bool("--draft-depth-load-block", "MODE",
+                "on (default off) | off -- D-Cut (arXiv 2607.14647): joint confidence-ranked cut\n"
+                "                                    for block drafters under --draft-depth-load;\n"
+                "                                    also enabled by RADIANCE_DCUT_SCHED=1",
+                &Config::draft_depth_load_block, "on", "off", "off or on"),
+        opt_bool("--draft-depth-kv", "MODE",
+                "on (default off) | off -- throttle / disable drafting by KV pressure\n"
+                "                                    (Nightjar hysteresis, --draft-depth-kv-hi/-lo);\n"
+                "                                    also enabled by RADIANCE_DCUT_SCHED=1",
+                &Config::draft_depth_kv, "on", "off", "off or on"),
+        opt_prob("--draft-depth-kv-hi", "P",
+                "--draft-depth-kv: KV utilisation at/above P throttles drafting (default 0.85)",
+                &Config::draft_depth_kv_hi, "a probability"),
+        opt_prob("--draft-depth-kv-lo", "P",
+                "--draft-depth-kv: KV utilisation at/below P restores full drafting (default 0.70)",
+                &Config::draft_depth_kv_lo, "a probability"),
         opt_bool("--draft-suffix", "MODE",
                 "off (default) | on -- SuffixDecoding as a step selector on a serial head's chain: when the\n"
                 "sequence's last --draft-suffix-min-match tokens occurred earlier in\n"
@@ -2420,6 +2436,15 @@ int config_parse(int argc, char** argv, Config* c, bool dry_run) {
                     "choice of the verify's rows read each round's largest probability");
             return RAD_E_INVAL;
         }
+    }
+    if (c->draft_depth_load_block && !c->draft_depth_load) {
+        RAD_ERR("--draft-depth-load-block on needs --draft-depth-load on (or RADIANCE_DCUT_SCHED=1)");
+        return RAD_E_INVAL;
+    }
+    if (!(c->draft_depth_kv_hi > c->draft_depth_kv_lo && c->draft_depth_kv_lo > 0.0 &&
+          c->draft_depth_kv_hi < 1.0)) {
+        RAD_ERR("--draft-depth-kv-hi must exceed --draft-depth-kv-lo, both in (0, 1)");
+        return RAD_E_INVAL;
     }
     if (c->draft_verify_block) {
         if (c->given.count("--draft-coupling") && !c->draft_coupling) {

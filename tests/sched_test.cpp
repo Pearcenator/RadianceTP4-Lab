@@ -15990,4 +15990,14 @@ TEST(prefill_share_waiting_step_does_not_allocate_in_steady_state) {
     CHECK_EQ(g_allocs, 0L);
 }
 
+TEST(kv_pressure_ignores_window_groups) {
+    Fixture f(4096, 64, 512, 4096, /*windowed=*/true, /*linear=*/false);
+    CHECK_OK(f.start());
+    CHECK_NEAR(f.sch.kv_pressure(), 0.0, 1e-12);
+    /* groups: 0 = full attn, 1 = window (swa). Fill the window completely, half the full group. */
+    f.kv.freelist[1].clear();
+    while (f.kv.freelist[0].size() > f.kv.total[0] / 2) f.kv.freelist[0].pop_back();
+    CHECK_NEAR(f.sch.kv_pressure(), 0.5, 1e-12);
+}
+
 }  /* namespace */

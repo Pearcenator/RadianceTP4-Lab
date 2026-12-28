@@ -1780,6 +1780,70 @@ TEST(late_choice_keeps_the_target_law_and_reading_a_round_too_far_does_not) {
     g_sharp = 1.0;
 }
 
+TEST(dcut_joint_block_cut_ranks_rows_and_kv_hysteresis_holds) {
+    /* default-off parity: unset and 0 are off, 1 is on (restore the caller's env after) */
+    const char* saved = std::getenv("RADIANCE_DCUT_SCHED");
+    const std::string keep = saved ? saved : "";
+    ::unsetenv("RADIANCE_DCUT_SCHED"); CHECK(!draft_depth_dcut_on());
+    ::setenv("RADIANCE_DCUT_SCHED", "0", 1); CHECK(!draft_depth_dcut_on());
+    ::setenv("RADIANCE_DCUT_SCHED", "1", 1); CHECK(draft_depth_dcut_on());
+    if (saved) ::setenv("RADIANCE_DCUT_SCHED", keep.c_str(), 1); else ::unsetenv("RADIANCE_DCUT_SCHED");
+    auto build = [](DraftDepthCfg& c, DraftDepthRow* r, int n, const double* s, int mx, bool lawless) {
+        for (int i = 0; i < n; ++i) {
+            draft_depth_begin(c, &r[i], lawless);
+            if (!lawless) for (int k = 0; k < mx; ++k) draft_depth_observe(&r[i], k + 1, s[k]);
+        }
+    };
+    DraftDepthCfg c = depth_cfg_load(4, 1, 0.85, 0.5, 0.6);   /* p = conf, lam 1, row 0.5 */
+    const double hi_s[4] = { 0.9, 0.9, 0.9, 0.9 }, mid_s[4] = { 0.9, 0.9, 0.4, 0.9 },
+                 lo_s[4] = { 0.4, 0.9, 0.9, 0.9 };
+    DraftDepthRow r[3];
+    build(c, &r[0], 1, hi_s, 4, false); build(c, &r[1], 1, mid_s, 4, false); build(c, &r[2], 1, lo_s, 4, false);
+    CHECK(draft_depth_block_joint(c, r, 3, 1, 4, 4, 0));
+    CHECK_EQ(r[0].depth, 4); CHECK_EQ(r[1].depth, 2); CHECK_EQ(r[2].depth, 1);
+    /* forced-in below load_min=2: the low row keeps 2 drafts */
+    DraftDepthCfg c2 = c; c2.load_min = 2;
+    build(c2, &r[2], 1, lo_s, 4, false);
+    (void)draft_depth_block_joint(c2, &r[2], 1, 1, 4, 4, 0);
+    CHECK_EQ(r[2].depth, 2);
+    /* lawless rows keep the cap, not the cost model */
+    build(c, &r[0], 1, hi_s, 4, true);
+    (void)draft_depth_block_joint(c, &r[0], 1, 1, 4, 3, 0);
+    CHECK_EQ(r[0].depth, 3);
+    /* other_rows pushing R past the 32-row tile flips every marginal row out */
+    DraftDepthCfg t = depth_cfg_load(4, 1, 0.85, 0.5, 0.6);
+    for (auto& jm : t.load_jump_ms) jm[1] = 1.5;
+    DraftDepthRow q[4];
+    for (int i = 0; i < 4; ++i) build(t, &q[i], 1, hi_s, 4, false);
+    (void)draft_depth_block_joint(t, q, 4, 1, 4, 4, 24);
+    for (int i = 0; i < 4; ++i) CHECK_EQ(q[i].depth, 1);
+    for (int i = 0; i < 4; ++i) build(t, &q[i], 1, hi_s, 4, false);
+    (void)draft_depth_block_joint(t, q, 4, 1, 4, 4, 0);
+    for (int i = 0; i < 4; ++i) CHECK_EQ(q[i].depth, 4);
+    /* batch size c = 1, 4, 8, 16 at high and low acceptance: same per-row depths */
+    for (int n : { 1, 4, 8, 16 }) {
+        DraftDepthRow rows[16];
+        for (int i = 0; i < n; ++i) build(c, &rows[i], 1, hi_s, 4, false);
+        (void)draft_depth_block_joint(c, rows, n, 1, 4, 4, 0);
+        for (int i = 0; i < n; ++i) CHECK_EQ(rows[i].depth, 4);
+        const double bad[4] = { 0.4, 0.4, 0.4, 0.4 };
+        for (int i = 0; i < n; ++i) build(c, &rows[i], 1, bad, 4, false);
+        (void)draft_depth_block_joint(c, rows, n, 1, 4, 4, 0);
+        for (int i = 0; i < n; ++i) CHECK_EQ(rows[i].depth, 1);
+    }
+    /* KV hysteresis: full -> throttle at hi, -> off at 0.95, probe back after 32 steps, -> full at lo */
+    int probe = 0;
+    CHECK_EQ(draft_depth_kv_next(DRAFT_DEPTH_KV_FULL, &probe, 0.5, 0.85, 0.70), DRAFT_DEPTH_KV_FULL);
+    CHECK_EQ(draft_depth_kv_next(DRAFT_DEPTH_KV_FULL, &probe, 0.85, 0.85, 0.70), DRAFT_DEPTH_KV_THROTTLE);
+    CHECK_EQ(draft_depth_kv_next(DRAFT_DEPTH_KV_THROTTLE, &probe, 0.80, 0.85, 0.70), DRAFT_DEPTH_KV_THROTTLE);
+    CHECK_EQ(draft_depth_kv_next(DRAFT_DEPTH_KV_THROTTLE, &probe, 0.95, 0.85, 0.70), DRAFT_DEPTH_KV_OFF);
+    for (int k = 0; k < 31; ++k) CHECK_EQ(draft_depth_kv_next(DRAFT_DEPTH_KV_OFF, &probe, 0.99, 0.85, 0.70), DRAFT_DEPTH_KV_OFF);
+    CHECK_EQ(draft_depth_kv_next(DRAFT_DEPTH_KV_OFF, &probe, 0.99, 0.85, 0.70), DRAFT_DEPTH_KV_THROTTLE);
+    CHECK_EQ(draft_depth_kv_next(DRAFT_DEPTH_KV_THROTTLE, &probe, 0.70, 0.85, 0.70), DRAFT_DEPTH_KV_FULL);
+    CHECK(draft_depth_kv_lam_scale(DRAFT_DEPTH_KV_THROTTLE) == 2.0);
+    CHECK(draft_depth_kv_lam_scale(DRAFT_DEPTH_KV_FULL) == 1.0);
+}
+
 TEST(load_aware_tables_start_from_the_measured_ones_and_lists_parse) {
     DraftDepthCfg c = depth_cfg(5, 1, DRAFT_DEPTH_TOP, 0.85);
     draft_depth_load_defaults(&c);

@@ -1225,6 +1225,10 @@ private:
     int           depth_other_rows_ = 0;                 /* the next verify's token rows that draft nothing */
     bool          depth_load_step_ = false;              /* this step's chains were decided by the load-aware rule */
     bool          depth_load_on_ = false;                /* --draft-depth-load on: the tables exist */
+    /* D-Cut KV hysteresis (draft_depth.h): mode 0 full / 1 throttle / 2 off, probe counts OFF steps. */
+    int           kv_draft_mode_ = DRAFT_DEPTH_KV_FULL;
+    int           kv_draft_probe_ = 0;
+    bool          dcut_block_used_ = false;              /* this step's block rows used the joint cut */
     /* A chain between the step that drafted it and the verify that settles it, by card slot: what
      * the online calibration counts once the accepted count is known. */
     struct DepthPend {
