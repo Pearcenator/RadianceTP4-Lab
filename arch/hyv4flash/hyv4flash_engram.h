@@ -47,10 +47,23 @@ struct Engram;
  * output depends on them; a device gather ignores them, so step() hashes them only when the
  * gather dispatches to the host domain (rad_op_domain) -- disk placement, or a locked RAM copy
  * a card cannot read zero-copy. */
+/* RADIANCE_ENGRAM_AHEAD_CHUNKS (default 4, clamped 2..4): active ahead depth; the declared
+ * buffer capacity is kAheadChunks (4), so =2 restores the legacy depth. Pure hint; no output
+ * depends on it. */
+inline int64_t engram_ahead_chunks() {
+    static const int64_t n = []() -> int64_t {
+        const char* v = std::getenv("RADIANCE_ENGRAM_AHEAD_CHUNKS");
+        if (!v || !*v) return 2;
+        const long long x = std::atoll(v);
+        return x < 2 ? 2 : x > 4 ? 4 : x;
+    }();
+    return n;
+}
+
 struct EngramWire {
-    /* The ahead queue's depth in steps: core/sched/batch.cpp's k_ahead_chunks (as kAheadChunks in
-     * rad_block_ple.h); a larger offer is clamped to the buffer. */
-    static constexpr int64_t kAheadChunks = 2;
+    /* The ahead queue's capacity in steps: core/sched/batch.cpp's k_ahead_chunks (as kAheadChunks
+     * in rad_block_ple.h); the active depth is engram_ahead_chunks(), clamped to this buffer. */
+    static constexpr int64_t kAheadChunks = 4;
     rad_buf ids = 0;      /* [T, heads] i32, host domain */
     rad_buf ahead = 0;    /* [kAheadChunks * T, heads] i32, host domain: the following prompt's ids */
     rad_buf mask = 0;     /* [T] i32 */
@@ -566,7 +579,7 @@ struct Engram {
         };
         const int64_t A =
             P > 0 && any_host_gather()
-                ? std::min<int64_t>(batch->n_ahead, EngramWire::kAheadChunks * g.max_tok)
+                ? std::min<int64_t>(batch->n_ahead, engram_ahead_chunks() * g.max_tok)
                 : 0;
         if (w.multi) {
             if (layer == hist_layer) {

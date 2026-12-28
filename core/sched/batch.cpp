@@ -16,11 +16,22 @@
 namespace rad {
 
 /* Steps of the following prompt a prefill batch carries for the PLE read-ahead queue
- * (RadBatch::n_ahead), whose rows the arch's reader thread prefetches off the step path. Two: the
- * reader needs to run one chunk ahead of the gather, and libavx hands it at most a quarter of its
- * row cache (avx_ngram.cpp, kAheadRows), two chunks of 4096 tokens at 16 rows each. Keep in step
- * with rad_block_ple.h's kAheadChunks, which clamps to the buffer it declared. */
-static constexpr int64_t k_ahead_chunks = 2;
+ * (RadBatch::n_ahead), whose rows the arch's reader thread prefetches off the step path. The
+ * staging capacity is four chunks; the active depth is RADIANCE_ENGRAM_AHEAD_CHUNKS (default 4,
+ * clamped 2..4, =2 restores the legacy depth). Four chunks of 4096 tokens at 16 rows each fill
+ * half of libavx's row cache (avx_ngram.cpp, kAheadRows), so a row read ahead is still there when
+ * its chunk gathers it. Keep in step with the arch kAheadChunks constants (capacity 4), which
+ * clamp the offer to the buffer they declared. */
+static constexpr int64_t k_ahead_chunks = 4;
+static int64_t ahead_chunks() {
+    static const int64_t n = []() -> int64_t {
+        const char* v = std::getenv("RADIANCE_ENGRAM_AHEAD_CHUNKS");
+        if (!v || !*v) return 2;
+        const long long x = std::atoll(v);
+        return x < 2 ? 2 : x > 4 ? 4 : x;
+    }();
+    return n;
+}
 
 /* Alignment of each staging array carved from a set's slab. One slab per set means a couple of
  * allocations at init instead of two dozen, with every array sharing one mapping. */
@@ -1517,7 +1528,7 @@ const RadBatch* BatchBuilder::build(const StepPlan& plan, const IKVManager& kv, 
             const int64_t next = (int64_t)e.ctx_len + e.n_tokens;
             const int64_t have = (int64_t)e.req->prompt.size() + (int64_t)e.req->output.size();
             n_ahead = std::min<int64_t>(std::max<int64_t>(have - next, 0),
-                                        k_ahead_chunks * max_tok_);
+                                        ahead_chunks() * max_tok_);
             for (int64_t j = 0; j < n_ahead; ++j) s.h_tok[n_tok + j] = token_at(e, next + j);
         }
     }
@@ -1583,7 +1594,7 @@ const RadBatch* BatchBuilder::build(const StepPlan& plan, const IKVManager& kv, 
                 take(total);
                 take(total - std::max<int64_t>(Q, 16));
                 ckpt_next = best < 0 ? -1
-                                     : std::min<int64_t>(best - end, k_ahead_chunks * max_tok_);
+                                     : std::min<int64_t>(best - end, ahead_chunks() * max_tok_);
             }
         }
     }
