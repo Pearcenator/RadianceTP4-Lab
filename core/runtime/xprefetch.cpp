@@ -430,6 +430,20 @@ int Ctx::xp_step(int layer) {
 }
 
 int Ctx::xp_predict_run(const RadPrefetchNext& nx, rad_buf h, int64_t r0, int64_t rows, int64_t n_embd) {
+    /* Wave 18 item 2, deliberately unchanged: the L+1 down expert needs no separate
+     * prefetch. The producer (MoeQ::declare, rad_block_moe_q.h) already lists L+1's
+     * down weight and its scales as parts [2]/[3] of every expert's unit, and
+     * xp_unit_slot only serves a unit whose parts all sit in one pool slot, so each
+     * copy xp_plan emits already carries the down expert with gate_up -- splitting
+     * down out would break that invariant and the CAS/done-word restore in xp_step.
+     * L+1's routing is not known before L finishes either: it is predicted by
+     * applying L+1's router to L's router input, which is why every copy is a
+     * prediction guarded by the done word, never a wait. Prioritising heavier
+     * (u3) units over lighter ones would need the pool stride inside xp_plan
+     * (xprefetch.hip, outside this file's ownership) and would change only which
+     * two of the predicted top-k are copied -- safe, but not cleanly host-side.
+     * Hence: no kill-switch, no behaviour change; the existing prediction already
+     * covers the down expert losslessly. */
     XpState& x = *xp_;
     const int layer = nx.layer;
     if (rows <= 0 || rows > kXpMaxRows || nx.top_k <= 0 || nx.top_k > kXpMaxK || nx.n_expert <= 0 ||
