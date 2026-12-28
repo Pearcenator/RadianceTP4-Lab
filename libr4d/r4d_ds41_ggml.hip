@@ -3971,9 +3971,17 @@ int gg_moe(const RadArgs* a, RadStream s, bool gemv) {
     const long long tb = gg_r16(gg_tab_bytes(ty));
     const long long tokens = a_sorted ? (T + top_k - 1) / top_k : AR;
     const long long L = ne < T ? ne : T;       /* experts that can have rows */
-    /* Chain routed GGML experts only at low decode heights (<= 4 tokens): at higher concurrency
-     * their launched-ahead blocks hold compute units needed by wider kernels in front of them. */
-    const bool chain = r4d_geti_or(a, "chain", 0) != 0 && tokens <= 4 && r4d_chain_rows_ok(tokens);
+    /* Chain routed GGML experts up to 48 tokens (48 at top-6 is kMdMaxT sorted rows, the
+     * decode bands' fixed lists; r4d_chain_rows_ok caps it further, default 64, via
+     * RADIANCE_DS41_CHAIN_MAX_ROWS). No kernel bound depends on 16: gg_md / gg_mdd stage by
+     * K in LDS (XB capped by T), segments cap at kMdXM, the WMMA band lists by kGwListMax
+     * and falls back to the walking kernel, and the CH templates are the same instantiations
+     * for any T <= kMdMaxT -- the chain wait/done change no bits. Every kernel reachable
+     * with chain on here is a CH-templated form (gg_md / gg_mdd / gg_gemv, plus
+     * r4d_ggml_wmma_moe) with r4d_chain_wait() / r4d_chain_done(); gg_wm_kernel takes no
+     * chain flag and is guarded !chain, and the tiled fallthrough is unchained. */
+    const bool chain = r4d_geti_or(a, "chain", 0) != 0 && tokens <= 48 && T <= kMdMaxT &&
+                       r4d_chain_rows_ok(tokens);
     /* The decode kernel (gg_md_kernel) when the routing fits its lists and a row fits LDS (64 KiB). */
     /* The I-quants' dot path: bf16 rows, each with its unit sums for IQ1_S. */
     /* Every pass whose sorted rows fit the decode kernels' lists takes them, whichever row (gemv or
