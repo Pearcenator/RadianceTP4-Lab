@@ -1087,6 +1087,26 @@ TEST(nemo_tp4_distributed_requires_resident_replicas) {
     }
 }
 
+/* Flash 422B (5632 / 32 heads / idx_heads 8 / 262144 ctx) must not silently take the
+ * Nano-only distributed path: libr4d's nemo_local_candidates hardcodes heads=4 into the
+ * packed h4 kernel, so an 8-head decode key_select would fail its shape check. The
+ * default stays off and an explicit RAD_NEMO_DISTRIBUTED=1 is rejected at declare_wire
+ * rather than shipping a broken decode path. */
+TEST(nemo_tp4_distributed_holds_back_flash_422b) {
+    Geom g = sdsa_geom(false, 4, 0, 2048, 262144);
+    g.n_embd = Sdsa::kEmbdFlash;
+    g.n_head = g.n_head_all = Sdsa::kHeadsFlash;
+    g.kv_dtype = "fp8_e4m3";
+    CHECK(!Sdsa::distributed_default(g));
+    Tp4Options options(false, false, true);
+    Built x;
+    x.in.a.x = decl_b(&x.b, "in.x", RAD_BF16, { g.max_tok, Sdsa::kEmbdFlash });
+    x.w.in = x.in.a;
+    x.w.out = decl_b(&x.b, "out", RAD_BF16, { g.max_tok, Sdsa::kEmbdFlash });
+    REQUIRE(x.w.in.x && x.w.out);
+    CHECK_EQ(Sdsa::declare_wire(&x.b, x.nm, g, &x.w, Sdsa::kIdxHeadsFlash), RAD_E_UNSUPPORTED);
+}
+
 TEST(nemo_tp4_single_layer_scratch_cannot_overlap_previous_slices) {
     // MTP may own its own wire. A second layer sharing the same buffers
     // would extend every lifetime and hide an alias inside this loop.

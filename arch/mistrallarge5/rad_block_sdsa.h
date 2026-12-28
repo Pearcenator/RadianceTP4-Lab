@@ -73,6 +73,12 @@ struct Sdsa {
     static constexpr int64_t kHeadDim  = 256;              /* q, k and v (v_head_dim == head_dim) */
     static constexpr int64_t kQDim     = kHeads * kHeadDim; /* 4096 */
     static constexpr int64_t kIdxHeads = 4;
+    /* Flash 422B geometry (tests/mistrallarge5_test.cpp: n_embd 5632, n_head 32,
+     * dsa.n_heads 8). Recorded for the distributed-guard audit below; the guards
+     * deliberately still accept only Nano (see distributed_default). */
+    static constexpr int64_t kEmbdFlash     = 5632;
+    static constexpr int64_t kHeadsFlash    = 32;
+    static constexpr int64_t kIdxHeadsFlash = 8;
     static constexpr int64_t kIdxDim   = 128;
     static constexpr int64_t kIdxKW    = kIdxDim + kIdxHeads; /* merged [wk; weights_proj] rows */
     static constexpr int64_t kTopk     = 2048;
@@ -201,17 +207,36 @@ struct Sdsa {
     rad_buf gate_pruned = 0;
     rad_op op_sel_gate = 0;
 
+    /* Default-on TP4 distributed sharding: world 4, FP8 KV, resident (unstreamed) KV, on the
+     * Nano geometry the distributed validation below requires. RAD_NEMO_DISTRIBUTED=1 forces
+     * it on, =0 is the kill-switch; either overrides this default.
+     *
+     * Flash 422B (kEmbdFlash/kHeadsFlash/kIdxHeadsFlash) is NOT enabled: the prefill
+     * half is ready -- the generic dsa_token_score (libr4d/r4d_ernie_dsa.hip) takes
+     * heads=8 at rows>=64 (score8_reg) with row_part/cu_part rebasing, and
+     * nemo_tp4_key_merge is geometry-free (kTopk/kPage only) -- but the decode half is
+     * not: nemo_local_candidates (libr4d/r4d_nemo_tp4.h) hardcodes RAD_INT("heads", 4)
+     * into the packed h4 kernel (token_score_impl rejects h != 4 when packed), so
+     * Flash's [T*8, 128] iqq / [T, 8] gate fail its shape check on every
+     * key_select (rows <= kDecodeRows, cols >= 65536). Enabling Flash here would
+     * ship a broken decode path; unblock by generalizing nemo_local_candidates
+     * to the generic dsa_token_score, then accept (kEmbdFlash, kHeadsFlash,
+     * kIdxHeadsFlash) in distributed_default/declare_wire/declare. */
+    static bool distributed_default(const Geom& g) {
+        const int64_t heads_all = g.n_head_all > 0 ? g.n_head_all : kHeads;
+        return g.world == 4 && g.rank >= 0 && g.rank < 4 && g.wire_exact &&
+               g.kv_resident <= 0 && g.n_embd == kEmbd && heads_all == kHeads &&
+               g.max_ctx == 262144 && g.max_tok >= kPrefillRows && fp8_kv_default(g);
+    }
     static int64_t plane_rows(const Geom& g) {
         const int64_t c = ((g.max_ctx + kKvBlock - 1) / kKvBlock) * kKvBlock;
         const int64_t row_bytes = std::max<int64_t>(1, c * (int64_t)sizeof(float));
-        /* RAD_NEMO_DISTRIBUTED slices prefill in kPrefillRows (256) batches across 4 ranks,
-         * so it requires the full kScoreMaxBytes (256 MiB) plane when opted in. */
-        const char* dist = std::getenv("RAD_NEMO_DISTRIBUTED");
-        if (dist && !std::strcmp(dist, "1"))
-            return std::max<int64_t>(1, kScoreMaxBytes / row_bytes);
         /* step() always slices scoring to at most kScoreL3Bytes (64 MiB, aligned to
          * kScoreSliceAlign rows). Capping the arena plane to max(64 MiB, 64 rows) reclaims
          * 192 MiB/card at <=256K context while keeping the full 256 MiB plane at 1M context. */
+        const char* dist = std::getenv("RAD_NEMO_DISTRIBUTED");
+        if ((dist && !std::strcmp(dist, "1")) || ((!dist || !*dist) && distributed_default(g)))
+            return std::max<int64_t>(1, kScoreMaxBytes / row_bytes);
         const int64_t cap = std::max<int64_t>(kScoreL3Bytes, kScoreSliceAlign * row_bytes);
         const int64_t budget = std::min<int64_t>(kScoreMaxBytes, cap);
         return std::max<int64_t>(1, budget / row_bytes);
@@ -269,7 +294,11 @@ struct Sdsa {
         };
         w->striped = enabled("RAD_NEMO_INDEX_SHARD");
         w->shared = enabled("RAD_NEMO_SHARED_MIRROR");
-        w->distributed = enabled("RAD_NEMO_DISTRIBUTED");
+        {
+            const char* dist = std::getenv("RAD_NEMO_DISTRIBUTED");
+            w->distributed = dist ? !std::strcmp(dist, "1")
+                                  : distributed_default(g) && !w->striped && !w->shared;
+        }
         if (w->distributed && (w->striped || w->shared || g.kv_resident > 0 || sc_rows != kPrefillRows)) {
             std::fprintf(stderr, "mistrallarge5: RAD_NEMO_DISTRIBUTED needs resident KV, a replicated "
                                  "index, and at least 256 batched tokens\n");
@@ -279,8 +308,13 @@ struct Sdsa {
             (g.world != 4 || g.rank < 0 || g.rank >= 4 || idx_heads != kIdxHeads ||
              g.n_embd != kEmbd || heads_all != kHeads || g.max_ctx != 262144 ||
              !g.wire_exact)) {
-            std::fprintf(stderr, "mistrallarge5: TP4 index shard/distributed options require Nano, "
-                                 "exact TP4, and 262144-token context\n");
+            std::fprintf(stderr, "mistrallarge5: TP4 index shard/distributed options require Nano "
+                                 "(n_embd %lld, %lld heads, %lld idx heads), exact TP4, and "
+                                 "262144-token context -- Flash 422B (%lld/%lld/%lld) is held "
+                                 "back by libr4d nemo_local_candidates' heads=4 h4 kernel\n",
+                         (long long)kEmbd, (long long)kHeads, (long long)kIdxHeads,
+                         (long long)kEmbdFlash, (long long)kHeadsFlash,
+                         (long long)kIdxHeadsFlash);
             return RAD_E_UNSUPPORTED;
         }
         if (w->shared &&
@@ -359,6 +393,10 @@ struct Sdsa {
         w = wire;
         layer = l;
         cfg = config;
+        /* The wire's distributed flag comes from the trunk's KV dtype; a BF16 sibling
+         * (e.g. Nano's MTP under mtp_kv_bf16) must not enter distributed even when
+         * the trunk's FP8 wire did. */
+        if (!cfg.fp8_kv) w.distributed = false;
         idx_heads = cfg.idx_heads;
         const int64_t heads_all = g.n_head_all > 0 ? g.n_head_all : kHeads;
         const int64_t hdim = g.head_dim > 0 ? g.head_dim : kHeadDim;
@@ -455,7 +493,8 @@ struct Sdsa {
             cfg.stream_ok && g.kv_resident > 0 && rad_op_declared(b, "kv_store_streamed") != 0;
         if ((w.striped || w.distributed) && idx_heads != kIdxHeads) {
             std::fprintf(stderr, "mistrallarge5: TP4 index shard/distributed options require four "
-                                 "index heads on every layer, including MTP\n");
+                                 "index heads on every layer, including MTP (Flash's eight are "
+                                 "held back by libr4d nemo_local_candidates' heads=4 h4 kernel)\n");
             return RAD_E_UNSUPPORTED;
         }
         if (w.shared && (!stream_core || !cfg.fp8_kv)) {
@@ -664,7 +703,7 @@ struct Sdsa {
             // cu_seqlens for the local selector, even inside a multi-sequence chunk.
             constexpr int64_t R = kPrefillRows / 4;
             op_row_score = rw(b, RAD_OP(b, "dsa_token_score",
-                RAD_PARAMS(RAD_INT("M", R), RAD_INT("n", kIdxDim), RAD_INT("heads", kIdxHeads),
+                RAD_PARAMS(RAD_INT("M", R), RAD_INT("n", kIdxDim), RAD_INT("heads", idx_heads),
                            RAD_INT("window", 0), RAD_INT("block_size", kKvBlock), RAD_INT("seqs", g.max_seqs),
                            RAD_STR("dtype", "fp8_e4m3"), RAD_INT("row_part", g.rank)), RAD_NOWEIGHTS),
                 { w.iqq, w.iqs, w.gate }, { w.scores, w.row_cu });
