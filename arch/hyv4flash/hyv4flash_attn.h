@@ -156,6 +156,10 @@ struct Attn {
      * [0, DT)) with `stable 1`, whose bytes do not depend on the step's other rows or streams, and
      * prefill rows ([DT, T)) with `stable 0`, the fast form. */
     rad_op op_absorb = 0, op_paged = 0, op_paged_pf = 0, op_sel = 0, op_sel_pf = 0, op_expand = 0;
+    /* op_paged_pf twins with a baked `row0` (indexed by row0/128), for the prefill pipe's
+     * second half: the paged kernel's `used - qlen + i` is the last qlen rows' formula, so a
+     * sliced launch needs its absolute offset. Only rows >= 256 occur (R0 >= 256). */
+    std::vector<rad_op> op_paged_pf_r0;
     rad_op op_lat_copy = 0, op_kvb = 0, op_split = 0, op_qn_copy = 0, op_qr_copy = 0, op_dense = 0;
     rad_op op_gate = 0, op_post_norm = 0, op_ar = 0;
     rad_op op_expand_gate = 0;   /* the expansion with the gate folded in, where a library has it */
@@ -467,7 +471,7 @@ struct Attn {
         /* Decode-class rows: one a stream and its speculation rows. */
         const int64_t DTmax = std::max<int64_t>(1, std::min<int64_t>(T, g.max_logit_rows));
         auto sink_params = [&](int64_t rows, int stable, bool windowed, int64_t blocks,
-                               int64_t win) {
+                               int64_t win, int64_t row0 = -1) {
             std::vector<RadParam> ps = { RAD_RANGE("M", 1, rows), RAD_INT("heads", H),
                                          RAD_INT("latent_dim", L), RAD_INT("rope_dim", R) };
             if (windowed) {
@@ -483,6 +487,7 @@ struct Attn {
                 ps.push_back(RAD_STR("kv_dtype", "i8"));
                 ps.push_back(RAD_STR("kv_rot", "wht128"));
             }
+            if (row0 >= 0) ps.push_back(RAD_INT("row0", row0));
             ps.push_back(RAD_INT("stable", stable));
             ps.push_back(RAD_F64("rope_theta", rtheta));
             ps.push_back(RAD_F64("rope_scale", 1.0));
@@ -500,6 +505,15 @@ struct Attn {
         };
         op_paged = paged_op(DTmax, 1, { w.q_lat, w.q_rope });
         op_paged_pf = paged_op(T, 0, { w.q_lat, w.q_rope, w.cu_p });
+        if (g.world > 1 && prefill_pipe_on()) {
+            op_paged_pf_r0.assign((size_t)(T / 128) + 1, 0);
+            for (int64_t r0 = 256; r0 <= T / 2; r0 += 128) {
+                op_paged_pf_r0[(size_t)(r0 / 128)] =
+                    mk_list(b, "mla_attn_paged_sink", sink_params(T, 0, true, 0, window, r0),
+                            { sinks }, { w.q_lat, w.q_rope, w.cu_p }, { w.lat });
+                HY4_NEED(op_paged_pf_r0[(size_t)(r0 / 128)], "mla_attn_paged_sink (row0)");
+            }
+        }
         op_expand = proj("expand", w.lat, w.ao);
         HY4_NEED(op_absorb && op_expand, "mla_project_kv");
         /* mla_expand_gate fuses expansion and gate_mul for absorbed rows when resolved. */
@@ -556,6 +570,10 @@ struct Attn {
         RAD_ARCH_TRY(out.declare(b, nm, g, nm.f("blk.%d.attn_output", l), s.n_embd, a.v_width(),
                                  RAD_SHARD_COL, grp, { nm.ckpt("%s.o_proj.weight", ap) },
                                  act(w.ag), w.o));
+        /* Phase 2: lane 1's j_mid.add_reduce touches w.o while lane 0 runs the other half's
+         * o_proj, on disjoint row ranges. */
+        if (g.world > 1 && prefill_pipe_on())
+            RAD_ARCH_TRY(rad_buf_concurrent(b, w.o));
         if (op_expand_gate && out.i8 && out.i8_rot &&
             !out.fed && out.op_q && out.g8 == RAD_SCALE_GROUP && out.q8 && out.s8 &&
             calib_dir() == nullptr && rad_op_declared(b, "mla_expand_gate_had_quant_i8g")) {
@@ -860,6 +878,88 @@ struct Attn {
         t_out.step(c, brows(ya, T), T);
         /* After every attention launch of this layer (core/kvstream/stage.h). */
         if (kb && kb->stream) kv_stage_next(c, kv, layer);
+    }
+    bool pipe_r0_ready(int64_t r0) const {
+        return r0 == 0 || (r0 / 128 < (int64_t)op_paged_pf_r0.size() && op_paged_pf_r0[(size_t)(r0 / 128)]);
+    }
+
+    /* Paged prefill over query rows [r0, r0 + n) of a single-sequence step (DT == 0, P == 1):
+     * the whole `cu` (rebased [0, T]) stays, and the row0 twin restores absolute positions. */
+    void paged_slice(RadCtx* c, const RadBatch* batch, const StepPlan& p, int64_t r0,
+                     int64_t n, const QueryRows& rows) const {
+        const auto* kb = kv_batch(batch, kv);
+        const int64_t pitch = kb->block_table_pitch, H = a.heads, L = s.kv_lora, R = a.qk_rope;
+        const rad_op op = r0 == 0 ? op_paged_pf
+                                 : (r0 / 128 < (int64_t)op_paged_pf_r0.size()
+                                        ? op_paged_pf_r0[(size_t)(r0 / 128)]
+                                        : 0);
+        if (!op) return;
+        const RadOperand rpos = fold_qrope(p, batch) ? rope_pos_slice(s, batch, r0, n) : RAD_NONE;
+        RAD_ISSUE_N(c, op, n, brow_slice(w.q_lat, r0, n, H * L),
+                    brow_slice(w.q_rope, r0, n, H * R), kv_cache(kv, layer),
+                    praw2(kb->block_table, RAD_I32, p.P, pitch), praw(kb->seqused, RAD_I32, p.P),
+                    query_cu(rows, p), RAD_W(sinks), brow_slice(w.lat, r0, n, H * L), rpos);
+    }
+
+    /* Selecting prefill over query rows [r0, r0 + n): `sel`/`len` slice by the same offset
+     * (`sel0` is the table's base, `r0` the query offset), so the kernel's local row reads the
+     * right table row. */
+    void selected_slice(RadCtx* c, const RadBatch* batch, const StepPlan& p, rad_buf sel,
+                        rad_buf len, int64_t r0, int64_t n, int64_t sel0) const {
+        const int64_t H = a.heads, L = s.kv_lora, R = a.qk_rope, K = s.ix_group_topk;
+        const RadOperand rpos = fold_qrope(p, batch) ? rope_pos_slice(s, batch, r0, n) : RAD_NONE;
+        RAD_ISSUE_N(c, op_sel_pf, n, brow_slice(w.q_lat, r0, n, H * L),
+                    brow_slice(w.q_rope, r0, n, H * R), kv_cache(kv, layer),
+                    brow_slice(sel, sel0 + r0, n, K), brow_slice(len, r0, n, 1), RAD_W(sinks),
+                    brow_slice(w.lat, r0, n, H * L), rpos);
+    }
+
+    /* Phase 2 (attention side): one half [r0, r0 + n) of an absorbed single-sequence prefill,
+     * front() having run whole-T first (all KV rows stored). Stops behind o_proj, like core()
+     * with fused_tail; the caller runs j_mid.add_reduce / junction_only per half. Assumes
+     * DT == 0, P == 1, the absorbed path only (!nonabs || select) and no dense() pass: the
+     * dense kernel's cu_q/cu_k pair has no slice form (its qbase is n - m, not row0-based). */
+    void core_slice(RadCtx* c, const RadBatch* batch, const StepPlan& p, rad_buf sel, rad_buf len,
+                    rad_buf nsel, const RadBatch* queries, const QueryRows& rows, int64_t r0,
+                    int64_t n, int64_t sel0 = 0, int64_t nsel0 = 0) const {
+        if (n <= 0) return;
+        const int64_t T = p.T, H = a.heads, L = s.kv_lora, N = a.qk_nope;
+        const auto* kb = kv_batch(batch, kv);
+        auto act = [](rad_buf x) {
+            ActQ v{};
+            v.x = x;
+            return v;
+        };
+        const bool selecting = !sliding && p.select;
+        if (r0 == 0 && selecting && kb && kb->stream && !kv_stage_layer(c, kv, kb, layer)) {
+            const KVStreamLayer S = kv_stream_layer(c, kv, layer, kb);
+            if (!op_resolve || !nsel || !S.host || S.blocks <= 0 || S.slots <= 0) {
+                rad_step_fail(c, "hyv4flash: the sparse latent cache streams but the build "
+                                 "has no kv_resolve for its selection");
+                return;
+            }
+            kv_resolve_issue(c, op_resolve, S, brow_slice(sel, sel0, T, s.ix_group_topk),
+                             brow_slice(nsel, nsel0, T, 1), kv, layer, T);
+        }
+        RAD_ISSUE_N(c, op_absorb, n, brow_slice(w.q_nope, r0, n, H * N), RAD_W(kv_b),
+                    brow_slice(w.q_lat, r0, n, H * L));
+        if (selecting)
+            selected_slice(c, queries, p, sel, len, r0, n, sel0);
+        else
+            paged_slice(c, queries, p, r0, n, rows);
+        if (op_expand_gate)
+            RAD_ISSUE_N(c, op_expand_gate, n, brow_slice(w.lat, r0, n, H * L), RAD_W(kv_b),
+                        brow_slice(w.gate, r0, n, a.v_width()),
+                        brow_slice(w.ag, r0, n, a.v_width()));
+        else {
+            RAD_ISSUE_N(c, op_expand, n, brow_slice(w.lat, r0, n, H * L), RAD_W(kv_b),
+                        brow_slice(w.ao, r0, n, a.v_width()));
+            RAD_ISSUE_N(c, op_gate, n, brow_slice(w.ao, r0, n, a.v_width()),
+                        brow_slice(w.gate, r0, n, a.v_width()),
+                        brow_slice(w.ag, r0, n, a.v_width()));
+        }
+        out.step(c, act(w.ag), w.o, T, r0, n, -1, false);
+        if (r0 + n == T && kb && kb->stream) kv_stage_next(c, kv, layer);
     }
     void tail_taps(RadCtx* c, int64_t T) const {
         t_o_proj.step(c, brows(w.o, T), T);
