@@ -380,10 +380,11 @@ struct Engram {
          * the single launch at `hist_layer` commits the step (`advance` 1); on the legacy path
          * (`!w.multi`), only the last Engram layer commits the step so earlier layers read the
          * window the step opened with. */
-        if (engram_async_on())
+        const bool async_gather = w.multi && engram_async_on();
+        if (async_gather)
             raw_l = decl_b(b, nm.f("blk.%d.eg.rows_l", l), RAD_BF16, { T, W }, RAD_BUF_PERSIST,
                            RAD_DOMAIN_HOST);
-        if (engram_async_on() && !raw_l) return RAD_E_INVAL;
+        if (async_gather && !raw_l) return RAD_E_INVAL;
         if (w.multi) {
             if (l == hist_layer) {
                 std::vector<rad_weight> ws;
@@ -400,7 +401,7 @@ struct Engram {
                                         RAD_INT("video", s.video_token), RAD_INT("advance", 1) };
                 /* The one ids launch covers every layer, so its flush is the one that
                  * leaves all layers' ids behind it and the gathers in front. */
-                if (engram_async_on()) ps.push_back(RAD_STR("tape_flush", "1"));
+                if (async_gather) ps.push_back(RAD_STR("tape_flush", "1"));
                 op_ids_multi_dec = rw(b, rad_decl_op(b, "engram_ids_multi", ps.data(),
                                                      (int)ps.size(), ws.data(), (int)ws.size()),
                                       {}, { w.ids, w.mask });
@@ -418,10 +419,6 @@ struct Engram {
                                         RAD_INT("map_size", s.engram_map),
                                         RAD_INT("image", s.image_token),
                                         RAD_INT("video", s.video_token), RAD_INT("advance", adv) };
-                /* Legacy layers each issue their own engram_ids into the shared w.ids, so
-                 * only the last layer's (hist_advance) cut has every layer's ids behind
-                 * it; the play launches all async gathers at the last kTapeFlush. */
-                if (engram_async_on() && hist_advance) ps.push_back(RAD_STR("tape_flush", "1"));
                 const rad_weight ws[] = { map, mult, vsz, off };
                 rad_op& op = dec ? op_ids_dec : op_ids;
                 /* The prefill form also writes the following prompt's ids (`ahead`). */
@@ -436,7 +433,7 @@ struct Engram {
             const rad_weight ws[3] = { table, table_header, table_exc };
             std::vector<RadParam> ps = { RAD_RANGE("M", 1, T * H), RAD_INT("n_embd", HD),
                                     RAD_INT("n_vocab", rows), RAD_STR("dtype", "bf16") };
-            if (engram_async_on()) ps.push_back(RAD_STR("host_async", "1"));
+            if (async_gather) ps.push_back(RAD_STR("host_async", "1"));
             op_gather = rw(b, rad_decl_op(b, "embed_lookup_eblock", ps.data(), (int)ps.size(),
                                           ws, 3),
                            { w.ids, w.ahead }, { raw_l ? raw_l : w.raw });
@@ -445,7 +442,7 @@ struct Engram {
             const rad_weight ws[2] = { table, table_scale };
             std::vector<RadParam> ps = { RAD_RANGE("M", 1, T * H), RAD_INT("n_embd", HD),
                                     RAD_INT("n_vocab", rows), RAD_STR("dtype", "bf16") };
-            if (engram_async_on()) ps.push_back(RAD_STR("host_async", "1"));
+            if (async_gather) ps.push_back(RAD_STR("host_async", "1"));
             op_gather = rw(b, rad_decl_op(b, "embed_lookup_q", ps.data(), (int)ps.size(), ws,
                                           table_bf16 ? 1 : 2),
                            { w.ids, w.ahead }, { raw_l ? raw_l : w.raw });

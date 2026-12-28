@@ -1939,6 +1939,8 @@ __global__ __launch_bounds__(256) void ds41_index_score_wm_kernel(DsScoreArgs a)
     __shared__ long s_reach[8];
     __shared__ __align__(16) uint4 s_kb[2][2][8][16];   /* double-buffered: [parity][khf][ci][key] */
     __shared__ uint8_t s_valid[2][16];
+    __shared__ uint8_t s_kmask[2][16];
+    __shared__ uint8_t s_tile_any[2];
     __shared__ const uint16_t* s_kp[2][16];
     const int tid = (int)threadIdx.x;
     const int lane = tid & 31, hf = lane >> 4;
@@ -1989,24 +1991,37 @@ __global__ __launch_bounds__(256) void ds41_index_score_wm_kernel(DsScoreArgs a)
             }
         }
         const int key = tid & 15, ci = (tid >> 4) & 7, khf = (tid >> 7) & 1;
+        const long m0 = (long)blockIdx.y * 8;
         const long loop_end = jend < max_reach ? jend : max_reach;
-        /* Prologue: stage tile 0 into buffer 0 (block-table lookup once per key). */
-        if (loop_end > jb) {
+        auto stage_tile = [&](int buf, long tile_j0) {
             if (tid < 16) {
-                const long kj = jb + key;
-                const uint16_t* kp = nullptr;
+                const long kj = tile_j0 + key;
+                uint8_t km = 0u;
                 if (kj < jend && kj < max_reach) {
+#pragma unroll
+                    for (int w = 0; w < 8; ++w) {
+                        const long mw = m0 + w;
+                        if (mw < a.M && kj < s_reach[w] && ds_kept(a, mw, kj))
+                            km |= (uint8_t)(1u << w);
+                    }
+                }
+                const uint16_t* kp = nullptr;
+                if (km != 0u) {
                     const long col = (kj * a.ratio) / a.cbs;
                     if (col < a.nbt) {
                         const long blk = a.bt[(long)s0 * a.btr + col * a.btc];
                         if (blk >= 0 && blk < a.nblk) kp = ds_iptr<KF8>(a, blk, kj);
                     }
                 }
-                s_kp[0][key] = kp;
-                s_valid[0][key] = kp ? 1u : 0u;
+                s_kp[buf][key] = kp;
+                s_kmask[buf][key] = km;
+                s_valid[buf][key] = kp ? 1u : 0u;
+                const uint32_t any = __builtin_amdgcn_ballot_w32(kp != nullptr) & 0xffffu;
+                if (tid == 0) s_tile_any[buf] = any != 0u ? 1u : 0u;
             }
             __syncthreads();
-            const uint16_t* kp = s_kp[0][key];
+            if (!s_tile_any[buf]) return;
+            const uint16_t* kp = s_kp[buf][key];
             uint4 val;
             if constexpr (KF8) {
                 const unsigned char* b = (const unsigned char*)(kp ? kp : kDsZeroKey);
@@ -2018,71 +2033,54 @@ __global__ __launch_bounds__(256) void ds41_index_score_wm_kernel(DsScoreArgs a)
                 const uint16_t* pk = (kp ? kp : kDsZeroKey) + 64 * khf;
                 val = *(const uint4*)(pk + 8 * ci);
             }
-            s_kb[0][khf][ci][key] = val;
+            s_kb[buf][khf][ci][key] = val;
+        };
+        /* Prologue: stage tile 0 into buffer 0 (block-table lookup & keep check once per key). */
+        if (loop_end > jb) {
+            stage_tile(0, jb);
             __syncthreads();
         }
         for (long j0 = jb; j0 < loop_end; j0 += 16) {
             const int par = (int)(((j0 - jb) >> 4) & 1);
             /* Stage next tile into the other buffer while this one is computed. */
-            if (j0 + 16 < loop_end) {
-                if (tid < 16) {
-                    const long kj = j0 + 16 + key;
-                    const uint16_t* kp = nullptr;
-                    if (kj < jend && kj < max_reach) {
-                        const long col = (kj * a.ratio) / a.cbs;
-                        if (col < a.nbt) {
-                            const long blk = a.bt[(long)s0 * a.btr + col * a.btc];
-                            if (blk >= 0 && blk < a.nblk) kp = ds_iptr<KF8>(a, blk, kj);
-                        }
-                    }
-                    s_kp[par ^ 1][key] = kp;
-                    s_valid[par ^ 1][key] = kp ? 1u : 0u;
-                }
-                __syncthreads();
-                const uint16_t* kp = s_kp[par ^ 1][key];
-                uint4 val;
-                if constexpr (KF8) {
-                    const unsigned char* b = (const unsigned char*)(kp ? kp : kDsZeroKey);
-                    const uint2 w = ds_cache8(b, 64 * khf + 16 * (ci >> 1) + 8 * (ci & 1), a.slot * a.ratio == 80);
-                    const uint32_t s4 = *(const uint32_t*)(b + (a.slot * a.ratio == 80 ? 64 : kDsIdxScales)) >> (16 * khf);
-                    val = ds_f8x8(w.x, w.y, ds_ue8m0s(s4 >> (8 * (ci >> 2))));
-                } else {
-                    const uint16_t* pk = (kp ? kp : kDsZeroKey) + 64 * khf;
-                    val = *(const uint4*)(pk + 8 * ci);
-                }
-                s_kb[par ^ 1][khf][ci][key] = val;
-            }
+            if (j0 + 16 < loop_end) stage_tile(par ^ 1, j0 + 16);
             if (m_ok && j0 < reach) {
-                /* Stream kb in two 4-fragment slices. */
-                ds_v8f d[HT];
+                const long j = j0 + (lane & 15);
+                const bool k_ok = ((s_kmask[par][lane & 15] >> wave) & 1u) != 0 &&
+                                  s_valid[par][lane & 15] != 0;
+                if (!s_tile_any[par] || !__builtin_amdgcn_ballot_w32(k_ok)) {
+                    if (hf == 1 && j < jend) srow[j * a.scs] = -kDsInf;
+                } else {
+                    /* Stream kb in two 4-fragment slices. */
+                    ds_v8f d[HT];
 #pragma unroll
-                for (int t = 0; t < HT; ++t) d[t] = (ds_v8f)(0.0f);
+                    for (int t = 0; t < HT; ++t) d[t] = (ds_v8f)(0.0f);
 #pragma unroll
-                for (int sl = 0; sl < 2; ++sl) {
-                    uint4 kb[4];
+                    for (int sl = 0; sl < 2; ++sl) {
+                        uint4 kb[4];
 #pragma unroll
-                    for (int i = 0; i < 4; ++i) kb[i] = s_kb[par][hf][sl * 4 + i][lane & 15];
+                        for (int i = 0; i < 4; ++i) kb[i] = s_kb[par][hf][sl * 4 + i][lane & 15];
 #pragma unroll
-                    for (int t = 0; t < HT; ++t)
+                        for (int t = 0; t < HT; ++t)
 #pragma unroll
-                        for (int i = 0; i < 4; ++i) d[t] = ds_wmma(qf[t][sl * 4 + i], kb[i], d[t]);
-                }
-                float acc = 0.0f;
+                            for (int i = 0; i < 4; ++i) d[t] = ds_wmma(qf[t][sl * 4 + i], kb[i], d[t]);
+                    }
+                    float acc = 0.0f;
 #pragma unroll
-                for (int t = 0; t < HT; ++t) {
+                    for (int t = 0; t < HT; ++t) {
 #pragma unroll
-                    for (int half = 0; half < 2; ++half) {
-                        if (t + half > 0) acc = ds_xor16(acc);
+                        for (int half = 0; half < 2; ++half) {
+                            if (t + half > 0) acc = ds_xor16(acc);
 #pragma unroll
-                        for (int e = 0; e < 8; ++e) {
-                            const float dot = ds_round_bf16(d[t][e]);
-                            acc = acc + ds_round_bf16((dot < 0.0f ? 0.0f : dot) * wh[t][e]);
+                            for (int e = 0; e < 8; ++e) {
+                                const float dot = ds_round_bf16(d[t][e]);
+                                acc = acc + ds_round_bf16((dot < 0.0f ? 0.0f : dot) * wh[t][e]);
+                            }
                         }
                     }
+                    if (hf == 1 && j < jend)
+                        srow[j * a.scs] = k_ok ? ds_round_bf16(acc) : -kDsInf;
                 }
-                const long j = j0 + (lane & 15);
-                if (hf == 1 && j < jend)
-                    srow[j * a.scs] = (j < reach && s_valid[par][lane & 15]) ? ds_round_bf16(acc) : -kDsInf;
             }
             __syncthreads();
         }

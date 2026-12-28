@@ -1557,13 +1557,16 @@ int Ctx::play_pass(PassTape& t) {
         if (s.kind == kTapeHost && t.host[(size_t)s.a].async) async_armed = true;
         if (s.kind == kTapeFlush) last_flush = &s;
     }
-    auto launch_async = [&]() -> int {
+    auto launch_async = [&](size_t after_step) -> int {
         async_ev_on_[0] = true;
         async_ev_on_[1] = lane1_ != nullptr;
         /* Record the shared events once before spawning any worker thread so a second host_async
-         * op in the same pass never re-records an event that an earlier worker is syncing on. */
+         * op in the same pass never re-records an event that an earlier worker is syncing on.
+         * Only start host_async steps strictly AFTER the flush boundary so an earlier step that
+         * already ran synchronously is never re-launched. */
         RAD_TRY(async_record_events(stream_, lane1_, lane1_ != nullptr));
-        for (const TapeStep& s : t.steps) {
+        for (size_t k = after_step + 1; k < t.steps.size(); ++k) {
+            const TapeStep& s = t.steps[k];
             if (s.kind != kTapeHost) continue;
             const TapeHost& th = t.host[(size_t)s.a];
             if (!th.async || async_slot[(size_t)s.a] >= 0) continue;
@@ -1661,7 +1664,7 @@ int Ctx::play_pass(PassTape& t) {
             rc = flush_play();
             if (rc >= 0 && async_armed && !async_launched && &st == last_flush) {
                 async_launched = true;
-                rc = launch_async();
+                rc = launch_async(si);
             }
             break;
         }

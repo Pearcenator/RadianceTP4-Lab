@@ -4886,7 +4886,8 @@ static void step(RadCtx* x, const RadBatch* batch) {
         /* A step of one gather, at any height and phase: rank k scores and selects runs
          * [k rk, (k + 1) rk) of rR rows, the last ones short or empty (rank_split). */
         int64_t rk = 0, rR = 0;
-        if (L.i_join && r > 0 && !batch->n_bidi && !batch->n_mm_rows && !batch->lora_slot &&
+        if (L.i_join && r > 0 && !(cpart && l == c.cand && c.cand <= ccut) &&
+            !batch->n_bidi && !batch->n_mm_rows && !batch->lora_slot &&
             !batch->control_vector && !batch->vl_mask)
             rank_split(m, N, std::min<int64_t>(g.max_ctx / r + 1, ((int64_t)batch->max_ctx_len +
                        batch->max_q_len) / r + 1), &rk, &rR, row0);

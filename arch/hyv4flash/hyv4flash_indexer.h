@@ -560,10 +560,10 @@ struct Indexer {
                                !taps_on() && !rows.ids && S == 1 && M >= kIxRowShardMin &&
                                p.live > G - 1 && (!sel_out || (op_copy_sel && op_copy_nsel)) &&
                                (!s.mrope || !queries->rope_pos || (w.rpos_part && op_rpos_copy)) &&
-                               /* Ranks whose shard starts at or past M have rn <= 0; they take
-                                * the full-M path below instead of passing rn <= 0 to
-                                * query_nope/query_rope/head or the Rp-row gathers. */
-                               ix_rank_has_shard_rows((int64_t)s.rank, M);
+                               /* Rank-unanimous TP4 guard: every rank checks the last rank
+                                * (s.world - 1) so no rank enters a collective mismatch when
+                                * small chunks leave rank 3 with rn <= 0 (e.g. M=17, Rp=8). */
+                               ix_rank_has_shard_rows((int64_t)(s.world - 1), M);
         if (row_shard) {
             const int64_t Hi = s.ix_heads;
             const int64_t Rp = ix_shard_run_rows(M);
