@@ -208,7 +208,7 @@ template <int DPT, bool LF8>
 __device__ __forceinline__ uint32_t ds_kcols(const uint16_t* p, int dcol, bool f8, bool packed, bool wf8 = false) {
     if (wf8 && !f8) {
         const unsigned char* b = (const unsigned char*)p;
-        const float sc = ds_e4m3s(b[512 + dcol / 32]);
+        const float sc = ds_ue8m0s(b[512 + dcol / 32]);
         const uint32_t c = DPT == 2 ? (uint32_t)*(const uint16_t*)(b + dcol) : (uint32_t)b[dcol];
         return ds_f8w<false>(c, sc) & (DPT == 2 ? 0xffffffffu : 0xffffu);
     }
@@ -231,11 +231,12 @@ __device__ __forceinline__ uint32_t ds_gld32(const void* p, long off) {
 __device__ __forceinline__ uint32_t ds_gld8(const void* p, long off) {
     return *(__attribute__((address_space(1))) const unsigned char*)((const unsigned char*)p + off);
 }
-/* Native FP8 window entry (528B: 512 E4M3 codes + a scale byte per 32 at byte 512):
+/* Native FP8 window entry (528B: 512 E4M3 codes + a UE8M0 scale byte per 32 at byte 512,
+ * as kv_store_ue8m0_32_kernel / rad_kvf_pack_block write them):
  * 8 codes at byte 8*chunk as a bf16 uint4, and 64 codes at byte col as 8 uint4s. */
 __device__ __forceinline__ uint4 ds_win_8(const uint16_t* p, int chunk) {
     const uint4 w = ds_gld16(p, 8L * chunk);
-    const float sc = ds_e4m3s(ds_gld8(p, 512L + chunk / 4));
+    const float sc = ds_ue8m0s(ds_gld8(p, 512L + chunk / 4));
     return ds_f8x8(w.x, w.y, sc);
 }
 __device__ __forceinline__ void ds_win_ld64(uint4 (&kn)[8], const uint16_t* p, int col) {
@@ -1345,7 +1346,7 @@ __device__ __forceinline__ void ds_tile_ld(uint4& r, uint32_t& s, const uint16_t
 template <bool LF8>
 __device__ __forceinline__ uint4 ds_tile_cvt(uint4 r, uint32_t s, int lc, bool f8, bool wf8 = false) {
     if constexpr (!LF8) return r;
-    if (wf8 && !f8) return ds_f8x8(r.x, r.y, ds_e4m3s(s));
+    if (wf8 && !f8) return ds_f8x8(r.x, r.y, ds_ue8m0s(s));
     const uint4 x = ds_f8x8((lc & 1) ? r.z : r.x, (lc & 1) ? r.w : r.y, ds_e4m3s(s));
     return f8 ? x : r;
 }
