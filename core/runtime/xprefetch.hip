@@ -170,6 +170,8 @@ __global__ __launch_bounds__(256) void xp_plan(const float* __restrict__ lg, uin
                  * sigmoid_logit; the unbiased sigmoid(raw logit) is recovered below. */
                 if (sig == rad::kXpSigScore) v[i] = 1.f / (1.f + __expf(-v[i])) + (bias ? bias[e] : 0.f);
                 else if (sig == rad::kXpSigLogit) v[i] += bias ? bias[e] : 0.f;
+                else if (sig == rad::kXpSigSqrtSoftplus)
+                    v[i] = sqrtf(v[i] > 20.f ? v[i] : log1pf(__expf(v[i]))) + (bias ? bias[e] : 0.f);
             }
             m = fmaxf(m, v[i]);
         }
@@ -194,7 +196,8 @@ __global__ __launch_bounds__(256) void xp_plan(const float* __restrict__ lg, uin
             }
             if (lane == 0) {
                 s_e[j * rows + r] = re;
-                if (sig == rad::kXpSigScore)
+                if (sig == rad::kXpSigScore || sig == rad::kXpSigSqrtSoftplus)
+                    /* rv is score + bias; the score alone (sigmoid / sqrtsoftplus). */
                     s_pr[j * rows + r] = rv - (bias && re < (int)ne ? bias[re] : 0.f);
                 else if (sig == rad::kXpSigLogit)
                     /* rv is raw logit + bias; the score is sigmoid(raw logit), bias excluded. */
@@ -344,7 +347,7 @@ extern "C" int rad_xp_plan_launch(const float* logits, uint32_t rows, uint32_t n
                                   int32_t* nrec, rad::XpBox* box, uint32_t seq, rad::XpStats* stats,
                                   int sig, const float* bias, void* stream) {
     if (k == 0 || k > (uint32_t)rad::kXpMaxK || ne > (uint32_t)rad::kXpMaxNe || sig < rad::kXpSigSoftmax ||
-        sig > rad::kXpSigLogit) return -1;
+        sig > rad::kXpSigSqrtSoftplus) return -1;
     hipLaunchKernelGGL(xp_plan, dim3(1), dim3(256), 0, (hipStream_t)stream, logits, rows, ne, k, map, place,
                        cnt, pools, ring, ring_stride, rec, nrec, box, seq, stats, sig, bias);
     return hipGetLastError() == hipSuccess ? 0 : -1;

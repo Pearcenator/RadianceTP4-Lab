@@ -3648,3 +3648,122 @@ TEST(ds41_glp_vector_is_refused_beside_the_dspark_drafter) {
             CHECK(deepseek41::models[(size_t)rank]->dsp.on);
         }
 }
+
+/* KTQuant PR #611: the fast DSA sparse indexer at > 256K and 1M context.
+ * index_runs() caps the score plane at 256 MiB (min 256 rows), so max_ctx = 1048576 keeps
+ * 256-row runs, four to a 1024-token step; the shape probe keeps the same op graph at 48 rows.
+ * Each run's index_topk takes the register-held 3-stage radix path (<= 4.4 KiB LDS) rather than
+ * the cache-bound fallback, so the 1M width works without RAD_E_SHAPE or > 32 KiB LDS. */
+TEST(ds41_fast_dsa_indexer_past_256k_to_1m_context) {
+    Ds41Meta dm(1);
+    dm.meta.n_expert = 32;
+    for (size_t i = 0; i < dm.k.size(); ++i) {
+        if (dm.k[i] == "deepseek41.expert_count") dm.vp[i] = "32";
+        if (dm.k[i] == "deepseek41.attention.indexer.top_k") dm.vp[i] = "512";
+        if (dm.k[i] == "deepseek41.attention.indexer.candidate_top_k_blocks") dm.vp[i] = "16";
+        if (dm.k[i] == "deepseek41.attention.indexer.candidate_block_size") dm.vp[i] = "64";
+    }
+    const int rank = 0, world = 8;
+    RadBuildCtx c = ds41_ctx(RAD_F8E4M3, rank, world);
+    c.max_tok = 1024;
+    c.max_ctx = 1048576;
+    RadBuilder full;
+    full.kv_block = 1;
+    ds41_encs(full);
+    REQUIRE_EQ(deepseek41::declare(&full, &dm.meta, &c), RAD_OK);
+    const auto* m = deepseek41::models[(size_t)rank].get();
+    REQUIRE(m != nullptr);
+    CHECK_EQ(m->cmax, 1048577);
+    CHECK_EQ(m->irows, 256);
+    CHECK_EQ(m->iparts, 4);
+    const RecBuf* score = find_b(full, "index_score");
+    REQUIRE(score != nullptr);
+    CHECK_EQ(score->d.shape[0], 256);
+    CHECK_EQ(score->d.shape[1], 1048577);
+
+    /* Shape probe at 48 rows must name the same graph and shrink only the run height. */
+    RadBuildCtx probe = c;
+    probe.max_tok = 48;
+    probe.shape_probe = 1;
+    RadBuilder small;
+    small.kv_block = 1;
+    ds41_encs(small);
+    REQUIRE_EQ(deepseek41::declare(&small, &dm.meta, &probe), RAD_OK);
+    CHECK_EQ(ops_differing(full, small, 48), 0);
+    CHECK_EQ(deepseek41::models[(size_t)rank].get(), m);
+    const RecBuf* pscore = find_b(small, "index_score");
+    REQUIRE(pscore != nullptr);
+    CHECK_EQ(pscore->d.shape[0], 48);
+    CHECK_EQ(pscore->d.shape[1], 1048577);
+
+    /* The 1M keep/sel plane shapes and the register split reach (16 * 16 * 8192 > 1M). */
+    {
+        const int64_t W = 1048577, K = 512, blk = 64;
+        const int64_t exp_kw = ((W + blk - 1) / blk + 31) / 32;
+        REQUIRE(m->sel >= 1 && (size_t)m->sel <= full.bufs.size());
+        CHECK(full.bufs[(size_t)m->sel - 1].d.shape[1] >= K);
+        const rad_op h = m->layers[1].i_topk;
+        REQUIRE(h >= 1 && (size_t)h <= full.ops.size());
+        const RecOp* top = &full.ops[(size_t)h - 1];
+        CHECK_EQ(top->op, "index_topk");
+        CHECK_EQ(pint(top, "width"), W);
+        CHECK_EQ(pint(top, "topk"), K);
+        CHECK(W <= 16 * 16 * 8192);
+    }
+
+    /* Step parity and lint at half-million and million positions. */
+    for (int64_t T : { 64, 256 }) {
+        const int64_t ctx = (T == 64) ? 524288 : 1048320;
+        auto k = kit(full, {}, { (int)T }, (int32_t)ctx);
+        auto passes = run_passes(full, deepseek41::step, { k.get() }, rank, world);
+        REQUIRE(steps_ok(passes));
+    }
+    {
+        auto k = kit(full, { 1 }, {}, 0);
+        k->pos[0] = 1048570;
+        k->ctxl[0] = 1048570;
+        k->used[0] = 1048571;
+        auto passes = run_passes(full, deepseek41::step, { k.get() }, rank, world);
+        REQUIRE(steps_ok(passes));
+    }
+}
+
+/* W24-1: MoeQ::xp_next chains trunk layers L -> L+1 only, behind RADIANCE_DS41_XP_NEXT=1.
+ * Three trunk layers (0..2) plus one DSpark stage (absolute layer 3, in m.dsp.st): the
+ * chain must stop at the last trunk layer and never reach the DSpark stage, and with the
+ * env unset or 0 every xp_next stays null so the default graph is untouched. */
+TEST(ds41_xp_next_chains_trunk_layers_only_when_opted_in) {
+    const char* old = std::getenv("RADIANCE_DS41_XP_NEXT");
+    const std::string saved = old ? old : "";
+    const auto declare_with = [&](const char* val) -> const deepseek41::Model* {
+        if (val) setenv("RADIANCE_DS41_XP_NEXT", val, 1);
+        else unsetenv("RADIANCE_DS41_XP_NEXT");
+        Ds41Meta dm(2, false, true, 3);
+        RadBuilder b;
+        b.kv_block = 2;
+        ds41_encs(b);
+        const RadBuildCtx build = ds41_ctx(RAD_BF16, 0, 1);
+        CHECK_EQ(deepseek41::declare(&b, &dm.meta, &build), RAD_OK);
+        const deepseek41::Model* m = deepseek41::models[0].get();
+        CHECK(m != nullptr);
+        if (!m) return nullptr;
+        CHECK_EQ(m->layers.size(), (size_t)3);
+        CHECK_EQ(m->dsp.st.size(), (size_t)1);
+        return m;
+    };
+    for (const char* off : { (const char*)nullptr, (const char*)"0" }) {
+        const deepseek41::Model* m = declare_with(off);
+        if (!m) continue;
+        for (const auto& L : m->layers) CHECK(L.moe.xp_next == nullptr);
+        CHECK(m->dsp.st[0].moe.xp_next == nullptr);
+    }
+    const deepseek41::Model* m = declare_with("1");
+    if (m) {
+    CHECK(m->layers[0].moe.xp_next == &m->layers[1].moe);
+    CHECK(m->layers[1].moe.xp_next == &m->layers[2].moe);
+    CHECK(m->layers[2].moe.xp_next == nullptr);
+    CHECK(m->dsp.st[0].moe.xp_next == nullptr);
+    }
+    if (old) setenv("RADIANCE_DS41_XP_NEXT", saved.c_str(), 1);
+    else unsetenv("RADIANCE_DS41_XP_NEXT");
+}

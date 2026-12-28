@@ -42,10 +42,13 @@ constexpr int kXpMaxEmbd  = 8192;  /* widest router input xp_logits serves (5632
 /* RadPrefetchNext.sigmoid / xp_plan `sig` encoding: 0 softmax, 1 sigmoid with the correction
  * bias added to the sigmoid score (router_bias_space "score"), 2 sigmoid_logit with the bias
  * added to the raw logit for ranking and the unbiased sigmoid(logit) as the score
- * (router_bias_space "logit"). Producers set 2 only for a sigmoid_logit router. */
-constexpr int kXpSigSoftmax = 0;
-constexpr int kXpSigScore   = 1;
-constexpr int kXpSigLogit   = 2;
+ * (router_bias_space "logit"). Producers set 2 only for a sigmoid_logit router. 3 is
+ * sqrtsoftplus (DeepSeek-V4.1): sqrt(softplus(logit)) + correction for ranking, the
+ * uncorrected sqrt(softplus(logit)) as the score. */
+constexpr int kXpSigSoftmax      = 0;
+constexpr int kXpSigScore        = 1;
+constexpr int kXpSigLogit        = 2;
+constexpr int kXpSigSqrtSoftplus = 3;
 constexpr int kXpMaxPools = 16;
 constexpr int kXpParts    = 4;    /* the weights one expert's unit is made of */
 constexpr int kXpTabs     = 2;    /* the weight tables one weight may be read through */

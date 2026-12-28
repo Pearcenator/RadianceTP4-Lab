@@ -2934,7 +2934,13 @@ inline int MoeQ::declare(RadBuilder* b, Names& nm, const Geom& geom, int l,
     const bool xp_sig_logit = c.sigmoid_router && c.router_score &&
                               std::strcmp(c.router_score, "sigmoid_logit") == 0 && c.n_group <= 1 &&
                               glm_router.projection && !glm_router.correction_vl_w;
-    if ((!c.sigmoid_router || xp_sig || xp_sig_logit) && !c.ext_router && !act_bf16() &&
+    /* sqrtsoftplus (DeepSeek-V4.1) ranks sqrt(softplus(logit)) + correction, exactly as
+     * router_scored_topk selects: xp_plan's sig=3 mode (core/runtime/xprefetch). */
+    const bool xp_sqrtsoftplus = c.sigmoid_router && c.router_score &&
+                                 std::strcmp(c.router_score, "sqrtsoftplus") == 0 && c.n_group <= 1 &&
+                                 glm_router.projection && !glm_router.correction_vl_w;
+    if ((!c.sigmoid_router || xp_sig || xp_sig_logit || xp_sqrtsoftplus) && !c.ext_router &&
+        !act_bf16() &&
         c.n_expert_all > 0 && n_reg > 0) {
         const int64_t na = c.n_expert_all;
         xp_parts.assign((size_t)(na * 4), 0);
@@ -2952,9 +2958,9 @@ inline int MoeQ::declare(RadBuilder* b, Names& nm, const Geom& geom, int l,
         }
         xp.layer = layer;
         xp.router = w_router;
-        xp.sigmoid = xp_sig_logit ? 2 : (xp_sig ? 1 : 0);
-        xp.router_f32 = (xp_sig || xp_sig_logit) && !glm_router.w_bf16 ? 1 : 0;
-        xp.score_bias = (xp_sig || xp_sig_logit) ? glm_router.correction : 0;
+        xp.sigmoid = xp_sqrtsoftplus ? 3 : xp_sig_logit ? 2 : (xp_sig ? 1 : 0);
+        xp.router_f32 = (xp_sig || xp_sig_logit || xp_sqrtsoftplus) && !glm_router.w_bf16 ? 1 : 0;
+        xp.score_bias = (xp_sig || xp_sig_logit || xp_sqrtsoftplus) ? glm_router.correction : 0;
         xp.n_expert = na;
         xp.top_k = c.top_k;
         xp.n_parts = 4;
