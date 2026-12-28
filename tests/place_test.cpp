@@ -416,7 +416,7 @@ TEST(stride_proportional_shadow_fits_tight_budget) {
 
     for (int64_t vram_mib : {12, 9}) {
         Config c = make_config("expert_tiered", vram_mib);
-        c.host_pool_mib = 64;
+        c.host_pool_mib = 80;   /* experts total 72 MiB, so every non-resident fits in RAM */
         Plan p;
         CHECK_OK(run_plan(f.prog, c, &p));
         CHECK(p.dynamic);

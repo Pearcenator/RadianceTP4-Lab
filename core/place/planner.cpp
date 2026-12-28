@@ -1186,9 +1186,12 @@ int Planner::assign_expert_tiered(Plan* p) {
      * classes, so k.spare can exceed the pass-1 spare the second pass was sized against
      * (room0 - k.spare) and fixed + k.used + k.spare can overflow vram_budget when
      * k.file == 0, where the loop above does not run. Re-fit by stepping the resident
-     * cap down one at a time (as for the file buffers): per-class residents, and hence
-     * every shadow base/upper, are non-increasing as the cap falls, so k.spare is
-     * non-increasing and the loop terminates within k.residents iterations. */
+     * cap down one at a time (as for the file buffers). Termination rests on the cap
+     * strictly decreasing, down to 0, with RAD_E_NOMEM returned if still over budget:
+     * resident sets are nested prefixes in rank order and fill() resets tiers and
+     * n_shadow each call, so no state carries between fills and hot-flip oscillation
+     * is impossible. k.spare itself need NOT be monotonic: a class flipping to the
+     * hot bound as the cap falls can raise its shadow base. */
     if (p->vram_budget > 0 && fixed + k.used + k.spare + k.file > p->vram_budget) {
         int64_t cap = k.residents;
         while (fixed + k.used + k.spare + k.file > p->vram_budget && cap > 0)
