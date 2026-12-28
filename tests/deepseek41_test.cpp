@@ -3930,3 +3930,45 @@ TEST(ds41_cast_dspark_ced_and_cvec_taps) {
         CHECK_EQ(n128, (int)n_layers);
     }
 }
+
+/* W24-1: MoeQ::xp_next chains trunk layers L -> L+1 only, behind RADIANCE_DS41_XP_NEXT=1.
+ * Three trunk layers (0..2) plus one DSpark stage (absolute layer 3, in m.dsp.st): the
+ * chain must stop at the last trunk layer and never reach the DSpark stage, and with the
+ * env unset or 0 every xp_next stays null so the default graph is untouched. */
+TEST(ds41_xp_next_chains_trunk_layers_only_when_opted_in) {
+    const char* old = std::getenv("RADIANCE_DS41_XP_NEXT");
+    const std::string saved = old ? old : "";
+    const auto declare_with = [&](const char* val) -> const deepseek41::Model* {
+        if (val) setenv("RADIANCE_DS41_XP_NEXT", val, 1);
+        else unsetenv("RADIANCE_DS41_XP_NEXT");
+        Ds41Meta dm(2, false, true, 3);
+        RadBuilder b;
+        b.kv_block = 2;
+        ds41_encs(b);
+        RadBuildCtx build = ds41_ctx(RAD_BF16, 0, 1);
+        build.max_spec = 3;
+        CHECK_EQ(deepseek41::declare(&b, &dm.meta, &build), RAD_OK);
+        const deepseek41::Model* m = deepseek41::models[0].get();
+        CHECK(m != nullptr);
+        if (!m) return nullptr;
+        CHECK_EQ(m->layers.size(), (size_t)3);
+        CHECK_EQ(m->dsp.st.size(), (size_t)1);
+        if (m->dsp.st.size() != 1) return nullptr;
+        return m;
+    };
+    for (const char* off : { (const char*)nullptr, (const char*)"0" }) {
+        const deepseek41::Model* m = declare_with(off);
+        if (!m) continue;
+        for (const auto& L : m->layers) CHECK(L.moe.xp_next == nullptr);
+        CHECK(m->dsp.st[0].moe.xp_next == nullptr);
+    }
+    const deepseek41::Model* m = declare_with("1");
+    if (m) {
+        CHECK(m->layers[0].moe.xp_next == &m->layers[1].moe);
+        CHECK(m->layers[1].moe.xp_next == &m->layers[2].moe);
+        CHECK(m->layers[2].moe.xp_next == nullptr);
+        CHECK(m->dsp.st[0].moe.xp_next == nullptr);
+    }
+    if (old) setenv("RADIANCE_DS41_XP_NEXT", saved.c_str(), 1);
+    else unsetenv("RADIANCE_DS41_XP_NEXT");
+}

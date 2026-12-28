@@ -4001,6 +4001,17 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
         }
     }
     for (int l = 0; l < c.n_layer; ++l) DS_TRY(layer(b, m, m.layers[(size_t)l], l));
+    /* Next-layer expert prefetch (MoeQ::xp_next): each trunk layer predicts the next trunk
+     * layer's experts at its router input. Opt-in only: xp_next is a pointer set after
+     * declare, so the default graph (env unset or 0) is untouched and every hash stays
+     * bit-identical. Chained strictly inside m.layers [0, n_layer): the last trunk layer
+     * gets no successor, and the DSpark stages (m.dsp.st, absolute layers n_layer..) are
+     * never chained from or into. MoeQ::pass still gates on xp_next->xp.n_parts > 0, so a
+     * layer whose router has no xp description (e.g. bf16 experts) predicts nothing. */
+    if (const char* xp_env = std::getenv("RADIANCE_DS41_XP_NEXT"))
+        if (!std::strcmp(xp_env, "1"))
+            for (int l = 0; l + 1 < c.n_layer; ++l)
+                m.layers[(size_t)l].moe.xp_next = &m.layers[(size_t)(l + 1)].moe;
     {
         int routers = 0, held = 0;
         for (const Layer& L : m.layers)
