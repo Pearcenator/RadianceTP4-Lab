@@ -1141,8 +1141,8 @@ TEST(ds41_engram_shard_pf_slices_prefill_wider_than_96) {
                     else if (ends_with(wn, "engram_kv.weight"))
                         slices->full_gemm.push_back({ i.opd[0].rows, i.opd[0].offset, i.opd[2].offset });
                 } else if (o->op == "all_gather" && i.opd.size() >= 2 &&
-                           i.opd[1].handle >= 1 && i.opd[1].handle <= (int64_t)s.b.buffers.size() &&
-                           s.b.buffers[i.opd[1].handle - 1].name.find("engram") != std::string::npos) {
+                           i.opd[1].handle >= 1 && i.opd[1].handle <= (int64_t)s.b.bufs.size() &&
+                           s.b.bufs[i.opd[1].handle - 1].name.find("engram") != std::string::npos) {
                     slices->gath.push_back({ i.opd[0].rows, i.opd[0].offset, i.opd[1].offset });
                 }
             }
