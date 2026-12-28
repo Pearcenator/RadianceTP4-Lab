@@ -389,6 +389,7 @@ struct Ffn {
         c.n_expert_all = s.n_expert;
         c.expert_base = s.expert_base;
         c.n_ff_exp = s.n_ff_exp_r;
+        c.routed_prefetch = 1;   /* prefetch_routed: down-expert warm beside gate_up */
     }
 
     /* The codes a layer's routed arm reads (MoeQ::probe's format): int8 and IQR experts read

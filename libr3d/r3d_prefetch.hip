@@ -34,6 +34,21 @@ __global__ __launch_bounds__(256) void prefetch_kernel(const int4* __restrict__ 
     asm volatile("" ::"v"(acc));
 }
 
+__global__ __launch_bounds__(256) void prefetch_routed_kernel(const void* const* __restrict__ wtab,
+                                                                const int* __restrict__ eoff,
+                                                                int ne, size_t n16) {
+    const int e = (int)blockIdx.x;
+    if (e >= ne || eoff[e + 1] <= eoff[e]) return;
+    const int4* p = (const int4*)wtab[e];
+    if (!p || (((uintptr_t)p) & 15u)) return;
+    unsigned acc = 0;
+    for (size_t i = threadIdx.x; i < n16; i += blockDim.x) {
+        const int4 v = p[i];
+        acc ^= (unsigned)(v.x ^ v.y ^ v.z ^ v.w);
+    }
+    asm volatile("" ::"v"(acc));
+}
+
 }  // namespace
 
 /* The prefetch reads a weight's stored bytes without interpreting them, so it takes whatever
@@ -41,6 +56,29 @@ __global__ __launch_bounds__(256) void prefetch_kernel(const int4* __restrict__ 
 extern "C" int r3d_rad_layout_any(const RadParam*, int, int, const RadEncoding*, const int*,
                                   const RadTensor*, int, RadLayout*) {
     return RAD_LAYOUT_ANY;
+}
+
+extern "C" int r3d_rad_prefetch_routed(const RadArgs* a, RadStream stream) {
+    const RadTensor* tab = r3d_opt(a, 0);
+    const RadTensor* eo  = r3d_opt(a, 1);
+    if (!tab || !tab->data || !eo || !eo->data) return R3D_NO(RAD_E_INVAL);
+    const long long ne = tab->rank >= 1 ? r3d_dim(tab, 0) : 0;
+    if (ne <= 0) return RAD_OK;
+    long long bytes = r3d_geti_or(a, "bytes", 0);
+    if (bytes <= 0) return RAD_OK;
+    if (tab->rank >= 2) {
+        long long n = 1;
+        for (uint32_t i = 1; i < tab->rank; ++i) n *= r3d_dim(tab, i);
+        const int bits = rad_dtype_bits(tab->dtype);
+        const long long have = n * (bits > 0 ? bits : 1) / 8;
+        if (have > 0 && bytes > have) bytes = have;
+    } else if (bytes > 16 * 1024) {
+        bytes = 16 * 1024;
+    }
+    if ((uintptr_t)tab->data % 16 || (uintptr_t)eo->data % 4) return R3D_NO(RAD_E_ALIGN);
+    R3D_KLAUNCH(prefetch_routed_kernel, dim3((unsigned)ne), dim3(256), (hipStream_t)stream,
+                (const void* const*)tab->data, (const int*)eo->data, (int)ne, (size_t)(bytes / 16));
+    return hipGetLastError() == hipSuccess ? RAD_OK : R3D_NO(RAD_E_DEVICE);
 }
 
 extern "C" int r3d_rad_prefetch(const RadArgs* a, RadStream stream) {

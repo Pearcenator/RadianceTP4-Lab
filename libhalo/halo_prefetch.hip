@@ -50,11 +50,67 @@ __global__ __launch_bounds__(256) void halo_r4dchain_prefetch(const int4* __rest
     asm volatile("" ::"v"(acc));
 }
 
+__global__ __launch_bounds__(256) void prefetch_routed_kernel(const void* const* __restrict__ wtab,
+                                                                const int* __restrict__ eoff,
+                                                                int ne, size_t n16) {
+    const int e = (int)blockIdx.x;
+    if (e >= ne || eoff[e + 1] <= eoff[e]) return;
+    const int4* p = (const int4*)wtab[e];
+    if (!p || (((uintptr_t)p) & 15u)) return;
+    unsigned acc = 0;
+    for (size_t i = threadIdx.x; i < n16; i += blockDim.x) {
+        const int4 v = p[i];
+        acc ^= (unsigned)(v.x ^ v.y ^ v.z ^ v.w);
+    }
+    asm volatile("" ::"v"(acc));
+}
+
+__global__ __launch_bounds__(256) void halo_r4dchain_prefetch_routed(const void* const* __restrict__ wtab,
+                                                                      const int* __restrict__ eoff,
+                                                                      int ne, size_t n16) {
+    halo_chain_wait();
+    halo_chain_done();
+    const int e = (int)blockIdx.x;
+    if (e >= ne || eoff[e + 1] <= eoff[e]) return;
+    const int4* p = (const int4*)wtab[e];
+    if (!p || (((uintptr_t)p) & 15u)) return;
+    unsigned acc = 0;
+    for (size_t i = threadIdx.x; i < n16; i += blockDim.x) {
+        const int4 v = p[i];
+        acc ^= (unsigned)(v.x ^ v.y ^ v.z ^ v.w);
+    }
+    asm volatile("" ::"v"(acc));
+}
+
 }  // namespace
 
 extern "C" int halo_rad_layout_any(const RadParam*, int, int, const RadEncoding*, const int*,
                                   const RadTensor*, int, RadLayout*) {
     return RAD_LAYOUT_ANY;
+}
+
+extern "C" int halo_rad_prefetch_routed(const RadArgs* a, RadStream stream) {
+    const RadTensor* tab = halo_opt(a, 0);
+    const RadTensor* eo  = halo_opt(a, 1);
+    if (!tab || !tab->data || !eo || !eo->data) return HALO_NO(RAD_E_INVAL);
+    const long long ne = tab->rank >= 1 ? halo_dim(tab, 0) : 0;
+    if (ne <= 0) return RAD_OK;
+    long long bytes = halo_geti_or(a, "bytes", 0);
+    if (bytes <= 0) return RAD_OK;
+    if (tab->rank >= 2) {
+        long long n = 1;
+        for (uint32_t i = 1; i < tab->rank; ++i) n *= halo_dim(tab, i);
+        const int bits = rad_dtype_bits(tab->dtype);
+        const long long have = n * (bits > 0 ? bits : 1) / 8;
+        if (have > 0 && bytes > have) bytes = have;
+    } else if (bytes > 16 * 1024) {
+        bytes = 16 * 1024;
+    }
+    if ((uintptr_t)tab->data % 16 || (uintptr_t)eo->data % 4) return HALO_NO(RAD_E_ALIGN);
+    const bool ch = halo_geti_or(a, "chain", 0) != 0;
+    return HALO_EMIT(stream, (ch ? halo_r4dchain_prefetch_routed : prefetch_routed_kernel),
+                     dim3((unsigned)ne), dim3(256), 0,
+                     (const void* const*)tab->data, (const int*)eo->data, (int)ne, (size_t)(bytes / 16));
 }
 
 extern "C" int halo_rad_prefetch(const RadArgs* a, RadStream stream) {

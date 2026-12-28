@@ -50,11 +50,97 @@ __global__ __launch_bounds__(256) void r4dchain_prefetch(const int4* __restrict_
     asm volatile("" ::"v"(acc));
 }
 
+/* Routed-aware form (one block per expert): read the leading `n16` int4s of every expert the
+ * scatter routed at least one sorted row to, skipping the rest at no cost. `wtab` is the device
+ * pointer array a RAD_WTAB operand carries and `eoff` the scatter's per-expert row offsets, so
+ * `eoff[e+1] > eoff[e]` is exactly "expert e was routed this pass" -- deduplicated for free when
+ * top_k hits one expert many times. Issued after gate_up and before the down GEMM, it warms only
+ * the down weights that will actually be streamed. Writes nothing, like the single-weight form.
+ * The chained form waits with the full r4d_chain_wait() (not _vec): eoff and the wtab entry are
+ * uniform scalar loads, which the vector-only wait leaves in the scalar data cache. */
+__global__ __launch_bounds__(256) void r4dchain_prefetch_routed(const void* const* __restrict__ wtab,
+                                                                const int* __restrict__ eoff,
+                                                                int ne, size_t n16) {
+    r4d_chain_wait();
+    r4d_chain_done();
+    const int e = (int)blockIdx.x;
+    if (e >= ne || eoff[e + 1] <= eoff[e]) return;
+    const int4* p = (const int4*)wtab[e];
+    if (!p || (((uintptr_t)p) & 15u)) return;
+    unsigned acc = 0;
+    for (size_t i = threadIdx.x; i < n16; i += blockDim.x) {
+        const int4 v = p[i];
+        acc ^= (unsigned)(v.x ^ v.y ^ v.z ^ v.w);
+    }
+    asm volatile("" ::"v"(acc));
+}
+
+/* The plain (unchained) routed form: stream order already sequences it after the scatter. */
+__global__ __launch_bounds__(256) void prefetch_routed(const void* const* __restrict__ wtab,
+                                                       const int* __restrict__ eoff,
+                                                       int ne, size_t n16) {
+    const int e = (int)blockIdx.x;
+    if (e >= ne || eoff[e + 1] <= eoff[e]) return;
+    const int4* p = (const int4*)wtab[e];
+    if (!p || (((uintptr_t)p) & 15u)) return;
+    unsigned acc = 0;
+    for (size_t i = threadIdx.x; i < n16; i += blockDim.x) {
+        const int4 v = p[i];
+        acc ^= (unsigned)(v.x ^ v.y ^ v.z ^ v.w);
+    }
+    asm volatile("" ::"v"(acc));
+}
+
 }  // namespace
 
 extern "C" int r4d_rad_layout_any(const RadParam*, int, int, const RadEncoding*, const int*,
                                   const RadTensor*, int, RadLayout*) {
     return RAD_LAYOUT_ANY;
+}
+
+extern "C" int r4d_rad_prefetch_routed(const RadArgs* a, RadStream stream) {
+    {
+        /* Routed form: operand 0 is a RAD_WTAB device pointer array (shape[0] = expert count,
+         * shape[1..] one expert's extent), operand 1 is the scatter's eoff. The leading-byte
+         * budget is the declared `bytes`; never read past one expert's stored bytes. */
+        static const bool s_on = []() {
+            const char* e = std::getenv("RADIANCE_ROUTED_PREFETCH");
+            return !e || std::strcmp(e, "0") != 0;
+        }();
+        if (!s_on) return RAD_OK;
+        const RadTensor* tab = r4d_opt(a, 0);
+        const RadTensor* eo  = r4d_opt(a, 1);
+        if (!tab || !tab->data || !eo || !eo->data) return R4D_NO(RAD_E_INVAL);
+        const long long ne = tab->rank >= 1 ? r4d_dim(tab, 0) : 0;
+        if (ne <= 0) return RAD_OK;
+        long long bytes = r4d_geti_or(a, "bytes", 0);
+        if (bytes <= 0) return RAD_OK;
+        /* One expert's stored bytes, from the table's per-entry shape (shape[1..], the
+         * declared logical extent; RadTensor carries no nbytes and WeightInfo::stored_bytes
+         * never reaches the kernel entry). rad_dtype_bits() is 0 for plugin-private stored
+         * dtypes (IQR-V4 words 0x40000000|w, GGML/MXFP4 layouts -- all >= RAD_DT_PLUGIN_BASE),
+         * so use a provable lower bound instead of a fixed 16 KiB cap: every packed format
+         * stores at least 1 bit per logical element (the DS41 forms store >= 2 bits/elem of
+         * codes plus scale planes), hence n/8 bytes is always inside the buffer. For core
+         * dtypes the code plane alone (n*bits/8) is likewise a lower bound on the stored
+         * bytes, since scale/aux planes live in separate weights or follow the codes. */
+        if (tab->rank >= 2) {
+            long long n = 1;
+            for (uint32_t i = 1; i < tab->rank; ++i) n *= r4d_dim(tab, i);
+            const int bits = rad_dtype_bits(tab->dtype);
+            const long long have = n * (bits > 0 ? bits : 1) / 8;
+            if (have > 0 && bytes > have) bytes = have;
+        } else if (bytes > 16 * 1024) {
+            bytes = 16 * 1024;
+        }
+        if ((uintptr_t)tab->data % 16 || (uintptr_t)eo->data % 4) return R4D_NO(RAD_E_ALIGN);
+        const bool ch = r4d_geti_or(a, "chain", 0) != 0;
+        /* One block per expert; unrouted experts return immediately. */
+        return R4D_EMIT(stream, (ch ? r4dchain_prefetch_routed : prefetch_routed),
+                        dim3((unsigned)ne), dim3(256), 0,
+                        (const void* const*)tab->data, (const int*)eo->data, (int)ne,
+                        (size_t)(bytes / 16));
+    }
 }
 
 extern "C" int r4d_rad_prefetch(const RadArgs* a, RadStream stream) {

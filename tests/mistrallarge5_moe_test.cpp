@@ -192,7 +192,7 @@ TEST(mistrallarge5_moe_declares_latent_router_experts_norm_up_shared_and_combine
         "gemm_nt", "quant_act_fp8",                               /* down_proj, MXFP8 codes */
         "gemm_nt_f32", "router_sigmoid_topk",                     /* the router over shortcut */
         "moe_scatter_inv", "moe_gemm_q", "relu2_clamped_quant_fp8", "moe_gemm_q_relu2_fp8",
-        "moe_gemm_q", "moe_gather_inv",
+        "moe_gemm_q", "prefetch_routed", "prefetch_routed", "prefetch_routed", "moe_gather_inv",
         "router_sigmoid_topk_scatter",
         "rmsnorm", "gemm_nt",                                     /* latent norm, up_proj */
         "gemm_nt", "relu2_clamped", "gemm_nt",                    /* the shared expert */

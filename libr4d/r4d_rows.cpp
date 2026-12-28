@@ -6404,6 +6404,12 @@ ROW_DEV("prefetch", "prefetch", "misc",
     "any",
     R4D_PRIO_ONLY, cPrefetch, ROW(tPrefetch), nullptr, nullptr, nullptr, r4d_rad_prefetch, nullptr, r4d_rad_layout_any, nullptr, nullptr, nullptr),
 
+ROW_DEV("prefetch_routed", "prefetch_routed", "misc",
+    "read the leading bytes of every routed expert in the wtab table, one block per expert, skipping experts the scatter routed no row to; writes nothing",
+    "any expert table, any stored form; `bytes` clamped to one expert's stored bytes",
+    "any",
+    R4D_PRIO_ONLY, cPrefetch, ROW(tPrefetch), nullptr, nullptr, nullptr, r4d_rad_prefetch_routed, nullptr, r4d_rad_layout_any, nullptr, nullptr, nullptr),
+
 ROW_DEV("ar_rmsnorm_quant_i8", "ar_rmsnorm_quant_i8", "quant",
     "the two-rank exact all-reduce and the junction after it -- post-norm of the reduced sum, residual add, scalar, RMS norm and quant_act_i8's quantiser -- in one kernel",
     "exactly 2 ranks; n a multiple of 16, x unpitched (it is the message); one block a row; exact wire",
@@ -7508,7 +7514,7 @@ extern "C" int rad_kernel_chain(int i) {
         "sample_temp_f32", "sample_topk_f32", "sample_merge_topk_f32", "sample_pick_f32",
         "ar_gather_4rank", "gemm_w8a8_nt_m64", "rowtopk_bf16", "rowtopk_merge",
         /* the weight read beside a collective (its blocks add before reading, r4d_prefetch.hip) */
-        "prefetch",
+        "prefetch", "prefetch_routed",
         /* Flash-Next's decode pass: the connection's fused read, the fused router and the
          * routed trellis GEMM at decode heights (their other forms stay plain), the computed
          * trellis's GEMV and 16-token tile, plain and gated, and the 128-group gated and gate

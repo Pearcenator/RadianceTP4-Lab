@@ -337,6 +337,7 @@ int r3d_rad_moe_gemm_q_mod4(const RadArgs* a, RadStream s);
 /* --- qk_norm_rope_gate{,_kv_store_{bf16,i8}} live in libgeneric/gen_qk_norm_rope_gate.hip. */
 /* --- r3d_prefetch.hip: read a weight's leading bytes into the on-die cache (writes nothing). */
 int r3d_rad_prefetch(const RadArgs* a, RadStream s);
+int r3d_rad_prefetch_routed(const RadArgs* a, RadStream s);
 int r3d_rad_layout_any(const RadParam*, int, int, const RadEncoding*, const int*,
                        const RadTensor*, int, RadLayout*);
 
