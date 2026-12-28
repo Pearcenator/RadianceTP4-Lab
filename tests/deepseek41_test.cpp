@@ -3667,7 +3667,7 @@ TEST(ds41_fast_dsa_indexer_past_256k_to_1m_context) {
 TEST(ds41_preattn_prefetch_opt_in_only) {
     const char* old = std::getenv("RADIANCE_MOE_PREATTN_PREFETCH");
     const std::string saved = old ? old : "";
-    MoeQ q;
+    rad::arch::MoeQ q;
     q.xp.n_parts = 4;
     auto run = [&](const char* val, int64_t rows) {
         if (val) setenv("RADIANCE_MOE_PREATTN_PREFETCH", val, 1);
