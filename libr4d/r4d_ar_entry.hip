@@ -723,24 +723,31 @@ extern "C" int r4d_rad_ar_wres_write_read_had_quant_i8g(const RadArgs* a, RadStr
     R4dArCfg cfgv;
     r4d_cfg_ar(a, &cfgv);
     const int coded = ((n % 256) == 0) ? (int)ar_coded(a, in, words16) : 0;
-    const int chain = (r4d_geti_or(a, "chain", 0) != 0 && M <= 64) ? 1 : 0;
+    /* Keep chained launches inside the 384-wave AQL chain_room on 64 CUs:
+     *   - n > 6144 && M > 48 would exceed max_rpb == 4 at nb = 12 (or exceed 384 waves at nb > 12)
+     *   - coded_direct uses up to 32 waves/block x 32 blocks, so never chain coded wide launches. */
+    const int chain = (r4d_geti_or(a, "chain", 0) != 0 && M <= 64 &&
+                       !(M > 48 && n > 6144) && !(coded && n > 2048)) ? 1 : 0;
     const int overlap = r4d_geti_or(a, "overlap", 0) != 0 ? 1 : 0;
     int nblocks = 1;
     if (cfgv.nblocks > 0) {
         nblocks = cfgv.nblocks < (int)M ? cfgv.nblocks : (int)M;
     } else if (coded) {
-        /* For n <= 4096 the direct-in-register coded path runs 1 block/WGP across all 32 WGPs
+        /* For n <= 8192 the direct-in-register coded path runs 1 block/WGP across all 32 WGPs
          * (nb = 32, unlocking S = 16 stages within nbw = 512 with zero WGP imbalance). Wider rows
          * keep the 48-block LDS-batched cap. */
-        const int coded_cap = (n <= 4096) ? 32 : R4D_AR_CODED_NB_CAP;
+        const int coded_cap = (n <= 8192) ? 32 : R4D_AR_CODED_NB_CAP;
         const int nbc = nb_for(words16, coded_cap);
         nblocks = nbc < (int)M ? nbc : (int)M;
     } else if (!in->host && M <= 64) {
-        /* Cap chained wide-row decode grids at 16 blocks for M <= 32 so nb * (n / 256) stays
-         * inside the AQL unbarred occupancy budget (<= 192 waves vs 384-wave chain_room on 64 CUs)
-         * while keeping <= 2 rows/block with S preloaded in registers. For M > 32, spread across
-         * 32 blocks so wpt_d stays <= 2 with S preloaded across all 32 WGPs. */
-        const int nb_dec_cap = (chain && M <= 32 && n > 2048 && n <= 4096 && (n % 256) == 0) ? 16 : 32;
+        /* Cap chained wide-row decode grids across all M <= 64 so nb * (n / 256) never exceeds
+         * the 384-wave AQL chain_room on 64 CUs while keeping max_rpb <= 4:
+         *   - 2048 < n <= 6144 (nw_row <= 24): nb <= 16 -> <= 384 waves, max_rpb <= 4 for M <= 64
+         *   - 6144 < n <= 8192 (nw_row <= 32): nb <= 12 -> <= 384 waves, max_rpb <= 4 for M <= 48. */
+        const int nb_dec_cap =
+            (chain && n > 6144 && n <= 8192 && (n % 256) == 0) ? 12
+          : (chain && n > 2048 && n <= 6144 && (n % 256) == 0) ? 16
+                                                               : 32;
         nblocks = (M <= nb_dec_cap) ? (int)M : nb_dec_cap;
     } else {
         const int nbp = nb_for(words16, in->nb_cap);
@@ -941,6 +948,9 @@ extern "C" int r4d_rad_ar_wres_write_read_had_quant_i8g_4rank(const RadArgs* a, 
     long rows_w = wcap / n;
     if (rows_w >= 2 && ((rows_w * n) % 1024) != 0) rows_w &= ~1L;
     if (rows_w < 1) return RAD_E_SHAPE;
+    /* Default 8 WGs for the exact coded two-shot all-reduce beside prompt experts so overlapped
+     * collectives do not saturate all 32 WGPs / PCIe fabric against lane-0 host-RAM expert reads
+     * on expert_tiered models; RADIANCE_AR4_NB_CAP_OV overrides in 1..32 (e.g. 32 on all-VRAM). */
     static const int kNbCapOv = [] {
         const char* e = std::getenv("RADIANCE_AR4_NB_CAP_OV");
         if (!e || !*e) return 8;

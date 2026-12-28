@@ -39,6 +39,7 @@
 #include "r4d_q8.h"
 
 #include <cstdint>
+#include <cstdlib>
 #include <cstring>
 
 namespace {
@@ -238,6 +239,7 @@ __device__ __forceinline__ void arwi_archk_wait(
         if (s_ck_ok) return;
         r4d_lds_barrier();
         __builtin_amdgcn_fence(__ATOMIC_ACQUIRE, "");
+        r4d_chain_flush_scalar();
         __builtin_amdgcn_s_sleep(2);
     }
 }
@@ -313,6 +315,7 @@ __device__ __forceinline__ void arwi_word_handshake_prefetch(
         if (s_wok) return;
         r4d_lds_barrier();
         __builtin_amdgcn_fence(__ATOMIC_ACQUIRE, "");
+        r4d_chain_flush_scalar();
         __builtin_amdgcn_s_sleep(2);
     }
 }
@@ -894,15 +897,17 @@ __device__ __forceinline__ void arwi_emit_port(
     }
 }
 
-template <int PORTS, int SUB, uint32_t THR, bool REG_CACHE, bool PRELOAD_S>
+template <int PORTS, int SUB, uint32_t THR, bool REG_CACHE, bool PRELOAD_S,
+          uint32_t RED_COLS = THR / kWave>
 __device__ __forceinline__ void arwi_row(
-    const float s_cf[4][R4D_ARWRES_MAX], float s_red[2][THR / kWave],
+    const float s_cf[4][R4D_ARWRES_MAX], float s_red[2][RED_COLS],
     const uint16_t* s_u_base, int ro, long row, uint32_t wave, uint32_t lane,
     const uint2 (*s_pre)[3], const float (*g_pre)[SUB][4]) {
     constexpr uint32_t kNW = THR / kWave;
     const uint32_t l4 = lane * 4u;
 
     float ss0 = 0.0f, ss1 = 0.0f;
+    bool per_grp = false;
     uint2 hx0[SUB];
     uint2 hx1[SUB];
     {
@@ -927,25 +932,42 @@ __device__ __forceinline__ void arwi_row(
                 }
             }
         } else {
-            for (long kb = (long)wave; kb < nkb; kb += (long)kNW) {
-#pragma unroll
-                for (int sb = 0; sb < SUB; ++sb) {
-                    const uint32_t c_base = ((uint32_t)kb * (uint32_t)SUB + (uint32_t)sb) * 128u;
+            per_grp = (SUB == 1 && RED_COLS >= 64u && nkb <= 64L);
+            if (per_grp) {
+                for (long kb = (long)wave; kb < nkb; kb += (long)kNW) {
                     uint2 h0 = { 0u, 0u }, h1 = { 0u, 0u };
-                    arwi_update_collapse4<PORTS, false>(K1, s_cf, s_u_row, row, c_base, l4,
-                                                        nullptr, h0, h1);
-                    ss0 += arwi_sumsq4(h0);
-                    if constexpr (PORTS == 2) ss1 += arwi_sumsq4(h1);
+                    arwi_update_collapse4<PORTS, false>(K1, s_cf, s_u_row, row,
+                                                        (uint32_t)kb * 128u, l4, nullptr, h0, h1);
+                    const float g0 = r4d_wave_sum(arwi_sumsq4(h0));
+                    if (lane == 0u) s_red[0][kb] = g0;
+                    if constexpr (PORTS == 2) {
+                        const float g1 = r4d_wave_sum(arwi_sumsq4(h1));
+                        if (lane == 0u) s_red[1][kb] = g1;
+                    }
+                }
+            } else {
+                for (long kb = (long)wave; kb < nkb; kb += (long)kNW) {
+#pragma unroll
+                    for (int sb = 0; sb < SUB; ++sb) {
+                        const uint32_t c_base = ((uint32_t)kb * (uint32_t)SUB + (uint32_t)sb) * 128u;
+                        uint2 h0 = { 0u, 0u }, h1 = { 0u, 0u };
+                        arwi_update_collapse4<PORTS, false>(K1, s_cf, s_u_row, row, c_base, l4,
+                                                            nullptr, h0, h1);
+                        ss0 += arwi_sumsq4(h0);
+                        if constexpr (PORTS == 2) ss1 += arwi_sumsq4(h1);
+                    }
                 }
             }
         }
     }
 
-    ss0 = r4d_wave_sum(ss0);
-    if constexpr (PORTS == 2) ss1 = r4d_wave_sum(ss1);
-    if (lane == 0u) {
-        s_red[0][wave] = ss0;
-        if constexpr (PORTS == 2) s_red[1][wave] = ss1;
+    if (!per_grp) {
+        ss0 = r4d_wave_sum(ss0);
+        if constexpr (PORTS == 2) ss1 = r4d_wave_sum(ss1);
+        if (lane == 0u) {
+            s_red[0][wave] = ss0;
+            if constexpr (PORTS == 2) s_red[1][wave] = ss1;
+        }
     }
     r4d_lds_barrier();
 
@@ -958,13 +980,31 @@ __device__ __forceinline__ void arwi_row(
             if ((long)wave >= nkb) return;
         }
         float b0 = 0.0f, b1 = 0.0f;
+        if (per_grp) {
+            if ((nkb & 3L) == 0L) {
+                for (uint32_t ww = 0u; ww < (uint32_t)nkb; ww += 4u) {
+                    const float4 v0 = *reinterpret_cast<const float4*>(&s_red[0][ww]);
+                    b0 += v0.x; b0 += v0.y; b0 += v0.z; b0 += v0.w;
+                    if constexpr (PORTS == 2) {
+                        const float4 v1 = *reinterpret_cast<const float4*>(&s_red[1][ww]);
+                        b1 += v1.x; b1 += v1.y; b1 += v1.z; b1 += v1.w;
+                    }
+                }
+            } else {
+                for (uint32_t ww = 0u; ww < (uint32_t)nkb; ++ww) {
+                    b0 += s_red[0][ww];
+                    if constexpr (PORTS == 2) b1 += s_red[1][ww];
+                }
+            }
+        } else {
 #pragma unroll
-        for (uint32_t ww = 0; ww < kNW; ww += 4u) {
-            const float4 v0 = *reinterpret_cast<const float4*>(&s_red[0][ww]);
-            b0 += v0.x; b0 += v0.y; b0 += v0.z; b0 += v0.w;
-            if constexpr (PORTS == 2) {
-                const float4 v1 = *reinterpret_cast<const float4*>(&s_red[1][ww]);
-                b1 += v1.x; b1 += v1.y; b1 += v1.z; b1 += v1.w;
+            for (uint32_t ww = 0u; ww < kNW; ww += 4u) {
+                const float4 v0 = *reinterpret_cast<const float4*>(&s_red[0][ww]);
+                b0 += v0.x; b0 += v0.y; b0 += v0.z; b0 += v0.w;
+                if constexpr (PORTS == 2) {
+                    const float4 v1 = *reinterpret_cast<const float4*>(&s_red[1][ww]);
+                    b1 += v1.x; b1 += v1.y; b1 += v1.z; b1 += v1.w;
+                }
             }
         }
         const float nf = (float)Kr->A.n;
@@ -1069,16 +1109,18 @@ __device__ __forceinline__ void arwi_rows_par(
  * S loads into the PCIe RTT, and performs S update + collapse + bit-exact RMSNorm + 16-lane DPP
  * FWHT + int8 quantisation directly from registers without staging U in LDS. */
 template <int PORTS, int SUB, int WPT, bool PRELOAD_S, class CH>
-__global__ __launch_bounds__(768) void ar_wres_i8g_reg_direct_kernel(ArwiKargs K_arg) {
+__global__ __launch_bounds__(1024) void ar_wres_i8g_reg_direct_kernel(ArwiKargs K_arg) {
     (void)K_arg;
+    if constexpr (CH::on) r4d_chain_flush_scalar();
     {
         const ArwiKarg Kw = arwi_karg();
         r4d_ar_link_wake(Kw->peer_flags, Kw->nbw);
     }
-    if (CH::on) r4d_chain_wait();
+    if constexpr (CH::on) r4d_chain_wait();
 
+    constexpr int kRedCols = (SUB == 1) ? 64 : 32;
     __shared__ float s_cf[4][R4D_ARWRES_MAX];
-    __shared__ alignas(16) float s_red[2][PORTS][4][32];
+    __shared__ alignas(16) float s_red[2][PORTS][4][kRedCols];
     __shared__ unsigned int s_seq, s_slot;
     __shared__ long long s_gate_word;
 
@@ -1138,7 +1180,7 @@ __global__ __launch_bounds__(768) void ar_wres_i8g_reg_direct_kernel(ArwiKargs K
         const r4d_u32x4* const ms =
             reinterpret_cast<const r4d_u32x4*>(Kh->my_base + (size_t)slot * Kh->slot_stride16);
 
-        arwi_word_handshake_prefetch<24u>(
+        arwi_word_handshake_prefetch<32u>(
             Kh->peer_flags, Kh->my_flags, Kh->nbw, slot, (unsigned)b, sq, Kh->drain, nw_blk,
             [&](unsigned int& hh) {
 #pragma unroll
@@ -1280,7 +1322,7 @@ __global__ __launch_bounds__(768) void ar_wres_i8g_reg_direct_kernel(ArwiKargs K
                 arwi_emit_port8<SUB, true>(1, (long)row, lw, h1, nullptr, g_raw[1], rs1, lane);
         }
     }
-    if (CH::on) r4d_chain_done();
+    if constexpr (CH::on) r4d_chain_done();
 }
 
 /* =================================================== Path 1B: LDS-Staged Register Decode P2P */
@@ -1288,11 +1330,12 @@ __global__ __launch_bounds__(768) void ar_wres_i8g_reg_direct_kernel(ArwiKargs K
 template <int PORTS, int SUB, uint32_t THR, int WPT, bool PRELOAD_S, class CH>
 __global__ __launch_bounds__(THR) void ar_wres_i8g_reg_kernel(ArwiKargs K_arg) {
     (void)K_arg;
+    if constexpr (CH::on) r4d_chain_flush_scalar();
     {
         const ArwiKarg Kw = arwi_karg();
         r4d_ar_link_wake(Kw->peer_flags, Kw->nbw);
     }
-    if (CH::on) r4d_chain_wait();
+    if constexpr (CH::on) r4d_chain_wait();
     constexpr uint32_t kNW = THR / kWave;
     extern __shared__ uint16_t s_u[];
     __shared__ float s_cf[4][R4D_ARWRES_MAX];
@@ -1437,11 +1480,11 @@ __global__ __launch_bounds__(THR) void ar_wres_i8g_reg_kernel(ArwiKargs K_arg) {
     arwi_rows_par<PORTS, SUB, THR, PRELOAD_S, true>(
         s_cf, s_red, s_u, r0, nrow, wpr_row, rpar, rb_id, lw, wave, lane,
         PRELOAD_S ? s_pre : nullptr, nullptr, g_raw);
-    if (CH::on) r4d_chain_done();
+    if constexpr (CH::on) r4d_chain_done();
 }
 
 /* =================================================== Path 2A: Direct-in-Register Coded Staged */
-/* Zero-dynamic-LDS row-staged lossless coded prefill path (P2P, n <= 4096, n % 256 == 0).
+/* Zero-dynamic-LDS row-staged lossless coded prefill path (P2P, n <= 8192, n % 256 == 0).
  * Launches rpar * (n / 256) waves (0% idle waves) across S = 1, 4, 8, or 16 stages in a single
  * pipelined push(j) -> publish(j) -> fold(j - 1) loop, caching decoded peer scratch in registers
  * during the push check to eliminate redundant uncached VRAM reads, overlapping u and non-temporal
@@ -1449,14 +1492,16 @@ __global__ __launch_bounds__(THR) void ar_wres_i8g_reg_kernel(ArwiKargs K_arg) {
 template <int PORTS, int SUB, int S, class CH>
 __global__ __launch_bounds__(1024) void ar_wres_i8g_coded_direct_kernel(ArwiKargs K_arg) {
     (void)K_arg;
+    if constexpr (CH::on) r4d_chain_flush_scalar();
     {
         const ArwiKarg Kw = arwi_karg();
         r4d_ar_link_wake(Kw->peer_flags, Kw->nbw);
     }
-    if (CH::on) r4d_chain_wait();
+    if constexpr (CH::on) r4d_chain_wait();
 
+    constexpr int kRedCols = (SUB == 1) ? 64 : 32;
     __shared__ float s_cf[4][R4D_ARWRES_MAX];
-    __shared__ alignas(16) float s_red[2][PORTS][8][32];
+    __shared__ alignas(16) float s_red[2][PORTS][8][kRedCols];
     __shared__ unsigned int s_seqv[S], s_slot;
     __shared__ unsigned int s_ck_put[2][32], s_ck_chk[32], s_ck_ok;
     __shared__ long long s_gate_word;
@@ -1702,24 +1747,26 @@ __global__ __launch_bounds__(1024) void ar_wres_i8g_coded_direct_kernel(ArwiKarg
             }
         }
     }
-    if (CH::on) r4d_chain_done();
+    if constexpr (CH::on) r4d_chain_done();
 }
 
-/* =================================================== Path 2B: Wide Coded Staged (n > 4096) */
-/* Row-staged lossless coded prefill path for wide hidden sizes (n > 4096, n % 256 == 0). */
+/* =================================================== Path 2B: Wide Coded Staged (n > reg_max_n) */
+/* Row-staged lossless coded prefill path for wide hidden sizes (n > reg_max_n, n % 256 == 0). */
 template <int PORTS, int SUB, int S, class CH>
 __global__ __launch_bounds__(kCodedThreads) void ar_wres_i8g_coded_staged_kernel(ArwiKargs K_arg) {
     (void)K_arg;
+    if constexpr (CH::on) r4d_chain_flush_scalar();
     {
         const ArwiKarg Kw = arwi_karg();
         r4d_ar_link_wake(Kw->peer_flags, Kw->nbw);
     }
-    if (CH::on) r4d_chain_wait();
+    if constexpr (CH::on) r4d_chain_wait();
     constexpr uint32_t kNW = kCodedThreads / kWave;
+    constexpr uint32_t kRedCols = (SUB == 1) ? 64u : kNW;
     extern __shared__ uint16_t s_u[];
     int4* const s_u4 = reinterpret_cast<int4*>(s_u);
     __shared__ float s_cf[4][R4D_ARWRES_MAX];
-    __shared__ alignas(16) float s_red[2][2][kNW];
+    __shared__ alignas(16) float s_red[2][2][kRedCols];
     __shared__ unsigned int s_seqv[S], s_slot;
     __shared__ unsigned int s_ck_put[2][kNW], s_ck_chk[kNW], s_ck_ok;
     __shared__ long long s_gate_word;
@@ -1845,7 +1892,7 @@ __global__ __launch_bounds__(kCodedThreads) void ar_wres_i8g_coded_staged_kernel
                 }
                 r4d_lds_barrier();
                 for (int ro = 0; ro < b_rows; ++ro) {
-                    arwi_row<PORTS, SUB, kCodedThreads, false, false>(
+                    arwi_row<PORTS, SUB, kCodedThreads, false, false, kRedCols>(
                         s_cf, s_red[ro & 1], s_u, ro, (long)(row0 + ro), wave, lane, nullptr,
                         nullptr);
                 }
@@ -1853,7 +1900,7 @@ __global__ __launch_bounds__(kCodedThreads) void ar_wres_i8g_coded_staged_kernel
             }
         }
     }
-    if (CH::on) r4d_chain_done();
+    if constexpr (CH::on) r4d_chain_done();
 }
 
 /* ================================================================== Path 3: Plain / Host Twin */
@@ -1861,16 +1908,18 @@ __global__ __launch_bounds__(kCodedThreads) void ar_wres_i8g_coded_staged_kernel
 template <int PORTS, int SUB, uint32_t THR, bool REG_CACHE, class CH>
 __global__ __launch_bounds__(THR) void ar_wres_i8g_plain_kernel(ArwiKargs K_arg) {
     (void)K_arg;
+    if constexpr (CH::on) r4d_chain_flush_scalar();
     {
         const ArwiKarg Kw = arwi_karg();
         if (!Kw->stage) r4d_ar_link_wake(Kw->peer_flags, Kw->nbw);
     }
-    if (CH::on) r4d_chain_wait();
+    if constexpr (CH::on) r4d_chain_wait();
     constexpr uint32_t kNW = THR / kWave;
+    constexpr uint32_t kRedCols = (SUB == 1 && !REG_CACHE) ? 64u : kNW;
     extern __shared__ uint16_t s_u[];
     int4* const s_u4 = reinterpret_cast<int4*>(s_u);
     __shared__ float s_cf[4][R4D_ARWRES_MAX];
-    __shared__ alignas(16) float s_red[2][2][kNW];
+    __shared__ alignas(16) float s_red[2][2][kRedCols];
     __shared__ unsigned int s_seq, s_slot;
     __shared__ unsigned int s_ck_put[kNW], s_ck_chk[kNW], s_ck_ok;
     __shared__ long long s_gate_word;
@@ -1961,12 +2010,12 @@ __global__ __launch_bounds__(THR) void ar_wres_i8g_plain_kernel(ArwiKargs K_arg)
         }
         r4d_lds_barrier();
         for (int ro = 0; ro < b_rows; ++ro) {
-            arwi_row<PORTS, SUB, THR, REG_CACHE, false>(
+            arwi_row<PORTS, SUB, THR, REG_CACHE, false, kRedCols>(
                 s_cf, s_red[ro & 1], s_u, ro, (long)(row0 + ro), wave, lane, nullptr, g_pre);
         }
         if (row0 + b_rows < r1) r4d_lds_barrier();
     }
-    if (CH::on) r4d_chain_done();
+    if constexpr (CH::on) r4d_chain_done();
 }
 
 }  /* namespace */
@@ -2018,7 +2067,15 @@ extern "C" int r4d_ar_wres_write_read_had_quant_i8g(
     K.use_nt_s      = ((size_t)A.M * (size_t)A.ns * (size_t)A.n * 2u >= (24u << 20)) ? 1 : 0;
 
     const bool wide = (group == 256);
-    const bool reg_cache = (A.n <= 4096);
+    static const int reg_max_n = [] {
+        const char* ev = std::getenv("RADIANCE_AR_WRES_REG_MAX_N");
+        if (ev && *ev) {
+            const int v = std::atoi(ev);
+            if (v > 0) return v;
+        }
+        return 8192;
+    }();
+    const bool reg_cache = (A.n <= reg_max_n) && ((A.n >> 8) <= 32);
     const int max_rpb = (A.M + nb - 1) / nb;
     const int max_words = max_rpb * wpr;
     const RadStream st = (RadStream)(uintptr_t)stream;
@@ -2138,7 +2195,7 @@ extern "C" int r4d_ar_wres_write_read_had_quant_i8g(
                            : (A.nkb <= 16 && max_rpb == 1) ? 512u
                                                            : 1024u;
     const size_t reg_shmem = (size_t)max_rpb * (size_t)A.n * sizeof(uint16_t);
-    if (!stage && reg_cache && (!wide || reg_thr == 256u) &&
+    if (!stage && reg_cache && A.nkb <= 32 && (!wide || reg_thr == 256u) &&
         max_words <= 4 * (int)reg_thr && reg_shmem <= kMaxDynLds) {
         const int wpt = (max_words + (int)reg_thr - 1) / (int)reg_thr;
         const int reg_nw = (int)(reg_thr / kWave);
@@ -2190,13 +2247,14 @@ extern "C" int r4d_ar_wres_write_read_had_quant_i8g(
     if (plain_batch > max_rpb) plain_batch = max_rpb;
     K.batch_rows = plain_batch;
     const size_t plain_shmem = (size_t)plain_batch * (size_t)A.n * sizeof(uint16_t);
-    const bool ch_p = (chain != 0 && reg_cache);
+    const bool plain_reg_cache = reg_cache && (A.nkb <= (int)(plain_thr / kWave));
+    const bool ch_p = (chain != 0 && plain_reg_cache);
 #define R4D_ARWI_PL(P_, SUB_, THR_, RC_, CH_)                                                      \
     emit_rc = R4D_EMIT(st, (ar_wres_i8g_plain_kernel<P_, SUB_, THR_, RC_, CH_>),                   \
                        dim3((uint32_t)nb), dim3(THR_), plain_shmem, K)
 #define R4D_ARWI_PLS(P_, SUB_)                                                                     \
     do {                                                                                           \
-        if (reg_cache) {                                                                           \
+        if (plain_reg_cache) {                                                                     \
             if (plain_thr == 1024u) {                                                              \
                 if (ch_p) R4D_ARWI_PL(P_, SUB_, 1024u, true, r4dchain);                            \
                 else      R4D_ARWI_PL(P_, SUB_, 1024u, true, R4dUnchained);                        \

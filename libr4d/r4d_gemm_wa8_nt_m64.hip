@@ -277,8 +277,9 @@ __device__ __forceinline__ void r4d_gemm_wa8_nt_m64_body(
         for (int e = 0; e < 8; e++) red[slot + e * WAVE32 + lane] = acc[j][i][e];
       }
       __syncthreads();
-      for (int idx = tid; idx < CNP * 256; idx += nthreads) {
-        const int col = col_local * NPW + c0 + (idx >> 8), off = idx & 255;
+      for (int idx = tid; idx < WV * CNP * 256; idx += nthreads) {
+        const int tcol = idx >> 8, off = idx & 255;
+        const int col = (tcol / CNP) * NPW + c0 + (tcol % CNP);
         float v = 0.f;
         for (int s = 0; s < SK; s++) v += red[(col * SK + s) * 256 + off];
         const int l = off & 31;

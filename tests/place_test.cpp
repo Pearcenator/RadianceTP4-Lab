@@ -1155,6 +1155,49 @@ TEST(heat_is_off_when_nothing_is_movable) {
     CHECK(!h.enabled());   /* all in VRAM: the mover never runs either */
 }
 
+TEST(heat_draft_mult_defaults_to_one_and_scales_draft_layers_only) {
+    Fixture f;
+    build_moe_layers(f, 2, 8, 1 * MiB, 1 * MiB);
+    Config c = make_config("expert_tiered", 8, 32);
+    Plan p;
+    CHECK_OK(run_plan(f.prog, c, &p));
+    /* Mark layer 1's expert units as draft_head (e.g., MTP L92). */
+    int32_t trunk_u = -1, draft_u = -1;
+    for (int32_t u = 0; u < (int32_t)p.units.size(); ++u) {
+        if (p.units[(size_t)u].expert == 0 && p.units[(size_t)u].layer == 0) trunk_u = u;
+        if (p.units[(size_t)u].layer == 1) {
+            p.units[(size_t)u].draft_head = true;
+            if (p.units[(size_t)u].expert == 0) draft_u = u;
+        }
+    }
+    REQUIRE(trunk_u >= 0 && draft_u >= 0);
+
+    /* Default RADIANCE_HEAT_DRAFT_MULT=1.0: trunk and draft get identical heat (no 9x bloat). */
+    unsetenv("RADIANCE_HEAT_DRAFT_MULT");
+    {
+        HeatEngine h;
+        CHECK_OK(h.init(p, HeatParams{}));
+        const int32_t ids[2] = { 0, 0 };
+        h.observe_ids(0, ids, nullptr, 2);
+        h.observe_ids(1, ids, nullptr, 2);
+        CHECK_EQ(h.heat(trunk_u), h.heat(draft_u));
+        CHECK_EQ(h.heat(trunk_u), 2.0f);
+    }
+
+    /* Explicit override RADIANCE_HEAT_DRAFT_MULT=2.5 scales only the draft layer. */
+    setenv("RADIANCE_HEAT_DRAFT_MULT", "2.5", 1);
+    {
+        HeatEngine h;
+        CHECK_OK(h.init(p, HeatParams{}));
+        const int32_t ids[2] = { 0, 0 };
+        h.observe_ids(0, ids, nullptr, 2);
+        h.observe_ids(1, ids, nullptr, 2);
+        CHECK_EQ(h.heat(trunk_u), 2.0f);
+        CHECK_EQ(h.heat(draft_u), 5.0f);
+    }
+    unsetenv("RADIANCE_HEAT_DRAFT_MULT");
+}
+
 /* ================================================================== the mover */
 
 /* A dispatch's compute work, standing in for the layer's kernels. Every mover test that drives

@@ -13,11 +13,28 @@ namespace {
 constexpr int32_t kLanes = 16;
 /* What the movable units with no layer are padded to. */
 constexpr int32_t kBlock = 64;
+
+void apply_heat_env_overrides(HeatParams* p, float* draft_mult) {
+    auto parse_f = [](const char* name, float min_v, float max_v, float* out) {
+        const char* s = std::getenv(name);
+        if (!s || !s[0]) return;
+        char* end = nullptr;
+        const float v = std::strtof(s, &end);
+        if (end == s || *end != '\0' || !std::isfinite(v) || v < min_v || v > max_v) return;
+        *out = v;
+    };
+    parse_f("RADIANCE_HEAT_HYSTERESIS", 1.0f, 1e9f, &p->hysteresis);
+    parse_f("RADIANCE_HEAT_MIN_GAIN", 0.0f, 1e9f, &p->min_gain);
+    parse_f("RADIANCE_HEAT_LAYER_FLOOR_FRAC", 0.0f, 1.0f, &p->layer_floor_frac);
+    /* Default 1.0 avoids compounding with planner draft-head / draft-expert residency pinning. */
+    if (draft_mult) parse_f("RADIANCE_HEAT_DRAFT_MULT", 0.0f, 1e6f, draft_mult);
+}
 }  /* namespace */
 
 int HeatEngine::init(const Plan& plan, const HeatParams& params) {
     profile_bonus_.clear();
     params_ = params;
+    draft_mult_ = 1.0f;
     stats_ = HeatCounters{};
 
     const size_t n = plan.units.size();
@@ -67,6 +84,7 @@ int HeatEngine::init(const Plan& plan, const HeatParams& params) {
     n_layer_ = 0;
     for (const MoveUnit& mu : plan.units) n_layer_ = std::max(n_layer_, mu.layer + 1);
     res_count_.assign((size_t)n_layer_, 0);
+    layer_is_draft_.assign((size_t)n_layer_, 0u);
     cls_layer_res_.assign((size_t)n_cls_ * (size_t)n_layer_, 0);
     cls_layer_busy_res_.assign((size_t)n_cls_ * (size_t)n_layer_, 0);
     cls_total_res_.assign((size_t)n_cls_, 0);
@@ -95,6 +113,7 @@ int HeatEngine::init(const Plan& plan, const HeatParams& params) {
             if (mu.movable) other[(size_t)n_layer_].push_back((int32_t)u);
             continue;
         }
+        if (mu.draft_head || mu.draft_expert) layer_is_draft_[(size_t)mu.layer] = 1u;
         if (cls_[u] >= 0) {
             const size_t idx = (size_t)cls_[u] * (size_t)n_layer_ + (size_t)mu.layer;
             cls_has_layer[idx] = 1u;
@@ -203,12 +222,14 @@ int HeatEngine::init(const Plan& plan, const HeatParams& params) {
         }
         RAD_INFO("heat engine: seeded %d local experts from the placement profile", seeded);
     }
+    apply_heat_env_overrides(&params_, &draft_mult_);
     RAD_INFO("heat engine: %lld movable units, %d move%s a step, "
-             "decay %.3f hysteresis %.2f min-gain %.2f layer-floor %.2f credit cap %.0f admit-heat %.1f",
+             "decay %.3f hysteresis %.2f min-gain %.2f layer-floor %.2f draft-mult %.2f "
+             "credit cap %.0f admit-heat %.1f",
              (long long)movable, params_.moves_per_step,
              params_.moves_per_step == 1 ? "" : "s",
              (double)params_.decay, (double)params_.hysteresis, (double)params_.min_gain,
-             (double)params_.layer_floor_frac, (double)params_.credit_cap,
+             (double)params_.layer_floor_frac, (double)draft_mult_, (double)params_.credit_cap,
              (double)params_.admit_heat);
     return RAD_OK;
 }
@@ -219,12 +240,22 @@ void HeatEngine::observe_ids(int32_t layer, const int32_t* experts, const int32_
     if (!enabled_ || layer < 0 || layer >= n_layer_) return;
     /* Densify so both entry points share observe(). */
     const int32_t n_ex = n_ex_[(size_t)layer];
-    std::vector<int32_t> dense((size_t)n_ex, 0);
+    constexpr int32_t kStackCap = 512;
+    int32_t stack_dense[kStackCap];
+    std::vector<int32_t> heap_dense;
+    int32_t* dense = nullptr;
+    if (n_ex <= kStackCap) {
+        std::fill_n(stack_dense, (size_t)n_ex, 0);
+        dense = stack_dense;
+    } else {
+        heap_dense.assign((size_t)n_ex, 0);
+        dense = heap_dense.data();
+    }
     for (int32_t i = 0; i < n; ++i) {
         const int32_t e = experts[i];
-        if (e >= 0 && e < n_ex) dense[(size_t)e] += counts ? counts[i] : 1;
+        if (e >= 0 && e < n_ex) dense[e] += counts ? counts[i] : 1;
     }
-    observe(layer, dense.data(), n_ex, 1.0f);
+    observe(layer, dense, n_ex, 1.0f);
 }
 
 /* Decay every position, then credit the routed ones. Decay comes first so this dispatch's
@@ -294,7 +325,10 @@ void HeatEngine::observe(int32_t layer, const int32_t* counts, int32_t n_expert,
     const bool burst = allow_prefill_burst && prefill && !profile_bonus_.empty() &&
                        (float)total >= cap;
     const float d = burst ? 0.30f : params_.decay;
-    const float w = cap > 0.0f && (float)total > cap ? weight * cap / (float)total : weight;
+    const float base_w = cap > 0.0f && (float)total > cap ? weight * cap / (float)total : weight;
+    const float w = (l < layer_is_draft_.size() && layer_is_draft_[l] && draft_mult_ > 0.0f)
+                        ? base_w * draft_mult_
+                        : base_w;
 
     float* __restrict h = heat_.data() + lo;
     for (int32_t j = 0; j < len; ++j) h[j] *= d;

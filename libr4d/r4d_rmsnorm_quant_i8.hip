@@ -346,7 +346,7 @@ __global__ __launch_bounds__(THR) void ar_rmsnorm_quant_i8_kernel(
     r4d_archk_wait(my_flags, nbw, s_slot, (unsigned)b, sq, [&](unsigned int& h) {
         for (int k = r0 * wpr + (int)tid; k < r1 * wpr; k += (int)THR)
             h += r4d_archk_u4(r4d_archk_keep(&ms[k], md), 4u * (unsigned)k);
-    });
+    }, md != 0);
     r4d_chain_flush_scalar();  // post-acquire K$ invalidate: scalar loads below must not serve stale K$ entries
     ms = r4d_archk_moved(ms, md);
 

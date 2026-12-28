@@ -596,10 +596,18 @@ void nemo_mqa_sparse_bq1_h256_kernel(const MqaArgs a) {
         else return sl0[(long)min(i, len0 - 1) * a.sl_c];
     };
     int next = len0 > 0 ? slot(at) : -1;
-    for (int k0 = 0; k0 < len0; k0 += 16) {
-        const int raw = k0 + at < len0 ? next : -1;
-        next = slot(k0 + 16 + at);
-        mqa_step_16keys_fp8w<NEAR>(a, raw, qh, ql, s_q[warp], qscale, R, lane, c, h);
+    for (int k0 = 0; k0 < len0; ) {
+        int raw = -1;
+        uint32_t ok_mask = 0u;
+        while (k0 < len0) {
+            raw = k0 + at < len0 ? next : -1;
+            next = slot(k0 + 16 + at);
+            k0 += 16;
+            ok_mask = __builtin_amdgcn_ballot_w32(raw >= 0 && raw < a.max_slots);
+            if (ok_mask) break;
+        }
+        if (!ok_mask) break;
+        mqa_step_16keys_fp8w<NEAR>(a, raw, ok_mask, qh, ql, s_q[warp], qscale, R, lane, c, h);
     }
 
     mqa_store_out<4>(a, R.acc, 256.0f * R.l, s_q[warp], r0, r0, c, true, lane, c, h);

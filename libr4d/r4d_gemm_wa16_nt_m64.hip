@@ -262,11 +262,12 @@ __global__ __launch_bounds__(1024) void r4d_gemm_wa16_nt_m64_kernel(
           red[((col_local * NPW + c0 + j) * SK + ksplit) * 16 + lane] = acc[j][0][0];
       }
       __syncthreads();
-      for (int idx = tid; idx < CNP * 16; idx += nthreads) {
-        const int col = col_local * NPW + c0 + idx / 16;
-        const int n = (blockIdx.x * ncols + col) * 16 + idx % 16;
+      for (int idx = tid; idx < WV * CNP * 16; idx += nthreads) {
+        const int tcol = idx >> 4, off = idx & 15;
+        const int col = (tcol / CNP) * NPW + c0 + (tcol % CNP);
+        const int n = (blockIdx.x * ncols + col) * 16 + off;
         float v = 0.f;
-        for (int s = 0; s < SK; s++) v += red[(col * SK + s) * 16 + idx % 16];
+        for (int s = 0; s < SK; s++) v += red[(col * SK + s) * 16 + off];
         if (n < N) C[n] = (__hip_bfloat16)v;
       }
       continue;
@@ -283,8 +284,9 @@ __global__ __launch_bounds__(1024) void r4d_gemm_wa16_nt_m64_kernel(
         for (int e = 0; e < 8; e++) red[slot + e * WAVE32 + lane] = acc[j][ii][e];
       }
       __syncthreads();
-      for (int idx = tid; idx < CNP * 256; idx += nthreads) {
-        const int col = col_local * NPW + c0 + (idx >> 8), off = idx & 255;
+      for (int idx = tid; idx < WV * CNP * 256; idx += nthreads) {
+        const int tcol = idx >> 8, off = idx & 255;
+        const int col = (tcol / CNP) * NPW + c0 + (tcol % CNP);
         float v = 0.f;
         for (int s = 0; s < SK; s++) v += red[(col * SK + s) * 256 + off];
         const int l = off & 31;

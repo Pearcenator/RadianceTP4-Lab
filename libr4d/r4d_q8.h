@@ -21,15 +21,32 @@ __device__ __forceinline__ constexpr float q8_top() {
 
 // Four values times `inv` (the reciprocal of the scale), as four codes in one dword, value 0 in
 // the low byte.
+// Int8 path uses bit-exact IEEE-754 0x4B400000 (1.5 * 2^23) RNE bias add + v_perm_b32 on AMDGCN
+// (ktquant PR #634), preserving exact ties-to-even and fminf/fmaxf NaN clamping without
+// rintf/v_cvt_i32_f32.
 template <bool I8>
 __device__ __forceinline__ uint32_t q8_pack4(float a, float b, float c, float d, float inv) {
     if constexpr (I8) {
+#if defined(__AMDGCN__)
+        auto qbyte = [&](float x) -> uint32_t {
+            const float q = fminf(fmaxf(x * inv, -127.0f), 127.0f);
+            return __float_as_uint(q + 12582912.0f);
+        };
+        const uint32_t q0 = qbyte(a);
+        const uint32_t q1 = qbyte(b);
+        const uint32_t q2 = qbyte(c);
+        const uint32_t q3 = qbyte(d);
+        const uint32_t p01 = __builtin_amdgcn_perm(q1, q0, 0x0C0C0400u);
+        const uint32_t p23 = __builtin_amdgcn_perm(q3, q2, 0x04000C0Cu);
+        return p01 | p23;
+#else
         const int ia = (int)rintf(fminf(fmaxf(a * inv, -127.0f), 127.0f));
         const int ib = (int)rintf(fminf(fmaxf(b * inv, -127.0f), 127.0f));
         const int ic = (int)rintf(fminf(fmaxf(c * inv, -127.0f), 127.0f));
         const int id = (int)rintf(fminf(fmaxf(d * inv, -127.0f), 127.0f));
         return ((uint32_t)ia & 0xFFu) | (((uint32_t)ib & 0xFFu) << 8) |
                (((uint32_t)ic & 0xFFu) << 16) | (((uint32_t)id & 0xFFu) << 24);
+#endif
     } else {
         int pk = 0;
         pk = __builtin_amdgcn_cvt_pk_fp8_f32(fminf(fmaxf(a * inv, -448.0f), 448.0f),

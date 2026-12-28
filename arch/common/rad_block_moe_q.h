@@ -814,6 +814,20 @@ struct MoeQ {
      * all-reduce itself (issue_ar), as GdnQ::step describes. */
     void pass(RadCtx* c, int64_t T, int64_t r0, int64_t rows, bool own_ar = true,
               const Beside* beside = nullptr, bool ext_scatter = false) const;
+    /* Split pass for shortcut-MoE early routed prep: pass_prep runs norm + router + scatter +
+     * input quant + prefetch + ct_post before/beside the mixer; pass_gemms runs the grouped
+     * GEMMs, ct_merge, gather, and optional all-reduce afterwards. */
+    struct PassPrepState {
+        bool ct_posted = false;
+        bool sh_first  = false;
+        bool sh_router = false;
+        bool rfused    = false;
+        bool sfused    = false;
+    };
+    PassPrepState pass_prep(RadCtx* c, int64_t T, int64_t r0, int64_t rows,
+                            const Beside* beside = nullptr, bool ext_scatter = false) const;
+    void pass_gemms(RadCtx* c, int64_t T, int64_t r0, int64_t rows, bool own_ar,
+                    const Beside* beside, const PassPrepState& ps) const;
     /* The heat engine's handoff, after a step's last pass (step() says what it reports). */
     void route_report(RadCtx* c) const;
     bool issues_ar(int64_t T, int64_t /*rows*/) const {
@@ -2979,6 +2993,12 @@ inline void MoeQ::shared_up(RadCtx* c_, int64_t T, int64_t r0, int64_t rows,
  * pass-relative. Only step-tall operands (residual stream, normed input) carry the offset. */
 inline void MoeQ::pass(RadCtx* c_, int64_t T, int64_t r0, int64_t rows, bool own_ar,
                           const Beside* beside, bool ext_scatter) const {
+    const PassPrepState ps = pass_prep(c_, T, r0, rows, beside, ext_scatter);
+    pass_gemms(c_, T, r0, rows, own_ar, beside, ps);
+}
+
+inline MoeQ::PassPrepState MoeQ::pass_prep(RadCtx* c_, int64_t T, int64_t r0, int64_t rows,
+                                           const Beside* beside, bool ext_scatter) const {
     /* `ne` is this rank's expert count, `ne_all` the model's: logits and top-k are model-wide,
      * everything after the scatter is this rank's slice. */
     const int64_t ne = c.n_expert, ne_all = c.n_expert_all, k = c.top_k;
@@ -3096,7 +3116,6 @@ inline void MoeQ::pass(RadCtx* c_, int64_t T, int64_t r0, int64_t rows, bool own
 
     /* The rotated quantisation of the input, when the experts are rotated and the caller did not
      * write it. Unrotated, the GEMM reads `h`'s pair. */
-    const bool rot = c.expert_rot != 0;
     if (op_hq && !hq_shared)
         RAD_ISSUE_N(c_, op_hq, rows, brow_slice(w.h.x, r0, rows, g.n_embd),
                     brow_slice(gin_q, r0, rows, g.n_embd),
@@ -3110,18 +3129,9 @@ inline void MoeQ::pass(RadCtx* c_, int64_t T, int64_t r0, int64_t rows, bool own
      * in turn. Flash-Next's 16- and 32-row verify passes on two R9700: 22.1 -> 21.9 ms and
      * 31.6 -> 30.95 ms. Below, the arm fits inside the routed GEMM's time and stays beside it. */
     const bool sh_first = shared && gu_trellis && rows * k >= kSharedFirstRows;
-    /* The routed GEMMs' `split` (split_tok), on a pass that is the whole step. */
-    const int skip6 = c.cyclic6 ? (g.rank - layer % 6 + 7) % 6 : -1;
-    const int first_local = skip6 == 0 ? 1 : 0;
-    const int64_t n_local = c.cyclic6 ? n_reg - (n_reg + 5 - skip6) / 6 : n_reg;
-    const bool split_on = split_tok && r0 == 0 && rows == T;
-    const RadOperand sp = split_on ? praw(split_tok, RAD_I32, 1) : RAD_NONE;
     if (sh_first && !sh_router)
         shared_up(c_, T, r0, rows,
                   (rfused && router_fused_gate) || (sfused && sigmoid_scatter_gate));
-    /* Apply the previous layer's prefetch prediction: substitute the copied experts into the
-     * tables. */
-    (void)rad_expert_prefetch_step(c_, layer);
     /* The CPU tail: host-pool experts leave the GEMMs' runs and are computed on the CPU. */
     bool ct_posted = false;
     if (ct_ok && rows <= 16 && rows * k <= 256 && !op_pgu && rad_cpu_tail_on(c_)) {
@@ -3134,6 +3144,34 @@ inline void MoeQ::pass(RadCtx* c_, int64_t T, int64_t r0, int64_t rows, bool own
         d.sorted = w.sorted; d.eoff = w.eoff; d.aq = gin_q; d.as = gin_s;
         ct_posted = rad_cpu_tail_post(c_, &d) > 0;
     }
+    PassPrepState ps{};
+    ps.ct_posted = ct_posted;
+    ps.sh_first  = sh_first;
+    ps.sh_router = sh_router;
+    ps.rfused    = rfused;
+    ps.sfused    = sfused;
+    return ps;
+}
+
+inline void MoeQ::pass_gemms(RadCtx* c_, int64_t T, int64_t r0, int64_t rows, bool own_ar,
+                             const Beside* beside, const PassPrepState& ps) const {
+    /* Apply the previous layer's / router-before-mixer prefetch prediction here (right before
+     * the GEMMs) so SDMA copies overlap the entire mixer window when pass_prep ran early. */
+    (void)rad_expert_prefetch_step(c_, layer);
+    const int64_t ne = c.n_expert, k = c.top_k;
+    const bool shared = op_sgate != 0;
+    const bool rot = c.expert_rot != 0;
+    const bool ct_posted = ps.ct_posted;
+    const bool sh_first  = ps.sh_first;
+    const bool sh_router = ps.sh_router;
+    const bool rfused    = ps.rfused;
+    const bool sfused    = ps.sfused;
+    /* The routed GEMMs' `split` (split_tok), on a pass that is the whole step. */
+    const int skip6 = c.cyclic6 ? (g.rank - layer % 6 + 7) % 6 : -1;
+    const int first_local = skip6 == 0 ? 1 : 0;
+    const int64_t n_local = c.cyclic6 ? n_reg - (n_reg + 5 - skip6) / 6 : n_reg;
+    const bool split_on = split_tok && r0 == 0 && rows == T;
+    const RadOperand sp = split_on ? praw(split_tok, RAD_I32, 1) : RAD_NONE;
     /* One grouped GEMM a projection a cohort, over that cohort's window of the routing counts:
      * `eoff` sliced at its base, as the protected experts' pair does, and its own class runs --
      * the handles of a (cohort, class) run are consecutive, so class q's first entry is the place

@@ -100,12 +100,11 @@ __device__ __forceinline__ fp8_mem fp8_shared(const void* p) {
 }
 __device__ __forceinline__ uint32_t fp8_mul24(uint32_t a, uint32_t b) { return (a & 0xffffffu) * (b & 0xffffffu); }      /* both below 2^24: the quick multiplier */
 
-/* raw: the slots of keys k0 + (c ^ 8 h), -1 = none. NEAR: the whole cache lies within 4 GB of its start (the launcher has looked) */
+/* raw: the slots of keys k0 + (c ^ 8 h), -1 = none; caller guarantees ok_mask != 0 so the outer loop
+ * has a single R.acc definition (no skip-edge PHI split -> 0 VGPR spills). NEAR: cache within 4 GB. */
 template <bool NEAR>
-__device__ __forceinline__ void mqa_step_16keys_fp8w(const MqaArgs& a, int raw, const fp8frag (&qh)[kQReg8], const fp8frag (&ql)[kQReg8], const uint32_t (*sq)[32][4], float qscale, Fp8Row& R, int lane, int c, int h) {
+__device__ __forceinline__ void mqa_step_16keys_fp8w(const MqaArgs& a, int raw, uint32_t ok_mask, const fp8frag (&qh)[kQReg8], const fp8frag (&ql)[kQReg8], const uint32_t (*sq)[32][4], float qscale, Fp8Row& R, int lane, int c, int h) {
     const bool ok = raw >= 0 && raw < a.max_slots;
-    const uint32_t ok_mask = __builtin_amdgcn_ballot_w32(ok);
-    if (!ok_mask) return;
     const int valid_sl = __builtin_amdgcn_readlane(raw, __builtin_ctz(ok_mask));
     const int sl = ok ? raw : valid_sl;
     fp8_mem kp, vp, sp;      /* NEAR: the shared start; else a lane's own addresses */
@@ -159,43 +158,64 @@ __device__ __forceinline__ void mqa_step_16keys_fp8w(const MqaArgs& a, int raw, 
 
     /* a key counts by p times its larger V scale vm: log2 vm goes into the logit, and what E4M3 has to hold is at most 1 whatever the scales are; p itself, for the sum, is that over vm */
     const float vm = fmaxf(fmaxf(sc.z, sc.w), 0x1p-60f), rv = __builtin_amdgcn_rcpf(vm), r256 = 256.0f * rv, z = sc.z * r256, w = sc.w * r256, bias = ok ? fp8_log2(vm) : -INFINITY;
-    /* the logits less `ref` */
-    auto logits = [&](float ref, v8f& u) __attribute__((always_inline)) {
+    /* Compute raw logits once so s[0..1], sc.x, sc.y, and bias die before the rescale diamond. */
+    v8f u;
+    float top;
+    {
         float kx = sc.x, ky = sc.y, kb = bias;
         each8([&](auto E) {
             constexpr int e = decltype(E)::value;
-            float x = __builtin_fmaf(__builtin_fmaf(row_share<e>(ky), s[1][e], row_share<e>(kx) * s[0][e]), qscale, row_share<e>(kb) - ref);
+            float x = __builtin_fmaf(__builtin_fmaf(row_share<e>(ky), s[1][e], row_share<e>(kx) * s[0][e]), qscale, row_share<e>(kb));
             row_share_near(x, kx, ky, kb);
             u[e] = x;
         });
-        float top = u[0];
+        top = u[0];
 #pragma unroll
         for (int e = 1; e < 8; ++e) top = fmaxf(top, u[e]);
-        return top;
-    };
-    v8f u;
-    if (wave_any(logits(R.m_ref, u) > 0.0f)) {
-        const float top = logits(0.0f, u), t = fmaxf(top, swap16_fi(top)), mnew = t > R.m_ref ? t + kRoom : R.m_ref, alpha = ex2(R.m_ref - mnew);
+    }
+    if (wave_any(top > R.m_ref)) {
+        const float t = fmaxf(top, swap16_fi(top)), mnew = t > R.m_ref ? t + kRoom : R.m_ref, alpha = ex2(R.m_ref - mnew);
 #pragma unroll
         for (int dt = 0; dt < 16; ++dt)
 #pragma unroll
             for (int e = 0; e < 8; ++e) R.acc[dt][e] *= alpha;
         R.l *= alpha;
         R.m_ref = mnew;
-#pragma unroll
-        for (int e = 0; e < 8; ++e) u[e] -= mnew;
     }
-    float p0[8], p1[8];
-    float kr = rv, kz = z, kw = w;
-    each8([&](auto E) { constexpr int e = decltype(E)::value; const float p = ex2(u[e]); R.l += row_share<e>(kr) * p; p0[e] = row_share<e>(kz) * p; p1[e] = row_share<e>(kw) * p; row_share_near(R.l, kr, kz, kw); });
+    /* Stream-pack p0/p1 directly into ph/pl two elements at a time (no p0[8]/p1[8] arrays). */
     fp8frag ph[2], pl[2];
-    int x0, x1, y0, y1;
-    split_fp8x4(p0[0], p0[1], p0[2], p0[3], x0, y0);
-    split_fp8x4(p0[4], p0[5], p0[6], p0[7], x1, y1);
-    ph[0] = fp8frag{ x0, x1 }; pl[0] = fp8frag{ y0, y1 };
-    split_fp8x4(p1[0], p1[1], p1[2], p1[3], x0, y0);
-    split_fp8x4(p1[4], p1[5], p1[6], p1[7], x1, y1);
-    ph[1] = fp8frag{ x0, x1 }; pl[1] = fp8frag{ y0, y1 };
+    float kr = rv, kz = z, kw = w;
+    auto pack_pair = [&](auto e0_c, auto hi_c, int h0_in, int l0_in, int h1_in, int l1_in,
+                         int& h0_out, int& l0_out, int& h1_out, int& l1_out) __attribute__((always_inline)) {
+        constexpr int e0 = decltype(e0_c)::value;
+        constexpr int e1 = e0 + 1;
+        constexpr bool kHiHalf = decltype(hi_c)::value;
+        const float p_a = ex2(u[e0] - R.m_ref);
+        R.l += row_share<e0>(kr) * p_a;
+        const float a0 = row_share<e0>(kz) * p_a;
+        const float b0 = row_share<e0>(kw) * p_a;
+        row_share_near(R.l, kr, kz, kw);
+        const float p_b = ex2(u[e1] - R.m_ref);
+        R.l += row_share<e1>(kr) * p_b;
+        const float a1 = row_share<e1>(kz) * p_b;
+        const float b1 = row_share<e1>(kw) * p_b;
+        row_share_near(R.l, kr, kz, kw);
+        const float ah0 = __uint_as_float(__float_as_uint(a0) & 0xFFF00000u);
+        const float ah1 = __uint_as_float(__float_as_uint(a1) & 0xFFF00000u);
+        h0_out = __builtin_amdgcn_cvt_pk_fp8_f32(ah0, ah1, h0_in, kHiHalf);
+        l0_out = __builtin_amdgcn_cvt_pk_fp8_f32(a0 - ah0, a1 - ah1, l0_in, kHiHalf);
+        const float bh0 = __uint_as_float(__float_as_uint(b0) & 0xFFF00000u);
+        const float bh1 = __uint_as_float(__float_as_uint(b1) & 0xFFF00000u);
+        h1_out = __builtin_amdgcn_cvt_pk_fp8_f32(bh0, bh1, h1_in, kHiHalf);
+        l1_out = __builtin_amdgcn_cvt_pk_fp8_f32(b0 - bh0, b1 - bh1, l1_in, kHiHalf);
+    };
+    int h00, l00, h10, l10, h01, l01, h11, l11;
+    pack_pair(std::integral_constant<int, 0>{}, std::false_type{}, fp8_blank(), fp8_blank(), fp8_blank(), fp8_blank(), h00, l00, h10, l10);
+    pack_pair(std::integral_constant<int, 2>{}, std::true_type{},  h00, l00, h10, l10, h00, l00, h10, l10);
+    pack_pair(std::integral_constant<int, 4>{}, std::false_type{}, fp8_blank(), fp8_blank(), fp8_blank(), fp8_blank(), h01, l01, h11, l11);
+    pack_pair(std::integral_constant<int, 6>{}, std::true_type{},  h01, l01, h11, l11, h01, l01, h11, l11);
+    ph[0] = fp8frag{ h00, h01 }; pl[0] = fp8frag{ l00, l01 };
+    ph[1] = fp8frag{ h10, h11 }; pl[1] = fp8frag{ l10, l11 };
 #pragma unroll
     for (int p = 0; p < 8; ++p) {
         union { v8s v; uint32_t w[4]; } t;

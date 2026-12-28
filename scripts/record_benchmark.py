@@ -78,7 +78,7 @@ MODEL_CATALOG: dict[str, dict[str, Any]] = {
         "default_live": True,
         "role": "220B MoE + Engram + DFly2.1 (`4.66 bpw` IQR-V4 `v2`, 154 GiB, 256K i8 KV)",
         "weights_md": "[`hy41-flash-iqr-v4-4.66bpw.rad`](https://huggingface.co/Pearcenator/Hy4.1-flash-IQR-V4-4.66bpw-RAD)",
-        "readme_notes": "5p (`spec=5`, `mb=8k`, `hp=24576`, `RADIANCE_HY4_INDEXER=fp8`), `p99 16.6 ms`, `mean KLD 0.07703` / `94.35%` top-1",
+        "readme_notes": "5p (`spec=5`, `mb=8k`, `hp=24576`, `RADIANCE_HY4_INDEXER=fp8`), `p99 16.6 ms`, `non-DSA-flip KLD ~0.0103` (`97.9%` top-1; `64K sparse-DSA mean KLD 0.07703` / `94.35%` top-1)",
     },
     "hy4-flash-ar": {
         "name": "Hy4 Flash Auto Router",
