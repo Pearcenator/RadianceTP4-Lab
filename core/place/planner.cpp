@@ -1180,6 +1180,27 @@ int Planner::assign_expert_tiered(Plan* p) {
             return RAD_E_NOMEM;
         }
     }
+    /* Byte-budget safety (Wave 18 review): preserving the shadow SLOT total does not
+     * preserve shadow BYTES. In pass 2 a class can flip to the hot bound (resident/4 ->
+     * resident) and stride-proportional redistribution moves slots from light to heavy
+     * classes, so k.spare can exceed the pass-1 spare the second pass was sized against
+     * (room0 - k.spare) and fixed + k.used + k.spare can overflow vram_budget when
+     * k.file == 0, where the loop above does not run. Re-fit by stepping the resident
+     * cap down one at a time (as for the file buffers): per-class residents, and hence
+     * every shadow base/upper, are non-increasing as the cap falls, so k.spare is
+     * non-increasing and the loop terminates within k.residents iterations. */
+    if (p->vram_budget > 0 && fixed + k.used + k.spare + k.file > p->vram_budget) {
+        int64_t cap = k.residents;
+        while (fixed + k.used + k.spare + k.file > p->vram_budget && cap > 0)
+            k = fill(uncapped, --cap);
+        if (fixed + k.used + k.spare + k.file > p->vram_budget) {
+            p->notes.push_back(fmt("shadow and staging spares need %s beside %s of fixed "
+                                   "weights, against a weights pool of %s",
+                                   humanb(k.spare + k.file).c_str(), humanb(fixed).c_str(),
+                                   humanb(p->vram_budget).c_str()));
+            return RAD_E_NOMEM;
+        }
+    }
     return rc;
 }
 
