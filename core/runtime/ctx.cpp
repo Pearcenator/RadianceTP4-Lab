@@ -1096,10 +1096,17 @@ int Ctx::lane_init() {
         return rc;
     };
     RAD_TRY(rad_dev_set(device_));
-    /* High priority on the collective overlap lane so small TP all-reduce grids dispatch across
-     * all ranks in lockstep instead of stalling behind thousands of normal-priority compute
-     * workgroups on lane 0 (lane 0 stays normal priority so it never preempts the mover). */
-    RAD_TRY(rad_stream_create(&lane1_, 1));
+    /* Normal priority by default on gfx1201: a high-priority overlap stream can CWSR-preempt
+     * a >192-VGPR kernel (moe_iqr_kernel), which has been observed to cause a MES REMOVE_QUEUE
+     * hang and MODE1 GPU reset on R9700 TP4 under RADIANCE_HY4_PREFILL_PIPE=1. Lane 0 is also
+     * normal priority, so neither lane can preempt the other's large-VGPR compute kernels.
+     * Explicit opt-in back to high priority for lockstep TP all-reduce dispatch (A/B): set
+     * RADIANCE_LANE1_HIGH_PRIO=1 (legacy RADIANCE_LANE1_NORMAL_PRIO=0 is also honored). */
+    const char* lane1_high = std::getenv("RADIANCE_LANE1_HIGH_PRIO");
+    const char* lane1_normal = std::getenv("RADIANCE_LANE1_NORMAL_PRIO");
+    const bool lane1_is_high = (lane1_high && lane1_high[0] == '1') ||
+                               (lane1_normal && lane1_normal[0] == '0');
+    RAD_TRY(rad_stream_create(&lane1_, lane1_is_high ? 1 : 0));
     own_lane1_ = true;
     /* Local scope: a lane join only orders this card's two queues. */
     for (int i = 0; i < 2; ++i) {
