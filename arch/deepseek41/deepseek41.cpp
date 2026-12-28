@@ -455,7 +455,7 @@ struct Dsp {
     rad_op embed = 0, embed_ar = 0, expand = 0, pre0 = 0, pre1 = 0, shared_one = 0, q_tab = 0, poff_op = 0, apos_op = 0;
     /* poff (row % block) and the shared arm's ones plane are row-constant: filled once at Q rows
      * on the first query pass, then read as-is by every later one. */
-    bool poff_done = false, ones_done = false;
+    bool poff_done_unused = false;
     rad_op head_qa = 0, head_cast = 0;   /* an IQ8R head's quantiser and cast (head_iq8r_declare) */
     rad_op contract = 0, fnorm = 0, cn_fin = 0, pcn_fin = 0, ar_pcn_fin = 0, gather = 0, head = 0, topk = 0, pgather = 0, merge = 0, select = 0,
            couple = 0;
@@ -3227,10 +3227,7 @@ static int dsp_declare(RadBuilder* b, Model& m, const RadBuildCtx* ctx) {
     d.oa = bf("dspark_attn_o_lora", { Q, m.gr * c.o_rank });
     if (m.gr > 1) d.oa_g = bf("dspark_attn_o_lora_g", { Q, c.o_rank });
     d.attn_out = bf("dspark_attn_out", { Q, D });
-    const char* dp_env = getenv("RADIANCE_DS41_DSPARK_PERSIST");
-    const bool dspark_persist = dp_env && *dp_env && *dp_env != '0';
-    d.poff = dspark_persist ? decl_b(b, nm.f("dspark_pos_offset"), RAD_I32, { Q, 1 }, RAD_BUF_PERSIST)
-                            : decl_b(b, nm.f("dspark_pos_offset"), RAD_I32, { Q, 1 });
+    d.poff = decl_b(b, nm.f("dspark_pos_offset"), RAD_I32, { Q, 1 });
     d.apos = decl_b(b, nm.f("dspark_attn_pos"), RAD_I32, { Q, 1 });
     {
         MoeQ::Src s0{};
@@ -3303,8 +3300,7 @@ static int dsp_declare(RadBuilder* b, Model& m, const RadBuildCtx* ctx) {
         mw.sff.s8 = decl_b(b, nm.f("dspark_shared_ff.s8"), RAD_F32, { Q, scale_groups(g.n_ff) });
     }
     mw.sout = bf("dspark_shared_out", { Q, D });
-    mw.sgate = dspark_persist ? decl_b(b, nm.f("dspark_shared_one"), RAD_BF16, { Q, 1 }, RAD_BUF_PERSIST)
-                              : bf("dspark_shared_one", { Q, 1 });
+    mw.sgate = bf("dspark_shared_one", { Q, 1 });
     d.fin = bf("dspark_final", { Q, D });
     /* Persistent when --draft-confidence / RADIANCE_DS41_CONF_HEAD=1 asks to read head rows back;
      * otherwise alias transient d.x so default op-graph hashes and VRAM arena stay unchanged. */
@@ -4376,23 +4372,9 @@ static void dsp_query(RadCtx* x, Model& m, const RadBatch* batch) {
     for (int64_t i = 0; i < c.hc; ++i) RAD_ISSUE_N(x, d.expand, T, brows(d.x, T), bcol(d.h0, i * D, D, T));
     RAD_ISSUE_N(x, d.pre0, T, brows(d.pre_f, T));
     RAD_ISSUE_N(x, d.pre1, T, bcol(d.pre_f, 0, 1, T));
-    const char* dp_env = getenv("RADIANCE_DS41_DSPARK_PERSIST");
-    const bool dspark_persist = dp_env && *dp_env && *dp_env != '0';
-    if (d.shared_one) {
-        if (!dspark_persist) {
-            RAD_ISSUE_N(x, d.shared_one, T, brows(d.mw.sgate, T));
-        } else if (!d.ones_done) {
-            RAD_ISSUE_N(x, d.shared_one, d.Q, brows(d.mw.sgate, d.Q));
-            d.ones_done = true;
-        }
-    }
+    if (d.shared_one) RAD_ISSUE_N(x, d.shared_one, T, brows(d.mw.sgate, T));
     if (!m.zero) RAD_ISSUE_N(x, d.q_tab, T, pos, brows(m.cs_a, g.max_ctx));
-    if (!dspark_persist) {
-        RAD_ISSUE_N(x, d.poff_op, T, brows(d.poff, T));
-    } else if (!d.poff_done) {
-        RAD_ISSUE_N(x, d.poff_op, d.Q, brows(d.poff, d.Q));
-        d.poff_done = true;
-    }
+    RAD_ISSUE_N(x, d.poff_op, T, brows(d.poff, T));
     RAD_ISSUE_N(x, d.apos_op, T, pos, brows(d.poff, T), brows(d.apos, T));
 
     /* Set where the previous stage's tail issued a connection's had_quant form (conn_hq). */
