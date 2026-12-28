@@ -1096,16 +1096,21 @@ int Ctx::lane_init() {
         return rc;
     };
     RAD_TRY(rad_dev_set(device_));
-    /* Normal priority by default on gfx1201: a high-priority overlap stream can CWSR-preempt
-     * a >192-VGPR kernel (moe_iqr_kernel), which has been observed to cause a MES REMOVE_QUEUE
-     * hang and MODE1 GPU reset on R9700 TP4 under RADIANCE_HY4_PREFILL_PIPE=1. Lane 0 is also
-     * normal priority, so neither lane can preempt the other's large-VGPR compute kernels.
-     * Explicit opt-in back to high priority for lockstep TP all-reduce dispatch (A/B): set
-     * RADIANCE_LANE1_HIGH_PRIO=1 (legacy RADIANCE_LANE1_NORMAL_PRIO=0 is also honored). */
+    /* Normal priority by default on gfx12xx (RDNA 4): a high-priority overlap stream can
+     * CWSR-preempt a >192-VGPR kernel (moe_iqr_kernel), causing a MES REMOVE_QUEUE hang and
+     * MODE1 GPU reset on R9700 TP4 under RADIANCE_HY4_PREFILL_PIPE=1. Non-gfx12 GPUs keep
+     * high priority (1) for lockstep TP all-reduce dispatch. Explicit override: set
+     * RADIANCE_LANE1_HIGH_PRIO=1/0 (legacy RADIANCE_LANE1_NORMAL_PRIO=1/0 is also honored). */
+    RadDeviceProps l1_props{};
+    const bool is_gfx12 = rad_dev_props(device_, &l1_props) >= 0 &&
+                          std::strncmp(l1_props.arch, "gfx12", 5) == 0;
     const char* lane1_high = std::getenv("RADIANCE_LANE1_HIGH_PRIO");
     const char* lane1_normal = std::getenv("RADIANCE_LANE1_NORMAL_PRIO");
-    const bool lane1_is_high = (lane1_high && lane1_high[0] == '1') ||
-                               (lane1_normal && lane1_normal[0] == '0');
+    bool lane1_is_high = !is_gfx12;
+    if (lane1_high && *lane1_high)
+        lane1_is_high = (lane1_high[0] == '1');
+    else if (lane1_normal && *lane1_normal)
+        lane1_is_high = (lane1_normal[0] != '1');
     RAD_TRY(rad_stream_create(&lane1_, lane1_is_high ? 1 : 0));
     own_lane1_ = true;
     /* Local scope: a lane join only orders this card's two queues. */

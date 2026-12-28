@@ -1334,10 +1334,11 @@ bool Scheduler::publish_prefix(SchedReq& s) {
                  * so callers opting into a shared-head checkpoint can still resume there. */
                 const int64_t prompt_done =
                     std::min<int64_t>(s.req->n_computed, (int64_t)s.req->prompt.size());
-                n_pub = geo_.grid_floor(prompt_done);
+                const int64_t cap_done = (upto > 0 && upto < prompt_done) ? upto : prompt_done;
+                n_pub = geo_.grid_floor(cap_done);
                 if (s.req->checkpoint_at > 0 && geo_.quantum > 0) {
                     const int64_t keep = s.req->checkpoint_at / geo_.quantum * geo_.quantum;
-                    if (keep <= prompt_done && keep > n_pub) n_pub = keep;
+                    if (keep <= cap_done && keep > n_pub) n_pub = keep;
                 }
                 if (n_pub <= 0) return false;
             }
