@@ -877,6 +877,15 @@ struct MoeQ {
                             const Beside* beside = nullptr, bool ext_scatter = false) const;
     void pass_gemms(RadCtx* c, int64_t T, int64_t r0, int64_t rows, bool own_ar,
                     const Beside* beside, const PassPrepState& ps) const;
+    /* Pre-attention expert prefetch (W25-3, arXiv 2511.10676): predict THIS layer's experts
+     * from the pre-attention normed input `h` (the attention block's input) and release the
+     * DMA immediately, so the copies cross the link under the attention that follows instead
+     * of under this layer's own streamed experts. Opt-in only: RADIANCE_MOE_PREATTN_PREFETCH=1
+     * (unset/0: no call at all, the graph and behaviour are bit-identical). Only fires with a
+     * prefetch descriptor (xp.n_parts > 0, as declare() gates) and decode-sized rows
+     * (<= 32, rad::kXpMaxRows); the caller gates on phase. Patch-only-on-done-word in
+     * rad_expert_prefetch_step keeps outputs exact: a late or wrong prediction is unused. */
+    void preattn_prefetch(RadCtx* c, rad_buf h, int64_t r0, int64_t rows, int64_t n_embd) const;
     /* The heat engine's handoff, after a step's last pass (step() says what it reports). */
     void route_report(RadCtx* c) const;
     bool issues_ar(int64_t T, int64_t /*rows*/) const {
@@ -3187,6 +3196,15 @@ inline void MoeQ::shared_up(RadCtx* c_, int64_t T, int64_t r0, int64_t rows,
  *
  * The expert buffers are addressed from zero, not `r0`: they are a pass tall and `sorted_tok` is
  * pass-relative. Only step-tall operands (residual stream, normed input) carry the offset. */
+inline void MoeQ::preattn_prefetch(RadCtx* c_, rad_buf h, int64_t r0, int64_t rows,
+                                   int64_t n_embd) const {
+    const char* e = std::getenv("RADIANCE_MOE_PREATTN_PREFETCH");
+    if (!e || std::strcmp(e, "1") != 0) return;
+    if (!c_ || !h || rows <= 0 || rows > 32 || n_embd <= 0 || xp.n_parts <= 0) return;
+    (void)rad_expert_prefetch(c_, &xp, h, r0, rows, n_embd);
+    (void)rad_expert_prefetch_mark(c_);
+}
+
 inline void MoeQ::pass(RadCtx* c_, int64_t T, int64_t r0, int64_t rows, bool own_ar,
                           const Beside* beside, bool ext_scatter) const {
     const PassPrepState ps = pass_prep(c_, T, r0, rows, beside, ext_scatter);

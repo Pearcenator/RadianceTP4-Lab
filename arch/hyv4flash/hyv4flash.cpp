@@ -1404,6 +1404,13 @@ static void step(RadCtx* c, const RadBatch* batch) {
         l.t_attn_post.step(c, brows(m.tr.post, T), T);
         if (!entered_layer)
             RAD_ISSUE_N(c, l.op_attn_norm, T, brows(m.tr.x, T), RAD_W(l.attn_gain), brows(m.tr.xn, T));
+        /* W25-3: m.tr.xn (this layer's pre-attention normed input, just written above or
+         * by the previous junction) predicts this MoE layer's own experts before
+         * l.attn.front; the DMA then runs under the attention. Decode only; the helper
+         * gates on RADIANCE_MOE_PREATTN_PREFETCH=1, the xp descriptor and rows <= 32,
+         * so unset/0 leaves the graph untouched. */
+        if (batch->phase == RAD_PHASE_DECODE && l.ffn.moe_layer)
+            l.ffn.moe.preattn_prefetch(c, m.tr.xn, 0, T, E);
         StepPlan lp = p;
         const int32_t* meta = (i + 1 == m.layers.size() && m.tail_meta && p.P)
                                   ? static_cast<const int32_t*>(rad_buf_host_ptr(c, m.tail_meta))

@@ -3972,3 +3972,32 @@ TEST(ds41_xp_next_chains_trunk_layers_only_when_opted_in) {
     if (old) setenv("RADIANCE_DS41_XP_NEXT", saved.c_str(), 1);
     else unsetenv("RADIANCE_DS41_XP_NEXT");
 }
+
+/* W25-3: MoeQ::preattn_prefetch fires this layer's own xp prediction + mark only
+ * behind RADIANCE_MOE_PREATTN_PREFETCH=1 with a descriptor and decode rows; unset/0
+ * (or no descriptor, or rows > 32) issues nothing, so the default graph is untouched. */
+TEST(ds41_preattn_prefetch_opt_in_only) {
+    const char* old = std::getenv("RADIANCE_MOE_PREATTN_PREFETCH");
+    const std::string saved = old ? old : "";
+    rad::arch::MoeQ q;
+    q.xp.n_parts = 4;
+    auto run = [&](const char* val, int64_t rows) {
+        if (val) setenv("RADIANCE_MOE_PREATTN_PREFETCH", val, 1);
+        else unsetenv("RADIANCE_MOE_PREATTN_PREFETCH");
+        g_xp_prefetch_calls = g_xp_mark_calls = 0;
+        q.preattn_prefetch(reinterpret_cast<RadCtx*>(1), 1, 0, rows, 256);
+        return std::pair<int, int>{g_xp_prefetch_calls, g_xp_mark_calls};
+    };
+    auto check = [&](const std::pair<int, int>& got, int p, int m) {
+        CHECK_EQ(got.first, p);
+        CHECK_EQ(got.second, m);
+    };
+    check(run(nullptr, 1), 0, 0);
+    check(run("0", 1), 0, 0);
+    check(run("1", 1), 1, 1);
+    check(run("1", 33), 0, 0);
+    q.xp.n_parts = 0;
+    check(run("1", 1), 0, 0);
+    if (old) setenv("RADIANCE_MOE_PREATTN_PREFETCH", saved.c_str(), 1);
+    else unsetenv("RADIANCE_MOE_PREATTN_PREFETCH");
+}
