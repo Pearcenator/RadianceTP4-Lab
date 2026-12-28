@@ -17,6 +17,8 @@
 #include "lq_ggml_dequant.h"
 #include "lq_ggml_planes.h"
 
+#include <cmath>
+#include <cstring>
 #include <vector>
 
 using namespace avx;
@@ -109,6 +111,49 @@ int gemm_ggml_impl(const RadArgs* a, const char* nN, const char* nK) {
 }  // namespace
 
 AVX_KERNEL(gemm_nt_ggml) { return gemm_ggml_impl(a, "N", "K"); }
+
+AVX_KERNEL(gemm_nt_ggml_gated) {
+    if (!rad_args_have(a, 3)) return RAD_E_INVAL;
+    const RadTensor &x = a->t[0], &w = a->t[1], &y = a->t[2];
+    const lq::ggml::PlaneKind* k = kind_of(a);
+    const int64_t M = band_rows(x.rank >= 1 ? x.shape[0] : 0, p_int(a, "M", 0));
+    const int64_t N = p_int(a, "N", 0), K = p_int(a, "K", 0);
+    if (!k || M <= 0 || M > 48 || N <= 0 || K <= 0 || K % k->block || x.rank != 2 || x.shape[1] != K ||
+        y.rank != 2 || y.shape[1] != N || y.shape[0] < M || w.rank != 2 || w.shape[0] != 2 * N)
+        return RAD_E_SHAPE;
+    if (std::strcmp(k->name, "q6_K") && std::strcmp(k->name, "q8_0")) return RAD_E_DTYPE;
+    const int64_t rb = K / k->block * (int64_t)k->block_bytes;
+    const bool native = w.dtype == RAD_U8;
+    if (native ? (w.shape[1] != rb && w.shape[1] != K) : w.shape[1] != K) return RAD_E_SHAPE;
+    const lq::ggml::DequantFn dq = lq::ggml::dequant_of(k->type);
+    const Mat ma = as_mat(&x, K);
+    const int64_t y_rs = y.rank == 2 ? (y.stride[0] ? y.stride[0] : N) : N;
+    const int64_t y_cs = y.rank == 2 ? (y.stride[1] ? y.stride[1] : 1) : 1;
+    std::vector<float> gate((size_t)K), up((size_t)K);
+    for (int64_t n = 0; n < N; ++n) {
+        if (native) {
+            dq((const uint8_t*)w.data + n * rb, gate.data(), K);
+            dq((const uint8_t*)w.data + (n + N) * rb, up.data(), K);
+        } else {
+            const Mat mb = as_mat(&w, K);
+            for (int64_t i = 0; i < K; ++i) {
+                gate[(size_t)i] = ldt(&w, n * mb.rs + i * mb.cs);
+                up[(size_t)i] = ldt(&w, (n + N) * mb.rs + i * mb.cs);
+            }
+        }
+        for (int64_t m = 0; m < M; ++m) {
+            float ga = 0.0f, ua = 0.0f;
+            for (int64_t i = 0; i < K; ++i) {
+                const float xv = ldt(&x, m * ma.rs + i * ma.cs);
+                ga += xv * gate[(size_t)i];
+                ua += xv * up[(size_t)i];
+            }
+            const float sg = ga / (1.0f + std::exp(-ga));
+            stt(&y, m * y_rs + n * y_cs, sg * ua);
+        }
+    }
+    return RAD_OK;
+}
 
 /* logits_gemm over a head in llama.cpp's blocks: gemm_nt_ggml with N and K spelled n_vocab and
  * n_embd, the logits f32. */
@@ -254,7 +299,8 @@ AVX_KERNEL(moe_gemm_ggml) {
 
 #else  /* !AVX_HAVE_GGML: the ops have no row (avx_registry.cpp), so these never run. */
 
-AVX_KERNEL(gemm_nt_ggml)      { (void)a; return RAD_E_UNSUPPORTED; }
+AVX_KERNEL(gemm_nt_ggml)       { (void)a; return RAD_E_UNSUPPORTED; }
+AVX_KERNEL(gemm_nt_ggml_gated) { (void)a; return RAD_E_UNSUPPORTED; }
 AVX_KERNEL(logits_gemm_ggml)  { (void)a; return RAD_E_UNSUPPORTED; }
 AVX_KERNEL(embed_lookup_ggml) { (void)a; return RAD_E_UNSUPPORTED; }
 AVX_KERNEL(moe_gemm_ggml)     { (void)a; return RAD_E_UNSUPPORTED; }

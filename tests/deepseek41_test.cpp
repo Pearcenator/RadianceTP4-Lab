@@ -3742,13 +3742,15 @@ TEST(ds41_xp_next_chains_trunk_layers_only_when_opted_in) {
         RadBuilder b;
         b.kv_block = 2;
         ds41_encs(b);
-        const RadBuildCtx build = ds41_ctx(RAD_BF16, 0, 1);
+        RadBuildCtx build = ds41_ctx(RAD_BF16, 0, 1);
+        build.max_spec = 3;
         CHECK_EQ(deepseek41::declare(&b, &dm.meta, &build), RAD_OK);
         const deepseek41::Model* m = deepseek41::models[0].get();
         CHECK(m != nullptr);
         if (!m) return nullptr;
         CHECK_EQ(m->layers.size(), (size_t)3);
         CHECK_EQ(m->dsp.st.size(), (size_t)1);
+        if (m->dsp.st.size() != 1) return nullptr;
         return m;
     };
     for (const char* off : { (const char*)nullptr, (const char*)"0" }) {
