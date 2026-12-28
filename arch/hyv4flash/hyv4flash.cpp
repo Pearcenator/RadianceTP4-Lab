@@ -1460,18 +1460,56 @@ static void step(RadCtx* c, const RadBatch* batch) {
             return;
         }
         if (!l.sliding) m.df.snap_step(c, (int)i, m.iw, lp.select, rows, direct);
-        l.attn.core(c, batch, lp, direct ? so.sel : m.iw.sel, m.iw.len,
-                    direct ? so.nsel : m.iw.nsel, jm, queries, rows,
-                    direct ? so.first : 0, direct ? so.first : 0);
+        /* Phase 2 (attention side): pure single-sequence absorbed prefill, front() already
+         * whole-T (all KV stored). Half 1 computes while lane 1 reduces half 1's w.o; then
+         * half 2, then both junctions. Excludes the dense() path (no slice cu form) and
+         * M-RoPE rope_pos steps (rope_pos_slice cannot offset). pass_key is 0 for prefill,
+         * so no recording replays a differently-shaped pass. */
+        const int64_t attn_R0 = (T / 2) & ~127;
+        const bool pipe_attn = jm && l.j_mid.op_ar_ov && m.g.world > 1 && m.prefill_pipe &&
+                               batch->phase == RAD_PHASE_PREFILL && lp.DT == 0 && lp.P == 1 &&
+                               lp.T == T && T >= 512 && (T & 127) == 0 &&
+                               (!lp.nonabs || lp.select) &&
+                               (lp.select || l.attn.pipe_r0_ready(attn_R0)) &&
+                               (!s.mrope || !batch->rope_pos) && !taps_on() && !m.calib.on() &&
+                               !batch->ckpt_cut && rows.ids == nullptr && rows.n == T;
+        if (pipe_attn) {
+            const int64_t R0 = attn_R0, R1 = T - R0;
+            auto on1 = [&](auto&& issue) {
+                rad_lane(c, 1);
+                rad_lane_join(c, 0, 1);
+                issue();
+                rad_lane(c, 0);
+            };
+            auto wait1 = [&] { rad_lane_join(c, 1, 0); };
+            const rad_buf sel_b = direct ? so.sel : m.iw.sel;
+            const rad_buf nsel_b = direct ? so.nsel : m.iw.nsel;
+            const int64_t sel0_b = direct ? so.first : 0;
+            l.attn.core_slice(c, batch, lp, sel_b, m.iw.len, nsel_b, queries, rows, 0, R0,
+                              sel0_b, sel0_b);
+            on1([&] { l.j_mid.add_reduce(c, 0, R0, /*ov=*/true); });
+            l.attn.core_slice(c, batch, lp, sel_b, m.iw.len, nsel_b, queries, rows, R0, R1,
+                              sel0_b, sel0_b);
+            wait1();
+            on1([&] { l.j_mid.add_reduce(c, R0, R1, /*ov=*/true); });
+            l.j_mid.junction_only(c, 0, R0);
+            wait1();
+            l.j_mid.junction_only(c, R0, R1);
+            l.attn.tail_taps(c, rows.n);
+        } else {
+            l.attn.core(c, batch, lp, direct ? so.sel : m.iw.sel, m.iw.len,
+                        direct ? so.nsel : m.iw.nsel, jm, queries, rows,
+                        direct ? so.first : 0, direct ? so.first : 0);
+            if (jm) {
+                l.j_mid.step(c, rows.n);
+                l.attn.tail_taps(c, rows.n);
+            }
+        }
         if (rows.ids)
             rows.spans([&](int64_t src, int64_t dst, int64_t n) {
                 move_rows(c, m.pack_h, m.tr.h, s.hc * E, src, dst, n);
                 move_rows(c, m.pack_post, m.tr.post, s.hc, src, dst, n);
             });
-        if (jm) {
-            l.j_mid.step(c, rows.n);
-            l.attn.tail_taps(c, rows.n);
-        }
         m.calib.after_attn(c, (int)i, rows.n);
         if (!jm) l.hc_attn.post_add(c, m.tr.y, m.tr.post, m.tr.h, rows.n);
         l.t_mid.step(c, brows(m.tr.h, rows.n), rows.n);
