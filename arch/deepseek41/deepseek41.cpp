@@ -3781,8 +3781,21 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
     const int64_t v0 = g.vocab_off, v1 = g.vocab_off + g.n_vocab;
     m.token = lw(b, m, nm.f("token_embd.weight"), g.n_vocab, D, grp_model(), RAD_SHARD_ROW, v0, v1,
                  false, RAD_ACCESS_VOCAB);
-    m.head = lw(b, m, nm.f("output.weight"), g.n_vocab, D, grp_model(), RAD_SHARD_ROW, v0, v1, false,
-                RAD_ACCESS_VOCAB);
+    const char* hname = nm.f("output.weight");
+    if (map_copy(b, hname, ckpt_name(hname)) != RAD_OK) return RAD_E_INVAL;
+    RadEncoding he{};
+    if ((D % 128) == 0 && weight_enc(b, hname, &he) &&
+        (rotated_plain_i8_enc(he) || linear_is_w8(he))) {
+        /* Plain i8 / i8a8h head: declare whole weight (codes + scale) so logits_gemm_i8 /
+         * logits_gemm_i8h (r4d_rad_layout_i8[h]_logits) receives both planes instead of lw()'s
+         * single-plane "codes" view. BF16, GGML (q8_0), IQ8R, and Trellis keep lw() unchanged. */
+        m.head = decl_view(b, hname, nullptr, nullptr, RAD_I8, { g.n_vocab, D }, RAD_ACCESS_VOCAB,
+                           g.world > 1 ? RAD_SHARD_ROW : RAD_SHARD_NONE, grp_model());
+        if (m.head && g.world > 1 && rad_weight_shard_span(b, m.head, v0, v1) != RAD_OK) m.head = 0;
+    } else {
+        m.head = lw(b, m, hname, g.n_vocab, D, grp_model(), RAD_SHARD_ROW, v0, v1, true,
+                    RAD_ACCESS_VOCAB);
+    }
     if (!m.token || !m.head) return RAD_E_INVAL;
     if (head_is_iq8r(b, m) || (m.wsc.count(m.head) && m.wrb.count(m.head) && m.wrb.at(m.head) > 1)) {
         /* shared by the trunk's head and the drafter's: one slice wide, reused from row 0 each slice */

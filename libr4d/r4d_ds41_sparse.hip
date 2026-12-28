@@ -208,7 +208,7 @@ template <int DPT, bool LF8>
 __device__ __forceinline__ uint32_t ds_kcols(const uint16_t* p, int dcol, bool f8, bool packed, bool wf8 = false) {
     if (wf8 && !f8) {
         const unsigned char* b = (const unsigned char*)p;
-        const float sc = ds_e4m3s(b[512 + dcol / 32]);
+        const float sc = ds_ue8m0s(b[512 + dcol / 32]);
         const uint32_t c = DPT == 2 ? (uint32_t)*(const uint16_t*)(b + dcol) : (uint32_t)b[dcol];
         return ds_f8w<false>(c, sc) & (DPT == 2 ? 0xffffffffu : 0xffffu);
     }
@@ -235,7 +235,7 @@ __device__ __forceinline__ uint32_t ds_gld8(const void* p, long off) {
  * 8 codes at byte 8*chunk as a bf16 uint4, and 64 codes at byte col as 8 uint4s. */
 __device__ __forceinline__ uint4 ds_win_8(const uint16_t* p, int chunk) {
     const uint4 w = ds_gld16(p, 8L * chunk);
-    const float sc = ds_e4m3s(ds_gld8(p, 512L + chunk / 4));
+    const float sc = ds_ue8m0s(ds_gld8(p, 512L + chunk / 4));
     return ds_f8x8(w.x, w.y, sc);
 }
 __device__ __forceinline__ void ds_win_ld64(uint4 (&kn)[8], const uint16_t* p, int col) {
@@ -1357,7 +1357,7 @@ __device__ __forceinline__ void ds_tile_ld(uint4& r, uint32_t& s, const uint16_t
 template <bool LF8>
 __device__ __forceinline__ uint4 ds_tile_cvt(uint4 r, uint32_t s, int lc, bool f8, bool wf8 = false) {
     if constexpr (!LF8) return r;
-    if (wf8 && !f8) return ds_f8x8(r.x, r.y, ds_e4m3s(s));
+    if (wf8 && !f8) return ds_f8x8(r.x, r.y, ds_ue8m0s(s));
     const uint4 x = ds_f8x8((lc & 1) ? r.z : r.x, (lc & 1) ? r.w : r.y, ds_e4m3s(s));
     return f8 ? x : r;
 }
@@ -3319,13 +3319,13 @@ int attn_body(const RadArgs* a, RadStream stream) {
         return ds_chain(a, s.M) ? verify_issue<1, true, r4dchain>(stream, s, stage)
                                 : verify_issue<1, true, R4dUnchained>(stream, s, stage);
     }
-    if(wf8 && lf8) {
-        /* Native FP8 window entries are read inline by the LF8 decode / WMMA /
-         * scalar kernels (ds_win_8 / ds_win_ld64 / ds_tile_ld wf8 paths, all
-         * behind LF8), so the BF16 widen is redundant there: skip it and read
-         * the packed window directly (wslot=264). BF16-latent passes keep
-         * the widen fallback: ds_wm_load_kn / ds_tile_ld read the window as
-         * BF16 when !LF8, so they must see the widened view. */
+    if (wf8 && (lf8 || !comp)) {
+        /* Native FP8 window entries (RAD_KVF_E4M3_UE8M0_32, 528B) are read inline by the
+         * LF8 decode / WMMA / scalar kernels (ds_win_8 / ds_win_ld64 / ds_tile_ld wf8 paths,
+         * all behind LF8), so the BF16 widen is redundant there: skip it and read the packed
+         * window directly (wslot=264). Window-only (!comp) layers have zero latent keys
+         * (nk == win) so they also use LF8=true inline. Compressed BF16-latent passes
+         * (comp && !lf8) keep the widen fallback because LF8=false reads the window as BF16. */
         s.wf8 = 1;
     }
     if(wf8 && !s.wf8) {
@@ -3347,6 +3347,7 @@ int attn_body(const RadArgs* a, RadStream stream) {
         if(rc!=RAD_OK)return rc;
         s.wc=(const uint16_t*)a->scratch;
     }
+    const bool f8_kernel = lf8 || (s.wf8 != 0);
     /* Prefill heights on WMMA (16-byte q and out rows); the decode band on the scalar kernels
      * below (libref's bits). */
     {
@@ -3357,7 +3358,7 @@ int attn_body(const RadArgs* a, RadStream stream) {
             const unsigned gy = (unsigned)(s.M < 65535 ? s.M : 65535);
             const dim3 grid((unsigned)((H + 15) / 16), gy);
             const float sl2 = (float)((double)scale * 1.4426950408889634);
-            if (lf8)
+            if (f8_kernel)
                 return R4D_EMIT(stream, (ds41_attn_sparse_sink_wm_kernel<true, true>), grid, dim3(128),
                                 (uint32_t)lds, s, sl2);
             return R4D_EMIT(stream, (ds41_attn_sparse_sink_wm_kernel<true, false>), grid, dim3(128),
@@ -3366,7 +3367,8 @@ int attn_body(const RadArgs* a, RadStream stream) {
     }
     /* Head group and d split by how many workgroups the rows give. Every choice sums each output
      * in the same order, so the bits do not depend on it. */
-    return ds_chain(a, s.M) ? attn_go<r4dchain>(stream, s, lf8) : attn_go<R4dUnchained>(stream, s, lf8);
+    return ds_chain(a, s.M) ? attn_go<r4dchain>(stream, s, f8_kernel)
+                            : attn_go<R4dUnchained>(stream, s, f8_kernel);
 }
 
 int index_short_sel_body(const RadArgs* a, RadStream stream) {
