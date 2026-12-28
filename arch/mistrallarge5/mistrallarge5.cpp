@@ -1802,6 +1802,14 @@ static void step(RadCtx* c, const RadBatch* batch) {
                             l.moe.moe.glm_router.projection, T);
         /* The previous write and both reads of a shortcut block see the block input. */
         l.mix_junc.step(c, T);
+        /* W26-1 (W25-3 transplant): m.act.x is this block's attention_norm output, just written
+         * by mix_junc -- the pre-attention normed input. On a shortcut-MoE SDSA block it
+         * predicts this layer's own experts before l.sdsa.step, so PCIe-tiered expert DMA
+         * (165.6 GiB Flash) runs under the whole SDSA attention block. MoeQ::preattn_prefetch
+         * gates on RADIANCE_MOE_PREATTN_PREFETCH=1, the xp descriptor and rows <= 32, so
+         * unset/0 leaves the graph untouched. GDP blocks keep the exact router prefetch below. */
+        if (batch->phase == RAD_PHASE_DECODE && l.bl.mixer == '*' && l.bl.ffn == 'E')
+            l.moe.moe.preattn_prefetch(c, m.act.x, 0, T, E);
         /* Router-before-mixer expert prefetch (TRACK 2A): on a shortcut-MoE block mix_junc has
          * just written m.route (shortcut_moe_pre_norm over the block input) -- this layer's own
          * router input, exact, before the mixer starts. Feed it to the existing expert-prefetch
