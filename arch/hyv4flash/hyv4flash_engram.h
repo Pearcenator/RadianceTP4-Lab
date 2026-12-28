@@ -147,7 +147,7 @@ struct EngramWire {
         }
         multi = (K >= 2) && maps_same && rad_op_declared(b, "engram_ids_multi");
         const int64_t id_rows = (multi ? K : 1) * T;
-        const int64_t ah_rows = (multi ? K : 1) * kAheadChunks * T;
+        const int64_t ah_rows = (multi ? K : 1) * engram_ahead_chunks() * T;
         ids = decl_b(b, nm.f("eg.ids"), RAD_I32, { id_rows, H }, RAD_BUF_TRANSIENT,
                      RAD_DOMAIN_HOST);
         ahead = decl_b(b, nm.f("eg.ids_ahead"), RAD_I32, { ah_rows, H }, RAD_BUF_TRANSIENT,

@@ -1746,7 +1746,7 @@ static int buffers(RadBuilder* b, Model& m) {
     }
     if (!c.ple.empty()) {
         m.ctok = db(nm.f("engram_tokens"), RAD_I32,
-                    { engram_ids_ahead_on(m) ? T * (1 + kAheadChunks) : T });
+                    { engram_ids_ahead_on(m) ? T * (1 + ahead_chunks()) : T });
         /* The gathered rows are host domain, as rad_block_ple.h's: a host gather (the table on the
          * disk or RAM tier) whose operands are all host-arena buffers joins on the last device op
          * that touched the host arena, where a device-domain operand drains the stream
@@ -2076,10 +2076,11 @@ static int layer(RadBuilder* b, Model& m, Layer& L, int l) {
          * rows are the next chunk's gather, and the walker reads them, so it lives as long as the
          * ids do and on the host side of the arena. */
         const bool ids_ahead = engram_ids_ahead_on(m);
+        const int64_t ah_c = ahead_chunks();
         if (ids_ahead)
-            L.ids_ahead = decl_b(b, nm.f("blk.%d.engram_ahead", l), RAD_I32, { kAheadChunks * T, H },
+            L.ids_ahead = decl_b(b, nm.f("blk.%d.engram_ahead", l), RAD_I32, { ah_c * T, H },
                                  RAD_BUF_PERSIST, RAD_DOMAIN_HOST);
-        std::vector<RadParam> eid_p{ RAD_RANGE("M", 1, ids_ahead ? T * (1 + kAheadChunks) : T),
+        std::vector<RadParam> eid_p{ RAD_RANGE("M", 1, ids_ahead ? T * (1 + ah_c) : T),
                                      RAD_INT("heads", H),
                                      RAD_INT("ngram", c.ngram), RAD_INT("eos", c.pad) };
         /* The last engram layer's ids are the last device op of the step's opening loop, so the cut
@@ -2994,8 +2995,12 @@ static int dsp_stage_ops(RadBuilder* b, Model& m, Layer& L, int st_idx) {
         /* dsp_query enforces T == S * d.block on the host before issuing any
          * op, so with d.block == 6 every runtime pass has exactly six rows
          * per sequence: the kernel's multi-sequence verify may take
-         * seq = grid.y / 6 with no device-side cu check (zero sync). */
-        if (d.block == 6) dsp_attn.push_back(RAD_INT("uniform_6", 1));
+         * seq = grid.y / 6 with no device-side cu check (zero sync).
+         * Emitted only when opt-in RADIANCE_DS41_VERIFY_MULTI=1 so default
+         * op-graph hashes stay unchanged. */
+        const char* vm_env = getenv("RADIANCE_DS41_VERIFY_MULTI");
+        if (d.block == 6 && vm_env && *vm_env && *vm_env != '0')
+            dsp_attn.push_back(RAD_INT("uniform_6", 1));
         L.attn = op(b, m.packed_window ? "attn_sparse_sink_packed" : "attn_sparse_sink", dsp_attn,
                     { L.sinks }, { d.q, d.apos }, { d.o });
         L.o_f = rope_rt(b, m, Q, g.n_head, hd, 1, 32, "fp8_e4m3", "ue8m0", d.o, m.cs_a);
@@ -3210,7 +3215,10 @@ static int dsp_declare(RadBuilder* b, Model& m, const RadBuildCtx* ctx) {
     d.oa = bf("dspark_attn_o_lora", { Q, m.gr * c.o_rank });
     if (m.gr > 1) d.oa_g = bf("dspark_attn_o_lora_g", { Q, c.o_rank });
     d.attn_out = bf("dspark_attn_out", { Q, D });
-    d.poff = decl_b(b, nm.f("dspark_pos_offset"), RAD_I32, { Q, 1 }, RAD_BUF_PERSIST);
+    const char* dp_env = getenv("RADIANCE_DS41_DSPARK_PERSIST");
+    const bool dspark_persist = dp_env && *dp_env && *dp_env != '0';
+    d.poff = dspark_persist ? decl_b(b, nm.f("dspark_pos_offset"), RAD_I32, { Q, 1 }, RAD_BUF_PERSIST)
+                            : decl_b(b, nm.f("dspark_pos_offset"), RAD_I32, { Q, 1 });
     d.apos = decl_b(b, nm.f("dspark_attn_pos"), RAD_I32, { Q, 1 });
     {
         MoeQ::Src s0{};
@@ -3283,7 +3291,8 @@ static int dsp_declare(RadBuilder* b, Model& m, const RadBuildCtx* ctx) {
         mw.sff.s8 = decl_b(b, nm.f("dspark_shared_ff.s8"), RAD_F32, { Q, scale_groups(g.n_ff) });
     }
     mw.sout = bf("dspark_shared_out", { Q, D });
-    mw.sgate = decl_b(b, nm.f("dspark_shared_one"), RAD_BF16, { Q, 1 }, RAD_BUF_PERSIST);
+    mw.sgate = dspark_persist ? decl_b(b, nm.f("dspark_shared_one"), RAD_BF16, { Q, 1 }, RAD_BUF_PERSIST)
+                              : bf("dspark_shared_one", { Q, 1 });
     d.fin = bf("dspark_final", { Q, D });
     /* Persistent when --draft-confidence / RADIANCE_DS41_CONF_HEAD=1 asks to read head rows back;
      * otherwise alias transient d.x so default op-graph hashes and VRAM arena stay unchanged. */
@@ -3975,7 +3984,7 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
             if (!m.ple_codes || !m.ple_scale || (tp && !m.ple_tab)) return RAD_E_INVAL;
         }
         m.tok_map = op(b, "token_map",
-                       { RAD_RANGE("M", 1, engram_ids_ahead_on(m) ? T * (1 + kAheadChunks) : T),
+                       { RAD_RANGE("M", 1, engram_ids_ahead_on(m) ? T * (1 + ahead_chunks()) : T),
                          RAD_INT("n_vocab", c.n_vocab) },
                        { m.tmap }, {}, { m.ctok });
     }
@@ -4344,12 +4353,20 @@ static void dsp_query(RadCtx* x, Model& m, const RadBatch* batch) {
     for (int64_t i = 0; i < c.hc; ++i) RAD_ISSUE_N(x, d.expand, T, brows(d.x, T), bcol(d.h0, i * D, D, T));
     RAD_ISSUE_N(x, d.pre0, T, brows(d.pre_f, T));
     RAD_ISSUE_N(x, d.pre1, T, bcol(d.pre_f, 0, 1, T));
-    if (d.shared_one && !d.ones_done) {
-        RAD_ISSUE_N(x, d.shared_one, d.Q, brows(d.mw.sgate, d.Q));
-        d.ones_done = true;
+    const char* dp_env = getenv("RADIANCE_DS41_DSPARK_PERSIST");
+    const bool dspark_persist = dp_env && *dp_env && *dp_env != '0';
+    if (d.shared_one) {
+        if (!dspark_persist) {
+            RAD_ISSUE_N(x, d.shared_one, T, brows(d.mw.sgate, T));
+        } else if (!d.ones_done) {
+            RAD_ISSUE_N(x, d.shared_one, d.Q, brows(d.mw.sgate, d.Q));
+            d.ones_done = true;
+        }
     }
     if (!m.zero) RAD_ISSUE_N(x, d.q_tab, T, pos, brows(m.cs_a, g.max_ctx));
-    if (!d.poff_done) {
+    if (!dspark_persist) {
+        RAD_ISSUE_N(x, d.poff_op, T, brows(d.poff, T));
+    } else if (!d.poff_done) {
         RAD_ISSUE_N(x, d.poff_op, d.Q, brows(d.poff, d.Q));
         d.poff_done = true;
     }

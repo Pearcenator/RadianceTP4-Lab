@@ -126,11 +126,17 @@ struct PleLayer {
      * RadBatch::n_ahead by the core. Clamped to what `b_ids` holds, so a larger offer only
      * shortens the queue. */
     static constexpr int64_t kAheadChunks = 4;
+    static int64_t ahead_chunks() {
+        const char* v = std::getenv("RADIANCE_ENGRAM_AHEAD_CHUNKS");
+        if (!v || !*v) return 2;
+        const long long x = std::atoll(v);
+        return x < 2 ? 2 : x > kAheadChunks ? kAheadChunks : x;
+    }
     /* The prompt that follows the step, bounded by what `b_ids` holds after the step's rows. */
     int64_t ahead_rows(const RadBatch* batch) const {
         const int64_t a = batch->n_ahead;
         if (a <= 0) return 0;
-        const int64_t cap = kAheadChunks * g.max_tok;
+        const int64_t cap = ahead_chunks() * g.max_tok;
         return a < cap ? a : cap;
     }
 
@@ -316,7 +322,7 @@ inline int PleLayer::declare(RadBuilder* b, Names& nm, const Geom& geom, const C
          * (RadBatch::n_ahead) for the reader to prefetch. */
         RadBufDecl d{};
         d.dtype = RAD_I32; d.rank = 2;
-        d.shape[0] = (1 + kAheadChunks) * g.max_tok; d.shape[1] = c.heads;
+        d.shape[0] = (1 + ahead_chunks()) * g.max_tok; d.shape[1] = c.heads;
         d.kind = RAD_BUF_PERSIST; d.domain = RAD_DOMAIN_HOST;
         b_ids = rad_decl_buffer(b, nm.f("ple_ids"), &d);
 
