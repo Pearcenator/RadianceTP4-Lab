@@ -1093,6 +1093,113 @@ TEST(ds41_engram_projection_is_row_sharded_at_one_token_steps) {
     }
 }
 
+/* RADIANCE_DS41_ENGRAM_SHARD_PF=1: a prefill chunk wider than the 96-row Engram band
+ * (T=256 on TP4, one Engram layer) sub-passes e_gemm1 + all_gather in 96/96/64-row
+ * slices instead of the 4x replicated full projection; unset or 0 issues exactly the
+ * stock program. */
+TEST(ds41_engram_shard_pf_slices_prefill_wider_than_96) {
+    struct Env {
+        bool existed = std::getenv("RADIANCE_DS41_ENGRAM_SHARD_PF") != nullptr;
+        std::string old = existed ? std::getenv("RADIANCE_DS41_ENGRAM_SHARD_PF") : "";
+        explicit Env(const char* v) { if (v) setenv("RADIANCE_DS41_ENGRAM_SHARD_PF", v, 1);
+                                      else unsetenv("RADIANCE_DS41_ENGRAM_SHARD_PF"); }
+        ~Env() { if (existed) setenv("RADIANCE_DS41_ENGRAM_SHARD_PF", old.c_str(), 1);
+                 else unsetenv("RADIANCE_DS41_ENGRAM_SHARD_PF"); }
+    };
+    /* One Engram projection's recorded issues: (rows, input offset, output offset). The
+     * row-sharded projection reads embd rows at the slice offset and writes ekv_part from
+     * row 0; its all_gather reads ekv_part from row 0 and writes ekv at the slice offset. */
+    struct Slice { int64_t rows = 0, in_off = 0, out_off = 0; };
+    struct Slices {
+        std::vector<Slice> rows_gemm;  /* gemm_nt over engram_kv_rows.weight */
+        std::vector<Slice> full_gemm;  /* gemm_nt over engram_kv.weight */
+        std::vector<Slice> gath;       /* all_gather */
+    };
+    const auto ends_with = [](const std::string& s, const char* suf) {
+        const std::string t(suf);
+        return s.size() >= t.size() && s.compare(s.size() - t.size(), t.size(), t) == 0;
+    };
+    for (int rank = 0; rank < 4; ++rank) {
+        auto wide = [&](int64_t T, std::vector<std::string>& out, Slices* slices = nullptr) {
+            StepRun s(rank, 4, T, false, true);
+            if (s.rc != RAD_OK) { CHECK_EQ(s.rc, RAD_OK); return; }
+            CHECK(steps_ok(s.steps));
+            auto k = kit(s.b, {}, { T }, 0);
+            const auto ws = run_passes(s.b, deepseek41::step, { k.get() }, rank, 4);
+            CHECK(steps_ok(ws));
+            if (ws.size() != 1) { CHECK_EQ(ws.size(), (size_t)1); return; }
+            out = issued_ops(s.b, *ws[0]);
+            if (!slices) return;
+            for (const auto& i : ws[0]->issues) {
+                const RecOp* o = s.b.op_of(i.op);
+                if (!o) continue;
+                if (o->op == "gemm_nt" && i.opd.size() == 3 && i.opd[1].kind == RAD_OPK_WEIGHT &&
+                    i.opd[1].handle >= 1 && i.opd[1].handle <= (int64_t)s.b.weights.size()) {
+                    const std::string& wn = s.b.weights[i.opd[1].handle - 1].name;
+                    if (ends_with(wn, "engram_kv_rows.weight"))
+                        slices->rows_gemm.push_back({ i.opd[0].rows, i.opd[0].offset, i.opd[2].offset });
+                    else if (ends_with(wn, "engram_kv.weight"))
+                        slices->full_gemm.push_back({ i.opd[0].rows, i.opd[0].offset, i.opd[2].offset });
+                } else if (o->op == "all_gather" && i.opd.size() >= 2) {
+                    slices->gath.push_back({ i.opd[0].rows, i.opd[0].offset, i.opd[1].offset });
+                }
+            }
+        };
+        const auto check_slices = [&](const Slices& sl, const std::vector<int64_t>& want_rows) {
+            REQUIRE_EQ(sl.rows_gemm.size(), want_rows.size());
+            REQUIRE_EQ(sl.gath.size(), want_rows.size());
+            for (size_t j = 0; j < want_rows.size(); ++j) {
+                CHECK_EQ(sl.rows_gemm[j].rows, want_rows[j]);
+                CHECK_EQ(sl.gath[j].rows, want_rows[j]);
+                CHECK_EQ(sl.gath[j].in_off, (int64_t)0);        /* ekv_part reused from row 0 */
+                CHECK_EQ(sl.rows_gemm[j].out_off, (int64_t)0);  /* ekv_part reused from row 0 */
+                if (j) {
+                    CHECK(sl.rows_gemm[j].in_off > sl.rows_gemm[j - 1].in_off);  /* embd slice offset */
+                    CHECK(sl.gath[j].out_off > sl.gath[j - 1].out_off);          /* ekv slice offset */
+                } else {
+                    CHECK_EQ(sl.rows_gemm[j].in_off, (int64_t)0);
+                    CHECK_EQ(sl.gath[j].out_off, (int64_t)0);
+                }
+            }
+        };
+        std::vector<std::string> stock_ops, got;
+        Slices stock_sl, got_sl;
+        { Env e(nullptr); wide(256, stock_ops, &stock_sl);
+          CHECK_EQ(count_issued(stock_ops, "all_gather"), 0);
+          REQUIRE_EQ(stock_sl.full_gemm.size(), (size_t)1);   /* one replicated full projection */
+          CHECK_EQ(stock_sl.full_gemm[0].rows, (int64_t)256);
+          CHECK_EQ(stock_sl.rows_gemm.size(), (size_t)0);
+          CHECK_EQ(stock_sl.gath.size(), (size_t)0); }
+        { Env e("0"); wide(256, got);
+          CHECK(got == stock_ops); }
+        { Env e("1"); wide(256, got, &got_sl);
+          /* 3 slices replace the 1 full gemm_nt and add 3 all_gather: +2 gemm_nt, +3
+           * all_gather, +5 ops total -- not +3. */
+          CHECK_EQ(count_issued(got, "all_gather"), 3);   /* ceil(256 / 96) */
+          CHECK_EQ(count_issued(got, "gemm_nt"), count_issued(stock_ops, "gemm_nt") + 2);
+          CHECK_EQ(got.size(), stock_ops.size() + (size_t)5);
+          CHECK_EQ(got_sl.full_gemm.size(), (size_t)0);
+          check_slices(got_sl, { 96, 96, 64 }); }
+        /* Boundary widths: 97 splits 96 + 1, 192 splits 96 + 96; each is 2 slices
+         * replacing 1 full gemm_nt: +1 gemm_nt, +2 all_gather, +3 ops total. */
+        for (int64_t T : { (int64_t)97, (int64_t)192 }) {
+            std::vector<std::string> base, sharded;
+            Slices base_sl, sharded_sl;
+            { Env e(nullptr); wide(T, base, &base_sl); }
+            { Env e("1"); wide(T, sharded, &sharded_sl); }
+            CHECK_EQ(count_issued(base, "all_gather"), 0);
+            REQUIRE_EQ(base_sl.full_gemm.size(), (size_t)1);
+            CHECK_EQ(base_sl.full_gemm[0].rows, T);
+            CHECK_EQ(count_issued(sharded, "all_gather"), 2);
+            CHECK_EQ(count_issued(sharded, "gemm_nt"), count_issued(base, "gemm_nt") + 1);
+            CHECK_EQ(sharded.size(), base.size() + (size_t)3);
+            CHECK_EQ(sharded_sl.full_gemm.size(), (size_t)0);
+            check_slices(sharded_sl, T == 97 ? std::vector<int64_t>{ 96, 1 }
+                                             : std::vector<int64_t>{ 96, 96 });
+        }
+    }
+}
+
 /* RADIANCE_DS41_STEP_TRIM is a bit a trim, each off by default: unset or 0, every rank of one and
  * of three declares and issues the stock program. Bit 4 fills the shared arm's ones plane once a
  * step, so a step issues a fill a layer fewer and one more. Bit 2 declares the routing table, a

@@ -1995,6 +1995,18 @@ static bool engram_gath_multi_on() {
     return on;
 }
 
+/* RADIANCE_DS41_ENGRAM_SHARD_PF=1 (default 0): prefill chunks wider than kArPcnMaxRows
+ * sub-pass the row-sharded Engram projection in <=96-row slices instead of falling back to
+ * the replicated full projection on every rank. No declaration changes: ekv_part already
+ * holds one 96-row band, e_gemm1's M range tops at 96 and all_gather's numel range at
+ * 96 * e_cols, and ekv already spans the full T; each slice reuses ekv_part from row 0 and
+ * writes its rows of ekv at the slice offset. Read live (not cached) so a step sees the
+ * value in force when it issues. */
+static bool engram_shard_pf_on() {
+    const char* v = std::getenv("RADIANCE_DS41_ENGRAM_SHARD_PF");
+    return v && std::strcmp(v, "1") == 0;
+}
+
 static int layer(RadBuilder* b, Model& m, Layer& L, int l) {
     auto& g = m.g;
     auto& nm = m.nm;
@@ -4900,12 +4912,30 @@ static void step(RadCtx* x, const RadBatch* batch) {
             const bool gath_ok = !m.ekv_full || T == 1 ||
                 (engram_gath_multi_on() && !(L.e_kv_rows && m.wsc.count(L.e_kv_rows)));
             const bool use_e_gath = L.e_gath && T <= kArPcnMaxRows && gath_ok;
-            const rad_buf ekv_in = (!use_e_gath && m.ekv_full) ? m.ekv_full : m.ekv;
-            const rad_op gate_op = (!use_e_gath && L.e_gate_op_full) ? L.e_gate_op_full : L.e_gate_op;
+            const bool shard_pf = engram_shard_pf_on() && L.e_gath && T > kArPcnMaxRows && gath_ok;
+            const bool sharded = use_e_gath || shard_pf;
+            const rad_buf ekv_in = (!sharded && m.ekv_full) ? m.ekv_full : m.ekv;
+            const rad_op gate_op = (!sharded && L.e_gate_op_full) ? L.e_gate_op_full : L.e_gate_op;
             if (use_e_gath) {
                 lin_issue(x, m, L.e_gemm1, T, brows(m.embd, T), L.e_kv_rows,
                           m.e_n < m.e_cols ? bcol(m.ekv_part, 0, m.e_n, T) : brows(m.ekv_part, T));
                 RAD_ISSUE_N(x, L.e_gath, T * m.e_cols, brows(m.ekv_part, T), brows(m.ekv, T));
+            } else if (shard_pf) {
+                /* Slices of at most kArPcnMaxRows: ekv_part is one band, reused from row 0;
+                 * embd rows carry the slice offset at pitch H * ple_dim, ekv rows at pitch
+                 * world * e_cols (its declared row width). The gate then reads m.ekv, not
+                 * ekv_full: the gather already laid every rank's block in each row. */
+                for (int64_t first = 0; first < T; first += kArPcnMaxRows) {
+                    const int64_t n = std::min(kArPcnMaxRows, T - first);
+                    lin_issue(x, m, L.e_gemm1, n,
+                              brow_slice(m.embd, first, n, H * c.ple_dim), L.e_kv_rows,
+                              m.e_n < m.e_cols
+                                  ? bcol_at(m.ekv_part, 0, m.e_cols, 0, m.e_n, n)
+                                  : brow_slice(m.ekv_part, 0, n, m.e_cols));
+                    RAD_ISSUE_N(x, L.e_gath, n * m.e_cols,
+                                brow_slice(m.ekv_part, 0, n, m.e_cols),
+                                brow_slice(m.ekv, first, n, g.world * m.e_cols));
+                }
             } else {
                 /* Contiguous unpadded buffer when ekv's rows are padded past (hc + 1) * D
                  * (three ranks): gemm_nt_q requires stride[0] == N for M > 1. */
