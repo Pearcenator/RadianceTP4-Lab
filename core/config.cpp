@@ -2437,7 +2437,7 @@ int config_parse(int argc, char** argv, Config* c, bool dry_run) {
             return RAD_E_INVAL;
         }
     }
-    if (c->draft_depth_load_block && !c->draft_depth_load) {
+    if (c->draft_depth_load_block && !c->draft_depth_load && !draft_depth_dcut_on()) {
         RAD_ERR("--draft-depth-load-block on needs --draft-depth-load on (or RADIANCE_DCUT_SCHED=1)");
         return RAD_E_INVAL;
     }
