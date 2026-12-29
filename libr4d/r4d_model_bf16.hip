@@ -9,6 +9,7 @@
 #include "r4d_chain.h"
 #include "r4d_kv_i4r.h"
 #include "rad_kv_i4r.h"
+#include "rad_kv_fp8.h"
 
 #include <algorithm>
 #include <cmath>
@@ -56,6 +57,27 @@ __global__ __launch_bounds__(kThreads) void kv_store_fp8_kernel(
         *(uint32_t*)(c + d)            = (uint32_t)pk;
         *(uint32_t*)(c + head_dim + d) = (uint32_t)pv;
     }
+}
+
+/* kv_store_ds41_ue8m0_32: one 512-value latent row (k's 256, then v's 256) as 512 E4M3 codes
+ * plus a UE8M0 scale per 32 (bytes 512..528), the row attn_sparse_sink_packed reads. One block
+ * a token, one thread a value; the 16 blocks are packed from shared memory with rad_kv_fp8.h's
+ * own packer so the bytes are entry_store's. */
+__global__ __launch_bounds__(512) void kv_store_ue8m0_32_kernel(
+    const uint16_t* __restrict__ k, const uint16_t* __restrict__ v,
+    const int32_t* __restrict__ slot, uint8_t* __restrict__ kv,
+    uint32_t block_size, uint32_t n_blocks, uint32_t k_ld, uint32_t v_ld) {
+    const uint32_t t = blockIdx.x, d = threadIdx.x;
+    const int32_t s = slot[t];
+    if (s < 0 || (uint32_t)s / block_size >= n_blocks) return;
+    __shared__ float x[512];
+    __shared__ uint8_t codes[512];
+    x[d] = bf16_to_f32(d < 256 ? k[(size_t)t * k_ld + d] : v[(size_t)t * v_ld + d - 256]);
+    __syncthreads();
+    uint8_t* dst = kv + (((size_t)s / block_size) * block_size + (uint32_t)s % block_size) * 528;
+    if (d < 16) dst[512 + d] = rad_kvf_pack_block(RAD_KVF_E4M3_UE8M0_32, x + d * 32, codes + d * 32);
+    __syncthreads();
+    dst[d] = codes[d];
 }
 
 // The store of a streamed KV group (docs/OPS.md "kv_store_streamed"): kv_store into the group's
@@ -941,6 +963,20 @@ static int kv_store_geom(const RadArgs* a, KvStoreGeom* g, long long row_per_hd1
  * head there, a constant here); 1.0 is vLLM's default and the fp8kv kernels' assumption when the
  * descale operands are absent. */
 extern "C" int r4d_rad_kv_store_fp8(const RadArgs* a, RadStream stream) {
+    /* The packed DS4.1 window row is 528 bytes (512 codes + 16 UE8M0 scales), not the plain
+     * 2*head_dim fp8 row kv_store_geom defaults to; route it before that check rejects it. */
+    if (const char* kd = r4d_gets(a, "kv_dtype"); kd && !std::strcmp(kd, "e4m3_ue8m0_32")) {
+        KvStoreGeom g{};
+        const int rc = kv_store_geom(a, &g, 32, 16);
+        if (rc != RAD_OK) return rc;
+        if (g.head_dim != 256 || g.kv_heads != 1 || g.kv->dtype != RAD_F8E4M3)
+            return R4D_NO(RAD_E_SHAPE);
+        return R4D_EMIT(stream, kv_store_ue8m0_32_kernel, dim3((uint32_t)g.T), dim3(512), 0,
+                        (const uint16_t*)r4d_addr(g.k), (const uint16_t*)r4d_addr(g.v),
+                        (const int32_t*)r4d_addr(g.sm), (uint8_t*)r4d_addr(g.kv),
+                        (uint32_t)g.block_size, (uint32_t)g.n_blocks, (uint32_t)g.k_ld,
+                        (uint32_t)g.v_ld) == RAD_OK ? RAD_OK : RAD_E_DEVICE;
+    }
     KvStoreGeom g{};
     const int rc = kv_store_geom(a, &g);
     if (rc != RAD_OK) return rc;

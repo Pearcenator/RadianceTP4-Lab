@@ -7157,6 +7157,7 @@ TEST(the_adaptive_window_is_not_fed_by_prompt_lookup) {
         const StepEntry& e = f.sch.plan().e[0];
         if (e.n_spec > 0) {
             CHECK(e.ngram);
+            CHECK(f.sch.plan().lone_lookup());
             CHECK(e.n_spec <= f.sch.draft().step_window());
             ++lookups;
         }
@@ -13021,6 +13022,7 @@ TEST(a_recurring_history_selects_a_suffix_step_in_place_of_the_heads_draft) {
     const StepEntry& e = f.sch.plan().e[0];
     CHECK(e.suffix);
     CHECK(e.ngram);
+    CHECK(f.sch.plan().lone_lookup());
     CHECK_EQ(e.n_spec, 8);
     CHECK(e.draft_parent == nullptr);
     const Request* rq = f.sch.find(a);
@@ -13053,6 +13055,7 @@ TEST(without_a_recurrence_or_with_the_flag_off_the_heads_draft_is_verified_as_be
         CHECK_EQ(b->n_spec, 3);
         CHECK(!f.sch.plan().e[0].suffix);
         CHECK(!f.sch.plan().e[0].ngram);
+        CHECK(!f.sch.plan().lone_lookup());
         CHECK(!f.sch.find(a)->draft_suffix);
         for (int j = 0; j < 3; ++j) CHECK_EQ(f.sch.find(a)->draft[j], kHeadDraft[j]);
     }
@@ -13196,6 +13199,7 @@ TEST(a_suffix_row_and_an_adaptive_depth_row_share_a_step) {
     CHECK(!p.e[ib].suffix);
     CHECK_EQ(p.e[ib].n_spec, 2);
     CHECK(!p.e[ib].req->draft_suffix);
+    CHECK(!p.lone_lookup());                 /* b still needs a whole chain */
     CHECK_EQ(bt->n_spec, 8);
     CHECK_EQ(bt->n_tok, 9 + 3);
     for (int j = 0; j < 2; ++j) CHECK_EQ(f.sch.find(b)->draft[j], kHeadDraft[j]);

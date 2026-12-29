@@ -1181,9 +1181,9 @@ private:
         uint64_t cyc_n[RAD_MTP_COUPLE_MAX_ROUNDS + 1] = {};
         uint64_t acc[RAD_MTP_COUPLE_MAX_ROUNDS + 1] = {}, acc_n[RAD_MTP_COUPLE_MAX_ROUNDS + 1] = {};
     } depth_stats_;
-    std::chrono::steady_clock::time_point depth_e1_{};   /* the last step's first statistic */
+    std::chrono::steady_clock::time_point depth_e1_{};   /* the last first statistic read */
     uint64_t      depth_logged_ = 0;                     /* depth_stats_.rows at the last line */
-    int           depth_last_ = 0;                       /* and the deepest chain that step made */
+    int           depth_last_ = 0;                       /* the last step's depth, 0 if unread */
     /* --draft-depth-load (sched/draft_depth.h): the load-aware rule and the late choice of the
      * verify's rows, for a step that drafts for depth_cfg_.load_from sequences or more, and the
      * online calibration of the tables they read. */

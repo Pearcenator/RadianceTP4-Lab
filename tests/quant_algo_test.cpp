@@ -623,4 +623,66 @@ TEST(hess_keep_dir_slices_pooled_hessian_for_domain0_and_domain128) {
     CHECK(same_planes(bad_q, rtn_s));
 }
 
+TEST(gptq_progressive_damping_rescues_ill_conditioned_hessian) {
+    NEED_LIBQUANT();
+    const int64_t R = 8, C = 128;
+    const char* name = "blk.7.attn_k.weight";
+    const std::string file = "/gram.r0.blk.7.attn_k.bin";
+    const std::vector<float> w = draw(R * C, 73, 4.0f);
+
+    /* Diagonal 1.0 (mean = 1.0) with a slightly indefinite 2x2 pair (min eigenvalue -0.03):
+     * fails default damp=0.01 and tier 0.02, succeeds at tier 0.05 (1.05 - 1.03 = +0.02 > 0)
+     * instead of falling back to RTN. */
+    std::vector<float> ill((size_t)(C * C), 0.0f);
+    for (int64_t i = 0; i < C; ++i) {
+        ill[(size_t)(i * C + i)] = 1.0f;
+        if (i >= 2 && i + 1 < C)
+            ill[(size_t)(i * C + i + 1)] = ill[(size_t)((i + 1) * C + i)] = 0.25f;
+    }
+    ill[0 * C + 1] = ill[1 * C + 0] = 1.03f;
+
+    /* Strongly indefinite matrix (min eigenvalue -0.25): must still fail all tiers through 0.10
+     * and fall back to RTN cleanly. */
+    std::vector<float> broken = ill;
+    broken[0 * C + 1] = broken[1 * C + 0] = 1.25f;
+
+    Opts ro;
+    ro.s("codes", "i4").i("group", 32).s("scale", "bf16");
+    const Quantised rtn = quantise(quantizer("rtn"), ro, name, R, C, w);
+    REQUIRE_EQ(rtn.status, RAD_OK);
+
+    for (int mode = 0; mode < 2; ++mode) {
+        if (mode == 1) setenv("RAD_LQ_LAPACK", "0", 1);
+        else unsetenv("RAD_LQ_LAPACK");
+
+        const TempDir d_ill("rad_quant_damp_rescue");
+        REQUIRE(write_gram(d_ill.path + file, C, 100, ill));
+        Opts go;
+        go.s("codes", "i4").i("group", 32).s("scale", "bf16").s("calib", d_ill.path.c_str());
+        Quantised rescued;
+        const std::string log = stderr_of([&] {
+            rescued = quantise(quantizer("gptq"), go, name, R, C, w);
+        });
+        REQUIRE_EQ(rescued.status, RAD_OK);
+        CHECK(has(log, "rescued ill-conditioned Hessian"));
+        CHECK(has(log, "0.05"));
+        CHECK(!has(log, "rounding it to nearest"));
+        CHECK(!same_planes(rescued, rtn));
+
+        const TempDir d_bad("rad_quant_damp_fail");
+        REQUIRE(write_gram(d_bad.path + file, C, 100, broken));
+        Opts bo;
+        bo.s("codes", "i4").i("group", 32).s("scale", "bf16").s("calib", d_bad.path.c_str());
+        Quantised failed;
+        const std::string flog = stderr_of([&] {
+            failed = quantise(quantizer("gptq"), bo, name, R, C, w);
+        });
+        REQUIRE_EQ(failed.status, RAD_OK);
+        CHECK(has(flog, "not positive definite even damped"));
+        CHECK(has(flog, "rounding it to nearest"));
+        CHECK(same_planes(failed, rtn));
+    }
+    unsetenv("RAD_LQ_LAPACK");
+}
+
 RAD_TEST_MAIN()

@@ -155,12 +155,19 @@ static int nemo_local_candidates(const RadArgs* a, RadStream s, bool contiguous)
                       rank, (const int32_t*)q[4].data, (long)bt.stride[0], (int32_t*)logical.data,
                       (long)logical.stride[0], (int)pages, (int)seqs, bs);
     if (rc != RAD_OK) return rc;
-    const RadParam score_p[] = { RAD_INT("M", rows), RAD_INT("n", 128), RAD_INT("heads", 4),
+    /* Indexer heads: 4 (Nano) on the packed h4 kernel, 8 (Flash-422B) on the generic
+     * score -- its unpacked score8 path at rows < 64 (decode/verify) and score8_reg /
+     * tiled at rows >= 64, the same kernels the non-distributed Flash path uses, so the
+     * scores (norm 1/sqrt(heads*128)) are exact. The selector below is head-agnostic. */
+    int heads = (int)r4d_geti_or(a, "heads", 0);
+    if (heads == 0 && t[2].rank == 2) heads = (int)t[2].shape[1];
+    if (heads != 4 && heads != 8) return R4D_NO(RAD_E_SHAPE);
+    const RadParam score_p[] = { RAD_INT("M", rows), RAD_INT("n", 128), RAD_INT("heads", heads),
         RAD_INT("window", 0), RAD_INT("block_size", bs), RAD_INT("seqs", seqs),
         RAD_STR("dtype", "fp8_e4m3") };
     RadArgs copy = *a;
     copy.t = q; copy.n_t = 8; copy.p = score_p; copy.n_p = 7;
-    rc = r4d_rad_dsa_token_score_h4(&copy, s);
+    rc = heads == 4 ? r4d_rad_dsa_token_score_h4(&copy, s) : r4d_rad_dsa_token_score(&copy, s);
     if (rc != RAD_OK) return rc;
 
     // Use the first half of each pair row as the selector's temporary I32 slot list.

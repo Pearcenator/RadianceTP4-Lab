@@ -6319,6 +6319,76 @@ static void kv_store_case(const Plugin& pl, const char* name, const char* kv_dty
        pad_touched == 0, pad_touched ? "written: " + first : "");
 }
 
+/* kv_store_ds41_ue8m0_32: 528-byte packed DS4.1 window row (512 E4M3 codes + 16 UE8M0 scales)
+ * against rad_kvf_pack_block(RAD_KVF_E4M3_UE8M0_32), including pad/out-of-range slot guards. */
+static void kv_store_ds41_ue8m0_32_case(const Plugin& pl) {
+    if (!sel("kv_store_ds41_ue8m0_32")) return;
+    FIND_ROW_OR_RETURN(r, pl, "kv_store_ds41_ue8m0_32");
+
+    const int64_t head_dim = 256, kv_heads = 1, block_size = 16, n_blocks = 4, row_bytes = 528;
+    const std::vector<int32_t> slots = {
+        0, (int32_t)(block_size + 3), (int32_t)(n_blocks * block_size - 1),
+        -1, (int32_t)(n_blocks * block_size), (int32_t)(2 * block_size + 5)
+    };
+    const int64_t T_tok = (int64_t)slots.size();
+    const size_t cbytes = (size_t)(n_blocks * kv_heads * block_size * row_bytes);
+
+    std::vector<uint16_t> hk((size_t)(T_tok * head_dim)), hv((size_t)(T_tok * head_dim));
+    std::vector<uint8_t> want_cache(cbytes, 0x7fu);
+    for (int64_t t = 0; t < T_tok; ++t) {
+        float x[512];
+        for (int64_t d = 0; d < head_dim; ++d) {
+            const float sk = ((d / 32) % 2 == 0) ? 0.125f : 16.0f;
+            const float sv = ((d / 32) % 2 == 0) ? 4.0f : 0.0625f;
+            const float fk = sk * (float)(((t * 7 + d * 3) % 15) - 7);
+            const float fv = -sv * (float)(((t * 5 + d * 11) % 15) - 7);
+            const uint16_t bk = h_to_bf16(fk), bv = h_to_bf16(fv);
+            hk[(size_t)(t * head_dim + d)] = bk;
+            hv[(size_t)(t * head_dim + d)] = bv;
+            x[d] = h_bf16(bk);
+            x[256 + d] = h_bf16(bv);
+        }
+        const int32_t s = slots[(size_t)t];
+        if (s >= 0 && s / block_size < n_blocks) {
+            uint8_t* dst = want_cache.data() +
+                           (((size_t)s / (size_t)block_size) * (size_t)block_size +
+                            (size_t)s % (size_t)block_size) * (size_t)row_bytes;
+            for (int b = 0; b < 16; ++b)
+                dst[512 + b] = rad_kvf_pack_block(RAD_KVF_E4M3_UE8M0_32, x + b * 32, dst + b * 32);
+        }
+    }
+
+    void* d_k = dput(hk), *d_v = dput(hv), *d_sm = dput(slots), *d_c = dalloc(cbytes);
+    if (!d_k || !d_v || !d_sm || !d_c) { ok("kv_store_ds41_ue8m0_32", false, "hipMalloc failed"); return; }
+    st_memset(d_c, 0x7f, cbytes);
+
+    std::vector<RadTensor> ts = {
+        T(d_k,  RAD_BF16,   { T_tok, head_dim }),
+        T(d_v,  RAD_BF16,   { T_tok, head_dim }),
+        T(d_sm, RAD_I32,    { T_tok }),
+        T(d_c,  RAD_F8E4M3, { n_blocks, kv_heads, block_size, row_bytes }),
+    };
+    std::vector<RadParam> ps = {
+        PI("M", T_tok), PI("head_dim", head_dim), PI("n_head_kv", kv_heads),
+        PI("block_size", block_size), PS("kv_dtype", "e4m3_ue8m0_32"),
+    };
+    run_case(r, ts, ps);
+
+    const std::vector<uint8_t> got = dget<uint8_t>(d_c, cbytes);
+    int bad = 0;
+    std::string first;
+    for (size_t i = 0; i < cbytes; ++i) {
+        if (got[i] != want_cache[i]) {
+            if (!bad)
+                first = "byte " + std::to_string(i) + ": got " + std::to_string((int)got[i]) +
+                        " want " + std::to_string((int)want_cache[i]);
+            ++bad;
+        }
+    }
+    ok("kv_store_ds41_ue8m0_32 matches rad_kvf_pack_block byte-for-byte and guards pad slots",
+       bad == 0, first);
+}
+
 /* The anchor state form, end to end.
  *
  * `gdn_recurrent_update` serves two state contracts with the same arithmetic. Under
@@ -43752,6 +43822,7 @@ static void device_phase(const Plugin& pl) {
     kv_store_case(pl, "kv_store_bf16", "bf16");
     kv_store_case(pl, "kv_store_bf16", "bf16", true);
     kv_store_case(pl, "kv_store_fp8",  "fp8_e4m3");
+    kv_store_ds41_ue8m0_32_case(pl);
     kv_store_i8_case(pl);
     kv_store_i4r_case(pl);
 

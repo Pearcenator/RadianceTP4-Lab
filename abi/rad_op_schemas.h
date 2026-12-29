@@ -775,7 +775,7 @@ static const RadOperandSpec kRadSo_343[] = { RAD_SO_IN("v"), RAD_SO_IN("sigma"),
  * support must never write 132 bytes to a 33-byte logical token row. */
 static const RadParamSpec kNemoTp4StoreP[] = { RAD_SP_I("M"), RAD_SP_I("n"), RAD_SP_I("block_size"), RAD_SP_F("eps"), RAD_SP_I("stripe") };
 static const RadOperandSpec kNemoTp4StoreO[] = { RAD_SO_IN("k"), RAD_SO_INO("k_scale"), RAD_SO_IN("slot_mapping"), RAD_SO_IO("cache"), RAD_SO_WGT("norm_w"), RAD_SO_WGT("norm_b"), RAD_SO_INO("gate_in"), RAD_SO_OUTO("gate_out"), RAD_SO_OUT("local_slots") };
-static const RadParamSpec kNemoTp4CandidatesP[] = { RAD_SP_I("M"), RAD_SP_I("stripe") };
+static const RadParamSpec kNemoTp4CandidatesP[] = { RAD_SP_I("M"), RAD_SP_I("stripe"), RAD_SP_IO("heads") };
 static const RadOperandSpec kNemoTp4CandidatesO[] = { RAD_SO_IN("q"), RAD_SO_IN("q_scale"), RAD_SO_IN("gate"), RAD_SO_IN("cache"), RAD_SO_IN("bt"), RAD_SO_IN("positions"), RAD_SO_IN("cu"), RAD_SO_OUT("scores"), RAD_SO_OUT("pairs"), RAD_SO_OUT("local_positions"), RAD_SO_OUT("local_lengths"), RAD_SO_OUT("logical_bt") };
 static const RadOperandSpec kNemoTp4KeyMergeO[] = { RAD_SO_IN("gathered"), RAD_SO_IN("bt"), RAD_SO_IN("positions"), RAD_SO_IN("cu"), RAD_SO_OUT("slots"), RAD_SO_OUT("lengths") };
 static const RadOperandSpec kNemoTp4MergeO[] = { RAD_SO_IN("gathered"), RAD_SO_OUT("scores") };

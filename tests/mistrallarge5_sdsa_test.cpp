@@ -1087,24 +1087,76 @@ TEST(nemo_tp4_distributed_requires_resident_replicas) {
     }
 }
 
-/* Flash 422B (5632 / 32 heads / idx_heads 8 / 262144 ctx) must not silently take the
- * Nano-only distributed path: libr4d's nemo_local_candidates hardcodes heads=4 into the
- * packed h4 kernel, so an 8-head decode key_select would fail its shape check. The
- * default stays off and an explicit RAD_NEMO_DISTRIBUTED=1 is rejected at declare_wire
- * rather than shipping a broken decode path. */
-TEST(nemo_tp4_distributed_holds_back_flash_422b) {
-    Geom g = sdsa_geom(false, 4, 0, 2048, 262144);
+/* Flash 422B (5632 / 32 heads / idx_heads 8 / 262144 ctx, fp8 KV) takes the distributed
+ * TP4 path at heads=8: nemo_local_candidates now dispatches h=8 to the generic
+ * dsa_token_score (score8 at decode rows) instead of the packed h4 kernel, so a
+ * decode key_select at cols >= 65536 issues nemo_tp4_key_candidates/_key_merge and
+ * no stock dsa_token_score/_select. The h=4 Nano path is untouched. */
+TEST(nemo_tp4_distributed_flash_422b_h8) {
+    for (int rank = 0; rank < 4; ++rank) {
+        Tp4Options options(false, false, true);
+        Geom g = sdsa_geom(true, 4, rank, 2048, 262144);
+        g.n_embd = Sdsa::kEmbdFlash;
+        g.n_head = g.n_head_all = Sdsa::kHeadsFlash;
+        g.kv_dtype = "fp8_e4m3";
+        CHECK(Sdsa::distributed_default(g));
+        Built x;
+        sdsa_encs(x.b, true);
+        x.w.in.x = decl_b(&x.b, x.nm.f("in.x"), RAD_BF16, { g.max_tok, g.n_embd });
+        rad_op op_fill = rw(&x.b, RAD_OP(&x.b, "fill",
+                                         RAD_PARAMS(RAD_RANGE("M", 1, g.max_tok),
+                                                    RAD_INT("n", g.n_embd),
+                                                    RAD_STR("dtype", "bf16"), RAD_F64("value", 0.0)),
+                                         RAD_NOWEIGHTS),
+                            {}, { x.w.in.x });
+        REQUIRE_EQ(x.w.in.declare_trunk(&x.b, x.nm, g, "in", g.n_embd), RAD_OK);
+        rad_op op_q = decl_trunk_quant(&x.b, g.max_tok, g.n_embd, x.w.in);
+        x.w.out = decl_b(&x.b, "out", RAD_BF16, { g.max_tok, g.n_embd });
+        REQUIRE_EQ(Sdsa::declare_wire(&x.b, x.nm, g, &x.w, Sdsa::kIdxHeadsFlash), RAD_OK);
+        CHECK(x.w.distributed);
+        Sdsa::Config cfg{};
+        cfg.fp8_kv = true;
+        cfg.idx_heads = Sdsa::kIdxHeadsFlash;
+        REQUIRE_EQ(x.blk[0].declare(&x.b, x.nm, g, 5, x.w, "layers.5.attention",
+                                    &x.caches, cfg), RAD_OK);
+        const RecOp* cand = find_op(x.b, "nemo_tp4_key_candidates");
+        REQUIRE(cand);
+        CHECK_EQ(pint(cand, "stripe"), rank);
+        CHECK_EQ(pint(cand, "heads"), 8);
+        const RecOp* score = find_op(x.b, "dsa_token_score");
+        REQUIRE(score);
+        CHECK_EQ(pint(score, "heads"), 8);
+        auto k = kit(x.b, {}, { 16 }, 65536 - 16);
+        std::vector<std::vector<int32_t>> tables;
+        set_group_pitches(x, k.get(), tables);
+        RadCtx c;
+        c.b = &x.b;
+        c.batch = &k->b;
+        RAD_ISSUE_N(&c, op_fill, 16, brows(x.w.in.x, 16));
+        RAD_ISSUE_N(&c, op_q, 16, brows(x.w.in.x, 16), brows(x.w.in.cq(), 16),
+                    brows(x.w.in.cs(), 16));
+        x.blk[0].step(&c, &k->b);
+        CHECK(c.step_fail.empty());
+        CHECK_LINT(x.b, &c);
+        const auto ops = issued_ops(x.b, c);
+        CHECK_EQ(std::count(ops.begin(), ops.end(), "nemo_tp4_key_candidates"), 1);
+        CHECK_EQ(std::count(ops.begin(), ops.end(), "nemo_tp4_key_merge"), 1);
+        CHECK_EQ(std::count(ops.begin(), ops.end(), "dsa_token_score"), 0);
+        CHECK_EQ(std::count(ops.begin(), ops.end(), "dsa_token_select"), 0);
+    }
+    /* The explicit kill-switch still opts Nano/Flash out of the default. */
+    Tp4Options off(false, false, false);
+    Geom g = sdsa_geom(true, 4, 0, 2048, 262144);
     g.n_embd = Sdsa::kEmbdFlash;
     g.n_head = g.n_head_all = Sdsa::kHeadsFlash;
     g.kv_dtype = "fp8_e4m3";
-    CHECK(!Sdsa::distributed_default(g));
-    Tp4Options options(false, false, true);
     Built x;
-    x.in.a.x = decl_b(&x.b, "in.x", RAD_BF16, { g.max_tok, Sdsa::kEmbdFlash });
-    x.w.in = x.in.a;
-    x.w.out = decl_b(&x.b, "out", RAD_BF16, { g.max_tok, Sdsa::kEmbdFlash });
-    REQUIRE(x.w.in.x && x.w.out);
-    CHECK_EQ(Sdsa::declare_wire(&x.b, x.nm, g, &x.w, Sdsa::kIdxHeadsFlash), RAD_E_UNSUPPORTED);
+    sdsa_encs(x.b, true);
+    x.w.in.x = decl_b(&x.b, x.nm.f("in.x"), RAD_BF16, { g.max_tok, g.n_embd });
+    REQUIRE_EQ(x.w.in.declare_trunk(&x.b, x.nm, g, "in", g.n_embd), RAD_OK);
+    x.w.out = decl_b(&x.b, "out", RAD_BF16, { g.max_tok, g.n_embd });
+    REQUIRE_EQ(Sdsa::declare_wire(&x.b, x.nm, g, &x.w, Sdsa::kIdxHeadsFlash), RAD_OK);
+    CHECK(!x.w.distributed);
 }
 
 TEST(nemo_tp4_single_layer_scratch_cannot_overlap_previous_slices) {

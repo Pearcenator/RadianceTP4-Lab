@@ -1098,15 +1098,22 @@ int Ctx::lane_init() {
         return rc;
     };
     RAD_TRY(rad_dev_set(device_));
-    /* High priority on the collective overlap lane so small TP all-reduce grids dispatch across
-     * all ranks in lockstep instead of stalling behind thousands of normal-priority compute
-     * workgroups on lane 0 (lane 0 stays normal priority so it never preempts the mover). */
-    /* RADIANCE_LANE1_NORMAL_PRIO=1 (default 0): create lane1_ at normal priority instead of
-     * high. GFX1201 CWSR A/B escape for hy4.1-flash-TP4: a >192-VGPR kernel preempted by a
-     * high-priority overlap stream can corrupt VGPRs, and lane 1 is the only high-priority
-     * production stream (see tp4-core-scout CWSR audit). Default preserves lockstep AR dispatch. */
-    const char* lane1_prio = std::getenv("RADIANCE_LANE1_NORMAL_PRIO");
-    RAD_TRY(rad_stream_create(&lane1_, lane1_prio && lane1_prio[0] == '1' ? 0 : 1));
+    /* Normal priority by default on gfx12xx (RDNA 4): a high-priority overlap stream can
+     * CWSR-preempt a >192-VGPR kernel (moe_iqr_kernel), causing a MES REMOVE_QUEUE hang and
+     * MODE1 GPU reset on R9700 TP4 under RADIANCE_HY4_PREFILL_PIPE=1. Non-gfx12 GPUs keep
+     * high priority (1) for lockstep TP all-reduce dispatch. Explicit override: set
+     * RADIANCE_LANE1_HIGH_PRIO=1/0 (legacy RADIANCE_LANE1_NORMAL_PRIO=1/0 is also honored). */
+    RadDeviceProps l1_props{};
+    const bool is_gfx12 = rad_dev_props(device_, &l1_props) >= 0 &&
+                          std::strncmp(l1_props.arch, "gfx12", 5) == 0;
+    const char* lane1_high = std::getenv("RADIANCE_LANE1_HIGH_PRIO");
+    const char* lane1_normal = std::getenv("RADIANCE_LANE1_NORMAL_PRIO");
+    bool lane1_is_high = !is_gfx12;
+    if (lane1_high && *lane1_high)
+        lane1_is_high = (lane1_high[0] == '1');
+    else if (lane1_normal && *lane1_normal)
+        lane1_is_high = (lane1_normal[0] != '1');
+    RAD_TRY(rad_stream_create(&lane1_, lane1_is_high ? 1 : 0));
     own_lane1_ = true;
     /* Local scope: a lane join only orders this card's two queues. */
     for (int i = 0; i < 2; ++i) {

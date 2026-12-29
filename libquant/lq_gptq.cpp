@@ -454,49 +454,77 @@ Gram factor_impl(const char* dir, const char* name, int64_t K, int64_t domain, d
      * would fail on it, and the calibration says nothing about it. It gets the mean diagonal, so
      * the recursion does not spend other columns' error on it. */
     const double mean = tr / (double)K;
-    const double lam  = damp * mean;
     for (int64_t i = 0; i < K; ++i) {
         double& d = acc[(size_t)(i * K + i)];
         if (!(d > 0.0)) d = mean;
-        d += lam;
     }
     if (dead)
         std::fprintf(stderr, "libquant: %lld of %lld columns of '%s' were never exercised by the "
                              "calibration corpus\n", (long long)dead, (long long)K, stem.c_str());
-    auto u = std::make_shared<std::vector<float>>((size_t)(K * K));
-#ifdef RAD_LQ_LAPACK
-    if (use_lapack()) {
-        if (!inv_upper_lapack(acc, K, u->data())) {
-            std::fprintf(stderr, "libquant: the Hessian for '%s' is not positive definite even "
-                                 "damped; rounding it to nearest\n", stem.c_str());
-            return keep(nullptr);
-        }
-        if (layer)
-            std::fprintf(stderr, "libquant: GPTQ quantises '%s' against %d calibration file(s), "
-                                 "K=%lld\n", stem.c_str(), found, (long long)K);
-        return keep(u);
+
+    /* Progressive Cholesky damping retry ladder: if the requested base `damp` fails Cholesky on
+     * a near-singular or slightly indefinite empirical Hessian, retry with higher diagonal damping
+     * tiers up to 0.10 before falling back to round-to-nearest. */
+    const double cand[4] = {
+        damp,
+        std::max(damp * 2.0, 0.02),
+        std::max(damp * 5.0, 0.05),
+        0.10,
+    };
+    std::vector<double> ladder;
+    ladder.reserve(4);
+    ladder.push_back(cand[0]);
+    for (int t = 1; t < 4; ++t) {
+        if (cand[t] > ladder.back() + 1e-12) ladder.push_back(cand[t]);
     }
+
+    auto u = std::make_shared<std::vector<float>>((size_t)(K * K));
+    auto factor_once = [&](std::vector<double>& work, bool* inv_failed) -> bool {
+        *inv_failed = false;
+#ifdef RAD_LQ_LAPACK
+        if (use_lapack()) return inv_upper_lapack(work, K, u->data());
 #endif
-    const char* ref_env = std::getenv("RAD_LQ_LAPACK");
-    if (!(ref_env && ref_env[0] == '0')) {
-        if (!inv_upper_fast(acc, K, u->data())) {
-            std::fprintf(stderr, "libquant: the Hessian for '%s' is not positive definite even "
-                                 "damped; rounding it to nearest\n", stem.c_str());
-            return keep(nullptr);
+        const char* ref_env = std::getenv("RAD_LQ_LAPACK");
+        if (!(ref_env && ref_env[0] == '0')) return inv_upper_fast(work, K, u->data());
+        if (!chol_lower(work, K)) return false;
+        inv_from_chol(work, K);
+        if (!chol_upper(work, K)) {
+            *inv_failed = true;
+            return false;
         }
-    } else {
-        if (!chol_lower(acc, K)) {
-            std::fprintf(stderr, "libquant: the Hessian for '%s' is not positive definite even "
-                                 "damped; rounding it to nearest\n", stem.c_str());
-            return keep(nullptr);
+        for (size_t i = 0; i < u->size(); ++i) (*u)[i] = (float)work[i];
+        return true;
+    };
+
+    bool ok = false;
+    bool inv_failed = false;
+    double used_damp = damp;
+    const size_t n_tries = (mean > 0.0) ? ladder.size() : 1;
+    for (size_t ti = 0; ti < n_tries; ++ti) {
+        const double d_try = ladder[ti];
+        std::vector<double> work = (ti + 1 < n_tries) ? acc : std::move(acc);
+        const double lam = d_try * mean;
+        for (int64_t i = 0; i < K; ++i) work[(size_t)(i * K + i)] += lam;
+        if (factor_once(work, &inv_failed)) {
+            ok = true;
+            used_damp = d_try;
+            break;
         }
-        inv_from_chol(acc, K);
-        if (!chol_upper(acc, K)) {
+    }
+    if (!ok) {
+        if (inv_failed) {
             std::fprintf(stderr, "libquant: the inverse Hessian for '%s' would not factor; rounding "
                                  "it to nearest\n", stem.c_str());
-            return keep(nullptr);
+        } else {
+            std::fprintf(stderr, "libquant: the Hessian for '%s' is not positive definite even "
+                                 "damped; rounding it to nearest\n", stem.c_str());
         }
-        for (size_t i = 0; i < u->size(); ++i) (*u)[i] = (float)acc[i];
+        return keep(nullptr);
+    }
+    if (used_damp > damp) {
+        std::fprintf(stderr, "libquant: rescued ill-conditioned Hessian for '%s' with progressive "
+                             "damping %.4g (base %.4g)\n",
+                     stem.c_str(), used_damp, damp);
     }
     if (layer)
         std::fprintf(stderr, "libquant: GPTQ quantises '%s' against %d calibration file(s), "
