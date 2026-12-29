@@ -1916,6 +1916,28 @@ TEST(cast_v3_wide_residual_hc3_and_per_stream_for_mistrallarge5) {
     CHECK_EQ(ok_ps3.cv.per_stream, 1);
     CHECK_EQ(ok_ps3.cv.rank, 3);
 
+    /* Explicit controlvector.hc_streams=3 on per_stream=1 mode="project" sets hc_streams=3 and
+     * rejects rank not divisible by hc_streams. */
+    GgufWriter ps3_proj;
+    ps3_proj.strs = { { "general.architecture", "controlvector" },
+                      { "controlvector.model_hint", "mistrallarge5" } };
+    ps3_proj.ints = { { "controlvector.per_stream", 1 }, { "controlvector.hc_streams", 3 } };
+    std::vector<float> d6((size_t)(2 * hc * n), 0.0f);
+    for (int64_t r = 0; r < 2 * hc; ++r) d6[(size_t)(r * n + r)] = 1.0f;
+    ps3_proj.tensors.push_back({ "direction.2", d6, 2 * hc });
+    const Loaded ok_proj3 = load(ps3_proj, n, n_layers, "ps3-proj-ml5.gguf",
+                                 R"({"mode": "project", "scale": 1.0})", "mistrallarge5");
+    if (ok_proj3.rc != RAD_OK) std::fprintf(stderr, "ps3 proj err: %s\n", ok_proj3.err.c_str());
+    REQUIRE_EQ(ok_proj3.rc, RAD_OK);
+    CHECK_EQ(ok_proj3.cv.hc_streams, 3);
+    CHECK_EQ(ok_proj3.cv.rank, 6);
+
+    GgufWriter bad_ps3 = ps3_proj;
+    bad_ps3.tensors[0] = { "direction.2", std::vector<float>((size_t)(4 * n), 0.5f), 4 };
+    const Loaded bad_div = load(bad_ps3, n, n_layers, "ps3-baddiv.gguf",
+                                R"({"mode": "project", "scale": 1.0})", "mistrallarge5");
+    CHECK(bad_div.rc < 0);
+
     /* Stream counts > 8 remain rejected. */
     GgufWriter bad_hc9;
     bad_hc9.strs = { { "general.architecture", "controlvector" },
@@ -1976,10 +1998,21 @@ TEST(cast_over_glp_loads_on_deepseek41_while_native_glp_rules_remain_intact) {
         CHECK_EQ(l.cv.hc_streams, 4);
         CHECK_EQ(l.cv.tgate_n_gates, 1);
     }
-    /* A plain non-GLP 1D direction file still fails read_glp() on deepseek41. */
+    /* A plain non-GLP 1D direction file still fails read_glp() on deepseek41, even with bogus
+     * companion JSON keys ("think_exit" or "cast" without mode="cast"). */
     const Loaded plain = glp_load(make_vector(64, 7, "controlvector", "deepseek41"), "ds41-plain.gguf");
     CHECK(plain.rc < 0);
     CHECK(plain.err.find("hc_fold_pre_engram") != std::string::npos);
+
+    const Loaded bogus_te = glp_load(make_vector(64, 7, "controlvector", "deepseek41"),
+                                     "ds41-bogus-te.gguf",
+                                     R"({"mode": "add", "think_exit": {"enabled": false}})");
+    CHECK(bogus_te.rc < 0);
+
+    const Loaded bogus_cast = glp_load(make_vector(64, 7, "controlvector", "deepseek41"),
+                                       "ds41-bogus-cast.gguf",
+                                       R"({"mode": "project", "cast": {"router_layer": 1}})");
+    CHECK(bogus_cast.rc < 0);
 }
 
 RAD_TEST_MAIN()

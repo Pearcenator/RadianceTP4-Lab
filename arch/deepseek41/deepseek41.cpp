@@ -584,6 +584,7 @@ struct Model {
      * path runs unchanged. */
     const RadControlVector* cvec = nullptr;
     bool is_cast_cv = false;
+    int64_t cvec_tap_cap = 0;
     bool cvec_taps = false;
     rad_buf cv_on = 0, row_gates = 0;
     Dsp dsp{};
@@ -1966,9 +1967,16 @@ static bool engram_async_on() {
 }
 
 static constexpr int64_t kCvecTapRows = 256;
-static bool ds41_cvec_taps_on() {
+static int64_t ds41_cvec_tap_rows() {
     const char* e = std::getenv("RADIANCE_DS41_CVEC_TAPS");
-    return e && *e && std::strcmp(e, "0") != 0;
+    if (!e || !*e || std::strcmp(e, "0") == 0) return 0;
+    char* endp = nullptr;
+    const long long v = std::strtoll(e, &endp, 10);
+    if (endp != e && *endp == '\0') {
+        if (v <= 0) return 0;
+        return v == 1 ? kCvecTapRows : (int64_t)v;
+    }
+    return kCvecTapRows;
 }
 
 static int layer(RadBuilder* b, Model& m, Layer& L, int l) {
@@ -2749,7 +2757,7 @@ static int layer(RadBuilder* b, Model& m, Layer& L, int l) {
         }
     }
     if (m.cvec_taps) {
-        L.cvec_tap_rows = std::min<int64_t>(T, kCvecTapRows);
+        L.cvec_tap_rows = std::min<int64_t>(T, m.cvec_tap_cap);
         L.cvec_tap_buf = decl_b(b, nm.f("dbg.cvec.%d", l), RAD_BF16,
                                 { L.cvec_tap_rows, c.hc * D }, RAD_BUF_PERSIST);
         if (!L.cvec_tap_buf) return RAD_E_INVAL;
@@ -3795,7 +3803,8 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
     m.is_cast_cv = m.cvec && (m.cvec->mode == RAD_CVEC_MODE_CAST ||
                               m.cvec->tgate_n_gates > 0 ||
                               m.cvec->per_stream != 0);
-    m.cvec_taps = ds41_cvec_taps_on();
+    m.cvec_tap_cap = ds41_cvec_tap_rows();
+    m.cvec_taps = m.cvec_tap_cap > 0;
     m.cv_on = HcProject::declare_mask(b, nm.f("projection_on"), g, m.cvec);
     if (m.is_cast_cv)
         m.row_gates = HcProject::declare_row_gates(b, nm.f("cvec_row_gates"), g, m.cvec);
@@ -5588,8 +5597,9 @@ static void step(RadCtx* x, const RadBatch* batch) {
         }
         if (L.cvec_tap_op && N > 0) {
             const int64_t tn = std::min<int64_t>(N, L.cvec_tap_rows);
+            const int64_t r0 = (part ? cw0 : 0) + (N - tn);
             RAD_ISSUE_N(x, L.cvec_tap_op, tn,
-                        part ? brow_slice(m.h0, cw0, tn, c.hc * D) : brows(m.h0, tn),
+                        brow_slice(m.h0, r0, tn, c.hc * D),
                         brows(L.cvec_tap_buf, tn));
         }
     }

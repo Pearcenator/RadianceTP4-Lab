@@ -2255,6 +2255,44 @@ TEST(ml5_cvec_block_index_guard_hc3_cast_and_taps) {
         CHECK_EQ(rc, RAD_E_INVAL);
         CHECK(err.find("cast router") != std::string::npos);
     }
+    {
+        /* OOB tgate_gate_layers[0] = n_blocks (and tgate_gate_first[0] = n_blocks) is refused. */
+        std::vector<float> tgate_tbl((size_t)(2 * hc * E), 0.0f);
+        std::vector<float> tgate_cfg = { 0.2f, 0.6f, 1.0f, 1.0f, 7.0f };
+        std::vector<float> tgate_dir((size_t)(hc * E), 0.1f);
+        RadControlVector cv{};
+        cv.n_embd = E;
+        cv.n_layers = n_sub;
+        cv.per_stream = 1;
+        cv.mode = RAD_CVEC_MODE_CAST;
+        cv.tgate_tbl = tgate_tbl.data();
+        cv.tgate_cfg = tgate_cfg.data();
+        cv.tgate_dir = tgate_dir.data();
+        cv.tgate_gate_layer = 1;
+        cv.tgate_first = 1;
+        cv.tgate_last = 2;
+        cv.tgate_n_gates = 1;
+        cv.tgate_scale = 1.0f;
+        cv.tgate_gate_layers[0] = (int32_t)n_blocks;
+        cv.tgate_gate_first[0] = 1;
+        cv.tgate_gate_last[0] = 2;
+        RadBuilder b;
+        native_encs(b);
+        RadBuildCtx ctx = build_ctx(0, 1);
+        ctx.cvec = &cv;
+        int rc = RAD_OK;
+        const std::string err = stderr_of([&] { rc = mistrallarge5::declare(&b, f.meta(), &ctx); });
+        CHECK_EQ(rc, RAD_E_INVAL);
+        CHECK(err.find("token gate") != std::string::npos);
+
+        cv.tgate_gate_layers[0] = 1;
+        cv.tgate_gate_first[0] = (int32_t)n_blocks;
+        RadBuilder b2;
+        native_encs(b2);
+        const std::string err2 = stderr_of([&] { rc = mistrallarge5::declare(&b2, f.meta(), &ctx); });
+        CHECK_EQ(rc, RAD_E_INVAL);
+        CHECK(err2.find("token gate range") != std::string::npos);
+    }
 
     /* 2. Valid hc=3 CAST + token_gates targeting blocks 1..3 declares and steps cleanly. */
     {
@@ -2315,6 +2353,16 @@ TEST(ml5_cvec_block_index_guard_hc3_cast_and_taps) {
         kd->b.control_vector = 1;  /* decode steering */
         auto vs = run_passes(b, mistrallarge5::step, { kp.get(), kd.get() }, 0, 1);
         CHECK_PASSES(b, vs);
+        auto count_pass_op = [&](const RadCtx& pass, const char* name) {
+            int cnt = 0;
+            for (const auto& is : pass.issues)
+                if (b.ops[(size_t)(is.op - 1)].op == name) ++cnt;
+            return cnt;
+        };
+        CHECK_EQ(count_pass_op(*vs[0], "hc_cast_route"), 1);
+        CHECK_EQ(count_pass_op(*vs[0], "hc_cast_tgate_add"), 0);
+        CHECK_EQ(count_pass_op(*vs[1], "hc_token_gate_eval"), 1);
+        CHECK_EQ(count_pass_op(*vs[1], "hc_cast_tgate_add"), 2);
         /* Zero dbg.cvec.* buffers when RADIANCE_ML5_CVEC_TAPS is unset. */
         int n_taps = 0;
         for (const auto& buf : b.bufs)
@@ -2322,29 +2370,59 @@ TEST(ml5_cvec_block_index_guard_hc3_cast_and_taps) {
         CHECK_EQ(n_taps, 0);
     }
 
-    /* 3. RADIANCE_ML5_CVEC_TAPS=1 declares dbg.cvec.<block> for all 5 blocks and steps cleanly. */
+    /* 3. RADIANCE_ML5_CVEC_TAPS=1 slices trailing 256 rows when T = 300 > 256 (offset = T - 256),
+     * and custom RADIANCE_ML5_CVEC_TAPS=128 sets buffer height to 128. */
     {
         RadBuilder b;
         native_encs(b);
         setenv("RADIANCE_ML5_CVEC_TAPS", "1", 1);
         RadBuildCtx ctx = build_ctx(0, 1);
-        ctx.max_tok = 64;
+        ctx.max_tok = 320;
         const int rc = mistrallarge5::declare(&b, f.meta(), &ctx);
         unsetenv("RADIANCE_ML5_CVEC_TAPS");
         REQUIRE_EQ(rc, RAD_OK);
+        const auto& m = *mistrallarge5::models[0];
         int n_taps = 0;
         for (const auto& buf : b.bufs) {
             if (buf.name.rfind("dbg.cvec.", 0) == 0) {
                 ++n_taps;
                 CHECK_EQ(buf.d.kind, RAD_BUF_PERSIST);
-                CHECK_EQ(buf.d.shape[0], 64);
+                CHECK_EQ(buf.d.shape[0], 256);
                 CHECK_EQ(buf.d.shape[1], hc * E);
             }
         }
         CHECK_EQ(n_taps, (int)n_blocks);
-        auto kp = kit(b, {}, { 8 });
+        auto kp = kit(b, {}, { 300 });
         auto vs = run_passes(b, mistrallarge5::step, { kp.get() }, 0, 1);
         CHECK_PASSES(b, vs);
+        int tap_issues = 0;
+        for (const auto& is : vs[0]->issues) {
+            for (const auto& lay : m.layers) {
+                if (is.op == lay.cvec_tap_op) {
+                    ++tap_issues;
+                    CHECK_EQ(is.n, 256);
+                    REQUIRE(is.opd.size() >= 2);
+                    CHECK_EQ(is.opd[0].rows, 256);
+                    CHECK_EQ(is.opd[0].offset, (300 - 256) * hc * E);
+                }
+            }
+        }
+        CHECK_EQ(tap_issues, (int)n_blocks);
+
+        RadBuilder b128;
+        native_encs(b128);
+        setenv("RADIANCE_ML5_CVEC_TAPS", "128", 1);
+        const int rc128 = mistrallarge5::declare(&b128, f.meta(), &ctx);
+        unsetenv("RADIANCE_ML5_CVEC_TAPS");
+        REQUIRE_EQ(rc128, RAD_OK);
+        int n128 = 0;
+        for (const auto& buf : b128.bufs) {
+            if (buf.name.rfind("dbg.cvec.", 0) == 0) {
+                ++n128;
+                CHECK_EQ(buf.d.shape[0], 128);
+            }
+        }
+        CHECK_EQ(n128, (int)n_blocks);
     }
 }
 

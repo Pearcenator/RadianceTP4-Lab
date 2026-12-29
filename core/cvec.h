@@ -184,7 +184,7 @@ struct ControlVector {
     int64_t n_dirs = 0;               /* directions the file carried (47 for the published one) */
     int64_t rank = 1;                 /* direction rows per layer */
     int64_t per_stream = 0;           /* 1: each group holds one direction per residual stream */
-    int64_t hc_streams = 4;           /* residual streams per group (1 or 4) */
+    int64_t hc_streams = 4;           /* residual streams per group (1..8) */
     int     first = -1, last = -1;    /* inclusive layer range */
     float   user_scale = 1.0f;
     CvecMode mode = CvecMode::Project;

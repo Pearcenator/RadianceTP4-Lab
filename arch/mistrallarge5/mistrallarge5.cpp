@@ -430,13 +430,21 @@ static constexpr int64_t kRouterPrefetchBytes  = 6 << 20;
 static constexpr int64_t kVerifyRows           = 2;
 static constexpr int64_t kPrefetchBlocksVerify = 32;
 
-/* RADIANCE_ML5_CVEC_TAPS=1: shallow per-block wide-residual activation taps (dbg.cvec.<block>,
- * [min(T, 256), hc * n_embd] bf16) after each block's flushed write for offline control-vector
- * derivation. Zero bytes allocated when unset. */
+/* RADIANCE_ML5_CVEC_TAPS=1 (or <rows> > 1): shallow per-block wide-residual activation taps
+ * (dbg.cvec.<block>, [min(max_tok, rows), hc * n_embd] bf16, default 256) capturing the trailing
+ * min(T, rows) rows after each block's flushed write (preserving pos == prompt_len - 1 even when
+ * T > rows) for offline control-vector derivation. Zero bytes allocated when unset or 0. */
 static constexpr int64_t kCvecTapRows = 256;
-static bool ml5_cvec_taps_on() {
+static int64_t ml5_cvec_tap_rows() {
     const char* e = std::getenv("RADIANCE_ML5_CVEC_TAPS");
-    return e && *e && std::strcmp(e, "0") != 0;
+    if (!e || !*e || std::strcmp(e, "0") == 0) return 0;
+    char* endp = nullptr;
+    const long long v = std::strtoll(e, &endp, 10);
+    if (endp != e && *endp == '\0') {
+        if (v <= 0) return 0;
+        return v == 1 ? kCvecTapRows : (int64_t)v;
+    }
+    return kCvecTapRows;
 }
 
 /* A block's declared pieces, in issue order. */
@@ -1490,6 +1498,8 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
         if (ctx->cvec->tgate_n_gates > 0) {
             if (ctx->cvec->tgate_gate_layer >= n_blocks)
                 return reject_oob(ctx->cvec->tgate_gate_layer, "token gate");
+            if (ctx->cvec->tgate_first >= n_blocks)
+                return reject_oob(ctx->cvec->tgate_first, "token gate range");
             if (ctx->cvec->tgate_last >= n_blocks)
                 return reject_oob(ctx->cvec->tgate_last, "token gate range");
             const int64_t ng = std::min<int64_t>(ctx->cvec->tgate_n_gates,
@@ -1497,6 +1507,8 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
             for (int64_t gi = 0; gi < ng; ++gi) {
                 if (ctx->cvec->tgate_gate_layers[gi] >= n_blocks)
                     return reject_oob(ctx->cvec->tgate_gate_layers[gi], "token gate");
+                if (ctx->cvec->tgate_gate_first[gi] >= n_blocks)
+                    return reject_oob(ctx->cvec->tgate_gate_first[gi], "token gate range");
                 if (ctx->cvec->tgate_gate_last[gi] >= n_blocks)
                     return reject_oob(ctx->cvec->tgate_gate_last[gi], "token gate range");
             }
@@ -1506,7 +1518,8 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
                 return reject_oob(l, "active");
         }
     }
-    const bool cvec_taps = ml5_cvec_taps_on();
+    const int64_t cvec_tap_cap = ml5_cvec_tap_rows();
+    const bool cvec_taps = cvec_tap_cap > 0;
     if (lane1_win) RAD_ARCH_TRY(rad_lane1_window_begin(b));
     WideWrite* pending = nullptr;
     bool lane1_gather_inv = false;
@@ -1649,7 +1662,7 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
                                               m.b_proj_on, m.S, s.wr.streams, 0, m.b_row_gates));
             }
             if (cvec_taps) {
-                lay.cvec_tap_rows = std::min<int64_t>(g.max_tok, kCvecTapRows);
+                lay.cvec_tap_rows = std::min<int64_t>(g.max_tok, cvec_tap_cap);
                 const int64_t w = s.wr.streams * g.n_embd;
                 lay.cvec_tap_buf = decl_b(b, nm.f("dbg.cvec.%d", l_idx), RAD_BF16,
                                           { lay.cvec_tap_rows, w }, RAD_BUF_PERSIST);
@@ -2136,7 +2149,9 @@ static void step(RadCtx* c, const RadBatch* batch) {
         l.proj.step(c, batch, 0, T);
         if (l.cvec_tap_op && T > 0) {
             const int64_t tn = std::min<int64_t>(T, l.cvec_tap_rows);
-            RAD_ISSUE_N(c, l.cvec_tap_op, tn, brows(m.S, tn), brows(l.cvec_tap_buf, tn));
+            RAD_ISSUE_N(c, l.cvec_tap_op, tn,
+                        brow_slice(m.S, T - tn, tn, m.s.wr.streams * E),
+                        brows(l.cvec_tap_buf, tn));
         }
     }
     if (m.fin_active) m.fin.step(c, T);

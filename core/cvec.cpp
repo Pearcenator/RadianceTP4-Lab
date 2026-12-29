@@ -941,8 +941,12 @@ int read_cast_package_json(const std::string& gguf_path, CastPackageJson* out, s
             }
         }
 
+        const auto cj = j.find("cast");
+        if (cj != j.end() && out->mode != CvecMode::Cast) {
+            *why = "control vector " + path + ": 'cast' in JSON requires mode 'cast'";
+            return RAD_E_INVAL;
+        }
         if (out->mode == CvecMode::Cast) {
-            const auto cj = j.find("cast");
             if (cj != j.end()) {
                 if (!cj->is_object()) {
                     *why = "control vector " + path + ": 'cast' must be a JSON object";
@@ -1277,11 +1281,24 @@ int control_vector_load_cast(const GgufFile& f, const std::string& path, const s
 
     int64_t per_stream_kv = 0;
     const bool per_stream = f.get_i64("controlvector.per_stream", &per_stream_kv) && per_stream_kv;
+    int64_t explicit_hc = 0;
+    if (f.get_i64("controlvector.hc_streams", &explicit_hc)) {
+        if (explicit_hc < 1 || explicit_hc > 8)
+            return fail("control vector " + path + ": controlvector.hc_streams (" +
+                        std::to_string(explicit_hc) + ") must be in 1..8");
+        out->hc_streams = explicit_hc;
+    }
     /* Non-CAST per-stream packages carry hc * k rows per layer (hc in 1..8); HcProject::declare
-     * validates rank % hc_streams == 0 against the model's actual stream count. CAST validates
+     * validates rank % hc_streams == 0 against the model's actual stream count. If the file
+     * explicitly declares controlvector.hc_streams, validate divisibility here too. CAST validates
      * file_rank == cast_hc * n_experts below. */
     if (want_base_dirs && per_stream && !want_cast_router && file_rank < 1)
         return fail("control vector " + path + ": it is marked per_stream but carries no rows per layer");
+    if (want_base_dirs && per_stream && !want_cast_router && explicit_hc > 0 &&
+        (file_rank % explicit_hc) != 0)
+        return fail("control vector " + path + ": it is marked per_stream with hc_streams=" +
+                    std::to_string(explicit_hc) + " but carries " + std::to_string(file_rank) +
+                    " rows per layer");
 
     out->n_embd = n_embd;
     out->n_layers = n_model_layers;
@@ -1344,6 +1361,10 @@ int control_vector_load_cast(const GgufFile& f, const std::string& path, const s
             cast_hc = f32_rows(*t_mu, n_embd);
             if (cast_hc < 1 || cast_hc > 8)
                 return fail("control vector " + path + ": router.mu must be F32 [n_embd, hc] (hc in 1..8)");
+            if (explicit_hc > 0 && cast_hc != explicit_hc)
+                return fail("control vector " + path + ": router.mu stream count (" +
+                            std::to_string(cast_hc) + ") does not match controlvector.hc_streams (" +
+                            std::to_string(explicit_hc) + ")");
             out->hc_streams = cast_hc;
             if (file_rank != cast_hc * n_experts)
                 return fail("control vector " + path + ": cast rank must equal hc * n_experts");
@@ -1537,12 +1558,17 @@ int control_vector_load_cast(const GgufFile& f, const std::string& path, const s
                     return fail("control vector " + path + ": " + t->name + " direction " +
                                 std::to_string(k) + " has a length f32 cannot normalise");
                 if (l >= first && l <= last) worst = std::max(worst, std::fabs(norm - 1.0));
-                const int64_t step = per_stream ? (out->hc_streams > 0 ? out->hc_streams : 4) : 1;
-                for (int64_t j = k - step; j >= 0; j -= step) {
-                    const float* b = &out->dir[(size_t) ((l * file_rank + j) * n_embd)];
-                    double dot = 0.0;
-                    for (int64_t i = 0; i < n_embd; ++i) dot += (double) dst[i] * (double) b[i];
-                    if (l >= first && l <= last) worst_dot = std::max(worst_dot, std::fabs(dot));
+                /* Check intra-stream orthogonality only when stream count is known (non-per_stream
+                 * or explicit controlvector.hc_streams); unguided per_stream skips the heuristic
+                 * rather than assuming hc=4 on hc=3 wide-residual models. */
+                const int64_t step = per_stream ? explicit_hc : 1;
+                if (step > 0) {
+                    for (int64_t j = k - step; j >= 0; j -= step) {
+                        const float* b = &out->dir[(size_t) ((l * file_rank + j) * n_embd)];
+                        double dot = 0.0;
+                        for (int64_t i = 0; i < n_embd; ++i) dot += (double) dst[i] * (double) b[i];
+                        if (l >= first && l <= last) worst_dot = std::max(worst_dot, std::fabs(dot));
+                    }
                 }
             }
             if (l >= first && l <= last) {
@@ -1624,6 +1650,10 @@ int control_vector_load_cast(const GgufFile& f, const std::string& path, const s
         const int64_t tgate_hc = mu_rows / n_gates;
         if (tgate_hc < 1 || tgate_hc > 8)
             return fail("control vector " + path + ": tgate.mu stream count must be in 1..8");
+        if (explicit_hc > 0 && tgate_hc != explicit_hc)
+            return fail("control vector " + path + ": tgate.mu stream count (" +
+                        std::to_string(tgate_hc) + ") does not match controlvector.hc_streams (" +
+                        std::to_string(explicit_hc) + ")");
         if (want_cast_router && tgate_hc != cast_hc)
             return fail("control vector " + path + ": router stream count (" + std::to_string(cast_hc) +
                         ") does not match token_gates stream count (" + std::to_string(tgate_hc) + ")");
@@ -1817,6 +1847,10 @@ int control_vector_load_cast(const GgufFile& f, const std::string& path, const s
                                   : (pj.has_cast_obj ? pj.cast_think_after : 24);
         }
     }
+    if (glp && out->mode != CvecMode::Cast && out->tgate_n_gates <= 0 && out->per_stream == 0)
+        return fail("control vector " + path +
+                    ": this model only accepts GLP fold-site files or CAST / token-gate / "
+                    "per-stream packages");
     return RAD_OK;
 }
 
@@ -1838,7 +1872,7 @@ bool gguf_or_json_needs_cast_loader(const GgufFile& f, const std::string& path,
     if (!jf) return false;
     try {
         const Json j = Json::parse(jf);
-        if (j.contains("cast") || j.contains("token_gates") || j.contains("think_exit"))
+        if (j.contains("cast") || j.contains("token_gates"))
             return true;
         if (const auto m = j.find("mode"); m != j.end() && m->is_string() && m->get<std::string>() == "cast")
             return true;

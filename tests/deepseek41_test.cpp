@@ -3742,20 +3742,27 @@ TEST(ds41_cast_dspark_ced_and_cvec_taps) {
     cv.tgate_gate_first[0] = 2;
     cv.tgate_gate_last[0] = 3;
 
-    /* 1. CAST + DSpark declares and runs cleanly on control_vector = 0, 4, and 1. */
+    /* 1. CAST + DSpark declares and runs cleanly on control_vector = 0, 4, and 1; verifies
+     * pcn unfusing across CAST boundaries and that layer 2 steering precedes layer 3 DSpark tap. */
     {
         Ds41Meta dm(2, false, /*dspark=*/true, (int)n_layers, /*engram=*/false, /*stages=*/1, /*block=*/3);
+        MetaKV mk(dm.meta);
+        mk.set("deepseek41.dspark.target_layers", "2,3");
         RadBuilder b;
         b.kv_block = 2;
         ds41_encs(b);
         RadBuildCtx build = ds41_ctx(RAD_BF16, 0, 1);
         build.cvec = &cv;
         build.max_spec = 3;
-        REQUIRE_EQ(deepseek41::declare(&b, &dm.meta, &build), RAD_OK);
+        REQUIRE_EQ(deepseek41::declare(&b, mk.meta(), &build), RAD_OK);
         const auto& m = *deepseek41::models[0];
         CHECK(m.is_cast_cv);
         CHECK(m.dsp.on);
         CHECK(m.row_gates != 0);
+        /* Layers 1, 2, 3 carry CAST ops, so layers[2].pcn_a, layers[3].pcn_a, and pcn_fin unfuse. */
+        CHECK_EQ(m.layers[2].pcn_a, (rad_op)0);
+        CHECK_EQ(m.layers[3].pcn_a, (rad_op)0);
+        CHECK_EQ(m.pcn_fin, (rad_op)0);
         CHECK_EQ(count_op(b, "hc_project_mean"), 0);
         CHECK_EQ(count_op(b, "hc_project"), 0);
         CHECK_EQ(count_op(b, "hc_cast_route"), 1);
@@ -3785,6 +3792,49 @@ TEST(ds41_cast_dspark_ced_and_cvec_taps) {
         CHECK_EQ(count_issued(ops_route, "hc_cast_tgate_add"), 0);
         CHECK_EQ(count_issued(ops_dec, "hc_token_gate_eval"), 1);
         CHECK_EQ(count_issued(ops_dec, "hc_cast_tgate_add"), 2);
+        /* Layer 2's hc_cast_tgate_add must precede layer 3's DSpark mhc_contract tap. */
+        int first_steer = -1, last_tap = -1;
+        for (int idx = 0; idx < (int)ops_dec.size(); ++idx) {
+            if (ops_dec[(size_t)idx] == "hc_cast_tgate_add" && first_steer < 0) first_steer = idx;
+            if (ops_dec[(size_t)idx] == "mhc_contract") last_tap = idx;
+        }
+        CHECK(first_steer >= 0 && last_tap > first_steer);
+    }
+
+    /* 1b. Multi-rank (world=3, ar_pcn_world + attention-zero rank + Engram) CAST hazard check. */
+    for (int rank = 0; rank < 3; ++rank) {
+        Ds41Meta dm(2, false, /*dspark=*/false, (int)n_layers, /*engram=*/true);
+        RadBuilder b_stock, b_cast;
+        b_stock.kv_block = b_cast.kv_block = 2;
+        ds41_encs(b_stock);
+        ds41_encs(b_cast);
+        RadBuildCtx c_stock = ds41_ctx(RAD_BF16, rank, 3);
+        RadBuildCtx c_cast  = ds41_ctx(RAD_BF16, rank, 3);
+        c_cast.cvec = &cv;
+        REQUIRE_EQ(deepseek41::declare(&b_stock, &dm.meta, &c_stock), RAD_OK);
+        REQUIRE_EQ(deepseek41::declare(&b_cast,  &dm.meta, &c_cast),  RAD_OK);
+        const auto& mc = *deepseek41::models[(size_t)rank];
+        CHECK_EQ(mc.layers[2].ar_pcn_a, (rad_op)0);
+        CHECK_EQ(mc.layers[3].ar_pcn_a, (rad_op)0);
+        CHECK_EQ(mc.ar_pcn_fin, (rad_op)0);
+        auto ks_p = kit(b_stock, {}, { 8 });
+        auto ks_d = kit(b_stock, { 1 }, {});
+        auto ps_stock = run_passes(b_stock, deepseek41::step, { ks_p.get(), ks_d.get() }, rank, 3);
+        REQUIRE(steps_ok(ps_stock));
+        auto kc_p = kit(b_cast, {}, { 8 }); kc_p->b.control_vector = 4;
+        auto kc_d = kit(b_cast, { 1 }, {}); kc_d->b.control_vector = 1;
+        auto ps_cast = run_passes(b_cast, deepseek41::step, { kc_p.get(), kc_d.get() }, rank, 3);
+        REQUIRE(steps_ok(ps_cast));
+        std::set<std::string> stock_lint, cast_lint;
+        for (std::string fl : lint_step(b_stock, view(ps_stock))) {
+            fl.erase(std::remove_if(fl.begin(), fl.end(), [](char ch) { return ch >= '0' && ch <= '9'; }), fl.end());
+            stock_lint.insert(fl);
+        }
+        for (std::string fl : lint_step(b_cast, view(ps_cast))) {
+            fl.erase(std::remove_if(fl.begin(), fl.end(), [](char ch) { return ch >= '0' && ch <= '9'; }), fl.end());
+            cast_lint.insert(fl);
+        }
+        CHECK_EQ(new_lint(cast_lint, stock_lint), (size_t)0);
     }
 
     /* 2. CED Lab Skip is preserved under CAST on unsteered prefill chunks (control_vector == 0),
@@ -3815,7 +3865,8 @@ TEST(ds41_cast_dspark_ced_and_cvec_taps) {
         CHECK_EQ((int)plan_on.path, (int)deepseek41::CedPath::Full);
     }
 
-    /* 3. RADIANCE_DS41_CVEC_TAPS=1 declares dbg.cvec.<l> on every layer and forces full prefill. */
+    /* 3. RADIANCE_DS41_CVEC_TAPS=1 slices trailing 256 rows when T = 300 > 256 (offset = T - 256),
+     * forces full prefill, and supports custom RADIANCE_DS41_CVEC_TAPS=128. */
     {
         Ds41Meta dm(2, false, /*dspark=*/false, (int)n_layers, /*engram=*/false);
         RadBuilder b;
@@ -3824,7 +3875,7 @@ TEST(ds41_cast_dspark_ced_and_cvec_taps) {
         setenv("RADIANCE_DS41_CVEC_TAPS", "1", 1);
         setenv("RADIANCE_DS41_CED_MODE", "lab", 1);
         RadBuildCtx build = ds41_ctx(RAD_BF16, 0, 1);
-        build.max_tok = 64;
+        build.max_tok = 320;
         const int rc = deepseek41::declare(&b, &dm.meta, &build);
         unsetenv("RADIANCE_DS41_CVEC_TAPS");
         unsetenv("RADIANCE_DS41_CED_MODE");
@@ -3835,12 +3886,12 @@ TEST(ds41_cast_dspark_ced_and_cvec_taps) {
             if (buf.name.rfind("dbg.cvec.", 0) == 0) {
                 ++n_taps;
                 CHECK_EQ(buf.d.kind, RAD_BUF_PERSIST);
-                CHECK_EQ(buf.d.shape[0], 64);
+                CHECK_EQ(buf.d.shape[0], 256);
                 CHECK_EQ(buf.d.shape[1], hc * D);
             }
         }
         CHECK_EQ(n_taps, (int)n_layers);
-        auto kp = kit(b, {}, { 32 });
+        auto kp = kit(b, {}, { 300 });
         kp->b.n_out = 0;
         kp->b.n_ahead = 1024;
         kp->b.ckpt_next = -1;
@@ -3848,5 +3899,34 @@ TEST(ds41_cast_dspark_ced_and_cvec_taps) {
         CHECK_EQ((int)plan_tap.path, (int)deepseek41::CedPath::Full);
         auto passes = run_passes(b, deepseek41::step, { kp.get() }, 0, 1);
         REQUIRE(steps_ok(passes));
+        int tap_issues = 0;
+        for (const auto& is : passes[0]->issues) {
+            for (const auto& lay : m.layers) {
+                if (is.op == lay.cvec_tap_op) {
+                    ++tap_issues;
+                    CHECK_EQ(is.n, 256);
+                    REQUIRE(is.opd.size() >= 2);
+                    CHECK_EQ(is.opd[0].rows, 256);
+                    CHECK_EQ(is.opd[0].offset, (300 - 256) * hc * D);
+                }
+            }
+        }
+        CHECK_EQ(tap_issues, (int)n_layers);
+
+        RadBuilder b128;
+        b128.kv_block = 2;
+        ds41_encs(b128);
+        setenv("RADIANCE_DS41_CVEC_TAPS", "128", 1);
+        const int rc128 = deepseek41::declare(&b128, &dm.meta, &build);
+        unsetenv("RADIANCE_DS41_CVEC_TAPS");
+        REQUIRE_EQ(rc128, RAD_OK);
+        int n128 = 0;
+        for (const auto& buf : b128.bufs) {
+            if (buf.name.rfind("dbg.cvec.", 0) == 0) {
+                ++n128;
+                CHECK_EQ(buf.d.shape[0], 128);
+            }
+        }
+        CHECK_EQ(n128, (int)n_layers);
     }
 }
