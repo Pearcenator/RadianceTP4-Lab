@@ -1578,8 +1578,8 @@ int launch_form(const Launch& g, RadStream stream) {
     const bool rtb2 = (g.N % 32u) == 0u;
     /* Opt-in mixed-K IQR cohort fusion (RADIANCE_IQR_MIXED_K=1, default off): short runs
      * (<= 2 rows) take whole-K tile accumulation while longer runs split K across 4 waves. */
-    const bool mixed_k = moe_iqr_mixed_k_enabled() && !g.map && !g.fused && wide_k && rtb2 &&
-                         g.T < kOneWaveMinRows && (g.N % 128u) == 0u;
+    const bool mixed_k = moe_iqr_mixed_k_enabled() && !g.dot_wide && !g.map && !g.fused &&
+                         wide_k && rtb2 && g.T < kOneWaveMinRows && (g.N % 128u) == 0u;
     if (g.fused) {
         /* ML5-06 PR2: decode-band dot runs only (<=4 rows, in batches of <=2), one 128-group per block (KW=1, TPW=8). */
         if (g.chain) R4D_MOEIQR_E(1u, 1u, false, 1u, 8u, r4dchain, false, true, false);

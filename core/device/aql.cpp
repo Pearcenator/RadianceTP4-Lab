@@ -2499,7 +2499,12 @@ std::map<uintptr_t, Pinned> g_pinned;
  * mutex) after a pin/unpin invalidated it. A snapshot is never used past its generation, so it
  * cannot answer for a range that was unpinned or a range pinned after it was built. */
 std::atomic<uint64_t> g_pinned_gen{1};
-void pinned_bump_locked() { g_pinned_gen.fetch_add(1, std::memory_order_acq_rel); }
+void pinned_bump_locked() {
+    g_pinned_gen.fetch_add(1, std::memory_order_acq_rel);
+    /* Bump every device's host_epoch so already-open streams invalidate stale GL2 lines
+     * if a newly locked host_coarse_pool() range reuses a freed virtual address. */
+    for (Dev& d : G().dev) d.host_epoch.fetch_add(1, std::memory_order_acq_rel);
+}
 struct PinnedRange { uintptr_t lo; int64_t len; };
 thread_local std::vector<PinnedRange> t_pinned_snap;
 thread_local uint64_t t_pinned_gen = 0;

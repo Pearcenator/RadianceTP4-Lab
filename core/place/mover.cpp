@@ -2871,6 +2871,10 @@ int Mover::compact_host_frontier(ClassPools& cp, int max_moves, HeatEngine* heat
         if (heat) heat->set_busy(u, true);
         ++moved;
     }
+    /* Under RADIANCE_HOST_COARSE_MAPPED=1, Pools::host_ lives in host_coarse_pool()
+     * (GPU-GL2-cached). Ensure every rank invalidates stale GL2 lines of overwritten
+     * host holes before subsequent zero-copy reads. */
+    if (moved > 0) rad_dev_host_wrote();
     return moved;
 }
 
