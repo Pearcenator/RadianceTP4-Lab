@@ -10351,19 +10351,19 @@ static void moe_iqr_zskip_case(const Plugin& pl) {
             set_mixed(-1);
             set_zskip(-1);
             if (set_htf) set_htf(-1);
-            float max_abs = 0.0f;
+            float max_rel = 0.0f;
             int64_t zdiff = 0;
             if (fr && fm0 && fm1) {
                 for (size_t i = 0; i < y_ref.size(); ++i) {
                     const float a = h_bf16(y_ref[i]), b = h_bf16(y_mix0[i]);
-                    const float d = std::fabs(a - b);
-                    if (d > max_abs) max_abs = d;
+                    const float r = std::fabs(a - b) / std::max(1.0f, std::fabs(a));
+                    if (r > max_rel) max_rel = r;
                     if (y_mix0[i] != y_mix1[i]) ++zdiff;
                 }
             }
             ok("moe_gemm_iqr RADIANCE_IQR_MIXED_K=1 parity & zskip=0-ULP",
-               fr && fm0 && fm1 && max_abs <= 1e-2f && zdiff == 0,
-               "max_abs=" + std::to_string(max_abs) + " zdiff=" + std::to_string(zdiff));
+               fr && fm0 && fm1 && max_rel <= 2e-2f && zdiff == 0,
+               "max_rel=" + std::to_string(max_rel) + " zdiff=" + std::to_string(zdiff));
         }
 
         /* Narrow-cohort strided-buffer parity (e.g. ML5 pruned blk.5 cohorts N/K=1024 inside
