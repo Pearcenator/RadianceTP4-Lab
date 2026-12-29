@@ -995,22 +995,70 @@ struct MoeParams {
     int      operand = 0;
 };
 
-int moe_params(const RadParam* p, int n_p, int operand, bool mod4, MoeParams* v) {
+bool mw_runs_has_dim(const char* s, long long want) {
+    if (!s || !*s || want <= 0) return false;
+    const char* p = s;
+    while (*p) {
+        char* end1 = nullptr;
+        const long long e = std::strtoll(p, &end1, 10);
+        if (end1 == p || *end1 != ':' || e <= 0) return false;
+        char* end2 = nullptr;
+        const long long d = std::strtoll(end1 + 1, &end2, 10);
+        if (end2 == end1 + 1 || d <= 0) return false;
+        if (d == want) return true;
+        if (*end2 == ',') p = end2 + 1;
+        else if (*end2 == '\0') break;
+        else return false;
+    }
+    return false;
+}
+
+int moe_params(const RadParam* p, int n_p, int operand, bool mod4, const RadEncoding* enc,
+               const int* sel, const RadTensor* pl, int n, MoeParams* v) {
     if (n_p < 0 || n_p > 32 || (n_p > 0 && !p)) return RAD_E_INVAL;
     v->n = n_p;
     v->operand = operand;
     for (int i = 0; i < n_p; ++i) v->p[i] = p[i];
-    if (operand < 6 || operand > (mod4 ? 11 : 7)) return RAD_OK;
-    static const char* const kN[4] = { "N", "N_1", "N_2", "N_3" };
-    static const char* const kK[4] = { "K", "K_1", "K_2", "K_3" };
-    const int q = (operand - 4) / 2;                 /* 6/7 -> 1, 8/9 -> 2, 10/11 -> 3 */
-    v->operand = 2 + (operand & 1);
-    const long long nq = RAD_IQR_FN(pgeti_or)(p, n_p, mod4 ? kN[q] : "N_odd", -1);
-    const long long kq = RAD_IQR_FN(pgeti_or)(p, n_p, mod4 ? kK[q] : "K_odd", -1);
-    for (int i = 0; i < n_p; ++i) {
-        if (!v->p[i].key) continue;
-        if (nq > 0 && std::strcmp(v->p[i].key, "N") == 0) v->p[i].ival = nq;
-        if (kq > 0 && std::strcmp(v->p[i].key, "K") == 0) v->p[i].ival = kq;
+    if (operand >= 6 && operand <= (mod4 ? 11 : 7)) {
+        static const char* const kN[4] = { "N", "N_1", "N_2", "N_3" };
+        static const char* const kK[4] = { "K", "K_1", "K_2", "K_3" };
+        const int q = (operand - 4) / 2;                 /* 6/7 -> 1, 8/9 -> 2, 10/11 -> 3 */
+        v->operand = 2 + (operand & 1);
+        const long long nq = RAD_IQR_FN(pgeti_or)(p, n_p, mod4 ? kN[q] : "N_odd", -1);
+        const long long kq = RAD_IQR_FN(pgeti_or)(p, n_p, mod4 ? kK[q] : "K_odd", -1);
+        for (int i = 0; i < n_p; ++i) {
+            if (!v->p[i].key) continue;
+            if (nq > 0 && std::strcmp(v->p[i].key, "N") == 0) v->p[i].ival = nq;
+            if (kq > 0 && std::strcmp(v->p[i].key, "K") == 0) v->p[i].ival = kq;
+        }
+    }
+    /* Multi-width same-rate IQR tables (`mw_runs`): each expert's plane carries its own width
+     * (N_e on token-order w1, K_e on sorted-order w2) drawn from `mw_runs`. Substitute that
+     * weight's exact dim into N or K so layout/relayout pack its real stored extent. */
+    const char* mw = RAD_IQR_FN(pgets)(v->p, v->n, "mw_runs");
+    if (mw && *mw && enc && sel && pl && n > 0 && (v->operand == 2 || v->operand == 3)) {
+        Planes pv;
+        if (!planes_of(enc, sel, pl, n, &pv)) return RAD_E_SHAPE;
+        const char* ord = RAD_IQR_FN(pgets)(v->p, v->n, "a_order");
+        const bool a_sorted = ord && std::strcmp(ord, "sorted") == 0;
+        long long dim_e = 0;
+        if (!a_sorted) {
+            if (v->operand == 2 && pv.codes && pv.codes->rank >= 2) dim_e = pv.codes->shape[0];
+            else if (v->operand == 3 && pv.scale && pv.scale->rank >= 1) dim_e = pv.scale->shape[0];
+            if (dim_e > 0) {
+                if (!mw_runs_has_dim(mw, dim_e)) return RAD_E_SHAPE;
+                for (int i = 0; i < v->n; ++i)
+                    if (v->p[i].key && std::strcmp(v->p[i].key, "N") == 0) v->p[i].ival = dim_e;
+            }
+        } else {
+            if (v->operand == 2 && pv.codes && pv.codes->rank >= 2) dim_e = pv.codes->shape[1];
+            else if (v->operand == 3 && pv.colf && pv.colf->rank >= 2) dim_e = pv.colf->shape[1] * 128;
+            if (dim_e > 0) {
+                if (!mw_runs_has_dim(mw, dim_e)) return RAD_E_SHAPE;
+                for (int i = 0; i < v->n; ++i)
+                    if (v->p[i].key && std::strcmp(v->p[i].key, "K") == 0) v->p[i].ival = dim_e;
+            }
+        }
     }
     return RAD_OK;
 }
@@ -1041,7 +1089,7 @@ int moe_params(const RadParam* p, int n_p, int operand, bool mod4, MoeParams* v)
                                                   const RadEncoding* enc, const int* sel,          \
                                                   const RadTensor* pl, int n, RadLayout* out) {    \
         MoeParams v;                                                                               \
-        const int rc = moe_params(p, n_p, operand, mod4, &v);                                      \
+        const int rc = moe_params(p, n_p, operand, mod4, enc, sel, pl, n, &v);                     \
         if (rc != RAD_OK) return rc;                                                               \
         RAD_IQR_MOE_PARTS_GUARD(v, enc);                                                           \
         return RAD_IQR_FN(rad_layout_iqr)(v.p, v.n, v.operand, enc, sel, pl, n, out);              \
@@ -1051,7 +1099,7 @@ int moe_params(const RadParam* p, int n_p, int operand, bool mod4, MoeParams* v)
                                                     const RadTensor* pl, int n, void* dst,         \
                                                     int64_t dst_bytes) {                           \
         MoeParams v;                                                                               \
-        const int rc = moe_params(p, n_p, operand, mod4, &v);                                      \
+        const int rc = moe_params(p, n_p, operand, mod4, enc, sel, pl, n, &v);                     \
         return rc != RAD_OK ? rc                                                                   \
                             : RAD_IQR_FN(rad_relayout_iqr)(v.p, v.n, v.operand, enc, sel, pl, n,   \
                                                            dst, dst_bytes);                        \
@@ -1061,7 +1109,7 @@ int moe_params(const RadParam* p, int n_p, int operand, bool mod4, MoeParams* v)
                                                       const void* src, int64_t src_bytes,          \
                                                       const RadTensor* pl, int n) {                \
         MoeParams v;                                                                               \
-        const int rc = moe_params(p, n_p, operand, mod4, &v);                                      \
+        const int rc = moe_params(p, n_p, operand, mod4, enc, sel, pl, n, &v);                     \
         return rc != RAD_OK ? rc                                                                   \
                             : RAD_IQR_FN(rad_unrelayout_iqr)(v.p, v.n, v.operand, enc, sel, src,   \
                                                              src_bytes, pl, n);                    \

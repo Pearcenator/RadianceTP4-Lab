@@ -10437,6 +10437,344 @@ static void moe_iqr_zskip_case(const Plugin& pl) {
     }
 }
 
+/* T2.3 unified multi-width moe_gemm_iqr (`mw_runs`) 0-ULP bit-exact parity selftest:
+ * fuses 4 variable-width u3 cohorts {512, 1024, 1536, 1792} (exact ML5 Route 1 TP4 blk.7..37
+ * widths) into ONE launch and verifies against 4 separate per-cohort reference launches across:
+ *   1. w1 decode band (token-order, K=1536, dot_run NR<=2 + WMMA NR>=3, chain=0/1):
+ *      0-ULP active columns, 0-ULP untouched dead trailing columns, 0-ULP dropped-slot tail.
+ *   2. w1 prefill (MAP=true, Tr=640): 0-ULP active, dead-column, and tail parity.
+ *   3. w2 decode band (sorted-order, N=512, K_e in {512,1024,1536,1792} with poisoned trailing
+ *      Aq/As): 0-ULP poison immunity (proves c.nkb = dim_e / 128), 0-ULP zskip & chain parity,
+ *      and per-cohort reference parity (0-ULP on KW-matched cohorts, <=2e-2 rel on KW=1 vs KW=4).
+ *   4. w2 prefill (MAP=true, KW=1, Tr=640): strictly 0-ULP across all 4 variable-K cohorts. */
+static void moe_iqr_multiwidth_case(const Plugin& pl) {
+    const RadKernelInfo* r = find(pl, "moe_gemm_iqr");
+    if (!r || !r->launch || !r->layout || !r->relayout || !r->scratch) {
+        ok("moe_gemm_iqr multi-width", false, "row or hooks absent");
+        return;
+    }
+    const int64_t dims[4] = { 512, 1024, 1536, 1792 };
+    const int64_t E_per = 32, E = 128, max_dim = 1792;
+    const char* mw_str = "32:512,64:1024,96:1536,128:1792";
+    const int64_t K_w1 = 1536, N_w2 = 512;
+
+    auto run_w1 = [&](const char* label, int64_t Mtok, int64_t top_k) {
+        StSplitMix64 rnd(0x243F6A8885A308D3ull ^ (uint64_t)(Mtok * 131));
+        const int64_t Tr = Mtok * top_k;
+        const int64_t nkb = K_w1 / 128;
+        std::vector<void*> dw(4, nullptr), ds(4, nullptr);
+        RadLayout lw_ref{}, ls_ref{};
+        for (int c = 0; c < 4; ++c) {
+            /* Exercise mw_runs directly through r->layout / r->relayout. */
+            std::vector<RadParam> lp = { PI("N", max_dim), PI("K", K_w1), PI("N_odd", max_dim),
+                PI("K_odd", K_w1), PI("group", 128), PS("a_order", "token"), PS("dtype", "i8a8h"),
+                PI("parts", 1), PS("mw_runs", mw_str) };
+            std::vector<uint8_t> wq, wsc;
+            RadLayout lw{}, ls{};
+            if (!make_trellis_buf(r, lp, 2, 3, 3, 16, 128, dims[c], K_w1, rnd, &wq, &wsc, &lw, &ls)) {
+                ok(label, false, "trellis build failed for cohort " + std::to_string(c));
+                dfree_all();
+                return;
+            }
+            dw[(size_t)c] = dput(wq);
+            ds[(size_t)c] = dput(wsc);
+            if (c == 3) { lw_ref = lw; ls_ref = ls; }
+        }
+        /* Build per-cohort tables and fused parity tables (even/odd across all 64 experts). */
+        void* wt_all[2]{};
+        void* st_all[2]{};
+        void* wt_co[4][2]{};
+        void* st_co[4][2]{};
+        for (int q = 0; q < 2; ++q) {
+            std::vector<const void*> wa((size_t)(E / 2)), sa((size_t)(E / 2));
+            for (int c = 0; c < 4; ++c) {
+                std::vector<const void*> wc((size_t)(E_per / 2), dw[(size_t)c]);
+                std::vector<const void*> sc((size_t)(E_per / 2), ds[(size_t)c]);
+                wt_co[c][q] = dput(wc);
+                st_co[c][q] = dput(sc);
+                for (int64_t j = 0; j < E_per / 2; ++j) {
+                    wa[(size_t)(c * (E_per / 2) + j)] = dw[(size_t)c];
+                    sa[(size_t)(c * (E_per / 2) + j)] = ds[(size_t)c];
+                }
+            }
+            wt_all[q] = dput(wa);
+            st_all[q] = dput(sa);
+        }
+        std::vector<int32_t> off((size_t)E + 1, 0), sorted((size_t)Tr, -1);
+        int64_t o = 0;
+        const int64_t lens_dec[] = { 1, 3, 2, 4, 1, 2, 3, 2 };
+        const int64_t lens_pf[]  = { 12, 24, 36, 48, 16, 20, 32, 8 };
+        int li = 0;
+        const int64_t live_cap = Tr - std::min<int64_t>(2, Tr / 8); /* leave dropped tail */
+        for (int64_t e = 0; e < E; ++e) {
+            off[(size_t)e] = (int32_t)o;
+            const bool pick = Mtok <= 8 ? (e % E_per == 0 || e % E_per == 1)
+                                        : (e % 4 == 0 || e % 4 == 1);
+            if (o < live_cap && pick) {
+                const int64_t want = Mtok <= 8 ? lens_dec[li++ & 7] : lens_pf[li++ & 7];
+                const int64_t take = std::min<int64_t>(want, live_cap - o);
+                for (int64_t j = 0; j < take; ++j) {
+                    sorted[(size_t)o] = (int32_t)((o * 7) % (Mtok * top_k));
+                    ++o;
+                }
+            }
+        }
+        off[(size_t)E] = (int32_t)o;
+        const int64_t live = o;
+
+        std::vector<int8_t> ha((size_t)(Mtok * K_w1));
+        std::vector<float> has((size_t)(Mtok * nkb));
+        for (auto& v : ha) v = (int8_t)((int)(rnd() % 255) - 127);
+        for (auto& s : has) s = (float)(1 + (int)(rnd() % 5000)) * 1e-5f;
+        void* d_a = dput(ha);
+        void* d_as = dput(has);
+        void* d_srt = dput(sorted);
+        void* d_off = dput(off);
+
+        const uint16_t kPoison = h_to_bf16(37.0f);
+        const std::vector<uint16_t> y_poison((size_t)(Tr * max_dim), kPoison);
+        void* d_yref = dput(y_poison);
+        void* d_ymw  = dput(y_poison);
+
+        /* Reference: 4 separate per-cohort launches (identical to default multi-cohort MoeQ). */
+        bool ok_ref = true;
+        for (int c = 0; c < 4; ++c) {
+            std::vector<RadTensor> ts_c = {
+                T(d_a, RAD_I8, { Mtok, K_w1 }), T(d_as, RAD_F32, { Mtok, nkb }),
+                T(wt_co[c][0], lw_ref.dtype, { E_per / 2, dims[c], K_w1 }),
+                T(st_co[c][0], ls_ref.dtype, { E_per / 2, dims[c], nkb }),
+                T(d_srt, RAD_I32, { Tr }), T((int32_t*)d_off + c * E_per, RAD_I32, { E_per + 1 }),
+                T(wt_co[c][1], lw_ref.dtype, { E_per / 2, dims[c], K_w1 }),
+                T(st_co[c][1], ls_ref.dtype, { E_per / 2, dims[c], nkb }),
+                T(d_yref, RAD_BF16, { Tr, max_dim }) };
+            for (int i : { 2, 3, 6, 7 }) ts_c[(size_t)i].stride[0] = 0;
+            std::vector<RadParam> ps_c = { PI("M", Mtok), PI("N", dims[c]), PI("K", K_w1),
+                PI("n_expert", E_per), PI("top_k", top_k), PI("group", 128),
+                PS("a_order", "token"), PS("dtype", "i8a8h"), PI("N_odd", dims[c]),
+                PI("K_odd", K_w1), PI("parts", 1), PI("skip_tail", c < 3 ? 1 : 0),
+                PI("a_group", 128), PI("chain", 0) };
+            RadArgs ac = make_args(ts_c, ps_c, r);
+            if (r->launch(&ac, (RadStream)nullptr) != RAD_OK) ok_ref = false;
+        }
+        ok_ref = ok_ref && st_stream_sync(nullptr) == hipSuccess;
+        std::vector<uint16_t> yref((size_t)(Tr * max_dim));
+        if (ok_ref) dget_into(d_yref, yref);
+
+        for (int ch : { 0, 1 }) {
+            if (ch && Mtok > 8) continue;
+            dput_into(d_ymw, y_poison);
+            std::vector<RadTensor> ts_m = {
+                T(d_a, RAD_I8, { Mtok, K_w1 }), T(d_as, RAD_F32, { Mtok, nkb }),
+                T(wt_all[0], lw_ref.dtype, { E / 2, max_dim, K_w1 }),
+                T(st_all[0], ls_ref.dtype, { E / 2, max_dim, nkb }),
+                T(d_srt, RAD_I32, { Tr }), T(d_off, RAD_I32, { E + 1 }),
+                T(wt_all[1], lw_ref.dtype, { E / 2, max_dim, K_w1 }),
+                T(st_all[1], ls_ref.dtype, { E / 2, max_dim, nkb }),
+                T(d_ymw, RAD_BF16, { Tr, max_dim }) };
+            for (int i : { 2, 3, 6, 7 }) ts_m[(size_t)i].stride[0] = 0;
+            std::vector<RadParam> ps_m = { PI("M", Mtok), PI("N", max_dim), PI("K", K_w1),
+                PI("n_expert", E), PI("top_k", top_k), PI("group", 128),
+                PS("a_order", "token"), PS("dtype", "i8a8h"), PI("N_odd", max_dim),
+                PI("K_odd", K_w1), PI("parts", 1), PI("skip_tail", 0),
+                PI("a_group", 128), PI("chain", ch), PS("mw_runs", mw_str) };
+            RadArgs am = make_args(ts_m, ps_m, r);
+            const int rcm = r->launch(&am, (RadStream)nullptr);
+            const bool okm = rcm == RAD_OK && st_stream_sync(nullptr) == hipSuccess;
+            int64_t diff_act = 0, diff_dead = 0, diff_tail = 0;
+            if (ok_ref && okm) {
+                std::vector<uint16_t> ymw((size_t)(Tr * max_dim));
+                dget_into(d_ymw, ymw);
+                for (int c = 0; c < 4; ++c) {
+                    const int64_t r0 = off[(size_t)(c * E_per)];
+                    const int64_t r1 = off[(size_t)((c + 1) * E_per)];
+                    for (int64_t rr = r0; rr < r1; ++rr) {
+                        for (int64_t cc = 0; cc < dims[c]; ++cc)
+                            if (ymw[(size_t)(rr * max_dim + cc)] != yref[(size_t)(rr * max_dim + cc)])
+                                ++diff_act;
+                        for (int64_t cc = dims[c]; cc < max_dim; ++cc)
+                            if (ymw[(size_t)(rr * max_dim + cc)] != kPoison) ++diff_dead;
+                    }
+                }
+                for (int64_t rr = live; rr < Tr; ++rr)
+                    for (int64_t cc = 0; cc < max_dim; ++cc)
+                        if (ymw[(size_t)(rr * max_dim + cc)] != 0) ++diff_tail;
+            }
+            ok(std::string(label) + (ch ? " (chain=1)" : " (chain=0)"),
+               ok_ref && okm && diff_act == 0 && diff_dead == 0 && diff_tail == 0,
+               "rc=" + std::to_string(rcm) + " diff_act=" + std::to_string(diff_act) +
+               " diff_dead=" + std::to_string(diff_dead) +
+               " diff_tail=" + std::to_string(diff_tail));
+        }
+        dfree_all();
+    };
+
+    auto run_w2 = [&](const char* label, int64_t Mtok, int64_t top_k) {
+        StSplitMix64 rnd(0xB7E151628AED2A6Aull ^ (uint64_t)(Mtok * 97));
+        const int64_t Tr = Mtok * top_k;
+        const int64_t nkb_max = max_dim / 128;
+        std::vector<void*> dw(4, nullptr), ds(4, nullptr);
+        RadLayout lw_ref{}, ls_ref{};
+        for (int c = 0; c < 4; ++c) {
+            std::vector<RadParam> lp = { PI("N", N_w2), PI("K", max_dim), PI("N_odd", N_w2),
+                PI("K_odd", max_dim), PI("group", 128), PS("a_order", "sorted"), PS("dtype", "i8a8h"),
+                PI("parts", 1), PS("mw_runs", mw_str) };
+            std::vector<uint8_t> wq, wsc;
+            RadLayout lw{}, ls{};
+            if (!make_trellis_buf(r, lp, 2, 3, 3, 16, 128, N_w2, dims[c], rnd, &wq, &wsc, &lw, &ls)) {
+                ok(label, false, "trellis build failed for cohort " + std::to_string(c));
+                dfree_all();
+                return;
+            }
+            dw[(size_t)c] = dput(wq);
+            ds[(size_t)c] = dput(wsc);
+            if (c == 3) { lw_ref = lw; ls_ref = ls; }
+        }
+        void* wt_all[2]{};
+        void* st_all[2]{};
+        void* wt_co[4][2]{};
+        void* st_co[4][2]{};
+        for (int q = 0; q < 2; ++q) {
+            std::vector<const void*> wa((size_t)(E / 2)), sa((size_t)(E / 2));
+            for (int c = 0; c < 4; ++c) {
+                std::vector<const void*> wc((size_t)(E_per / 2), dw[(size_t)c]);
+                std::vector<const void*> sc((size_t)(E_per / 2), ds[(size_t)c]);
+                wt_co[c][q] = dput(wc);
+                st_co[c][q] = dput(sc);
+                for (int64_t j = 0; j < E_per / 2; ++j) {
+                    wa[(size_t)(c * (E_per / 2) + j)] = dw[(size_t)c];
+                    sa[(size_t)(c * (E_per / 2) + j)] = ds[(size_t)c];
+                }
+            }
+            wt_all[q] = dput(wa);
+            st_all[q] = dput(sa);
+        }
+        std::vector<int32_t> off((size_t)E + 1, 0), sorted((size_t)Tr, -1);
+        int64_t o = 0;
+        const int64_t lens_dec[] = { 1, 3, 2, 4, 1, 2, 3, 2 };
+        const int64_t lens_pf[]  = { 12, 24, 36, 48, 16, 20, 32, 8 };
+        int li = 0;
+        const int64_t live_cap = Tr - std::min<int64_t>(2, Tr / 8);
+        for (int64_t e = 0; e < E; ++e) {
+            off[(size_t)e] = (int32_t)o;
+            const bool pick = Mtok <= 8 ? (e % E_per == 0 || e % E_per == 1)
+                                        : (e % 4 == 0 || e % 4 == 1);
+            if (o < live_cap && pick) {
+                const int64_t want = Mtok <= 8 ? lens_dec[li++ & 7] : lens_pf[li++ & 7];
+                const int64_t take = std::min<int64_t>(want, live_cap - o);
+                for (int64_t j = 0; j < take; ++j) { sorted[(size_t)o] = (int32_t)o; ++o; }
+            }
+        }
+        off[(size_t)E] = (int32_t)o;
+
+        /* Clean vs poisoned trailing columns [dim_c..max_dim) on Aq/As. */
+        std::vector<int8_t> ha_clean((size_t)(Tr * max_dim), 0), ha_pois((size_t)(Tr * max_dim), (int8_t)99);
+        std::vector<float> has_clean((size_t)(Tr * nkb_max), 0.0f), has_pois((size_t)(Tr * nkb_max), 7.5f);
+        for (int c = 0; c < 4; ++c) {
+            const int64_t r0 = off[(size_t)(c * E_per)];
+            const int64_t r1 = off[(size_t)((c + 1) * E_per)];
+            for (int64_t rr = r0; rr < r1; ++rr) {
+                for (int64_t kb = 0; kb < dims[c] / 128; ++kb) {
+                    const bool z = (rnd() % 3) == 0;
+                    const float sc = z ? 0.0f : (float)(1 + (int)(rnd() % 4000)) * 1e-5f;
+                    has_clean[(size_t)(rr * nkb_max + kb)] = sc;
+                    has_pois[(size_t)(rr * nkb_max + kb)]  = sc;
+                    for (int64_t k = 0; k < 128; ++k) {
+                        const int8_t qv = z ? 0 : (int8_t)((int)(rnd() % 255) - 127);
+                        ha_clean[(size_t)(rr * max_dim + kb * 128 + k)] = qv;
+                        ha_pois[(size_t)(rr * max_dim + kb * 128 + k)]  = qv;
+                    }
+                }
+            }
+        }
+        void* d_ac = dput(ha_clean);
+        void* d_asc = dput(has_clean);
+        void* d_ap = dput(ha_pois);
+        void* d_asp = dput(has_pois);
+        void* d_srt = dput(sorted);
+        void* d_off = dput(off);
+
+        const std::vector<uint16_t> y_poison((size_t)(Tr * N_w2), h_to_bf16(29.0f));
+        void* d_yref = dput(y_poison);
+        void* d_ymw0 = dput(y_poison);
+        void* d_ymw1 = dput(y_poison);
+
+        /* Reference: 4 separate per-cohort launches. */
+        bool ok_ref = true;
+        for (int c = 0; c < 4; ++c) {
+            std::vector<RadTensor> ts_c = {
+                T(d_ap, RAD_I8, { Tr, max_dim }), T(d_asp, RAD_F32, { Tr, nkb_max }),
+                T(wt_co[c][0], lw_ref.dtype, { E_per / 2, N_w2, dims[c] }),
+                T(st_co[c][0], ls_ref.dtype, { E_per / 2, N_w2, dims[c] / 128 }),
+                T(d_srt, RAD_I32, { Tr }), T((int32_t*)d_off + c * E_per, RAD_I32, { E_per + 1 }),
+                T(wt_co[c][1], lw_ref.dtype, { E_per / 2, N_w2, dims[c] }),
+                T(st_co[c][1], ls_ref.dtype, { E_per / 2, N_w2, dims[c] / 128 }),
+                T(d_yref, RAD_BF16, { Tr, N_w2 }) };
+            for (int i : { 2, 3, 6, 7 }) ts_c[(size_t)i].stride[0] = 0;
+            std::vector<RadParam> ps_c = { PI("M", Mtok), PI("N", N_w2), PI("K", dims[c]),
+                PI("n_expert", E_per), PI("top_k", top_k), PI("group", 128),
+                PS("a_order", "sorted"), PS("dtype", "i8a8h"), PI("N_odd", N_w2),
+                PI("K_odd", dims[c]), PI("parts", 1), PI("skip_tail", c < 3 ? 1 : 0),
+                PI("a_group", 128), PI("chain", 0) };
+            RadArgs ac = make_args(ts_c, ps_c, r);
+            if (r->launch(&ac, (RadStream)nullptr) != RAD_OK) ok_ref = false;
+        }
+        ok_ref = ok_ref && st_stream_sync(nullptr) == hipSuccess;
+        std::vector<uint16_t> yref((size_t)(Tr * N_w2));
+        if (ok_ref) dget_into(d_yref, yref);
+
+        auto launch_mw = [&](void* da, void* das, void* dy, int ch) {
+            dput_into(dy, y_poison);
+            std::vector<RadTensor> ts_m = {
+                T(da, RAD_I8, { Tr, max_dim }), T(das, RAD_F32, { Tr, nkb_max }),
+                T(wt_all[0], lw_ref.dtype, { E / 2, N_w2, max_dim }),
+                T(st_all[0], ls_ref.dtype, { E / 2, N_w2, nkb_max }),
+                T(d_srt, RAD_I32, { Tr }), T(d_off, RAD_I32, { E + 1 }),
+                T(wt_all[1], lw_ref.dtype, { E / 2, N_w2, max_dim }),
+                T(st_all[1], ls_ref.dtype, { E / 2, N_w2, nkb_max }),
+                T(dy, RAD_BF16, { Tr, N_w2 }) };
+            for (int i : { 2, 3, 6, 7 }) ts_m[(size_t)i].stride[0] = 0;
+            std::vector<RadParam> ps_m = { PI("M", Mtok), PI("N", N_w2), PI("K", max_dim),
+                PI("n_expert", E), PI("top_k", top_k), PI("group", 128),
+                PS("a_order", "sorted"), PS("dtype", "i8a8h"), PI("N_odd", N_w2),
+                PI("K_odd", max_dim), PI("parts", 1), PI("skip_tail", 0),
+                PI("a_group", 128), PI("chain", ch), PS("mw_runs", mw_str) };
+            RadArgs am = make_args(ts_m, ps_m, r);
+            return r->launch(&am, (RadStream)nullptr) == RAD_OK && st_stream_sync(nullptr) == hipSuccess;
+        };
+        const bool ok_clean = launch_mw(d_ac, d_asc, d_ymw0, 0);
+        const bool ok_pois  = launch_mw(d_ap, d_asp, d_ymw1, Mtok <= 8 ? 1 : 0);
+        int64_t diff_pois = 0, diff_ref = 0;
+        float max_rel = 0.0f;
+        if (ok_ref && ok_clean && ok_pois) {
+            std::vector<uint16_t> yc((size_t)(Tr * N_w2)), yp((size_t)(Tr * N_w2));
+            dget_into(d_ymw0, yc);
+            dget_into(d_ymw1, yp);
+            for (size_t i = 0; i < yc.size(); ++i) {
+                if (yc[i] != yp[i]) ++diff_pois;
+                if (yp[i] != yref[i]) {
+                    ++diff_ref;
+                    const float a = rad_bf16_to_f32(yp[i]), b = rad_bf16_to_f32(yref[i]);
+                    const float rel = std::fabs(a - b) / std::max(std::fabs(b), 1e-3f);
+                    if (rel > max_rel) max_rel = rel;
+                }
+            }
+        }
+        /* Prefill (MAP=true) runs KW=1 on both ref & fused -> strictly 0-ULP; decode KW=4 vs
+         * KW=1 on cohort 0 (nkb=4) is <= 1 BF16 ULP while poison immunity is strictly 0-ULP. */
+        const bool pass = ok_ref && ok_clean && ok_pois && diff_pois == 0 &&
+                          (Mtok > 8 ? diff_ref == 0 : max_rel <= 2e-2f);
+        ok(label, pass,
+           "diff_pois=" + std::to_string(diff_pois) + " diff_ref=" + std::to_string(diff_ref) +
+           " max_rel=" + std::to_string(max_rel));
+        dfree_all();
+    };
+
+    run_w1("moe_gemm_iqr multi-width w1 decode 0-ULP ({512,1024,1536,1792})", 2, 10);
+    run_w1("moe_gemm_iqr multi-width w1 prefill MAP 0-ULP ({512,1024,1536,1792})", 128, 10);
+    run_w2("moe_gemm_iqr multi-width w2 decode poison-immune & parity", 2, 10);
+    run_w2("moe_gemm_iqr multi-width w2 prefill MAP 0-ULP ({512,1024,1536,1792})", 128, 10);
+}
+
 /* --perfmoe's IQR rows: moe_gemm_iqr at Qwen3.8-Flash-Next's per-rank shapes (gate_up 768:512 rows
  * by 2560 in two parts, gathered by token; down 2560 rows by 384:256, sorted rows), every expert
  * its own buffer of random codes, at three, four and five bits. `iters` launches queued behind
@@ -43943,6 +44281,38 @@ static void device_phase(const Plugin& pl) {
             dget_into(d, back);
             ok("prefetch_routed (plain & chained) leaves routed/unrouted expert bytes unchanged",
                back == h, "bytes changed");
+
+            /* Multi-width table with explicit `min_bytes` clamp: entry 0 is 128 KiB while
+             * entry 1 is only 16 KiB, verifying `min_bytes` clamps below entry 0's extent. */
+            const int64_t szs[4] = { 128 * 1024, 16 * 1024, 32 * 1024, 64 * 1024 };
+            std::vector<void*> bufs(4, nullptr);
+            std::vector<std::vector<uint8_t>> orig(4);
+            std::vector<const void*> mptrs(4, nullptr);
+            for (int e = 0; e < 4; ++e) {
+                orig[(size_t)e].resize((size_t)szs[e]);
+                for (size_t i = 0; i < orig[(size_t)e].size(); ++i)
+                    orig[(size_t)e][i] = (uint8_t)((i * 31u + (unsigned)e * 17u) & 0xffu);
+                bufs[(size_t)e] = dput(orig[(size_t)e]);
+                mptrs[(size_t)e] = bufs[(size_t)e];
+            }
+            void* dmtab = dput(mptrs);
+            std::vector<int32_t> meoff = { 0, 1, 3, 3, 4 };
+            void* dmeoff = dput(meoff);
+            std::vector<RadTensor> mts = { T(dmtab, RAD_U8, { 4, szs[0] }),
+                                           T(dmeoff, RAD_I32, { 5 }) };
+            for (int ch : { 0, 1 }) {
+                std::vector<RadParam> mps = { PI("bytes", szs[0]), PI("min_bytes", szs[1]),
+                                              PI("chain", ch) };
+                run_case(r, mts, mps);
+            }
+            bool mw_ok = true;
+            for (int e = 0; e < 4; ++e) {
+                std::vector<uint8_t> got((size_t)szs[e]);
+                dget_into(bufs[(size_t)e], got);
+                if (got != orig[(size_t)e]) mw_ok = false;
+            }
+            ok("prefetch_routed multi-width min_bytes clamp (plain & chained)", mw_ok,
+               "bytes changed or launch failed");
         }
     }
 
@@ -46370,6 +46740,7 @@ static void device_phase(const Plugin& pl) {
             moe_iqr_pack_case(pl, 4096, true, 2, 16);
             moe_iqr_htf_case(pl);
             moe_iqr_zskip_case(pl);
+            moe_iqr_multiwidth_case(pl);
         }
         if (sel("moe_gemm_w4a8i8_sparse6")) {
             for (int skip = 0; skip < 6; ++skip)

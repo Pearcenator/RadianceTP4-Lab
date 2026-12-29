@@ -115,6 +115,11 @@ extern "C" int r4d_rad_prefetch_routed(const RadArgs* a, RadStream stream) {
         if (ne <= 0) return RAD_OK;
         long long bytes = r4d_geti_or(a, "bytes", 0);
         if (bytes <= 0) return RAD_OK;
+        /* Explicit multi-width lower bound: when a table holds variable-width experts (e.g.
+         * Route 1 pruned cohorts), tab->shape[1..] reflects entry 0 only, so callers pass
+         * `min_bytes` (provable stored bytes of the narrowest expert) to guarantee no over-read. */
+        const long long min_bytes = r4d_geti_or(a, "min_bytes", 0);
+        if (min_bytes > 0 && bytes > min_bytes) bytes = min_bytes;
         /* One expert's stored bytes, from the table's per-entry shape (shape[1..], the
          * declared logical extent; RadTensor carries no nbytes and WeightInfo::stored_bytes
          * never reaches the kernel entry). rad_dtype_bits() is 0 for plugin-private stored
@@ -133,6 +138,7 @@ extern "C" int r4d_rad_prefetch_routed(const RadArgs* a, RadStream stream) {
         } else if (bytes > 16 * 1024) {
             bytes = 16 * 1024;
         }
+        if (bytes < 16) return RAD_OK;
         if ((uintptr_t)tab->data % 16 || (uintptr_t)eo->data % 4) return R4D_NO(RAD_E_ALIGN);
         const bool ch = r4d_geti_or(a, "chain", 0) != 0;
         /* One block per expert; unrouted experts return immediately. */

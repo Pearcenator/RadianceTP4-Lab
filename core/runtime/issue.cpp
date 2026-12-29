@@ -443,7 +443,17 @@ int Ctx::table_refresh(rad_op h, int operand, WeightTable& t) {
     int64_t walked = 0;
     if (!t.checked) {
         /* First issue: check agreement, resolve every entry, upload the whole array. `host` is
-         * never written again, so the async copy is safe however late it runs. */
+         * never written again, so the async copy is safe however late it runs. Ops carrying an
+         * explicit per-expert width descriptor (`mw_runs`) or minimum-entry clamp (`min_bytes`,
+         * prefetch_routed) intentionally share one table across variable-width same-dtype experts;
+         * dtype and rank agreement are still strictly enforced. */
+        const bool allow_var_shape =
+            ((size_t)h < program_->ops.size()) && [&] {
+                const Geometry& g = program_->ops[(size_t)h].base;
+                const char* mw = rad_param_gets(g.params(), g.n_params(), "mw_runs", nullptr);
+                if (mw && *mw) return true;
+                return rad_param_geti(g.params(), g.n_params(), "min_bytes", 0) > 0;
+            }();
         t.cur.assign((size_t)t.n, nullptr);
         for (int64_t e = 0; e < t.n; ++e) {
             const rad_weight w = (rad_weight)(t.first + e);
@@ -457,13 +467,14 @@ int Ctx::table_refresh(rad_op h, int operand, WeightTable& t) {
                                           rad_dtype_name(te.dtype), te.rank,
                                           program_->weights[t.first].name.c_str(),
                                           rad_dtype_name(e0.dtype), e0.rank));
-            for (uint32_t d = 0; d < te.rank; ++d)
-                if (te.shape[d] != e0.shape[d] || te.stride[d] != e0.stride[d])
-                    return abort_step_msg(h, RAD_E_SHAPE,
-                                          fmt("operand %d is a weight table whose entry %lld "
-                                              "('%s') disagrees with entry 0 about axis %u",
-                                              operand, (long long)e,
-                                              program_->weights[w].name.c_str(), d));
+            if (!allow_var_shape)
+                for (uint32_t d = 0; d < te.rank; ++d)
+                    if (te.shape[d] != e0.shape[d] || te.stride[d] != e0.stride[d])
+                        return abort_step_msg(h, RAD_E_SHAPE,
+                                              fmt("operand %d is a weight table whose entry %lld "
+                                                  "('%s') disagrees with entry 0 about axis %u",
+                                                  operand, (long long)e,
+                                                  program_->weights[w].name.c_str(), d));
             RAD_TRY(resolve(e, &t.cur[(size_t)e]));
             t.host[e] = t.cur[(size_t)e];
         }
