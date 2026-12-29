@@ -20,7 +20,7 @@
 </defs>
 <rect class="bg" x="0.5" y="0.5" width="1209" height="715" rx="10" />
 <text class="title" x="28" y="34">RadianceTP4-Lab · Production Model Speeds (4x R9700, 210 W)</text>
-<text class="sub" x="28" y="56">Radiance v2.13.0 + TP4-Lab (ROCm 10.1 / Clang 24 Parity, Zero-Spill MQA, 5 Kernel Fixes, Qwen 4 14,036 PF, QFN 333.7/c8 799.4, ML5 4,856 PF) · BetterBench 26.12.2.2 weighted decode &amp; 64K cold prefill</text>
+<text class="sub" x="28" y="56">Radiance v2.13.0 + TP4-Lab (Mistral Flash v2 3.60bpw 0.01142 Native KLD, Narrow-Cohort MoE Fix, Waves 13-18, Opt-In Tier-2 &amp; OpenCast CAST) · BetterBench 26.12.2.2 weighted decode &amp; 64K cold prefill</text>
 <rect class="badge" x="986" y="20" width="196" height="24" rx="12" />
 <text class="badge-txt" x="1084" y="35.5" text-anchor="middle">gfx1201 · 128 GiB VRAM</text>
 <line class="grid" x1="28" y1="78" x2="1182" y2="78" />
@@ -94,30 +94,30 @@
 <text class="val" x="1106" y="392">6,076</text>
 <text class="valm" x="806" y="408">@64K cold prompt</text>
 <line class="grid" x1="28" y1="424" x2="1182" y2="424" />
-<circle cx="33" cy="440" r="4" fill="#ec4899" />
-<text class="mname" x="44" y="444">Mistral Flash 422B</text>
-<text class="mmeta" x="44" y="460" clip-path="url(#model-col)">Pruned IQ3R GPTQ · MTP-3 + Suffix</text>
-<text class="mmeta" x="44" y="475" clip-path="url(#model-col)">nemochonk-flash-422b-pruned-iq3r-gptq.rad</text>
+<circle cx="33" cy="440" r="4" fill="#a78bfa" />
+<text class="mname" x="44" y="444">ERNIE 5.5 Flash Preview</text>
+<text class="mmeta" x="44" y="460" clip-path="url(#model-col)">IQ8R + IQR-V4 · DSpark-7</text>
+<text class="mmeta" x="44" y="475" clip-path="url(#model-col)">ernie55-u21.rad</text>
 <rect class="track" x="396" y="442" width="312" height="16" rx="4" />
-<rect x="396" y="442" width="111.3" height="16" rx="4" fill="#e5484d" />
-<text class="val" x="718" y="454">162.0</text>
-<text class="valm" x="396" y="470">TTFT 99 ms · c4 302 · c8 363</text>
+<rect x="396" y="442" width="102.5" height="16" rx="4" fill="#e5484d" />
+<text class="val" x="718" y="454">149.2</text>
+<text class="valm" x="396" y="470">TTFT 78 ms</text>
 <rect class="track" x="806" y="442" width="290" height="16" rx="4" />
-<rect x="806" y="442" width="100.3" height="16" rx="4" fill="#f59e0b" />
-<text class="val" x="1106" y="454">4,856</text>
+<rect x="806" y="442" width="46.5" height="16" rx="4" fill="#f59e0b" />
+<text class="val" x="1106" y="454">2,252</text>
 <text class="valm" x="806" y="470">@64K cold prompt</text>
 <line class="grid" x1="28" y1="486" x2="1182" y2="486" />
-<circle cx="33" cy="502" r="4" fill="#a78bfa" />
-<text class="mname" x="44" y="506">ERNIE 5.5 Flash Preview</text>
-<text class="mmeta" x="44" y="522" clip-path="url(#model-col)">IQ8R + IQR-V4 · DSpark-7</text>
-<text class="mmeta" x="44" y="537" clip-path="url(#model-col)">ernie55-u21.rad</text>
+<circle cx="33" cy="502" r="4" fill="#ec4899" />
+<text class="mname" x="44" y="506">Mistral Flash 422B</text>
+<text class="mmeta" x="44" y="522" clip-path="url(#model-col)">Pruned IQ3R GPTQ · MTP-3 + Suffix</text>
+<text class="mmeta" x="44" y="537" clip-path="url(#model-col)">nemochonk-flash-422b-pruned-iq3r-gptq.rad</text>
 <rect class="track" x="396" y="504" width="312" height="16" rx="4" />
-<rect x="396" y="504" width="102.5" height="16" rx="4" fill="#e5484d" />
-<text class="val" x="718" y="516">149.2</text>
-<text class="valm" x="396" y="532">TTFT 78 ms</text>
+<rect x="396" y="504" width="101.5" height="16" rx="4" fill="#e5484d" />
+<text class="val" x="718" y="516">147.8</text>
+<text class="valm" x="396" y="532">TTFT 105 ms · c4 279 · c8 332</text>
 <rect class="track" x="806" y="504" width="290" height="16" rx="4" />
-<rect x="806" y="504" width="46.5" height="16" rx="4" fill="#f59e0b" />
-<text class="val" x="1106" y="516">2,252</text>
+<rect x="806" y="504" width="93.2" height="16" rx="4" fill="#f59e0b" />
+<text class="val" x="1106" y="516">4,509</text>
 <text class="valm" x="806" y="532">@64K cold prompt</text>
 <line class="grid" x1="28" y1="548" x2="1182" y2="548" />
 <circle cx="33" cy="564" r="4" fill="#14b8a6" />
@@ -146,6 +146,6 @@
 <text class="val" x="1106" y="640">7,934</text>
 <text class="valm" x="806" y="656">@64K cold prompt</text>
 <line class="grid" x1="28" y1="676" x2="1182" y2="676" />
-<text class="sub" x="28" y="700">Updated Dec 27, 2026 · 8:32 p.m. CST · Source: docs/benchmarks/history.json</text>
+<text class="sub" x="28" y="700">Updated Dec 29, 2026 · 5:29 a.m. CST · Source: docs/benchmarks/history.json</text>
 <text class="valm" x="1182" y="700" text-anchor="end">Interactive history &amp; filters: pearcenator.github.io/RadianceTP4-Lab</text>
 </svg>

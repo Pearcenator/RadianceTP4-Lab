@@ -1,8 +1,14 @@
 {
   "schema_version": 1,
-  "build_label": "Radiance v2.13.0 + TP4-Lab (ROCm 10.1 / Clang 24 Parity, Zero-Spill MQA, 5 Kernel Fixes, Qwen 4 14,036 PF, QFN 333.7/c8 799.4, ML5 4,856 PF)",
-  "updated_cst": "Dec 27, 2026 · 9:22 p.m. CST",
+  "build_label": "Radiance v2.13.0 + TP4-Lab (Mistral Flash v2 3.60bpw 0.01142 Native KLD, Narrow-Cohort MoE Fix, Waves 13-18, Opt-In Tier-2 & OpenCast CAST)",
+  "updated_cst": "Dec 29, 2026 \u00b7 12:56 p.m. CST",
   "highlights": [
+    {
+      "date_cst": "Dec 29, 2026",
+      "category": "Models",
+      "title": "Mistral Flash 422B v2 (3.60 bpw, 0.01142 native KLD), narrow-cohort MoE stride fix, Waves 13-18, and OpenCast CAST unlock",
+      "summary": "Published NemoChonk-Flash-422B-Pruned-IQ3R-4R-3.60bpw-Radiance (173.56 GB, 0% u2 and 0% u1) freshly GPTQ-quantized from scratch against a 1.4M-token engineering, SQL, planning, tool-calling, and practical-knowledge calibration set: native-reference full-vocabulary KLD improved from 0.013390 to 0.011417 (96.56% Top-1, 0.00719 across 9 real assistant domains) while shrinking from 178.1 GB to 173.56 GB, scoring 147.8 tok/s weighted decode (c=4 279.3, c=8 332.3, p99 23.5 ms) and 4,508.9 tok/s 64K cold prefill on 20-pass BetterBench 26.12.2.2 at 210 W. Fixed narrow-cohort strided moe_gemm_iqr indexing (moe_iqr_rows_pitch) required to boot mixed u4/u3 pruned layers, integrated Waves 13-18 (PR #30/#32/#37 picks, heterogeneous width probing, prefetch_routed, DS41 sparse keep-mask and rank-split), added opt-in Tier-2 lossless ML5 speedups (RADIANCE_XP_TP4 and RADIANCE_MOE_IQR_MULTIWIDTH), unlocked hc=3 and dual-mode CAST/OpenCast steering with trailing-row activation taps on both Mistral Flash and DeepSeek V4.1 (ABI 53 preserved), and codified the HF repo and .rad naming standard in AGENTS.md."
+    },
     {
       "date_cst": "Dec 27, 2026",
       "category": "Speed",

@@ -35,6 +35,21 @@ Operator rules (Dec 27, 2026):
 2. **Canonical `main` push helper:** Use `./scripts/push_main.sh` to push `main` to `origin` (Gitea) and `github`, verify `HEAD == origin/main == github/main`, poll GitHub Pages until `status == "built"` at `HEAD`, and surface any open GitHub or Gitea PRs.
 3. **Versioned releases (`vX.Y.Z-tp4lab.<N>`):** Cut every tagged release via `./scripts/cut_release.sh <tag> --title "<title>"` (backed by `scripts/release_check.py`). It verifies tag/version parity, clean tree, remote parity, `pr_gate.sh`, open PRs (blocks unless `--ack-open-prs`), GitHub Pages + repo metadata (`--fix-metadata`), GHCR digest parity across `:latest` / `:<tag>` / `:sha-<short7>`, optional/attached `docs/releases/<tag>-evidence.json`, and advisory Hugging Face model-card drift (`--strict-hf` to block), then pushes the annotated tag to both `origin` and `github` and publishes the GitHub Release.
 
+## Mandatory Hugging Face Repo & `.rad` Filename Naming Standard
+
+Operator rule (Dec 28, 2026): **"Do first option and then also add bpw to all my models ... Approved and make it the project standard on both HF names and file names and clean up the existing HF pages while working on the main work."**
+
+1. **Zero internal lab labels:** Never publish internal test names (`route1`, `mckp`, `pearce-165g`, `exp`, `apex`, etc.) in any Hugging Face repo name or `.rad` filename.
+2. **Exact measured `bpw` required:** Every Hugging Face repo name and `.rad` filename must include the model's exact measured bitrate (`<bpw>bpw`, from `rad-info`).
+3. **Truth-in-labeling precision tags (strictly `0% u1` on all production builds):**
+   - `IQ3R-4R` / `iq3r-4r` **strictly guarantees `0% u2` and `0% u1`** (mixed 3-bit and 4-bit only):
+     - Repo: `Pearcenator/<BaseModel>[-Pruned]-IQ3R-4R-<bpw>bpw-Radiance`
+     - File: `<model-slug>[-pruned]-iq3r-4r-<bpw>bpw[-fp8engram]-v<N>.rad`
+   - `IQR` / `iqr` is used whenever a build includes any cold-tail `u2` experts alongside `u3`/`u4` (`0% u1`), and gets its **own dedicated Hugging Face repo** (never mixed under an `IQ3R-4R` repo title):
+     - Repo: `Pearcenator/<BaseModel>-IQR-<bpw>bpw-Radiance`
+     - File: `<model-slug>-iqr-<bpw>bpw[-fp8engram]-v<N>.rad`
+4. **Model card standards:** Every HF model card must be reviewed/written with exact native-reference `--kld-top 0` mean KLD and Top-1 agreement, real `BetterBench 26.12.2.2` numbers at `210 W`, exact `u4`/`u3`/`u2` bit breakdown, and clear workload specialization notes (never mention "pelicans" in any card or doc).
+
 ## Hardware & Engine Invariants
 
 - **Power cap:** Strictly `210 W` (`210000000` uW) on all 4 R9700 cards on `aibuild` (`root@192.168.50.207`). Never raise or lower it.
