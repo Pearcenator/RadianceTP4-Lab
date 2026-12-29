@@ -1686,6 +1686,18 @@ static inline int moe_iqr_htf_mode() {
     return env;
 }
 
+/* Like r4d_rows_pitch, but preserves a 2D tensor's row count and stride when its width
+ * exceeds `n` (narrow cohort sharing a layer-wide activation/output buffer: Y[T, max_N] with
+ * N <= max_N on w1, or Aq[M, max_K] / As[M, max_K/a_group] with K <= max_K on w2). */
+static inline long long moe_iqr_rows_pitch(const RadTensor* t, long long n, long long* rows) {
+    if (!t || t->rank < 1 || n <= 0) return -1;
+    if (t->rank == 2 && t->shape[1] >= n && t->stride[1] == 1 && t->stride[0] >= n) {
+        *rows = t->shape[0];
+        return t->stride[0];
+    }
+    return r4d_rows_pitch(t, n, rows);
+}
+
 /* moe_gemm_q's operands (r4d_moe.hip's moe_gemm_launch): [0] a [1] a_scale [2] w [3] w_scale
  * [4] sorted [5] off, then the further classes' tables and y. */
 int moe_iqr_launch(const RadArgs* a, RadStream stream, int ncls) {
@@ -1768,11 +1780,12 @@ int moe_iqr_launch(const RadArgs* a, RadStream stream, int ncls) {
         return R4D_NO(RAD_E_DTYPE);
 
     long long T = 0, M = 0, Ms = 0;
-    const long long y_ld = r4d_rows_pitch(Y, N, &T);
-    if (y_ld < 0 || T <= 0) return R4D_NO(RAD_E_STRIDE);
-    const long long a_ld = r4d_rows_pitch(Aq, K, &M);
+    if (parts > 1 && Y->rank == 2 && Y->shape[1] != N) return R4D_NO(RAD_E_SHAPE);
+    const long long y_ld = moe_iqr_rows_pitch(Y, N, &T);
+    if (y_ld < 0 || (y_ld & 7) || T <= 0) return R4D_NO(RAD_E_STRIDE);
+    const long long a_ld = moe_iqr_rows_pitch(Aq, K, &M);
     if (a_ld < 0 || M <= 0) return R4D_NO(RAD_E_STRIDE);
-    const long long as_ld = r4d_rows_pitch(As, K / a_group, &Ms);
+    const long long as_ld = moe_iqr_rows_pitch(As, K / a_group, &Ms);
     if (as_ld < 0 || Ms < M) return R4D_NO(RAD_E_STRIDE);
     if (r4d_numel(sorted) < T || r4d_numel(off) < n_expert + 1) return R4D_NO(RAD_E_SHAPE);
     const char* ord = r4d_gets(a, "a_order");
@@ -1822,8 +1835,8 @@ int moe_iqr_launch(const RadArgs* a, RadStream stream, int ncls) {
         if (!Q || !Sc || !Q->data || !Sc->data || Q->dtype != RAD_I8 || Sc->dtype != RAD_F32 ||
             !(lim > 0.0) || std::frexp(lim, &lim_exp) != 0.5 || N % 128 != 0) return R4D_NO(RAD_E_SHAPE);
         long long Tq = 0, Ts = 0;
-        const long long ql = r4d_rows_pitch(Q, N, &Tq);
-        const long long sl = r4d_rows_pitch(Sc, N / 128, &Ts);
+        const long long ql = moe_iqr_rows_pitch(Q, N, &Tq);
+        const long long sl = moe_iqr_rows_pitch(Sc, N / 128, &Ts);
         if (ql < 0 || Tq < T || sl < 0 || Ts < T) return R4D_NO(RAD_E_STRIDE);
         g.fused = true; g.yq = (int8_t*)Q->data; g.ys = (float*)Sc->data;
         g.q_ld = (uint32_t)ql; g.s_ld = (uint32_t)sl;

@@ -2137,12 +2137,13 @@ inline int MoeQ::declare(RadBuilder* b, Names& nm, const Geom& geom, int l,
         const int64_t w0 = co.w_local > 0 ? co.w_local : wq[0];
         const int64_t w1 = co.w_local > 0 ? co.w_local : wq[1];
         const bool is_last_co = (&co == &cohorts.back());
+        const int skip_tail_co = (ep_compact || !is_last_co) ? 1 : 0;
         const RadParam p2[] = { RAD_RANGE("M", 1, c.rows), RAD_INT("N", gu * w0),
                                 RAD_INT("K", g.n_embd), RAD_INT("n_expert", co.len),
                                 RAD_INT("top_k", c.top_k), RAD_INT("group", RAD_SCALE_GROUP),
                                 RAD_STR("a_order", "token"), RAD_STR("dtype", dtype),
                                 RAD_INT("N_odd", gu * w1), RAD_INT("K_odd", g.n_embd),
-                                RAD_INT("parts", gu), RAD_INT("skip_tail", ep_compact ? 1 : 0),
+                                RAD_INT("parts", gu), RAD_INT("skip_tail", skip_tail_co),
                                 RAD_INT("a_group", gin_g) };
         const int cut = a8 || gin_g != RAD_SCALE_GROUP ? 0 : 1;
         rad_op h = c.cyclic6
@@ -2377,12 +2378,13 @@ inline int MoeQ::declare(RadBuilder* b, Names& nm, const Geom& geom, int l,
         const int64_t w0 = co.w_local > 0 ? co.w_local : wq[0];
         const int64_t w1 = co.w_local > 0 ? co.w_local : wq[1];
         const bool is_last_co = (&co == &cohorts.back());
+        const int skip_tail_co = (ep_compact || !is_last_co) ? 1 : 0;
         const RadParam p2[] = { RAD_RANGE("M", 1, c.rows), RAD_INT("N", g.n_embd),
                                 RAD_INT("K", w0), RAD_INT("n_expert", co.len),
                                 RAD_INT("top_k", c.top_k), RAD_INT("group", RAD_SCALE_GROUP),
                                 RAD_STR("a_order", "sorted"), RAD_STR("dtype", dtype),
                                 RAD_INT("N_odd", g.n_embd), RAD_INT("K_odd", w1),
-                                RAD_INT("parts", 1), RAD_INT("skip_tail", ep_compact ? 1 : 0),
+                                RAD_INT("parts", 1), RAD_INT("skip_tail", skip_tail_co),
                                 RAD_INT("a_group", dn_g) };
         const int cut = (a8 && !down_codebook_fp8) || dn_g != RAD_SCALE_GROUP ? 0 : 1;
         rad_op h = c.cyclic6

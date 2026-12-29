@@ -10365,6 +10365,74 @@ static void moe_iqr_zskip_case(const Plugin& pl) {
                fr && fm0 && fm1 && max_abs <= 1e-2f && zdiff == 0,
                "max_abs=" + std::to_string(max_abs) + " zdiff=" + std::to_string(zdiff));
         }
+
+        /* Narrow-cohort strided-buffer parity (e.g. ML5 pruned blk.5 cohorts N/K=1024 inside
+         * a 2048-wide layer buffer): verifies w1 (Y[Tr, 2*N] -> cols [0..N) match dense 0-ULP
+         * and trailing cols stay untouched) and w2 (Aq[Ma, 2*K], As[Ma, 2*nkb] with poisoned
+         * trailing columns -> output matches dense 0-ULP). */
+        if (cfg.N == 512 && cfg.K == 1024 && !cfg.sorted) {
+            const int64_t y_wide = cfg.N * 2;
+            const std::vector<uint16_t> yw_poison((size_t)(Tr * y_wide), h_to_bf16(33.0f));
+            void* d_yw = dput(yw_poison);
+            std::vector<RadTensor> ts_w = ts;
+            ts_w[8] = T(d_yw, RAD_BF16, { Tr, y_wide });
+            std::vector<RadParam> ps_w = { PI("M", cfg.Mtok), PI("N", cfg.N), PI("K", cfg.K),
+                PI("n_expert", cfg.E), PI("top_k", cfg.top_k), PI("group", 128),
+                PS("a_order", "token"), PS("dtype", "i8a8h"),
+                PI("N_odd", cfg.N), PI("K_odd", cfg.K), PI("parts", 1),
+                PI("a_group", 128), PI("chain", 0) };
+            RadArgs aw = make_args(ts_w, ps_w, r);
+            const int rcw = r->launch(&aw, (RadStream)nullptr);
+            const bool okw = rcw == RAD_OK && st_stream_sync(nullptr) == hipSuccess;
+            int64_t diff_lo = 0, diff_hi = 0;
+            if (okw && f0) {
+                std::vector<uint16_t> yw((size_t)(Tr * y_wide));
+                dget_into(d_yw, yw);
+                for (int64_t rr = 0; rr < Tr; ++rr) {
+                    for (int64_t cc = 0; cc < cfg.N; ++cc)
+                        if (yw[(size_t)(rr * y_wide + cc)] != y0[(size_t)(rr * cfg.N + cc)]) ++diff_lo;
+                    for (int64_t cc = cfg.N; cc < y_wide; ++cc)
+                        if (yw[(size_t)(rr * y_wide + cc)] != yw_poison[(size_t)(rr * y_wide + cc)]) ++diff_hi;
+                }
+            }
+            ok("moe_gemm_iqr narrow-cohort strided Y (w1, Y.shape[1] > N)",
+               okw && f0 && diff_lo == 0 && diff_hi == 0,
+               "rc=" + std::to_string(rcw) + " diff_lo=" + std::to_string(diff_lo) +
+               " diff_hi=" + std::to_string(diff_hi));
+        }
+        if (cfg.sorted && cfg.N == 512 && cfg.K == 1792) {
+            const int64_t k_wide = 2048, nkb_wide = k_wide / 128;
+            std::vector<int8_t> haw((size_t)(Ma * k_wide), (int8_t)99);
+            std::vector<float> hasw((size_t)(Ma * nkb_wide), 7.5f);
+            for (int64_t rr = 0; rr < Ma; ++rr) {
+                std::memcpy(&haw[(size_t)(rr * k_wide)], &ha[(size_t)(rr * cfg.K)], (size_t)cfg.K);
+                std::memcpy(&hasw[(size_t)(rr * nkb_wide)], &has[(size_t)(rr * nkb)], (size_t)nkb * sizeof(float));
+            }
+            void* d_aw = dput(haw);
+            void* d_asw = dput(hasw);
+            std::vector<RadTensor> ts_k = ts;
+            ts_k[0] = T(d_aw, RAD_I8, { Ma, k_wide });
+            ts_k[1] = T(d_asw, RAD_F32, { Ma, nkb_wide });
+            std::vector<RadParam> ps_k = { PI("M", cfg.Mtok), PI("N", cfg.N), PI("K", cfg.K),
+                PI("n_expert", cfg.E), PI("top_k", cfg.top_k), PI("group", 128),
+                PS("a_order", "sorted"), PS("dtype", "i8a8h"),
+                PI("N_odd", cfg.N), PI("K_odd", cfg.K), PI("parts", 1),
+                PI("a_group", 128), PI("chain", 0) };
+            RadArgs ak = make_args(ts_k, ps_k, r);
+            dput_into(d_y, poison);
+            const int rck = r->launch(&ak, (RadStream)nullptr);
+            const bool okk = rck == RAD_OK && st_stream_sync(nullptr) == hipSuccess;
+            int64_t diff_k = 0;
+            if (okk && f0) {
+                std::vector<uint16_t> yk((size_t)(Tr * cfg.N));
+                dget_into(d_y, yk);
+                for (size_t i = 0; i < y0.size(); ++i)
+                    if (yk[i] != y0[i]) ++diff_k;
+            }
+            ok("moe_gemm_iqr narrow-cohort strided Aq/As (w2, Aq.shape[1] > K)",
+               okk && f0 && diff_k == 0,
+               "rc=" + std::to_string(rck) + " diff=" + std::to_string(diff_k));
+        }
         dfree_all();
     }
 }
