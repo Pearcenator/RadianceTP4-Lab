@@ -2227,6 +2227,8 @@ inline int MoeQ::declare(RadBuilder* b, Names& nm, const Geom& geom, int l,
                 if (!dtype || std::strcmp(dtype, "i8a8h") != 0) { all_fused = false; break; }
                 const int64_t w0 = co.w_local > 0 ? co.w_local : wq[0];
                 const int64_t w1 = co.w_local > 0 ? co.w_local : wq[1];
+                const bool is_last_co_f = (&co == &cohorts.back());
+                const int skip_tail_co_f = (ep_compact || !is_last_co_f) ? 1 : 0;
                 /* Decode-band guard: the kernel only fuses when 2*T <= 3*n_expert
                  * (T = rows*top_k, n_expert = co.len); at the step guard's rows <= 4
                  * that is 8*top_k <= 3*co.len. Outside the band the kernel takes the
@@ -2245,7 +2247,7 @@ inline int MoeQ::declare(RadBuilder* b, Names& nm, const Geom& geom, int l,
                                         RAD_STR("dtype", dtype),
                                         RAD_INT("N_odd", gu * w1),
                                         RAD_INT("K_odd", g.n_embd), RAD_INT("parts", gu),
-                                        RAD_INT("skip_tail", ep_compact ? 1 : 0),
+                                        RAD_INT("skip_tail", skip_tail_co_f),
                                         RAD_INT("a_group", gin_g), RAD_INT("relu2", 1),
                                         RAD_F64("limit", act_limit),
                                         RAD_INT("round", c.relu2_round ? 1 : 0) };
