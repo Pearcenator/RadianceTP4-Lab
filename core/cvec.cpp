@@ -1140,7 +1140,7 @@ int64_t f32_rows(const GgufTensor& t, int64_t n_embd) {
 
 int control_vector_load_cast(const GgufFile& f, const std::string& path, const std::string& arch,
                              int64_t n_embd, int64_t n_model_layers, ControlVector* out,
-                             std::string* err) {
+                             std::string* err, const char* glp = nullptr) {
     const auto fail = [err](const std::string& why) {
         if (err) *err = why;
         return RAD_E_INVAL;
@@ -1153,8 +1153,10 @@ int control_vector_load_cast(const GgufFile& f, const std::string& path, const s
                     "', not 'controlvector' -- this is not a control vector");
 
     std::string hint;
-    if (f.get_str("controlvector.model_hint", &hint) && !hint.empty() && !arch.empty() &&
-        hint != arch)
+    const bool glp_named = glp && f.get_str("controlvector.model_hint", &hint) &&
+                           (hint == glp || hint.rfind(std::string(glp) + "-", 0) == 0);
+    if (!glp_named && f.get_str("controlvector.model_hint", &hint) && !hint.empty() &&
+        !arch.empty() && hint != arch)
         return fail("control vector " + path + ": the vector is for architecture '" + hint +
                     "', this container is '" + arch + "' -- a direction from another model's "
                     "residual basis would move hidden states along a meaningless axis");
@@ -1191,9 +1193,9 @@ int control_vector_load_cast(const GgufFile& f, const std::string& path, const s
                 return fail("control vector " + path + ": " + t.name +
                             " is outside this model's " + std::to_string(n_model_layers) + " layers");
             const int64_t rows = f32_rows(t, n_embd);
-            if (rows != 1 && rows != 4)
+            if (rows < 1 || rows > 8)
                 return fail("control vector " + path + ": " + t.name +
-                            " must be F32 [n_embd, hc] (hc=1 or 4)");
+                            " must be F32 [n_embd, hc] (hc in 1..8)");
             if (pg_first[gidx] < 0 || layer < pg_first[gidx]) pg_first[gidx] = (int) layer;
             if ((int) layer > pg_last[gidx])                  pg_last[gidx]  = (int) layer;
             ++n_tgate_dir;
@@ -1275,11 +1277,11 @@ int control_vector_load_cast(const GgufFile& f, const std::string& path, const s
 
     int64_t per_stream_kv = 0;
     const bool per_stream = f.get_i64("controlvector.per_stream", &per_stream_kv) && per_stream_kv;
-    /* Non-CAST per-stream packages use hc=4; CAST validates file_rank == cast_hc * n_experts below. */
-    if (want_base_dirs && per_stream && !want_cast_router && (file_rank % 4) != 0)
-        return fail("control vector " + path + ": it is marked per_stream but carries " +
-                    std::to_string(file_rank) + " rows per layer, which is not a multiple of 4 "
-                    "hyper-connection streams");
+    /* Non-CAST per-stream packages carry hc * k rows per layer (hc in 1..8); HcProject::declare
+     * validates rank % hc_streams == 0 against the model's actual stream count. CAST validates
+     * file_rank == cast_hc * n_experts below. */
+    if (want_base_dirs && per_stream && !want_cast_router && file_rank < 1)
+        return fail("control vector " + path + ": it is marked per_stream but carries no rows per layer");
 
     out->n_embd = n_embd;
     out->n_layers = n_model_layers;
@@ -1340,8 +1342,8 @@ int control_vector_load_cast(const GgufFile& f, const std::string& path, const s
             if (!t_mu || !t_w)
                 return fail("control vector " + path + ": cast mode requires 'router.mu' and 'router.w' tensors");
             cast_hc = f32_rows(*t_mu, n_embd);
-            if (cast_hc != 1 && cast_hc != 4)
-                return fail("control vector " + path + ": router.mu must be F32 [n_embd, hc] (hc=1 or 4)");
+            if (cast_hc < 1 || cast_hc > 8)
+                return fail("control vector " + path + ": router.mu must be F32 [n_embd, hc] (hc in 1..8)");
             out->hc_streams = cast_hc;
             if (file_rank != cast_hc * n_experts)
                 return fail("control vector " + path + ": cast rank must equal hc * n_experts");
@@ -1535,7 +1537,7 @@ int control_vector_load_cast(const GgufFile& f, const std::string& path, const s
                     return fail("control vector " + path + ": " + t->name + " direction " +
                                 std::to_string(k) + " has a length f32 cannot normalise");
                 if (l >= first && l <= last) worst = std::max(worst, std::fabs(norm - 1.0));
-                const int64_t step = per_stream ? 4 : 1;
+                const int64_t step = per_stream ? (out->hc_streams > 0 ? out->hc_streams : 4) : 1;
                 for (int64_t j = k - step; j >= 0; j -= step) {
                     const float* b = &out->dir[(size_t) ((l * file_rank + j) * n_embd)];
                     double dot = 0.0;
@@ -1620,8 +1622,8 @@ int control_vector_load_cast(const GgufFile& f, const std::string& path, const s
         if (mu_rows < n_gates || (mu_rows % n_gates) != 0)
             return fail("control vector " + path + ": tgate.mu must be F32 [n_embd, hc*n_gates]");
         const int64_t tgate_hc = mu_rows / n_gates;
-        if (tgate_hc != 1 && tgate_hc != 4)
-            return fail("control vector " + path + ": tgate.mu stream count must be 1 or 4");
+        if (tgate_hc < 1 || tgate_hc > 8)
+            return fail("control vector " + path + ": tgate.mu stream count must be in 1..8");
         if (want_cast_router && tgate_hc != cast_hc)
             return fail("control vector " + path + ": router stream count (" + std::to_string(cast_hc) +
                         ") does not match token_gates stream count (" + std::to_string(tgate_hc) + ")");
@@ -1818,12 +1820,14 @@ int control_vector_load_cast(const GgufFile& f, const std::string& path, const s
     return RAD_OK;
 }
 
-bool gguf_or_json_needs_cast_loader(const GgufFile& f, const std::string& path) {
+bool gguf_or_json_needs_cast_loader(const GgufFile& f, const std::string& path,
+                                    bool allow_multi_rank = true) {
     int64_t ps = 0;
     if (f.get_i64("controlvector.per_stream", &ps) && ps != 0) return true;
     for (const GgufTensor& t : f.tensors()) {
         if (t.name.rfind("router.", 0) == 0 || t.name.rfind("tgate.", 0) == 0) return true;
-        if (t.name.rfind("direction.", 0) == 0 && t.n_dims == 2 && t.ne[1] > 1) return true;
+        if (allow_multi_rank && t.name.rfind("direction.", 0) == 0 && t.n_dims == 2 && t.ne[1] > 1)
+            return true;
     }
     std::string stem = path;
     const size_t dot = stem.find_last_of('.');
@@ -1856,13 +1860,13 @@ int control_vector_load(const std::string& path, const std::string& arch, int64_
         if (err) *err = "control vector " + path + ": cannot read it as a GGUF container";
         return RAD_E_INVAL;
     }
-    if (!glp && gguf_or_json_needs_cast_loader(f, path)) {
+    if (gguf_or_json_needs_cast_loader(f, path, /*allow_multi_rank=*/glp == nullptr)) {
         if (!tune.empty()) {
             if (err) *err = "control vector " + path +
                             ": tune overrides are not supported for CAST, per-stream, or multi-rank packages";
             return RAD_E_UNSUPPORTED;
         }
-        return control_vector_load_cast(f, path, arch, n_embd, n_model_layers, out, err);
+        return control_vector_load_cast(f, path, arch, n_embd, n_model_layers, out, err, glp);
     }
     PackageJson pj;
     std::string why;

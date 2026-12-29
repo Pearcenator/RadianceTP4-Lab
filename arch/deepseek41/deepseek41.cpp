@@ -393,6 +393,10 @@ struct Layer {
     rad_op cv_fold = 0, cv_cn = 0;
     const float* cv_dir = nullptr;
     HcProject cv_attn{};
+    /* RADIANCE_DS41_CVEC_TAPS=1: shallow post-FFN m.h0 tap (dbg.cvec.<l>, [min(T,256), hc*D]). */
+    rad_buf cvec_tap_buf = 0;
+    rad_op cvec_tap_op = 0;
+    int64_t cvec_tap_rows = 0;
 };
 
 /* The DSpark block drafter (the checkpoint's mtp.0 .. mtp.{n-1}; official inference/model.py DSparkBlock,
@@ -574,9 +578,14 @@ struct Model {
     rad_op cn_fin = 0;   /* contract + fnorm fused (fused()), or 0 */
     rad_op pcn_fin = 0;  /* the last post_f + contract + fnorm fused, or 0 */
     rad_op ar_pcn_fin = 0; /* four-rank all-reduce + last post_f + contract + fnorm fused, or 0 */
-    /* The loaded control vector (RadBuildCtx::cvec) and its rows' switch, or null and 0. */
+    /* The loaded control vector (RadBuildCtx::cvec) and its rows' switch, or null and 0.
+     * `is_cast_cv` selects the 4-stream HcProject CAST / OpenCast / token-gate path (compatible
+     * with DSpark and 64K CED prefill on unsteered chunks); when false, upstream's GLP fold-site
+     * path runs unchanged. */
     const RadControlVector* cvec = nullptr;
-    rad_buf cv_on = 0;
+    bool is_cast_cv = false;
+    bool cvec_taps = false;
+    rad_buf cv_on = 0, row_gates = 0;
     Dsp dsp{};
     /* The checkpoint is DeepSeek's release (is_release): the name map reads its tensors by
      * inference/model.py's names (ckpt_name), `n_stage` DSpark stages (mtp.*) after the trunk. */
@@ -1956,6 +1965,12 @@ static bool engram_async_on() {
     return on;
 }
 
+static constexpr int64_t kCvecTapRows = 256;
+static bool ds41_cvec_taps_on() {
+    const char* e = std::getenv("RADIANCE_DS41_CVEC_TAPS");
+    return e && *e && std::strcmp(e, "0") != 0;
+}
+
 static int layer(RadBuilder* b, Model& m, Layer& L, int l) {
     auto& g = m.g;
     auto& nm = m.nm;
@@ -2164,14 +2179,16 @@ static int layer(RadBuilder* b, Model& m, Layer& L, int l) {
                                         RAD_STR("dtype", "bf16") };
     L.mix_a = op(b, "mhc_mix", mixp, { L.hc_a_fn, L.hc_a_scale, L.hc_a_base }, { m.h0 },
                  { m.pre_a, m.post, m.comb });
+    const bool prev_cast_steered = m.is_cast_cv && l > 0 && m.layers[(size_t)(l - 1)].proj.steered();
     if (!m.zero) {
         L.attn_norm = w("blk.%d.attn_norm.weight", RAD_F32, { D });
         /* The previous layer's post_f writes h0 straight into this collapse unless an Engram
-         * block (above) rewrites h0 between them. */
-        if (l > 0 && !L.e_ids)
+         * block (above) rewrites h0 between them or the previous layer carries HcProject CAST
+         * steering. */
+        if (l > 0 && !L.e_ids && !prev_cast_steered)
             L.pcn_a = post_collapse_norm(b, m, T, L.attn_norm, m.act.x, m.h1, m.h0, m.pre_f,
                                          m.xcol, m.xn);
-        if (l > 0 && !L.e_ids && ar_pcn_world(m)) {
+        if (l > 0 && !L.e_ids && !prev_cast_steered && ar_pcn_world(m)) {
             const int wmode = (!g.wire_exact && g.world == 4) ? 6 : 0;
             L.ar_pcn_a = ar_post_collapse_norm(b, m, T, wmode, L.attn_norm, m.act.x, m.h1, m.post,
                                                m.comb, m.h0, m.pre_f, m.xcol, m.xn);
@@ -2181,15 +2198,15 @@ static int layer(RadBuilder* b, Model& m, Layer& L, int l) {
          * L.cn_a (and conn_hq) so decode and full prefill retain their usual schedule. */
         else if (m.ced_min && l == m.ced_cut)
             m.ced_cn_a = collapse_norm(b, m, T, L.attn_norm, m.h0, m.pre_f, m.xcol, m.xn);
-        /* pcn_a collapses the streams before the previous layer's fold projects them; a steered
-         * step collapses them again after it. */
-        if (L.pcn_a && m.cv_on && HcProject::layer_active(m.cvec, l - 1) &&
+        /* pcn_a collapses the streams before the previous layer's GLP fold projects them; a
+         * steered step collapses them again after it. */
+        if (L.pcn_a && m.cv_on && !m.is_cast_cv && HcProject::layer_active(m.cvec, l - 1) &&
             !(L.cv_cn = collapse_norm(b, m, T, L.attn_norm, m.h0, m.pre_f, m.xcol, m.xn))) {
             fprintf(stderr, "radiance: deepseek41: no mhc_collapse_rmsnorm beside the fused "
                             "post -- this rank cannot serve the control vector\n");
             return RAD_E_UNSUPPORTED;
         }
-    } else if (l > 0 && !L.e_ids && ar_pcn_world(m)) {
+    } else if (l > 0 && !L.e_ids && !prev_cast_steered && ar_pcn_world(m)) {
         /* The fused form is a collective: every rank launches that kernel or none does. Every
          * attention-zero rank declares it too, with the attention norm's gain it otherwise
          * never loads; nothing on this rank reads the xn it writes, and its collapse stands in
@@ -2611,7 +2628,7 @@ static int layer(RadBuilder* b, Model& m, Layer& L, int l) {
      * the row the reference readers arm on layer l's writer and so the one GLP files are calibrated
      * with. Every rank projects the same sum, so no collective is added and the ranks' streams stay
      * equal. */
-    if (m.cv_on)
+    if (m.cv_on && !m.is_cast_cv)
         DS_TRY(L.cv_attn.declare(b, nm.f("blk.%d.cv_attn", l), g, l + 1, m.cvec, m.cv_on,
                                  m.attn_out, 1));
     L.post_a = op(b, "mhc_post", hcp, {}, { m.attn_out, m.h0, m.post, m.comb }, { m.h1 });
@@ -2714,9 +2731,12 @@ static int layer(RadBuilder* b, Model& m, Layer& L, int l) {
      * row cap is the decode bound here too. */
     if (m.trim & kTrimShRouter) L.moe.sh_router_rows = ar_pcn_max_rows();
     L.post_f = op(b, "mhc_post", hcp, {}, { m.act.x, m.h1, m.post, m.comb }, { m.h0 });
-    /* GLP's fold site: the streams post_f leaves, before the next layer's Engram and collapse
-     * read them. direction.l steers the fold that takes layer l's FFN write. */
-    if (m.cv_on && HcProject::layer_active(m.cvec, l)) {
+    /* CAST / OpenCast / per-stream control vector on the 4-stream residual m.h0, or GLP's fold
+     * site (direction.l projects the mean of the streams post_f leaves). */
+    if (m.is_cast_cv) {
+        DS_TRY(L.proj.declare(b, nm.f("blk.%d", l), g, l, m.cvec, m.cv_on, m.h0, c.hc, 0,
+                              m.row_gates));
+    } else if (m.cv_on && HcProject::layer_active(m.cvec, l)) {
         L.cv_dir = m.cvec->dir + (size_t)l * (size_t)D;
         L.cv_fold = op(b, "hc_project_mean",
                        { RAD_RANGE("M", 1, T), RAD_INT("n", D), RAD_INT("hc", c.hc),
@@ -2727,6 +2747,17 @@ static int layer(RadBuilder* b, Model& m, Layer& L, int l) {
                             "rank cannot serve the control vector\n");
             return RAD_E_UNSUPPORTED;
         }
+    }
+    if (m.cvec_taps) {
+        L.cvec_tap_rows = std::min<int64_t>(T, kCvecTapRows);
+        L.cvec_tap_buf = decl_b(b, nm.f("dbg.cvec.%d", l), RAD_BF16,
+                                { L.cvec_tap_rows, c.hc * D }, RAD_BUF_PERSIST);
+        if (!L.cvec_tap_buf) return RAD_E_INVAL;
+        L.cvec_tap_op = op(b, "cast",
+                           { RAD_RANGE("M", 1, L.cvec_tap_rows), RAD_INT("n", c.hc * D),
+                             RAD_STR("from", "bf16"), RAD_STR("to", "bf16") },
+                           {}, { m.h0 }, { L.cvec_tap_buf });
+        if (!L.cvec_tap_op) return RAD_E_INVAL;
     }
     return RAD_OK;
 }
@@ -3761,11 +3792,17 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
     }
     DS_TRY(buffers(b, m));
     m.cvec = ctx->cvec;
+    m.is_cast_cv = m.cvec && (m.cvec->mode == RAD_CVEC_MODE_CAST ||
+                              m.cvec->tgate_n_gates > 0 ||
+                              m.cvec->per_stream != 0);
+    m.cvec_taps = ds41_cvec_taps_on();
     m.cv_on = HcProject::declare_mask(b, nm.f("projection_on"), g, m.cvec);
-    /* The fold and the writer sit in the trunk only. The DSpark drafter's stages would draft from
-     * unfolded streams (GLP's reference reader folds them too), so the two are not served together;
-     * `num-speculative-tokens: 0` serves the vector. */
-    if (m.cv_on && m.dsp.on) {
+    if (m.is_cast_cv)
+        m.row_gates = HcProject::declare_row_gates(b, nm.f("cvec_row_gates"), g, m.cvec);
+    /* GLP's fold and writer sit in the trunk only, so GLP is not served beside DSpark; CAST /
+     * OpenCast steers the 4-stream residual before DSpark taps it and stays compatible with
+     * speculative drafting. */
+    if (!m.is_cast_cv && m.cv_on && m.dsp.on) {
         fprintf(stderr, "radiance: deepseek41: a GLP control vector is not served beside the DSpark "
                         "drafter, whose stages it does not fold; set num-speculative-tokens: 0\n");
         return RAD_E_UNSUPPORTED;
@@ -3966,14 +4003,18 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
     }
     /* A layer whose next consumer declared the fused form can hand it the sum. The MoE block
      * skips its own all-reduce only while the step is inside that form's row cap, so a wide
-     * prefill still reduces on its own and the plain post_collapse_norm runs. */
-    m.pcn_fin = post_collapse_norm(b, m, T, m.final_gain, m.act.x, m.h1, m.h0, m.pre_f, m.xcol,
-                                   m.final_hidden);
-    if (m.pcn_fin && !m.layers.empty() && g.world == 4 && m.ar_pcn4) {
-        const int wmode = (!g.wire_exact && g.world == 4) ? 6 : 0;
-        m.ar_pcn_fin = ar_post_collapse_norm(b, m, T, wmode, m.final_gain, m.act.x, m.h1,
-                                             m.post, m.comb, m.h0, m.pre_f, m.xcol,
-                                             m.final_hidden);
+     * prefill still reduces on its own and the plain post_collapse_norm runs. Skip the fused final
+     * collapse when the last layer carries CAST HcProject steering on m.h0. */
+    const bool last_cast_steered = m.is_cast_cv && !m.layers.empty() && m.layers.back().proj.steered();
+    if (!last_cast_steered) {
+        m.pcn_fin = post_collapse_norm(b, m, T, m.final_gain, m.act.x, m.h1, m.h0, m.pre_f, m.xcol,
+                                       m.final_hidden);
+        if (m.pcn_fin && !m.layers.empty() && g.world == 4 && m.ar_pcn4) {
+            const int wmode = (!g.wire_exact && g.world == 4) ? 6 : 0;
+            m.ar_pcn_fin = ar_post_collapse_norm(b, m, T, wmode, m.final_gain, m.act.x, m.h1,
+                                                 m.post, m.comb, m.h0, m.pre_f, m.xcol,
+                                                 m.final_hidden);
+        }
     }
     if (ar_pcn_world(m)) {
         const bool ti8 = !m.g.wire_exact && m.g.world == 4;
@@ -4002,7 +4043,7 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
             }
         }
     }
-    const bool fin_redo = m.cv_on && HcProject::layer_active(m.cvec, c.n_layer - 1);
+    const bool fin_redo = !m.is_cast_cv && m.cv_on && HcProject::layer_active(m.cvec, c.n_layer - 1);
     if (!m.pcn_fin || fin_redo)
         m.cn_fin = collapse_norm(b, m, T, m.final_gain, m.h0, m.pre_f, m.xcol, m.final_hidden);
     if ((!m.pcn_fin || fin_redo) && !m.cn_fin) {
@@ -4176,7 +4217,8 @@ static CedPlan ced_plan(const Model& m, const RadBatch& b, const RadKVGroupBatch
     if (b.n_out > 1) return full("outputs");
     if (b.enc || b.enc_n_patch || b.n_mm_rows || b.n_mm_aux || b.n_bidi ||
         b.vl_mask || b.rope_mixed) return full("multimodal");
-    if (m.cvec || m.cv_on || b.control_vector || b.lora_slot) return full("steering");
+    if ((!m.is_cast_cv && (m.cvec || m.cv_on)) || b.control_vector || b.lora_slot) return full("steering");
+    if (m.cvec_taps) return full("taps");
     if (m.calib_hi > m.calib_lo) return full("calibration");
     if (m.ced_cut < 0) return full("shape");
     if (m.ced.mode == CedMode::Lab) {
@@ -4623,9 +4665,10 @@ static void step(RadCtx* x, const RadBatch* batch) {
     const RadOperand pos_all = praw(batch->positions, RAD_I32, T);
     RadOperand cu = praw(batch->cu_seqlens, RAD_I32, S + 1);
     const auto* wb = kv_batch(batch, m.win);
-    /* Some row takes the control vector: the steered ops are issued, and the rows whose switch is
-     * 0 come through them unchanged. Otherwise the step is the one without a vector. */
-    const bool steer = m.cv_on && (batch->control_vector & 1);
+    /* Some row takes the GLP control vector: the steered ops are issued, and the rows whose switch
+     * is 0 come through them unchanged. CAST / OpenCast uses L.proj.steered_step(batch) below,
+     * honoring both bit 1 (decode/steer) and bit 4 (last prefill token router latch). */
+    const bool steer = !m.is_cast_cv && m.cv_on && (batch->control_vector & 1);
     bool fin_redo = false;
     if (!wb || !wb->block_table || !wb->slot_mapping) {
         rad_step_fail(x, "deepseek41: the window group has no block table");
@@ -5268,7 +5311,7 @@ static void step(RadCtx* x, const RadBatch* batch) {
         const bool pipe_step = m.prefill_pipe && batch->phase == RAD_PHASE_PREFILL && !part &&
                                !m.zero && T >= 2048 && (T & 15) == 0 && L.ar_attn_ov && L.ar_moe_ov &&
                                !ar_f && !hand_ar_pre && m.calib_hi <= m.calib_lo && !L.moe.c.calib &&
-                               !batch->lora_slot && !batch->control_vector;
+                               !L.cvec_tap_op && !batch->lora_slot && !batch->control_vector;
         if (!m.zero && !pipe_step) {
             const int64_t gd = HD / m.gr;
             if (L.oa_multi && L.oa_multi_q && N <= 64) {
@@ -5526,9 +5569,11 @@ static void step(RadCtx* x, const RadBatch* batch) {
         else
             RAD_ISSUE_N(x, L.post_f, N, rw(part, m.act.x), rw(part, m.h1), rw(part, m.post),
                         rw(part, m.comb), rw(part, m.h0));
-        /* GLP's fold site, then the collapse + norm again where a fused post already read the
-         * streams (the attention-zero rank's fused form stands in for its col_a). */
-        if (steer && L.cv_fold) {
+        /* CAST / OpenCast 4-stream residual steering (honors both & 1 and & 4), or GLP's fold
+         * site with collapse + norm redo where a fused post already read the streams. */
+        if (m.is_cast_cv && L.proj.steered_step(batch)) {
+            L.proj.step(x, batch, part ? cw0 : 0, N);
+        } else if (steer && L.cv_fold) {
             const int32_t* cv_rows = (const int32_t*)rad_buf_ptr(x, m.cv_on) + (part ? cw0 : 0);
             RAD_ISSUE_N(x, L.cv_fold, N, rw(part, m.h0), praw(L.cv_dir, RAD_F32, D),
                         praw(cv_rows, RAD_I32, N));
@@ -5540,6 +5585,12 @@ static void step(RadCtx* x, const RadBatch* batch) {
             } else if (m.zero && nx->ar_pcn_a && N <= ar_pcn_cap(m)) {
                 RAD_ISSUE_N(x, nx->col_a, N, rw(part, m.h0), rw(part, m.pre_f), rw(part, m.xcol));
             }
+        }
+        if (L.cvec_tap_op && N > 0) {
+            const int64_t tn = std::min<int64_t>(N, L.cvec_tap_rows);
+            RAD_ISSUE_N(x, L.cvec_tap_op, tn,
+                        part ? brow_slice(m.h0, cw0, tn, c.hc * D) : brows(m.h0, tn),
+                        brows(L.cvec_tap_buf, tn));
         }
     }
     if (trace) {

@@ -3698,3 +3698,155 @@ TEST(ds41_fast_dsa_indexer_past_256k_to_1m_context) {
         REQUIRE(steps_ok(passes));
     }
 }
+
+/* CAST / OpenCast dual-mode on deepseek41:
+ *  - Coexists cleanly with the DSpark speculative drafter (unlike GLP which refuses DSpark).
+ *  - Wires HcProject + row_gates on 4-stream m.h0 without declaring GLP's hc_project_mean/cv_attn.
+ *  - Honors both batch->control_vector & 4 (prefill router latch) and & 1 (decode steering).
+ *  - Preserves 64K CED prefill skip on chunks where batch->control_vector == 0.
+ *  - RADIANCE_DS41_CVEC_TAPS=1 declares dbg.cvec.<l> ([min(T,256), 4*D] PERSIST); 0 when unset. */
+TEST(ds41_cast_dspark_ced_and_cvec_taps) {
+    const int64_t D = 256, hc = 4, n_layers = 4;
+    std::vector<float> dir((size_t)(n_layers * hc * D), 0.1f);
+    std::vector<float> scales = { 0.0f, 0.0f, 1.0f, 1.0f };
+    std::vector<float> router((size_t)(3 * hc * D + 2), 0.0f);
+    std::vector<int32_t> rmap = { -1, -1, -1, 0, 0, 0 };
+    std::vector<int32_t> seq_route(16, -1);
+    std::vector<float> tgate_tbl((size_t)(2 * hc * D), 0.0f);
+    std::vector<float> tgate_cfg = { 0.2f, 0.6f, 1.0f, 1.0f, 7.0f };
+    std::vector<float> tgate_dir((size_t)(2 * hc * D), 0.1f);
+    RadControlVector cv{};
+    cv.dir = dir.data();
+    cv.scales = scales.data();
+    cv.n_embd = D;
+    cv.n_layers = n_layers;
+    cv.rank = hc;
+    cv.per_stream = 1;
+    cv.mode = RAD_CVEC_MODE_CAST;
+    cv.cast_router = router.data();
+    cv.cast_rmap = rmap.data();
+    cv.cast_seq_route = seq_route.data();
+    cv.cast_router_layer = 1;
+    cv.cast_n_routes = 2;
+    cv.cast_n_experts = 1;
+    cv.cast_max_slots = 16;
+    cv.tgate_tbl = tgate_tbl.data();
+    cv.tgate_cfg = tgate_cfg.data();
+    cv.tgate_dir = tgate_dir.data();
+    cv.tgate_gate_layer = 2;
+    cv.tgate_first = 2;
+    cv.tgate_last = 3;
+    cv.tgate_n_gates = 1;
+    cv.tgate_scale = 1.0f;
+    cv.tgate_gate_layers[0] = 2;
+    cv.tgate_gate_first[0] = 2;
+    cv.tgate_gate_last[0] = 3;
+
+    /* 1. CAST + DSpark declares and runs cleanly on control_vector = 0, 4, and 1. */
+    {
+        Ds41Meta dm(2, false, /*dspark=*/true, (int)n_layers, /*engram=*/false, /*stages=*/1, /*block=*/3);
+        RadBuilder b;
+        b.kv_block = 2;
+        ds41_encs(b);
+        RadBuildCtx build = ds41_ctx(RAD_BF16, 0, 1);
+        build.cvec = &cv;
+        build.max_spec = 3;
+        REQUIRE_EQ(deepseek41::declare(&b, &dm.meta, &build), RAD_OK);
+        const auto& m = *deepseek41::models[0];
+        CHECK(m.is_cast_cv);
+        CHECK(m.dsp.on);
+        CHECK(m.row_gates != 0);
+        CHECK_EQ(count_op(b, "hc_project_mean"), 0);
+        CHECK_EQ(count_op(b, "hc_project"), 0);
+        CHECK_EQ(count_op(b, "hc_cast_route"), 1);
+        CHECK_EQ(count_op(b, "hc_token_gate_eval"), 1);
+        CHECK_EQ(count_op(b, "hc_cast_tgate_add"), 2);
+        /* Zero dbg.cvec.* buffers when RADIANCE_DS41_CVEC_TAPS is unset. */
+        int n_taps = 0;
+        for (const auto& buf : b.bufs)
+            if (buf.name.rfind("dbg.cvec.", 0) == 0) ++n_taps;
+        CHECK_EQ(n_taps, 0);
+
+        auto k_off = kit(b, {}, { 8 });
+        k_off->b.control_vector = 0;
+        auto k_route = kit(b, {}, { 8 });
+        k_route->b.control_vector = 4;  /* last prefill token router latch */
+        auto k_dec = kit(b, { 1 }, {});
+        k_dec->b.control_vector = 1;    /* decode steering */
+        auto passes = run_passes(b, deepseek41::step, { k_off.get(), k_route.get(), k_dec.get() }, 0, 1);
+        REQUIRE(steps_ok(passes));
+
+        const auto ops_off   = issued_ops(b, *passes[0]);
+        const auto ops_route = issued_ops(b, *passes[1]);
+        const auto ops_dec   = issued_ops(b, *passes[2]);
+        CHECK_EQ(count_issued(ops_off, "hc_cast_route"), 0);
+        CHECK_EQ(count_issued(ops_off, "hc_cast_tgate_add"), 0);
+        CHECK_EQ(count_issued(ops_route, "hc_cast_route"), 1);
+        CHECK_EQ(count_issued(ops_route, "hc_cast_tgate_add"), 0);
+        CHECK_EQ(count_issued(ops_dec, "hc_token_gate_eval"), 1);
+        CHECK_EQ(count_issued(ops_dec, "hc_cast_tgate_add"), 2);
+    }
+
+    /* 2. CED Lab Skip is preserved under CAST on unsteered prefill chunks (control_vector == 0),
+     * and falls back to full when control_vector != 0. */
+    {
+        Ds41Meta dm(2, false, /*dspark=*/false, (int)n_layers, /*engram=*/false);
+        RadBuilder b;
+        b.kv_block = 2;
+        ds41_encs(b);
+        setenv("RADIANCE_DS41_CED_MODE", "lab", 1);
+        RadBuildCtx build = ds41_ctx(RAD_BF16, 0, 1);
+        build.cvec = &cv;
+        const int rc = deepseek41::declare(&b, &dm.meta, &build);
+        unsetenv("RADIANCE_DS41_CED_MODE");
+        REQUIRE_EQ(rc, RAD_OK);
+        const auto& m = *deepseek41::models[0];
+        auto k_skip = kit(b, {}, { 32 });
+        k_skip->b.n_out = 0;
+        k_skip->b.n_ahead = 1024;
+        k_skip->b.ckpt_next = -1;
+        k_skip->b.control_vector = 0;
+        const auto* wb = deepseek41::kv_batch(&k_skip->b, m.win);
+        const auto plan_off = deepseek41::ced_plan(m, k_skip->b, wb);
+        CHECK_EQ((int)plan_off.path, (int)deepseek41::CedPath::Skip);
+
+        k_skip->b.control_vector = 4;
+        const auto plan_on = deepseek41::ced_plan(m, k_skip->b, wb);
+        CHECK_EQ((int)plan_on.path, (int)deepseek41::CedPath::Full);
+    }
+
+    /* 3. RADIANCE_DS41_CVEC_TAPS=1 declares dbg.cvec.<l> on every layer and forces full prefill. */
+    {
+        Ds41Meta dm(2, false, /*dspark=*/false, (int)n_layers, /*engram=*/false);
+        RadBuilder b;
+        b.kv_block = 2;
+        ds41_encs(b);
+        setenv("RADIANCE_DS41_CVEC_TAPS", "1", 1);
+        setenv("RADIANCE_DS41_CED_MODE", "lab", 1);
+        RadBuildCtx build = ds41_ctx(RAD_BF16, 0, 1);
+        build.max_tok = 64;
+        const int rc = deepseek41::declare(&b, &dm.meta, &build);
+        unsetenv("RADIANCE_DS41_CVEC_TAPS");
+        unsetenv("RADIANCE_DS41_CED_MODE");
+        REQUIRE_EQ(rc, RAD_OK);
+        const auto& m = *deepseek41::models[0];
+        int n_taps = 0;
+        for (const auto& buf : b.bufs) {
+            if (buf.name.rfind("dbg.cvec.", 0) == 0) {
+                ++n_taps;
+                CHECK_EQ(buf.d.kind, RAD_BUF_PERSIST);
+                CHECK_EQ(buf.d.shape[0], 64);
+                CHECK_EQ(buf.d.shape[1], hc * D);
+            }
+        }
+        CHECK_EQ(n_taps, (int)n_layers);
+        auto kp = kit(b, {}, { 32 });
+        kp->b.n_out = 0;
+        kp->b.n_ahead = 1024;
+        kp->b.ckpt_next = -1;
+        const auto plan_tap = deepseek41::ced_plan(m, kp->b, deepseek41::kv_batch(&kp->b, m.win));
+        CHECK_EQ((int)plan_tap.path, (int)deepseek41::CedPath::Full);
+        auto passes = run_passes(b, deepseek41::step, { kp.get() }, 0, 1);
+        REQUIRE(steps_ok(passes));
+    }
+}

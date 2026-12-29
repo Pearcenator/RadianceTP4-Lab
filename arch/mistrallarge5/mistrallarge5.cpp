@@ -430,6 +430,15 @@ static constexpr int64_t kRouterPrefetchBytes  = 6 << 20;
 static constexpr int64_t kVerifyRows           = 2;
 static constexpr int64_t kPrefetchBlocksVerify = 32;
 
+/* RADIANCE_ML5_CVEC_TAPS=1: shallow per-block wide-residual activation taps (dbg.cvec.<block>,
+ * [min(T, 256), hc * n_embd] bf16) after each block's flushed write for offline control-vector
+ * derivation. Zero bytes allocated when unset. */
+static constexpr int64_t kCvecTapRows = 256;
+static bool ml5_cvec_taps_on() {
+    const char* e = std::getenv("RADIANCE_ML5_CVEC_TAPS");
+    return e && *e && std::strcmp(e, "0") != 0;
+}
+
 /* A block's declared pieces, in issue order. */
 struct Layer {
     Block          bl{};
@@ -453,6 +462,9 @@ struct Layer {
     HcProject      proj{};
     rad_op         op_flush_ar = 0;
     bool           flush_write = false;
+    rad_buf        cvec_tap_buf = 0;
+    rad_op         cvec_tap_op = 0;
+    int64_t        cvec_tap_rows = 0;
 };
 
 struct Model {
@@ -1458,6 +1470,43 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
     trunk_moe_cfg.overlap_lane = lane1_win && fuse_ar_wres && !m.lane1_overlap && dual_world;
     m.b_proj_on   = HcProject::declare_mask(b, nm.f("projection_on"), g, ctx->cvec);
     m.b_row_gates = HcProject::declare_row_gates(b, nm.f("cvec_row_gates"), g, ctx->cvec);
+    /* mistrallarge5 applies control vectors at trunk block boundaries (0 .. m.layers.size()-1),
+     * not sublayer indices (0 .. meta->n_layers-1). Refuse any bundle that targets a layer index
+     * >= m.layers.size() so an out-of-range vector or opencast.so bundle never silently desyncs. */
+    if (ctx->cvec) {
+        const int64_t n_blocks = (int64_t)m.layers.size();
+        const auto reject_oob = [&](int64_t bad_layer, const char* what) -> int {
+            fprintf(stderr, "radiance: mistrallarge5: control vector targets %s layer %lld, "
+                            "which is outside this model's %lld trunk blocks (0..%lld; "
+                            "mistrallarge5 indexes control vectors by block index, not %lld "
+                            "sublayers)\n",
+                    what, (long long)bad_layer, (long long)n_blocks, (long long)(n_blocks - 1),
+                    (long long)s.n_sub);
+            return RAD_E_INVAL;
+        };
+        if (ctx->cvec->mode == RAD_CVEC_MODE_CAST && ctx->cvec->cast_n_routes > 0 &&
+            ctx->cvec->cast_router_layer >= n_blocks)
+            return reject_oob(ctx->cvec->cast_router_layer, "cast router");
+        if (ctx->cvec->tgate_n_gates > 0) {
+            if (ctx->cvec->tgate_gate_layer >= n_blocks)
+                return reject_oob(ctx->cvec->tgate_gate_layer, "token gate");
+            if (ctx->cvec->tgate_last >= n_blocks)
+                return reject_oob(ctx->cvec->tgate_last, "token gate range");
+            const int64_t ng = std::min<int64_t>(ctx->cvec->tgate_n_gates,
+                                                 RAD_CONTROL_VECTOR_MAX_TOKEN_GATES);
+            for (int64_t gi = 0; gi < ng; ++gi) {
+                if (ctx->cvec->tgate_gate_layers[gi] >= n_blocks)
+                    return reject_oob(ctx->cvec->tgate_gate_layers[gi], "token gate");
+                if (ctx->cvec->tgate_gate_last[gi] >= n_blocks)
+                    return reject_oob(ctx->cvec->tgate_gate_last[gi], "token gate range");
+            }
+        }
+        for (int64_t l = n_blocks; l < ctx->cvec->n_layers; ++l) {
+            if (HcProject::layer_active(ctx->cvec, l))
+                return reject_oob(l, "active");
+        }
+    }
+    const bool cvec_taps = ml5_cvec_taps_on();
     if (lane1_win) RAD_ARCH_TRY(rad_lane1_window_begin(b));
     WideWrite* pending = nullptr;
     bool lane1_gather_inv = false;
@@ -1466,6 +1515,7 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
         Layer& lay = m.layers[li];
         const int l_idx = (int)li;
         const bool steer_here = m.b_proj_on && HcProject::layer_active(ctx->cvec, l_idx);
+        const bool flush_here = steer_here || cvec_taps;
         const Block& bl = lay.bl;
         const int i = bl.mix;
         RAD_ARCH_TRY(lay.mix_read.declare_weights(
@@ -1541,7 +1591,7 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
                 lc.own_reduce = !fuse_ar_wres;
                 /* 4-rank junctions and wrn_fuse reduce only `u` (not `u2`); combine routed + shared
                  * partials locally so `u2 == 0` and all 4 ranks reduce the full sum cleanly. */
-                lc.combine_before_reduce = fuse_ar_wres && (steer_here || (wrn_fuse && !dual_world));
+                lc.combine_before_reduce = fuse_ar_wres && (flush_here || (wrn_fuse && !dual_world));
                 lc.overlap_lane = lane1_win && fuse_ar_wres && !m.lane1_overlap && dual_world;
                 if (m.calib_out_dir && j >= m.calib_layer_lo && j < m.calib_layer_hi) {
                     lc.calib = true;
@@ -1583,7 +1633,7 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
                 ffn_reduce ? m.y : 0));
             pending = &lay.ffn_write;
         }
-        if (steer_here && pending) {
+        if (flush_here && pending) {
             const bool wr_self_reduces = pending->reduce && (!pending->u2 || !pending->red) &&
                                          pending->red_done == 0 &&
                                          WideWrite::can_fuse_ar(b, g, pending->cfg);
@@ -1594,8 +1644,25 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
             RAD_ARCH_TRY(pending->declare_ops(b, g));
             lay.flush_write = true;
             pending = nullptr;
-            RAD_ARCH_TRY(lay.proj.declare(b, nm.f("blk.%d.proj", l_idx), g, l_idx, ctx->cvec,
-                                          m.b_proj_on, m.S, s.wr.streams, 0, m.b_row_gates));
+            if (steer_here) {
+                RAD_ARCH_TRY(lay.proj.declare(b, nm.f("blk.%d.proj", l_idx), g, l_idx, ctx->cvec,
+                                              m.b_proj_on, m.S, s.wr.streams, 0, m.b_row_gates));
+            }
+            if (cvec_taps) {
+                lay.cvec_tap_rows = std::min<int64_t>(g.max_tok, kCvecTapRows);
+                const int64_t w = s.wr.streams * g.n_embd;
+                lay.cvec_tap_buf = decl_b(b, nm.f("dbg.cvec.%d", l_idx), RAD_BF16,
+                                          { lay.cvec_tap_rows, w }, RAD_BUF_PERSIST);
+                if (!lay.cvec_tap_buf) return RAD_E_INVAL;
+                lay.cvec_tap_op = rw(b,
+                                     RAD_OP(b, "cast",
+                                            RAD_PARAMS(RAD_RANGE("M", 1, lay.cvec_tap_rows),
+                                                       RAD_INT("n", w), RAD_STR("from", "bf16"),
+                                                       RAD_STR("to", "bf16")),
+                                            RAD_NOWEIGHTS),
+                                     { m.S }, { lay.cvec_tap_buf });
+                if (!lay.cvec_tap_op) return RAD_E_INVAL;
+            }
         }
     }
     if (lane1_win) RAD_ARCH_TRY(rad_lane1_window_end(b));
@@ -2067,6 +2134,10 @@ static void step(RadCtx* c, const RadBatch* batch) {
             else          l.mix_write.step(c, T);
         }
         l.proj.step(c, batch, 0, T);
+        if (l.cvec_tap_op && T > 0) {
+            const int64_t tn = std::min<int64_t>(T, l.cvec_tap_rows);
+            RAD_ISSUE_N(c, l.cvec_tap_op, tn, brows(m.S, tn), brows(l.cvec_tap_buf, tn));
+        }
     }
     if (m.fin_active) m.fin.step(c, T);
     else m.readout.step(c, T);

@@ -2194,4 +2194,158 @@ TEST(mistrallarge5_v24_chunked_vram_reclaim_ckpt_and_early_prep) {
     }
 }
 
+TEST(ml5_cvec_block_index_guard_hc3_cast_and_taps) {
+    /* Chonk: 9 sublayers ("M-M*EMEM-") parsed into 5 trunk blocks (0..4), hc=3 wide residual. */
+    Chonk f;
+    const int64_t E = f.meta()->n_embd;
+    const int64_t n_sub = f.meta()->n_layers;
+    const int64_t hc = 3;
+    const int64_t n_blocks = 5;
+
+    /* 1. Out-of-range block index (>= m.layers.size() == 5, even though n_sub == 9) is refused. */
+    {
+        std::vector<float> dir((size_t)(n_sub * hc * E), 0.1f);
+        std::vector<float> scales((size_t)n_sub, 0.0f);
+        scales[(size_t)n_blocks] = 1.0f;  /* block 5 does not exist; only 0..4 */
+        RadControlVector cv{};
+        cv.dir = dir.data();
+        cv.scales = scales.data();
+        cv.n_embd = E;
+        cv.n_layers = n_sub;
+        cv.rank = hc;
+        cv.per_stream = 1;
+        cv.mode = RAD_CVEC_MODE_ADD;
+        RadBuilder b;
+        native_encs(b);
+        RadBuildCtx ctx = build_ctx(0, 1);
+        ctx.cvec = &cv;
+        int rc = RAD_OK;
+        const std::string err = stderr_of([&] { rc = mistrallarge5::declare(&b, f.meta(), &ctx); });
+        CHECK_EQ(rc, RAD_E_INVAL);
+        CHECK(err.find("trunk blocks") != std::string::npos);
+    }
+    {
+        /* CAST router_layer >= n_blocks is also refused. */
+        std::vector<float> dir((size_t)(n_sub * hc * E), 0.1f);
+        std::vector<float> scales((size_t)n_sub, 0.0f);
+        std::vector<float> router((size_t)(3 * hc * E + 2), 0.0f);
+        std::vector<int32_t> rmap = { -1, -1, -1, 0, 0, 0 };
+        std::vector<int32_t> seq_route(16, -1);
+        RadControlVector cv{};
+        cv.dir = dir.data();
+        cv.scales = scales.data();
+        cv.n_embd = E;
+        cv.n_layers = n_sub;
+        cv.rank = hc;
+        cv.per_stream = 1;
+        cv.mode = RAD_CVEC_MODE_CAST;
+        cv.cast_router = router.data();
+        cv.cast_rmap = rmap.data();
+        cv.cast_seq_route = seq_route.data();
+        cv.cast_router_layer = n_blocks;
+        cv.cast_n_routes = 2;
+        cv.cast_n_experts = 1;
+        cv.cast_max_slots = 16;
+        RadBuilder b;
+        native_encs(b);
+        RadBuildCtx ctx = build_ctx(0, 1);
+        ctx.cvec = &cv;
+        int rc = RAD_OK;
+        const std::string err = stderr_of([&] { rc = mistrallarge5::declare(&b, f.meta(), &ctx); });
+        CHECK_EQ(rc, RAD_E_INVAL);
+        CHECK(err.find("cast router") != std::string::npos);
+    }
+
+    /* 2. Valid hc=3 CAST + token_gates targeting blocks 1..3 declares and steps cleanly. */
+    {
+        std::vector<float> dir((size_t)(n_sub * hc * E), 0.1f);
+        std::vector<float> scales((size_t)n_sub, 0.0f);
+        scales[2] = 1.0f;
+        scales[3] = 1.0f;
+        std::vector<float> router((size_t)(3 * hc * E + 2), 0.0f);
+        std::vector<int32_t> rmap = { -1, -1, -1, 0, 0, 0 };
+        std::vector<int32_t> seq_route(16, -1);
+        std::vector<float> tgate_tbl((size_t)(2 * hc * E), 0.0f);
+        std::vector<float> tgate_cfg = { 0.2f, 0.6f, 1.0f, 1.0f, 7.0f };
+        std::vector<float> tgate_dir((size_t)(2 * hc * E), 0.1f);
+        RadControlVector cv{};
+        cv.dir = dir.data();
+        cv.scales = scales.data();
+        cv.n_embd = E;
+        cv.n_layers = n_sub;
+        cv.rank = hc;
+        cv.per_stream = 1;
+        cv.mode = RAD_CVEC_MODE_CAST;
+        cv.cast_router = router.data();
+        cv.cast_rmap = rmap.data();
+        cv.cast_seq_route = seq_route.data();
+        cv.cast_router_layer = 1;
+        cv.cast_n_routes = 2;
+        cv.cast_n_experts = 1;
+        cv.cast_max_slots = 16;
+        cv.tgate_tbl = tgate_tbl.data();
+        cv.tgate_cfg = tgate_cfg.data();
+        cv.tgate_dir = tgate_dir.data();
+        cv.tgate_gate_layer = 2;
+        cv.tgate_first = 2;
+        cv.tgate_last = 3;
+        cv.tgate_n_gates = 1;
+        cv.tgate_scale = 1.0f;
+        cv.tgate_gate_layers[0] = 2;
+        cv.tgate_gate_first[0] = 2;
+        cv.tgate_gate_last[0] = 3;
+
+        RadBuilder b;
+        native_encs(b);
+        RadBuildCtx ctx = build_ctx(0, 1);
+        ctx.cvec = &cv;
+        REQUIRE_EQ(mistrallarge5::declare(&b, f.meta(), &ctx), RAD_OK);
+        int n_route = 0, n_eval = 0, n_fused_add = 0;
+        for (const auto& o : b.ops) {
+            if (o.op == "hc_cast_route") { ++n_route; CHECK_EQ(pint(&o, "hc"), hc); }
+            if (o.op == "hc_token_gate_eval") { ++n_eval; CHECK_EQ(pint(&o, "hc"), hc); }
+            if (o.op == "hc_cast_tgate_add") { ++n_fused_add; CHECK_EQ(pint(&o, "hc"), hc); }
+        }
+        CHECK_EQ(n_route, 1);
+        CHECK_EQ(n_eval, 1);
+        CHECK_EQ(n_fused_add, 2);
+        auto kp = kit(b, {}, { 8 });
+        kp->b.control_vector = 4;  /* prefill router latch */
+        auto kd = kit(b, { 1 }, {});
+        kd->b.control_vector = 1;  /* decode steering */
+        auto vs = run_passes(b, mistrallarge5::step, { kp.get(), kd.get() }, 0, 1);
+        CHECK_PASSES(b, vs);
+        /* Zero dbg.cvec.* buffers when RADIANCE_ML5_CVEC_TAPS is unset. */
+        int n_taps = 0;
+        for (const auto& buf : b.bufs)
+            if (buf.name.rfind("dbg.cvec.", 0) == 0) ++n_taps;
+        CHECK_EQ(n_taps, 0);
+    }
+
+    /* 3. RADIANCE_ML5_CVEC_TAPS=1 declares dbg.cvec.<block> for all 5 blocks and steps cleanly. */
+    {
+        RadBuilder b;
+        native_encs(b);
+        setenv("RADIANCE_ML5_CVEC_TAPS", "1", 1);
+        RadBuildCtx ctx = build_ctx(0, 1);
+        ctx.max_tok = 64;
+        const int rc = mistrallarge5::declare(&b, f.meta(), &ctx);
+        unsetenv("RADIANCE_ML5_CVEC_TAPS");
+        REQUIRE_EQ(rc, RAD_OK);
+        int n_taps = 0;
+        for (const auto& buf : b.bufs) {
+            if (buf.name.rfind("dbg.cvec.", 0) == 0) {
+                ++n_taps;
+                CHECK_EQ(buf.d.kind, RAD_BUF_PERSIST);
+                CHECK_EQ(buf.d.shape[0], 64);
+                CHECK_EQ(buf.d.shape[1], hc * E);
+            }
+        }
+        CHECK_EQ(n_taps, (int)n_blocks);
+        auto kp = kit(b, {}, { 8 });
+        auto vs = run_passes(b, mistrallarge5::step, { kp.get() }, 0, 1);
+        CHECK_PASSES(b, vs);
+    }
+}
+
 RAD_TEST_MAIN()

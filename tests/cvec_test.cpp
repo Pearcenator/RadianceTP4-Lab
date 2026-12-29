@@ -1861,4 +1861,125 @@ TEST(per_request_reasoning_effort_and_tools_answer_bypass) {
     CHECK_EQ(rad::adv_cvec_flag(S, 8, 2 /* Done */,  3) & 0xF, 4);
 }
 
+TEST(cast_v3_wide_residual_hc3_and_per_stream_for_mistrallarge5) {
+    /* 3-stream (hc=3) CAST + per-gate token_gates package for mistrallarge5 (wide residual). */
+    const int64_t n = 16, hc = 3, n_layers = 6;
+    GgufWriter w;
+    w.strs = { { "general.architecture", "controlvector" },
+               { "controlvector.model_hint", "mistrallarge5" } };
+    w.ints = { { "controlvector.per_stream", 1 } };
+    w.tensors.push_back({ "router.mu", std::vector<float>((size_t)(hc * n), 0.0f), hc });
+    std::vector<float> rw((size_t)(2 * hc * n), 0.0f);
+    rw[0] = 1.0f;
+    rw[(size_t)(hc * n + 1)] = 1.0f;
+    w.tensors.push_back({ "router.w", rw, 2 * hc });
+    w.tensors.push_back({ "direction.2", std::vector<float>((size_t)(2 * hc * n), 0.25f), 2 * hc });
+    w.tensors.push_back({ "direction.3", std::vector<float>((size_t)(2 * hc * n), 0.25f), 2 * hc });
+    w.tensors.push_back({ "tgate.mu", std::vector<float>((size_t)(hc * n), 0.0f), hc });
+    std::vector<float> tc((size_t)(hc * n), 0.0f);
+    tc[0] = 1.0f;
+    w.tensors.push_back({ "tgate.c", tc, hc });
+    w.tensors.push_back({ "tgate.dir.g0.2", std::vector<float>((size_t)(hc * n), 0.5f), hc });
+    w.tensors.push_back({ "tgate.dir.g0.3", std::vector<float>((size_t)(hc * n), 0.5f), hc });
+
+    const char* hc3_json = R"({
+        "mode": "cast", "scale": 1.0, "layer_range": [2, 3],
+        "cast": {
+            "router_layer": 1, "n_routes": 2, "n_experts": 2,
+            "router_bias": [0.0, 0.0],
+            "route_map": [[0, 1, 0], [1, -1, 1]]
+        },
+        "token_gates": {
+            "gate_layer": 2, "layer_range": [2, 3], "scale": 1.0,
+            "gates": [ { "name": "refusal", "tau_lo": 0.1, "tau_hi": 0.5, "scale": 1.0, "sign": 1.0, "phase_mask": 7 } ]
+        }
+    })";
+    const Loaded ok = load(w, n, n_layers, "v3-hc3-ml5.gguf", hc3_json, "mistrallarge5");
+    if (ok.rc != RAD_OK) std::fprintf(stderr, "hc3 load err: %s\n", ok.err.c_str());
+    REQUIRE_EQ(ok.rc, RAD_OK);
+    CHECK_EQ(ok.cv.hc_streams, 3);
+    CHECK_EQ(ok.cv.rank, 6);
+    CHECK_EQ(ok.cv.tgate_n_gates, 1);
+
+    /* Non-CAST per_stream=1 with hc=3 (3 rows per layer) loads; HcProject::declare checks rank % hc. */
+    GgufWriter ps3;
+    ps3.strs = { { "general.architecture", "controlvector" },
+                 { "controlvector.model_hint", "mistrallarge5" } };
+    ps3.ints = { { "controlvector.per_stream", 1 } };
+    std::vector<float> d3((size_t)(hc * n), 0.0f);
+    for (int64_t s = 0; s < hc; ++s) d3[(size_t)(s * n + s)] = 1.0f;
+    ps3.tensors.push_back({ "direction.2", d3, hc });
+    const Loaded ok_ps3 = load(ps3, n, n_layers, "ps3-ml5.gguf", R"({"mode": "add", "scale": 0.5})",
+                               "mistrallarge5");
+    if (ok_ps3.rc != RAD_OK) std::fprintf(stderr, "ps3 load err: %s\n", ok_ps3.err.c_str());
+    REQUIRE_EQ(ok_ps3.rc, RAD_OK);
+    CHECK_EQ(ok_ps3.cv.per_stream, 1);
+    CHECK_EQ(ok_ps3.cv.rank, 3);
+
+    /* Stream counts > 8 remain rejected. */
+    GgufWriter bad_hc9;
+    bad_hc9.strs = { { "general.architecture", "controlvector" },
+                     { "controlvector.model_hint", "mistrallarge5" } };
+    bad_hc9.ints = { { "controlvector.per_stream", 1 } };
+    bad_hc9.tensors.push_back({ "router.mu", std::vector<float>((size_t)(9 * n), 0.0f), 9 });
+    bad_hc9.tensors.push_back({ "router.w", std::vector<float>((size_t)(9 * n), 0.1f), 9 });
+    bad_hc9.tensors.push_back({ "direction.2", std::vector<float>((size_t)(9 * n), 0.2f), 9 });
+    const char* hc9_json = R"({
+        "mode": "cast", "scale": 1.0, "layer_range": [2, 2],
+        "cast": { "router_layer": 1, "n_routes": 1, "n_experts": 1,
+                  "router_bias": [0.0], "route_map": [[0, 0, 0]] }
+    })";
+    const Loaded bad = load(bad_hc9, n, n_layers, "v3-hc9-bad.gguf", hc9_json, "mistrallarge5");
+    CHECK(bad.rc < 0);
+}
+
+TEST(cast_over_glp_loads_on_deepseek41_while_native_glp_rules_remain_intact) {
+    /* Even when the plugin sets control_vector_glp="dsv41", CAST / OpenCast / token_gates
+     * packages route to control_vector_load_cast() and accept either arch or GLP-prefixed hints. */
+    const int64_t n = 64, hc = 4;
+    const char* cast_json = R"({
+        "mode": "cast", "scale": 1.0, "layer_range": [2, 4],
+        "cast": {
+            "router_layer": 1, "n_routes": 2, "n_experts": 1,
+            "router_bias": [0.0, 0.0],
+            "route_map": [[-1, -1, -1], [0, 0, 0]]
+        },
+        "token_gates": {
+            "gate_layer": 2, "layer_range": [2, 4], "scale": 1.0,
+            "gates": [ { "name": "refusal", "tau_lo": 0.2, "tau_hi": 0.6, "scale": 1.0, "sign": 1.0, "phase_mask": 7 } ]
+        }
+    })";
+    for (const char* hint : { "deepseek41", "dsv41", "dsv41-flash-1214" }) {
+        GgufWriter w;
+        w.strs = { { "general.architecture", "controlvector" },
+                   { "controlvector.model_hint", hint } };
+        w.ints = { { "controlvector.per_stream", 1 } };
+        w.tensors.push_back({ "router.mu", std::vector<float>((size_t)(hc * n), 0.0f), hc });
+        std::vector<float> rw((size_t)(2 * hc * n), 0.0f);
+        rw[0] = 1.0f;
+        rw[(size_t)(hc * n + 1)] = 1.0f;
+        w.tensors.push_back({ "router.w", rw, 2 * hc });
+        for (int l = 2; l <= 4; ++l) {
+            w.tensors.push_back({ "direction." + std::to_string(l),
+                                  std::vector<float>((size_t)(hc * n), 0.1f), hc });
+            w.tensors.push_back({ "tgate.dir.g0." + std::to_string(l),
+                                  std::vector<float>((size_t)(hc * n), 0.2f), hc });
+        }
+        w.tensors.push_back({ "tgate.mu", std::vector<float>((size_t)(hc * n), 0.0f), hc });
+        std::vector<float> tc((size_t)(hc * n), 0.0f);
+        tc[0] = 1.0f;
+        w.tensors.push_back({ "tgate.c", tc, hc });
+        const Loaded l = glp_load(w, std::string("ds41-cast-") + hint + ".gguf", cast_json);
+        if (l.rc != RAD_OK) std::fprintf(stderr, "ds41 cast (%s) err: %s\n", hint, l.err.c_str());
+        REQUIRE_EQ(l.rc, RAD_OK);
+        CHECK_EQ((int)l.cv.mode, (int)rad::CvecMode::Cast);
+        CHECK_EQ(l.cv.hc_streams, 4);
+        CHECK_EQ(l.cv.tgate_n_gates, 1);
+    }
+    /* A plain non-GLP 1D direction file still fails read_glp() on deepseek41. */
+    const Loaded plain = glp_load(make_vector(64, 7, "controlvector", "deepseek41"), "ds41-plain.gguf");
+    CHECK(plain.rc < 0);
+    CHECK(plain.err.find("hc_fold_pre_engram") != std::string::npos);
+}
+
 RAD_TEST_MAIN()
