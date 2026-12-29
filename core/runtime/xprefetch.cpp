@@ -560,6 +560,10 @@ int Ctx::xp_mark_run() {
             x.pend.mark = mark;
             x.pend.ms = cur_stream();
         }
+    } else {
+        /* Flush any pending batched AQL dispatches (RADIANCE_AQL_BATCH > 0) so xp_logits and
+         * xp_plan hit the doorbell immediately before the mixer begins. */
+        (void)rad_gate_room(cur_stream());
     }
     {
         std::lock_guard<std::mutex> lk(x.mu);

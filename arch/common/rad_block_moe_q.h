@@ -1972,9 +1972,10 @@ inline int MoeQ::declare(RadBuilder* b, Names& nm, const Geom& geom, int l,
             mg.c0 = ci;
             mg.base = cohorts[ci].base;
             mg.len = cohorts[ci].len;
-            const int64_t cw0 = cohorts[ci].w_local > 0 ? cohorts[ci].w_local : wq[0];
-            mg.max_w = cw0;
-            mg.min_w = cw0;
+            const int64_t cw_max = cohorts[ci].w_local > 0 ? cohorts[ci].w_local : std::max(wq[0], wq[1]);
+            const int64_t cw_min = cohorts[ci].w_local > 0 ? cohorts[ci].w_local : std::min(wq[0], wq[1]);
+            mg.max_w = cw_max;
+            mg.min_w = cw_min;
             if (can_mw && cohorts[ci].s[p].f == 11 && cohorts[ci].w_local > 0 &&
                 (cohorts[ci].w_local % RAD_SCALE_GROUP) == 0 && (cohorts[ci].len % 2) == 0) {
                 while (ci + 1 < cohorts.size() && (ci + 1 - mg.c0) < 8 &&
@@ -2535,23 +2536,26 @@ inline int MoeQ::declare(RadBuilder* b, Names& nm, const Geom& geom, int l,
                               (cohorts[0].w_local > 0 || wq[0] == wq[1]);
     if (uniform_w_dn && !w_dn.empty() && w.eoff && routed_pf_on &&
         rad_op_declared(b, "prefetch_routed")) {
-        const RadParam pr_hi[] = { RAD_INT("bytes", 256 * 1024) };
-        const RadParam pr_lo[] = { RAD_INT("bytes", 128 * 1024) };
-        op_pf_routed_hi = rw(b, rad_decl_op(b, "prefetch_routed", pr_hi, 1, w_dn.data(), (int)ne),
+        const RadParam pr_hi[] = { RAD_INT("bytes", 256 * 1024), RAD_INT("ncls", ncls) };
+        const RadParam pr_lo[] = { RAD_INT("bytes", 128 * 1024), RAD_INT("ncls", ncls) };
+        op_pf_routed_hi = rw(b, rad_decl_op(b, "prefetch_routed", pr_hi, 2, w_dn.data(), (int)ne),
                              {w.eoff}, {});
-        op_pf_routed_lo = rw(b, rad_decl_op(b, "prefetch_routed", pr_lo, 1, w_dn.data(), (int)ne),
+        op_pf_routed_lo = rw(b, rad_decl_op(b, "prefetch_routed", pr_lo, 2, w_dn.data(), (int)ne),
                              {w.eoff}, {});
         if (!w_dns.empty() && cohorts[0].s[1].ef.sgk >= 32) {
-            const RadParam pr_sc[] = { RAD_INT("bytes", 64 * 1024) };
-            op_pf_routed_sc = rw(b, rad_decl_op(b, "prefetch_routed", pr_sc, 1, w_dns.data(), (int)ne),
+            const RadParam pr_sc[] = { RAD_INT("bytes", 64 * 1024), RAD_INT("ncls", ncls) };
+            op_pf_routed_sc = rw(b, rad_decl_op(b, "prefetch_routed", pr_sc, 2, w_dns.data(), (int)ne),
                                  {w.eoff}, {});
         }
     } else if (mw_env_on && cohorts.size() > 1 && prot.empty() && !c.cyclic6 && ncls == 2 &&
                !w_dn.empty() && w.eoff && routed_pf_on && rad_op_declared(b, "prefetch_routed")) {
         for (MwGroup& mg : mw_groups[1]) {
             if (mg.len <= 0 || mg.min_w <= 0) continue;
-            const int bits = std::max(1, rad_dtype_bits(cohorts[mg.c0].s[1].enc.plane[0].dtype));
-            const int64_t min_bytes = (g.n_embd * mg.min_w * bits) / 8;
+            const RadEncoding& enc = cohorts[mg.c0].s[1].enc;
+            const int bits = enc.n_planes > 0 ? std::max(1, rad_dtype_bits(enc.plane[0].dtype)) : 1;
+            const int64_t b0 = enc.n_planes > 0 ? std::max<int64_t>(1, enc.plane[0].block[0]) : 1;
+            const int64_t b1 = enc.n_planes > 0 ? std::max<int64_t>(1, enc.plane[0].block[1]) : 1;
+            const int64_t min_bytes = (g.n_embd * mg.min_w * bits) / (8 * b0 * b1);
             if (min_bytes < 16) continue;
             std::vector<rad_weight> pf_tab;
             pf_tab.reserve((size_t)mg.len);
@@ -2559,12 +2563,14 @@ inline int MoeQ::declare(RadBuilder* b, Names& nm, const Geom& geom, int l,
                 for (size_t ci = mg.c0; ci < mg.c1; ++ci)
                     for (int64_t j = q; j < cohorts[ci].len; j += ncls)
                         pf_tab.push_back(w_dn[(size_t)(cohorts[ci].base + j)]);
-            const RadParam pr_hi[] = { RAD_INT("bytes", 256 * 1024), RAD_INT("min_bytes", min_bytes) };
-            const RadParam pr_lo[] = { RAD_INT("bytes", 128 * 1024), RAD_INT("min_bytes", min_bytes) };
-            mg.op_pf_hi = rw(b, rad_decl_op(b, "prefetch_routed", pr_hi, 2, pf_tab.data(),
+            const RadParam pr_hi[] = { RAD_INT("bytes", 256 * 1024), RAD_INT("min_bytes", min_bytes),
+                                       RAD_INT("ncls", ncls) };
+            const RadParam pr_lo[] = { RAD_INT("bytes", 128 * 1024), RAD_INT("min_bytes", min_bytes),
+                                       RAD_INT("ncls", ncls) };
+            mg.op_pf_hi = rw(b, rad_decl_op(b, "prefetch_routed", pr_hi, 3, pf_tab.data(),
                                             (int)pf_tab.size()),
                              {w.eoff}, {});
-            mg.op_pf_lo = rw(b, rad_decl_op(b, "prefetch_routed", pr_lo, 2, pf_tab.data(),
+            mg.op_pf_lo = rw(b, rad_decl_op(b, "prefetch_routed", pr_lo, 3, pf_tab.data(),
                                             (int)pf_tab.size()),
                              {w.eoff}, {});
         }

@@ -10457,8 +10457,21 @@ static void moe_iqr_multiwidth_case(const Plugin& pl) {
     const int64_t E_per = 32, E = 128, max_dim = 1792;
     const char* mw_str = "32:512,64:1024,96:1536,128:1792";
     const int64_t K_w1 = 1536, N_w2 = 512;
+    using PinFn = void (*)(int);
+    const PinFn pin_mt = (PinFn)dlsym_plugin(pl.h, "r4d_moe_iqr_pin_map_tiles");
+    auto bf16_ulp_diff = [](uint16_t a, uint16_t b) -> int {
+        if ((a & 0x7fffu) == 0u && (b & 0x7fffu) == 0u) return 0; /* +0 == -0 */
+        const bool nan_a = (a & 0x7f80u) == 0x7f80u && (a & 0x7fu) != 0u;
+        const bool nan_b = (b & 0x7f80u) == 0x7f80u && (b & 0x7fu) != 0u;
+        if (nan_a || nan_b) return 0x7fff;
+        auto to_ord = [](uint16_t u) -> int {
+            return (u & 0x8000u) ? -(int)(u & 0x7fffu) : (int)(u & 0x7fffu);
+        };
+        return std::abs(to_ord(a) - to_ord(b));
+    };
 
-    auto run_w1 = [&](const char* label, int64_t Mtok, int64_t top_k) {
+    auto run_w1 = [&](const char* label, int64_t Mtok, int64_t top_k, int pin_tiles = 0) {
+        if (pin_mt) pin_mt(pin_tiles);
         StSplitMix64 rnd(0x243F6A8885A308D3ull ^ (uint64_t)(Mtok * 131));
         const int64_t Tr = Mtok * top_k;
         const int64_t nkb = K_w1 / 128;
@@ -10560,6 +10573,7 @@ static void moe_iqr_multiwidth_case(const Plugin& pl) {
         std::vector<uint16_t> yref((size_t)(Tr * max_dim));
         if (ok_ref) dget_into(d_yref, yref);
 
+        std::vector<uint16_t> ymw_ch0;
         for (int ch : { 0, 1 }) {
             if (ch && Mtok > 8) continue;
             dput_into(d_ymw, y_poison);
@@ -10580,17 +10594,28 @@ static void moe_iqr_multiwidth_case(const Plugin& pl) {
             RadArgs am = make_args(ts_m, ps_m, r);
             const int rcm = r->launch(&am, (RadStream)nullptr);
             const bool okm = rcm == RAD_OK && st_stream_sync(nullptr) == hipSuccess;
-            int64_t diff_act = 0, diff_dead = 0, diff_tail = 0;
+            int64_t diff_act = 0, diff_dead = 0, diff_tail = 0, diff_ch = 0;
+            int max_ulp = 0;
             if (ok_ref && okm) {
                 std::vector<uint16_t> ymw((size_t)(Tr * max_dim));
                 dget_into(d_ymw, ymw);
+                if (ch == 0) ymw_ch0 = ymw;
+                else if (ymw_ch0.size() == ymw.size()) {
+                    for (size_t i = 0; i < ymw.size(); ++i)
+                        if (ymw[i] != ymw_ch0[i]) ++diff_ch;
+                }
                 for (int c = 0; c < 4; ++c) {
                     const int64_t r0 = off[(size_t)(c * E_per)];
                     const int64_t r1 = off[(size_t)((c + 1) * E_per)];
                     for (int64_t rr = r0; rr < r1; ++rr) {
-                        for (int64_t cc = 0; cc < dims[c]; ++cc)
-                            if (ymw[(size_t)(rr * max_dim + cc)] != yref[(size_t)(rr * max_dim + cc)])
+                        for (int64_t cc = 0; cc < dims[c]; ++cc) {
+                            const uint16_t a = ymw[(size_t)(rr * max_dim + cc)];
+                            const uint16_t b = yref[(size_t)(rr * max_dim + cc)];
+                            if (a != b) {
                                 ++diff_act;
+                                max_ulp = std::max(max_ulp, bf16_ulp_diff(a, b));
+                            }
+                        }
                         for (int64_t cc = dims[c]; cc < max_dim; ++cc)
                             if (ymw[(size_t)(rr * max_dim + cc)] != kPoison) ++diff_dead;
                     }
@@ -10599,16 +10624,23 @@ static void moe_iqr_multiwidth_case(const Plugin& pl) {
                     for (int64_t cc = 0; cc < max_dim; ++cc)
                         if (ymw[(size_t)(rr * max_dim + cc)] != 0) ++diff_tail;
             }
+            /* At Mtok==4 (T=40), narrow cohort N=512 uses KW=4 while fused N=1792 uses KW=2
+             * (<= 1 BF16 ULP reduction-order diff); Mtok==2 and prefill MAP are strictly 0-ULP. */
+            const bool act_ok = (Mtok == 4) ? (max_ulp <= 1) : (diff_act == 0);
             ok(std::string(label) + (ch ? " (chain=1)" : " (chain=0)"),
-               ok_ref && okm && diff_act == 0 && diff_dead == 0 && diff_tail == 0,
+               ok_ref && okm && act_ok && diff_dead == 0 && diff_tail == 0 && diff_ch == 0,
                "rc=" + std::to_string(rcm) + " diff_act=" + std::to_string(diff_act) +
+               " max_ulp=" + std::to_string(max_ulp) +
                " diff_dead=" + std::to_string(diff_dead) +
-               " diff_tail=" + std::to_string(diff_tail));
+               " diff_tail=" + std::to_string(diff_tail) +
+               " diff_ch=" + std::to_string(diff_ch));
         }
+        if (pin_mt) pin_mt(0);
         dfree_all();
     };
 
-    auto run_w2 = [&](const char* label, int64_t Mtok, int64_t top_k) {
+    auto run_w2 = [&](const char* label, int64_t Mtok, int64_t top_k, int pin_tiles = 0) {
+        if (pin_mt) pin_mt(pin_tiles);
         StSplitMix64 rnd(0xB7E151628AED2A6Aull ^ (uint64_t)(Mtok * 97));
         const int64_t Tr = Mtok * top_k;
         const int64_t nkb_max = max_dim / 128;
@@ -10744,7 +10776,7 @@ static void moe_iqr_multiwidth_case(const Plugin& pl) {
         const bool ok_clean = launch_mw(d_ac, d_asc, d_ymw0, 0);
         const bool ok_pois  = launch_mw(d_ap, d_asp, d_ymw1, Mtok <= 8 ? 1 : 0);
         int64_t diff_pois = 0, diff_ref = 0;
-        float max_rel = 0.0f;
+        int max_ulp = 0;
         if (ok_ref && ok_clean && ok_pois) {
             std::vector<uint16_t> yc((size_t)(Tr * N_w2)), yp((size_t)(Tr * N_w2));
             dget_into(d_ymw0, yc);
@@ -10753,26 +10785,29 @@ static void moe_iqr_multiwidth_case(const Plugin& pl) {
                 if (yc[i] != yp[i]) ++diff_pois;
                 if (yp[i] != yref[i]) {
                     ++diff_ref;
-                    const float a = rad_bf16_to_f32(yp[i]), b = rad_bf16_to_f32(yref[i]);
-                    const float rel = std::fabs(a - b) / std::max(std::fabs(b), 1e-3f);
-                    if (rel > max_rel) max_rel = rel;
+                    max_ulp = std::max(max_ulp, bf16_ulp_diff(yp[i], yref[i]));
                 }
             }
         }
         /* Prefill (MAP=true) runs KW=1 on both ref & fused -> strictly 0-ULP; decode KW=4 vs
          * KW=1 on cohort 0 (nkb=4) is <= 1 BF16 ULP while poison immunity is strictly 0-ULP. */
         const bool pass = ok_ref && ok_clean && ok_pois && diff_pois == 0 &&
-                          (Mtok > 8 ? diff_ref == 0 : max_rel <= 2e-2f);
+                          (Mtok > 8 ? diff_ref == 0 : max_ulp <= 1);
         ok(label, pass,
            "diff_pois=" + std::to_string(diff_pois) + " diff_ref=" + std::to_string(diff_ref) +
-           " max_rel=" + std::to_string(max_rel));
+           " max_ulp=" + std::to_string(max_ulp));
+        if (pin_mt) pin_mt(0);
         dfree_all();
     };
 
-    run_w1("moe_gemm_iqr multi-width w1 decode 0-ULP ({512,1024,1536,1792})", 2, 10);
-    run_w1("moe_gemm_iqr multi-width w1 prefill MAP 0-ULP ({512,1024,1536,1792})", 128, 10);
-    run_w2("moe_gemm_iqr multi-width w2 decode poison-immune & parity", 2, 10);
-    run_w2("moe_gemm_iqr multi-width w2 prefill MAP 0-ULP ({512,1024,1536,1792})", 128, 10);
+    run_w1("moe_gemm_iqr multi-width w1 decode 0-ULP (M=2, T=20)", 2, 10);
+    run_w1("moe_gemm_iqr multi-width w1 MTP-3 verify <=1-ULP (M=4, T=40)", 4, 10);
+    run_w1("moe_gemm_iqr multi-width w1 prefill MAP 0-ULP (M=128)", 128, 10);
+    run_w1("moe_gemm_iqr multi-width w1 prefill packed8 0-ULP (M=128)", 128, 10, 8);
+    run_w2("moe_gemm_iqr multi-width w2 decode poison-immune & <=1-ULP (M=2, T=20)", 2, 10);
+    run_w2("moe_gemm_iqr multi-width w2 MTP-3 verify poison-immune & <=1-ULP (M=4, T=40)", 4, 10);
+    run_w2("moe_gemm_iqr multi-width w2 prefill MAP 0-ULP (M=128)", 128, 10);
+    run_w2("moe_gemm_iqr multi-width w2 prefill packed8 0-ULP (M=128)", 128, 10, 8);
 }
 
 /* --perfmoe's IQR rows: moe_gemm_iqr at Qwen3.8-Flash-Next's per-rank shapes (gate_up 768:512 rows
@@ -44313,6 +44348,36 @@ static void device_phase(const Plugin& pl) {
             }
             ok("prefetch_routed multi-width min_bytes clamp (plain & chained)", mw_ok,
                "bytes changed or launch failed");
+
+            /* Parity-major (`ncls=2`) layout: even experts [0,2,4] occupy wtab[0..2] and odd
+             * experts [1,3,5] occupy wtab[3..5]. Route ONLY experts 1 (idx=3) and 4 (idx=2);
+             * leave unrouted table entries null so wrong linear indexing would read null/skip
+             * the real buffers. */
+            const int64_t p_ne = 6, p_sz = 32 * 1024;
+            std::vector<uint8_t> h1((size_t)p_sz), h4((size_t)p_sz);
+            for (size_t i = 0; i < (size_t)p_sz; ++i) {
+                h1[i] = (uint8_t)((i * 19u + 3u) & 0xffu);
+                h4[i] = (uint8_t)((i * 41u + 7u) & 0xffu);
+            }
+            void* d1 = dput(h1);
+            void* d4 = dput(h4);
+            /* idx(e=1) = 1*3 + 0 = 3; idx(e=4) = 0*3 + 2 = 2. */
+            std::vector<const void*> pptrs = { nullptr, nullptr, d4, d1, nullptr, nullptr };
+            void* dptab = dput(pptrs);
+            std::vector<int32_t> peoff = { 0, 0, 2, 2, 2, 5, 5 };
+            void* dpeoff = dput(peoff);
+            std::vector<RadTensor> pts = { T(dptab, RAD_U8, { p_ne, p_sz }),
+                                           T(dpeoff, RAD_I32, { p_ne + 1 }) };
+            for (int ch : { 0, 1 }) {
+                std::vector<RadParam> pps = { PI("bytes", p_sz), PI("min_bytes", p_sz),
+                                              PI("ncls", 2), PI("chain", ch) };
+                run_case(r, pts, pps);
+            }
+            std::vector<uint8_t> g1((size_t)p_sz), g4((size_t)p_sz);
+            dget_into(d1, g1);
+            dget_into(d4, g4);
+            ok("prefetch_routed parity-major ncls=2 (plain & chained)",
+               g1 == h1 && g4 == h4, "bytes changed or launch failed");
         }
     }
 
