@@ -1668,12 +1668,20 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
         for (rad_buf cb : cbufs)
             if (cb) RAD_ARCH_TRY(rad_buf_concurrent(b, cb));
     }
-    /* Next-layer pinned-expert prefetch chain (v2.12.0): link each MoE block to the next. */
+    /* Router-before-mixer exact prefetch (TRACK 2A, default on unless RADIANCE_ML5_ROUTER_PREFETCH=0):
+     * when active, keep xp_next = nullptr on every shortcut-MoE block so MoeQ::pass_prep never
+     * double-fires a noisy next-layer prediction over the exact same-layer m.route.x prefetch.
+     * Only link the legacy next-layer chain when TRACK 2A is explicitly disabled. */
+    const bool router_pf_on = [] {
+        const char* e = std::getenv("RADIANCE_ML5_ROUTER_PREFETCH");
+        return !e || !*e || std::strcmp(e, "0") != 0;
+    }();
     MoeQ* last_moe = nullptr;
     {
         for (Layer& lay : m.layers) {
             if (lay.bl.ffn != 'E') continue;
-            if (last_moe) last_moe->xp_next = &lay.moe.moe;
+            lay.moe.moe.xp_next = nullptr;
+            if (!router_pf_on && last_moe) last_moe->xp_next = &lay.moe.moe;
             last_moe = &lay.moe.moe;
         }
     }
@@ -1705,7 +1713,7 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
     if (!m.gather || !m.head_op) return RAD_E_INVAL;
     if (m.want_df) RAD_ARCH_TRY(declare_dflash2(b, meta, ctx, m));
     if (m.want_mtp && (!m.want_df || both_drafters())) RAD_ARCH_TRY(declare_mtp(b, m, meta, ctx));
-    if (last_moe && m.have_mtp) last_moe->xp_next = &m.mtp_moe.moe;
+    if (!router_pf_on && last_moe && m.have_mtp) last_moe->xp_next = &m.mtp_moe.moe;
     rad_note(b,
              "NemoChonk-Nano (mistrallarge5): TP%d, %zu blocks over %lld sublayers: %d GDP, %d "
              "sparse attention, %d dense FFN, %d shortcut MoE (%zu pruned override(s), %zu local "
@@ -1918,7 +1926,7 @@ static void step(RadCtx* c, const RadBatch* batch) {
             const char* e = std::getenv("RADIANCE_ML5_ROUTER_PREFETCH");
             return !e || !*e || std::strcmp(e, "0") != 0;
         }();
-        if (router_prefetch_on && batch->phase == RAD_PHASE_DECODE && l.bl.ffn == 'E' &&
+        if (!ov && router_prefetch_on && batch->phase == RAD_PHASE_DECODE && l.bl.ffn == 'E' &&
             T > 0 && T <= 32 && m.route.x && l.moe.moe.xp.n_parts > 0 &&  /* 32: rad::kXpMaxRows */
             l.moe.moe.xp.n_expert > 0 && l.moe.moe.xp.top_k > 0) {
             (void)rad_expert_prefetch(c, &l.moe.moe.xp, m.route.x, 0, T, E);

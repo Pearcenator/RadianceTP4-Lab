@@ -3442,6 +3442,23 @@ TEST(the_prefetch_takes_a_unit_two_tables_read_and_redirects_only_the_entries_in
     CHECK(xp_in_slot(s3 + kSt - 1, s3, kSt));
     CHECK(!xp_in_slot(s3 + kSt, s3, kSt));
     CHECK(!xp_in_slot(s3 - 1, s3, kSt));
+
+    /* T2.1: up to kXpTabs (4) tables per weight (e.g. down GEMM + prefetch_routed hi/lo)
+     * and widened TP4 ring sizing (kXpTp4Slots x kXpTp4Groups). */
+    static_assert(kXpTabs >= 4, "prefetch_routed hi/lo + down GEMM need >= 3 tables per weight");
+    clear();
+    for (int q = 0; q < kXpParts; ++q) set(q, 0, s3 + off[q]);
+    set(2, 1, s3 + off[2]);
+    set(2, 2, s3 + off[2]);
+    set(2, 3, card);
+    base = 0;
+    CHECK_EQ(xp_unit_slot(m, pools, &base), 0);
+    CHECK_EQ(base, s3);
+    CHECK(in_slot(2, 0, base) && in_slot(2, 1, base) && in_slot(2, 2, base));
+    CHECK(!in_slot(2, 3, base));
+    const int64_t b_tp1 = xp_device_bytes(2ll << 20, 92);
+    const int64_t b_tp4 = xp_device_bytes(2ll << 20, 92, kXpTp4Slots, kXpTp4Groups);
+    CHECK(b_tp4 > b_tp1);
 }
 
 /* A block may declare two forms of a layer's routed projection and issue only one of them on a pass

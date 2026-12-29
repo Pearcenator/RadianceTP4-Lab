@@ -18,7 +18,8 @@ extern "C" int rad_xp_logits_launch(const uint16_t*, const uint16_t*, float*, ui
 }
 extern "C" int rad_xp_plan_launch(const float*, uint32_t, uint32_t, uint32_t, void** const*, const int32_t*,
                                   const int32_t*, rad::XpPools, uint64_t, uint64_t, rad::XpRec*, int32_t*,
-                                  rad::XpBox*, uint32_t, rad::XpStats*, int, const float*, void*) {
+                                  rad::XpBox*, uint32_t, rad::XpStats*, int, const float*, uint32_t, uint32_t,
+                                  void*) {
     return -1;
 }
 extern "C" int rad_xp_logits_f32_launch(const uint16_t*, const float*, float*, uint32_t, uint32_t, uint32_t, void*) {
@@ -137,8 +138,11 @@ void Ctx::xp_free(XpState& x) {
 }
 
 /* At bringup, after placement has made its pinned pools: allocates everything, or nothing and logs
- * why the prefetch is off. */
-void Ctx::xp_open(const uint64_t* lo, const uint64_t* hi, const uint64_t* stride, int n) {
+ * why the prefetch is off. When `single_queue` is true, xp_logits and xp_plan dispatch directly on
+ * the compute stream (lane 0) with no auxiliary AQL queue and no rad_ride_wait barrier (avoiding
+ * RDNA4 MES pipe-0 contention on TP4). */
+void Ctx::xp_open(const uint64_t* lo, const uint64_t* hi, const uint64_t* stride, int n,
+                  bool single_queue, int max_slots, int groups) {
     if (xp_ || device_is_host() || route_.empty()) return;
     if (!rad_xp_supported(device_)) {
         RAD_INFO("rank %d: expert prefetch off: the device backend has no DMA engine to spare for it",
@@ -147,6 +151,9 @@ void Ctx::xp_open(const uint64_t* lo, const uint64_t* hi, const uint64_t* stride
     }
     auto x = std::make_unique<XpState>();
     x->device = device_;
+    x->single_queue = single_queue;
+    x->slots = std::clamp(max_slots, 1, kXpMaxSlots);
+    x->groups = std::clamp(groups, 2, kXpMaxGroups);
     for (int i = 0; i < n && x->pools.n < kXpMaxPools; ++i) {
         if (stride[i] == 0 || stride[i] > kXpMaxUnit || hi[i] < lo[i]) continue;
         x->pools.lo[x->pools.n] = lo[i];
@@ -157,24 +164,27 @@ void Ctx::xp_open(const uint64_t* lo, const uint64_t* hi, const uint64_t* stride
     }
     if (x->pools.n == 0) return;
     const int64_t nl = (int64_t)route_.size();
-    const int64_t ring = (int64_t)(kXpGroups * kXpSlots * x->slot);
+    const int64_t ring = (int64_t)x->groups * x->slots * (int64_t)x->slot;
     if (rad_dev_set(device_) < 0) return;
     x->ring   = (char*)rad_dev_alloc_uncached(ring);
-    x->rec    = (XpRec*)rad_dev_alloc((int64_t)sizeof(XpRec) * kXpGroups * kXpSlots, RAD_MEM_DEVICE);
-    x->nrec   = (int32_t*)rad_dev_alloc(4 * kXpGroups, RAD_MEM_DEVICE);
+    x->rec    = (XpRec*)rad_dev_alloc((int64_t)sizeof(XpRec) * x->groups * x->slots, RAD_MEM_DEVICE);
+    x->nrec   = (int32_t*)rad_dev_alloc(4 * (int64_t)x->groups, RAD_MEM_DEVICE);
     x->stats  = (XpStats*)rad_dev_alloc((int64_t)sizeof(XpStats), RAD_MEM_DEVICE);
-    x->logits = (float*)rad_dev_alloc(4 * (int64_t)kXpGroups * kXpMaxRows * kXpMaxNe, RAD_MEM_DEVICE);
+    x->logits = (float*)rad_dev_alloc(4 * (int64_t)x->groups * kXpMaxRows * kXpMaxNe, RAD_MEM_DEVICE);
     x->maps   = (void**)rad_dev_alloc(nl * kXpMaxNe * kXpEnts * (int64_t)sizeof(void*), RAD_MEM_DEVICE);
     x->places = (int32_t*)rad_dev_alloc(nl * kXpMaxNe * 4, RAD_MEM_DEVICE);
-    x->box    = (XpBox*)rad_dev_alloc((int64_t)sizeof(XpBox) * kXpGroups, RAD_MEM_HOST_PINNED);
-    x->done   = (uint32_t*)rad_dev_alloc(4 * kXpGroups, RAD_MEM_HOST_PINNED);
+    x->box    = (XpBox*)rad_dev_alloc((int64_t)sizeof(XpBox) * x->groups, RAD_MEM_HOST_PINNED);
+    x->done   = (uint32_t*)rad_dev_alloc(4 * (int64_t)x->groups, RAD_MEM_HOST_PINNED);
     x->stats_h = (XpStats*)rad_dev_alloc((int64_t)sizeof(XpStats), RAD_MEM_HOST_PINNED);
     bool ok = x->ring && x->rec && x->nrec && x->stats && x->logits && x->maps && x->places && x->box &&
-              x->done && x->stats_h && rad_xp_stream_create(&x->stream) >= 0 &&
-              rad_event_create_local(&x->tail) >= 0 && rad_event_create_local(&x->sync) >= 0;
+              x->done && x->stats_h;
+    if (ok && !x->single_queue) {
+        ok = rad_xp_stream_create(&x->stream) >= 0 && rad_event_create_local(&x->tail) >= 0 &&
+             rad_event_create_local(&x->sync) >= 0;
+    }
     if (ok) {
         bool enqueued = false;
-        if (rad_memset_async(x->nrec, 0, 4 * kXpGroups, stream_) >= 0) {
+        if (rad_memset_async(x->nrec, 0, 4 * (int64_t)x->groups, stream_) >= 0) {
             enqueued = true;
             ok = rad_memset_async(x->stats, 0, sizeof(XpStats), stream_) >= 0;
         } else {
@@ -190,12 +200,13 @@ void Ctx::xp_open(const uint64_t* lo, const uint64_t* hi, const uint64_t* stride
         xp_free(*x);
         return;
     }
-    std::memset((void*)x->box, 0, sizeof(XpBox) * kXpGroups);
-    std::memset(x->done, 0, 4 * kXpGroups);
+    std::memset((void*)x->box, 0, sizeof(XpBox) * (size_t)x->groups);
+    std::memset(x->done, 0, 4 * (size_t)x->groups);
     x->layers.resize((size_t)nl);
     XpState* xs = x.get();
     x->thr = std::thread([this, xs] { xp_serve(*xs); });
-    RAD_INFO("rank %d: expert prefetch on: %d copies a routed layer by DMA, ring %s", rank_, kXpSlots,
+    RAD_INFO("rank %d: expert prefetch on%s: %d copies/layer x %d groups by DMA, ring %s", rank_,
+             x->single_queue ? " (single-queue lane 0)" : "", x->slots, x->groups,
              humanb(ring).c_str());
     xp_ = std::move(x);
 }
@@ -252,8 +263,9 @@ void Ctx::xp_close() {
         x.pend.valid = false;
     }
     /* Summary: copies planned, and how many restored copies the step routed. */
-    if (x.stream && rad_memcpy_async(x.stats_h, x.stats, sizeof(XpStats), x.stream) >= 0 &&
-        rad_stream_sync(x.stream) >= 0 && x.stats_h->planned)
+    const RadStream stat_s = x.single_queue ? stream_ : x.stream;
+    if (stat_s && rad_memcpy_async(x.stats_h, x.stats, sizeof(XpStats), stat_s) >= 0 &&
+        rad_stream_sync(stat_s) >= 0 && x.stats_h->planned)
         RAD_INFO("rank %d: expert prefetch: %u copies planned, %u of %u looked back on routed (%.1f%%), %lld "
                  "requests dropped behind a slow queue, %lld rests", rank_, x.stats_h->planned, x.stats_h->routed,
                  x.stats_h->copied, x.stats_h->copied ? 100.0 * x.stats_h->routed / x.stats_h->copied : 0.0,
@@ -287,10 +299,10 @@ void Ctx::xp_serve(XpState& x) {
                            &x.stop);
         if (got && b->seq != r.seq) got = false;
         std::atomic_thread_fence(std::memory_order_acquire);
-        uint64_t src[kXpSlots], dst[kXpSlots], bytes[kXpSlots];
+        uint64_t src[kXpMaxSlots], dst[kXpMaxSlots], bytes[kXpMaxSlots];
         int n = 0;
         if (got) {
-            n = std::min<int>((int)b->n, kXpSlots);
+            n = std::min<int>((int)b->n, x.slots);
             for (int i = 0; i < n && got; ++i) {
                 /* A job seen before its own stores landed carries an older tag. */
                 if (!xp_wait(&b->jobs[i].tag, [&] { return b->jobs[i].tag == r.seq; },
@@ -364,7 +376,7 @@ bool Ctx::xp_bind(XpLayer& L, int layer) {
 /* Judges the share of copies used from the counters sent to the host one window ago, then sends the
  * next window's. The first window after a rest is not judged (its counters predate the rest), so
  * each rest is followed by one full fresh window. */
-void Ctx::xp_judge(XpState& x) {
+void Ctx::xp_judge(XpState& x, RadStream stat_s) {
     if (x.have_snap) {
         const volatile XpStats* h = x.stats_h;
         const uint32_t copied = h->copied, routed = h->routed;
@@ -390,7 +402,7 @@ void Ctx::xp_judge(XpState& x) {
             x.judge = true;
         }
     }
-    if (rad_memcpy_async(x.stats_h, x.stats, sizeof(XpStats), x.stream) >= 0) x.have_snap = true;
+    if (stat_s && rad_memcpy_async(x.stats_h, x.stats, sizeof(XpStats), stat_s) >= 0) x.have_snap = true;
 }
 
 /* When recording, each of the three calls becomes its own tape step and is re-run at every play:
@@ -460,10 +472,12 @@ int Ctx::xp_predict_run(const RadPrefetchNext& nx, rad_buf h, int64_t r0, int64_
     const char* hb = (const char*)buf_ptr(h);
     if (!w || !hb) return RAD_OK;
     const RadStream cs = cur_stream();
+    const RadStream ds = x.single_queue ? cs : x.stream;
     /* A new pass waits for the prefetch stream's work from the last pass, so that stream is never a
-     * pass behind: the records and mailboxes a request reuses are three layers old. */
+     * pass behind: the records and mailboxes a request reuses are `groups` layers old. In
+     * single_queue mode ds == cs, so stream order already enforces this with zero events. */
     if (layer <= x.last_layer) {
-        if (x.tail_live) {
+        if (!x.single_queue && x.tail_live) {
             RAD_TRY(rad_event_record(x.tail, x.stream));
             RAD_TRY(rad_event_wait(cs, x.tail));
             x.tail_live = false;
@@ -472,14 +486,17 @@ int Ctx::xp_predict_run(const RadPrefetchNext& nx, rad_buf h, int64_t r0, int64_
     }
     x.last_layer = layer;
     if (x.passes < x.rest_until) return RAD_OK;
-    /* The router input is read in place, riding behind the next compute dispatch (the router, which
-     * reads it) rather than via a barrier packet between two kernels. */
-    void* rt = nullptr;
-    if (rad_ride(cs, &rt) == RAD_OK) {
-        RAD_TRY(rad_ride_wait(x.stream, rt));
-    } else {
-        RAD_TRY(rad_event_record(x.sync, cs));
-        RAD_TRY(rad_event_wait(x.stream, x.sync));
+    /* Two-queue mode rides behind the compute dispatch reading the router input. Single-queue mode
+     * dispatches directly on lane 0 (cs) right behind the producer with zero extra AQL queue and
+     * zero rad_ride_wait barrier (eliminating RDNA4 MES pipe-0 contention). */
+    if (!x.single_queue) {
+        void* rt = nullptr;
+        if (rad_ride(cs, &rt) == RAD_OK) {
+            RAD_TRY(rad_ride_wait(x.stream, rt));
+        } else {
+            RAD_TRY(rad_event_record(x.sync, cs));
+            RAD_TRY(rad_event_wait(x.stream, x.sync));
+        }
     }
     /* An earlier request still waiting for its mark is sent now, unmarked. */
     if (x.pend.valid) {
@@ -492,10 +509,10 @@ int Ctx::xp_predict_run(const RadPrefetchNext& nx, rad_buf h, int64_t r0, int64_
     }
     /* Choose the next group monotonically, never colliding with `restore_g` (which still holds the
      * previous layer's patched weight-table records until the next xp_step restores them, including
-     * across pass wraparound when L_last % kXpGroups == 1). */
-    int g = x.next_g;
-    if (g == x.restore_g) g = (g + 1) % kXpGroups;
-    x.next_g = (g + 1) % kXpGroups;
+     * across pass wraparound when L_last % groups == 1). */
+    int g = x.next_g % x.groups;
+    if (g == x.restore_g) g = (g + 1) % x.groups;
+    x.next_g = (g + 1) % x.groups;
     for (XpLayer& other : x.layers)
         if (other.want && other.g == g) other.want = false;
     const uint32_t seq = ++x.seq[g];
@@ -503,23 +520,26 @@ int Ctx::xp_predict_run(const RadPrefetchNext& nx, rad_buf h, int64_t r0, int64_
     float* lg = x.logits + (size_t)g * kXpMaxRows * kXpMaxNe;
     const int32_t* cnt = route_n_expert_ > 0 && nx.n_expert <= route_n_expert_
                              ? route_dev_ + (int64_t)layer * route_n_expert_ : nullptr;
-    const uint64_t ring = (uint64_t)(uintptr_t)(x.ring + (size_t)g * kXpSlots * x.slot);
+    const uint64_t ring = (uint64_t)(uintptr_t)(x.ring + (size_t)g * (size_t)x.slots * x.slot);
     const float* bias = nx.score_bias ? (const float*)weight_ptr(nx.score_bias) : nullptr;
+    const uint32_t plan_flags = x.single_queue ? kXpPlanSortMult : 0u;
     if ((nx.router_f32 ? rad_xp_logits_f32_launch(hg, (const float*)w, lg, (uint32_t)rows, (uint32_t)n_embd,
-                                                  (uint32_t)nx.n_expert, (void*)x.stream)
+                                                  (uint32_t)nx.n_expert, (void*)ds)
                        : rad_xp_logits_launch(hg, (const uint16_t*)w, lg, (uint32_t)rows, (uint32_t)n_embd,
-                                              (uint32_t)nx.n_expert, (void*)x.stream)) ||
+                                              (uint32_t)nx.n_expert, (void*)ds)) ||
         rad_xp_plan_launch(lg, (uint32_t)rows, (uint32_t)nx.n_expert, (uint32_t)nx.top_k, (void** const*)L.map,
-                           L.place, cnt, x.pools, ring, x.slot, x.rec + (size_t)g * kXpSlots, x.nrec + g,
-                           (XpBox*)rad_dev_device_ptr(x.box + g), seq, x.stats, nx.sigmoid, bias, (void*)x.stream))
+                           L.place, cnt, x.pools, ring, x.slot, x.rec + (size_t)g * (size_t)x.slots,
+                           x.nrec + g, (XpBox*)rad_dev_device_ptr(x.box + g), seq, x.stats, nx.sigmoid,
+                           bias, (uint32_t)x.slots, plan_flags, (void*)ds))
         return RAD_E_DEVICE;
-    x.tail_live = true;
-    if (++x.calls % kXpWindow == 0) xp_judge(x);
+    x.tail_live = !x.single_queue;
+    if (++x.calls % kXpWindow == 0) xp_judge(x, ds);
     x.pend.g = g;
     x.pend.seq = seq;
     x.pend.mark = nullptr;
     x.pend.ms = nullptr;
     x.pend.valid = true;
+    x.pend.step_seen = false;
     L.want = true;
     L.g = g;
     L.seq = seq;
@@ -529,11 +549,17 @@ int Ctx::xp_predict_run(const RadPrefetchNext& nx, rad_buf h, int64_t r0, int64_
 int Ctx::xp_mark_run() {
     XpState& x = *xp_;
     if (!x.pend.valid) return RAD_OK;
-    /* Refused only while another ride waits on the stream; the list then starts unmarked. */
-    void* mark = nullptr;
-    if (rad_ride(cur_stream(), &mark) == RAD_OK) {
-        x.pend.mark = mark;
-        x.pend.ms = cur_stream();
+    /* In single-queue same-layer mode (TRACK 2A: xp_mark immediately after xp_predict before the
+     * mixer, with no intervening xp_step), xp_plan runs on lane 0 and its box->seq write wakes
+     * rad-xp via MONITORX/MWAITX right as the mixer begins, so no rad_ride mark is needed. In
+     * two-queue or next-layer mode (xp_step ran between predict and mark), attach a ride mark so
+     * SDMA waits until the current layer's MoE GEMMs finish. */
+    if (!(x.single_queue && !x.pend.step_seen)) {
+        void* mark = nullptr;
+        if (rad_ride(cur_stream(), &mark) == RAD_OK) {
+            x.pend.mark = mark;
+            x.pend.ms = cur_stream();
+        }
     }
     {
         std::lock_guard<std::mutex> lk(x.mu);
@@ -546,12 +572,13 @@ int Ctx::xp_mark_run() {
 
 int Ctx::xp_step_run(int layer) {
     XpState& x = *xp_;
+    if (x.pend.valid) x.pend.step_seen = true;
     XpLayer* L = layer >= 0 && (size_t)layer < x.layers.size() ? &x.layers[(size_t)layer] : nullptr;
     const bool patch = L && L->want;
     if (!patch && x.restore_g < 0) return RAD_OK;
-    const XpRec* rrec = x.restore_g >= 0 ? x.rec + (size_t)x.restore_g * kXpSlots : nullptr;
+    const XpRec* rrec = x.restore_g >= 0 ? x.rec + (size_t)x.restore_g * (size_t)x.slots : nullptr;
     const int32_t* rn = x.restore_g >= 0 ? x.nrec + x.restore_g : nullptr;
-    const XpRec* prec = patch ? x.rec + (size_t)L->g * kXpSlots : nullptr;
+    const XpRec* prec = patch ? x.rec + (size_t)L->g * (size_t)x.slots : nullptr;
     const int32_t* pn = patch ? x.nrec + L->g : nullptr;
     const uint32_t* done = patch ? (const uint32_t*)rad_dev_device_ptr(x.done + L->g) : nullptr;
     if (rad_xp_step_launch(rrec, rn, prec, pn, done, patch ? L->seq : 0, (void*)cur_stream())) return RAD_E_DEVICE;

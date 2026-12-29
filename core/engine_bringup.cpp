@@ -2766,16 +2766,35 @@ int Engine::plan() {
                              device_is_host(), file_ != nullptr, /*file_relayout=*/true,
                              cfg_.place_shadow_slots);
             /* The expert prefetch's stream, ring and buffers, when it can run: experts in a pinned
-             * pool, one rank, not --deterministic, and a spare DMA engine (asked before the free
-             * reading below, so its queue is already counted there). */
-            if (wf.routed && wf.expert_unit_max > 0 && !cfg_.deterministic && cfg_.tp == 1 &&
+             * pool, one rank (or TP>1 with opt-in RADIANCE_XP_TP4=1 using single-queue lane 0),
+             * not --deterministic, and a spare DMA engine (asked before the free reading below,
+             * so its queue is already counted there). */
+            const bool xp_tp4 = [] {
+                const char* e = getenv("RADIANCE_XP_TP4");
+                return e && e[0] && atoi(e) > 0;
+            }();
+            const bool xp_sq = cfg_.tp > 1 || [] {
+                const char* e = getenv("RADIANCE_XP_SINGLE_QUEUE");
+                return e && e[0] && atoi(e) > 0;
+            }();
+            const int xp_slots = [&] {
+                const char* e = getenv("RADIANCE_XP_SLOTS");
+                if (e && e[0]) {
+                    const int v = atoi(e);
+                    if (v >= 1 && v <= kXpMaxSlots) return v;
+                }
+                return cfg_.tp > 1 ? kXpTp4Slots : kXpSlots;
+            }();
+            const int xp_groups = cfg_.tp > 1 ? kXpTp4Groups : kXpGroups;
+            if (wf.routed && wf.expert_unit_max > 0 && !cfg_.deterministic &&
+                (cfg_.tp == 1 || (cfg_.tp > 1 && xp_tp4)) &&
                 (cfg_.placement == "auto" || cfg_.placement == "expert_tiered") && rad_xp_supported(r->device)) {
                 /* Routed layers counted as Ctx::bind_routing does, including a head past the trunk. */
                 int64_t nl = r->program.meta.n_layers;
                 for (const WeightInfo& w : r->program.weights)
                     if (w.decl.group.expert >= 0) nl = std::max(nl, (int64_t)w.decl.group.layer + 1);
-                f.n_queues += 1;
-                f.prefetch = xp_device_bytes(wf.expert_unit_max, nl);
+                if (!xp_sq) f.n_queues += 1;
+                f.prefetch = xp_device_bytes(wf.expert_unit_max, nl, xp_slots, xp_groups);
             }
             RadDeviceProps props{};
             rad_dev_props(r->device, &props);
@@ -4074,23 +4093,41 @@ int Engine::start() {
         RAD_TRY(r->mover.lend_from(Mover::kLendKV, strips));
         if (r->mover.flex_capacity() > 0) lending_ = true;
     }
-    /* The next-layer expert prefetch, where one rank's experts sit in a pinned pool for routed GEMMs
-     * to read over the link (core/runtime/xprefetch.h). Its stream and ring are in the VRAM budget
-     * (xp_device_bytes, Engine::plan). Off under --deterministic, and off over several ranks: there
-     * each card keeps most of its experts, a copy saves little, and a pass with the prefetch's
-     * stream beside it starts every ordered dispatch about 11 us later (Qwen3.8-Flash-Next at
-     * --tp 2, one sequence: 724 ordered starts a pass, 20.5 ms a step against 10.1 without it; four
-     * and eight sequences 5 % and 1 % slower with it). */
-    if (!cfg_.deterministic && cfg_.tp == 1)
-        for (auto& r : ranks_) {
-            RAD_TRY(rad_dev_set(r->device));
-            uint64_t lo[kXpMaxPools], hi[kXpMaxPools], st[kXpMaxPools];
-            const int n = r->mover.pool_ranges(lo, hi, st, kXpMaxPools);
-            if (n > 0) {
-                r->ctx.xp_open(lo, hi, st, n);
-                r->xp_pool_epoch = r->mover.pool_ranges_epoch();
+    /* The next-layer / router-before-mixer expert prefetch, where a rank's experts sit in a pinned
+     * pool for routed GEMMs to read over the link (core/runtime/xprefetch.h). Its ring and buffers
+     * are in the VRAM budget (xp_device_bytes, Engine::plan). Off under --deterministic. Over
+     * several ranks, kept opt-in behind RADIANCE_XP_TP4=1 (default off until silicon-verified),
+     * running single-queue on lane 0 (no second AQL compute queue, zero MES pipe-0 contention)
+     * with widened ring slots (kXpTp4Slots x kXpTp4Groups) and multiplicity-descending miss sort. */
+    {
+        const bool xp_tp4 = [] {
+            const char* e = getenv("RADIANCE_XP_TP4");
+            return e && e[0] && atoi(e) > 0;
+        }();
+        const bool xp_sq = cfg_.tp > 1 || [] {
+            const char* e = getenv("RADIANCE_XP_SINGLE_QUEUE");
+            return e && e[0] && atoi(e) > 0;
+        }();
+        const int xp_slots = [&] {
+            const char* e = getenv("RADIANCE_XP_SLOTS");
+            if (e && e[0]) {
+                const int v = atoi(e);
+                if (v >= 1 && v <= kXpMaxSlots) return v;
             }
-        }
+            return cfg_.tp > 1 ? kXpTp4Slots : kXpSlots;
+        }();
+        const int xp_groups = cfg_.tp > 1 ? kXpTp4Groups : kXpGroups;
+        if (!cfg_.deterministic && (cfg_.tp == 1 || (cfg_.tp > 1 && xp_tp4)))
+            for (auto& r : ranks_) {
+                RAD_TRY(rad_dev_set(r->device));
+                uint64_t lo[kXpMaxPools], hi[kXpMaxPools], st[kXpMaxPools];
+                const int n = r->mover.pool_ranges(lo, hi, st, kXpMaxPools);
+                if (n > 0) {
+                    r->ctx.xp_open(lo, hi, st, n, xp_sq, xp_slots, xp_groups);
+                    r->xp_pool_epoch = r->mover.pool_ranges_epoch();
+                }
+            }
+    }
     /* The CPU tail (core/runtime/cputail.h): off unless RADIANCE_CPU_TAIL=1, and under
      * --deterministic, since its sums run in another order than the card's and which experts it
      * takes follows the residency. */

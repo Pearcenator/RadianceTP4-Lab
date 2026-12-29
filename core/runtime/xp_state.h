@@ -31,33 +31,37 @@ struct XpLayer {
 
 /* A request: the group's mailbox the plan writes, and the mark the DMA list waits for. */
 struct XpReq {
-    int       g    = 0;
-    uint32_t  seq  = 0;
-    void*     mark = nullptr;
-    RadStream ms   = nullptr;     /* the stream the mark rides */
-    bool      valid = false;
+    int       g         = 0;
+    uint32_t  seq       = 0;
+    void*     mark      = nullptr;
+    RadStream ms        = nullptr;     /* the stream the mark rides */
+    bool      valid     = false;
+    bool      step_seen = false;       /* true if xp_step ran between xp_predict and xp_mark */
 };
 
 struct XpState {
     int          device = 0;
-    RadStream    stream = nullptr;     /* logits and plan, behind rides on the compute stream */
+    bool         single_queue = false; /* dispatch xp_logits/xp_plan on compute stream_ (lane 0), no x.stream */
+    int          slots  = kXpSlots;    /* copies per layer (<= kXpMaxSlots) */
+    int          groups = kXpGroups;   /* ring groups (<= kXpMaxGroups) */
+    RadStream    stream = nullptr;     /* logits and plan, behind rides on the compute stream (null when single_queue) */
     RadEvent     tail   = nullptr;     /* the pass start waits for the stream's work of the last */
     RadEvent     sync   = nullptr;     /* the router input's readiness, where a ride is refused */
     bool         tail_live = false;
-    char*        ring   = nullptr;     /* uncached: kXpGroups x kXpSlots slots of `slot` bytes */
+    char*        ring   = nullptr;     /* uncached: groups x slots slots of `slot` bytes */
     uint64_t     slot   = 0;
     XpPools      pools{};
-    XpRec*       rec    = nullptr;     /* [kXpGroups][kXpSlots] */
-    int32_t*     nrec   = nullptr;     /* [kXpGroups] */
-    XpBox*       box    = nullptr;     /* [kXpGroups], pinned host */
-    uint32_t*    done   = nullptr;     /* [kXpGroups], pinned host: the last request whose copies landed */
+    XpRec*       rec    = nullptr;     /* [groups][slots] */
+    int32_t*     nrec   = nullptr;     /* [groups] */
+    XpBox*       box    = nullptr;     /* [groups], pinned host */
+    uint32_t*    done   = nullptr;     /* [groups], pinned host: the last request whose copies landed */
     XpStats*     stats  = nullptr;     /* device */
     XpStats*     stats_h = nullptr;    /* pinned host, read at the end */
-    float*       logits = nullptr;     /* [kXpGroups][kXpMaxRows][kXpMaxNe] */
+    float*       logits = nullptr;     /* [groups][kXpMaxRows][kXpMaxNe] */
     void**       maps   = nullptr;     /* [layers][kXpMaxNe][kXpEnts] */
     int32_t*     places = nullptr;     /* [layers][kXpMaxNe] */
     std::vector<XpLayer> layers;
-    uint32_t     seq[kXpGroups] = {};
+    uint32_t     seq[kXpMaxGroups] = {};
     int          last_layer = -1;      /* the last layer predicted for: a lower one starts a pass */
     /* Payoff: the share of copies the steps use, judged every kXpWindow predictions from the
      * counters (stats_h lags one window); below kXpMinUse the prefetch rests. */

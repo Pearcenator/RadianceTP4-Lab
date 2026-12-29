@@ -420,7 +420,8 @@ public:
      * (xprefetch.h). xp_open at bringup, after placement has made its pinned pools, with their
      * device ranges and unit strides. Where there is nothing to do it stays off and the three
      * calls are no-ops. */
-    void xp_open(const uint64_t* lo, const uint64_t* hi, const uint64_t* stride, int n);
+    void xp_open(const uint64_t* lo, const uint64_t* hi, const uint64_t* stride, int n,
+                 bool single_queue = false, int max_slots = 2, int groups = 3);
     void xp_update_pools(const uint64_t* lo, const uint64_t* hi, const uint64_t* stride, int n);
     void xp_close();
     bool xp_on() const { return xp_ != nullptr; }
@@ -925,7 +926,7 @@ private:
     int  ct_refresh_slot(int32_t slot);
     int  ct_refresh_live(WeightTable& t);
     void xp_serve(XpState& x);
-    void xp_judge(XpState& x);
+    void xp_judge(XpState& x, RadStream stat_s);
     bool xp_bind(XpLayer& L, int layer);
     int  xp_predict_run(const RadPrefetchNext& next, rad_buf h, int64_t r0, int64_t rows, int64_t n_embd);
     int  xp_mark_run();

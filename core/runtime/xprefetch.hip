@@ -134,14 +134,16 @@ __global__ __launch_bounds__(256) void xp_plan(const float* __restrict__ lg, uin
                                                const int32_t* __restrict__ cnt, rad::XpPools pools,
                                                uint64_t ring, uint64_t rs, rad::XpRec* rec, int32_t* nrec,
                                                rad::XpBox* box, uint32_t seq, rad::XpStats* stats,
-                                               int sig, const float* __restrict__ bias) {
+                                               int sig, const float* __restrict__ bias,
+                                               uint32_t max_slots, uint32_t flags) {
     constexpr int NC = rad::kXpMaxRows * rad::kXpMaxK;
     __shared__ int      s_e[NC];
     __shared__ float    s_pr[NC];
     __shared__ int      s_pool[NC];
     __shared__ uint64_t s_p[NC];       /* the start of the candidate's pool slot */
     __shared__ float    s_sc[NC];      /* the candidate's score, or -1 */
-    __shared__ int      s_sel[rad::kXpSlots];
+    __shared__ uint32_t s_mult[NC];    /* multiplicity of the expert across the batch rows */
+    __shared__ int      s_sel[rad::kXpMaxSlots];
     __shared__ int      s_n;
     const uint32_t tid = threadIdx.x, lane = tid % warpSize, wave = tid / warpSize;
     const uint32_t nw = blockDim.x / warpSize;
@@ -224,34 +226,52 @@ __global__ __launch_bounds__(256) void xp_plan(const float* __restrict__ lg, uin
         }
     }
     __syncthreads();
-    /* The first occurrence of an expert carries its highest probability; the rest drop out. */
+    /* The first occurrence of an expert carries its highest probability and row multiplicity; the rest drop out. */
     for (uint32_t o = tid; o < nc; o += blockDim.x) {
         const int e = s_e[o];
         float best = s_pr[o];
+        uint32_t mult = 0u;
         bool first = true;
         for (uint32_t u = 0; u < nc; ++u)
             if (s_e[u] == e) {
                 if (u < o) first = false;
                 best = fmaxf(best, s_pr[u]);
+                ++mult;
             }
         /* The counts row holds the previous pass until this layer's router runs. */
         if (first && cnt && place && e >= 0 && (uint32_t)e < ne) {
             const int pl = place[e];
             if (pl >= 0 && cnt[pl] > 0) best *= 1.f + kXpPrevBoost;
         }
+        s_mult[o] = mult;
         s_sc[o] = (first && s_pool[o] >= 0) ? best : -1.f;
     }
     if (tid == 0) s_n = 0;
     __syncthreads();
+    const uint32_t lim = max_slots > (uint32_t)rad::kXpMaxSlots ? (uint32_t)rad::kXpMaxSlots : max_slots;
+    const bool sort_mult = (flags & rad::kXpPlanSortMult) != 0u;
     for (uint32_t o = tid; o < nc; o += blockDim.x) {
         const float sc = s_sc[o];
         if (sc < 0.f) continue;
+        const uint32_t mo = s_mult[o];
+        const uint64_t sto = pools.stride[s_pool[o]];
         uint32_t rank = 0;
         for (uint32_t u = 0; u < nc; ++u) {
             const float su = s_sc[u];
-            if (su > sc || (su == sc && u < o)) ++rank;
+            if (su < 0.f) continue;
+            bool better;
+            if (sort_mult) {
+                const uint32_t mu = s_mult[u];
+                const uint64_t stu = pools.stride[s_pool[u]];
+                better = (mu > mo) ||
+                         (mu == mo && (stu > sto ||
+                          (stu == sto && (su > sc || (su == sc && u < o)))));
+            } else {
+                better = (su > sc || (su == sc && u < o));
+            }
+            if (better) ++rank;
         }
-        if (rank < (uint32_t)rad::kXpSlots) { s_sel[rank] = (int)o; atomicAdd(&s_n, 1); }
+        if (rank < lim) { s_sel[rank] = (int)o; atomicAdd(&s_n, 1); }
     }
     __syncthreads();
     const int n = s_n;
@@ -302,7 +322,7 @@ __global__ __launch_bounds__(256) void xp_plan(const float* __restrict__ lg, uin
 __global__ __launch_bounds__(128) void xp_step(const rad::XpRec* __restrict__ rrec, const int32_t* __restrict__ rn,
                                                const rad::XpRec* __restrict__ prec, const int32_t* __restrict__ pn,
                                                const uint32_t* done, uint32_t seq) {
-    static_assert(rad::kXpSlots * rad::kXpEnts <= 128, "one thread an entry of a group's records");
+    static_assert(rad::kXpMaxSlots * rad::kXpEnts <= 128, "one thread an entry of a group's records");
     const int t = (int)threadIdx.x;
     if (rrec && t < *rn * rad::kXpEnts) {
         const rad::XpRec& r = rrec[t / rad::kXpEnts];
@@ -343,11 +363,13 @@ extern "C" int rad_xp_plan_launch(const float* logits, uint32_t rows, uint32_t n
                                   void** const* map, const int32_t* place, const int32_t* cnt,
                                   rad::XpPools pools, uint64_t ring, uint64_t ring_stride, rad::XpRec* rec,
                                   int32_t* nrec, rad::XpBox* box, uint32_t seq, rad::XpStats* stats,
-                                  int sig, const float* bias, void* stream) {
+                                  int sig, const float* bias, uint32_t max_slots, uint32_t flags,
+                                  void* stream) {
     if (k == 0 || k > (uint32_t)rad::kXpMaxK || ne > (uint32_t)rad::kXpMaxNe || sig < rad::kXpSigSoftmax ||
-        sig > rad::kXpSigLogit) return -1;
+        sig > rad::kXpSigLogit || max_slots == 0 || max_slots > (uint32_t)rad::kXpMaxSlots) return -1;
     hipLaunchKernelGGL(xp_plan, dim3(1), dim3(256), 0, (hipStream_t)stream, logits, rows, ne, k, map, place,
-                       cnt, pools, ring, ring_stride, rec, nrec, box, seq, stats, sig, bias);
+                       cnt, pools, ring, ring_stride, rec, nrec, box, seq, stats, sig, bias, max_slots,
+                       flags);
     return hipGetLastError() == hipSuccess ? 0 : -1;
 }
 

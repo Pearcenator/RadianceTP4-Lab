@@ -33,12 +33,16 @@
 
 namespace rad {
 
-constexpr int kXpSlots    = 2;    /* copies a layer: the link fits about two units between the marks */
-constexpr int kXpGroups   = 3;
-constexpr int kXpMaxRows  = 32;   /* decode passes; a wider pass makes no prediction */
-constexpr int kXpMaxK     = 16;
-constexpr int kXpMaxNe    = 512;
-constexpr int kXpMaxEmbd  = 8192;  /* widest router input xp_logits serves (5632 Flash, 6656, 8192) */
+constexpr int kXpSlots      = 2;    /* default TP1 copies a layer: the link fits about two units */
+constexpr int kXpGroups     = 3;    /* default TP1 ring groups */
+constexpr int kXpTp4Slots   = 4;    /* TP4 copies a layer (~2 MiB/rank experts) */
+constexpr int kXpTp4Groups  = 4;    /* TP4 ring groups */
+constexpr int kXpMaxSlots   = 4;    /* compile-time upper bound for structs/kernels */
+constexpr int kXpMaxGroups  = 4;    /* compile-time upper bound for structs/kernels */
+constexpr int kXpMaxRows    = 32;   /* decode passes; a wider pass makes no prediction */
+constexpr int kXpMaxK       = 16;
+constexpr int kXpMaxNe      = 512;
+constexpr int kXpMaxEmbd    = 8192;  /* widest router input xp_logits serves (5632 Flash, 6656, 8192) */
 /* RadPrefetchNext.sigmoid / xp_plan `sig` encoding: 0 softmax, 1 sigmoid with the correction
  * bias added to the sigmoid score (router_bias_space "score"), 2 sigmoid_logit with the bias
  * added to the raw logit for ranking and the unbiased sigmoid(logit) as the score
@@ -46,10 +50,11 @@ constexpr int kXpMaxEmbd  = 8192;  /* widest router input xp_logits serves (5632
 constexpr int kXpSigSoftmax = 0;
 constexpr int kXpSigScore   = 1;
 constexpr int kXpSigLogit   = 2;
-constexpr int kXpMaxPools = 16;
-constexpr int kXpParts    = 4;    /* the weights one expert's unit is made of */
-constexpr int kXpTabs     = 2;    /* the weight tables one weight may be read through */
-constexpr int kXpEnts     = kXpParts * kXpTabs;   /* an expert's map entries, [part][table] */
+constexpr int kXpMaxPools   = 16;
+constexpr int kXpParts      = 4;    /* the weights one expert's unit is made of */
+constexpr int kXpTabs       = 4;    /* up to 4 weight tables a weight may be read through (op + fused + prefetch_routed hi/lo) */
+constexpr int kXpEnts       = kXpParts * kXpTabs;   /* an expert's map entries, [part][table] */
+constexpr uint32_t kXpPlanSortMult = 1u;  /* rank host misses by (multiplicity, stride, score) descending */
 
 /* One copied unit: its table entries, what they held and what they hold while patched, and where the
  * layer's routing counts say whether the step used it. */
@@ -66,7 +71,7 @@ struct XpJob {
 };
 /* A group's mailbox, in pinned host memory: xp_plan writes the jobs, then `seq`. */
 struct XpBox {
-    XpJob             jobs[kXpSlots];
+    XpJob             jobs[kXpMaxSlots];
     int32_t           n;
     volatile uint32_t seq;
 };
@@ -82,12 +87,15 @@ struct XpStats {
 /* Device bytes the prefetch takes for `layers` routed layers with largest expert unit `unit` bytes:
  * the ring and its side buffers (exactly what Ctx::xp_open allocates), each rounded to the card's
  * 2 MiB allocation grain. */
-inline int64_t xp_device_bytes(int64_t unit, int64_t layers) {
+inline int64_t xp_device_bytes(int64_t unit, int64_t layers, int slots = kXpSlots,
+                               int groups = kXpGroups) {
     constexpr int64_t kGrain = (int64_t)2 << 20;
     auto grains = [](int64_t b) { return (b + kGrain - 1) / kGrain * kGrain; };
-    const int64_t ring  = (int64_t)kXpGroups * kXpSlots * unit;
-    const int64_t small = (int64_t)sizeof(XpRec) * kXpGroups * kXpSlots + 4 * kXpGroups + (int64_t)sizeof(XpStats) +
-                          4 * (int64_t)kXpGroups * kXpMaxRows * kXpMaxNe + layers * kXpMaxNe * kXpEnts * 8 +
+    const int64_t s = slots > 0 && slots <= kXpMaxSlots ? slots : kXpSlots;
+    const int64_t g = groups > 0 && groups <= kXpMaxGroups ? groups : kXpGroups;
+    const int64_t ring  = g * s * unit;
+    const int64_t small = (int64_t)sizeof(XpRec) * g * s + 4 * g + (int64_t)sizeof(XpStats) +
+                          4 * g * kXpMaxRows * kXpMaxNe + layers * kXpMaxNe * kXpEnts * 8 +
                           layers * kXpMaxNe * 4;
     return grains(ring) + grains(small);
 }
@@ -151,7 +159,8 @@ extern "C" int rad_xp_plan_launch(const float* logits, uint32_t rows, uint32_t n
                                   void** const* map, const int32_t* place, const int32_t* cnt,
                                   rad::XpPools pools, uint64_t ring, uint64_t ring_stride, rad::XpRec* rec,
                                   int32_t* nrec, rad::XpBox* box, uint32_t seq, rad::XpStats* stats,
-                                  int sig, const float* bias, void* stream); /* sig: kXpSig* above */
+                                  int sig, const float* bias, uint32_t max_slots, uint32_t flags,
+                                  void* stream); /* sig: kXpSig* above */
 extern "C" int rad_xp_logits_f32_launch(const uint16_t* h, const float* w, float* logits, uint32_t rows,
                                         uint32_t n_embd, uint32_t ne, void* stream);
 extern "C" int rad_xp_step_launch(const rad::XpRec* rrec, const int32_t* rn, const rad::XpRec* prec,
