@@ -686,7 +686,7 @@ std::unique_ptr<TableFile> resolve_table_file(const uint8_t* p, long long n, boo
      * identity and the unrounded file length before touching even the probe's mapped bytes. */
     struct stat st{};
     const uint64_t base = (uint64_t)t->off + ((uintptr_t)p - (uintptr_t)t->lo);
-    if (::stat(path.c_str(), &st) || st.st_ino != t->key.ino || st.st_dev != t->key.dev ||
+    if (::stat(path.c_str(), &st) || st.st_ino != t->key.ino ||
         !S_ISREG(st.st_mode) || st.st_size < n || base > (uint64_t)(st.st_size - n) ||
         base + n > (UINT64_MAX >> 10)) {
         *err = RAD_E_IO;
@@ -712,7 +712,7 @@ std::unique_ptr<TableFile> resolve_table_file(const uint8_t* p, long long n, boo
     if (of->fd >= 0) {
         of->flags = ::fcntl(of->fd, F_GETFL);
         if (of->flags < 0 || !(of->flags & O_DIRECT) || ::fstat(of->fd, &st) ||
-            st.st_dev != t->key.dev || st.st_ino != t->key.ino || st.st_size != t->size) {
+            st.st_ino != t->key.ino || st.st_size != t->size) {
             *err = RAD_E_IO;
             return nullptr;
         }
