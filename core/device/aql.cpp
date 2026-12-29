@@ -6425,14 +6425,54 @@ hsa_amd_memory_pool_t host_fine_near(int node) {
     return G().host_fine;
 }
 
+/* Opt-in coarse-grained host pool for large RAD_MEM_HOST_MAPPED weight/mirror ranges
+ * (RADIANCE_HOST_COARSE_MAPPED=1: >= 64 MiB RAD_MEM_HOST_MAPPED only; =2: all RAD_MEM_HOST_MAPPED
+ * sizes; default 0 = off for clean A/B). RAD_MEM_HOST_PINNED (CPU-polled mailboxes, spin-flags,
+ * draft slots, sampler/staging buffers) and small host activation arenas (< 64 MiB under =1)
+ * NEVER use host_coarse_pool() so CPU-GPU coherence is 100% preserved. */
+static int host_coarse_mapped_mode() {
+    static const int mode = []() -> int {
+        const char* v = std::getenv("RADIANCE_HOST_COARSE_MAPPED");
+        if (!v || !*v) return 0;
+        if (!std::strcmp(v, "2")) return 2;
+        if (!std::strcmp(v, "1")) return 1;
+        return 0;
+    }();
+    return mode;
+}
+
+static bool want_host_coarse_mapped(int kind, int64_t bytes) {
+    if (kind != RAD_MEM_HOST_MAPPED) return false;
+    const int mode = host_coarse_mapped_mode();
+    if (mode <= 0) return false;
+    if (mode == 1 && bytes < (64LL << 20)) return false;
+    return host_coarse_pool() != nullptr;
+}
+
 /* The range as one host-pool allocation, for a driver without the SVM API. The pool aligns only
  * a buffer's end to 2 MiB, so one extra alignment is requested and the base rounded up within it. */
-void* pin_whole(int64_t bytes, const std::vector<hsa_agent_t>& cards) {
+void* pin_whole(int64_t bytes, const std::vector<hsa_agent_t>& cards, bool want_coarse = false) {
     const int64_t align = RAD_ALIGN_POOL;
     const int64_t len = align_up(bytes, 4096);
     const int64_t ask = align_up(len, align) + align;
     void* q = nullptr;
-    hsa_status_t st = hsa_amd_memory_pool_allocate(host_fine_near(pinned_host_numa_node()), (size_t)ask, 0, &q);
+    hsa_amd_memory_pool_t* coarse = want_coarse ? host_coarse_pool() : nullptr;
+    hsa_status_t st = HSA_STATUS_ERROR;
+    if (coarse) {
+        st = hsa_amd_memory_pool_allocate(*coarse, (size_t)ask, 0, &q);
+        if (st == HSA_STATUS_SUCCESS) {
+            RAD_INFO("device: RAD_MEM_HOST_MAPPED (%s) allocated from coarse-grained host pool "
+                     "(RADIANCE_HOST_COARSE_MAPPED=%d)", humanb(bytes).c_str(),
+                     host_coarse_mapped_mode());
+        } else {
+            RAD_WARN("device: coarse-grained host pool allocate(%s) failed (%s); falling back to "
+                     "fine-grained host pool", humanb(ask).c_str(), hsa_why(st));
+            q = nullptr;
+        }
+    }
+    if (!q) {
+        st = hsa_amd_memory_pool_allocate(host_fine_near(pinned_host_numa_node()), (size_t)ask, 0, &q);
+    }
     if (st != HSA_STATUS_SUCCESS) {
         device_set_error("rad_dev_alloc(%s): the kernel driver offers no SVM API, so a pinned "
                          "range has to be one allocation of the host pool (locked pieces would "
@@ -6457,8 +6497,8 @@ void* pin_whole(int64_t bytes, const std::vector<hsa_agent_t>& cards) {
 /* Locks [p, p + len) in pieces of at most kPinPiece for every card, each mapped on the cards at
  * its host address. On failure sets the device error for `who` (asked for `bytes`), unlocks what
  * was locked and returns false; the mapping stays the caller's to unmap. */
-bool lock_pieces(char* p, int64_t len, int64_t bytes, std::vector<hsa_agent_t>& cards,
-                 const char* who) {
+bool lock_pieces_pool(char* p, int64_t len, int64_t bytes, std::vector<hsa_agent_t>& cards,
+                      hsa_amd_memory_pool_t pool, const char* who) {
     const int pieces = (int)((len + kPinPiece - 1) / kPinPiece);
     int done = 0;
     bool failed = false;
@@ -6467,7 +6507,7 @@ bool lock_pieces(char* p, int64_t len, int64_t bytes, std::vector<hsa_agent_t>& 
         const int64_t n = std::min(kPinPiece, len - off);
         void* on_card = nullptr;
         const hsa_status_t st = hsa_amd_memory_lock_to_pool(p + off, (size_t)n, cards.data(),
-                                                            (int)cards.size(), G().host_fine, 0,
+                                                            (int)cards.size(), pool, 0,
                                                             &on_card);
         if (st != HSA_STATUS_SUCCESS) {
             device_set_error("%s(%s): locking piece %d of %d (%s at +%s): %s", who,
@@ -6492,6 +6532,23 @@ bool lock_pieces(char* p, int64_t len, int64_t bytes, std::vector<hsa_agent_t>& 
         return false;
     }
     return true;
+}
+
+bool lock_pieces(char* p, int64_t len, int64_t bytes, std::vector<hsa_agent_t>& cards,
+                 const char* who, bool want_coarse = false) {
+    if (want_coarse) {
+        if (hsa_amd_memory_pool_t* coarse = host_coarse_pool()) {
+            if (lock_pieces_pool(p, len, bytes, cards, *coarse, who)) {
+                RAD_INFO("device: %s(%s) locked to coarse-grained host pool "
+                         "(RADIANCE_HOST_COARSE_MAPPED=%d)", who, humanb(bytes).c_str(),
+                         host_coarse_mapped_mode());
+                return true;
+            }
+            RAD_WARN("device: coarse-grained lock_pieces failed for %s(%s) (%s); falling back to "
+                     "fine-grained host pool", who, humanb(bytes).c_str(), rad_dev_last_error());
+        }
+    }
+    return lock_pieces_pool(p, len, bytes, cards, G().host_fine, who);
 }
 
 /* The range pin_pieces locks, before anything is faulted in or locked: private anonymous memory
@@ -6595,11 +6652,11 @@ static void warn_if_locked_pages_move(int64_t len) {
                  humanb(len).c_str());
 }
 
-void* pin_pieces(int64_t bytes) {
+void* pin_pieces(int64_t bytes, bool want_coarse = false) {
     keep_runtime_locked();
     std::vector<hsa_agent_t> cards;
     for (const Dev& d : G().dev) cards.push_back(d.agent);
-    if (!svm_in_place()) return pin_whole(bytes, cards);
+    if (!svm_in_place()) return pin_whole(bytes, cards, want_coarse);
 
     int64_t len = 0;
     int target_node = -1;
@@ -6607,7 +6664,7 @@ void* pin_pieces(int64_t bytes) {
     if (!p) return nullptr;
     prefault(p, len);
 
-    if (!lock_pieces(p, len, bytes, cards, "rad_dev_alloc")) {
+    if (!lock_pieces(p, len, bytes, cards, "rad_dev_alloc", want_coarse)) {
         ::munmap(p, (size_t)len);
         return nullptr;
     }
@@ -6663,7 +6720,8 @@ void* pin_pieces_file(int64_t bytes, int fd, int64_t foff) {
     const int target_node = pinned_host_numa_node();
     prefer_numa_node(p, len, target_node);
 
-    if (!lock_pieces(p, len, bytes, cards, "rad_dev_map_file")) {
+    if (!lock_pieces(p, len, bytes, cards, "rad_dev_map_file",
+                     want_host_coarse_mapped(RAD_MEM_HOST_MAPPED, bytes))) {
         ::munmap(p, (size_t)len);
         return nullptr;
     }
@@ -6725,7 +6783,7 @@ void* a_alloc(int64_t bytes, int kind) {
         device_set_error("rad_dev_alloc(%lld): size must be positive", (long long)bytes);
         return nullptr;
     }
-    void* p = pin_pieces(bytes);
+    void* p = pin_pieces(bytes, want_host_coarse_mapped(kind, bytes));
     note_alloc(p, bytes, kind);
     return p;
 }
@@ -6778,10 +6836,11 @@ void* a_alloc_begin(int64_t bytes, int kind) {
     PinRange* const job = new PinRange;
     job->p = p; job->len = len; job->target_node = target_node;
     std::string why;
-    if (!job->job.start([p, len, bytes](std::string* w) {
+    const bool want_coarse = want_host_coarse_mapped(kind, bytes);
+    if (!job->job.start([p, len, bytes, want_coarse](std::string* w) {
             std::vector<hsa_agent_t> cards;
             for (const Dev& d : G().dev) cards.push_back(d.agent);
-            if (lock_pieces(p, len, bytes, cards, "rad_dev_alloc")) return true;
+            if (lock_pieces(p, len, bytes, cards, "rad_dev_alloc", want_coarse)) return true;
             *w = rad_dev_last_error();   /* the error is this thread's */
             return false;
         }, &why)) {

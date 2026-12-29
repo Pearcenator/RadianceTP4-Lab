@@ -10160,6 +10160,7 @@ static void moe_iqr_zskip_case(const Plugin& pl) {
     using SetModeFn = void (*)(int);
     const SetModeFn set_zskip = (SetModeFn)dlsym_plugin(pl.h, "r4d_moe_iqr_set_zskip_mode");
     const SetModeFn set_htf   = (SetModeFn)dlsym_plugin(pl.h, "r4d_moe_iqr_set_htf_mode");
+    const SetModeFn set_mixed = (SetModeFn)dlsym_plugin(pl.h, "r4d_moe_iqr_set_mixed_k_mode");
     if (!r || !r->layout || !r->relayout || !set_zskip) {
         ok("moe_gemm_iqr zskip symbols", false, "missing moe_gemm_iqr or r4d_moe_iqr_set_zskip_mode");
         return;
@@ -10169,12 +10170,15 @@ static void moe_iqr_zskip_case(const Plugin& pl) {
         int64_t E, top_k, Mtok, N, K;
         bool sorted;
         int bits, L;
+        bool trailing_zero_pad; /* Route 1 bucket-padding: trailing K-blocks all-zero across all rows */
     };
     const ZCfg cfgs[] = {
-        { "zskip Flash down K=1792 c=1 (NR=1..2, KW=4)", 512, 10, 1, 1536, 1792, true,  4, 16 },
-        { "zskip Flash down K=1792 c=8 (NR=1..12, NT=1)", 512, 10, 8, 1536, 1792, true,  4, 16 },
-        { "zskip nkb=1 fast path (KW=1, NR=1..6)",        64,  4, 4,  512,  128, true,  3, 16 },
-        { "zskip token-order forced=2 (NR=1..4)",         64,  4, 4,  512, 1024, false, 4, 16 },
+        { "zskip Flash down K=1792 c=1 (NR=1..2, KW=4)",             512, 10,   1, 1536, 1792, true,  4, 16, false },
+        { "zskip Flash down K=1792 c=8 (NR=1..12, NT=1)",            512, 10,   8, 1536, 1792, true,  4, 16, false },
+        { "zskip Route1 u3 WMMA decode (NR=3..16, trailing zeros)",  512, 10,  16, 1536, 1792, true,  3, 16, true  },
+        { "zskip Route1 u3 WMMA prefill MAP (NT=8, trailing zeros)",  64,  4, 256,  512, 1792, true,  3, 16, true  },
+        { "zskip nkb=1 fast path (KW=1, NR=1..6)",                    64,  4,   4,  512,  128, true,  3, 16, false },
+        { "zskip token-order forced=2 (NR=1..4)",                     64,  4,   4,  512, 1024, false, 4, 16, false },
     };
     for (const ZCfg& cfg : cfgs) {
         StSplitMix64 rnd(0x9E3779B97F4A7C15ull ^ (uint64_t)cfg.K ^ ((uint64_t)cfg.Mtok << 16));
@@ -10200,33 +10204,52 @@ static void moe_iqr_zskip_case(const Plugin& pl) {
             wt[q] = dput(wp);
             stb[q] = dput(sp);
         }
-        /* Build deterministic runs spanning NR=1, NR=2 (dot_run), and NR=4..12 (WMMA NT=1). */
+        /* Build deterministic runs spanning NR=1, NR=2 (dot_run), NR=3..16 (WMMA NT=1), and
+         * multi-tile prefill runs (NR=20..128, WMMA NT=8) when Tr is large. */
         std::vector<int32_t> off((size_t)cfg.E + 1, 0), sorted((size_t)Tr, -1);
         int64_t o = 0;
-        const int64_t run_lens[] = { 1, 2, 1, 5, 1, 2, 9, 3, 2, 1 };
+        const int64_t run_lens[] = { 1, 2, 3, 5, 1, 2, 9, 14, 16, 4 };
+        const int64_t pf_lens[]  = { 19, 32, 64, 97, 128, 48, 5, 16 };
         int ri = 0;
         for (int64_t e = 0; e < cfg.E; ++e) {
             off[(size_t)e] = (int32_t)o;
-            if (o < Tr && (e == 0 || e == 1 || e == 7 || e == 18 || e == 31 || e == 45 ||
-                           e == cfg.E - 1 || (e % 17 == 5))) {
-                const int64_t want = run_lens[ri++ % (int)(sizeof(run_lens) / sizeof(run_lens[0]))];
+            const bool pick = Tr >= 512
+                ? (o < Tr && (e % 3 == 0 || e == cfg.E - 1))
+                : (o < Tr && (e == 0 || e == 1 || e == 7 || e == 18 || e == 31 || e == 45 ||
+                              e == cfg.E - 1 || (e % 17 == 5)));
+            if (pick) {
+                const int64_t want = Tr >= 512
+                    ? pf_lens[ri++ % (int)(sizeof(pf_lens) / sizeof(pf_lens[0]))]
+                    : run_lens[ri++ % (int)(sizeof(run_lens) / sizeof(run_lens[0]))];
                 const int64_t take = std::min<int64_t>(want, Tr - o);
                 for (int64_t j = 0; j < take; ++j) { sorted[(size_t)o] = (int32_t)o; ++o; }
             }
         }
         off[(size_t)cfg.E] = (int32_t)o;
 
-        /* Populate sparse activations covering all 4 zero-skipping regimes:
+        /* Populate sparse activations covering all zero-skipping regimes:
          *   1. Whole-row all zero (xs=1.0f, q=0)
-         *   2. ~77% of 128-K blocks all zero (half with xs=1.0f & q=0, half with xs=0.0f & q!=0)
-         *   3. Partial-lane zero blocks (half of lanes 0, half non-zero)
-         *   4. Fully dense non-zero blocks */
+         *   2. Trailing bucket-padded K-blocks (all rows zero: alternating xs=0.0f and xs=1.0f/q=0)
+         *   3. ~77% of 128-K blocks all zero (half with xs=1.0f & q=0, half with xs=0.0f & q!=0)
+         *   4. Partial-ks (half of 16-col WMMA sub-blocks zero) & partial-lane zero blocks
+         *   5. Fully dense non-zero blocks */
         const int64_t Ma = cfg.sorted ? Tr : cfg.Mtok;
         std::vector<int8_t> ha((size_t)(Ma * cfg.K), 0);
         std::vector<float> has((size_t)(Ma * nkb), 1.0f);
         for (int64_t row = 0; row < Ma; ++row) {
-            if (row == 0) continue; /* whole-row all zero (xs=1.0f, q=0) */
+            if (row == 0) {
+                if (cfg.trailing_zero_pad)
+                    for (int64_t kb = nkb - 4; kb < nkb; ++kb)
+                        has[(size_t)(kb)] = (kb & 1) ? 1.0f : 0.0f;
+                continue; /* whole-row all zero */
+            }
             for (int64_t kb = 0; kb < nkb; ++kb) {
+                if (cfg.trailing_zero_pad && kb >= nkb - 4) {
+                    /* Trailing bucket-padded K-blocks: even kb uses xs=0.0f, odd kb uses
+                     * relu2's xs=1.0f & q=0 contract across EVERY row. */
+                    has[(size_t)(row * nkb + kb)] = (kb & 1) ? 1.0f : 0.0f;
+                    continue;
+                }
                 const uint64_t roll = rnd() % 100;
                 if (roll < 40) {
                     /* relu2_clamped_had_quant_i8g all-zero contract: xs=1.0f, q=0 */
@@ -10236,7 +10259,15 @@ static void moe_iqr_zskip_case(const Plugin& pl) {
                     has[(size_t)(row * nkb + kb)] = 0.0f;
                     for (int64_t c = 0; c < 128; ++c)
                         ha[(size_t)(row * cfg.K + kb * 128 + c)] = (int8_t)((int)(rnd() % 255) - 127);
-                } else if (roll < 88) {
+                } else if (roll < 84) {
+                    /* partial-ks zero block (only ks=2,5 populated; exercises WMMA per-ks skip) */
+                    has[(size_t)(row * nkb + kb)] =
+                        (float)(1 + (int)(rnd() % 10000)) / 127.0f * 1e-2f;
+                    for (int64_t ks : { 2, 5 })
+                        for (int64_t c = 0; c < 16; ++c)
+                            ha[(size_t)(row * cfg.K + kb * 128 + ks * 16 + c)] =
+                                (int8_t)((int)(rnd() % 127) - 63);
+                } else if (roll < 90) {
                     /* partial-lane zero block with full-mantissa non-dyadic scale */
                     has[(size_t)(row * nkb + kb)] =
                         (float)(1 + (int)(rnd() % 10000)) / 127.0f * 1e-2f;
@@ -10269,9 +10300,10 @@ static void moe_iqr_zskip_case(const Plugin& pl) {
             T(d_y, RAD_BF16, { Tr, cfg.N }) };
         for (int i : { 2, 3, 6, 7 }) ts[(size_t)i].stride[0] = 0;
 
-        auto run_z = [&](int zmode, int chain_v, std::vector<uint16_t>& out) -> bool {
+        const bool is_prefill = Tr >= 512;
+        auto run_z = [&](int zmode, int chain_v, std::vector<uint16_t>& out, int htf_v = -1) -> bool {
             set_zskip(zmode);
-            if (set_htf) set_htf(1);
+            if (set_htf) set_htf(htf_v >= 0 ? htf_v : (is_prefill ? 0 : 1));
             std::vector<RadParam> ps = { PI("M", cfg.Mtok), PI("N", cfg.N), PI("K", cfg.K),
                 PI("n_expert", cfg.E), PI("top_k", cfg.top_k), PI("group", 128),
                 PS("a_order", cfg.sorted ? "sorted" : "token"), PS("dtype", "i8a8h"),
@@ -10290,7 +10322,7 @@ static void moe_iqr_zskip_case(const Plugin& pl) {
         const bool f0 = run_z(0, 0, y0);
         const bool f1 = run_z(1, 0, y1);
         const bool f2 = run_z(2, 0, y2);
-        const bool f2c = run_z(2, 1, y2_ch);
+        const bool f2c = is_prefill ? true : run_z(2, 1, y2_ch);
         set_zskip(-1);
         if (set_htf) set_htf(-1);
 
@@ -10299,12 +10331,40 @@ static void moe_iqr_zskip_case(const Plugin& pl) {
             for (size_t i = 0; i < y0.size(); ++i) {
                 if (y0[i] != y1[i]) ++diff1;
                 if (y0[i] != y2[i]) ++diff2;
-                if (y0[i] != y2_ch[i]) ++diff2c;
+                if (!is_prefill && y0[i] != y2_ch[i]) ++diff2c;
             }
         }
         ok(cfg.name, f0 && f1 && f2 && f2c && diff1 == 0 && diff2 == 0 && diff2c == 0,
            "diff1=" + std::to_string(diff1) + " diff2=" + std::to_string(diff2) +
            " diff2_chain=" + std::to_string(diff2c));
+
+        /* Opt-in RADIANCE_IQR_MIXED_K=1 parity check on wide-K decode (T < 20, N % 128 == 0,
+         * htf=0 so !g.map enters R4D_MOEIQR_MIXED(4, 2)), checking both zskip=0 and zskip=1. */
+        if (set_mixed && !is_prefill && cfg.Mtok == 1 && cfg.K >= 1024 && (cfg.N % 128) == 0) {
+            std::vector<uint16_t> y_ref((size_t)(Tr * cfg.N)), y_mix0((size_t)(Tr * cfg.N)),
+                                  y_mix1((size_t)(Tr * cfg.N));
+            set_mixed(0);
+            const bool fr = run_z(0, 0, y_ref, 0);
+            set_mixed(1);
+            const bool fm0 = run_z(0, 0, y_mix0, 0);
+            const bool fm1 = run_z(1, 0, y_mix1, 0);
+            set_mixed(-1);
+            set_zskip(-1);
+            if (set_htf) set_htf(-1);
+            float max_abs = 0.0f;
+            int64_t zdiff = 0;
+            if (fr && fm0 && fm1) {
+                for (size_t i = 0; i < y_ref.size(); ++i) {
+                    const float a = h_bf16(y_ref[i]), b = h_bf16(y_mix0[i]);
+                    const float d = std::fabs(a - b);
+                    if (d > max_abs) max_abs = d;
+                    if (y_mix0[i] != y_mix1[i]) ++zdiff;
+                }
+            }
+            ok("moe_gemm_iqr RADIANCE_IQR_MIXED_K=1 parity & zskip=0-ULP",
+               fr && fm0 && fm1 && max_abs <= 1e-2f && zdiff == 0,
+               "max_abs=" + std::to_string(max_abs) + " zdiff=" + std::to_string(zdiff));
+        }
         dfree_all();
     }
 }

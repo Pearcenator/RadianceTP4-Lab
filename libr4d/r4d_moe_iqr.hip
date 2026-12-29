@@ -529,7 +529,7 @@ __device__ __forceinline__ float moe_iqr_wave_max(float v) {
  * dot_run's, a pair at a time, at this KW — the one-token step's accumulation, not the WMMA
  * tile's. A run of one or two rows already is; a longer one is the same function repeated. */
 template <class F, uint32_t KW, uint32_t RTB, bool MAP, uint32_t NT, uint32_t TPW, bool PK = false,
-          bool PAIRS = false, bool FUSED = false>
+          bool PAIRS = false, bool FUSED = false, bool MIXED = false>
 __device__ __forceinline__ void moe_iqr_body(R4D_MOEIQR_PARAMS, uint32_t bx, uint32_t by) {
     (void)grid_fast;
     using D = Dec<F>;
@@ -642,8 +642,12 @@ __device__ __forceinline__ void moe_iqr_body(R4D_MOEIQR_PARAMS, uint32_t bx, uin
     c.nkb = C.k / kBlock;
     c.run_tiles = run_tiles;
     /* A part of the output is as wide as the widest class's; a narrower class fills each part's
-     * leading columns and the rest are zero (r4d_moe.hip's `parts`). */
-    const uint32_t rtb = wave / KW, kph = wave % KW;
+     * leading columns and the rest are zero (r4d_moe.hip's `parts`).
+     * MIXED (opt-in RADIANCE_IQR_MIXED_K=1, KW=4/RTB=2 only): short runs (<= 2 rows) take the
+     * whole-K tile path — one wave a 16-column tile over all K — while longer runs keep KW=4
+     * split-K. Eight waves cover a 128-column group, so only by % 4 == 0 blocks work for them. */
+    const bool whole_k = MIXED && nrows <= kDotRows;
+    const uint32_t rtb = whole_k ? wave : wave / KW, kph = whole_k ? 0u : wave % KW;
     /* `fy` is a part's rows at the widest class and `inv_ft` the reciprocal of its tiles (0: one
      * part), the launch's, so the wave's part and tile cost a multiply, not two divisions. */
     const uint32_t fc = C.fc, ft = fy / 16u;
@@ -656,7 +660,7 @@ __device__ __forceinline__ void moe_iqr_body(R4D_MOEIQR_PARAMS, uint32_t bx, uin
      * column's sorted row, the run's last row past the run (those columns are not stored).
      * gate_up gathers the token's row, down reads the sorted row. */
     const bool allow_dot = (mode & 64u) != 0u;
-    const bool dot = (!MAP || allow_dot) && nrows <= kDotRows;
+    const bool dot = !whole_k && (!MAP || allow_dot) && nrows <= kDotRows;
     const uint32_t col = frag_c(lane);
     const int8_t* drow[kDotRows];
     const float* dsr[kDotRows];
@@ -705,7 +709,7 @@ __device__ __forceinline__ void moe_iqr_body(R4D_MOEIQR_PARAMS, uint32_t bx, uin
     /* Block-local column of this tile in s_fus: the block owns kCols = RTB*TPW*16 columns
      * starting at ycol0 = by*kCols, and the tile's 16 columns are block-local here. The fused
      * epilogue reads s_fus[mr][lane*4+j] over 0..127 (FUSED: RTB==1, TPW==8 => lcol == tw*16). */
-    const uint32_t lcol = ty * 16u - ycol0;
+    const uint32_t lcol = ty * 16u - (whole_k ? (by / 4u) * 128u : ycol0);
 
     /* The one-token accumulation, for every row of the run. A pair is dot_run's own two rows (their
      * partials do not meet); a leftover row is its one-row form. The cross-wave sum is the dot
@@ -855,6 +859,26 @@ __device__ __forceinline__ void moe_iqr_body(R4D_MOEIQR_PARAMS, uint32_t bx, uin
                 b[ks][1] = (int)v.y;
             }
         };
+        auto b_has_nz = [](const i2v (&b)[8], float sv) -> bool {
+            if (sv == 0.0f) return false;
+            uint32_t acc = 0u;
+#pragma unroll
+            for (uint32_t ks = 0; ks < 8; ++ks)
+                acc |= (uint32_t)b[ks][0] | (uint32_t)b[ks][1];
+            return acc != 0u;
+        };
+        auto sv_of = [&](uint32_t j, uint32_t kb) -> float {
+            if constexpr (XO) return XS[(size_t)(tok_v[j] * xs_ld + (kb >> ash))];
+            else              return xsr[j][kb >> ash];
+        };
+        auto all_tiles_sv_zero = [&](uint32_t kb) -> bool {
+            bool nz = false;
+#pragma unroll
+            for (uint32_t j = 0; j < NT; ++j)
+                if (j * kRows < nrows) nz = nz || (sv_of(j, kb) != 0.0f);
+            return __builtin_amdgcn_ballot_w32(nz) == 0u;
+        };
+        const uint32_t kstride = whole_k ? 1u : KW;
         /* For packed prefill (XO: NT > 4), omit the 16-VGPR bn[8] prefetch buffer and issue
          * bq[0] just before rows_mad + frag (~250 cycles of pure VALU/LDS hide L2 latency),
          * freeing 16 VGPRs so 3..6-bit NT=8/12 run spill-free.
@@ -862,58 +886,187 @@ __device__ __forceinline__ void moe_iqr_body(R4D_MOEIQR_PARAMS, uint32_t bx, uin
          * way: its next activation tile is needed only after the current WMMA accumulations retire,
          * so it is issued at the end of the iteration (LateActivation). */
         constexpr bool LateActivation = !XO && MAP && NT == 4u && F::L == 16u && F::B >= 4u;
-        typename D::Raw cur = D::fetch(c, rt, kph, lane, kph < c.nkb), nxt;
         i2v bq[2][8];
         [[maybe_unused]] i2v bn[(XO || LateActivation) ? 1 : 8];
         float xsv_q[2];
         [[maybe_unused]] float xsv_n = 0.0f;
-        if constexpr (!XO) {
+        typename D::Raw cur{}, nxt{};
+        if constexpr (NT == 1u) {
+            /* Bit-exact (0-ULP) WMMA ZSKIP for NT == 1 (decode-band NR >= 3, c=1 verify, c=4/c=8):
+             * load activations before D::fetch so all-zero 128-K blocks (both xsv_q == 0.0f and
+             * relu2's xs == 1.0f, q == 0 contract) skip PCIe/GDDR6 weight reads, ~300-VALU trellis
+             * decode, LDS transpose, and 8x WMMA while preserving exact kRbBiasF fold & flush order. */
             if (kph < c.nkb) bload(0u, kph, bq[0], xsv_q[0]);
-        }
-        for (uint32_t kb = kph; kb < c.nkb; kb += KW) {
-            if (kb + KW < c.nkb) {
-                nxt = D::fetch(c, rt, kb + KW, lane, true);
-                if constexpr (!XO && !LateActivation) bload(0u, kb + KW, bn, xsv_n);
-            }
-            if constexpr (XO) bload(0u, kb, bq[0], xsv_q[0]);
-            uint32_t w[16];
-            D::rows_mad(cur, mad_A, mad_Bc, w);
-            Stage8 a8[2];
-            frag(w, s_tr + wave * kTrBytes, lane, a8);
-            const float fb = cf_ptr[kb];
-#pragma unroll
-            for (uint32_t j = 0; j < NT; ++j) {
-                if (j * kRows < nrows) {
-                    if (j + 1u < NT && (j + 1u) * kRows < nrows)
-                        bload(j + 1u, kb, bq[(j + 1u) & 1u], xsv_q[(j + 1u) & 1u]);
+            bool cur_nz = !zskip || (kph < c.nkb &&
+                                     __builtin_amdgcn_ballot_w32(b_has_nz(bq[0], xsv_q[0])) != 0u);
+            if (kph < c.nkb && cur_nz) cur = D::fetch(c, rt, kph, lane, true);
+            for (uint32_t kb = kph; kb < c.nkb; kb += kstride) {
+                bool nxt_nz = false;
+                if (kb + kstride < c.nkb) {
+                    bload(0u, kb + kstride, bn, xsv_n);
+                    nxt_nz = !zskip || (__builtin_amdgcn_ballot_w32(b_has_nz(bn, xsv_n)) != 0u);
+                    if (nxt_nz) nxt = D::fetch(c, rt, kb + kstride, lane, true);
+                }
+                if (cur_nz) {
+                    uint32_t w[16];
+                    D::rows_mad(cur, mad_A, mad_Bc, w);
+                    Stage8 a8[2];
+                    frag(w, s_tr + wave * kTrBytes, lane, a8);
+                    const float fb = cf_ptr[kb];
                     f8v raw = __builtin_bit_cast(f8v, (i8v)(kRbBias));
 #pragma unroll
-                    for (uint32_t ks = 0; ks < kBlock / kK; ++ks)
-                        raw = mma_i8(frag_of(a8[ks / 4u], ks % 4u), bq[j & 1u][ks], raw);
-                    const float sb = fb * xsv_q[j & 1u];
-                    corr[j] += sb;
+                    for (uint32_t ks = 0; ks < kBlock / kK; ++ks) {
+                        if (!zskip ||
+                            __builtin_amdgcn_ballot_w32((uint32_t)bq[0][ks][0] |
+                                                        (uint32_t)bq[0][ks][1]) != 0u)
+                            raw = mma_i8(frag_of(a8[ks / 4u], ks % 4u), bq[0][ks], raw);
+                    }
+                    const float sb = fb * xsv_q[0];
+                    corr[0] += sb;
 #pragma unroll
                     for (uint32_t t = 0; t < 8; ++t)
-                        out[j][t] = __builtin_fmaf(raw[t], sb, out[j][t]);
-                }
-            }
-            if (++nflush == kRbFlush) {
-#pragma unroll
-                for (uint32_t j = 0; j < NT; ++j) {
+                        out[0][t] = __builtin_fmaf(raw[t], sb, out[0][t]);
+                } else if (__builtin_amdgcn_ballot_w32(xsv_q[0] != 0.0f) != 0u) {
+                    const float sb = cf_ptr[kb] * xsv_q[0];
+                    corr[0] += sb;
 #pragma unroll
                     for (uint32_t t = 0; t < 8; ++t)
-                        out[j][t] = __builtin_fmaf(-kRbBiasF, corr[j], out[j][t]);
-                    corr[j] = 0.0f;
+                        out[0][t] = __builtin_fmaf(kRbBiasF, sb, out[0][t]);
                 }
-                nflush = 0;
-            }
-            cur = nxt;
-            if constexpr (LateActivation) {
-                if (kb + KW < c.nkb) bload(0u, kb + KW, bq[0], xsv_q[0]);
-            } else if constexpr (!XO) {
+                if (++nflush == kRbFlush) {
+#pragma unroll
+                    for (uint32_t t = 0; t < 8; ++t)
+                        out[0][t] = __builtin_fmaf(-kRbBiasF, corr[0], out[0][t]);
+                    corr[0] = 0.0f;
+                    nflush = 0;
+                }
+                cur = nxt;
+                cur_nz = nxt_nz;
 #pragma unroll
                 for (uint32_t ks = 0; ks < 8; ++ks) bq[0][ks] = bn[ks];
                 xsv_q[0] = xsv_n;
+            }
+        } else {
+            /* Bit-exact (0-ULP) WMMA ZSKIP for NT > 1 (prefill MAP=true, NT=4/8/10):
+             * - skips D::fetch + decode + WMMA whenever all active tiles have sv == 0.0f;
+             * - skips rows_mad + frag + WMMA when all active tiles have q == 0 (relu2 xs=1.0f);
+             * - skips individual zero tiles and zero 16-col ks sub-blocks inside active tiles. */
+            bool cur_sv_nz = !zskip || (kph < c.nkb && !all_tiles_sv_zero(kph));
+            if (kph < c.nkb && cur_sv_nz) cur = D::fetch(c, rt, kph, lane, true);
+            if constexpr (!XO) {
+                if (kph < c.nkb && cur_sv_nz) bload(0u, kph, bq[0], xsv_q[0]);
+            }
+            for (uint32_t kb = kph; kb < c.nkb; kb += kstride) {
+                bool nxt_sv_nz = false;
+                if (kb + kstride < c.nkb) {
+                    nxt_sv_nz = !zskip || !all_tiles_sv_zero(kb + kstride);
+                    if (nxt_sv_nz) {
+                        nxt = D::fetch(c, rt, kb + kstride, lane, true);
+                        if constexpr (!XO && !LateActivation) bload(0u, kb + kstride, bn, xsv_n);
+                    }
+                }
+                if (cur_sv_nz) {
+                    if constexpr (XO) bload(0u, kb, bq[0], xsv_q[0]);
+                    bool any_code_nz = true;
+                    if (zskip && __builtin_amdgcn_ballot_w32(b_has_nz(bq[0], xsv_q[0])) == 0u) {
+                        any_code_nz = false;
+#pragma unroll
+                        for (uint32_t j = 1; j < NT; ++j) {
+                            if (j * kRows < nrows) {
+                                const float sv = sv_of(j, kb);
+                                uint32_t acc = 0u;
+                                if (sv != 0.0f) {
+                                    const uint8_t* xp;
+                                    if constexpr (XO)
+                                        xp = (const uint8_t*)(X + (size_t)(tok_v[j] * x_ld + fk0 + kb * kBlock));
+                                    else
+                                        xp = (const uint8_t*)(xrow[j] + kb * kBlock);
+#pragma unroll
+                                    for (uint32_t ks = 0; ks < 8; ++ks) {
+                                        const uint2 v = *(const uint2*)(xp + ks * kK);
+                                        acc |= v.x | v.y;
+                                    }
+                                }
+                                if (__builtin_amdgcn_ballot_w32(acc != 0u) != 0u) {
+                                    any_code_nz = true;
+                                    break;
+                                }
+                            }
+                        }
+                    }
+                    const float fb = cf_ptr[kb];
+                    if (!any_code_nz) {
+#pragma unroll
+                        for (uint32_t j = 0; j < NT; ++j) {
+                            if (j * kRows < nrows) {
+                                const float sv = (j == 0u) ? xsv_q[0] : sv_of(j, kb);
+                                if (__builtin_amdgcn_ballot_w32(sv != 0.0f) != 0u) {
+                                    const float sb = fb * sv;
+                                    corr[j] += sb;
+#pragma unroll
+                                    for (uint32_t t = 0; t < 8; ++t)
+                                        out[j][t] = __builtin_fmaf(kRbBiasF, sb, out[j][t]);
+                                }
+                            }
+                        }
+                    } else {
+                        uint32_t w[16];
+                        D::rows_mad(cur, mad_A, mad_Bc, w);
+                        Stage8 a8[2];
+                        frag(w, s_tr + wave * kTrBytes, lane, a8);
+#pragma unroll
+                        for (uint32_t j = 0; j < NT; ++j) {
+                            if (j * kRows < nrows) {
+                                if (j + 1u < NT && (j + 1u) * kRows < nrows)
+                                    bload(j + 1u, kb, bq[(j + 1u) & 1u], xsv_q[(j + 1u) & 1u]);
+                                const bool tile_nz = !zskip ||
+                                    (__builtin_amdgcn_ballot_w32(b_has_nz(bq[j & 1u], xsv_q[j & 1u])) != 0u);
+                                if (tile_nz) {
+                                    f8v raw = __builtin_bit_cast(f8v, (i8v)(kRbBias));
+#pragma unroll
+                                    for (uint32_t ks = 0; ks < kBlock / kK; ++ks) {
+                                        if (!zskip ||
+                                            __builtin_amdgcn_ballot_w32((uint32_t)bq[j & 1u][ks][0] |
+                                                                        (uint32_t)bq[j & 1u][ks][1]) != 0u)
+                                            raw = mma_i8(frag_of(a8[ks / 4u], ks % 4u), bq[j & 1u][ks], raw);
+                                    }
+                                    const float sb = fb * xsv_q[j & 1u];
+                                    corr[j] += sb;
+#pragma unroll
+                                    for (uint32_t t = 0; t < 8; ++t)
+                                        out[j][t] = __builtin_fmaf(raw[t], sb, out[j][t]);
+                                } else if (__builtin_amdgcn_ballot_w32(xsv_q[j & 1u] != 0.0f) != 0u) {
+                                    const float sb = fb * xsv_q[j & 1u];
+                                    corr[j] += sb;
+#pragma unroll
+                                    for (uint32_t t = 0; t < 8; ++t)
+                                        out[j][t] = __builtin_fmaf(kRbBiasF, sb, out[j][t]);
+                                }
+                            }
+                        }
+                    }
+                }
+                if (++nflush == kRbFlush) {
+#pragma unroll
+                    for (uint32_t j = 0; j < NT; ++j) {
+#pragma unroll
+                        for (uint32_t t = 0; t < 8; ++t)
+                            out[j][t] = __builtin_fmaf(-kRbBiasF, corr[j], out[j][t]);
+                        corr[j] = 0.0f;
+                    }
+                    nflush = 0;
+                }
+                cur = nxt;
+                cur_sv_nz = nxt_sv_nz;
+                if constexpr (LateActivation) {
+                    if (kb + kstride < c.nkb && cur_sv_nz) bload(0u, kb + kstride, bq[0], xsv_q[0]);
+                } else if constexpr (!XO) {
+                    if (cur_sv_nz) {
+#pragma unroll
+                        for (uint32_t ks = 0; ks < 8; ++ks) bq[0][ks] = bn[ks];
+                        xsv_q[0] = xsv_n;
+                    }
+                }
             }
         }
     }
@@ -921,7 +1074,7 @@ __device__ __forceinline__ void moe_iqr_body(R4D_MOEIQR_PARAMS, uint32_t bx, uin
     for (uint32_t j = 0; j < NT; ++j)
 #pragma unroll
         for (uint32_t t = 0; t < 8; ++t) out[j][t] = __builtin_fmaf(-kRbBiasF, corr[j], out[j][t]);
-    if constexpr (KW > 1u) {
+    if constexpr (KW > 1u) if (!whole_k) {
         /* each wave's partials in its own tile, behind its last transpose's reads */
         __builtin_amdgcn_fence(__ATOMIC_RELEASE, "wavefront", "local");
         __builtin_amdgcn_wave_barrier();
@@ -960,6 +1113,12 @@ __device__ __forceinline__ void moe_iqr_body(R4D_MOEIQR_PARAMS, uint32_t bx, uin
     /* A wave whose tile is all of its K (KW 1) takes TPW tiles in turn: the run search and the
      * rows above are paid once for them, which a narrow-K projection (two or three units a tile)
      * otherwise pays as a third of its work. */
+    if (whole_k) {
+        /* Eight waves, one 16-column tile each over all of K: a 128-column group.
+         * Only by % 4 == 0 blocks own such a group; the rest return. */
+        if (by % 4u == 0u) tile((by / 4u) * 8u + wave);
+        return;
+    }
     for (uint32_t tw = 0; tw < TPW; ++tw) tile((by * RTB + rtb) * TPW + tw);
     if constexpr (FUSED) {
         /* Only the dot path(s) staged s_fus (nrows <= 4, in batches of <= kDotRows).
@@ -992,7 +1151,7 @@ __device__ __forceinline__ void moe_iqr_body(R4D_MOEIQR_PARAMS, uint32_t bx, uin
  * chained form (r4d_chain.h), every block waiting before its first read and adding once after
  * its last write. Eight token tiles a block hold <200 registers under rows_mad: seven waves a SIMD. */
 template <class F, uint32_t KW, uint32_t RTB, bool MAP, uint32_t NT, uint32_t TPW, class CH,
-          bool PK = false, bool PAIRS = false, bool FUSED = false>
+          bool PK = false, bool PAIRS = false, bool FUSED = false, bool MIXED = false>
 __global__ __launch_bounds__(KW * RTB * kWave) R4D_WAVES(NT >= 10u ? 6 : (NT > 4u ? 7 : 8))
 void moe_iqr_kernel(R4D_MOEIQR_PARAMS) {
     if (CH::on) r4d_chain_wait();
@@ -1007,12 +1166,12 @@ void moe_iqr_kernel(R4D_MOEIQR_PARAMS) {
     const uint32_t by = (mode & 32u) ? fast : slow;
     uint32_t x = (mode & 32u) ? slow : fast;
     if constexpr (MAP) {
-        moe_iqr_body<F, KW, RTB, MAP, NT, TPW, PK, PAIRS, FUSED>(
+        moe_iqr_body<F, KW, RTB, MAP, NT, TPW, PK, PAIRS, FUSED, MIXED>(
             X, XS, c_0, c_1, c_2, c_3, sorted, off, Y, map, T, fy, n_expert, inv_k,
             x_ld, xs_ld, y_ld, mode, run_tiles, inv_ft, grid_fast, YQ, YS, q_ld, s_ld,
             r_limit, r_inv, r_round, x, by);
     } else if (__builtin_expect((mode & kCompactRuns) == 0u, 1)) {
-        moe_iqr_body<F, KW, RTB, MAP, NT, TPW, PK, PAIRS, FUSED>(
+        moe_iqr_body<F, KW, RTB, MAP, NT, TPW, PK, PAIRS, FUSED, MIXED>(
             X, XS, c_0, c_1, c_2, c_3, sorted, off, Y, map, T, fy, n_expert, inv_k,
             x_ld, xs_ld, y_ld, mode, run_tiles, inv_ft, grid_fast, YQ, YS, q_ld, s_ld,
             r_limit, r_inv, r_round, x, by);
@@ -1022,7 +1181,7 @@ void moe_iqr_kernel(R4D_MOEIQR_PARAMS) {
         const uint32_t limit = r0 + moe_run_slots((uint32_t)off[0], (uint32_t)off[n_expert], r0, rN);
         x = r0 + x % kRunStride;
         while (x < limit) {
-            moe_iqr_body<F, KW, RTB, MAP, NT, TPW, PK, PAIRS, FUSED>(
+            moe_iqr_body<F, KW, RTB, MAP, NT, TPW, PK, PAIRS, FUSED, MIXED>(
                 X, XS, c_0, c_1, c_2, c_3, sorted, off, Y, map, T, fy, n_expert, inv_k,
                 x_ld, xs_ld, y_ld, mode, run_tiles, inv_ft, grid_fast, YQ, YS, q_ld, s_ld,
                 r_limit, r_inv, r_round, x, by);
@@ -1361,6 +1520,17 @@ static inline uint32_t moe_iqr_decode_ny(const Launch& g) {
     return g.N / (two ? 128u : 64u);
 }
 
+static std::atomic<int> g_moe_iqr_mixed_k_pin{-1};
+static inline bool moe_iqr_mixed_k_enabled() {
+    const int pin = g_moe_iqr_mixed_k_pin.load(std::memory_order_relaxed);
+    if (pin >= 0) return pin != 0;
+    static const bool env = []() {
+        const char* v = std::getenv("RADIANCE_IQR_MIXED_K");
+        return v && !std::strcmp(v, "1");
+    }();
+    return env;
+}
+
 template <class F>
 int launch_form(const Launch& g, RadStream stream) {
     int rc;
@@ -1371,11 +1541,11 @@ int launch_form(const Launch& g, RadStream stream) {
     auto make_grid = [&](uint32_t ny) -> dim3 {
         return dim3(g.gx * ny);
     };
-#define R4D_MOEIQR_E(kw_, rtb_, map_, nt_, tpw_, ch_, pairs_, fused_)                                     \
+#define R4D_MOEIQR_E(kw_, rtb_, map_, nt_, tpw_, ch_, pairs_, fused_, mixed_)                     \
     do {                                                                                          \
         const uint32_t ny_ = g.N / (16u * rtb_ * tpw_);                                           \
         if ((uint64_t)g.gx * ny_ > 0x7fffffffULL) { rc = R4D_NO(RAD_E_SHAPE); break; }            \
-        rc = R4D_EMIT(stream, (moe_iqr_kernel<F, kw_, rtb_, map_, nt_, tpw_, ch_, false, pairs_, fused_>),\
+        rc = R4D_EMIT(stream, (moe_iqr_kernel<F, kw_, rtb_, map_, nt_, tpw_, ch_, false, pairs_, fused_, mixed_>),\
                       make_grid(ny_), dim3(kw_ * rtb_ * kWave), 0, g.x, g.xs,                     \
                       g.c[0], g.c[1], g.c[2], g.c[3], g.sorted, g.off, g.y,                       \
                       (const uint32_t*)g.map, g.T, g.N / ((g.mode >> 8) & 0xffu), g.n_expert,     \
@@ -1383,11 +1553,14 @@ int launch_form(const Launch& g, RadStream stream) {
                       grid_fast(ny_), g.yq, g.ys, g.q_ld, g.s_ld, g.r_limit, g.r_inv, g.r_round);                                                            \
     } while (0)
 #define R4D_MOEIQR_GO(kw_, rtb_, map_, nt_, tpw_)                                                 \
-    do { if (g.chain) R4D_MOEIQR_E(kw_, rtb_, map_, nt_, tpw_, r4dchain, false, false);                  \
-         else         R4D_MOEIQR_E(kw_, rtb_, map_, nt_, tpw_, R4dUnchained, false, false); } while (0)
+    do { if (g.chain) R4D_MOEIQR_E(kw_, rtb_, map_, nt_, tpw_, r4dchain, false, false, false);    \
+         else         R4D_MOEIQR_E(kw_, rtb_, map_, nt_, tpw_, R4dUnchained, false, false, false); } while (0)
+#define R4D_MOEIQR_MIXED(kw_, rtb_)                                                               \
+    do { if (g.chain) R4D_MOEIQR_E(kw_, rtb_, false, 1u, 1u, r4dchain, false, false, true);       \
+         else         R4D_MOEIQR_E(kw_, rtb_, false, 1u, 1u, R4dUnchained, false, false, true); } while (0)
 #define R4D_MOEIQR_PAIRS(kw_, rtb_)                                                               \
-    do { if (g.chain) R4D_MOEIQR_E(kw_, rtb_, false, 1u, 1u, r4dchain, true, false);                     \
-         else         R4D_MOEIQR_E(kw_, rtb_, false, 1u, 1u, R4dUnchained, true, false); } while (0)
+    do { if (g.chain) R4D_MOEIQR_E(kw_, rtb_, false, 1u, 1u, r4dchain, true, false, false);       \
+         else         R4D_MOEIQR_E(kw_, rtb_, false, 1u, 1u, R4dUnchained, true, false, false); } while (0)
     /* The run map's grid (prefill): a wave a weight tile down all of its K, four tiles a block,
      * kMapTiles token tiles a decode. The decode grid: a wave a tile and a block four, except that
      * a wide K (eight 128-K blocks and up) under kOneWaveMinRows routed rows is shared between
@@ -1403,10 +1576,14 @@ int launch_form(const Launch& g, RadStream stream) {
                      g.T >= kTwoTileMinRows && g.T <= kTwoTileMaxRows;
     const bool dot_wide = g.dot_wide && !g.map && !wide_k && g.nkb >= 8u && g.T >= kOneWaveMinRows;
     const bool rtb2 = (g.N % 32u) == 0u;
+    /* Opt-in mixed-K IQR cohort fusion (RADIANCE_IQR_MIXED_K=1, default off): short runs
+     * (<= 2 rows) take whole-K tile accumulation while longer runs split K across 4 waves. */
+    const bool mixed_k = moe_iqr_mixed_k_enabled() && !g.map && !g.fused && wide_k && rtb2 &&
+                         g.T < kOneWaveMinRows && (g.N % 128u) == 0u;
     if (g.fused) {
         /* ML5-06 PR2: decode-band dot runs only (<=4 rows, in batches of <=2), one 128-group per block (KW=1, TPW=8). */
-        if (g.chain) R4D_MOEIQR_E(1u, 1u, false, 1u, 8u, r4dchain, false, true);
-        else         R4D_MOEIQR_E(1u, 1u, false, 1u, 8u, R4dUnchained, false, true);
+        if (g.chain) R4D_MOEIQR_E(1u, 1u, false, 1u, 8u, r4dchain, false, true, false);
+        else         R4D_MOEIQR_E(1u, 1u, false, 1u, 8u, R4dUnchained, false, true, false);
         return rc;
     }
     if (g.map && g.packed) {
@@ -1436,6 +1613,7 @@ int launch_form(const Launch& g, RadStream stream) {
     else if (g.map)                R4D_MOEIQR_GO(1u, 4u, true, kMapTiles, 1u);
     else if (dot_wide && rtb2)     R4D_MOEIQR_PAIRS(4u, 2u);
     else if (dot_wide)             R4D_MOEIQR_PAIRS(4u, 1u);
+    else if (mixed_k)              R4D_MOEIQR_MIXED(4u, 2u);
     else if (wide_k && rtb2)       R4D_MOEIQR_GO(4u, 2u, false, 1u, 1u);
     else if (wide_k)               R4D_MOEIQR_GO(4u, 1u, false, 1u, 1u);
     /* KW=2 K-split middle form: NW = KW*RTB = 4 waves, same LDS as KW=1/RTB=4
@@ -1447,6 +1625,7 @@ int launch_form(const Launch& g, RadStream stream) {
     else if (!two)                 R4D_MOEIQR_GO(1u, 4u, false, 1u, 1u);
     else                           R4D_MOEIQR_GO(1u, 4u, false, 1u, 2u);
 #undef R4D_MOEIQR_PAIRS
+#undef R4D_MOEIQR_MIXED
 #undef R4D_MOEIQR_GO
 #undef R4D_MOEIQR_E
     return rc;
@@ -1472,9 +1651,9 @@ static inline long long moe_iqr_dec_map_min(long long n_expert, long long top_k,
 
 /* ReLU^2 zero-skipping kill switch for moe_gemm_iqr (RADIANCE_MOE_IQR_ZSKIP):
  *   0: disabled
- *   1: default enabled on sorted-order (down_proj) decode-band dot_run (NR <= 2, bit-exact int32 dot;
- *      verified +5.0 tok/s weighted decode & +2.6 tok/s c=8 on 4x R9700 210 W)
- *   2: forced on all decode-band dot_run launches (any a_order; used by selftests) */
+ *   1: default enabled on sorted-order (down_proj) across dot_run (NR <= 2) and bit-exact
+ *      0-ULP WMMA tile paths (decode band NR >= 3 and prefill MAP=true)
+ *   2: forced on all launches regardless of a_order (used by selftests) */
 static std::atomic<int> g_moe_iqr_zskip_pin{-1};
 static inline int moe_iqr_zskip_mode() {
     const int pin = g_moe_iqr_zskip_pin.load(std::memory_order_relaxed);
@@ -1625,7 +1804,7 @@ int moe_iqr_launch(const RadArgs* a, RadStream stream, int ncls) {
     const uint32_t cshift = ncls == 4 ? 2u : ncls == 1 ? 0u : 1u;
     const bool skip_tail = r4d_geti_or(a, "skip_tail", 0) != 0;
     const int zskip_mode = moe_iqr_zskip_mode();
-    const bool zskip_on = band && (zskip_mode >= 2 || (zskip_mode == 1 && a_sorted));
+    const bool zskip_on = zskip_mode >= 2 || (zskip_mode == 1 && a_sorted);
     g.mode = (a_sorted ? 1u : 0u) | cshift << 1 | (a_group == 2 * (long long)kBlock ? 8u : 0u) |
              (skip_tail ? 16u : 0u) | (uint32_t)parts << 8 | (uint32_t)(skip_mod6 + 1) << 16 |
              (zskip_on ? kZSkip : 0u);
@@ -1852,6 +2031,10 @@ extern "C" void r4d_moe_iqr_set_htf_mode(int mode) {
 /* Pins the ReLU^2 zero-skipping mode for tests (-1: env var, 0: off, 1: down_proj, 2: force). */
 extern "C" void r4d_moe_iqr_set_zskip_mode(int mode) {
     g_moe_iqr_zskip_pin.store((mode >= 0 && mode <= 2) ? mode : -1, std::memory_order_relaxed);
+}
+/* Pins the opt-in mixed-K IQR cohort fusion mode for tests (-1: env var, 0: off, 1: on). */
+extern "C" void r4d_moe_iqr_set_mixed_k_mode(int mode) {
+    g_moe_iqr_mixed_k_pin.store((mode == 0 || mode == 1) ? mode : -1, std::memory_order_relaxed);
 }
 extern "C" int r4d_rad_moe_gemm_iqr_sparse6(const RadArgs* a, RadStream s) {
     return moe_iqr_launch(a, s, 1);
