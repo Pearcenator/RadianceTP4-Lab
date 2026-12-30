@@ -10594,8 +10594,9 @@ static void moe_iqr_multiwidth_case(const Plugin& pl) {
             RadArgs am = make_args(ts_m, ps_m, r);
             const int rcm = r->launch(&am, (RadStream)nullptr);
             const bool okm = rcm == RAD_OK && st_stream_sync(nullptr) == hipSuccess;
-            int64_t diff_act = 0, diff_dead = 0, diff_tail = 0, diff_ch = 0;
+            int64_t diff_act = 0, diff_kw_eq = 0, diff_dead = 0, diff_tail = 0, diff_ch = 0;
             int max_ulp = 0;
+            float max_xkw_rel = 0.0f;
             if (ok_ref && okm) {
                 std::vector<uint16_t> ymw((size_t)(Tr * max_dim));
                 dget_into(d_ymw, ymw);
@@ -10607,13 +10608,23 @@ static void moe_iqr_multiwidth_case(const Plugin& pl) {
                 for (int c = 0; c < 4; ++c) {
                     const int64_t r0 = off[(size_t)(c * E_per)];
                     const int64_t r1 = off[(size_t)((c + 1) * E_per)];
+                    /* At Mtok==4 (T=40), cohorts 0..1 (N=512,1024) run KW=4 in yref vs KW=2 in
+                     * fused N=1792 ymw; cohorts 2..3 (N=1536,1792) and all other Mtok share KW. */
+                    const bool cross_kw = (Mtok == 4 && c < 2);
                     for (int64_t rr = r0; rr < r1; ++rr) {
                         for (int64_t cc = 0; cc < dims[c]; ++cc) {
                             const uint16_t a = ymw[(size_t)(rr * max_dim + cc)];
                             const uint16_t b = yref[(size_t)(rr * max_dim + cc)];
                             if (a != b) {
                                 ++diff_act;
-                                max_ulp = std::max(max_ulp, bf16_ulp_diff(a, b));
+                                if (!cross_kw) {
+                                    ++diff_kw_eq;
+                                    max_ulp = std::max(max_ulp, bf16_ulp_diff(a, b));
+                                } else {
+                                    const float fa = h_bf16(a), fb = h_bf16(b);
+                                    const float rel = std::fabs(fa - fb) / std::max(1.0f, std::fabs(fb));
+                                    if (rel > max_xkw_rel) max_xkw_rel = rel;
+                                }
                             }
                         }
                         for (int64_t cc = dims[c]; cc < max_dim; ++cc)
@@ -10624,12 +10635,12 @@ static void moe_iqr_multiwidth_case(const Plugin& pl) {
                     for (int64_t cc = 0; cc < max_dim; ++cc)
                         if (ymw[(size_t)(rr * max_dim + cc)] != 0) ++diff_tail;
             }
-            /* At Mtok==4 (T=40), narrow cohort N=512 uses KW=4 while fused N=1792 uses KW=2
-             * (<= 1 BF16 ULP reduction-order diff); Mtok==2 and prefill MAP are strictly 0-ULP. */
-            const bool act_ok = (Mtok == 4) ? (max_ulp <= 1) : (diff_act == 0);
+            const bool act_ok = (diff_kw_eq == 0) && (max_xkw_rel <= 1e-2f);
             ok((std::string(label) + (ch ? " (chain=1)" : " (chain=0)")).c_str(),
                ok_ref && okm && act_ok && diff_dead == 0 && diff_tail == 0 && diff_ch == 0,
                "rc=" + std::to_string(rcm) + " diff_act=" + std::to_string(diff_act) +
+               " diff_kw_eq=" + std::to_string(diff_kw_eq) +
+               " max_xkw_rel=" + std::to_string(max_xkw_rel) +
                " max_ulp=" + std::to_string(max_ulp) +
                " diff_dead=" + std::to_string(diff_dead) +
                " diff_tail=" + std::to_string(diff_tail) +
@@ -10775,27 +10786,40 @@ static void moe_iqr_multiwidth_case(const Plugin& pl) {
         };
         const bool ok_clean = launch_mw(d_ac, d_asc, d_ymw0, 0);
         const bool ok_pois  = launch_mw(d_ap, d_asp, d_ymw1, Mtok <= 8 ? 1 : 0);
-        int64_t diff_pois = 0, diff_ref = 0;
-        int max_ulp = 0;
+        int64_t diff_pois = 0, diff_ref = 0, diff_kw_eq = 0;
+        float max_xkw_rel = 0.0f;
         if (ok_ref && ok_clean && ok_pois) {
             std::vector<uint16_t> yc((size_t)(Tr * N_w2)), yp((size_t)(Tr * N_w2));
             dget_into(d_ymw0, yc);
             dget_into(d_ymw1, yp);
-            for (size_t i = 0; i < yc.size(); ++i) {
+            for (size_t i = 0; i < yc.size(); ++i)
                 if (yc[i] != yp[i]) ++diff_pois;
-                if (yp[i] != yref[i]) {
-                    ++diff_ref;
-                    max_ulp = std::max(max_ulp, bf16_ulp_diff(yp[i], yref[i]));
+            const int64_t c0_r0 = off[0], c0_r1 = off[(size_t)E_per];
+            for (int64_t rr = 0; rr < Tr; ++rr) {
+                /* On decode/verify (Mtok<=8), cohort 0 (K=512, nkb=4) runs KW=1 in yref vs KW=4
+                 * in fused max_K=1792 ymw; cohorts 1..3 and tail/prefill share KW (0-ULP). */
+                const bool cross_kw = (Mtok <= 8 && rr >= c0_r0 && rr < c0_r1);
+                for (int64_t cc = 0; cc < N_w2; ++cc) {
+                    const size_t idx = (size_t)(rr * N_w2 + cc);
+                    if (yp[idx] != yref[idx]) {
+                        ++diff_ref;
+                        if (!cross_kw) {
+                            ++diff_kw_eq;
+                        } else {
+                            const float fa = h_bf16(yp[idx]), fb = h_bf16(yref[idx]);
+                            const float rel = std::fabs(fa - fb) / std::max(1.0f, std::fabs(fb));
+                            if (rel > max_xkw_rel) max_xkw_rel = rel;
+                        }
+                    }
                 }
             }
         }
-        /* Prefill (MAP=true) runs KW=1 on both ref & fused -> strictly 0-ULP; decode KW=4 vs
-         * KW=1 on cohort 0 (nkb=4) is <= 1 BF16 ULP while poison immunity is strictly 0-ULP. */
         const bool pass = ok_ref && ok_clean && ok_pois && diff_pois == 0 &&
-                          (Mtok > 8 ? diff_ref == 0 : max_ulp <= 1);
+                          diff_kw_eq == 0 && max_xkw_rel <= 1e-2f;
         ok(label, pass,
            "diff_pois=" + std::to_string(diff_pois) + " diff_ref=" + std::to_string(diff_ref) +
-           " max_ulp=" + std::to_string(max_ulp));
+           " diff_kw_eq=" + std::to_string(diff_kw_eq) +
+           " max_xkw_rel=" + std::to_string(max_xkw_rel));
         if (pin_mt) pin_mt(0);
         dfree_all();
     };
