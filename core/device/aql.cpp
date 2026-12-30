@@ -782,6 +782,10 @@ struct Stream {
      * packets before it may then still run while later packets launch. */
     bool            frontier_open = false;
     bool            prev_chained = false;
+    /* Set by barrier() (every event wait/record, gate, fence): the next dispatch on this
+     * queue keeps its BARRIER bit, so no chained kernel launches ahead of a cross-lane
+     * event wait and spinning consumer waves cannot starve peer collective waves. */
+    bool            barrier_next = false;
     /* Consecutive packets published without the HSA barrier bit (chained or overlap): capped at
      * kChainUnbarredMax so reserve() and tape_idle()'s kReserveMargin proof always holds. */
     uint32_t        unbarred = 0;
@@ -1924,6 +1928,7 @@ int barrier(Stream* s, hsa_signal_t dep, hsa_signal_t done, int acq, int rel,
     const int rc = reserve(s, &idx);
     if (rc < 0) { s->unlock(); return rc; }
     s->prev_chained = false;
+    s->barrier_next = true;
     s->unbarred = 0;
     s->plain_inflight = false;
     s->peer_inflight = false;
@@ -2040,7 +2045,9 @@ int dispatch(Stream* s, const KernelRec* k, dim3 g, dim3 b, void** args, size_t 
      * dedicated single-stream TP4 card (g_card_live_streams == 1 and !card_shared), no other queue
      * can compete for CU slots behind the collective, so chaining past it is safe and saves
      * ~130-160 AQL barriers/step. */
-    const bool keep = !(chain && s->prev_chained && !s->plain_inflight && !p->completion_signal.handle &&
+    const bool force_barrier = s->barrier_next;
+    s->barrier_next = false;
+    const bool keep = force_barrier || !(chain && s->prev_chained && !s->plain_inflight && !p->completion_signal.handle &&
                         !(s->peer_inflight && aql_strict_chain_room(s)) &&
                         s->unbarred < kChainUnbarredMax);
     /* Without the bit, a kernel that acquires for itself takes none from the packet processor,
@@ -2229,6 +2236,9 @@ struct PlayRun {
          * card-claim bookkeeping. */
         if (chain && s->peer_inflight && aql_strict_chain_room(s)) ordered = true;
         if (s->unbarred >= kChainUnbarredMax) ordered = true;
+        /* Last, after the prev_chained reset above: a cross-lane event wait forces
+         * BARRIER=1 on this first played packet, chained or not. */
+        if (s->barrier_next) { ordered = true; s->barrier_next = false; }
         if (stamp) {
             stamp->ordered = ordered;
             stamp->chained = chain;
@@ -2740,6 +2750,7 @@ int a_stream_create_impl(RadStream* out, int high_priority, bool auxiliary) {
                 r->chain_frontier = 0;
                 r->frontier_open = false;
                 r->prev_chained = false;
+                r->barrier_next = false;
                 r->unbarred = 0;
                 r->plain_inflight = false;
                 r->peer_inflight = false;
@@ -3299,7 +3310,10 @@ int a_event_wait(RadStream rs, RadEvent re) {
         t_tape->rec.push_back(r);
     }
     std::lock_guard<std::mutex> lk(e->mu);
-    if (!e->cur) return RAD_OK;               /* never recorded: nothing to wait for */
+    if (!e->cur) { /* never recorded: no BARRIER_AND packet, so force the bit by hand,
+        * mirroring barrier(): a stale prev_chained would let PlayRun::put drop it again */
+        s->lock(); s->barrier_next = true; s->prev_chained = false; s->unbarred = 0;
+        s->plain_inflight = false; s->peer_inflight = false; s->unlock(); return RAD_OK; }
     uint64_t idx = 0;
     /* A producer on this card wrote through the shared L2, so agent scope suffices; an SDMA
      * producer (bypasses L2), RAD_EVENT_ACQUIRE_SYSTEM, another card, or the host needs system
