@@ -1733,7 +1733,7 @@ int main(int argc, char** argv) {
             re = nullptr;
             ++n_changed;
         }
-        if (L.reused_stub && (!re || !held_same(reuse, *re, ww, true))) {
+        if (L.reused_stub && (!re || !held_same(reuse, *re, ww, true, in_place))) {
             RAD_ERR("'%s': source shard is absent and --reuse entry does not match declared "
                     "shape/encoding/group", ww.name.c_str());
             w.abort();

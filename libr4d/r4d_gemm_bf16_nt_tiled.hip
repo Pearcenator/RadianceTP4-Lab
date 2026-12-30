@@ -357,9 +357,10 @@ static int gemm_bf16_tiled_p(long a, long w, long c, int M, int K, int N, int SK
   int full_m = 0;
   if (M >= 2048) {
     hipPointerAttribute_t attr{};
-    if (hipPointerGetAttributes(&attr, (const void*)w) == hipSuccess &&
-        attr.type == hipMemoryTypeHost) {
-      full_m = 1;
+    if (hipPointerGetAttributes(&attr, (const void*)w) == hipSuccess) {
+      if (attr.type == hipMemoryTypeHost) full_m = 1;
+    } else {
+      (void)hipGetLastError();
     }
   }
 #define LAUNCH_S(WM, WN, TM, TN, SM)                                                               \
