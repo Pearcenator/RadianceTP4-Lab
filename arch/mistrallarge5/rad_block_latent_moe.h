@@ -915,7 +915,7 @@ struct NemoChonkMoe {
             if (!w_lnorm) return RAD_E_INVAL;
             if (fuse_ar_ln) {
                 const int64_t gmax = std::min<int64_t>(pass_rows(g, cfg), 64);
-                if (g.world == 2 && rad_op_declared(b, "ar_gather_rmsnorm_had_quant_i8g") != 0) {
+                if (rad_op_declared(b, "ar_gather_rmsnorm_had_quant_i8g") != 0) {
                     const rad_buf idx_buf = moe.scatter_inv ? w.moe.inv : w.moe.sorted;
                     const RadParam gps[] = {
                         RAD_RANGE("M", 1, gmax),
@@ -931,7 +931,7 @@ struct NemoChonkMoe {
                         RAD_INT("overlap", 1),
                     };
                     const int ngp = (int)(sizeof gps / sizeof gps[0]) - (cfg.overlap_lane ? 0 : 1);
-                    op_ar_gather_ln = rw(b, rad_decl_op(b, "ar_gather_rmsnorm_had_quant_i8g",
+                    op_ar_gather_ln = rw(b, RAD_OP_OPT(b, "ar_gather_rmsnorm_had_quant_i8g",
                                                         gps, ngp, &w_lnorm, 1),
                                          { w.moe.edn, w.moe.ew, idx_buf },
                                          { w.ln.cq(), w.ln.cs(), w.ln.x });
