@@ -4227,6 +4227,14 @@ struct CedPlan {
     const char* fallback = "none";
 };
 
+static bool ced_skip_nonterm_env() {
+    static const bool on = [] {
+        const char* e = std::getenv("RADIANCE_DS41_CED_SKIP_NONTERM");
+        return e && e[0] == '1' && !e[1];
+    }();
+    return on;
+}
+
 /* Select once per trunk chunk, before any collective. A replay refusal always runs full. */
 static CedPlan ced_plan(const Model& m, const RadBatch& b, const RadKVGroupBatch* wb) {
     const int64_t T = b.n_tok;
@@ -4252,6 +4260,17 @@ static CedPlan ced_plan(const Model& m, const RadBatch& b, const RadKVGroupBatch
 
     if (!m.ced_min) return full("shape");
     if (m.aw != m.g.world || m.zero) return full("attention_world");
+    /* Opt-in non-terminal CED skip (RADIANCE_DS41_CED_SKIP_NONTERM=1): on a chunk with no
+     * outputs and at least ced_min + one window block of prompt ahead, no token of this chunk
+     * can lie inside any future decoder layer's sliding window, so the decoder band above
+     * ced_cut is skipped and only the KV/compressor/indexer producers at the cut run. The
+     * ced_plan guards above already exclude draft, decode, multi-sequence, checkpoint-cut,
+     * multimodal, steering, tap and calibration passes; ced_min already covers the decoder
+     * band and DSpark tap history. Default off. */
+    if (ced_skip_nonterm_env() && b.n_out == 0 && b.n_checkpoints == 0 &&
+        b.n_ahead >= m.ced_min + kCedBlock &&
+        (b.ckpt_next < 0 || b.ckpt_next >= m.ced_min + kCedBlock))
+        return {CedPath::Skip, {0, 0}};
     if (T <= 1024 || T <= m.ced_min) return full("short");
     if (m.layers[(size_t)m.ced_cut].pcn_a && !m.ced_cn_a) return full("collapse");
     const int64_t r0 = (T - m.ced_min) / kCedBlock * kCedBlock, tail = T - r0;
