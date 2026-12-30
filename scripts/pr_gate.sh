@@ -506,6 +506,10 @@ selftest_src = Path("libr4d/r4d_selftest.cpp").read_text(errors="replace")
 sel_names = set(re.findall(r'\bsel\("([^"]+)"\)', selftest_src))
 sel_names |= set(re.findall(r'\b(?:gemm_case|require_row)\(\s*pl\s*,\s*"([^"]+)"', selftest_src))
 rows_src = Path("libr4d/r4d_rows.cpp").read_text(errors="replace")
+# Row tables for the DS4.1 units live in libr4d/*.inc (included by r4d_rows.cpp
+# under R4D_DS41_ROWS); scan them too or those rows map to no symbol.
+for inc in sorted(Path("libr4d").glob("*.inc")):
+    rows_src += chr(10) + inc.read_text(errors="replace")
 
 sym_to_rows = {}
 for m in re.finditer(r'(?:ROW_[A-Z0-9_]*\s*\(\s*|\{\s*)"([a-zA-Z0-9_]+)"\s*,\s*"[a-zA-Z0-9_]+".{0,1800}?\b(r4d_rad_[a-zA-Z0-9_]+)\b', rows_src, re.S):
@@ -538,6 +542,10 @@ for hip_path in sorted(changed):
         stem_hits = [s for s in sorted(sel_names) if stem in s]
         if stem_hits:
             matched = stem_hits
+    if not matched:
+        # Harness modes that launch rows by literal name (e.g. --mrcheck via
+        # mr_setup) exercise a row without a sel("<row>") entry.
+        matched = [r for r in sorted(row_names) if chr(34) + r + chr(34) in selftest_src]
     if matched:
         print(f"  OK   {hip_path} -> selftest cases: {', '.join(matched[:5])}")
     else:
