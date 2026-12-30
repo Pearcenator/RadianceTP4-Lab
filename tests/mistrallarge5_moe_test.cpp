@@ -800,4 +800,44 @@ TEST(mistrallarge5_preattn_prefetch_opt_in_only) {
     else unsetenv("RADIANCE_MOE_PREATTN_PREFETCH");
 }
 
+/* Even if a caller wires xp_next on a MoeQ block, MoeQ::pass_prep must suppress the
+ * xp_next prediction whenever RADIANCE_MOE_PREATTN_PREFETCH=1 is active so no architecture
+ * can accidentally double-fire xp for the same layer. */
+TEST(mistrallarge5_moe_pass_prep_suppresses_xp_next_when_preattn_enabled) {
+    const char* old = std::getenv("RADIANCE_MOE_PREATTN_PREFETCH");
+    const std::string saved = old ? old : "";
+    RadBuilder b;
+    nc_encs(b);
+    MoeRig r;
+    const Geom g = nc_geom(1, 0, 64, true);
+    r.g = g;
+    REQUIRE_EQ(NemoChonkMoe::expert_window(r.s, g.world, g.rank, &r.cfg), RAD_OK);
+    REQUIRE_EQ(r.in.declare(&b, r.nm, g), RAD_OK);
+    r.w.shortcut = r.in.shortcut;
+    r.w.in = r.in.in;
+    r.w.out = r.in.out;
+    REQUIRE_EQ(NemoChonkMoe::declare_wire(&b, r.nm, g, r.s, r.cfg, &r.w), RAD_OK);
+    r.layers.resize(2);
+    REQUIRE_EQ(r.layers[0].declare(&b, r.nm, g, 1, r.s, r.cfg, r.w, "layers.5"), RAD_OK);
+    REQUIRE_EQ(r.layers[1].declare(&b, r.nm, g, 2, r.s, r.cfg, r.w, "layers.6"), RAD_OK);
+    REQUIRE(r.layers[1].moe.xp.n_parts > 0);
+    r.layers[0].moe.xp_next = &r.layers[1].moe;
+
+    auto run_prep = [&](const char* val) {
+        if (val) setenv("RADIANCE_MOE_PREATTN_PREFETCH", val, 1);
+        else unsetenv("RADIANCE_MOE_PREATTN_PREFETCH");
+        RadCtx ctx{};
+        ctx.b = &b;
+        g_xp_prefetch_calls = g_xp_mark_calls = 0;
+        g_xp_prefetch_bufs.clear();
+        (void)r.layers[0].moe.pass_prep(&ctx, 1, 0, 1);
+        return g_xp_prefetch_calls;
+    };
+    CHECK_EQ(run_prep(nullptr), 1);
+    CHECK_EQ(run_prep("0"), 1);
+    CHECK_EQ(run_prep("1"), 0);
+    if (old) setenv("RADIANCE_MOE_PREATTN_PREFETCH", saved.c_str(), 1);
+    else unsetenv("RADIANCE_MOE_PREATTN_PREFETCH");
+}
+
 RAD_TEST_MAIN()

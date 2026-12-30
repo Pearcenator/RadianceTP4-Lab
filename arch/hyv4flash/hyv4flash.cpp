@@ -1150,10 +1150,12 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
     m.layers.resize((size_t)s.n_layer);
     for (int l = 0; l < (int)s.n_layer; ++l)
         RAD_ARCH_TRY(trunk_layer(b, m, l, &msrc[(size_t)l], ctx->cvec));
-    /* Each routed layer predicts the next routed layer's experts at its router input (MoeQ::xp_next). */
-    for (int l = 0; l + 1 < (int)s.n_layer; ++l)
-        if (m.layers[(size_t)l].ffn.moe_layer && m.layers[(size_t)(l + 1)].ffn.moe_layer)
-            m.layers[(size_t)l].ffn.moe.xp_next = &m.layers[(size_t)(l + 1)].ffn.moe;
+    /* Each routed layer predicts the next routed layer's experts at its router input (MoeQ::xp_next),
+     * except when RADIANCE_MOE_PREATTN_PREFETCH=1 already predicts each layer before attention. */
+    if (!MoeQ::preattn_prefetch_enabled())
+        for (int l = 0; l + 1 < (int)s.n_layer; ++l)
+            if (m.layers[(size_t)l].ffn.moe_layer && m.layers[(size_t)(l + 1)].ffn.moe_layer)
+                m.layers[(size_t)l].ffn.moe.xp_next = &m.layers[(size_t)(l + 1)].ffn.moe;
 
     /* The head: the streams' collapse, the final norm, the lm_head over the sampled rows. */
     RAD_ARCH_TRY(m.hc_head.declare(b, nm, s, T, nm.f("hc_head"), "model.hc_head.hc_head_fn",

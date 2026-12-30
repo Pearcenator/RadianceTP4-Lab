@@ -2426,4 +2426,96 @@ TEST(ml5_cvec_block_index_guard_hc3_cast_and_taps) {
     }
 }
 
+/* Blocking #1 & #2 guard on mistrallarge5:
+ *  - Default RADIANCE_ML5_ROUTER_PREFETCH (on) + RADIANCE_MOE_PREATTN_PREFETCH=1:
+ *    preattn_prefetch is skipped, only exact m.route.x fires once per MoE block (zero m.act.x),
+ *    and every layer's xp_next is nullptr.
+ *  - RADIANCE_ML5_ROUTER_PREFETCH=0 + RADIANCE_MOE_PREATTN_PREFETCH=1 (!ov):
+ *    m.route.x is skipped, preattn_prefetch fires from m.act.x on SDSA MoE blocks only,
+ *    and every layer's xp_next is nullptr (no double-xp).
+ *  - When lane1_overlap (`ov`) is active, neither router_prefetch nor preattn_prefetch fires. */
+TEST(mistrallarge5_preattn_prefetch_respects_router_prefetch_and_ov) {
+    const char* old_rp = std::getenv("RADIANCE_ML5_ROUTER_PREFETCH");
+    const std::string saved_rp = old_rp ? old_rp : "";
+    const char* old_pa = std::getenv("RADIANCE_MOE_PREATTN_PREFETCH");
+    const std::string saved_pa = old_pa ? old_pa : "";
+
+    auto run_case = [&](const char* rp, const char* pa, bool force_ov,
+                        int* out_total, int* out_route_hits, int* out_act_hits, int* out_marks,
+                        int* out_xp_next, int* out_moe_blocks, int* out_sdsa_moe_blocks) {
+        if (rp) setenv("RADIANCE_ML5_ROUTER_PREFETCH", rp, 1);
+        else unsetenv("RADIANCE_ML5_ROUTER_PREFETCH");
+        if (pa) setenv("RADIANCE_MOE_PREATTN_PREFETCH", pa, 1);
+        else unsetenv("RADIANCE_MOE_PREATTN_PREFETCH");
+
+        Chonk f;
+        RadBuilder b;
+        native_encs(b);
+        RadBuildCtx ctx = build_ctx(0, 1);
+        REQUIRE_EQ(mistrallarge5::declare(&b, f.meta(), &ctx), RAD_OK);
+        auto& m = *mistrallarge5::models[0];
+        if (force_ov) m.lane1_overlap = true;
+
+        int xp_next = 0, moe_blocks = 0, sdsa_moe_blocks = 0;
+        for (const auto& lay : m.layers) {
+            if (lay.bl.ffn != 'E') continue;
+            ++moe_blocks;
+            if (lay.bl.mixer == '*') ++sdsa_moe_blocks;
+            if (lay.moe.moe.xp_next != nullptr) ++xp_next;
+        }
+        auto kd = kit(b, { 1 }, {});
+        g_xp_prefetch_calls = g_xp_mark_calls = 0;
+        g_xp_prefetch_bufs.clear();
+        auto vs = run_passes(b, mistrallarge5::step, { kd.get() }, 0, 1);
+        if (!force_ov) CHECK_PASSES(b, vs);
+
+        int route_hits = 0, act_hits = 0;
+        for (rad_buf h : g_xp_prefetch_bufs) {
+            if (h == m.route.x) ++route_hits;
+            else if (h == m.act.x) ++act_hits;
+        }
+        *out_total = g_xp_prefetch_calls;
+        *out_route_hits = route_hits;
+        *out_act_hits = act_hits;
+        *out_marks = g_xp_mark_calls;
+        *out_xp_next = xp_next;
+        *out_moe_blocks = moe_blocks;
+        *out_sdsa_moe_blocks = sdsa_moe_blocks;
+    };
+
+    int total = 0, route_hits = 0, act_hits = 0, marks = 0, xp_next = 0, moe_blocks = 0, sdsa_moe = 0;
+    /* 1. Default router_prefetch_on=true + preattn=1: exact m.route.x only, zero m.act.x.
+     *    MoeQ::pass_gemms issues one rad_expert_prefetch_mark per MoE block, so total marks =
+     *    moe_blocks (pass_gemms) + pre-mixer marks. */
+    run_case(nullptr, "1", false, &total, &route_hits, &act_hits, &marks, &xp_next, &moe_blocks, &sdsa_moe);
+    REQUIRE(moe_blocks >= 2);
+    REQUIRE(sdsa_moe >= 1);
+    CHECK_EQ(total, moe_blocks);
+    CHECK_EQ(route_hits, moe_blocks);
+    CHECK_EQ(act_hits, 0);
+    CHECK_EQ(marks, moe_blocks + moe_blocks);
+    CHECK_EQ(xp_next, 0);
+
+    /* 2. RADIANCE_ML5_ROUTER_PREFETCH=0 + preattn=1 (!ov): m.act.x on SDSA MoE only, zero m.route.x, zero xp_next. */
+    run_case("0", "1", false, &total, &route_hits, &act_hits, &marks, &xp_next, &moe_blocks, &sdsa_moe);
+    CHECK_EQ(total, sdsa_moe);
+    CHECK_EQ(route_hits, 0);
+    CHECK_EQ(act_hits, sdsa_moe);
+    CHECK_EQ(marks, moe_blocks + sdsa_moe);
+    CHECK_EQ(xp_next, 0);
+
+    /* 3. RADIANCE_ML5_ROUTER_PREFETCH=0 + preattn=1 + lane1_overlap (`ov`): neither fires. */
+    run_case("0", "1", true, &total, &route_hits, &act_hits, &marks, &xp_next, &moe_blocks, &sdsa_moe);
+    CHECK_EQ(total, 0);
+    CHECK_EQ(route_hits, 0);
+    CHECK_EQ(act_hits, 0);
+    CHECK_EQ(marks, moe_blocks);
+    CHECK_EQ(xp_next, 0);
+
+    if (old_rp) setenv("RADIANCE_ML5_ROUTER_PREFETCH", saved_rp.c_str(), 1);
+    else unsetenv("RADIANCE_ML5_ROUTER_PREFETCH");
+    if (old_pa) setenv("RADIANCE_MOE_PREATTN_PREFETCH", saved_pa.c_str(), 1);
+    else unsetenv("RADIANCE_MOE_PREATTN_PREFETCH");
+}
+
 RAD_TEST_MAIN()

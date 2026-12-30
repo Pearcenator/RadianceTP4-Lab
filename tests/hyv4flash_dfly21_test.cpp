@@ -1272,4 +1272,36 @@ TEST(hyv4flash_indexer_shard_rank_has_rows) {
     CHECK(!hyv4flash::ix_rank_has_shard_rows(3, 17));
 }
 
+/* When RADIANCE_MOE_PREATTN_PREFETCH=1 is active, hyv4flash must suppress xp_next across
+ * consecutive routed trunk layers so no layer double-fires xp (avoids layer <= x.last_layer
+ * false wraparound and duplicate SDMA copies). */
+TEST(hyv4flash_preattn_prefetch_suppresses_xp_next) {
+    const char* old = std::getenv("RADIANCE_MOE_PREATTN_PREFETCH");
+    const std::string saved = old ? old : "";
+    auto count_xp_next = [&](const char* val, int* out) {
+        if (val) setenv("RADIANCE_MOE_PREATTN_PREFETCH", val, 1);
+        else unsetenv("RADIANCE_MOE_PREATTN_PREFETCH");
+        MetaKV mk = make_hy4_meta(/*dfly21=*/true, /*lc_slots=*/7);
+        RadBuilder b{};
+        b.kv_block = 4;
+        add_bf16_experts(b);
+        RadBuildCtx ctx = spec_ctx(0, 1, 7);
+        REQUIRE_EQ(hyv4flash::declare(&b, mk.meta(), &ctx), RAD_OK);
+        const auto& m = *hyv4flash::models[rad_build_slot(&ctx)];
+        int linked = 0;
+        for (const auto& L : m.layers)
+            if (L.ffn.moe.xp_next != nullptr) ++linked;
+        *out = linked;
+    };
+    int n_unset = -1, n_zero = -1, n_one = -1;
+    count_xp_next(nullptr, &n_unset);
+    count_xp_next("0", &n_zero);
+    count_xp_next("1", &n_one);
+    CHECK(n_unset > 0);
+    CHECK(n_zero > 0);
+    CHECK_EQ(n_one, 0);
+    if (old) setenv("RADIANCE_MOE_PREATTN_PREFETCH", saved.c_str(), 1);
+    else unsetenv("RADIANCE_MOE_PREATTN_PREFETCH");
+}
+
 RAD_TEST_MAIN()

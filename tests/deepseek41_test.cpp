@@ -3938,9 +3938,13 @@ TEST(ds41_cast_dspark_ced_and_cvec_taps) {
 TEST(ds41_xp_next_chains_trunk_layers_only_when_opted_in) {
     const char* old = std::getenv("RADIANCE_DS41_XP_NEXT");
     const std::string saved = old ? old : "";
-    const auto declare_with = [&](const char* val) -> const deepseek41::Model* {
+    const char* old_pre = std::getenv("RADIANCE_MOE_PREATTN_PREFETCH");
+    const std::string saved_pre = old_pre ? old_pre : "";
+    const auto declare_with = [&](const char* val, const char* preattn) -> const deepseek41::Model* {
         if (val) setenv("RADIANCE_DS41_XP_NEXT", val, 1);
         else unsetenv("RADIANCE_DS41_XP_NEXT");
+        if (preattn) setenv("RADIANCE_MOE_PREATTN_PREFETCH", preattn, 1);
+        else unsetenv("RADIANCE_MOE_PREATTN_PREFETCH");
         Ds41Meta dm(2, false, true, 3);
         RadBuilder b;
         b.kv_block = 2;
@@ -3957,20 +3961,27 @@ TEST(ds41_xp_next_chains_trunk_layers_only_when_opted_in) {
         return m;
     };
     for (const char* off : { (const char*)nullptr, (const char*)"0" }) {
-        const deepseek41::Model* m = declare_with(off);
+        const deepseek41::Model* m = declare_with(off, nullptr);
         if (!m) continue;
         for (const auto& L : m->layers) CHECK(L.moe.xp_next == nullptr);
         CHECK(m->dsp.st[0].moe.xp_next == nullptr);
     }
-    const deepseek41::Model* m = declare_with("1");
-    if (m) {
+    if (const deepseek41::Model* m = declare_with("1", nullptr)) {
         CHECK(m->layers[0].moe.xp_next == &m->layers[1].moe);
         CHECK(m->layers[1].moe.xp_next == &m->layers[2].moe);
         CHECK(m->layers[2].moe.xp_next == nullptr);
         CHECK(m->dsp.st[0].moe.xp_next == nullptr);
     }
+    /* When both RADIANCE_DS41_XP_NEXT=1 and RADIANCE_MOE_PREATTN_PREFETCH=1 are set,
+     * xp_next must be suppressed so a layer never double-fires xp. */
+    if (const deepseek41::Model* m = declare_with("1", "1")) {
+        for (const auto& L : m->layers) CHECK(L.moe.xp_next == nullptr);
+        CHECK(m->dsp.st[0].moe.xp_next == nullptr);
+    }
     if (old) setenv("RADIANCE_DS41_XP_NEXT", saved.c_str(), 1);
     else unsetenv("RADIANCE_DS41_XP_NEXT");
+    if (old_pre) setenv("RADIANCE_MOE_PREATTN_PREFETCH", saved_pre.c_str(), 1);
+    else unsetenv("RADIANCE_MOE_PREATTN_PREFETCH");
 }
 
 /* W25-3: MoeQ::preattn_prefetch fires this layer's own xp prediction + mark only

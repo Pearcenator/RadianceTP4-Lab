@@ -885,6 +885,10 @@ struct MoeQ {
      * prefetch descriptor (xp.n_parts > 0, as declare() gates) and decode-sized rows
      * (<= 32, rad::kXpMaxRows); the caller gates on phase. Patch-only-on-done-word in
      * rad_expert_prefetch_step keeps outputs exact: a late or wrong prediction is unused. */
+    static bool preattn_prefetch_enabled() {
+        const char* e = std::getenv("RADIANCE_MOE_PREATTN_PREFETCH");
+        return e && std::strcmp(e, "1") == 0;
+    }
     void preattn_prefetch(RadCtx* c, rad_buf h, int64_t r0, int64_t rows, int64_t n_embd) const;
     /* The heat engine's handoff, after a step's last pass (step() says what it reports). */
     void route_report(RadCtx* c) const;
@@ -3198,8 +3202,7 @@ inline void MoeQ::shared_up(RadCtx* c_, int64_t T, int64_t r0, int64_t rows,
  * pass-relative. Only step-tall operands (residual stream, normed input) carry the offset. */
 inline void MoeQ::preattn_prefetch(RadCtx* c_, rad_buf h, int64_t r0, int64_t rows,
                                    int64_t n_embd) const {
-    const char* e = std::getenv("RADIANCE_MOE_PREATTN_PREFETCH");
-    if (!e || std::strcmp(e, "1") != 0) return;
+    if (!preattn_prefetch_enabled()) return;
     if (!c_ || !h || rows <= 0 || rows > 32 || n_embd <= 0 || xp.n_parts <= 0) return;
     (void)rad_expert_prefetch(c_, &xp, h, r0, rows, n_embd);
     (void)rad_expert_prefetch_mark(c_);
@@ -3240,8 +3243,10 @@ inline MoeQ::PassPrepState MoeQ::pass_prep(RadCtx* c_, int64_t T, int64_t r0, in
 
     /* The routed arm. */
     /* Predict the next routed layer's experts from this router's input, on the compute stream
-     * (rad_expert_prefetch). A failure only loses the prediction. */
-    if (xp_next && xp_next->xp.n_parts > 0)
+     * (rad_expert_prefetch). Suppressed when RADIANCE_MOE_PREATTN_PREFETCH=1 is active so a layer
+     * never double-fires xp (prevents layer <= x.last_layer false wraparound + double SDMA). A
+     * failure only loses the prediction. */
+    if (xp_next && xp_next->xp.n_parts > 0 && !preattn_prefetch_enabled())
         (void)rad_expert_prefetch(c_, &xp_next->xp, c.router_k ? w.route : w.h.x, r0, rows,
                                   c.router_k ? c.router_k : g.n_embd);
     /* Bind the block's own ecnt buffer, never the core's raw routing row: a raw-pointer operand
