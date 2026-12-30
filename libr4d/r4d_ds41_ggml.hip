@@ -44,6 +44,7 @@
 #include "r4d_ds41_ggml_mr.h"
 
 #include <cstdint>
+#include <cstdlib>
 #include <cstring>
 #include <type_traits>
 
@@ -3758,6 +3759,22 @@ constexpr unsigned gg_wm_lds(int bm) {
  * the fourth tile to pay at any row count. Every output keeps its K order either way, so the choice
  * never changes the bits. */
 int gg_wm_mt(int ty, bool moe, long long M, long long L, long long N, long long K) {
+    /* Dense decode bands for GG_IQ2_XXS (the WMMA type with a Wq form here):
+     * MT=1 (BM=16) for M in [RADIANCE_DS41_GGML_WM_MT1_MIN, 16) and MT=2 (BM=32)
+     * for M=17..32 -- MT=3/4 (BM=48/64) wastes most of the WMMA math on
+     * zero-padded rows there. MoE keeps MT=3/4 below; K order is unchanged. */
+    static const int wm_mt1_min = [] {
+        const char* e = std::getenv("RADIANCE_DS41_GGML_WM_MT1_MIN");
+        if (!e || !*e) return 6;
+        const int v = std::atoi(e);
+        return v < 0 ? 0 : v;
+    }();
+    if (!moe && ty == GG_IQ2_XXS && wm_mt1_min > 0 && M >= wm_mt1_min && M < 16) return 1;
+    static const bool wm_mt2 = [] {
+        const char* e = std::getenv("RADIANCE_DS41_GGML_WM_MT2");
+        return !e || !*e || std::atoi(e) != 0;
+    }();
+    if (!moe && wm_mt2 && ty == GG_IQ2_XXS && M > 16 && M <= 32) return 2;
     if (ty == GG_IQ1_S) return 4;
     if (ty != GG_IQ2_XXS || K < 1536) return 3;
     if (moe) return M >= 48 * L ? 4 : 3;
@@ -3776,8 +3793,10 @@ int gg_launch_wm_t(bool moe, bool f32out, RadStream s, GgTiledArgs A, dim3 grid)
 
 int gg_launch_wm(RadStream s, int ty, int mt, bool moe, bool f32out, const GgTiledArgs& A, dim3 grid) {
     switch (ty) {
-    case GG_IQ2_XXS: return mt == 4 ? gg_launch_wm_t<GG_IQ2_XXS, 4>(moe, f32out, s, A, grid)
-                                    : gg_launch_wm_t<GG_IQ2_XXS>(moe, f32out, s, A, grid);
+    case GG_IQ2_XXS: return mt == 1 ? gg_launch_wm_t<GG_IQ2_XXS, 1>(moe, f32out, s, A, grid)
+                             : mt == 2 ? gg_launch_wm_t<GG_IQ2_XXS, 2>(moe, f32out, s, A, grid)
+                             : mt == 4 ? gg_launch_wm_t<GG_IQ2_XXS, 4>(moe, f32out, s, A, grid)
+                                       : gg_launch_wm_t<GG_IQ2_XXS>(moe, f32out, s, A, grid);
     case GG_IQ1_S: return gg_launch_wm_t<GG_IQ1_S>(moe, f32out, s, A, grid);
     case GG_Q8_0: return gg_launch_wm_t<GG_Q8_0>(moe, f32out, s, A, grid);
     case GG_Q6_K: return gg_launch_wm_t<GG_Q6_K>(moe, f32out, s, A, grid);
