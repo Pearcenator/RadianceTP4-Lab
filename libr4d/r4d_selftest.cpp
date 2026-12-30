@@ -10627,7 +10627,7 @@ static void moe_iqr_multiwidth_case(const Plugin& pl) {
             /* At Mtok==4 (T=40), narrow cohort N=512 uses KW=4 while fused N=1792 uses KW=2
              * (<= 1 BF16 ULP reduction-order diff); Mtok==2 and prefill MAP are strictly 0-ULP. */
             const bool act_ok = (Mtok == 4) ? (max_ulp <= 1) : (diff_act == 0);
-            ok(std::string(label) + (ch ? " (chain=1)" : " (chain=0)"),
+            ok((std::string(label) + (ch ? " (chain=1)" : " (chain=0)")).c_str(),
                ok_ref && okm && act_ok && diff_dead == 0 && diff_tail == 0 && diff_ch == 0,
                "rc=" + std::to_string(rcm) + " diff_act=" + std::to_string(diff_act) +
                " max_ulp=" + std::to_string(max_ulp) +
