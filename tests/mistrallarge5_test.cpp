@@ -1155,9 +1155,12 @@ TEST(mistrallarge5_mtp_fusions_and_multiseq_pruning) {
             if (world == 2 || world == 4) {
                 CHECK_EQ(count_issued(is_r2, "all_reduce"), 0);
                 CHECK_EQ(count_issued(is_r2, "ar_rmsnorm"), 1);
-                /* TP4's round also runs the 4-rank en_ar_q + ar_ffn + hn_q had-quant
-                 * forms; TP2 runs two of them. */
-                CHECK_EQ(count_issued(is_r2, "ar_rmsnorm_had_quant_i8g"), world == 4 ? 3 : 2);
+                /* Both TP2 and TP4 now fuse latent MoE gather + AR + RMSNorm + had-quant into
+                 * ar_gather_rmsnorm_had_quant_i8g{,_4rank}, leaving 2 unfused ar_rmsnorm_had_quant_i8g. */
+                CHECK_EQ(count_issued(is_r2, "ar_rmsnorm_had_quant_i8g"), 2);
+                CHECK_EQ(count_issued(is_r2, world == 4
+                    ? "ar_gather_rmsnorm_had_quant_i8g_4rank"
+                    : "ar_gather_rmsnorm_had_quant_i8g"), 1);
             }
 
             /* 2. Multi-seq pruned history in long-context indexed mode (live_cols=2560 > 2048). */

@@ -14034,17 +14034,20 @@ TEST(draft_conf_skips_mover_refill_spikes) {
         /* Prefill step */
         f.step_commit(10);
         f.sch.step_finished();
+        auto run_decode_step = [&](int32_t tok, uint64_t promos) {
+            f.step_commit(tok);
+            Scheduler::BlockRow rows[4];
+            const int nb = f.sch.block_begin(8, 7, 0, 99, rows, 4);
+            CHECK_EQ(nb, 1);
+            CHECK(f.sch.block_query(1) != nullptr);
+            f.sch.block_end();
+            f.sch.step_finished(nullptr, /*synced=*/true, /*mover_promotions=*/promos);
+        };
         /* Warm kWarm=2 decode steps (rows=1) with <= 2 promotions, then 2 normal steps and
          * 3 refill-spike steps (> 2 promotions). */
-        for (int i = 0; i < 4; ++i) {
-            f.step_commit(11 + i);
-            f.sch.step_finished(nullptr, /*synced=*/true, /*mover_promotions=*/2);
-        }
+        for (int i = 0; i < 4; ++i) run_decode_step(11 + i, 2);
         const int64_t samples_before = f.sch.draft_conf_cost_samples(1);
-        for (int i = 0; i < 3; ++i) {
-            f.step_commit(20 + i);
-            f.sch.step_finished(nullptr, /*synced=*/true, /*mover_promotions=*/3);
-        }
+        for (int i = 0; i < 3; ++i) run_decode_step(20 + i, 3);
         *out_samples = f.sch.draft_conf_cost_samples(1) - samples_before;
         *out_skipped = f.sch.draft_conf_refill_skipped();
     };
