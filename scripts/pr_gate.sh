@@ -505,7 +505,11 @@ if not changed:
 selftest_src = Path("libr4d/r4d_selftest.cpp").read_text(errors="replace")
 sel_names = set(re.findall(r'\bsel\("([^"]+)"\)', selftest_src))
 sel_names |= set(re.findall(r'\b(?:gemm_case|require_row)\(\s*pl\s*,\s*"([^"]+)"', selftest_src))
-rows_src = Path("libr4d/r4d_rows.cpp").read_text(errors="replace")
+rows_src = "\n".join(
+    p.read_text(errors="replace")
+    for p in [Path("libr4d/r4d_rows.cpp"), *sorted(Path("libr4d").glob("*.inc"))]
+    if p.exists()
+)
 
 sym_to_rows = {}
 for m in re.finditer(r'(?:ROW_[A-Z0-9_]*\s*\(\s*|\{\s*)"([a-zA-Z0-9_]+)"\s*,\s*"[a-zA-Z0-9_]+".{0,1800}?\b(r4d_rad_[a-zA-Z0-9_]+)\b', rows_src, re.S):
