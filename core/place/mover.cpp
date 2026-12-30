@@ -844,9 +844,10 @@ int Mover::bind_compute_stream(RadStream s, int device) {
             mover_ = s;
             mover_shared_ = true;
         }
-        /* Not RAD_EVENT_LOCAL: its record releases at system scope to flush L2 before DMA reads. */
+        /* Not RAD_EVENT_LOCAL: both events release at system scope to flush L2 before the SDMA
+         * DMA queue reads (wb_) or writes uncached wtab clear words after wtab_patch (dma_after_). */
         if (!wb_) RAD_TRY(rad_event_create_as(&wb_, 0));
-        if (!dma_after_) RAD_TRY(rad_event_create_as(&dma_after_, RAD_EVENT_LOCAL));
+        if (!dma_after_) RAD_TRY(rad_event_create_as(&dma_after_, 0));
         if (!mover_dma_) {
             mover_dma_ = true;
             RAD_INFO("mover: stage and swap copies use the DMA queue");
