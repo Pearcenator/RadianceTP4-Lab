@@ -238,14 +238,15 @@ int HeatEngine::init(const Plan& plan, const HeatParams& params) {
         }
         RAD_INFO("heat engine: seeded %d local experts from the placement profile", seeded);
     }
-    /* Large-expert anti-thrash policy (RADIANCE_HEAT_LARGE_ANTITHRASH, default ON; =0 opts out):
-     * when movable/slab-managed units average >= 8 MiB and initial VRAM residency is below 60%,
-     * tighten hysteresis, lengthen decay, raise hot-cache admission heat, and cap swaps/step so
-     * PCIe DMA traffic is not wasted churning large experts across the link. Caller-supplied
-     * non-default params and explicit RADIANCE_HEAT_* env overrides always take precedence. */
+    /* Large-expert anti-thrash policy (RADIANCE_HEAT_LARGE_ANTITHRASH, opt-in =1; default OFF):
+     * when enabled and movable/slab-managed units average >= 8 MiB with initial VRAM residency
+     * below 60%, tighten hysteresis, lengthen decay, raise hot-cache admission heat, and cap
+     * swaps/step. Default OFF because capping moves-a-step at 8 slows domain switching on
+     * mixed workloads (verified -3.9 tok/s on DS41 3.19 bpw). Caller-supplied non-default
+     * params and explicit RADIANCE_HEAT_* env overrides always take precedence. */
     const bool large_antithrash_on = [] {
         const char* v = std::getenv("RADIANCE_HEAT_LARGE_ANTITHRASH");
-        return !v || !*v || std::strcmp(v, "0") != 0;
+        return v && *v && std::strcmp(v, "0") != 0;
     }();
     int64_t cls_units = 0, cls_res = 0, cls_bytes = 0;
     for (size_t u = 0; u < n; ++u) {
@@ -274,7 +275,7 @@ int HeatEngine::init(const Plan& plan, const HeatParams& params) {
     if (large_antithrash_active) {
         RAD_INFO("heat engine: large-expert anti-thrash active (mean unit %.2f MiB >= 8.00 MiB, "
                  "residency %.1f%% < 60%%): decay %.3f hysteresis %.2f admit-heat %.1f "
-                 "moves-a-step %d (RADIANCE_HEAT_LARGE_ANTITHRASH=0 to disable)",
+                 "moves-a-step %d (enabled via RADIANCE_HEAT_LARGE_ANTITHRASH=1)",
                  (double)mean_unit_bytes / (1024.0 * 1024.0), residency * 100.0,
                  (double)params_.decay, (double)params_.hysteresis,
                  (double)params_.admit_heat, params_.moves_per_step);
