@@ -39552,7 +39552,7 @@ static void ar_gather_rmsnorm_4rank_case(const Plugin& pl, const std::vector<int
         { 37, 3072, 8,  true,  false, true,  false }, /* generic TOPK=0, M>32 multi-row/block       */
     };
     for (const Shape& sh : shapes) {
-        const int64_t M = sh.M, n = sh.n, k = sh.k, T = M * k, grp = 128, nkb = n / grp;
+        const int64_t M = sh.M, n = sh.n, k = sh.k, Tr = M * k, grp = 128, nkb = n / grp;
         const std::string at = fmt(" M=%lld n=%lld top_k=%lld inv=%d ew=%s w=%s%s",
                                    (long long)M, (long long)n, (long long)k,
                                    sh.inv_given ? 1 : 0, sh.ew_f32 ? "f32" : "bf16",
@@ -39570,22 +39570,22 @@ static void ar_gather_rmsnorm_4rank_case(const Plugin& pl, const std::vector<int
             wf[(size_t)i] = 0.5f + (float)(rc() % 1000) / 1000.0f;
             wb[(size_t)i] = h_to_bf16(wf[(size_t)i]);
         }
-        std::vector<int32_t> sorted((size_t)T, -1);
+        std::vector<int32_t> sorted((size_t)Tr, -1);
         {
             std::vector<std::pair<int32_t, int32_t>> by;
-            for (int64_t i = 0; i < T; ++i)
+            for (int64_t i = 0; i < Tr; ++i)
                 if (rc() % 19) by.push_back({ (int32_t)(rc() % 64), (int32_t)i });
             std::sort(by.begin(), by.end());
             for (size_t i = 0; i < by.size(); ++i) sorted[i] = by[i].second;
         }
-        std::vector<int32_t> inv((size_t)T, -1);
-        for (int64_t i = 0; i < T; ++i) {
+        std::vector<int32_t> inv((size_t)Tr, -1);
+        for (int64_t i = 0; i < Tr; ++i) {
             const int32_t f = sorted[(size_t)i];
-            if (f >= 0 && f < T) inv[(size_t)f] = (int32_t)i;
+            if (f >= 0 && f < Tr) inv[(size_t)f] = (int32_t)i;
         }
-        std::vector<float> ewf((size_t)T);
-        std::vector<uint16_t> ewb((size_t)T);
-        for (int64_t i = 0; i < T; ++i) {
+        std::vector<float> ewf((size_t)Tr);
+        std::vector<uint16_t> ewb((size_t)Tr);
+        for (int64_t i = 0; i < Tr; ++i) {
             ewf[(size_t)i] = (float)(rc() % 1000 + 1) / 1024.0f;
             ewb[(size_t)i] = h_to_bf16(ewf[(size_t)i]);
         }
@@ -39602,8 +39602,8 @@ static void ar_gather_rmsnorm_4rank_case(const Plugin& pl, const std::vector<int
             x.rounds = 4; x.overlap = sh.overlap ? 1 : 0; x.ps = ps;
             StXorShift64 rnd(0x9E3779B97F4A7C15ull ^ ((uint64_t)(r + 1) * 0x9E3779B97F4A7C15ull) ^
                              ((uint64_t)M * 1315423911ull) ^ ((uint64_t)n * 2654435761ull));
-            std::vector<uint16_t> ye((size_t)(T * n));
-            for (int64_t i = 0; i < T; ++i) {
+            std::vector<uint16_t> ye((size_t)(Tr * n));
+            for (int64_t i = 0; i < Tr; ++i) {
                 const int64_t tok = sorted[(size_t)i] >= 0 ? sorted[(size_t)i] / k : 0;
                 for (int64_t e = 0; e < n; ++e)
                     ye[(size_t)(i * n + e)] = ar_nc_bits((int)(M % 2), r, tok * n + e, rnd());
@@ -39623,10 +39623,10 @@ static void ar_gather_rmsnorm_4rank_case(const Plugin& pl, const std::vector<int
                 }
             }
             x.buf = {
-                ar_nc_buf(RAD_BF16, { T, n }, ye),
+                ar_nc_buf(RAD_BF16, { Tr, n }, ye),
                 sh.ew_f32 ? ar_nc_buf(RAD_F32, { M, k }, ewf)
                           : ar_nc_buf(RAD_BF16, { M, k }, ewb),
-                ar_nc_buf(RAD_I32, { T }, sh.inv_given ? inv : sorted),
+                ar_nc_buf(RAD_I32, { Tr }, sh.inv_given ? inv : sorted),
                 sh.w_f32 ? ar_nc_buf(RAD_F32, { n }, wf)
                          : ar_nc_buf(RAD_BF16, { n }, wb),
                 ar_nc_buf(RAD_I8, { M, n }, q0, true),
