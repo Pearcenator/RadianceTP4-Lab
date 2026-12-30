@@ -1940,6 +1940,19 @@ extern "C" int RAD_AR_FN(rad_ar_twoshot_3rank_exact)(const RadArgs* a, RadStream
     return RAD_OK;
 }
 
+/* RADIANCE_AR_EXACT_CODED: -1 unset (size threshold + lane rule below),
+ * 0 force the plain two-shot, 1 force the coded form wherever it fits.
+ * Cached: every rank must agree, and the value must not move mid-run. */
+static inline int ar_exact_coded_env() {
+    static const int v = [] {
+        const char* e = std::getenv("RADIANCE_AR_EXACT_CODED");
+        if (!e || !*e) return -1;
+        const int x = std::atoi(e);
+        return x < 0 ? -1 : (x ? 1 : 0);
+    }();
+    return v;
+}
+
 extern "C" int RAD_AR_FN(rad_ar_twoshot_4rank_exact)(const RadArgs* a, RadStream s) {
     ArCall c;
     int rc = ar_setup(a, &c, 1);
@@ -1967,7 +1980,9 @@ extern "C" int RAD_AR_FN(rad_ar_twoshot_4rank_exact)(const RadArgs* a, RadStream
 #endif
         const bool lane = RAD_AR_FN(geti_or)(a, "overlap", 0) == 1;
 #if RAD_AR_EXTENDED
-        const bool want_coded = lane || (!in->host && (long long)n * in->esize >= 262144LL);
+        const int coded_env = ar_exact_coded_env();
+        const bool want_coded = coded_env == 1 ||
+            (coded_env != 0 && (lane || (!in->host && (long long)n * in->esize >= 262144LL)));
         if (weights && !in->host && want_coded && RAD_AR_FN(geti_or)(a, "coded", 1) != 0 &&
             RAD_AR_FN(ar_twoshot_4rank_coded_w_ok)(n, in->dtype, in->slot16, weights)) {
             const long gate = link_gate(a), early = off + n < c.numel ? 0L : gate;
@@ -1985,7 +2000,7 @@ extern "C" int RAD_AR_FN(rad_ar_twoshot_4rank_exact)(const RadArgs* a, RadStream
         }
         if (!weights && want_coded && RAD_AR_FN(geti_or)(a, "coded", 1) != 0 &&
 #else
-        if (lane && RAD_AR_FN(geti_or)(a, "coded", 1) != 0 &&
+        if (lane && ar_exact_coded_env() != 0 && RAD_AR_FN(geti_or)(a, "coded", 1) != 0 &&
 #endif
             RAD_AR_FN(ar_twoshot_coded_ok)(n, in->dtype, 4, in->slot16)) {
             const long gate = link_gate(a), early = (in->host || off + n < c.numel) ? 0L : gate;
