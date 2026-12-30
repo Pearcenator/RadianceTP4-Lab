@@ -127,11 +127,12 @@ public:
      * run-to-run on-vs-on BF16 verify-shape drift. Default slope 0.095 = 1.55ms / 16.3ms on TP4 R9700. */
     bool static_policy = false;
     double static_row_cost = 0.095;
-    /* RADIANCE_DRAFT_CONF_SKIP_REFILL=0 disables skipping decode step_time() samples when the
-     * mover executed > kRefillSkipPromos promotions during the step (default ON). Not touched by
-     * reset(). */
+    /* RADIANCE_DRAFT_CONF_SKIP_REFILL=1 skips decode step_time() samples when the mover
+     * executed > kRefillSkipPromos promotions during the step (opt-in; default OFF because
+     * steady-state heat turnover on partial-residency MoEs regularly exceeds 2 promotions/step
+     * and skipping them biases DraftConf toward small K). Not touched by reset(). */
     static constexpr uint64_t kRefillSkipPromos = 2;
-    bool skip_refill = true;
+    bool skip_refill = false;
     int64_t refill_skipped() const { return refill_skipped_; }
     void note_refill_skipped() { ++refill_skipped_; }
     /* Whether the head drafts this cycle. */

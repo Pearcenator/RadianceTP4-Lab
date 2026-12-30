@@ -14051,8 +14051,13 @@ TEST(draft_conf_skips_mover_refill_spikes) {
         *out_samples = f.sch.draft_conf_cost_samples(1) - samples_before;
         *out_skipped = f.sch.draft_conf_refill_skipped();
     };
+    int64_t delta_default = -1, skip_default = -1;
+    run_case(nullptr, &delta_default, &skip_default);
+    CHECK_EQ(delta_default, (int64_t)3);
+    CHECK_EQ(skip_default, (int64_t)0);
+
     int64_t delta_on = -1, skip_on = -1;
-    run_case(nullptr, &delta_on, &skip_on);
+    run_case("1", &delta_on, &skip_on);
     CHECK_EQ(delta_on, (int64_t)0);
     CHECK_EQ(skip_on, (int64_t)3);
 
