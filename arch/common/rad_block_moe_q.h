@@ -1967,14 +1967,15 @@ inline int MoeQ::declare(RadBuilder* b, Names& nm, const Geom& geom, int l,
                    {w.eff.x, w.sorted, w.eoff}, {w.edn});
         if (!op_gu || !op_dn) return RAD_E_INVAL;
     } else {
-    /* ---- multi-width same-rate IQR fusion (opt-in RADIANCE_MOE_IQR_MULTIWIDTH=1): group
-     * consecutive cohorts with identical IQR encoding/rate into one launch per projection so
+    /* ---- multi-width same-rate IQR fusion (default ON, opt-out RADIANCE_MOE_IQR_MULTIWIDTH=0):
+     * group consecutive cohorts with identical IQR encoding/rate into one launch per projection so
      * variable-width pruned layers (e.g. ML5 Route 1 blk.7..37) fuse 4 w1 launches into 1 and
      * 4 w2 launches into 2, and re-enable prefetch_routed on multi-cohort down tables. */
     const bool mw_env_on = [] {
         const char* e = std::getenv("RADIANCE_MOE_IQR_MULTIWIDTH");
-        return e && (std::strcmp(e, "1") == 0 || std::strcmp(e, "true") == 0 ||
-                     std::strcmp(e, "True") == 0 || std::strcmp(e, "TRUE") == 0);
+        if (!e || !*e) return true;
+        return !(std::strcmp(e, "0") == 0 || std::strcmp(e, "false") == 0 ||
+                 std::strcmp(e, "False") == 0 || std::strcmp(e, "FALSE") == 0);
     }();
     const bool can_mw = mw_env_on && cohorts.size() > 1 && ncls == 2 && !c.cyclic6 &&
                         !c.calib && !c.calib_exp_hook.fn && !down_codebook_fp8 && a8 && rot;
