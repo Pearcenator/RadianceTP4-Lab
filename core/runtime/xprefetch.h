@@ -35,11 +35,14 @@ namespace rad {
 
 constexpr int kXpSlots      = 2;    /* default TP1 copies a layer: the link fits about two units */
 constexpr int kXpGroups     = 3;    /* default TP1 ring groups */
-constexpr int kXpTp4Slots   = 4;    /* TP4 copies a layer (~2 MiB/rank experts) */
+constexpr int kXpTp4Slots   = 8;    /* TP4 copies a layer: up to eight units between the marks */
 constexpr int kXpTp4Groups  = 4;    /* TP4 ring groups */
-constexpr int kXpMaxSlots   = 4;    /* compile-time upper bound for structs/kernels */
+constexpr int kXpMaxSlots   = 8;    /* compile-time upper bound for structs/kernels */
 constexpr int kXpMaxGroups  = 4;    /* compile-time upper bound for structs/kernels */
-constexpr int kXpMaxRows    = 32;   /* decode passes; a wider pass makes no prediction */
+constexpr int kXpMaxRows    = 64;   /* decode passes; a wider pass makes no prediction */
+/* Ring cap for the multi-rank stage: 256 MiB by default (RADIANCE_XP_RING_MIB
+ * overrides); pool slots wider than cap / (groups * slots) are not staged. */
+constexpr int64_t kXpRingCapBytes = (int64_t)256 << 20;
 constexpr int kXpMaxK       = 16;
 constexpr int kXpMaxNe      = 512;
 constexpr int kXpMaxEmbd    = 8192;  /* widest router input xp_logits serves (5632 Flash, 6656, 8192) */

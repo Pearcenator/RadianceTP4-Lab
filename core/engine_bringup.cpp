@@ -2769,9 +2769,12 @@ int Engine::plan() {
              * pool, one rank (or TP>1 with opt-in RADIANCE_XP_TP4=1 using single-queue lane 0),
              * not --deterministic, and a spare DMA engine (asked before the free reading below,
              * so its queue is already counted there). */
+            /* Multi-rank prefetch: RADIANCE_TP_XP_SDMA wins, then the legacy
+             * RADIANCE_XP_TP4; unset defaults on (xp_open no-ops without pools). */
             const bool xp_tp4 = [] {
-                const char* e = getenv("RADIANCE_XP_TP4");
-                return e && e[0] && atoi(e) > 0;
+                if (const char* e = getenv("RADIANCE_TP_XP_SDMA"); e && e[0]) return atoi(e) > 0;
+                if (const char* e = getenv("RADIANCE_XP_TP4"); e && e[0]) return atoi(e) > 0;
+                return true;
             }();
             const bool xp_sq = cfg_.tp > 1 || [] {
                 const char* e = getenv("RADIANCE_XP_SINGLE_QUEUE");
@@ -4100,9 +4103,11 @@ int Engine::start() {
      * running single-queue on lane 0 (no second AQL compute queue, zero MES pipe-0 contention)
      * with widened ring slots (kXpTp4Slots x kXpTp4Groups) and multiplicity-descending miss sort. */
     {
+        /* As in plan(): RADIANCE_TP_XP_SDMA wins, then RADIANCE_XP_TP4, default on. */
         const bool xp_tp4 = [] {
-            const char* e = getenv("RADIANCE_XP_TP4");
-            return e && e[0] && atoi(e) > 0;
+            if (const char* e = getenv("RADIANCE_TP_XP_SDMA"); e && e[0]) return atoi(e) > 0;
+            if (const char* e = getenv("RADIANCE_XP_TP4"); e && e[0]) return atoi(e) > 0;
+            return true;
         }();
         const bool xp_sq = cfg_.tp > 1 || [] {
             const char* e = getenv("RADIANCE_XP_SINGLE_QUEUE");
@@ -4119,6 +4124,8 @@ int Engine::start() {
         const int xp_groups = cfg_.tp > 1 ? kXpTp4Groups : kXpGroups;
         if (!cfg_.deterministic && (cfg_.tp == 1 || (cfg_.tp > 1 && xp_tp4)))
             for (auto& r : ranks_) {
+                /* Host-tiered only: an all-VRAM model has no pinned expert pools. */
+                if (r->plan.strategy == Strategy::AllVram || cfg_.host_pool_mib == 0) continue;
                 RAD_TRY(rad_dev_set(r->device));
                 uint64_t lo[kXpMaxPools], hi[kXpMaxPools], st[kXpMaxPools];
                 const int n = r->mover.pool_ranges(lo, hi, st, kXpMaxPools);

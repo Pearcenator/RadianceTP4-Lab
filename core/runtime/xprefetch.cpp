@@ -5,6 +5,7 @@
 
 #include <algorithm>
 #include <chrono>
+#include <cstdlib>
 #include <cpuid.h>
 #include <cstring>
 #include <immintrin.h>
@@ -154,8 +155,16 @@ void Ctx::xp_open(const uint64_t* lo, const uint64_t* hi, const uint64_t* stride
     x->single_queue = single_queue;
     x->slots = std::clamp(max_slots, 1, kXpMaxSlots);
     x->groups = std::clamp(groups, 2, kXpMaxGroups);
+    /* Ring capped at kXpRingCapBytes (256 MiB default, RADIANCE_XP_RING_MIB
+     * overrides); only pool slots that fit the per-slot share are staged. */
+    int64_t ring_cap = kXpRingCapBytes;
+    if (const char* ring_env = std::getenv("RADIANCE_XP_RING_MIB"); ring_env && *ring_env) {
+        const long v = std::strtol(ring_env, nullptr, 10);
+        if (v >= 16) ring_cap = v * ((int64_t)1 << 20);
+    }
+    const uint64_t slot_max = (uint64_t)(ring_cap / ((int64_t)x->groups * x->slots));
     for (int i = 0; i < n && x->pools.n < kXpMaxPools; ++i) {
-        if (stride[i] == 0 || stride[i] > kXpMaxUnit || hi[i] < lo[i]) continue;
+        if (stride[i] == 0 || stride[i] > kXpMaxUnit || stride[i] > slot_max || hi[i] < lo[i]) continue;
         x->pools.lo[x->pools.n] = lo[i];
         x->pools.hi[x->pools.n] = hi[i];
         x->pools.stride[x->pools.n] = stride[i];
