@@ -4598,6 +4598,151 @@ __global__ __launch_bounds__(THR) void ar_rmsnorm_had_quant_i8g_wide_kernel(
     if (CH::on) r4d_chain_done();
 }
 
+// Four-rank exact one-shot all-reduce with a MoE-gather prologue and group-128 (FWHT128) int8
+// quantisation epilogue (ar_gather_rmsnorm_had_quant_i8g_4rank). The local gather value is the
+// bf16-rounded weighted sum fq_gather_word8 computes (ascending slot order, exactly moe_gather's
+// per-rank partial), pushed on the wide transport; the fold is fq_fold_word8's ascending-rank FP32
+// sum with a single bf16 RNE rounding, so the row is byte-identical to moe_gather + the four-rank
+// exact all-reduce + rmsnorm_had_quant_i8g (group 128). Decode/verify only: M <= 64, group 128,
+// wire 0. The gather is recomputed for the fold instead of staging every row in LDS, which keeps
+// the launch at one row of dynamic LDS whatever the grid.
+template <int WS>
+struct FqGatherWideKargs {
+    const uint16_t*   ye;
+    const void*       ew;
+    const int*        sorted_or_inv;
+    const void*       w;
+    uint8_t*          q;
+    float*            s;
+    uint16_t*         y;
+    uint16_t*         x_out;
+    R4DArWidePeers<int4, WS - 1> peers;
+    const int4*       my_base;
+    unsigned int*     my_flags;
+    unsigned int*     seq_ctrs;
+    long long*        gate;
+    unsigned int*     gate_ctr;
+    int               M;
+    uint32_t          n;
+    int               top_k;
+    uint32_t          nkb;
+    float             eps;
+    float             wadd;
+    uint32_t          ye_ld;
+    uint32_t          ew_ld;
+    uint32_t          y_ld;
+    uint32_t          x_ld;
+    uint32_t          q_ld;
+    uint32_t          s_ld;
+    int               slot_stride16;
+    int               rank;
+    int               drain;
+    int               acq;
+    int               pub;
+};
+static_assert(sizeof(FqGatherWideKargs<4>) <= RAD_CHAIN_KARG_OFF,
+              "FqGatherWideKargs overlaps chain record");
+
+template <bool EW_F32, bool WF32, int TOPK, uint32_t THR, int WS, class CH = R4dUnchained>
+__global__ __launch_bounds__(THR) void ar_gather_rmsnorm_had_quant_i8g_4rank_kernel(
+    FqGatherWideKargs<WS> K_arg) {
+    (void)K_arg;
+    if (CH::on) r4d_chain_wait();
+    constexpr int NPEERS = WS - 1;
+    extern __shared__ uint16_t rowbuf[];
+    __shared__ alignas(16) float lds[THR / kWave];
+    __shared__ unsigned int s_seq, s_slot;
+    __shared__ long long s_gate_word;
+    const int b = (int)blockIdx.x, nb = (int)gridDim.x;
+    const uint32_t tid = threadIdx.x;
+    int r0, r1;
+    {
+        const FqGatherWideKargs<WS>& K0 = K_arg;
+        const long long gw = r4d_ar_link_word(K0.gate, tid);
+        if (tid == 0u) s_gate_word = gw;
+        r0 = (int)(((long)b * K0.M) / nb);
+        r1 = (int)(((long)(b + 1) * K0.M) / nb);
+        r4d_ar_seq_take(K0.seq_ctrs, R4D_AR_WIDE_MAX_BLOCKS, s_seq, s_slot);
+    }
+    const unsigned int parity = s_slot;
+    const int rank = K_arg.rank;
+    const int wpr = (int)(K_arg.n >> 3);
+    {
+        int4* ps[NPEERS];
+#pragma unroll
+        for (int p = 0; p < NPEERS; ++p)
+            ps[p] = K_arg.peers.scratch[p] +
+                    ((size_t)parity * WS + rank) * (size_t)K_arg.slot_stride16;
+        for (int row = r0; row < r1; ++row) {
+            for (int k = (int)tid; k < wpr; k += (int)THR) {
+                const int4 v = fq_gather_word8<EW_F32, TOPK, false>(
+                    K_arg.ye, K_arg.ew, K_arg.sorted_or_inv, nullptr, nullptr, row, 0,
+                    K_arg.top_k, K_arg.ye_ld, K_arg.ew_ld, k);
+#pragma unroll
+                for (int p = 0; p < NPEERS; ++p) ps[p][(size_t)row * wpr + k] = v;
+            }
+            if (row + 1 < r1) __syncthreads();
+        }
+    }
+    {
+        R4DArWidePeers<int4, NPEERS> peers;
+#pragma unroll
+        for (int p = 0; p < NPEERS; ++p) {
+            peers.scratch[p] = K_arg.peers.scratch[p];
+            peers.flags[p]   = K_arg.peers.flags[p];
+            peers.rank[p]    = K_arg.peers.rank[p];
+        }
+        r4d_ar_handshake_lds<WS>(peers, K_arg.my_flags, b, rank, 2u * s_seq, K_arg.drain,
+                                 K_arg.acq, K_arg.pub);
+        r4d_chain_flush_scalar();  // post-peer-acquire K$ invalidate: scalar Kargs re-reads below must not serve stale K$ entries
+        r4d_ar_link_landed(K_arg.gate, (tid == 0u) ? s_gate_word : 0LL, K_arg.gate_ctr,
+                           (unsigned int)nb, tid);
+    }
+    {
+        const int4* src4[WS];
+#pragma unroll
+        for (int r = 0; r < WS; ++r)
+            src4[r] = K_arg.my_base + ((size_t)parity * WS + r) * (size_t)K_arg.slot_stride16;
+        int4* const x_out4 = (int4*)K_arg.x_out;
+        const int x_wpr = (int)(K_arg.x_ld >> 3);
+        for (int row = r0; row < r1; ++row) {
+            for (int k = (int)tid; k < wpr; k += (int)THR) {
+                const int4 local = fq_gather_word8<EW_F32, TOPK, false>(
+                    K_arg.ye, K_arg.ew, K_arg.sorted_or_inv, nullptr, nullptr, row, 0,
+                    K_arg.top_k, K_arg.ye_ld, K_arg.ew_ld, k);
+                float acc[8];
+#pragma unroll
+                for (int j = 0; j < 8; ++j) acc[j] = 0.0f;
+#pragma unroll
+                for (int r = 0; r < WS; ++r) {
+                    const int4 v = (r == rank) ? local : src4[r][(size_t)row * wpr + k];
+                    const uint16_t* pv = reinterpret_cast<const uint16_t*>(&v);
+#pragma unroll
+                    for (int j = 0; j < 8; ++j) acc[j] += bf2f(pv[j]);
+                }
+                int4 folded;
+                uint16_t* pa = reinterpret_cast<uint16_t*>(&folded);
+#pragma unroll
+                for (int j = 0; j < 8; ++j) pa[j] = (uint16_t)(bf16_hi_rne_nan(acc[j]) >> 16);
+                ((int4*)rowbuf)[k] = folded;
+                if (x_out4) x_out4[(size_t)row * x_wpr + k] = folded;
+            }
+            __syncthreads();
+            const float ss = lanes_sumsq(rowbuf, K_arg.n);
+            const float rs = rsqrtf(block_sum<THR / kWave>(ss, lds) / (float)K_arg.n +
+                                    K_arg.eps);
+            norm_quant_row<WF32, THR, true, 1u, true>(
+                rowbuf, K_arg.w,
+                K_arg.y ? K_arg.y + (size_t)row * K_arg.y_ld : nullptr,
+                K_arg.q + (size_t)row * K_arg.q_ld, K_arg.s, (size_t)row * K_arg.s_ld,
+                K_arg.n, K_arg.nkb, rs, K_arg.wadd);
+            if (row + 1 < r1) __syncthreads();
+        }
+    }
+    if (CH::on) r4d_chain_done();
+}
+
+
 // Shared exact sandwich epilogue over an LDS-staged folded bf16 row:
 //   post-norm(w_post, post_eps, wadd) -> residual += pv -> pre-norm(w, eps, wadd) -> Hadamard/i8g.
 // Caller must have populated rowbuf[0..n) and issued __syncthreads(). Reads only LDS for both
@@ -6220,6 +6365,129 @@ extern "C" int r4d_ar_rmsnorm_4rank(
 #undef R4D_AR4_T
 #undef R4D_AR4_C
 #undef R4D_AR4_L
+    return hipGetLastError() == hipSuccess ? 0 : -4;
+}
+
+// Four-rank exact one-shot all-reduce with a MoE-gather prologue + group-128 Hadamard int8
+// quantisation (ar_gather_rmsnorm_had_quant_i8g_4rank). Decode/verify only (M <= 64); `sorted_or_inv`
+// is the inverse table when `inv_given` is non-zero, otherwise sorted_tok (the entry builds the
+// inverse once for the whole launch, so the kernel always reads inv).
+extern "C" int r4d_ar_gather_rmsnorm_had_quant_i8g_4rank(
+    long peer_scratch0, long peer_scratch1, long peer_scratch2,
+    long peer_flags0, long peer_flags1, long peer_flags2,
+    long my_scratch, long my_flags, long seq_ctrs, long slot_stride16,
+    long ye, long ew, long sorted_or_inv, long w, long q, long s, long y, long x_out,
+    int M, int n, int top_k, float eps, float wadd, int w_f32, int ew_f32,
+    int ye_ld, int ew_ld, int y_ld, int x_ld, int q_ld, int s_ld,
+    int rank, long stream, int nblocks, int drain, int acq, int pub,
+    long gate, long gate_ctr, int chain) {
+    constexpr int WS = 4, NPEERS = WS - 1;
+    const long ps[NPEERS] = { peer_scratch0, peer_scratch1, peer_scratch2 };
+    const long pf[NPEERS] = { peer_flags0, peer_flags1, peer_flags2 };
+    if (!ye || !ew || !sorted_or_inv || !w || !q || !s) return -1;
+    if (!my_scratch || !my_flags || !seq_ctrs) return -1;
+    if (gate && !gate_ctr) return -1;
+    if (rank < 0 || rank >= WS) return -1;
+    if (M <= 0 || M > 64 || n <= 0 || top_k < 1 || top_k > 64) return -2;
+    if (n % (int)kGroup) return -12;
+    if ((size_t)n * sizeof(uint16_t) > 56 * 1024) return -6;
+    if ((long)M * n / 8 > slot_stride16) return -7;
+    if (!ye_ld) ye_ld = n;
+    if (!ew_ld) ew_ld = top_k;
+    if (!y_ld) y_ld = n;
+    if (!x_ld) x_ld = n;
+    if (!q_ld) q_ld = n;
+    if ((ye_ld % 8) || (((uintptr_t)ye & 15u) != 0u)) return -5;
+    if (x_out && ((x_ld % 8) || (((uintptr_t)x_out & 15u) != 0u))) return -5;
+    const int nkb = n / (int)kGroup;
+    if (!s_ld) s_ld = nkb;
+
+    R4DArWidePeers<int4, NPEERS> peers{};
+    for (int i = 0; i < NPEERS; ++i) {
+        if (!ps[i] || !pf[i]) return -1;
+        peers.scratch[i] = (int4*)ps[i];
+        peers.flags[i] = (unsigned int*)pf[i];
+        peers.rank[i] = i < rank ? i : i + 1;
+    }
+    int nb = nblocks < 1 ? 1 : nblocks;
+    if (nb > M) nb = M;
+    if (nb > R4D_AR_WIDE_MAX_BLOCKS) nb = R4D_AR_WIDE_MAX_BLOCKS;
+    try {
+        const long slot_bytes = 2L * WS * slot_stride16 * 16;
+        const long flag_bytes = (long)nb * WS * (long)sizeof(unsigned int);
+        r4d_ar_check_extent(my_scratch, slot_bytes,
+                            "ar_gather_rmsnorm_had_quant_i8g_4rank", "my_scratch");
+        r4d_ar_check_extent(my_flags, flag_bytes,
+                            "ar_gather_rmsnorm_had_quant_i8g_4rank", "my_flags");
+        r4d_ar_check_extent(seq_ctrs, 2L * R4D_AR_WIDE_MAX_BLOCKS * (long)sizeof(unsigned int),
+                            "ar_gather_rmsnorm_had_quant_i8g_4rank", "seq_ctrs");
+        for (int i = 0; i < NPEERS; ++i) {
+            r4d_ar_check_extent(ps[i], slot_bytes,
+                                "ar_gather_rmsnorm_had_quant_i8g_4rank", "peer scratch");
+            r4d_ar_check_extent(pf[i], flag_bytes,
+                                "ar_gather_rmsnorm_had_quant_i8g_4rank", "peer flags");
+        }
+    } catch (...) {
+        return -8;
+    }
+
+    FqGatherWideKargs<WS> K;
+    std::memset(&K, 0, sizeof(K));
+    K.ye             = (const uint16_t*)ye;
+    K.ew             = (const void*)ew;
+    K.sorted_or_inv  = (const int*)sorted_or_inv;
+    K.w              = (const void*)w;
+    K.q              = (uint8_t*)q;
+    K.s              = (float*)s;
+    K.y              = (uint16_t*)y;
+    K.x_out          = (uint16_t*)x_out;
+    K.peers          = peers;
+    K.my_base        = (const int4*)my_scratch;
+    K.my_flags       = (unsigned int*)my_flags;
+    K.seq_ctrs       = (unsigned int*)seq_ctrs;
+    K.gate           = (long long*)gate;
+    K.gate_ctr       = (unsigned int*)gate_ctr;
+    K.M              = M;
+    K.n              = (uint32_t)n;
+    K.top_k          = top_k;
+    K.nkb            = (uint32_t)nkb;
+    K.eps            = eps;
+    K.wadd           = wadd;
+    K.ye_ld          = (uint32_t)ye_ld;
+    K.ew_ld          = (uint32_t)ew_ld;
+    K.y_ld           = (uint32_t)y_ld;
+    K.x_ld           = (uint32_t)x_ld;
+    K.q_ld           = (uint32_t)q_ld;
+    K.s_ld           = (uint32_t)s_ld;
+    K.slot_stride16  = (int)slot_stride16;
+    K.rank           = rank;
+    K.drain          = drain;
+    K.acq            = acq;
+    K.pub            = pub;
+
+    const int thr = (n == 2048) ? 256 : r4d_act_threads(M, n);
+    const size_t lds_bytes = (size_t)n * sizeof(uint16_t);
+#define R4D_AGH4_LAUNCH(EF, WF, TK, T, CH)                                                          \
+    R4D_EMIT((hipStream_t)stream,                                                                    \
+             (ar_gather_rmsnorm_had_quant_i8g_4rank_kernel<EF, WF, TK, T, WS, CH>),                 \
+             dim3((uint32_t)nb), dim3(T), lds_bytes, K)
+#define R4D_AGH4_C(EF, WF, TK, T)                                                                    \
+    do { if (chain) R4D_AGH4_LAUNCH(EF, WF, TK, T, r4dchain);                                       \
+         else       R4D_AGH4_LAUNCH(EF, WF, TK, T, R4dUnchained); } while (0)
+#define R4D_AGH4_T(EF, WF, TK)                                                                       \
+    do { if (thr == 256)      R4D_AGH4_C(EF, WF, TK, 256);                                          \
+         else if (thr == 512) R4D_AGH4_C(EF, WF, TK, 512);                                          \
+         else                 R4D_AGH4_C(EF, WF, TK, 1024); } while (0)
+    if (top_k == 10) {
+        if (ew_f32) { if (w_f32) R4D_AGH4_T(true, true, 10); else R4D_AGH4_T(true, false, 10); }
+        else        { if (w_f32) R4D_AGH4_T(false, true, 10); else R4D_AGH4_T(false, false, 10); }
+    } else {
+        if (ew_f32) { if (w_f32) R4D_AGH4_T(true, true, 0); else R4D_AGH4_T(true, false, 0); }
+        else        { if (w_f32) R4D_AGH4_T(false, true, 0); else R4D_AGH4_T(false, false, 0); }
+    }
+#undef R4D_AGH4_T
+#undef R4D_AGH4_C
+#undef R4D_AGH4_LAUNCH
     return hipGetLastError() == hipSuccess ? 0 : -4;
 }
 

@@ -2464,6 +2464,13 @@ static const RadConstraint cArGatherRmsNormHadQuantIq8r[] = {
     C_EQ("world_size", 2),
     C_P2P,
 };
+/* Four-rank decode/verify form: group 128 only, wide one-shot transport, M <= 64. */
+static const RadConstraint cArGatherRmsNormHadQuantI8g4[] = {
+    C_GE("M", 1), C_LE("M", 64), C_DIV("n", R4D_I8_GROUP), C_EQ("group", R4D_I8_GROUP),
+    C_LE("n", 28672), C_GE("top_k", 1), C_LE("top_k", 64), C_IN("dtype", "bf16"),
+    C_EQ("world_size", 4), C_EQ("wire", 0),
+    C_P2P,
+};
 /* hc_write's own bounds plus the all-reduce's: `n DIV 8` because `y` is pushed as 16B words, and
  * world_size 2 because the handshake is one peer flag per block. */
 /* The same at four ranks, exact one-shot wide transport (LDS-staged row, n <= 28672). */
@@ -6552,6 +6559,12 @@ ROW_DEV("ar_gather_rmsnorm_had_quant_iq8r", "ar_gather_rmsnorm_had_quant_i8g", "
     "bf16 y_expert, f32/bf16 expert_w and norm gain, i32 sorted/inv; int8 codes and f32 scales per 256 columns out",
     R4D_PRIO_ONLY, cArGatherRmsNormHadQuantIq8r, ROW(tAr), nullptr, r4d_rad_ar_ln_init, r4d_rad_ar_fini, r4d_rad_ar_gather_rmsnorm_had_quant_i8g, r4d_rad_ar_gather_rmsnorm_had_quant_i8g_scratch, nullptr, nullptr, r4d_shape_ar_gather_rmsnorm_had_quant_i8g),
 
+ROW_DEV("ar_gather_rmsnorm_had_quant_i8g_4rank", "ar_gather_rmsnorm_had_quant_i8g", "quant",
+    "moe_gather, four-rank exact one-shot all-reduce, RMS norm, 128-wide Hadamard and per-(row, 128) int8 quantisation in one kernel",
+    "exactly 4 ranks, all peer-accessible; decode/verify M <= 64; n a multiple of 128 (n <= 28672) and group 128; top_k 1..64; exact wire only (wire 0); wide transport; cudagraph-safe",
+    "bf16 y_expert, f32/bf16 expert_w and norm gain, i32 sorted/inv; int8 codes and f32 scales out; byte-identical to moe_gather + four-rank exact all_reduce + rmsnorm_had_quant_i8g",
+    R4D_PRIO_ONLY, cArGatherRmsNormHadQuantI8g4, ROW(tAr), nullptr, r4d_rad_ar_hc_wide_init, r4d_rad_ar_fini, r4d_rad_ar_gather_rmsnorm_had_quant_i8g_4rank, r4d_rad_ar_gather_rmsnorm_had_quant_i8g_4rank_scratch, nullptr, nullptr, r4d_shape_ar_gather_rmsnorm_had_quant_i8g),
+
 ROW_DEV("ar_rmsnorm_post_had_quant_iq8r", "ar_rmsnorm_post_had_quant_i8g", "quant",
     "the two-rank exact all-reduce and sandwich post-norm (post_eps), residual add, pre-norm (eps), 128-wide Hadamard and IQ8R (256-group) int8 quantisation in one kernel",
     "exactly 2 ranks; exact wire only (wire 0); n a multiple of 256 (n <= 28672) and group 256; x unpitched; residual and w_post required; out_bf16 optional (may alias x); cudagraph-safe",
@@ -7541,6 +7554,7 @@ extern "C" int rad_kernel_chain(int i) {
         "ar_wres_write_read_rmsnorm_had_quant_iq8r_4rank",
         "relu2_clamped_had_quant_iq8r",
         "ar_gather_rmsnorm_had_quant_i8g", "ar_gather_rmsnorm_had_quant_iq8r",
+        "ar_gather_rmsnorm_had_quant_i8g_4rank",
         /* ...and the four-rank exact pair (r4d_ar_oneshot_Nrank_exact.hip), at up to 32 rows: their
          * one-shot and register forms chain; the gather's inverse-table form stays plain */
         "ar_hc_write_4rank", "ar_gather_hc_write_4rank",
@@ -7761,7 +7775,7 @@ extern "C" int rad_kernel_collective(int i) {
         r4d_rad_ar_wres_write_4rank,
         r4d_rad_ar_wres_write_read_had_quant_i8g,
         r4d_rad_ar_wres_write_read_had_quant_i8g_4rank,
-        r4d_rad_ar_rmsnorm_had_quant_i8g, r4d_rad_ar_gather_rmsnorm_had_quant_i8g,
+        r4d_rad_ar_rmsnorm_had_quant_i8g, r4d_rad_ar_gather_rmsnorm_had_quant_i8g, r4d_rad_ar_gather_rmsnorm_had_quant_i8g_4rank,
         r4d_rad_ar_oneshot_4rank_exact, r4d_rad_ar_oneshot2_4rank_exact,
         r4d_rad_ar_rmsnorm_had_quant_i8g_4rank, r4d_rad_ar_rmsnorm_post_had_quant_i8g_4rank, r4d_rad_ar_rmsnorm_4rank, r4d_rad_ar_twoshot_4rank_exact,
         r4d_rad_ar_wres_write_read_rmsnorm_4rank, r4d_rad_ar_wres_write_read_rmsnorm_had_quant_i8g_4rank,
