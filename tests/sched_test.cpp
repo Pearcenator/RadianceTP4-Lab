@@ -13902,7 +13902,8 @@ struct BudgetSetting {
     bool had;
     BudgetSetting(const char* k, const char* value) : key(k), had(std::getenv(k)!=nullptr) {
         if (had) before = std::getenv(k);
-        setenv(k, value, 1);
+        if (value) setenv(k, value, 1);
+        else unsetenv(k);
     }
     ~BudgetSetting() {
         if (had) setenv(key, before.c_str(), 1);
