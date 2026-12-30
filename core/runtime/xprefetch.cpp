@@ -155,7 +155,7 @@ void Ctx::xp_open(const uint64_t* lo, const uint64_t* hi, const uint64_t* stride
     x->single_queue = single_queue;
     x->slots = std::clamp(max_slots, 1, kXpMaxSlots);
     x->groups = std::clamp(groups, 2, kXpMaxGroups);
-    /* Ring capped at kXpRingCapBytes (256 MiB default, RADIANCE_XP_RING_MIB
+    /* Ring capped at kXpRingCapBytes (512 MiB default, RADIANCE_XP_RING_MIB
      * overrides); only pool slots that fit the per-slot share are staged. */
     int64_t ring_cap = kXpRingCapBytes;
     if (const char* ring_env = std::getenv("RADIANCE_XP_RING_MIB"); ring_env && *ring_env) {

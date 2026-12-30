@@ -29,20 +29,21 @@
  * The ring holds kXpGroups layers of kXpSlots copies; a group is reused three layers later, after
  * the step that restored its entries. */
 #pragma once
+#include <algorithm>
 #include <cstdint>
 
 namespace rad {
 
 constexpr int kXpSlots      = 2;    /* default TP1 copies a layer: the link fits about two units */
 constexpr int kXpGroups     = 3;    /* default TP1 ring groups */
-constexpr int kXpTp4Slots   = 8;    /* TP4 copies a layer: up to eight units between the marks */
+constexpr int kXpTp4Slots   = 16;   /* TP4 copies a layer: up to sixteen units between the marks */
 constexpr int kXpTp4Groups  = 4;    /* TP4 ring groups */
-constexpr int kXpMaxSlots   = 8;    /* compile-time upper bound for structs/kernels */
+constexpr int kXpMaxSlots   = 16;   /* compile-time upper bound for structs/kernels */
 constexpr int kXpMaxGroups  = 4;    /* compile-time upper bound for structs/kernels */
 constexpr int kXpMaxRows    = 64;   /* decode passes; a wider pass makes no prediction */
-/* Ring cap for the multi-rank stage: 256 MiB by default (RADIANCE_XP_RING_MIB
+/* Ring cap for the multi-rank stage: 512 MiB by default (RADIANCE_XP_RING_MIB
  * overrides); pool slots wider than cap / (groups * slots) are not staged. */
-constexpr int64_t kXpRingCapBytes = (int64_t)256 << 20;
+constexpr int64_t kXpRingCapBytes = (int64_t)512 << 20;
 constexpr int kXpMaxK       = 16;
 constexpr int kXpMaxNe      = 512;
 constexpr int kXpMaxEmbd    = 8192;  /* widest router input xp_logits serves (5632 Flash, 6656, 8192) */
@@ -96,6 +97,8 @@ inline int64_t xp_device_bytes(int64_t unit, int64_t layers, int slots = kXpSlot
     auto grains = [](int64_t b) { return (b + kGrain - 1) / kGrain * kGrain; };
     const int64_t s = slots > 0 && slots <= kXpMaxSlots ? slots : kXpSlots;
     const int64_t g = groups > 0 && groups <= kXpMaxGroups ? groups : kXpGroups;
+    /* Budget the ring at the staged share: a unit wider than cap / (g * s) is not staged. */
+    unit = std::min<int64_t>(unit, kXpRingCapBytes / (g * s));
     const int64_t ring  = g * s * unit;
     const int64_t small = (int64_t)sizeof(XpRec) * g * s + 4 * g + (int64_t)sizeof(XpStats) +
                           4 * g * kXpMaxRows * kXpMaxNe + layers * kXpMaxNe * kXpEnts * 8 +
