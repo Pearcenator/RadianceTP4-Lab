@@ -7181,4 +7181,93 @@ TEST(lead_gate_defers_once_then_waits) {
     CHECK_EQ(Mover::lead_gate_action(true, 0, true), LG::kSyncThenRecord);
 }
 
+/* Large-expert anti-thrash policy: units >= 8 MiB with < 60% VRAM residency tighten hysteresis,
+ * decay, admit_heat, and moves_per_step (even over adapt_trunk_layers), respect
+ * RADIANCE_HEAT_LARGE_ANTITHRASH=0 and explicit RADIANCE_HEAT_* overrides, and stay off for
+ * small experts or >= 60% residency. */
+TEST(large_expert_antithrash_policy) {
+    auto make_plan = [](int64_t unit_bytes, int n_vram, int n_host, bool adapt) {
+        Plan p;
+        p.dynamic = true;
+        if (adapt) {
+            p.adapt_trunk_layers = 4;
+            p.adapt_top_k_local = 6.0f;
+        }
+        SlabClass sc;
+        sc.kind = 0;
+        sc.stride = unit_bytes;
+        p.classes.push_back(sc);
+        for (int i = 0; i < n_vram + n_host; ++i) {
+            MoveUnit mu;
+            mu.layer = 0;
+            mu.expert = i;
+            mu.bytes = unit_bytes;
+            mu.movable = true;
+            mu.slab_class = 0;
+            mu.tier = i < n_vram ? Tier::VRAM : Tier::HostPinned;
+            p.units.push_back(mu);
+        }
+        return p;
+    };
+    const int64_t kLarge = 14ll << 20;
+    const int64_t kSmall = 4ll << 20;
+
+    unsetenv("RADIANCE_HEAT_LARGE_ANTITHRASH");
+    unsetenv("RADIANCE_HEAT_HYSTERESIS");
+    unsetenv("RADIANCE_HEAT_DECAY");
+    unsetenv("RADIANCE_HEAT_ADMIT_HEAT");
+    unsetenv("RADIANCE_HEAT_MOVES_PER_STEP");
+
+    /* Large experts (14 MiB) at 40% residency with adapt_trunk_layers: anti-thrash activates. */
+    {
+        HeatEngine h;
+        CHECK_OK(h.init(make_plan(kLarge, 4, 6, /*adapt=*/true), HeatParams{}));
+        CHECK(std::fabs(h.params().hysteresis - 1.85f) < 1e-5f);
+        CHECK(std::fabs(h.params().decay - 0.985f) < 1e-5f);
+        CHECK(std::fabs(h.params().admit_heat - 14.0f) < 1e-5f);
+        CHECK_EQ(h.params().moves_per_step, 8);
+    }
+    /* Small experts (< 8 MiB) at 40% residency: stays at adapt_trunk_layers defaults. */
+    {
+        HeatEngine h;
+        CHECK_OK(h.init(make_plan(kSmall, 4, 6, /*adapt=*/true), HeatParams{}));
+        CHECK(std::fabs(h.params().hysteresis - 1.20f) < 1e-5f);
+        CHECK(std::fabs(h.params().decay - 0.95f) < 1e-5f);
+        CHECK(std::fabs(h.params().admit_heat - 8.0f) < 1e-5f);
+        CHECK_EQ(h.params().moves_per_step, RAD_PLACE_MOVES_PER_STEP);
+    }
+    /* Large experts at 60% residency (>= 60%): stays off. */
+    {
+        HeatEngine h;
+        CHECK_OK(h.init(make_plan(kLarge, 6, 4, /*adapt=*/true), HeatParams{}));
+        CHECK(std::fabs(h.params().hysteresis - 1.20f) < 1e-5f);
+        CHECK(std::fabs(h.params().decay - 0.95f) < 1e-5f);
+        CHECK_EQ(h.params().moves_per_step, RAD_PLACE_MOVES_PER_STEP);
+    }
+    /* Opt-out via RADIANCE_HEAT_LARGE_ANTITHRASH=0 restores adapt defaults. */
+    {
+        setenv("RADIANCE_HEAT_LARGE_ANTITHRASH", "0", 1);
+        HeatEngine h;
+        CHECK_OK(h.init(make_plan(kLarge, 4, 6, /*adapt=*/true), HeatParams{}));
+        CHECK(std::fabs(h.params().hysteresis - 1.20f) < 1e-5f);
+        CHECK(std::fabs(h.params().decay - 0.95f) < 1e-5f);
+        CHECK(std::fabs(h.params().admit_heat - 8.0f) < 1e-5f);
+        CHECK_EQ(h.params().moves_per_step, RAD_PLACE_MOVES_PER_STEP);
+        unsetenv("RADIANCE_HEAT_LARGE_ANTITHRASH");
+    }
+    /* Explicit env overrides win over anti-thrash. */
+    {
+        setenv("RADIANCE_HEAT_HYSTERESIS", "1.40", 1);
+        setenv("RADIANCE_HEAT_MOVES_PER_STEP", "16", 1);
+        HeatEngine h;
+        CHECK_OK(h.init(make_plan(kLarge, 4, 6, /*adapt=*/true), HeatParams{}));
+        CHECK(std::fabs(h.params().hysteresis - 1.40f) < 1e-5f);
+        CHECK(std::fabs(h.params().decay - 0.985f) < 1e-5f);
+        CHECK(std::fabs(h.params().admit_heat - 14.0f) < 1e-5f);
+        CHECK_EQ(h.params().moves_per_step, 16);
+        unsetenv("RADIANCE_HEAT_HYSTERESIS");
+        unsetenv("RADIANCE_HEAT_MOVES_PER_STEP");
+    }
+}
+
 RAD_TEST_MAIN()

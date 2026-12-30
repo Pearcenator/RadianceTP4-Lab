@@ -1106,6 +1106,7 @@ private:
     };
     bool      gather_ahead_on_ = false;
     bool      engram_hybrid_ = false;
+    bool      async_staged_ = true;
     bool      engram_stats_ = false;
     std::unique_ptr<GatherAheadState> gather_ahead_;
     struct GatherAheadStats {

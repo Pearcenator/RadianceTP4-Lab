@@ -64,6 +64,8 @@ int Ctx::init(const CtxDesc& d) {
     const char* codes = std::getenv("RADIANCE_AVX_DIRECT_CODES");
     engram_hybrid_ = reader ? std::strcmp(reader, "hybrid") == 0
                             : codes && *codes && std::strcmp(codes, "0") != 0;
+    const char* staged = std::getenv("RADIANCE_ENGRAM_ASYNC_STAGED");
+    async_staged_ = !staged || !*staged || std::strcmp(staged, "0") != 0;
 
     /* The rank owns one device. Set it here so allocation lands on the right card, and again from
      * the rank thread in bind_thread() because the backend's current device is thread-local. */
@@ -1554,6 +1556,8 @@ int Ctx::play_pass(PassTape& t) {
      * of the play, so none outlives the pass. A pass with none - every pass recorded with the flag
      * off - skips all of it. */
     std::vector<int> async_slot(t.host.size(), -1);
+    std::vector<size_t> async_queue;
+    size_t async_next = 0;
     bool async_armed = false;
     bool async_launched = false;
     /* Started at the pass's last kTapeFlush, not its first: the op that asks for the boundary can
@@ -1564,6 +1568,18 @@ int Ctx::play_pass(PassTape& t) {
         if (s.kind == kTapeHost && t.host[(size_t)s.a].async) async_armed = true;
         if (s.kind == kTapeFlush) last_flush = &s;
     }
+    auto launch_one_async = [&](size_t step_idx) -> int {
+        const TapeStep& s = t.steps[step_idx];
+        const TapeHost& th = t.host[(size_t)s.a];
+        if (!th.async || async_slot[(size_t)s.a] >= 0) return RAD_OK;
+        /* The lane the step was recorded on decides the launch stream, as it does for the
+         * synchronous path. */
+        const RadStream ls = s.lane && lane1_ ? lane1_ : stream_;
+        const int slot = async_start(th, ls, lane1_ != nullptr);
+        if (slot < 0) return slot;
+        async_slot[(size_t)s.a] = slot;
+        return RAD_OK;
+    };
     auto launch_async = [&](size_t after_step) -> int {
         async_ev_on_[0] = true;
         async_ev_on_[1] = lane1_ != nullptr;
@@ -1572,18 +1588,30 @@ int Ctx::play_pass(PassTape& t) {
          * Only start host_async steps strictly AFTER the flush boundary so an earlier step that
          * already ran synchronously is never re-launched. */
         RAD_TRY(async_record_events(stream_, lane1_, lane1_ != nullptr));
+        async_queue.clear();
+        async_next = 0;
+        std::vector<uint8_t> queued(t.host.size(), 0);
         for (size_t k = after_step + 1; k < t.steps.size(); ++k) {
             const TapeStep& s = t.steps[k];
             if (s.kind != kTapeHost) continue;
             const TapeHost& th = t.host[(size_t)s.a];
-            if (!th.async || async_slot[(size_t)s.a] >= 0) continue;
-            /* The lane the step was recorded on decides the launch stream, as it does for the
-             * synchronous path. */
-            const RadStream ls = s.lane && lane1_ ? lane1_ : stream_;
-            const int slot = async_start(th, ls, lane1_ != nullptr);
-            if (slot < 0) return slot;
-            async_slot[(size_t)s.a] = slot;
+            if (!th.async || async_slot[(size_t)s.a] >= 0 || queued[(size_t)s.a]) continue;
+            queued[(size_t)s.a] = 1;
+            async_queue.push_back(k);
         }
+        /* Staged priority (RADIANCE_ENGRAM_ASYNC_STAGED, default ON; =0 launches all together):
+         * start only the first host_async op (e.g. blk.1) at kTapeFlush so its urgent NVMe SQEs
+         * never queue behind later layers' (e.g. blk.14). The next queued op launches the instant
+         * the first joins, overlapping cleanly behind the intervening layers. */
+        if (async_staged_) {
+            if (!async_queue.empty()) {
+                RAD_TRY(launch_one_async(async_queue[0]));
+                async_next = 1;
+            }
+            return RAD_OK;
+        }
+        for (size_t k : async_queue) RAD_TRY(launch_one_async(k));
+        async_next = async_queue.size();
         return RAD_OK;
     };
     auto flush_play = [&]() -> int {
@@ -1721,6 +1749,8 @@ int Ctx::play_pass(PassTape& t) {
                     host_touch_pending_[0] = false;
                     host_touch_pending_[1] = false;
                 }
+                if (rc >= 0 && async_next < async_queue.size())
+                    rc = launch_one_async(async_queue[async_next++]);
                 lane_ = l0;
                 if (rc < 0) step_fail_ = fmt("an asynchronous host op of a recorded pass (op %u) "
                                             "failed: %s", (unsigned)th.h, rad_strerror(rc));

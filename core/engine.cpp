@@ -2004,6 +2004,12 @@ int Engine::step_loop() {
             tp_lock.reset();
         }
     } step_exit_guard{ this, tp_lock, gpu_work_pending };
+    /* Per-rank baseline of retired mover promotions, used to detect mover-refill spikes
+     * (> 2 promotions on any rank during a decode step) so DraftConf::step_time() skips
+     * recording polluted step latencies. */
+    std::vector<uint64_t> prev_mover_promos(ranks_.size(), 0);
+    for (size_t ri = 0; ri < ranks_.size(); ++ri)
+        prev_mover_promos[ri] = ranks_[ri]->mover.stats().promotions;
     /* A step that runs for 20 s reports where the step loop waits: its syscall and its stack.
      * Every iteration, idle or not, marks progress, so only a stuck step is reported. */
     rad::StallWatch step_watch("step", 20000);
@@ -2548,12 +2554,19 @@ int Engine::step_loop() {
         /* The step ends here, after its draft rounds, so step timing includes them
          * (Scheduler::step_finished). Non-final prefill chunks that did not sync with the device
          * pass their completion event so prefill_tps credits them on real GPU completion. */
+        uint64_t step_mover_promos = 0;
+        for (size_t ri = 0; ri < ranks_.size(); ++ri) {
+            const uint64_t cur = ranks_[ri]->mover.stats().promotions;
+            const uint64_t delta = cur >= prev_mover_promos[ri] ? (cur - prev_mover_promos[ri]) : 0;
+            prev_mover_promos[ri] = cur;
+            if (delta > step_mover_promos) step_mover_promos = delta;
+        }
         const bool step_synced = embedding_ || so.n_rows > 0 || !gpu_work_pending;
         if (step_synced) {
             if (step_tps_ev) prefill_ev_free_[prefill_ev_free_n_++] = step_tps_ev;
-            sched_.step_finished();
+            sched_.step_finished(nullptr, /*synced=*/true, step_mover_promos);
         } else {
-            sched_.step_finished(step_tps_ev, /*synced=*/false);
+            sched_.step_finished(step_tps_ev, /*synced=*/false, step_mover_promos);
         }
         reclaim_tps_events();
         tier_tick();

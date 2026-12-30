@@ -669,6 +669,8 @@ int Scheduler::init(Program& prog, const Config& cfg, IKVManager* kv, IPrefixCac
                           : (int)std::strtol(e, nullptr, 10);
             RAD_WARN("RADIANCE_DRAFT_FORCE_K=%s: the window is forced (a measurement, not the policy)", e);
         }
+        if (const char* e = std::getenv("RADIANCE_DRAFT_CONF_SKIP_REFILL"); e && *e)
+            conf_.skip_refill = std::strcmp(e, "0") != 0;
         if (const char* e = std::getenv("RADIANCE_DRAFT_CONF_STATIC"); e && *e) {
             int en = 0;
             double slope = conf_.static_row_cost;
@@ -5548,7 +5550,7 @@ int Scheduler::take_retired_tps_events(RadEvent* out, int max) {
     return n;
 }
 
-void Scheduler::step_finished(RadEvent done_ev, bool synced) {
+void Scheduler::step_finished(RadEvent done_ev, bool synced, uint64_t mover_promotions) {
     std::lock_guard<std::mutex> lk(mu_);
     if (step_start_.time_since_epoch().count() == 0) {
         if (done_ev) {
@@ -5666,8 +5668,13 @@ void Scheduler::step_finished(RadEvent done_ev, bool synced) {
         ++conf_since_prefill_;
         if (mixed) conf_since_prefill_ = 0;
         const bool warm = conf_steps_ >= conf_boot_skip_ && conf_since_prefill_ > conf_prefill_skip_;
+        const bool refill_spike = conf_.skip_refill &&
+                                  mover_promotions > DraftConf::kRefillSkipPromos;
         if (!has_suffix) {
-            if (rows > 0 && conf_head_now_ && warm && !mixed) conf_.step_time((int)rows, wall * 1e3);
+            if (rows > 0 && conf_head_now_ && warm && !mixed) {
+                if (refill_spike) conf_.note_refill_skipped();
+                else              conf_.step_time((int)rows, wall * 1e3);
+            }
             conf_.observe_step(conf_head_now_, conf_head_prev_, (double)step_decode_tok_, wall * 1e3);
             conf_head_prev_ = conf_head_now_;
         }

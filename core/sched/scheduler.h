@@ -459,6 +459,8 @@ public:
     /* Drafts scored so far, and the steps whose window was chosen at K (for tests and the log). */
     int64_t  draft_conf_scored() const { std::lock_guard<std::mutex> lk(mu_); return conf_.scored(); }
     int64_t  draft_conf_chosen(int k) const { std::lock_guard<std::mutex> lk(mu_); return conf_.chosen(k); }
+    int64_t  draft_conf_refill_skipped() const { std::lock_guard<std::mutex> lk(mu_); return conf_.refill_skipped(); }
+    int64_t  draft_conf_cost_samples(int rows) const { std::lock_guard<std::mutex> lk(mu_); return conf_.cost_samples(rows); }
 
     /* ---------------------------------------------------------- media the encoder owes
      * A request carrying media is admitted only once every item is encoded; until then it keeps
@@ -566,7 +568,8 @@ public:
      * once the device completes the event (polled non-blockingly by metrics/observers or flushed
      * on the next synchronised step), so back-to-back async chunks cannot inflate prefill_tps. */
     static constexpr int kTpsPendingCap = 128;
-    void            step_finished(RadEvent done_ev = nullptr, bool synced = true);
+    void            step_finished(RadEvent done_ev = nullptr, bool synced = true,
+                                  uint64_t mover_promotions = 0);
     /* Non-blocking poll of pending async throughput events; retires completed handles. */
     void            poll_tps_pending();
     /* Called after the engine drains all device streams: credits any pending async chunks now. */

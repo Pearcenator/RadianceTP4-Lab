@@ -127,6 +127,13 @@ public:
      * run-to-run on-vs-on BF16 verify-shape drift. Default slope 0.095 = 1.55ms / 16.3ms on TP4 R9700. */
     bool static_policy = false;
     double static_row_cost = 0.095;
+    /* RADIANCE_DRAFT_CONF_SKIP_REFILL=0 disables skipping decode step_time() samples when the
+     * mover executed > kRefillSkipPromos promotions during the step (default ON). Not touched by
+     * reset(). */
+    static constexpr uint64_t kRefillSkipPromos = 2;
+    bool skip_refill = true;
+    int64_t refill_skipped() const { return refill_skipped_; }
+    void note_refill_skipped() { ++refill_skipped_; }
     /* Whether the head drafts this cycle. */
     bool head_on() const {
         if (force_k == -3) return false;      /* RADIANCE_DRAFT_FORCE_K=off: plain steps, measured */
@@ -186,6 +193,7 @@ public:
         }
         force_n = 0;
         probe_k0_ = 0;
+        refill_skipped_ = 0;
         scored_ = 0;
         decay_ = std::exp2(-1.0 / kHalfLife);
     }
@@ -387,6 +395,10 @@ public:
                 std::snprintf(buf, sizeof buf, " %d:%.1f(%lld)", r, cost_.cost(r), (long long)cost_.samples(r));
                 s += buf;
             }
+        if (refill_skipped_ > 0) {
+            std::snprintf(buf, sizeof buf, " [refill-skipped=%lld]", (long long)refill_skipped_);
+            s += buf;
+        }
         return s;
     }
 
@@ -453,6 +465,7 @@ private:
     std::vector<int> cap_;
     int64_t chose_[kPos + 1];
     int64_t probe_k0_ = 0;
+    int64_t refill_skipped_ = 0;
     int64_t scored_ = 0;
     double  decay_ = 1.0;
 };

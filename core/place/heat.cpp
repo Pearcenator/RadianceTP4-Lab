@@ -4,6 +4,7 @@
 #include <algorithm>
 #include <cmath>
 #include <cstdlib>
+#include <cstring>
 
 namespace rad {
 
@@ -13,6 +14,10 @@ namespace {
 constexpr int32_t kLanes = 16;
 /* What the movable units with no layer are padded to. */
 constexpr int32_t kBlock = 64;
+/* Large-expert anti-thrash thresholds: units >= 8 MiB with < 60% VRAM residency suffer heavy
+ * PCIe DMA thrash under aggressive default move rates and loose hysteresis. */
+constexpr int64_t kLargeExpertBytes = 8ll << 20;
+constexpr double  kLargeExpertMaxResidency = 0.60;
 
 void apply_heat_env_overrides(HeatParams* p, float* draft_mult) {
     auto parse_f = [](const char* name, float min_v, float max_v, float* out) {
@@ -23,9 +28,20 @@ void apply_heat_env_overrides(HeatParams* p, float* draft_mult) {
         if (end == s || *end != '\0' || !std::isfinite(v) || v < min_v || v > max_v) return;
         *out = v;
     };
+    auto parse_i = [](const char* name, int min_v, int max_v, int* out) {
+        const char* s = std::getenv(name);
+        if (!s || !s[0]) return;
+        char* end = nullptr;
+        const long v = std::strtol(s, &end, 10);
+        if (end == s || *end != '\0' || v < min_v || v > max_v) return;
+        *out = (int)v;
+    };
+    parse_f("RADIANCE_HEAT_DECAY", 0.0f, 1.0f, &p->decay);
     parse_f("RADIANCE_HEAT_HYSTERESIS", 1.0f, 1e9f, &p->hysteresis);
     parse_f("RADIANCE_HEAT_MIN_GAIN", 0.0f, 1e9f, &p->min_gain);
     parse_f("RADIANCE_HEAT_LAYER_FLOOR_FRAC", 0.0f, 1.0f, &p->layer_floor_frac);
+    parse_f("RADIANCE_HEAT_ADMIT_HEAT", 0.0f, 1e9f, &p->admit_heat);
+    parse_i("RADIANCE_HEAT_MOVES_PER_STEP", 0, 4096, &p->moves_per_step);
     /* Default 1.0 avoids compounding with planner draft-head / draft-expert residency pinning. */
     if (draft_mult) parse_f("RADIANCE_HEAT_DRAFT_MULT", 0.0f, 1e6f, draft_mult);
 }
@@ -222,7 +238,47 @@ int HeatEngine::init(const Plan& plan, const HeatParams& params) {
         }
         RAD_INFO("heat engine: seeded %d local experts from the placement profile", seeded);
     }
+    /* Large-expert anti-thrash policy (RADIANCE_HEAT_LARGE_ANTITHRASH, default ON; =0 opts out):
+     * when movable/slab-managed units average >= 8 MiB and initial VRAM residency is below 60%,
+     * tighten hysteresis, lengthen decay, raise hot-cache admission heat, and cap swaps/step so
+     * PCIe DMA traffic is not wasted churning large experts across the link. Caller-supplied
+     * non-default params and explicit RADIANCE_HEAT_* env overrides always take precedence. */
+    const bool large_antithrash_on = [] {
+        const char* v = std::getenv("RADIANCE_HEAT_LARGE_ANTITHRASH");
+        return !v || !*v || std::strcmp(v, "0") != 0;
+    }();
+    int64_t cls_units = 0, cls_res = 0, cls_bytes = 0;
+    for (size_t u = 0; u < n; ++u) {
+        if (cls_[u] < 0) continue;
+        ++cls_units;
+        cls_bytes += plan.units[u].bytes;
+        if (plan.units[u].tier == Tier::VRAM) ++cls_res;
+    }
+    const int64_t mean_unit_bytes = cls_units > 0 ? cls_bytes / cls_units : 0;
+    const double residency = cls_units > 0 ? (double)cls_res / (double)cls_units : 1.0;
+    bool large_antithrash_active = false;
+    if (large_antithrash_on && cls_units > 0 && mean_unit_bytes >= kLargeExpertBytes &&
+        residency < kLargeExpertMaxResidency) {
+        const HeatParams defaults{};
+        if (params.hysteresis == defaults.hysteresis)
+            params_.hysteresis = std::max(params_.hysteresis, 1.85f);
+        if (params.decay == defaults.decay)
+            params_.decay = std::max(params_.decay, 0.985f);
+        if (params.admit_heat == defaults.admit_heat)
+            params_.admit_heat = std::max(params_.admit_heat, 14.0f);
+        if (params.moves_per_step == defaults.moves_per_step)
+            params_.moves_per_step = std::min(params_.moves_per_step, 8);
+        large_antithrash_active = true;
+    }
     apply_heat_env_overrides(&params_, &draft_mult_);
+    if (large_antithrash_active) {
+        RAD_INFO("heat engine: large-expert anti-thrash active (mean unit %.2f MiB >= 8.00 MiB, "
+                 "residency %.1f%% < 60%%): decay %.3f hysteresis %.2f admit-heat %.1f "
+                 "moves-a-step %d (RADIANCE_HEAT_LARGE_ANTITHRASH=0 to disable)",
+                 (double)mean_unit_bytes / (1024.0 * 1024.0), residency * 100.0,
+                 (double)params_.decay, (double)params_.hysteresis,
+                 (double)params_.admit_heat, params_.moves_per_step);
+    }
     RAD_INFO("heat engine: %lld movable units, %d move%s a step, "
              "decay %.3f hysteresis %.2f min-gain %.2f layer-floor %.2f draft-mult %.2f "
              "credit cap %.0f admit-heat %.1f",

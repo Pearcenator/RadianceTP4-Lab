@@ -4012,3 +4012,29 @@ TEST(ds41_preattn_prefetch_opt_in_only) {
     if (old) setenv("RADIANCE_MOE_PREATTN_PREFETCH", saved.c_str(), 1);
     else unsetenv("RADIANCE_MOE_PREATTN_PREFETCH");
 }
+
+TEST(ds41_engram_early_ids_hoists_ngram_ids_before_embed) {
+    SpeedEnv env;
+    auto check_order = [&](const char* val, bool expect_before) {
+        if (val) env.set("RADIANCE_DS41_ENGRAM_EARLY_IDS", val);
+        else unsetenv("RADIANCE_DS41_ENGRAM_EARLY_IDS");
+        StepRun run(0, 4, 256, false, true);
+        REQUIRE_EQ(run.rc, RAD_OK);
+        auto k = kit(run.b, {}, { 8 }, 0);
+        const auto passes = run_passes(run.b, deepseek41::step, { k.get() }, 0, 4);
+        REQUIRE(steps_ok(passes));
+        int embed_pos = -1, last_ngram_pos = -1;
+        for (int i = 0; i < (int)passes[0]->issues.size(); ++i) {
+            const RecOp* op = run.b.op_of(passes[0]->issues[(size_t)i].op);
+            if (!op) continue;
+            if (embed_pos < 0 && op->op == "embed_lookup") embed_pos = i;
+            if (op->op == "ngram_ids") last_ngram_pos = i;
+        }
+        REQUIRE(embed_pos >= 0);
+        REQUIRE(last_ngram_pos >= 0);
+        if (expect_before) CHECK(last_ngram_pos < embed_pos);
+        else               CHECK(last_ngram_pos > embed_pos);
+    };
+    check_order(nullptr, true);
+    check_order("0", false);
+}
