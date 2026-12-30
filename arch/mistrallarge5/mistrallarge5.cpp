@@ -499,7 +499,7 @@ struct Model {
     bool    shexp_overlap = true;
     int     shexp_overlap_mode = 2; /* 0=off, 1=always, 2=narrow only (T <= dl_max_t) */
     int     early_routed_prep = 1;  /* 0=off, 1=before mixer, 2=dual-lane beside mixer (T<=dl_max_t), 3=prefill-only (T>dl_max_t) */
-    int64_t dl_min_t = 1;
+    int64_t dl_min_t = 256;
     int64_t dl_max_t = 64;
     int64_t moe_pass_rows = 4096;
     int64_t trunk_g8 = RAD_SCALE_GROUP;
@@ -1227,8 +1227,10 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
     }
     {
         const char* ev = std::getenv("RADIANCE_ML5_DUAL_LANE_MIN_T");
-        m.dl_min_t = (ev && *ev) ? std::max<int64_t>(0, (int64_t)std::atoll(ev))
-                                 : (m.shexp_overlap ? (int64_t)1 : (int64_t)256);
+        /* Default T >= 256 even when shexp_overlap is enabled: 2-queue bare-r4dchain
+         * dual_lane at w=8 decode (T <= 64) can deadlock producer/consumer waves under
+         * CWSR preemption and trigger a 60s stuck-watch -> MES REMOVE_QUEUE reset. */
+        m.dl_min_t = (ev && *ev) ? std::max<int64_t>(0, (int64_t)std::atoll(ev)) : (int64_t)256;
     }
     {
         const char* ev = std::getenv("RADIANCE_ML5_DL_MAX_T");
