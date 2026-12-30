@@ -201,6 +201,7 @@ public:
      * nothing for the whole run (spec §17). */
     int init(const Plan& plan, const HeatParams& params);
     bool enabled() const { return enabled_; }
+    const HeatParams& params() const { return params_; }
 
     /* ---- input: last step's routing histogram ------------------------------------------------
      *

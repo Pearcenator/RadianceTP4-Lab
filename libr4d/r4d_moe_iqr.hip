@@ -1479,7 +1479,7 @@ constexpr uint32_t kOneWaveMinRows = 20;
 /* The forms built: the computed trellis under one f32 scale a row at one to six bits; the 1-bit
  * form is last so every existing form keeps its word index. */
 #define R4D_MOEIQR_FORMS(X)                                                                       \
-    X(2, 15) X(2, 16) X(3, 16) X(4, 16) X(5, 16) X(6, 16) X(1, 15)
+    X(2, 15) X(3, 15) X(2, 16) X(3, 16) X(4, 16) X(5, 16) X(6, 16) X(1, 15)
 
 /* The 2- to 6-bit L=15/16 forms (full 8/10-tile packed map) and the 1-bit low-rate form. */
 constexpr bool pack_map_form(uint32_t bits, uint32_t L) {
@@ -1607,9 +1607,12 @@ int launch_form(const Launch& g, RadStream stream) {
     const bool dot_wide = g.dot_wide && !g.map && !wide_k && g.nkb >= 8u && g.T >= kOneWaveMinRows;
     const bool rtb2 = (g.N % 32u) == 0u;
     /* Opt-in mixed-K IQR cohort fusion (RADIANCE_IQR_MIXED_K=1, default off): short runs
-     * (<= 2 rows) take whole-K tile accumulation while longer runs split K across 4 waves. */
-    const bool mixed_k = moe_iqr_mixed_k_enabled() && !g.dot_wide && !g.map && !g.fused &&
-                         wide_k && rtb2 && g.T < kOneWaveMinRows && (g.N % 128u) == 0u;
+     * (<= 2 rows) take whole-K tile accumulation while longer runs split K across 4 waves.
+     * Restricted to token-order gate_up (!(g.mode & 1u)): sorted down_proj carries relu2
+     * all-zero sentinel blocks (xs=1.0f, q=0) beside ~1e-3 active scales, where WMMA's
+     * kRbBiasF cancellation loses ~0.05 BF16 precision vs exact dot_run. */
+    const bool mixed_k = moe_iqr_mixed_k_enabled() && !(g.mode & 1u) && !g.dot_wide && !g.map &&
+                         !g.fused && wide_k && rtb2 && g.T < kOneWaveMinRows && (g.N % 128u) == 0u;
     if (g.fused) {
         /* ML5-06 PR2: decode-band dot runs only (<=4 rows, in batches of <=2), one 128-group per block (KW=1, TPW=8). */
         if (g.chain) R4D_MOEIQR_E(1u, 1u, false, 1u, 8u, r4dchain, false, true, false);

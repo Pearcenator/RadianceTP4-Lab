@@ -877,6 +877,19 @@ struct MoeQ {
                             const Beside* beside = nullptr, bool ext_scatter = false) const;
     void pass_gemms(RadCtx* c, int64_t T, int64_t r0, int64_t rows, bool own_ar,
                     const Beside* beside, const PassPrepState& ps) const;
+    /* Pre-attention expert prefetch (W25-3, arXiv 2511.10676): predict THIS layer's experts
+     * from the pre-attention normed input `h` (the attention block's input) and release the
+     * DMA immediately, so the copies cross the link under the attention that follows instead
+     * of under this layer's own streamed experts. Opt-in only: RADIANCE_MOE_PREATTN_PREFETCH=1
+     * (unset/0: no call at all, the graph and behaviour are bit-identical). Only fires with a
+     * prefetch descriptor (xp.n_parts > 0, as declare() gates) and decode-sized rows
+     * (<= 32, rad::kXpMaxRows); the caller gates on phase. Patch-only-on-done-word in
+     * rad_expert_prefetch_step keeps outputs exact: a late or wrong prediction is unused. */
+    static bool preattn_prefetch_enabled() {
+        const char* e = std::getenv("RADIANCE_MOE_PREATTN_PREFETCH");
+        return e && std::strcmp(e, "1") == 0;
+    }
+    void preattn_prefetch(RadCtx* c, rad_buf h, int64_t r0, int64_t rows, int64_t n_embd) const;
     /* The heat engine's handoff, after a step's last pass (step() says what it reports). */
     void route_report(RadCtx* c) const;
     bool issues_ar(int64_t T, int64_t /*rows*/) const {
@@ -1954,14 +1967,15 @@ inline int MoeQ::declare(RadBuilder* b, Names& nm, const Geom& geom, int l,
                    {w.eff.x, w.sorted, w.eoff}, {w.edn});
         if (!op_gu || !op_dn) return RAD_E_INVAL;
     } else {
-    /* ---- multi-width same-rate IQR fusion (opt-in RADIANCE_MOE_IQR_MULTIWIDTH=1): group
-     * consecutive cohorts with identical IQR encoding/rate into one launch per projection so
+    /* ---- multi-width same-rate IQR fusion (default ON, opt-out RADIANCE_MOE_IQR_MULTIWIDTH=0):
+     * group consecutive cohorts with identical IQR encoding/rate into one launch per projection so
      * variable-width pruned layers (e.g. ML5 Route 1 blk.7..37) fuse 4 w1 launches into 1 and
      * 4 w2 launches into 2, and re-enable prefetch_routed on multi-cohort down tables. */
     const bool mw_env_on = [] {
         const char* e = std::getenv("RADIANCE_MOE_IQR_MULTIWIDTH");
-        return e && (std::strcmp(e, "1") == 0 || std::strcmp(e, "true") == 0 ||
-                     std::strcmp(e, "True") == 0 || std::strcmp(e, "TRUE") == 0);
+        if (!e || !*e) return true;
+        return !(std::strcmp(e, "0") == 0 || std::strcmp(e, "false") == 0 ||
+                 std::strcmp(e, "False") == 0 || std::strcmp(e, "FALSE") == 0);
     }();
     const bool can_mw = mw_env_on && cohorts.size() > 1 && ncls == 2 && !c.cyclic6 &&
                         !c.calib && !c.calib_exp_hook.fn && !down_codebook_fp8 && a8 && rot;
@@ -3121,7 +3135,13 @@ inline int MoeQ::declare(RadBuilder* b, Names& nm, const Geom& geom, int l,
     const bool xp_sig_logit = c.sigmoid_router && c.router_score &&
                               std::strcmp(c.router_score, "sigmoid_logit") == 0 && c.n_group <= 1 &&
                               glm_router.projection && !glm_router.correction_vl_w;
-    if ((!c.sigmoid_router || xp_sig || xp_sig_logit) && !c.ext_router && !act_bf16() &&
+    /* sqrtsoftplus (DeepSeek-V4.1) ranks sqrt(softplus(logit)) + correction, exactly as
+     * router_scored_topk selects: xp_plan's sig=3 mode (core/runtime/xprefetch). */
+    const bool xp_sqrtsoftplus = c.sigmoid_router && c.router_score &&
+                                 std::strcmp(c.router_score, "sqrtsoftplus") == 0 && c.n_group <= 1 &&
+                                 glm_router.projection && !glm_router.correction_vl_w;
+    if ((!c.sigmoid_router || xp_sig || xp_sig_logit || xp_sqrtsoftplus) && !c.ext_router &&
+        !act_bf16() &&
         c.n_expert_all > 0 && n_reg > 0) {
         const int64_t na = c.n_expert_all;
         xp_parts.assign((size_t)(na * 4), 0);
@@ -3139,9 +3159,9 @@ inline int MoeQ::declare(RadBuilder* b, Names& nm, const Geom& geom, int l,
         }
         xp.layer = layer;
         xp.router = w_router;
-        xp.sigmoid = xp_sig_logit ? 2 : (xp_sig ? 1 : 0);
-        xp.router_f32 = (xp_sig || xp_sig_logit) && !glm_router.w_bf16 ? 1 : 0;
-        xp.score_bias = (xp_sig || xp_sig_logit) ? glm_router.correction : 0;
+        xp.sigmoid = xp_sqrtsoftplus ? 3 : xp_sig_logit ? 2 : (xp_sig ? 1 : 0);
+        xp.router_f32 = (xp_sig || xp_sig_logit || xp_sqrtsoftplus) && !glm_router.w_bf16 ? 1 : 0;
+        xp.score_bias = (xp_sig || xp_sig_logit || xp_sqrtsoftplus) ? glm_router.correction : 0;
         xp.n_expert = na;
         xp.top_k = c.top_k;
         xp.n_parts = 4;
@@ -3181,6 +3201,14 @@ inline void MoeQ::shared_up(RadCtx* c_, int64_t T, int64_t r0, int64_t rows,
  *
  * The expert buffers are addressed from zero, not `r0`: they are a pass tall and `sorted_tok` is
  * pass-relative. Only step-tall operands (residual stream, normed input) carry the offset. */
+inline void MoeQ::preattn_prefetch(RadCtx* c_, rad_buf h, int64_t r0, int64_t rows,
+                                   int64_t n_embd) const {
+    if (!preattn_prefetch_enabled()) return;
+    if (!c_ || !h || rows <= 0 || rows > 32 || n_embd <= 0 || xp.n_parts <= 0) return;
+    (void)rad_expert_prefetch(c_, &xp, h, r0, rows, n_embd);
+    (void)rad_expert_prefetch_mark(c_);
+}
+
 inline void MoeQ::pass(RadCtx* c_, int64_t T, int64_t r0, int64_t rows, bool own_ar,
                           const Beside* beside, bool ext_scatter) const {
     const PassPrepState ps = pass_prep(c_, T, r0, rows, beside, ext_scatter);
@@ -3216,8 +3244,10 @@ inline MoeQ::PassPrepState MoeQ::pass_prep(RadCtx* c_, int64_t T, int64_t r0, in
 
     /* The routed arm. */
     /* Predict the next routed layer's experts from this router's input, on the compute stream
-     * (rad_expert_prefetch). A failure only loses the prediction. */
-    if (xp_next && xp_next->xp.n_parts > 0)
+     * (rad_expert_prefetch). Suppressed when RADIANCE_MOE_PREATTN_PREFETCH=1 is active so a layer
+     * never double-fires xp (prevents layer <= x.last_layer false wraparound + double SDMA). A
+     * failure only loses the prediction. */
+    if (xp_next && xp_next->xp.n_parts > 0 && !preattn_prefetch_enabled())
         (void)rad_expert_prefetch(c_, &xp_next->xp, c.router_k ? w.route : w.h.x, r0, rows,
                                   c.router_k ? c.router_k : g.n_embd);
     /* Bind the block's own ecnt buffer, never the core's raw routing row: a raw-pointer operand

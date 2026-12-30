@@ -148,6 +148,18 @@ TEST(the_runtime_shutting_down_is_no_error) {
     CHECK(!has(o, "system event type"));
 }
 
+TEST(an_event_wait_on_a_never_recorded_event_forces_the_next_barrier) {
+    using namespace rad;
+    static Stream s;
+    s.prev_chained = true; s.unbarred = 3; s.plain_inflight = true; s.peer_inflight = true;
+    RadEvent ev = nullptr;
+    CHECK_EQ(a_event_create(&ev, 0), RAD_OK);
+    CHECK_EQ(a_event_wait((RadStream)&s, ev), RAD_OK);
+    CHECK(s.barrier_next); CHECK(!s.prev_chained); CHECK_EQ(s.unbarred, 0u);
+    CHECK(!s.plain_inflight); CHECK(!s.peer_inflight);
+    a_event_destroy(ev);
+}
+
 #else
 TEST(needs_a_build_with_hip) { SKIP("built without HIP"); }
 #endif

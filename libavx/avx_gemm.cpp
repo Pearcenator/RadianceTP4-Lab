@@ -1476,7 +1476,7 @@ static void decode_planes_rows_bf16(const uint8_t* const* csrc, const uint8_t* c
 
 #ifdef _OPENMP
     const int ep_team = ctx->omp_threads > 1 ? ctx->omp_threads : 1;
-    const bool par = count >= engram_par_min() && count * E >= 16384 && ep_team > 1;
+    const bool par = count >= engram_par_min() && count * E >= 2048 && ep_team > 1;
     #pragma omp parallel for schedule(static) if(par || avx_par_forced()) num_threads(ep_team)
 #endif
     for (int64_t r = 0; r < count; ++r) {

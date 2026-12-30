@@ -46,10 +46,13 @@ constexpr int kXpMaxEmbd    = 8192;  /* widest router input xp_logits serves (56
 /* RadPrefetchNext.sigmoid / xp_plan `sig` encoding: 0 softmax, 1 sigmoid with the correction
  * bias added to the sigmoid score (router_bias_space "score"), 2 sigmoid_logit with the bias
  * added to the raw logit for ranking and the unbiased sigmoid(logit) as the score
- * (router_bias_space "logit"). Producers set 2 only for a sigmoid_logit router. */
-constexpr int kXpSigSoftmax = 0;
-constexpr int kXpSigScore   = 1;
-constexpr int kXpSigLogit   = 2;
+ * (router_bias_space "logit"). Producers set 2 only for a sigmoid_logit router. 3 is
+ * sqrtsoftplus (DeepSeek-V4.1): sqrt(softplus(logit)) + correction for ranking, the
+ * uncorrected sqrt(softplus(logit)) as the score. */
+constexpr int kXpSigSoftmax      = 0;
+constexpr int kXpSigScore        = 1;
+constexpr int kXpSigLogit        = 2;
+constexpr int kXpSigSqrtSoftplus = 3;
 constexpr int kXpMaxPools   = 16;
 constexpr int kXpParts      = 4;    /* the weights one expert's unit is made of */
 constexpr int kXpTabs       = 4;    /* up to 4 weight tables a weight may be read through (op + fused + prefetch_routed hi/lo) */
@@ -64,7 +67,7 @@ struct XpRec {
     void*          newv[kXpEnts];
     const int32_t* cnt;
     int32_t        place;
-    int32_t        pad;
+    int32_t        landed;    /* 1 once xp_step found the copy on the card and redirected to it */
 };
 struct XpJob {
     uint64_t src, dst, bytes, tag;    /* tag: the request's number, written after the rest */
@@ -79,9 +82,10 @@ struct XpPools {
     uint64_t lo[kXpMaxPools], hi[kXpMaxPools], stride[kXpMaxPools];
     int32_t  n;
 };
-/* Restored records: [0] units copied, [1] of them the step routed; [2] units planned. */
+/* The records looked back on: `copied` of them, `landed` in time for their step, `routed` of those
+ * by the step. A request dropped or late leaves records too, which never landed. `planned`: all. */
 struct XpStats {
-    unsigned int copied, routed, planned, pad;
+    unsigned int copied, routed, planned, landed;
 };
 
 /* Device bytes the prefetch takes for `layers` routed layers with largest expert unit `unit` bytes:
@@ -163,5 +167,5 @@ extern "C" int rad_xp_plan_launch(const float* logits, uint32_t rows, uint32_t n
                                   void* stream); /* sig: kXpSig* above */
 extern "C" int rad_xp_logits_f32_launch(const uint16_t* h, const float* w, float* logits, uint32_t rows,
                                         uint32_t n_embd, uint32_t ne, void* stream);
-extern "C" int rad_xp_step_launch(const rad::XpRec* rrec, const int32_t* rn, const rad::XpRec* prec,
+extern "C" int rad_xp_step_launch(const rad::XpRec* rrec, const int32_t* rn, rad::XpRec* prec,
                                   const int32_t* pn, const uint32_t* done, uint32_t seq, void* stream);

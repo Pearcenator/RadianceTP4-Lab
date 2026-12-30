@@ -421,7 +421,8 @@ public:
      * device ranges and unit strides. Where there is nothing to do it stays off and the three
      * calls are no-ops. */
     void xp_open(const uint64_t* lo, const uint64_t* hi, const uint64_t* stride, int n,
-                 bool single_queue = false, int max_slots = 2, int groups = 3);
+                 bool single_queue = false, int max_slots = 2, int groups = 3,
+                 uint64_t max_unit = 0);
     void xp_update_pools(const uint64_t* lo, const uint64_t* hi, const uint64_t* stride, int n);
     void xp_close();
     bool xp_on() const { return xp_ != nullptr; }
@@ -1106,6 +1107,7 @@ private:
     };
     bool      gather_ahead_on_ = false;
     bool      engram_hybrid_ = false;
+    bool      async_staged_ = true;
     bool      engram_stats_ = false;
     std::unique_ptr<GatherAheadState> gather_ahead_;
     struct GatherAheadStats {

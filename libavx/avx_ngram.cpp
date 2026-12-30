@@ -542,7 +542,10 @@ struct OpenFile {
 
     std::shared_ptr<RowCache> cache_for(long long n, uint64_t rows = RowCache::kRows,
                                        long long width = 0) {
-        if (n <= 0 || rows > SIZE_MAX / (size_t)n) return nullptr;
+        if (n <= 0 || rows < RowCache::kWays || (rows & (rows - 1)) ||
+            rows > SIZE_MAX / (size_t)n ||
+            rows > SIZE_MAX / sizeof(std::atomic<uint64_t>))
+            return nullptr;
         if (!width) width = n;
         std::lock_guard<std::mutex> lk(caches_mu);
         for (const auto& c : caches)
@@ -1301,7 +1304,7 @@ int read_and_publish_planes(PlaneBinding* planes, PlanesRing& pr, PlanesGatherSt
             continue;
         }
         const uint8_t* src = bounce + r.dst_off;
-        std::memcpy(cache.data + r.slot * b.unit, src, b.unit);
+        std::memcpy(cache.data + (size_t)r.slot * (size_t)b.unit, src, (size_t)b.unit);
         cache.ref[r.slot].store(1, std::memory_order_relaxed);
         cache.word[r.slot].store(RowCache::ready(r.key), std::memory_order_release);
         /* The owner can use its private bounce bytes even if the new slot is immediately evicted. */

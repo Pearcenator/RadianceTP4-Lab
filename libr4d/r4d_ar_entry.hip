@@ -589,6 +589,145 @@ extern "C" int r4d_rad_ar_gather_rmsnorm_had_quant_i8g(const RadArgs* a, RadStre
     return early ? RAD_LINK_ENDED : RAD_OK;
 }
 
+/* ------------------------------------------------ fused gather + 4-rank ar + rmsnorm + had + quant_i8g
+ * Same operands as r4d_rad_ar_gather_rmsnorm_had_quant_i8g, but world_size 4 on the wide
+ * transport (r4d_rad_ar_hc_wide_init, non-windowed for M <= 64). Group 128 only, wire 0, M <= 64 per window
+ * (decode/verify). The inverse table is built once for the whole launch when !inv_given. */
+extern "C" int64_t r4d_rad_ar_gather_rmsnorm_had_quant_i8g_4rank_scratch(const RadArgs* a) {
+    if (!a) return 0;
+    if (pgeti_hi(a->p, a->n_p, "wire", 0) != 0) return 0;
+    if (pgeti_hi(a->p, a->n_p, "group", 128) != 128) return 0;
+    const long long M = pgeti_hi(a->p, a->n_p, "M", 0);
+    const long long n = pgeti_hi(a->p, a->n_p, "n", 0);
+    const long long k = pgeti_hi(a->p, a->n_p, "top_k", 0);
+    const long long inv_given = pgeti_hi(a->p, a->n_p, "inv_given", 0);
+    if (M <= 0 || n <= 0 || k <= 0 || (n % 128) != 0) return 0;
+    if (inv_given) return 0;
+    return (int64_t)align16((long)(M * k * (long long)sizeof(int)));
+}
+
+extern "C" int r4d_rad_ar_gather_rmsnorm_had_quant_i8g_4rank(const RadArgs* a, RadStream s) {
+    traffic_uncounted_rank();
+    const ArInst* in = (const ArInst*)(a ? a->instance : nullptr);
+    if (!in) return RAD_E_STATE;
+    if (in->world != 4) return RAD_E_SHAPE;
+    if (in->dtype != 0) return RAD_E_DTYPE;
+
+    const RadTensor* ye = r4d_opt(a, AGQ_YE);
+    const RadTensor* ew = r4d_opt(a, AGQ_EW);
+    const RadTensor* so = r4d_opt(a, AGQ_SORTED);
+    const RadTensor* w  = r4d_opt(a, AGQ_W);
+    const RadTensor* q  = r4d_opt(a, AGQ_Q);
+    const RadTensor* sc = r4d_opt(a, AGQ_SCALE);
+    const RadTensor* ob = r4d_opt(a, AGQ_OUTBF16);
+    const RadTensor* xo = r4d_opt(a, AGQ_XOUT);
+    if (!ye || !ew || !so || !w || !q || !sc) return RAD_E_INVAL;
+    if (ye->dtype != RAD_BF16 || q->dtype != RAD_I8 || sc->dtype != RAD_F32 ||
+        so->dtype != RAD_I32)
+        return RAD_E_DTYPE;
+    if (ew->dtype != RAD_F32 && ew->dtype != RAD_BF16) return RAD_E_DTYPE;
+    if (w->dtype != RAD_F32 && w->dtype != RAD_BF16) return RAD_E_DTYPE;
+    if (ob && ob->dtype != RAD_BF16) return RAD_E_DTYPE;
+    if (xo && xo->dtype != RAD_BF16) return RAD_E_DTYPE;
+    if (!r4d_contig(w) || !r4d_contig(so)) return RAD_E_STRIDE;
+
+    if (q->rank != 2 || sc->rank != 2) return RAD_E_SHAPE;
+    if (ob && ob->rank != 2) return RAD_E_SHAPE;
+    if (xo && xo->rank != 2) return RAD_E_SHAPE;
+    const long long M = q->shape[0], K = q->shape[1];
+    if (M < 1 || K < 1 || M * K > in->max_numel || (K % 128)) return RAD_E_SHAPE;
+    if (r4d_geti_or(a, "n", K) != K) return RAD_E_SHAPE;
+    if (r4d_geti_or(a, "world_size", in->world) != in->world) return RAD_E_SHAPE;
+    if (const char* dt = r4d_gets(a, "dtype"))
+        if (std::strcmp(dt, "bf16") != 0) return RAD_E_DTYPE;
+    if (r4d_geti_or(a, "wire", 0) != 0) return RAD_E_UNSUPPORTED;
+    if (r4d_geti_or(a, "group", 128) != 128) return RAD_E_SHAPE;
+
+    const long long top_k = r4d_geti_or(a, "top_k", 0);
+    if (top_k < 1 || top_k > 64) return RAD_E_SHAPE;
+    const long long nkb = K / 128;
+    if (r4d_numel(w) != K) return RAD_E_SHAPE;
+    if (sc->shape[0] != M || sc->shape[1] != nkb) return RAD_E_SHAPE;
+    if (ob && (ob->shape[0] != M || ob->shape[1] != K)) return RAD_E_SHAPE;
+    if (xo && (xo->shape[0] != M || xo->shape[1] != K)) return RAD_E_SHAPE;
+
+    const long long T = M * top_k;
+    long long Te = 0, Mw = 0;
+    const long long ye_ld = r4d_rows_pitch(ye, K, &Te);
+    const long long ew_ld = r4d_rows_pitch(ew, top_k, &Mw);
+    if (ye_ld < 0 || ew_ld < 0 || Te < T || Mw < M) return RAD_E_STRIDE;
+    if ((ye_ld % 8) || !r4d_aligned(ye->data, 16)) return RAD_E_ALIGN;
+    if (r4d_numel(so) < T) return RAD_E_SHAPE;
+
+    const long long qp = r4d_row_pitch(q), sp = r4d_row_pitch(sc);
+    const long long yp = ob ? r4d_row_pitch(ob) : 0;
+    const long long xp = xo ? r4d_row_pitch(xo) : 0;
+    if (qp < 0 || sp < 0 || yp < 0 || xp < 0) return RAD_E_STRIDE;
+    if (xo && ((xp % 8) || !r4d_aligned(xo->data, 16))) return RAD_E_ALIGN;
+
+    const float eps  = (float)r4d_getf(a, "eps", 1e-6);
+    const float wadd = (float)r4d_getf(a, "wadd", 0.0);
+    const int w_f32  = (w->dtype == RAD_F32) ? 1 : 0;
+    const int ew_f32 = (ew->dtype == RAD_F32) ? 1 : 0;
+    const int inv_given = r4d_geti_or(a, "inv_given", 0) != 0 ? 1 : 0;
+    const int chain = r4d_geti_or(a, "chain", 0) != 0 ? 1 : 0;
+
+    const long wcap = ar_window_elems(in);
+    if (wcap <= 0) return RAD_E_SHAPE;
+    long rows_w = (long)M;
+    if (M * K > wcap) { rows_w = wcap / (long)K; if (rows_w < 1) return RAD_E_SHAPE; }
+    if (rows_w > 64) rows_w = 64;
+
+    const long long inv_bytes = inv_given ? 0 : (long long)align16((long)(T * (long long)sizeof(int)));
+    const long inv_scratch = (!inv_given && a->scratch && a->scratch_bytes >= inv_bytes)
+                                 ? (long)(uintptr_t)a->scratch
+                                 : 0L;
+    long win_so_base = r4d_addr(so);
+    if (!inv_given) {
+        if (!inv_scratch) return RAD_E_SCRATCH;
+        if (r4d_ar_gather_inv(inv_scratch, r4d_addr(so), (long)T, (long)(uintptr_t)s) != 0)
+            return RAD_E_DEVICE;
+        win_so_base = inv_scratch;
+    }
+
+    R4dArCfg cfgv;
+    r4d_cfg_ar(a, &cfgv);
+    const long gate = link_gate(a), early = in->host ? 0L : gate;
+    const long ew_esize = ew_f32 ? 4L : 2L;
+
+    const int overlap = r4d_geti_or(a, "overlap", 0) != 0 ? 1 : 0;
+    for (long r0 = 0; r0 < M; r0 += rows_w) {
+        const long long mm = M - r0 < rows_w ? M - r0 : rows_w;
+        int nbw = 1;
+        if (cfgv.nblocks > 0) {
+            nbw = cfgv.nblocks < (int)mm ? cfgv.nblocks : (int)mm;
+        } else if (!in->host && K <= 28672 && mm <= 64) {
+            nbw = (mm <= 32) ? (int)mm : 32;
+        } else {
+            const int nbp = nb_for((long)(mm * K * 2 / 16), in->nb_cap);
+            nbw = nbp < (int)mm ? nbp : (int)mm;
+        }
+        if (overlap && cfgv.nblocks <= 0 && mm > 64 && nbw > 8) nbw = 8;
+        if (nbw > in->max_blocks) nbw = in->max_blocks;
+        if (nbw < 1) nbw = 1;
+        const long ew_gate = (r0 + mm < M) ? 0L : early;
+        const int e = r4d_ar_gather_rmsnorm_had_quant_i8g_4rank(
+            in->peer_scratch[0], in->peer_scratch[1], in->peer_scratch[2],
+            in->peer_flags[0], in->peer_flags[1], in->peer_flags[2],
+            in->my_scratch, in->my_flags, in->my_seq, in->slot16,
+            r4d_addr(ye), r4d_addr(ew) + r0 * (long)ew_ld * ew_esize,
+            win_so_base + r0 * (long)top_k * 4L,
+            r4d_addr(w), r4d_addr(q) + r0 * (long)qp, r4d_addr(sc) + r0 * (long)sp * 4L,
+            ob ? r4d_addr(ob) + r0 * (long)yp * 2L : 0L,
+            xo ? r4d_addr(xo) + r0 * (long)xp * 2L : 0L,
+            (int)mm, (int)K, (int)top_k, eps, wadd, w_f32, ew_f32,
+            (int)ye_ld, (int)ew_ld, (int)yp, (int)xp, (int)qp, (int)sp,
+            (int)in->rank, (long)(uintptr_t)s, nbw, cfgv.drain, cfgv.acq, cfgv.pub,
+            ew_gate, ew_gate ? in->gate_ctr : 0L, (rows_w < M) ? 0 : chain);
+        if (e != 0) return RAD_E_SHAPE;
+    }
+    return early ? RAD_LINK_ENDED : RAD_OK;
+}
 /* ------------------------------------------------ fused ar + wres_write + 1/2-port read_had_i8g
  * Operands:
  *   [0] u (BF16)       [1] u2 (BF16, opt)  [2] w (F32/BF16)    [3] ret (F32/BF16)  [4] s (BF16 io)

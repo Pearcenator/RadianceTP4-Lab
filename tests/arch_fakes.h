@@ -770,13 +770,19 @@ extern "C" int32_t* rad_route_counts(RadCtx* c, int layer, int64_t n_expert) {
     (void)c; (void)layer; (void)n_expert;
     return nullptr;
 }
-/* No prefetch here: the three calls are no-ops, as in a core without one. */
+/* No prefetch here: the three calls are no-ops, as in a core without one. Counted so
+ * pre-attention prefetch tests can observe firings and source buffers without a card. */
+inline int g_xp_prefetch_calls = 0;
+inline int g_xp_mark_calls = 0;
+inline std::vector<rad_buf> g_xp_prefetch_bufs;
 extern "C" int rad_expert_prefetch(RadCtx* c, const RadPrefetchNext* next, rad_buf h, int64_t r0,
                                    int64_t rows, int64_t n_embd) {
-    (void)c; (void)next; (void)h; (void)r0; (void)rows; (void)n_embd;
+    (void)c; (void)next; (void)r0; (void)rows; (void)n_embd;
+    ++g_xp_prefetch_calls;
+    g_xp_prefetch_bufs.push_back(h);
     return RAD_OK;
 }
-extern "C" int rad_expert_prefetch_mark(RadCtx* c) { (void)c; return RAD_OK; }
+extern "C" int rad_expert_prefetch_mark(RadCtx* c) { (void)c; ++g_xp_mark_calls; return RAD_OK; }
 extern "C" int rad_expert_prefetch_step(RadCtx* c, int layer) { (void)c; (void)layer; return RAD_OK; }
 extern "C" int rad_cpu_tail_on(RadCtx* c) { (void)c; return 0; }
 extern "C" int rad_cpu_tail_post(RadCtx* c, const RadCpuTail* d) { (void)c; (void)d; return 0; }

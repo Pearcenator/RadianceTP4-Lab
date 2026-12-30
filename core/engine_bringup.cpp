@@ -2765,6 +2765,7 @@ int Engine::plan() {
             weight_footprint(r->program, &wf, TablePlacement::Vram, TablePlacement::Disk,
                              device_is_host(), file_ != nullptr, /*file_relayout=*/true,
                              cfg_.place_shadow_slots);
+            r->xp_max_unit = wf.expert_unit_max > 0 ? (uint64_t)wf.expert_unit_max : 0;
             /* The expert prefetch's stream, ring and buffers, when it can run: experts in a pinned
              * pool, one rank (or TP>1 with opt-in RADIANCE_XP_TP4=1 using single-queue lane 0),
              * not --deterministic, and a spare DMA engine (asked before the free reading below,
@@ -4123,7 +4124,7 @@ int Engine::start() {
                 uint64_t lo[kXpMaxPools], hi[kXpMaxPools], st[kXpMaxPools];
                 const int n = r->mover.pool_ranges(lo, hi, st, kXpMaxPools);
                 if (n > 0) {
-                    r->ctx.xp_open(lo, hi, st, n, xp_sq, xp_slots, xp_groups);
+                    r->ctx.xp_open(lo, hi, st, n, xp_sq, xp_slots, xp_groups, r->xp_max_unit);
                     r->xp_pool_epoch = r->mover.pool_ranges_epoch();
                 }
             }

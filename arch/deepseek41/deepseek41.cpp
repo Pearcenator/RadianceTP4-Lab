@@ -618,6 +618,7 @@ struct Model {
     bool fuse_qb = true;
     bool gather_ahead = true;
     bool bound_gather_ahead = false;
+    bool engram_early_ids = true;
     bool split_index = true;
     bool prefill_pipe = false;
     /* RADIANCE_DS41_STEP_TRIM: a bit for each trim of the step's op program (kTrim*), none of
@@ -3722,6 +3723,8 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
         m.gather_ahead = !*s || std::strcmp(s, "0") != 0;
     if (const char* s = std::getenv("RADIANCE_DS41_BOUND_GATHER_AHEAD"))
         m.bound_gather_ahead = !std::strcmp(s, "1");
+    if (const char* s = std::getenv("RADIANCE_DS41_ENGRAM_EARLY_IDS"))
+        m.engram_early_ids = !*s || std::strcmp(s, "0") != 0;
     if (const char* s = std::getenv("RADIANCE_DS41_SPLIT_INDEX"))
         m.split_index = !*s || std::strcmp(s, "0") != 0;
     if (const char* s = std::getenv("RADIANCE_DS41_STEP_TRIM")) m.trim = std::atoi(s) & 7;
@@ -4001,6 +4004,19 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
         }
     }
     for (int l = 0; l < c.n_layer; ++l) DS_TRY(layer(b, m, m.layers[(size_t)l], l));
+    /* Next-layer expert prefetch (MoeQ::xp_next): each trunk layer predicts the next trunk
+     * layer's experts at its router input. Opt-in only: xp_next is a pointer set after
+     * declare, so the default graph (env unset or 0) is untouched and every hash stays
+     * bit-identical. Suppressed when RADIANCE_MOE_PREATTN_PREFETCH=1 is active so a layer
+     * never double-fires xp. Chained strictly inside m.layers [0, n_layer): the last trunk
+     * layer gets no successor, and the DSpark stages (m.dsp.st, absolute layers n_layer..)
+     * are never chained from or into. MoeQ::pass still gates on xp_next->xp.n_parts > 0, so a
+     * layer whose router has no xp description (e.g. bf16 experts) predicts nothing. */
+    if (!MoeQ::preattn_prefetch_enabled())
+        if (const char* xp_env = std::getenv("RADIANCE_DS41_XP_NEXT"))
+            if (!std::strcmp(xp_env, "1"))
+                for (int l = 0; l + 1 < c.n_layer; ++l)
+                    m.layers[(size_t)l].moe.xp_next = &m.layers[(size_t)(l + 1)].moe;
     {
         int routers = 0, held = 0;
         for (const Layer& L : m.layers)
@@ -4214,6 +4230,14 @@ struct CedPlan {
     const char* fallback = "none";
 };
 
+static bool ced_skip_nonterm_env() {
+    static const bool on = [] {
+        const char* e = std::getenv("RADIANCE_DS41_CED_SKIP_NONTERM");
+        return e && e[0] == '1' && !e[1];
+    }();
+    return on;
+}
+
 /* Select once per trunk chunk, before any collective. A replay refusal always runs full. */
 static CedPlan ced_plan(const Model& m, const RadBatch& b, const RadKVGroupBatch* wb) {
     const int64_t T = b.n_tok;
@@ -4239,6 +4263,17 @@ static CedPlan ced_plan(const Model& m, const RadBatch& b, const RadKVGroupBatch
 
     if (!m.ced_min) return full("shape");
     if (m.aw != m.g.world || m.zero) return full("attention_world");
+    /* Opt-in non-terminal CED skip (RADIANCE_DS41_CED_SKIP_NONTERM=1): on a chunk with no
+     * outputs and at least ced_min + one window block of prompt ahead, no token of this chunk
+     * can lie inside any future decoder layer's sliding window, so the decoder band above
+     * ced_cut is skipped and only the KV/compressor/indexer producers at the cut run. The
+     * ced_plan guards above already exclude draft, decode, multi-sequence, checkpoint-cut,
+     * multimodal, steering, tap and calibration passes; ced_min already covers the decoder
+     * band and DSpark tap history. Default off. */
+    if (ced_skip_nonterm_env() && b.n_out == 0 && b.n_checkpoints == 0 &&
+        b.n_ahead >= m.ced_min + kCedBlock &&
+        (b.ckpt_next < 0 || b.ckpt_next >= m.ced_min + kCedBlock))
+        return {CedPath::Skip, {0, 0}};
     if (T <= 1024 || T <= m.ced_min) return full("short");
     if (m.layers[(size_t)m.ced_cut].pcn_a && !m.ced_cn_a) return full("collapse");
     const int64_t r0 = (T - m.ced_min) / kCedBlock * kCedBlock, tail = T - r0;
@@ -4713,6 +4748,71 @@ static void step(RadCtx* x, const RadBatch* batch) {
         return;
     }
 
+    /* The prompt past this prefill chunk, when the core has staged one (RadBatch::n_ahead, up to
+     * kAheadChunks chunks): ngram_ids hashes it into the ahead buffer and the gather walks its
+     * rows, so the next chunk finds them. Zero on a decode step and on the last chunk. */
+    const int64_t ahead_rows = engram_ahead_rows(m, *batch);
+    bool engram_ahead_written = false;
+    /* The Engram's row ids are a function of the batch's tokens alone (token_map, each Engram
+     * layer's token history), never of an activation, so every Engram layer's ngram_ids can be
+     * issued before embed / embed_ar / expand / rope (RADIANCE_DS41_ENGRAM_EARLY_IDS, default ON;
+     * =0 restores issuing after rope). Firing kTapeFlush immediately after ngram_ids overlaps
+     * blk.1's HostAsync NVMe gather behind embed + TP all-reduce + expand + rope + Layer 0. */
+    auto issue_engram_ids = [&]() {
+        if (m.tok_map)
+            RAD_ISSUE_N(x, m.tok_map, T + ahead_rows,
+                        praw(batch->token_ids, RAD_I32, T + ahead_rows), RAD_W(m.tmap),
+                        brows(m.ctok, T + ahead_rows));
+        for (auto& L : m.layers) {
+            if (!L.e_ids) continue;
+            const int l = L.l;
+            const auto* tk = kv_batch(batch, m.tok);
+            const int32_t* tk_idx = tk ? tk->state_index : nullptr;
+            int64_t Dn = 0, DT = 0;
+            batch_split(batch, &Dn, &DT);
+            const int64_t P = S - Dn;
+            if (Dn > 0)
+                RAD_ISSUE_N(x, L.e_ids, DT, brows(m.ctok, DT), kv_cache(m.tok, l),
+                            praw(batch->cu_seqlens, RAD_I32, Dn + 1), RAD_W(L.e_mult),
+                            RAD_W(L.e_vsz), RAD_W(L.e_off), praw(tk_idx, RAD_I32, Dn),
+                            praw(batch->ctx_lens, RAD_I32, Dn),
+                            praw(batch->num_accepted, RAD_I32, Dn), brows(L.ids, DT), RAD_NONE);
+            if (P > 0) {
+                /* A checkpoint inside the step (RadBatch::ckpt_cut): this token history is state
+                 * the rows past the cut continue from, so it is written in two pieces with the
+                 * layer's snapshot between them, each piece exactly what a chunk of those rows
+                 * hashes (rad_block_ple.h's ids() splits the same way). ckpt_cu holds the pieces'
+                 * absolute row offsets, so the token and ids operands stay at their base, and the
+                 * piece after the cut reads the history the piece before it wrote. */
+                const int64_t ck = batch->ckpt_cut;
+                if (P == 1 && Dn == 0 && ck > 0 && ck < T && batch->ckpt_cu) {
+                    for (int64_t p = 0; p < 2; ++p) {
+                        const int64_t r0 = p == 0 ? 0 : ck, n = p == 0 ? ck : T - ck;
+                        RAD_ISSUE_N(x, L.e_ids, n, brows(m.ctok, T), kv_cache(m.tok, l),
+                                    praw(batch->ckpt_cu + p, RAD_I32, 2), RAD_W(L.e_mult),
+                                    RAD_W(L.e_vsz), RAD_W(L.e_off), praw(tk_idx, RAD_I32, 1),
+                                    praw(p == 0 ? batch->ctx_lens : batch->positions + r0, RAD_I32, 1),
+                                    RAD_NONE, brows(L.ids, T), RAD_NONE);
+                        if (p == 0) rad_ckpt_snap(x, m.tok, l);
+                    }
+                } else {
+                    /* The prompt past the chunk rides along when the core staged it (ahead_rows
+                     * above); a step cut by a checkpoint hashes none, since the hint is only worth
+                     * it on a plain chunk. */
+                    if (ahead_rows > 0 && L.ids_ahead) engram_ahead_written = true;
+                    RAD_ISSUE_N(x, L.e_ids, T + ahead_rows, brows(m.ctok, T + ahead_rows),
+                                kv_cache(m.tok, l),
+                                praw(batch->cu_seqlens + Dn, RAD_I32, P + 1), RAD_W(L.e_mult),
+                                RAD_W(L.e_vsz), RAD_W(L.e_off),
+                                praw(tk_idx ? tk_idx + Dn : nullptr, RAD_I32, P),
+                                praw(batch->ctx_lens + Dn, RAD_I32, P), RAD_NONE, brows(L.ids, T),
+                                ahead_rows > 0 ? brows(L.ids_ahead, ahead_rows) : RAD_NONE);
+                }
+            }
+        }
+    };
+    if (m.engram_early_ids) issue_engram_ids();
+
     RAD_ISSUE_N(x, m.embed, T, praw(batch->token_ids, RAD_I32, T), RAD_W(m.token), brows(m.xcol, T));
     m.mrows.step(x, batch, m.xcol, T);
     if (m.embed_ar) RAD_ISSUE_N(x, m.embed_ar, T * D, brows(m.xcol, T), RAD_NONE);
@@ -4725,71 +4825,7 @@ static void step(RadCtx* x, const RadBatch* batch) {
         RAD_ISSUE_N(x, m.rope_a, T, pos_all, brows(m.cs_a, g.max_ctx));
         RAD_ISSUE_N(x, m.rope_b_step, T, pos_all, brows(m.cs_b, g.max_ctx));
     }
-    /* The prompt past this prefill chunk, when the core has staged one (RadBatch::n_ahead, up to
-     * kAheadChunks chunks): ngram_ids hashes it into the ahead buffer and the gather walks its
-     * rows, so the next chunk finds them. Zero on a decode step and on the last chunk. */
-    const int64_t ahead_rows = engram_ahead_rows(m, *batch);
-    if (m.tok_map)
-        RAD_ISSUE_N(x, m.tok_map, T + ahead_rows,
-                    praw(batch->token_ids, RAD_I32, T + ahead_rows), RAD_W(m.tmap),
-                    brows(m.ctok, T + ahead_rows));
-
-    /* The Engram's row ids are a function of the batch's tokens alone (token_map, each Engram
-     * layer's token history), never of an activation, so every Engram layer's ngram_ids is issued
-     * here, before the first block, each into its own host buffer (rad_block_ple.h's ids() does
-     * the same). A host-site gather (the table on the disk or RAM tier) joins on the last device
-     * op that touched the host arena: these few ops, or the previous Engram layer's copy of its
-     * rows. It then reads its rows while the device runs the blocks the host has already issued;
-     * ngram_ids issued at its own layer (or device-domain rows) would make the device drain before
-     * every gather and idle through it. */
-    bool engram_ahead_written = false;
-    for (auto& L : m.layers) {
-        if (!L.e_ids) continue;
-        const int l = L.l;
-        const auto* tk = kv_batch(batch, m.tok);
-        const int32_t* tk_idx = tk ? tk->state_index : nullptr;
-        int64_t Dn = 0, DT = 0;
-        batch_split(batch, &Dn, &DT);
-        const int64_t P = S - Dn;
-        if (Dn > 0)
-            RAD_ISSUE_N(x, L.e_ids, DT, brows(m.ctok, DT), kv_cache(m.tok, l),
-                        praw(batch->cu_seqlens, RAD_I32, Dn + 1), RAD_W(L.e_mult),
-                        RAD_W(L.e_vsz), RAD_W(L.e_off), praw(tk_idx, RAD_I32, Dn),
-                        praw(batch->ctx_lens, RAD_I32, Dn),
-                        praw(batch->num_accepted, RAD_I32, Dn), brows(L.ids, DT), RAD_NONE);
-        if (P > 0) {
-            /* A checkpoint inside the step (RadBatch::ckpt_cut): this token history is state the
-             * rows past the cut continue from, so it is written in two pieces with the layer's
-             * snapshot between them, each piece exactly what a chunk of those rows hashes
-             * (rad_block_ple.h's ids() splits the same way). ckpt_cu holds the pieces' absolute
-             * row offsets, so the token and ids operands stay at their base, and the piece after
-             * the cut reads the history the piece before it wrote. */
-            const int64_t ck = batch->ckpt_cut;
-            if (P == 1 && Dn == 0 && ck > 0 && ck < T && batch->ckpt_cu) {
-                for (int64_t p = 0; p < 2; ++p) {
-                    const int64_t r0 = p == 0 ? 0 : ck, n = p == 0 ? ck : T - ck;
-                    RAD_ISSUE_N(x, L.e_ids, n, brows(m.ctok, T), kv_cache(m.tok, l),
-                                praw(batch->ckpt_cu + p, RAD_I32, 2), RAD_W(L.e_mult),
-                                RAD_W(L.e_vsz), RAD_W(L.e_off), praw(tk_idx, RAD_I32, 1),
-                                praw(p == 0 ? batch->ctx_lens : batch->positions + r0, RAD_I32, 1),
-                                RAD_NONE, brows(L.ids, T), RAD_NONE);
-                    if (p == 0) rad_ckpt_snap(x, m.tok, l);
-                }
-            } else {
-                /* The prompt past the chunk rides along when the core staged it (ahead_rows above);
-                 * a step cut by a checkpoint hashes none, since the hint is only worth it on a
-                 * plain chunk. */
-                if (ahead_rows > 0 && L.ids_ahead) engram_ahead_written = true;
-                RAD_ISSUE_N(x, L.e_ids, T + ahead_rows, brows(m.ctok, T + ahead_rows),
-                            kv_cache(m.tok, l),
-                            praw(batch->cu_seqlens + Dn, RAD_I32, P + 1), RAD_W(L.e_mult),
-                            RAD_W(L.e_vsz), RAD_W(L.e_off),
-                            praw(tk_idx ? tk_idx + Dn : nullptr, RAD_I32, P),
-                            praw(batch->ctx_lens + Dn, RAD_I32, P), RAD_NONE, brows(L.ids, T),
-                            ahead_rows > 0 ? brows(L.ids_ahead, ahead_rows) : RAD_NONE);
-            }
-        }
-    }
+    if (!m.engram_early_ids) issue_engram_ids();
 
     int64_t tap_r0 = 0, tap_rn = T;
     if (m.dsp.on && !m.zero) {
@@ -4972,6 +5008,13 @@ static void step(RadCtx* x, const RadBatch* batch) {
                 RAD_ISSUE_N(x, L.norm_a, N, rw(part, m.xcol), RAD_W(L.attn_norm), rw(part, m.xn));
                 fed_q = false;
             }
+            /* W25-3: m.xn (this layer's pre-attention normed input, just written by
+             * norm_a / cn_a / pcn_a) predicts this layer's own experts before the
+             * attention chains below; the DMA then runs under CSA/indexer. Decode
+             * only, whole steps: the helper gates on RADIANCE_MOE_PREATTN_PREFETCH=1,
+             * the xp descriptor and rows <= 32, so unset/0 leaves the graph untouched. */
+            if (batch->phase == RAD_PHASE_DECODE && !part && !ced_stop && N > 0)
+                L.moe.preattn_prefetch(x, m.xn, row0, N, D);
             const rad_buf cs = r > 0 ? m.cs_b : m.cs_a;
             /* The compressor (at a kv source) and the indexer (at an index source) read xn and qrn
              * as the query and key chains do, and their only order with them is the compressed

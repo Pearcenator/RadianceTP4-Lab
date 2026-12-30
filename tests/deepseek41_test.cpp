@@ -3930,3 +3930,111 @@ TEST(ds41_cast_dspark_ced_and_cvec_taps) {
         CHECK_EQ(n128, (int)n_layers);
     }
 }
+
+/* W24-1: MoeQ::xp_next chains trunk layers L -> L+1 only, behind RADIANCE_DS41_XP_NEXT=1.
+ * Three trunk layers (0..2) plus one DSpark stage (absolute layer 3, in m.dsp.st): the
+ * chain must stop at the last trunk layer and never reach the DSpark stage, and with the
+ * env unset or 0 every xp_next stays null so the default graph is untouched. */
+TEST(ds41_xp_next_chains_trunk_layers_only_when_opted_in) {
+    const char* old = std::getenv("RADIANCE_DS41_XP_NEXT");
+    const std::string saved = old ? old : "";
+    const char* old_pre = std::getenv("RADIANCE_MOE_PREATTN_PREFETCH");
+    const std::string saved_pre = old_pre ? old_pre : "";
+    const auto declare_with = [&](const char* val, const char* preattn) -> const deepseek41::Model* {
+        if (val) setenv("RADIANCE_DS41_XP_NEXT", val, 1);
+        else unsetenv("RADIANCE_DS41_XP_NEXT");
+        if (preattn) setenv("RADIANCE_MOE_PREATTN_PREFETCH", preattn, 1);
+        else unsetenv("RADIANCE_MOE_PREATTN_PREFETCH");
+        Ds41Meta dm(2, false, true, 3);
+        RadBuilder b;
+        b.kv_block = 2;
+        ds41_encs(b);
+        RadBuildCtx build = ds41_ctx(RAD_BF16, 0, 1);
+        build.max_spec = 3;
+        CHECK_EQ(deepseek41::declare(&b, &dm.meta, &build), RAD_OK);
+        const deepseek41::Model* m = deepseek41::models[0].get();
+        CHECK(m != nullptr);
+        if (!m) return nullptr;
+        CHECK_EQ(m->layers.size(), (size_t)3);
+        CHECK_EQ(m->dsp.st.size(), (size_t)1);
+        if (m->dsp.st.size() != 1) return nullptr;
+        return m;
+    };
+    for (const char* off : { (const char*)nullptr, (const char*)"0" }) {
+        const deepseek41::Model* m = declare_with(off, nullptr);
+        if (!m) continue;
+        for (const auto& L : m->layers) CHECK(L.moe.xp_next == nullptr);
+        CHECK(m->dsp.st[0].moe.xp_next == nullptr);
+    }
+    if (const deepseek41::Model* m = declare_with("1", nullptr)) {
+        CHECK(m->layers[0].moe.xp_next == &m->layers[1].moe);
+        CHECK(m->layers[1].moe.xp_next == &m->layers[2].moe);
+        CHECK(m->layers[2].moe.xp_next == nullptr);
+        CHECK(m->dsp.st[0].moe.xp_next == nullptr);
+    }
+    /* When both RADIANCE_DS41_XP_NEXT=1 and RADIANCE_MOE_PREATTN_PREFETCH=1 are set,
+     * xp_next must be suppressed so a layer never double-fires xp. */
+    if (const deepseek41::Model* m = declare_with("1", "1")) {
+        for (const auto& L : m->layers) CHECK(L.moe.xp_next == nullptr);
+        CHECK(m->dsp.st[0].moe.xp_next == nullptr);
+    }
+    if (old) setenv("RADIANCE_DS41_XP_NEXT", saved.c_str(), 1);
+    else unsetenv("RADIANCE_DS41_XP_NEXT");
+    if (old_pre) setenv("RADIANCE_MOE_PREATTN_PREFETCH", saved_pre.c_str(), 1);
+    else unsetenv("RADIANCE_MOE_PREATTN_PREFETCH");
+}
+
+/* W25-3: MoeQ::preattn_prefetch fires this layer's own xp prediction + mark only
+ * behind RADIANCE_MOE_PREATTN_PREFETCH=1 with a descriptor and decode rows; unset/0
+ * (or no descriptor, or rows > 32) issues nothing, so the default graph is untouched. */
+TEST(ds41_preattn_prefetch_opt_in_only) {
+    const char* old = std::getenv("RADIANCE_MOE_PREATTN_PREFETCH");
+    const std::string saved = old ? old : "";
+    rad::arch::MoeQ q;
+    q.xp.n_parts = 4;
+    auto run = [&](const char* val, int64_t rows) {
+        if (val) setenv("RADIANCE_MOE_PREATTN_PREFETCH", val, 1);
+        else unsetenv("RADIANCE_MOE_PREATTN_PREFETCH");
+        g_xp_prefetch_calls = g_xp_mark_calls = 0;
+        q.preattn_prefetch(reinterpret_cast<RadCtx*>(1), 1, 0, rows, 256);
+        return std::pair<int, int>{g_xp_prefetch_calls, g_xp_mark_calls};
+    };
+    auto check = [&](const std::pair<int, int>& got, int p, int m) {
+        CHECK_EQ(got.first, p);
+        CHECK_EQ(got.second, m);
+    };
+    check(run(nullptr, 1), 0, 0);
+    check(run("0", 1), 0, 0);
+    check(run("1", 1), 1, 1);
+    check(run("1", 33), 0, 0);
+    q.xp.n_parts = 0;
+    check(run("1", 1), 0, 0);
+    if (old) setenv("RADIANCE_MOE_PREATTN_PREFETCH", saved.c_str(), 1);
+    else unsetenv("RADIANCE_MOE_PREATTN_PREFETCH");
+}
+
+TEST(ds41_engram_early_ids_hoists_ngram_ids_before_embed) {
+    SpeedEnv env;
+    auto check_order = [&](const char* val, bool expect_before) {
+        if (val) env.set("RADIANCE_DS41_ENGRAM_EARLY_IDS", val);
+        else unsetenv("RADIANCE_DS41_ENGRAM_EARLY_IDS");
+        StepRun run(0, 4, 256, false, true);
+        REQUIRE_EQ(run.rc, RAD_OK);
+        auto k = kit(run.b, {}, { 8 }, 0);
+        const auto passes = run_passes(run.b, deepseek41::step, { k.get() }, 0, 4);
+        REQUIRE(steps_ok(passes));
+        int embed_pos = -1, last_ngram_pos = -1;
+        for (int i = 0; i < (int)passes[0]->issues.size(); ++i) {
+            const RecOp* op = run.b.op_of(passes[0]->issues[(size_t)i].op);
+            if (!op) continue;
+            if (embed_pos < 0 && op->op == "embed_lookup") embed_pos = i;
+            if (op->op == "ngram_ids") last_ngram_pos = i;
+        }
+        REQUIRE(embed_pos >= 0);
+        REQUIRE(last_ngram_pos >= 0);
+        if (expect_before) CHECK(last_ngram_pos < embed_pos);
+        else               CHECK(last_ngram_pos > embed_pos);
+    };
+    check_order(nullptr, true);
+    check_order("0", false);
+}

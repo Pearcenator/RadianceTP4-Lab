@@ -80,7 +80,7 @@ __global__ __launch_bounds__(256) R4D_WAVES(bt_waves(TM, TN)) void r4d_gemm_bf16
   // Blocks may be launched on a 1D cliff-padded grid (r4d_cliff_rows); excess blocks exit before
   // touching memory or LDS. Real blocks remap into groups of kGroupM activation bands (M fastest
   // within a group) so weights stay resident in L2/MALL across the band sweep. When `full_m` is
-  // set (large M / host-resident W), sweep all M bands per N tile so W crosses PCIe only once.
+  // set (host-resident W at M >= 2048), sweep all M bands per N tile so W crosses PCIe only once.
   const unsigned gx = (unsigned)(N + BN - 1) / (unsigned)BN;
   const unsigned gy = (unsigned)(M + BM - 1) / (unsigned)BM;
   const unsigned lin = blockIdx.y * gridDim.x + blockIdx.x;
@@ -352,9 +352,17 @@ static int gemm_bf16_tiled_p(long a, long w, long c, int M, int K, int N, int SK
   dim3 block(256);
   auto Wp = (const unsigned short*)w;
   hipStream_t st = (hipStream_t)stream;
-  /* For large M (>= 2048), sweep all M bands per N tile so each BN x K weight tile stays hot in
-   * L2 and host-pinned weights (--vision-tower-placement ram) cross PCIe once instead of gy/8x. */
-  const int full_m = (M >= 2048) ? 1 : 0;
+  /* Scope full-M band sweeping strictly to host-resident weights at M >= 2048 so VRAM-resident
+   * vision towers, DiT models, and BF16 LLM prefills keep the kGroupM scheduling order unchanged. */
+  int full_m = 0;
+  if (M >= 2048) {
+    hipPointerAttribute_t attr{};
+    if (hipPointerGetAttributes(&attr, (const void*)w) == hipSuccess) {
+      if (attr.type == hipMemoryTypeHost) full_m = 1;
+    } else {
+      (void)hipGetLastError();
+    }
+  }
 #define LAUNCH_S(WM, WN, TM, TN, SM)                                                               \
   do {                                                                                             \
     if (f32_c)                                                                                     \

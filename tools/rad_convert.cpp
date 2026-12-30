@@ -1640,9 +1640,10 @@ int main(int argc, char** argv) {
         return ww;
     };
     /* Whether container R holds `ww` as entry `e` with the planes this run would write: the same
-     * encoding, quantiser, options and shape, and for an expert the same place in its layer. */
+     * encoding, quantiser, options and shape, and (when `check_place` is true for `--in-place`
+     * stride-table preservation) the same layer/expert/slot placement for an expert. */
     auto held_same = [&](const RadFile& R, const RadFileEntry& e, const RadWriter::Weight& ww,
-                         bool norm_calib = true) {
+                         bool norm_calib = true, bool check_place = false) {
         const bool expert = ww.expert >= 0 || e.expert >= 0;
         const std::string_view cur_opt = R.str(e.options);
         const bool opts_same = norm_calib
@@ -1650,8 +1651,8 @@ int main(int argc, char** argv) {
             : ww.options == cur_opt;
         bool same = rad_enc_equal(&R.encoding(e), &ww.enc) && ww.quantizer == R.str(e.quantizer) &&
                     opts_same && e.rank == ww.rank &&
-                    (!expert || (e.layer == ww.layer && e.expert == ww.expert &&
-                                 e.slot == ww.slot));
+                    (!check_place || !expert || (e.layer == ww.layer && e.expert == ww.expert &&
+                                                 e.slot == ww.slot));
         for (uint32_t i = 0; same && i < RAD_MAX_RANK; ++i)
             if (e.shape[i] != ww.shape[i]) same = false;
         return same;
@@ -1669,7 +1670,7 @@ int main(int argc, char** argv) {
             if (Lp->expert < 0) continue;
             const RadWriter::Weight ww = weight_of(*Lp);
             const RadFileEntry* re = reuse.find(ww.name);
-            if (re && replace_names(ww.name) && !held_same(reuse, *re, ww, false))
+            if (re && replace_names(ww.name) && !held_same(reuse, *re, ww, false, true))
                 moved_layers.insert(ww.layer);
         }
     int64_t n_moved = 0, moved_bytes = 0;
@@ -1732,7 +1733,7 @@ int main(int argc, char** argv) {
             re = nullptr;
             ++n_changed;
         }
-        if (L.reused_stub && (!re || !held_same(reuse, *re, ww, true))) {
+        if (L.reused_stub && (!re || !held_same(reuse, *re, ww, true, in_place))) {
             RAD_ERR("'%s': source shard is absent and --reuse entry does not match declared "
                     "shape/encoding/group", ww.name.c_str());
             w.abort();
@@ -1750,9 +1751,10 @@ int main(int argc, char** argv) {
                     }
             }
             /* The movement group is the declaration's either way (add_weight and add_existing
-             * record ww's), so a plugin that regroups a weight still reuses its planes; only an
-             * expert's layer, index and slot say where its planes sit in a stride table. */
-            const bool same = held_same(reuse, *re, ww, !(in_place && rep));
+             * record ww's), so a plugin that regroups a weight still reuses its planes; only
+             * `--in-place` requires physical stride-table slot identity (layer, cohort-local
+             * expert index, and slot) to keep existing planes in place. */
+            const bool same = held_same(reuse, *re, ww, !(in_place && rep), in_place);
             if (in_place) {
                 if (!same && !rep) {
                     RAD_ERR("--in-place: '%s' is in %s as %s by '%s %s', and this run would write "

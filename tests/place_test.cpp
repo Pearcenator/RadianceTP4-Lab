@@ -2057,7 +2057,8 @@ TEST(a_read_ahead_never_takes_a_pooled_unit_of_the_layer_about_to_run) {
     CHECK_EQ(r.fs.waits(), waits + 1);
 }
 
-TEST(mover_promotes_and_demotes_through_the_shadow_slots) {
+/* Promotions and demotions on card `device`, down to the bytes that arrive. */
+static void swap_through_the_shadow_slots(int device) {
     HeatFixture hf;
     HeatEngine h;
     HeatParams hp;
@@ -2069,7 +2070,7 @@ TEST(mover_promotes_and_demotes_through_the_shadow_slots) {
 
     RadStream compute = nullptr;
     CHECK_OK(rad_stream_create(&compute, 0));
-    CHECK_OK(m.bind_compute_stream(compute, 0));
+    CHECK_OK(m.bind_compute_stream(compute, device));
 
     const int32_t hot = hf.unit_of_expert(4);
     const rad_weight hw = hf.plan.units[(size_t)hot].weights.front();
@@ -2079,7 +2080,7 @@ TEST(mover_promotes_and_demotes_through_the_shadow_slots) {
      * the promoted slot through the card, where a DMA copy that bypasses the L2 would leave the
      * slot's previous bytes visible without its system-scope acquire. */
     REQUIRE(h.tier(hot) == Tier::HostPinned);
-    if (!rad::device_is_host() && rad_xp_supported(0)) CHECK(m.dma_active());
+    if (!rad::device_is_host() && rad_xp_supported(device)) CHECK(m.dma_active());
     constexpr int64_t kCheck = 64 << 10;
     std::vector<uint8_t> want((size_t)kCheck);
     for (int64_t i = 0; i < kCheck; ++i) want[(size_t)i] = (uint8_t)(i * 31 + 7);
@@ -2142,6 +2143,20 @@ TEST(mover_promotes_and_demotes_through_the_shadow_slots) {
 
     (void)m.detach_compute();
     rad_stream_destroy(compute);
+}
+
+TEST(mover_promotes_and_demotes_through_the_shadow_slots) { swap_through_the_shadow_slots(0); }
+
+/* As a tensor-parallel rank has it: on the second card, and with an engine's slab, which is elastic
+ * memory where the device has any. */
+TEST(mover_swaps_on_a_second_card_from_an_engines_slab) {
+    if (rad_dev_count() < 2) SKIP("one device");
+    CHECK_OK(rad_dev_set(1));
+    {
+        EngineScope es(1, "place_test");
+        swap_through_the_shadow_slots(1);
+    }
+    CHECK_OK(rad_dev_set(0));
 }
 
 /* Teardown with copies still in flight: the mover is detached right after it issues a dispatch's
@@ -7164,6 +7179,95 @@ TEST(lead_gate_defers_once_then_waits) {
     CHECK_EQ(Mover::lead_gate_action(true, 1, true), LG::kRecord);    /* signalled after defer */
     CHECK_EQ(Mover::lead_gate_action(true, 0, false), LG::kDefer);    /* pending: one slack */
     CHECK_EQ(Mover::lead_gate_action(true, 0, true), LG::kSyncThenRecord);
+}
+
+/* Large-expert anti-thrash policy: opt-in via RADIANCE_HEAT_LARGE_ANTITHRASH=1 (default OFF).
+ * When enabled for units >= 8 MiB with < 60% VRAM residency, tightens hysteresis, decay,
+ * admit_heat, and moves_per_step (even over adapt_trunk_layers), respects explicit
+ * RADIANCE_HEAT_* overrides, and stays off by default or for small experts / >= 60% residency. */
+TEST(large_expert_antithrash_policy) {
+    auto make_plan = [](int64_t unit_bytes, int n_vram, int n_host, bool adapt) {
+        Plan p;
+        p.dynamic = true;
+        if (adapt) {
+            p.adapt_trunk_layers = 4;
+            p.adapt_top_k_local = 6.0f;
+        }
+        SlabClass sc;
+        sc.kind = 0;
+        sc.stride = unit_bytes;
+        p.classes.push_back(sc);
+        for (int i = 0; i < n_vram + n_host; ++i) {
+            MoveUnit mu;
+            mu.layer = 0;
+            mu.expert = i;
+            mu.bytes = unit_bytes;
+            mu.movable = true;
+            mu.slab_class = 0;
+            mu.tier = i < n_vram ? Tier::VRAM : Tier::HostPinned;
+            p.units.push_back(mu);
+        }
+        return p;
+    };
+    const int64_t kLarge = 14ll << 20;
+    const int64_t kSmall = 4ll << 20;
+
+    unsetenv("RADIANCE_HEAT_LARGE_ANTITHRASH");
+    unsetenv("RADIANCE_HEAT_HYSTERESIS");
+    unsetenv("RADIANCE_HEAT_DECAY");
+    unsetenv("RADIANCE_HEAT_ADMIT_HEAT");
+    unsetenv("RADIANCE_HEAT_MOVES_PER_STEP");
+
+    /* Default OFF (unset): stays at adapt_trunk_layers defaults even for large experts. */
+    {
+        HeatEngine h;
+        CHECK_OK(h.init(make_plan(kLarge, 4, 6, /*adapt=*/true), HeatParams{}));
+        CHECK(std::fabs(h.params().hysteresis - 1.20f) < 1e-5f);
+        CHECK(std::fabs(h.params().decay - 0.95f) < 1e-5f);
+        CHECK(std::fabs(h.params().admit_heat - 8.0f) < 1e-5f);
+        CHECK_EQ(h.params().moves_per_step, RAD_PLACE_MOVES_PER_STEP);
+    }
+    /* Opt-in via RADIANCE_HEAT_LARGE_ANTITHRASH=1 activates for large experts at 40% residency. */
+    {
+        setenv("RADIANCE_HEAT_LARGE_ANTITHRASH", "1", 1);
+        HeatEngine h;
+        CHECK_OK(h.init(make_plan(kLarge, 4, 6, /*adapt=*/true), HeatParams{}));
+        CHECK(std::fabs(h.params().hysteresis - 1.85f) < 1e-5f);
+        CHECK(std::fabs(h.params().decay - 0.985f) < 1e-5f);
+        CHECK(std::fabs(h.params().admit_heat - 14.0f) < 1e-5f);
+        CHECK_EQ(h.params().moves_per_step, 8);
+    }
+    /* Small experts (< 8 MiB) at 40% residency: stays off even when opted in. */
+    {
+        HeatEngine h;
+        CHECK_OK(h.init(make_plan(kSmall, 4, 6, /*adapt=*/true), HeatParams{}));
+        CHECK(std::fabs(h.params().hysteresis - 1.20f) < 1e-5f);
+        CHECK(std::fabs(h.params().decay - 0.95f) < 1e-5f);
+        CHECK(std::fabs(h.params().admit_heat - 8.0f) < 1e-5f);
+        CHECK_EQ(h.params().moves_per_step, RAD_PLACE_MOVES_PER_STEP);
+    }
+    /* Large experts at 60% residency (>= 60%): stays off even when opted in. */
+    {
+        HeatEngine h;
+        CHECK_OK(h.init(make_plan(kLarge, 6, 4, /*adapt=*/true), HeatParams{}));
+        CHECK(std::fabs(h.params().hysteresis - 1.20f) < 1e-5f);
+        CHECK(std::fabs(h.params().decay - 0.95f) < 1e-5f);
+        CHECK_EQ(h.params().moves_per_step, RAD_PLACE_MOVES_PER_STEP);
+    }
+    /* Explicit env overrides win over anti-thrash when opted in. */
+    {
+        setenv("RADIANCE_HEAT_HYSTERESIS", "1.40", 1);
+        setenv("RADIANCE_HEAT_MOVES_PER_STEP", "16", 1);
+        HeatEngine h;
+        CHECK_OK(h.init(make_plan(kLarge, 4, 6, /*adapt=*/true), HeatParams{}));
+        CHECK(std::fabs(h.params().hysteresis - 1.40f) < 1e-5f);
+        CHECK(std::fabs(h.params().decay - 0.985f) < 1e-5f);
+        CHECK(std::fabs(h.params().admit_heat - 14.0f) < 1e-5f);
+        CHECK_EQ(h.params().moves_per_step, 16);
+        unsetenv("RADIANCE_HEAT_HYSTERESIS");
+        unsetenv("RADIANCE_HEAT_MOVES_PER_STEP");
+        unsetenv("RADIANCE_HEAT_LARGE_ANTITHRASH");
+    }
 }
 
 RAD_TEST_MAIN()

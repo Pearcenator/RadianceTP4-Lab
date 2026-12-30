@@ -495,11 +495,12 @@ struct Model {
     bool    dual_lane = false;
     bool    lane1_overlap = false;
     bool    weight_pf = false;
+    bool    router_prefetch_on = true;
     bool    fin_active = false;
     bool    shexp_overlap = true;
     int     shexp_overlap_mode = 2; /* 0=off, 1=always, 2=narrow only (T <= dl_max_t) */
     int     early_routed_prep = 1;  /* 0=off, 1=before mixer, 2=dual-lane beside mixer (T<=dl_max_t), 3=prefill-only (T>dl_max_t) */
-    int64_t dl_min_t = 1;
+    int64_t dl_min_t = 256;
     int64_t dl_max_t = 64;
     int64_t moe_pass_rows = 4096;
     int64_t trunk_g8 = RAD_SCALE_GROUP;
@@ -1227,8 +1228,10 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
     }
     {
         const char* ev = std::getenv("RADIANCE_ML5_DUAL_LANE_MIN_T");
-        m.dl_min_t = (ev && *ev) ? std::max<int64_t>(0, (int64_t)std::atoll(ev))
-                                 : (m.shexp_overlap ? (int64_t)1 : (int64_t)256);
+        /* Default T >= 256 even when shexp_overlap is enabled: 2-queue bare-r4dchain
+         * dual_lane at w=8 decode (T <= 64) can deadlock producer/consumer waves under
+         * CWSR preemption and trigger a 60s stuck-watch -> MES REMOVE_QUEUE reset. */
+        m.dl_min_t = (ev && *ev) ? std::max<int64_t>(0, (int64_t)std::atoll(ev)) : (int64_t)256;
     }
     {
         const char* ev = std::getenv("RADIANCE_ML5_DL_MAX_T");
@@ -1749,19 +1752,21 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
             if (cb) RAD_ARCH_TRY(rad_buf_concurrent(b, cb));
     }
     /* Router-before-mixer exact prefetch (TRACK 2A, default on unless RADIANCE_ML5_ROUTER_PREFETCH=0):
-     * when active, keep xp_next = nullptr on every shortcut-MoE block so MoeQ::pass_prep never
-     * double-fires a noisy next-layer prediction over the exact same-layer m.route.x prefetch.
-     * Only link the legacy next-layer chain when TRACK 2A is explicitly disabled. */
-    const bool router_pf_on = [] {
+     * when active (or when RADIANCE_MOE_PREATTN_PREFETCH=1 is active), keep xp_next = nullptr on
+     * every shortcut-MoE block so MoeQ::pass_prep never double-fires a noisy next-layer prediction
+     * over the same-layer prefetch. Only link the legacy next-layer chain when both are disabled. */
+    m.router_prefetch_on = [] {
         const char* e = std::getenv("RADIANCE_ML5_ROUTER_PREFETCH");
         return !e || !*e || std::strcmp(e, "0") != 0;
     }();
+    const bool preattn_pf_on = MoeQ::preattn_prefetch_enabled();
     MoeQ* last_moe = nullptr;
     {
         for (Layer& lay : m.layers) {
             if (lay.bl.ffn != 'E') continue;
             lay.moe.moe.xp_next = nullptr;
-            if (!router_pf_on && last_moe) last_moe->xp_next = &lay.moe.moe;
+            if (!m.router_prefetch_on && !preattn_pf_on && last_moe)
+                last_moe->xp_next = &lay.moe.moe;
             last_moe = &lay.moe.moe;
         }
     }
@@ -1793,7 +1798,8 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
     if (!m.gather || !m.head_op) return RAD_E_INVAL;
     if (m.want_df) RAD_ARCH_TRY(declare_dflash2(b, meta, ctx, m));
     if (m.want_mtp && (!m.want_df || both_drafters())) RAD_ARCH_TRY(declare_mtp(b, m, meta, ctx));
-    if (!router_pf_on && last_moe && m.have_mtp) last_moe->xp_next = &m.mtp_moe.moe;
+    if (!m.router_prefetch_on && !preattn_pf_on && last_moe && m.have_mtp)
+        last_moe->xp_next = &m.mtp_moe.moe;
     rad_note(b,
              "NemoChonk-Nano (mistrallarge5): TP%d, %zu blocks over %lld sublayers: %d GDP, %d "
              "sparse attention, %d dense FFN, %d shortcut MoE (%zu pruned override(s), %zu local "
@@ -1985,6 +1991,18 @@ static void step(RadCtx* c, const RadBatch* batch) {
                             l.moe.moe.glm_router.projection, T);
         /* The previous write and both reads of a shortcut block see the block input. */
         l.mix_junc.step(c, T);
+        /* Router-before-mixer exact prefetch (TRACK 2A, default on unless
+         * RADIANCE_ML5_ROUTER_PREFETCH=0) vs W26-1 pre-attention prefetch (opt-in behind
+         * RADIANCE_MOE_PREATTN_PREFETCH=1): hoisted so the two paths are strictly mutually
+         * exclusive and never double-fire xp for the same layer. On a shortcut-MoE block
+         * mix_junc has just written both m.act.x (attention_norm) and m.route.x
+         * (shortcut_moe_pre_norm -- exact router input). TRACK 2A feeds m.route.x with zero
+         * misprediction; W26-1 only activates on SDSA shortcut-MoE blocks when !ov and
+         * RADIANCE_ML5_ROUTER_PREFETCH=0. */
+        const bool router_prefetch_on = m.router_prefetch_on;
+        if (!ov && !router_prefetch_on && batch->phase == RAD_PHASE_DECODE &&
+            l.bl.mixer == '*' && l.bl.ffn == 'E')
+            l.moe.moe.preattn_prefetch(c, m.act.x, 0, T, E);
         /* Router-before-mixer expert prefetch (TRACK 2A): on a shortcut-MoE block mix_junc has
          * just written m.route (shortcut_moe_pre_norm over the block input) -- this layer's own
          * router input, exact, before the mixer starts. Feed it to the existing expert-prefetch
@@ -2002,10 +2020,6 @@ static void step(RadCtx* c, const RadBatch* batch) {
          * core's own gates refuse the width (xp_predict_run: n_embd <= 8192, sigmoid <=
          * kXpSigLogit -- Flash 422B at 7168 with sigmoid_logit fires through xp_sig_logit /
          * sig=2 in rad_block_moe_q.h). Disable with RADIANCE_ML5_ROUTER_PREFETCH=0. */
-        static const bool router_prefetch_on = [] {
-            const char* e = std::getenv("RADIANCE_ML5_ROUTER_PREFETCH");
-            return !e || !*e || std::strcmp(e, "0") != 0;
-        }();
         if (!ov && router_prefetch_on && batch->phase == RAD_PHASE_DECODE && l.bl.ffn == 'E' &&
             T > 0 && T <= 32 && m.route.x && l.moe.moe.xp.n_parts > 0 &&  /* 32: rad::kXpMaxRows */
             l.moe.moe.xp.n_expert > 0 && l.moe.moe.xp.top_k > 0) {

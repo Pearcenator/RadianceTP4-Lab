@@ -276,6 +276,7 @@ struct DsScoreArgs {
     const int* keep;                               /* null, or index_candidates' bits, a row a score row */
     long kr;
     int block;
+    int n_cb;      /* (C + 63) / 64: 1D-grid divisor for ds41_index_score_decode */
 };
 
 /* Whether keep holds entry j of row m. */
@@ -303,7 +304,10 @@ __global__ __launch_bounds__(256) void ds41_index_score_decode(DsScoreArgs a) {
     constexpr int EPB = 64, N = 8;
     const int wave = __builtin_amdgcn_readfirstlane((int)(threadIdx.x >> 5));
     const int e = wave / 4 * 32 + (threadIdx.x & 31), h0 = (wave % 4) * N;
-    const long j = (long)blockIdx.x * EPB + e, m = blockIdx.y;
+    const int flat = __builtin_amdgcn_readfirstlane((int)blockIdx.x);
+    const int m_i = flat / a.n_cb;
+    const int cb = flat - m_i * a.n_cb;
+    const long j = (long)cb * EPB + e, m = m_i;
     const long reach = m < a.Mv ? ((long)a.pos[m * a.ps] + 1) / a.ratio : 0;
     const int seq = a.S == 1 || m >= a.Mv ? 0 : ds_seq_of_row(a.cu, a.cs, a.S, a.row0 + m);
     const long blk = j < a.C && j < reach && j < a.nbt ? a.bt[(long)seq * a.btr + j] : -1;
@@ -494,10 +498,12 @@ __global__ __launch_bounds__(256) void ds41_index_score_kernel(DsScoreArgs a) {
  * unit. Up to kDsCache keys stay in LDS after the first pass. */
 constexpr int kDsSelThreads = 1024;
 constexpr int kDsCache = 4096;
-constexpr int kDsCacheUse = kDsCache;               /* rows up to this many keys run from LDS */
-/* 4096 keys (16 KiB) + DsSelShared (8.3 KiB) = 24.7 KiB: two 1024-thread workgroups fit a
- * gfx1201 CU's 64 KiB LDS. Larger rows re-run the pure Get functors in ds_select/ds_emit
- * instead of staging keys, which gives the same bits. */
+constexpr int kDsCacheUse = kDsCache;               /* rows up to this many keys run register-held */
+constexpr int kDsCachePerThread = kDsCache / kDsSelThreads; /* 4 register-held keys/thread */
+/* 4096 keys (16 KiB) + DsSelShared (8.3 KiB) = 24.3 KiB: two 1024-thread workgroups fit a
+ * gfx1201 CU's 64 KiB LDS. Keys <= kDsCache are held in registers (rc[kDsCachePerThread],
+ * one per strided visit) instead of LDS; larger rows re-run the pure Get functors in
+ * ds_select/ds_emit instead of staging keys, which gives the same bits. */
 
 struct DsSelShared {
     uint32_t hist[2048];
@@ -544,16 +550,17 @@ __device__ __forceinline__ void ds_find_digit(DsSelShared* s, int nbins) {
 }
 
 template <class Get>
-__device__ void ds_select(const Get& get, uint32_t n, uint32_t K, uint32_t* cache, DsSelShared* s) {
+__device__ void ds_select(const Get& get, uint32_t n, uint32_t K, bool use_reg,
+                          uint32_t (&rc)[kDsCachePerThread], DsSelShared* s) {
     const int t = threadIdx.x;
     for (int i = t; i < 2048; i += kDsSelThreads) s->hist[i] = 0u;
     if (t == 0) { s->need = K; s->prefix = 0u; s->all = 0u; }
     __syncthreads();
     {
-        uint32_t cur = ~0u, cnt = 0u;
-        for (uint32_t i = t; i < n; i += kDsSelThreads) {
+        uint32_t cur = ~0u, cnt = 0u, step = 0u;
+        for (uint32_t i = t; i < n; i += kDsSelThreads, ++step) {
             const uint32_t key = get(i);
-            if (cache) cache[i] = key;
+            if (use_reg) rc[step] = key;
             if (key) {
                 const uint32_t d = key >> 21;
                 if (d == cur) ++cnt;
@@ -581,9 +588,9 @@ __device__ void ds_select(const Get& get, uint32_t n, uint32_t K, uint32_t* cach
         __syncthreads();
         for (int i = t; i < 2048; i += kDsSelThreads) s->hist[i] = 0u;
         __syncthreads();
-        uint32_t cur = ~0u, cnt = 0u;
-        for (uint32_t i = t; i < n; i += kDsSelThreads) {
-            const uint32_t key = cache ? cache[i] : get(i);
+        uint32_t cur = ~0u, cnt = 0u, step = 0u;
+        for (uint32_t i = t; i < n; i += kDsSelThreads, ++step) {
+            const uint32_t key = use_reg ? rc[step] : get(i);
             if (key && (key >> hi) == prefix) {
                 const uint32_t d = (key >> shift) & mask;
                 if (d == cur) ++cnt;
@@ -607,14 +614,15 @@ __device__ void ds_select(const Get& get, uint32_t n, uint32_t K, uint32_t* cach
 /* Walks the keys in index order: emit(i, take, out) for every i < n, `out` the taken key's rank in
  * index order; then finish(count taken). */
 template <class Get, class Emit, class Finish>
-__device__ void ds_emit(const Get& get, uint32_t n, const uint32_t* cache, DsSelShared* s,
+__device__ void ds_emit(const Get& get, uint32_t n, bool use_reg,
+                        const uint32_t (&rc)[kDsCachePerThread], DsSelShared* s,
                         const Emit& emit, const Finish& finish) {
     const bool all = s->all != 0u;
     const uint32_t T = all ? 0u : s->prefix, need = all ? 0u : s->need;
-    uint32_t base_gt = 0u, base_eq = 0u;
-    for (uint32_t i0 = 0; i0 < n; i0 += kDsSelThreads) {
+    uint32_t base_gt = 0u, base_eq = 0u, step = 0u;
+    for (uint32_t i0 = 0; i0 < n; i0 += kDsSelThreads, ++step) {
         const uint32_t i = i0 + threadIdx.x;
-        const uint32_t key = i < n ? (cache ? cache[i] : get(i)) : 0u;
+        const uint32_t key = i < n ? (use_reg ? rc[step] : get(i)) : 0u;
         const uint32_t gt = key > T ? 1u : 0u;
         const uint32_t eq = (T != 0u && key == T) ? 1u : 0u;
         uint32_t tot;
@@ -667,18 +675,18 @@ struct DsTopkKey {
 template <class CH>
 __global__ __launch_bounds__(kDsSelThreads) void ds41_index_topk_kernel(DsTopkArgs a) {
     __shared__ DsSelShared s;
-    __shared__ uint32_t cache[kDsCache];
     if (CH::on) r4d_chain_wait();
     for (long m = blockIdx.x; m < a.M; m += gridDim.x) {
         const uint32_t n = (uint32_t)ds_topk_reach(a, m);
         const DsTopkKey get{ a.sc + m * a.sr, a.keep ? a.keep + m * a.kr : nullptr, a.scs, a.kcs, 0,
                              a.block, a.bshift };
-        uint32_t* c = n <= (uint32_t)kDsCacheUse ? cache : nullptr;
-        ds_select(get, n, (uint32_t)a.K, c, &s);
+        const bool use_reg = n <= (uint32_t)kDsCacheUse;
+        uint32_t rc[kDsCachePerThread] = {};
+        ds_select(get, n, (uint32_t)a.K, use_reg, rc, &s);
         int* srow = a.sel + m * a.selr;
         const long selc = a.selc;
         const int K = a.K;
-        ds_emit(get, n, c, &s,
+        ds_emit(get, n, use_reg, rc, &s,
                 [&](uint32_t i, bool take, uint32_t out) { if (take) srow[(long)out * selc] = (int)i; },
                 [&](uint32_t tot) {
                     for (long t = (long)tot + threadIdx.x; t < K; t += kDsSelThreads) srow[t * selc] = -1;
@@ -704,23 +712,25 @@ struct DsSplitArgs {
 template <class CH>
 __global__ __launch_bounds__(kDsSelThreads) void ds41_index_topk_split1_kernel(DsSplitArgs a) {
     __shared__ DsSelShared s;
-    __shared__ uint32_t cache[kDsCache];
     if (CH::on) r4d_chain_wait();
-    const int c = blockIdx.x;
-    const long m = blockIdx.y;
+    const int flat = __builtin_amdgcn_readfirstlane((int)blockIdx.x);
+    const int m_i = flat / a.nch;
+    const int c = flat - m_i * a.nch;
+    const long m = m_i;
     const long j0 = (long)c * a.chunk;
     long n = ds_topk_reach(a.t, m) - j0;
     n = n < 0 ? 0 : (n > a.chunk ? a.chunk : n);
     const DsTopkKey get{ a.t.sc + m * a.t.sr, a.t.keep ? a.t.keep + m * a.t.kr : nullptr, a.t.scs,
                          a.t.kcs, j0, a.t.block, a.t.bshift };
-    uint32_t* cc = n <= (uint32_t)kDsCacheUse ? cache : nullptr;
-    ds_select(get, (uint32_t)n, (uint32_t)a.t.K, cc, &s);
+    const bool use_reg = n <= (uint32_t)kDsCacheUse;
+    uint32_t rc[kDsCachePerThread] = {};
+    ds_select(get, (uint32_t)n, (uint32_t)a.t.K, use_reg, rc, &s);
     unsigned long long* out = a.cand + (m * a.nch + c) * (long)a.t.K;
     int* cnt = a.cnt + m * a.nch + c;
-    ds_emit(get, (uint32_t)n, cc, &s,
+    ds_emit(get, (uint32_t)n, use_reg, rc, &s,
             [&](uint32_t i, bool take, uint32_t o) {
                 if (take)
-                    out[o] = ((unsigned long long)(cc ? cc[i] : get(i)) << 32) |
+                    out[o] = ((unsigned long long)get(i) << 32) |
                              (unsigned long long)(uint32_t)(j0 + (long)i);
             },
             [&](uint32_t tot) { if (threadIdx.x == 0) *cnt = (int)tot; });
@@ -739,18 +749,18 @@ struct DsCandKey {
 template <class CH>
 __global__ __launch_bounds__(kDsSelThreads) void ds41_index_topk_split2_kernel(DsSplitArgs a) {
     __shared__ DsSelShared s;
-    __shared__ uint32_t cache[kDsCache];
     if (CH::on) r4d_chain_wait();
     for (long m = blockIdx.x; m < a.t.M; m += gridDim.x) {
         const unsigned long long* cr = a.cand + m * a.nch * (long)a.t.K;
         const uint32_t n = (uint32_t)a.nch * (uint32_t)a.t.K;
         const DsCandKey get{ cr, a.cnt + m * a.nch, (uint32_t)a.t.K };
-        uint32_t* c = n <= (uint32_t)kDsCacheUse ? cache : nullptr;
-        ds_select(get, n, (uint32_t)a.t.K, c, &s);
+        const bool use_reg = n <= (uint32_t)kDsCacheUse;
+        uint32_t rc[kDsCachePerThread] = {};
+        ds_select(get, n, (uint32_t)a.t.K, use_reg, rc, &s);
         int* srow = a.t.sel + m * a.t.selr;
         const long selc = a.t.selc;
         const int K = a.t.K;
-        ds_emit(get, n, c, &s,
+        ds_emit(get, n, use_reg, rc, &s,
                 [&](uint32_t i, bool take, uint32_t out) {
                     if (take) srow[(long)out * selc] = (int)(uint32_t)(cr[i] & 0xffffffffull);
                 },
@@ -795,22 +805,22 @@ static_assert(kDsSelThreads % 32 == 0, "index_candidates writes a wave's ballot 
 template <class CH>
 __global__ __launch_bounds__(kDsSelThreads) void ds41_index_candidates_kernel(DsCandArgs a) {
     __shared__ DsSelShared s;
-    __shared__ uint32_t cache[kDsCache];
     if (CH::on) r4d_chain_wait();
     const long nb = ((long)a.C + a.block - 1) / a.block;
     for (long m = blockIdx.x; m < a.M; m += gridDim.x) {
         const long reach = ((long)a.pos[m * a.ps] + 1) / a.ratio;
         const long pin = (reach >= 1 && (reach - 1) / a.block < nb) ? (reach - 1) / a.block : -1;
         const DsBlockKey get{ a.sc + m * a.sr, a.scs, a.C, a.block, pin };
-        uint32_t* c = nb <= kDsCacheUse ? cache : nullptr;
-        ds_select(get, (uint32_t)nb, (uint32_t)a.KB, c, &s);
+        const bool use_reg = nb <= kDsCacheUse;
+        uint32_t rc[kDsCachePerThread] = {};
+        ds_select(get, (uint32_t)nb, (uint32_t)a.KB, use_reg, rc, &s);
         int* krow = a.keep + m * a.kr;
         const long kcs = a.kcs;
         /* ds_emit walks the blocks kDsSelThreads at a time, thread t on block i0 + t, so a wave's
          * 32 lanes hold one word's blocks and its lane 0 the word's first: the wave's ballot of
          * `take` is the word. Past the last block the lanes do not run and their bits are 0; a
          * wave whose lane 0 does not run holds no block. */
-        ds_emit(get, (uint32_t)nb, c, &s,
+        ds_emit(get, (uint32_t)nb, use_reg, rc, &s,
                 [&](uint32_t b, bool take, uint32_t) {
                     const uint32_t word = __builtin_amdgcn_ballot_w32(take);
                     if ((threadIdx.x & 31u) == 0u) krow[(long)(b >> 5) * kcs] = (int)word;
@@ -2375,7 +2385,11 @@ int index_score_body(const RadArgs* a, RadStream stream) {
     if (ds_kvf_index(kf) && s.S >= 1 && s.M <= kWmRows && H == 32 &&
         s.C >= 2048 && s.C <= 65535 * 64 && s.cbs == ratio && ratio <= 2 &&
         s.btc == 1 && s.wc == 1 && s.scs == 1 && s.qr % 8 == 0 && aligned(s.q, 16)) {
-        const dim3 grid((unsigned)((s.C + 63) / 64), (unsigned)s.M);
+        const int n_cb = (s.C + 63) / 64;
+        const long long grid_blocks = (long long)n_cb * (long long)s.M;
+        if (grid_blocks <= 0 || grid_blocks > UINT_MAX) return R4D_NO(RAD_E_SHAPE);
+        s.n_cb = n_cb;
+        const dim3 grid((unsigned)grid_blocks);
         constexpr unsigned lds = 32 * 64 * sizeof(float);
         const bool packed = (kf == RAD_KVF_E2M1_UE8M0_32);
         if (ds_chain(a, s.M))
@@ -2592,7 +2606,11 @@ __global__ __launch_bounds__(NT) void ds_topk_select_512(DsSplitArgs a) {
     constexpr int U = kDsChunk / NT;
     static_assert(NT == 1024 && kDsChunk == 8192);
     static_assert(REP == 4);
-    const unsigned m = blockIdx.y, t = threadIdx.x, c = blockIdx.x;
+    const unsigned flat = (unsigned)__builtin_amdgcn_readfirstlane((int)blockIdx.x);
+    unsigned m, c;
+    if constexpr (STAGE == 2) { m = flat; c = 0u; }
+    else { const unsigned per = STAGE == 3 ? (unsigned)a.ng : (unsigned)a.nch; m = flat / per; c = flat - m * per; }
+    const unsigned t = threadIdx.x;
     const int first = STAGE == 3 ? c * kDsMergeCh : c;
     const long off = (m * a.nch + first) * 512L;
     const long base = (long)c * (long)kDsChunk;       /* long: 1M+ positions never wrap */
@@ -2644,12 +2662,17 @@ __global__ __launch_bounds__(NT) void ds_topk_select_512(DsSplitArgs a) {
     if (CH::on) r4d_chain_done();
 }
 template <int NT, int REP, class CH> static int ds_topk_radix_go(RadStream stream, DsSplitArgs s) {
-    const dim3 bl(NT), g(s.nch, s.t.M), final(1, s.t.M);
+    const dim3 bl(NT);
+    const long long g1 = (long long)s.nch * (long long)s.t.M;
+    if (g1 <= 0 || g1 > UINT_MAX || s.t.M < 1 || s.t.M > UINT_MAX) return RAD_E_SHAPE;
+    const dim3 g((unsigned)g1), final((unsigned)s.t.M);
     if (s.nch == 1) return R4D_EMIT(stream, (ds_topk_select_512<NT, REP, 0, CH>), g, bl, 0, s);
     int rc = R4D_EMIT(stream, (ds_topk_select_512<NT, REP, 1, CH>), g, bl, 0, s);
     if (rc != RAD_OK) return rc;
     if (s.nch > kDsMergeCh) {
-        rc = R4D_EMIT(stream, (ds_topk_select_512<NT, REP, 3, CH>), dim3(s.ng, s.t.M), bl, 0, s);
+        const long long g3 = (long long)s.ng * (long long)s.t.M;
+        if (g3 <= 0 || g3 > UINT_MAX) return RAD_E_SHAPE;
+        rc = R4D_EMIT(stream, (ds_topk_select_512<NT, REP, 3, CH>), dim3((unsigned)g3), bl, 0, s);
         if (rc != RAD_OK) return rc;
         s.cand = s.cand2;
         s.cnt = s.cnt2;
@@ -2731,7 +2754,9 @@ int index_topk_body(const RadArgs* a, RadStream stream) {
             if (chain) return ds_topk_radix_go<1024, 4, r4dchain>(stream, sp);
             return ds_topk_radix_go<1024, 4, R4dUnchained>(stream, sp);
         }
-        const dim3 g1((unsigned)sp.nch, (unsigned)t.M), g2((unsigned)t.M), bl(kDsSelThreads);
+        const long long g1_blocks = (long long)sp.nch * (long long)t.M;
+        if (g1_blocks <= 0 || g1_blocks > UINT_MAX) return R4D_NO(RAD_E_SHAPE);
+        const dim3 g1((unsigned)g1_blocks), g2((unsigned)t.M), bl(kDsSelThreads);
         const int rc = chain ? R4D_EMIT(stream, ds41_index_topk_split1_kernel<r4dchain>, g1, bl, 0, sp)
                              : R4D_EMIT(stream, ds41_index_topk_split1_kernel<R4dUnchained>, g1, bl, 0, sp);
         if (rc != RAD_OK) return rc;
