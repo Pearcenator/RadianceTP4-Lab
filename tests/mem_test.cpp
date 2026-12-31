@@ -322,6 +322,31 @@ static VramFacts card_facts(int64_t cap_gib = 32, int64_t held_mib = 512,
     return f;
 }
 
+TEST(auto_all_fit_drops_the_phantom_prefetch_reservation) {
+    auto facts = [] {
+        VramFacts f{};
+        f.capacity = 8LL << 30;
+        f.free     = f.capacity;
+        f.statics  = 4LL << 30;
+        f.experts  = 2LL << 30;
+        f.prefetch = 1024LL << 20;
+        f.kv_ceiling = 512LL << 20;
+        f.kv_one     = 256LL << 20;
+        return f;
+    };
+    Config c = derive_config(96);
+    c.placement = "auto";
+    VramBudget b{};
+    CHECK_OK(vram_budget_resolve(c, { facts() }, &b));
+    CHECK_EQ(b.prefetch, (int64_t)0);
+    VramFacts big = facts();
+    big.experts = 4LL << 30;
+    Config c2 = derive_config(96);
+    c2.placement = "auto";
+    CHECK_OK(vram_budget_resolve(c2, { big }, &b));
+    CHECK_EQ(b.prefetch, 1024LL << 20);
+}
+
 TEST(a_device_with_no_capacity_sizes_its_pools_from_the_program) {
     /* A device reporting no capacity: pools are derived from what the program needs, not from a
      * share. */

@@ -2787,7 +2787,7 @@ int Engine::plan() {
                 return cfg_.tp > 1 ? kXpTp4Slots : kXpSlots;
             }();
             const int xp_groups = cfg_.tp > 1 ? kXpTp4Groups : kXpGroups;
-            if (wf.routed && wf.expert_unit_max > 0 && !cfg_.deterministic &&
+            if (wf.routed && wf.expert_unit_max > 0 && !cfg_.deterministic && cfg_.host_pool_mib > 0 &&
                 (cfg_.tp == 1 || (cfg_.tp > 1 && xp_tp4)) &&
                 (cfg_.placement == "auto" || cfg_.placement == "expert_tiered") && rad_xp_supported(r->device)) {
                 /* Routed layers counted as Ctx::bind_routing does, including a head past the trunk. */
@@ -4118,7 +4118,7 @@ int Engine::start() {
             return cfg_.tp > 1 ? kXpTp4Slots : kXpSlots;
         }();
         const int xp_groups = cfg_.tp > 1 ? kXpTp4Groups : kXpGroups;
-        if (!cfg_.deterministic && (cfg_.tp == 1 || (cfg_.tp > 1 && xp_tp4)))
+        if (!cfg_.deterministic && cfg_.host_pool_mib > 0 && (cfg_.tp == 1 || (cfg_.tp > 1 && xp_tp4)))
             for (auto& r : ranks_) {
                 RAD_TRY(rad_dev_set(r->device));
                 uint64_t lo[kXpMaxPools], hi[kXpMaxPools], st[kXpMaxPools];

@@ -30,14 +30,15 @@
  * the step that restored its entries. */
 #pragma once
 #include <cstdint>
+#include <cstdlib>
 
 namespace rad {
 
 constexpr int kXpSlots      = 2;    /* default TP1 copies a layer: the link fits about two units */
 constexpr int kXpGroups     = 3;    /* default TP1 ring groups */
-constexpr int kXpTp4Slots   = 4;    /* TP4 copies a layer (~2 MiB/rank experts) */
+constexpr int kXpTp4Slots   = 16;   /* TP4 copies a layer: 16 slots (top_k=6 x rows up to 48) */
 constexpr int kXpTp4Groups  = 4;    /* TP4 ring groups */
-constexpr int kXpMaxSlots   = 4;    /* compile-time upper bound for structs/kernels */
+constexpr int kXpMaxSlots   = 16;   /* compile-time upper bound for structs/kernels */
 constexpr int kXpMaxGroups  = 4;    /* compile-time upper bound for structs/kernels */
 constexpr int kXpMaxRows    = 32;   /* decode passes; a wider pass makes no prediction */
 constexpr int kXpMaxK       = 16;
@@ -91,12 +92,27 @@ struct XpStats {
 /* Device bytes the prefetch takes for `layers` routed layers with largest expert unit `unit` bytes:
  * the ring and its side buffers (exactly what Ctx::xp_open allocates), each rounded to the card's
  * 2 MiB allocation grain. */
+constexpr int64_t kXpSdmaStageBytes = (int64_t)1024 << 20; /* default ring cap; RADIANCE_XP_RING_MIB overrides */
+/* Ring cap in bytes: RADIANCE_XP_RING_MIB (MiB, at least 16) when set, else
+ * kXpSdmaStageBytes (1024 MiB). Exactly the cap Ctx::xp_open applies, so the budget
+ * reservation and the allocation it reserves for agree. */
+inline int64_t xp_ring_cap_bytes() {
+#if defined(__HIPCC__)
+    return kXpSdmaStageBytes;
+#else
+    const char* e = std::getenv("RADIANCE_XP_RING_MIB");
+    if (e && *e) { const long v = std::strtol(e, nullptr, 10); if (v >= 16) return v * ((int64_t)1 << 20); }
+    return kXpSdmaStageBytes;
+#endif
+}
+
 inline int64_t xp_device_bytes(int64_t unit, int64_t layers, int slots = kXpSlots,
                                int groups = kXpGroups) {
     constexpr int64_t kGrain = (int64_t)2 << 20;
     auto grains = [](int64_t b) { return (b + kGrain - 1) / kGrain * kGrain; };
     const int64_t s = slots > 0 && slots <= kXpMaxSlots ? slots : kXpSlots;
     const int64_t g = groups > 0 && groups <= kXpMaxGroups ? groups : kXpGroups;
+    unit = std::min<int64_t>(unit, xp_ring_cap_bytes() / (g * s));
     const int64_t ring  = g * s * unit;
     const int64_t small = (int64_t)sizeof(XpRec) * g * s + 4 * g + (int64_t)sizeof(XpStats) +
                           4 * g * kXpMaxRows * kXpMaxNe + layers * kXpMaxNe * kXpEnts * 8 +

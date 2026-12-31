@@ -240,6 +240,18 @@ static int resolve(Config& cfg, const std::vector<VramFacts>& per_rank, VramBudg
     b.claimable = b.capacity - (b.already_held + b.drift + b.headroom + b.arena + b.staging +
                                 b.queues + b.prefetch + b.host_pinned);
 
+    /* Under auto, a ring reserved before placement is known can phantom-push experts off the
+     * card: if statics + every expert + the KV ceiling fit the claimable without the ring, the
+     * planner resolves AllVram (total <= weights pool) and xp_open skips it -- no pinned pools
+     * exist to prefetch from. Drop the reservation so the split is not penalised by it. The
+     * xp stream's queue (in b.queues) is left charged: small, and harmless. */
+    if (cfg.placement == "auto" && b.prefetch > 0 && b.expert_ceiling > 0 &&
+        b.statics + b.expert_ceiling + std::max<int64_t>(b.kv_ceiling, kv_one) <=
+            b.claimable + b.prefetch) {
+        b.claimable += b.prefetch;
+        b.prefetch = 0;
+    }
+
     if (b.claimable < 0) {
         const char* how = cfg.gpu_memory_mib > 0
             ? "Raise --gpu-memory-mib, lower --max-num-batched-tokens (the arena scales with it), "

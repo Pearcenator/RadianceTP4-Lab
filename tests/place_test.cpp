@@ -3372,6 +3372,23 @@ TEST(the_stager_stages_ahead_and_releases_each_layer_when_the_next_starts) {
  * plan (xp_unit_slot) takes the unit's slot from whichever entry names it and redirects only the
  * entries in that slot; with one table a weight the rule is the one it always was. Table 0 is the
  * chain's head, the table bound last (the fused op's). */
+TEST(xp_device_bytes_honours_RADIANCE_XP_RING_MIB_like_xp_open) {
+    const int64_t MiB = (int64_t)1 << 20;
+    unsetenv("RADIANCE_XP_RING_MIB");
+    CHECK_EQ(xp_ring_cap_bytes(), kXpSdmaStageBytes);
+    const int64_t def = xp_device_bytes(32 * MiB, 1, kXpTp4Slots, kXpTp4Groups);
+    setenv("RADIANCE_XP_RING_MIB", "15", 1);
+    CHECK_EQ(xp_ring_cap_bytes(), kXpSdmaStageBytes);
+    setenv("RADIANCE_XP_RING_MIB", "16", 1);
+    CHECK_EQ(xp_ring_cap_bytes(), 16 * MiB);
+    CHECK(xp_device_bytes(32 * MiB, 1, kXpTp4Slots, kXpTp4Groups) < def);
+    setenv("RADIANCE_XP_RING_MIB", "2048", 1);
+    CHECK_EQ(xp_ring_cap_bytes(), 2048 * MiB);
+    CHECK(xp_device_bytes(32 * MiB, 1, kXpTp4Slots, kXpTp4Groups) > def);
+    unsetenv("RADIANCE_XP_RING_MIB");
+    CHECK_EQ(xp_ring_cap_bytes(), kXpSdmaStageBytes);
+}
+
 TEST(the_prefetch_takes_a_unit_two_tables_read_and_redirects_only_the_entries_in_its_slot) {
     constexpr uint64_t kSt = 4096;
     XpPools pools{};
