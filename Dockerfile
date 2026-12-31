@@ -332,7 +332,8 @@ COPY --from=rootfs /rootfs/ /
 ENV PATH=/opt/radiance/bin:/usr/bin:/bin \
     XDG_CACHE_HOME=/tmp/.cache \
     GPU_MAX_ALLOC_PERCENT=100 \
-    GPU_MAX_HEAP_SIZE=100
+    GPU_MAX_HEAP_SIZE=100 \
+    HSA_ENABLE_COREDUMP=0
 
 WORKDIR /data
 # Default to an unprivileged numeric UID/GID so standalone `docker run` never executes as root;

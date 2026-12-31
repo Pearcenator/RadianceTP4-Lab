@@ -1598,9 +1598,9 @@ void Ctx::row_prefetch_run(const RowPrefetch& rp, const RadTensor* t, int64_t n)
         return;
     }
     if (m > 0 && rp.n > 0 && m * rp.n > kRowAheadInline && t[0].data &&
-        row_pages_resident(rp, t[0], m, t)) {
-        /* Long and its sampled rows resident: beside the kernel (rowprefetch.h);
-         * row_prefetch_done() after its launch. */
+        (world_size_ > 1 || row_pages_resident(rp, t[0], m, t))) {
+        /* Multi-rank (avoid stalling rank 0 ahead of sibling ranks entering GPU AR) or
+         * long and resident: run beside the kernel (rowprefetch.h); row_prefetch_done() after. */
         if (!rowpf_worker_) rowpf_worker_ = std::make_unique<RowPrefetchWorker>();
         rowpf_worker_->start(rp, t[0], m, t);
         rowpf_beside_ = true;

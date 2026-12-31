@@ -106,15 +106,14 @@ __device__ __forceinline__ bool r4d_ar_seq_behind(unsigned int flag, unsigned in
 // wall_clock64 ticks (100 MHz): 2 s. A push that never lands is a lockstep fault, so the reader traps.
 #define R4D_ARCHK_DEADLINE 200000000ull
 // Wall-clock deadline for peer-flag / tail-counter spins (wall_clock64 ticks at
-// 100 MHz on gfx1201): 4 s. A poll-count deadline is meaningless over P2P PCIe:
-// 1e8 polls at ~0.5-2 us each outlives the 60 s host stuck-exit, so the host
-// kills the process while waves still spin and MES stays dirty. 4 s is 15x
-// inside stuck-exit yet far above any legitimate prefill-skew latency.
+// 100 MHz on gfx1201): 45 s. Stays 15 s safely inside the 60 s host stuck-exit
+// so MES/CWSR never stays dirty on a true hang, while tolerating slow cold
+// disk-mapped Engram / NVMe I/O skew across ranks without false traps.
 // r4d_ar_spin_tick() is lazy: it only reads wall_clock64() once, after the
 // 64th consecutive miss, and then every 64 polls, so a spin that succeeds on
 // the first poll pays zero clock reads. Call it once per missed poll, in
 // place of `if (++z > R4D_AR_SPIN_MAX) __builtin_trap();`.
-#define R4D_AR_SPIN_DEADLINE 400000000ull
+#define R4D_AR_SPIN_DEADLINE 4500000000ull
 __device__ __forceinline__ bool r4d_ar_spin_tick(unsigned long long& z,
                                                   unsigned long long& t0) {
   ++z;

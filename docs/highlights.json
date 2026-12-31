@@ -1,8 +1,14 @@
 {
   "schema_version": 1,
-  "build_label": "Radiance v2.13.0 + TP4-Lab (DeepSeek V4.1 3.19bpw Flagship Release, Zero-NaN BF16 Mover Fix, PR #46A/#47A/#48, Multi-Width MoE Default-ON)",
-  "updated_cst": "Dec 30, 2026 \u00b7 3:50 p.m. CST",
+  "build_label": "Radiance v2.13.0 + TP4-Lab (DS41 Disk-Engram Rank-Skew & GPU AR Spin-Timeout Hotfix, 3.19bpw Flagship)",
+  "updated_cst": "Dec 30, 2026 \u00b7 6:10 p.m. CST",
   "highlights": [
+    {
+      "date_cst": "Dec 30, 2026",
+      "category": "Stability",
+      "title": "Fixed DS41 disk-Engram rank skew and GPU all-reduce spin-timeout crashes (HSA_STATUS_ERROR_EXCEPTION)",
+      "summary": "Eliminated multi-GPU HSA_STATUS_ERROR_EXCEPTION core dumps on cold disk-mapped Engram tables without disabling coded two-shot all-reduce: defaulted RADIANCE_DS41_ENGRAM_GATHER_AHEAD to off (opt-in =1, removing per-rank 0 ms worker hit/miss skew), moved multi-rank cold row_prefetch onto the beside-gather helper thread so rank 0 no longer stalls ahead of sibling ranks entering GPU all-reduce, raised R4D_AR_SPIN_DEADLINE from 4 s to 45 s and R4D_AR_SPIN_MAX from 100M to 200M polls (staying inside the 60 s host stuck-exit), fixed a TP3 i_short rank_split deadlock in deepseek41.cpp, and added HSA_ENABLE_COREDUMP=0 to Dockerfile (ABI 53 preserved)."
+    },
     {
       "date_cst": "Dec 30, 2026",
       "category": "Models",
