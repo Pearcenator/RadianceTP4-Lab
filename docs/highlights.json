@@ -1,8 +1,14 @@
 {
   "schema_version": 1,
-  "build_label": "Radiance v2.13.0 + TP4-Lab (DS41 Disk-Engram Rank-Skew & GPU AR Spin-Timeout Hotfix, 3.19bpw Flagship)",
-  "updated_cst": "Dec 30, 2026 \u00b7 6:10 p.m. CST",
+  "build_label": "Radiance v2.13.0 + TP4-Lab (DS41 Compact 2.48bpw 105.1 tok/s, NF4 Device-Direct Engram & Per-n_seqs StepCost)",
+  "updated_cst": "Dec 31, 2026 \u00b7 12:25 a.m. CST",
   "highlights": [
+    {
+      "date_cst": "Dec 31, 2026",
+      "category": "Speed",
+      "title": "DeepSeek V4.1 Compact 2.48 bpw (0.0266 Assistant native KLD, 105.1 tok/s) + lossless NF4 device-direct Engram & StepCost isolation",
+      "summary": "Cooked and verified DeepSeek-V4.1-Flash-1214-Compact-IQR-2.48bpw-Radiance (298.60 GB, 0% down=u2 and 0% u1, 110.6 GB RAM-pinned nf4 Engram + lossless native MXFP4 DSpark): exact native-reference full-vocabulary KLD measured 0.0266 across Assistant turns (95.46% Top-1, coding 0.0264, tools 0.0208, SQL 0.0217, long 32K-64K 0.0133, 0 NaNs over 149,229 BF16 KV positions). Landed 4 lossless engine optimizations (ABI 53 preserved): per-n_seqs DraftConf StepCost isolation removing multi-seq latency poisoning, device-direct RAM/VRAM Engram lookup removing GPU-to-Host-to-GPU roundtrips while keeping m.embd transient, hoisted s_lut[16] + single f16 scale load in embed_planes_vec4_u4_f16_f32 (verified bit-exact in GPU r4d_selftest), and KW=2/RTB=2 inside dec_map + split ar_moe_ov wiring. At 210 W (tp-wire: exact, BetterBench 26.12.2.2, RADIANCE_DS41_PACK_KV=global), DeepSeek Compact rose from 102.1 to 105.1 tok/s weighted decode (json 134.0, file_edit 128.0, summarization 126.1, code 111.4, R=4 step time from 32.3 to 28.4 ms) and 64K cold prefill rose from 6,650 to 6,745 tok/s default (6,818 tok/s with RADIANCE_DS41_PREFILL_PIPE=1). Added configs/tp4-ds41-v3-compact-256gib.yaml and 21 TP1-TP4 rig presets under configs/ds41-v3-compact/."
+    },
     {
       "date_cst": "Dec 30, 2026",
       "category": "Stability",
