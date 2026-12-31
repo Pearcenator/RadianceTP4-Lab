@@ -667,7 +667,7 @@ struct FakePC : IPrefixCache {
     std::vector<int64_t> refuse;
     std::vector<int64_t> aborted;
     std::vector<int64_t> replies;   /* positions asked for at the end of a reply */
-    int reserve_reply_checkpoint(const Request& r, int64_t pos, int32_t* slot_out) override {
+    int reserve_reply_checkpoint(const Request& r, int64_t pos, int32_t* slot_out) {
         replies.push_back(pos);
         return reserve_checkpoint(r, pos, slot_out);
     }
