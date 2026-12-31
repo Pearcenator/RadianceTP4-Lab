@@ -53,6 +53,7 @@ Operator rule (Dec 28, 2026): **"Do first option and then also add bpw to all my
 ## Hardware & Engine Invariants
 
 - **Power cap:** Strictly `210 W` (`210000000` uW) on all 4 R9700 cards on `aibuild` (`root@192.168.50.207`). Never raise or lower it.
+- **GPTQ cooks (`rad-convert`):** Every GPTQ quantization cook on `aibuild` MUST pass `--gpus 0,1,2,3 --gpu-workers 4` (never copy an RTN-only wrapper that omits `--gpus`) and verify `gpu_busy_percent > 0` across the cards plus ~1 weight/sec progress inside the first 5 minutes.
 - **Upstream toolchain parity:** Always build and ship using upstream `Dockerfile`'s `ROCM_VERSION` (`10.1.0-full`, LLVM/Clang 24 + `docker/llvm-vopd-pairing.patch` + `g++-14`) via `docker/build.sh -t gfx1201`. Never silently stay on an older cached ROCm/Clang container after rebasing onto a newer upstream Radiance release.
 - **TP wire:** Strictly `tp-wire: exact` (`wht6` banned).
 - **ABI:** Preserve `RAD_ABI_VERSION = 53` so out-of-tree plugins (`opencast.so`) stay compatible.

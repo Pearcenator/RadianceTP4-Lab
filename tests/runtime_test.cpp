@@ -259,13 +259,14 @@ struct Fixture {
         return (rad_op)(P.ops.size() - 1);
     }
 
+    int world_size = 2;         /* CtxDesc::world_size */
     bool row_prefetch = true;   /* CtxDesc::row_prefetch */
 
     int start(rad::ResidencyTable* res = nullptr, bool profile = false, bool record = false,
               uint64_t (*pass_key)(RadCtx*, const RadBatch*, const int32_t*) = nullptr) {        CtxDesc d;
         d.program     = &P;
         d.rank        = 1;
-        d.world_size  = 2;
+        d.world_size  = world_size;
         d.arch_step   = arch_step_trampoline;
         d.arch_pass_key = pass_key;
         d.residency   = res;
@@ -3593,7 +3594,8 @@ int k_cold_gather(const RadArgs* a, RadStream) {
  * ids `ids` (n of them). Returns the Ctx's read-ahead counters. */
 struct ColdRun { int status = RAD_OK; int64_t calls = 0, pages = 0, beside = 0; bool busy_after = false; };
 ColdRun cold_run(const ColdTable& ct, int64_t rows, int64_t rb, const int32_t* ids, int64_t n,
-                 double wait_ms, bool fetches_rows = false, bool row_prefetch = true) {
+                 double wait_ms, bool fetches_rows = false, bool row_prefetch = true,
+                 int world_size = 1) {
     ColdRun out;
     g_cold = &ct;
     g_cold_rb = rb;
@@ -3618,6 +3620,7 @@ ColdRun cold_run(const ColdTable& ct, int64_t rows, int64_t rb, const int32_t* i
     attach_host_row(f, op, k_cold_gather, "cold_gather");
     f.rows.back().fetches_rows = fetches_rows;   /* rad_kernel_fetches_rows */
     for (rad::Band& band : f.P.ops[op].bands) band.dom[RAD_DOMAIN_HOST].geom.set_i("n_vocab", rows);
+    f.world_size = world_size;
     f.row_prefetch = row_prefetch;
     out.status = f.start();
     if (out.status < 0) return out;
@@ -3713,10 +3716,23 @@ TEST(a_long_host_gather_reads_its_rows_ahead_beside_its_kernel_when_they_are_res
         const ColdRun r = cold_run(ct, rows, rb, ids.data(), n, 20000.0);
         CHECK_OK(r.status);
         CHECK_EQ(r.calls, (int64_t)1);
-        CHECK_EQ(r.beside, (int64_t)0);   /* cold: in front */
+        CHECK_EQ(r.beside, (int64_t)0);   /* cold TP1: in front */
         CHECK(g_cold_rows_in);
         CHECK_EQ(r.pages, n);
         CHECK_EQ(g_cold_other, (int64_t)0);
+    }
+    {
+        /* Multi-rank (world_size > 1) cold gather must still run beside the kernel so rank 0
+         * does not stall synchronously ahead of sibling ranks entering GPU all-reduce. */
+        ColdTable ct(radtest::tmp_path("rowpf-d-tp2.bin"), rows * rb);
+        if (!ct.base) SKIP("could not write and map a table under %s", radtest::tmpdir().c_str());
+        if (!ct.cold) SKIP("this filesystem keeps a file's pages cached after POSIX_FADV_DONTNEED "
+                           "(tmpfs?), so a read ahead cannot be told from none");
+        const ColdRun r = cold_run(ct, rows, rb, ids.data(), n, 0.0, false, true, 2);
+        CHECK_OK(r.status);
+        CHECK_EQ(r.calls, (int64_t)1);
+        CHECK_EQ(r.beside, (int64_t)1);
+        CHECK(!r.busy_after);
     }
     {
         /* Warm, and the kernel returns at once: beside, and stopped and idle at the return. The
