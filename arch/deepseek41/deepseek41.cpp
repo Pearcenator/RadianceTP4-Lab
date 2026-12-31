@@ -1743,11 +1743,10 @@ static int buffers(RadBuilder* b, Model& m) {
          * each row band once per column block. */
         m.emb = db(nm.f("engram_rows"), RAD_BF16, { T, c.ple_heads * c.ple_dim },
                    RAD_BUF_TRANSIENT, RAD_DOMAIN_HOST);
-        /* Persistent in device VRAM so a device-domain Engram gather (ram/vram placement) can
-         * write straight into `m.embd` at L.e_emb and skip the host-bounce `L.e_copy` without
-         * declaring device buffers on `L.e_emb` (which would block `--ngram-placement disk`). */
-        m.embd = db(nm.f("engram_rows_dev"), RAD_BF16, { T, c.ple_heads * c.ple_dim },
-                    RAD_BUF_PERSIST, RAD_DOMAIN_DEVICE);
+        /* Transient in device VRAM so plan_level shrinks and lends ~95.4 MiB/card to experts
+         * during decode. L.e_ids records a write on m.embd below so liveness covers L.e_emb when
+         * engram_dev_direct skips L.e_copy, without declaring device buffers on L.e_emb itself. */
+        m.embd = bf("engram_rows_dev", { T, c.ple_heads * c.ple_dim });
         /* Each column is the same dot product on the same kernel (the GGML forms sum a column over K
          * alone, whatever the row count), and the gather moves bytes, so every value is the
          * replicated projection's. The gather interleaves the same count of whole 16-byte words
@@ -2091,6 +2090,9 @@ static int layer(RadBuilder* b, Model& m, Layer& L, int l) {
         L.e_ids = op(b, "ngram_ids", eid_p, { L.e_mult, L.e_vsz, L.e_off }, { m.ctok },
                      ids_ahead ? std::initializer_list<rad_buf>{ L.ids, L.ids_ahead }
                                : std::initializer_list<rad_buf>{ L.ids });
+        /* Extend transient m.embd liveness back to L.e_ids (which already has device_bufs=true)
+         * so device-domain L.e_emb can write m.embd directly without forcing m.embd persistent. */
+        DS_TRY(rad_op_writes(b, L.e_ids, m.embd));
         std::vector<RadParam> emb_base{ RAD_RANGE("M", 1, T * H), RAD_INT("n_embd", c.ple_dim),
                                         RAD_INT("n_vocab", c.ple_rows) };
         if (engram_async_on()) emb_base.push_back(RAD_STR("host_async", "1"));
@@ -5543,8 +5545,7 @@ static void step(RadCtx* x, const RadBatch* batch) {
                 }
             };
             if (split_moe_ar) {
-                on1([&] { RAD_ISSUE_N(x, L.ar_moe_ov, R0 * D, sl(m.act.x, 0, R0), RAD_NONE); });
-                wait1();
+                L.moe.issue_ar(x, 0, R0, /*beside=*/false);
                 on1([&] { RAD_ISSUE_N(x, L.ar_moe_ov, R1 * D, sl(m.act.x, R0, R1), RAD_NONE); });
                 run_post_f(0, R0);
                 wait1();

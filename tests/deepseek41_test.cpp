@@ -4136,6 +4136,6 @@ TEST(ds41_prefill_pipe_wires_ar_moe_ov_halves) {
         if (m.layers[0].moe.op_ar && is.op == m.layers[0].moe.op_ar) ++moe_plain_ar;
     }
     CHECK_EQ(attn_ov, 2);
-    CHECK_EQ(moe_ov, 2);
-    CHECK_EQ(moe_plain_ar, 0);
+    CHECK_EQ(moe_ov, 1);
+    CHECK_EQ(moe_plain_ar, 1);
 }

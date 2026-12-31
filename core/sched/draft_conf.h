@@ -264,9 +264,10 @@ public:
         if (static_policy) return 1.0 + std::max(0.0, static_row_cost) * double(k - 1);
         const CostBucket& cb = cost_[seq_bucket(n_seqs)];
         const bool own = cb.cost.samples(rows) >= kOwnTrust && cb.steps - cb.seen_at[k] <= kOwnStale;
-        /* One row (the plain verify, K = 0) is priced from its own samples or StepCost's prior
-         * shape, never from the line (whose intercept a deep context can drag to ~0). */
-        if (own || cb.fit_n < kFitTrust || k == 1) return cb.cost.cost(rows);
+        /* The plain verify (K = 0, rows <= n_seqs) is priced from its own samples or StepCost's
+         * prior shape, never from the line (whose intercept a deep context can drag to ~0). */
+        const int base_rows = std::clamp(n_seqs, 1, (int)kMaxRows);
+        if (own || cb.fit_n < kFitTrust || k <= base_rows) return cb.cost.cost(rows);
         double f = cb.fit(rows);
         /* A wider verify never costs less than a narrower width's own trusted price. */
         for (int r = 1; r < k; ++r)
