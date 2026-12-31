@@ -341,6 +341,13 @@ struct JuncSplit {
     float part[2][kSplitRows][kWaves][kSplitStride];   // the waves' sums, R + 1 a wave
     unsigned int arrive[2][kSplitRows];
     unsigned int folded[2][kSplitRows];
+    // Launch-parity counters for the split path, one per (row, part) block. Unlike seq_ctrs,
+    // whose handshake word is indexed by block, these advance once per split launch for every
+    // (row, part) the launch runs, so all four blocks of a row stay in lockstep across
+    // arbitrary dynamic M transitions (a whole-row launch of M=9 must not skew row 2's
+    // parity when a later split launch runs M=4). The split path indexes folded/arrive by
+    // split_ctrs[bk] & 1, never by s_slot.
+    unsigned int split_ctrs[kSplitRows * kSplitParts];
 };
 
 // One row over `parts` blocks: the stages of junction_row, the last arriver taking the tail. `part`

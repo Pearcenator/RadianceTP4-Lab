@@ -470,7 +470,7 @@ int  r4d_ar_ihc_junction_4rank(long peer_scratch0, long peer_scratch1, long peer
                                long my_scratch, long my_flags, long seq_ctrs, long slot_stride16,
                                const void* j, int rank, long stream, int nblocks, int drain,
                                int acq, int pub, int chain,
-                               long gate = 0, long gate_ctr = 0);
+                               long gate = 0, long gate_ctr = 0, long split = 0);
 
 // ---- all-reduce: two-shot, 3, 4 or 8 ranks over P2P ----------------------------------------
 // Reduce-scatter + all-gather on the wide one-shot's buffer trio and peer order

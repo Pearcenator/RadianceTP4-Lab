@@ -19,6 +19,7 @@
 #define RAD_AR_AR8SET_T R4DAr8Settings
 #define RAD_AR_CFG_T    R4dArCfg
 #define RAD_AR_EXTENDED 1
+#define RAD_AR_JUNC_SPLIT 1  /* r4d_ihc.h included above: JuncSplit for kind==1 */
 
 #include "rad_ar_entry.h"
 
@@ -41,15 +42,28 @@ extern "C" int r4d_rad_ar_rmsnorm_ihc_junction_4rank(const RadArgs* a, RadStream
      * arij_off_cliff). Per-rank tuned cfgv.nblocks / in->max_blocks must never enter the grid:
      * r4d_ar_seq_take advances only blocks that actually run, so a rank launching a different
      * nb leaves blocks waiting on counters that will never advance (Dec-25 Hy4.1f desync). */
-    int nb = (int)j.M < R4D_AR_WIDE_MAX_BLOCKS ? (int)j.M : R4D_AR_WIDE_MAX_BLOCKS;
-    if (nb < 1) nb = 1;
+    // HY4-1: nb is only the caller's hint; the launcher re-derives the grid (4*M on the
+    // split path, off_cliff whole-row otherwise). Pass the split grid here too so the
+    // two derivations agree; the launcher ignores nblocks either way.
+    bool split_env = true;
+    if (const char* e = std::getenv("RADIANCE_ARIJ4_SPLIT")) {
+        split_env = !(std::strcmp(e, "0") == 0 || std::strcmp(e, "false") == 0 ||
+                      std::strcmp(e, "off") == 0 || std::strcmp(e, "no") == 0);
+    }
+    int nb;
+    if (split_env && in->junc_split && j.M >= 1 && j.M <= 8 && (j.r.n >> 3) >= 4)
+        nb = (int)j.M * 4;
+    else {
+        nb = (int)j.M < R4D_AR_WIDE_MAX_BLOCKS ? (int)j.M : R4D_AR_WIDE_MAX_BLOCKS;
+        if (nb < 1) nb = 1;
+    }
     const int chain = r4d_geti_or(a, "chain", 0) != 0 && j.M <= 64 ? 1 : 0;
     const long gate = link_gate(a), early = in->host ? 0L : gate;
     const int e = r4d_ar_ihc_junction_4rank(
         in->peer_scratch[0], in->peer_scratch[1], in->peer_scratch[2], in->peer_flags[0],
         in->peer_flags[1], in->peer_flags[2], in->my_scratch, in->my_flags, in->my_seq,
         in->slot16, &j, (int)in->rank, (long)(uintptr_t)s, nb, cfgv.drain, cfgv.acq,
-        cfgv.pub, chain, early, early ? in->gate_ctr : 0L);
+        cfgv.pub, chain, early, early ? in->gate_ctr : 0L, in->junc_split);
     if (e != 0) return RAD_E_SHAPE;
     return early ? RAD_LINK_ENDED : RAD_OK;
 }

@@ -189,6 +189,11 @@ struct ArInst {
     long      stage_bytes = 0;   /* VRAM bytes of my_stage (2-rank host-mailbox only) */
 #endif
     long my_scratch = 0, my_flags = 0, my_seq = 0, locpack = 0;
+    /* kind==1 (ar_rmsnorm_ihc_junction_4rank): this rank's JuncSplit workspace (HY4-1),
+     * allocated zeroed at build, freed by ar_park, re-allocated zeroed by ar_restore. */
+    long junc_split = 0;
+    long junc_split_bytes = 0;
+    int  kind = 0;
 #if RAD_AR_EXTENDED
     /* A 2-rank host-mailbox instance's VRAM mirror of its slots, 0 otherwise (r4d_ar_seq.h). */
     long my_stage = 0;
@@ -697,6 +702,15 @@ int build(ArInst* in, int rank, int world, long long max_numel, int dtype_code, 
         }
         sq = RAD_AR_FN(ar_ipc_alloc)(kSeqWords(maxb) * 4, 0, nullptr, nullptr);
         in->my_seq = sq);
+#ifdef RAD_AR_JUNC_SPLIT
+    if (in->kind == 1 && world == 4) {
+        in->junc_split_bytes = (long)sizeof(r4d_ihc::JuncSplit);
+        RAD_AR_TRY("ar_ipc_alloc(junc_split)",
+            in->junc_split = RAD_AR_FN(ar_ipc_alloc)(in->junc_split_bytes, 0, nullptr, nullptr);
+            if (hipMemset((void*)in->junc_split, 0, (size_t)in->junc_split_bytes) != hipSuccess)
+                throw std::runtime_error("hipMemset junc_split failed"));
+    }
+#endif
 
 #if RAD_AR_EXTENDED
     /* A host mailbox is read over the link past every cache, so the 2-rank kernels' push check
@@ -843,6 +857,7 @@ void free_allocs(ArInst* in) {
         if (in->my_flags)   RAD_AR_FN(ar_ipc_free)(in->my_flags);
     }
     if (in->my_seq)  RAD_AR_FN(ar_ipc_free)(in->my_seq);
+    if (in->junc_split) RAD_AR_FN(ar_ipc_free)(in->junc_split);
     if (in->locpack) RAD_AR_FN(ar_ipc_free)(in->locpack);
 #if RAD_AR_EXTENDED
     if (in->my_stage) RAD_AR_FN(ar_ipc_free)(in->my_stage);
@@ -866,6 +881,7 @@ int acquire(const CacheKey& k, ArInst** out, int row_window = 0, int model_windo
      * rank has one declare thread, so no two builders race for one key. */
     ArInst* in = new (std::nothrow) ArInst();
     if (!in) return RAD_E_NOMEM;
+    in->kind = k.kind;
 #if RAD_AR_EXTENDED
     int rc = build(in, k.group, k.rank, k.world, k.numel, k.dtype, k.host, k.whole, row_window,
                    model_window);
@@ -3898,7 +3914,7 @@ long long RAD_AR_FN(ar_park)(long long group) {
         if (s.key.group != group || !s.in || s.in->parked) continue;
         ArInst* in = s.in;
         if (!in->scratch_bytes && !in->locpack_bytes && !in->stage_bytes &&
-            (in->host || !in->my_scratch) && !in->locpack && !in->my_stage)
+            (in->host || !in->my_scratch) && !in->locpack && !in->my_stage && !in->junc_split)
             continue;
         if (in->dev >= 0 && hipSetDevice(in->dev) != hipSuccess) {
             if (have_prev) (void)hipSetDevice(prev_dev);
@@ -3910,7 +3926,7 @@ long long RAD_AR_FN(ar_park)(long long group) {
         if (s.key.group != group || !s.in || s.in->parked) continue;
         ArInst* in = s.in;
         if (!in->scratch_bytes && !in->locpack_bytes && !in->stage_bytes &&
-            (in->host || !in->my_scratch) && !in->locpack && !in->my_stage)
+            (in->host || !in->my_scratch) && !in->locpack && !in->my_stage && !in->junc_split)
             continue;
         if (in->dev >= 0) (void)hipSetDevice(in->dev);
         if (!in->host && in->my_scratch) {
@@ -3927,6 +3943,11 @@ long long RAD_AR_FN(ar_park)(long long group) {
             RAD_AR_FN(ar_ipc_free)(in->my_stage);
             in->my_stage = 0;
             freed += in->stage_bytes;
+        }
+        if (in->junc_split) {
+            RAD_AR_FN(ar_ipc_free)(in->junc_split);
+            in->junc_split = 0;
+            freed += in->junc_split_bytes;
         }
         if (!in->host) {
             for (int j = 0; j < RAD_AR_SYM(MAX_PEERS); ++j) in->peer_scratch[j] = 0;
@@ -3978,6 +3999,10 @@ int RAD_AR_FN(ar_restore)(long long group) {
                 RAD_AR_FN(ar_ipc_free)(in->my_stage);
                 in->my_stage = 0;
             }
+            if (in->junc_split) {
+                RAD_AR_FN(ar_ipc_free)(in->junc_split);
+                in->junc_split = 0;
+            }
             if (!in->host) {
                 for (int j = 0; j < RAD_AR_SYM(MAX_PEERS); ++j) in->peer_scratch[j] = 0;
             }
@@ -4001,6 +4026,11 @@ int RAD_AR_FN(ar_restore)(long long group) {
                 in->locpack = RAD_AR_FN(ar_ipc_alloc)(in->locpack_bytes, 0, nullptr, nullptr);
             if (in->stage_bytes > 0)
                 in->my_stage = RAD_AR_FN(ar_ipc_alloc)(in->stage_bytes, 0, nullptr, nullptr);
+            if (in->junc_split_bytes > 0) {
+                in->junc_split = RAD_AR_FN(ar_ipc_alloc)(in->junc_split_bytes, 0, nullptr, nullptr);
+                if (hipMemset((void*)in->junc_split, 0, (size_t)in->junc_split_bytes) != hipSuccess)
+                    throw std::runtime_error("hipMemset junc_split restore failed");
+            }
         } catch (const std::bad_alloc&) {
             rc = rad_ar_caught("ar_restore", "out of memory", RAD_E_NOMEM);
             break;
