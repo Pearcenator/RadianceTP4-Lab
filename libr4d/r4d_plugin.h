@@ -617,6 +617,8 @@ int  r4d_rad_ar_twoshot_4rank_exact(const RadArgs*, RadStream);
 int  r4d_rad_ar_twoshot_8rank_exact(const RadArgs*, RadStream);
 int  r4d_rad_ar_twoshot_3rank_ti8  (const RadArgs*, RadStream);
 int  r4d_rad_ar_twoshot_4rank_ti8  (const RadArgs*, RadStream);
+int  r4d_rad_ar_twoshot_4rank_i8g32(const RadArgs*, RadStream);
+int  r4d_rad_ar_wres_write_4rank_i8g32(const RadArgs*, RadStream);
 /* The fused all-reduce + norm shares the IPC set, so it shares init/fini. */
 /* A row whose entry windows a message through the slot names one of these as its init - the row's
  * half of the decision. The slot is bounded only when the model asks for bounded slots too

@@ -33,7 +33,6 @@
 #define RAD_AR_FN(name)   RAD_AR_CAT(RAD_AR_PFX, name)
 #define RAD_AR_SYM(name)  RAD_AR_CAT(RAD_AR_UPFX, name)
 
-
 static_assert(RAD_AR_SYM(AR_TWOSHOT_WIDE_MAX_ELEMS) == 268435456,
 #if RAD_AR_EXTENDED
               "r4d_rows.cpp restates this bound; libr4d changed it");
@@ -1756,6 +1755,41 @@ extern "C" int RAD_AR_FN(rad_ar_oneshot_3rank_exact)(const RadArgs* a, RadStream
     return RAD_OK;
 }
 
+static inline int ar_i8g32_env_fwd();
+extern "C" int RAD_AR_FN(rad_ar_twoshot_4rank_i8g32)(const RadArgs*, RadStream);
+static inline long ar_i8g32_min_bytes_fwd();
+
+/* Direct per-window i8g32 launch: no entry-point recursion. Returns -1 when the window does
+ * not qualify, 0 when launched (continue), 1 when launched with an early gate (return
+ * RAD_LINK_ENDED). */
+static int ar_i8g32_window(const RadArgs* a, RadStream s, const ArCall& c, const ArInst* in,
+                           long off, long n, long inp, long out) {
+    if (!ar_i8g32_env_fwd() || in->dtype != 0 || n % 32 != 0 || n / 32 < 4) return -1;
+    if ((long long)n * in->esize < ar_i8g32_min_bytes_fwd()) return -1;
+    const int stage2 = !(std::getenv("RADIANCE_AR_I8G32_BF16_HOP2") &&
+                         std::strcmp(std::getenv("RADIANCE_AR_I8G32_BF16_HOP2"), "1") == 0);
+    const int* weights = ar8_weights_for(in, n);
+    if (!RAD_AR_FN(ar_twoshot_4rank_i8g32_ok)(n, 0, in->slot_bytes, weights, stage2)) return -1;
+    RAD_AR_CFG_T cfgv;
+    RAD_AR_FN(cfg_ar)(a, &cfgv);
+    int nb = cfgv.nblocks > 0 ? cfgv.nblocks
+             : nb_for_shard(n / 32 / 4, in->nb_cap > 24 ? 24 : in->nb_cap);
+    if (nb < 1) nb = 1;
+    if (nb > in->max_blocks) nb = in->max_blocks;
+    const long gate = link_gate(a), early = (in->host || off + n < c.numel) ? 0L : gate;
+    const long pieces = RAD_AR_FN(geti_or)(a, "pieces", n >= 4000000L ? 2L : 1L);
+    RAD_AR_TRY_BEGIN
+        RAD_AR_FN(ar_twoshot_4rank_i8g32)(in->peer_scratch[0], in->peer_scratch[1],
+                                          in->peer_scratch[2], in->peer_flags[0], in->peer_flags[1],
+                                          in->peer_flags[2], in->my_scratch, in->my_flags,
+                                          in->my_seq, in->slot_bytes, inp, out, n, in->rank,
+                                          (long)(uintptr_t)s, nb, c.nthreads, c.drain, c.acq,
+                                          c.pub, early, early ? in->gate_ctr : 0L,
+                                          ar_chain(a, n), pieces, stage2, weights);
+    RAD_AR_TRY_END("ar_i8g32_window")
+    return early ? 1 : 0;
+}
+
 extern "C" int RAD_AR_FN(rad_ar_oneshot_4rank_exact)(const RadArgs* a, RadStream s) {
     ArCall c;
     int rc = ar_setup(a, &c, 0);
@@ -1767,6 +1801,9 @@ extern "C" int RAD_AR_FN(rad_ar_oneshot_4rank_exact)(const RadArgs* a, RadStream
     for (long off = 0; off < c.numel; off += wcap) {
         const long n = c.numel - off < wcap ? c.numel - off : wcap;
         const long inp = c.inp + off * esz, out = c.out + off * esz;
+        { const int r = ar_i8g32_window(a, s, c, in, off, n, inp, out);
+          if (r > 0) return RAD_LINK_ENDED;
+          if (r == 0) continue; }
         const long ts_min = RAD_AR_FN(cfg_ar_ts_min)(a);
         const long words16 = n * in->esize / 16;
 #if RAD_AR_EXTENDED
@@ -1965,6 +2002,9 @@ extern "C" int RAD_AR_FN(rad_ar_twoshot_4rank_exact)(const RadArgs* a, RadStream
     for (long off = 0; off < c.numel; off += wcap) {
         const long n = c.numel - off < wcap ? c.numel - off : wcap;
         const long inp = c.inp + off * esz, out = c.out + off * esz;
+        { const int r = ar_i8g32_window(a, s, c, in, off, n, inp, out);
+          if (r > 0) return RAD_LINK_ENDED;
+          if (r == 0) continue; }
         const long words16 = n * in->esize / 16;
 #if RAD_AR_EXTENDED
         const int* weights = ar8_weights_for(in, n);
@@ -2212,6 +2252,76 @@ extern "C" int RAD_AR_FN(rad_ar_twoshot_4rank_ti8)(const RadArgs* a, RadStream s
                                  c.inp, c.out, c.numel, in->dtype, in->rank,
                                  (long)(uintptr_t)s, c.nblocks, c.nthreads, c.drain, c.acq,
                                  c.pub, early, early ? in->gate_ctr : 0L));
+    return early ? RAD_LINK_ENDED : RAD_OK;
+}
+
+static inline int ar_i8g32_env_fwd() {
+    const char* e = std::getenv("RADIANCE_AR_I8G32");
+    return e && std::strcmp(e, "1") == 0 ? 1 : 0;
+}
+static inline int ar_i8g32_bf16_hop2_env() {
+    const char* e = std::getenv("RADIANCE_AR_I8G32_BF16_HOP2");
+    return e && std::strcmp(e, "1") == 0 ? 1 : 0;
+}
+static inline long ar_i8g32_min_bytes_fwd() {
+    const char* e = std::getenv("RADIANCE_AR_I8G32_MIN_BYTES");
+    return e ? std::atol(e) : 16384L;
+}
+
+extern "C" int RAD_AR_FN(rad_ar_twoshot_4rank_i8g32)(const RadArgs* a, RadStream s) {
+    ArCall c;
+    int rc = ar_setup(a, &c, 1);
+    if (rc != RAD_OK) return rc;
+    if (c.in->world != 4 || c.in->dtype != 0) return RAD_E_SHAPE;
+    const ArInst* in = c.in;
+    const long long floor_b = ar_i8g32_env_fwd()
+        ? (long long)ar_i8g32_min_bytes_fwd()
+        : RAD_AR_FN(pgeti_or)(a->p, a->n_p, "min_bytes", ar_i8g32_min_bytes_fwd());
+    if (!ar_i8g32_env_fwd())
+        return c.numel % 128 == 0 ? RAD_AR_FN(rad_ar_twoshot_4rank_ti8)(a, s)
+                                  : RAD_AR_FN(rad_ar_oneshot_4rank_exact)(a, s);
+    const int stage2 = !ar_i8g32_bf16_hop2_env();
+    const int* weights = ar8_weights_for(in, c.numel);
+    if ((long long)c.numel * in->esize < floor_b || c.numel % 32 != 0 || c.numel / 32 < 4 ||
+        !RAD_AR_FN(ar_twoshot_4rank_i8g32_ok)(c.numel, in->dtype, in->slot_bytes, weights, stage2)) {
+        const long wcap = ar_window_elems(in), esz = in->esize;
+        if (wcap <= 0) return RAD_E_SHAPE;
+        long nb = c.nblocks;
+        if (nb < 1) nb = 1;
+        if (nb > in->max_blocks) nb = in->max_blocks;
+        for (long off = 0; off < c.numel; off += wcap) {
+            const long n = c.numel - off < wcap ? c.numel - off : wcap;
+            const long gate = link_gate(a), early = (in->host || off + n < c.numel) ? 0L : gate;
+            RAD_AR_TRY_BEGIN
+                RAD_AR_FN(ar_oneshot_4rank_exact)(in->peer_scratch[0], in->peer_scratch[1],
+                                           in->peer_scratch[2], in->peer_flags[0], in->peer_flags[1],
+                                           in->peer_flags[2], in->my_scratch, in->my_flags,
+                                           in->my_seq, in->slot16, c.inp + off * esz,
+                                           c.out + off * esz, n, in->dtype, in->rank,
+                                           (long)(uintptr_t)s, nb, c.nthreads, c.drain, c.acq,
+#if RAD_AR_EXTENDED
+                                           c.pub, early, early ? in->gate_ctr : 0L, ar_chain(a, n));
+#else
+                                           c.pub, early, early ? in->gate_ctr : 0L);
+#endif
+            RAD_AR_TRY_END("ar_twoshot_4rank_i8g32 (oneshot fallback)")
+            if (early) return RAD_LINK_ENDED;
+        }
+        return RAD_OK;
+    }
+    long nb = c.nblocks;
+    if (nb < 1) nb = 1;
+    if (nb > in->max_blocks) nb = in->max_blocks;
+    const long gate = link_gate(a), early = in->host ? 0L : gate;
+    const long pieces = RAD_AR_FN(geti_or)(a, "pieces", c.numel >= 4000000L ? 2L : 1L);
+    RAD_AR_TRY("ar_twoshot_4rank_i8g32",
+        RAD_AR_FN(ar_twoshot_4rank_i8g32)(in->peer_scratch[0], in->peer_scratch[1],
+                                          in->peer_scratch[2], in->peer_flags[0], in->peer_flags[1],
+                                          in->peer_flags[2], in->my_scratch, in->my_flags,
+                                          in->my_seq, in->slot_bytes, c.inp, c.out, c.numel, in->rank,
+                                          (long)(uintptr_t)s, nb, c.nthreads, c.drain,
+                                          c.acq, c.pub, early, early ? in->gate_ctr : 0L,
+                                          ar_chain(a, c.numel), pieces, stage2, weights));
     return early ? RAD_LINK_ENDED : RAD_OK;
 }
 
@@ -4072,6 +4182,7 @@ extern "C" int RAD_AR_FN(ar_init_windows)(RadInitFn init) {
 
 extern "C" int RAD_AR_FN(rad_ar_wres_write_4rank)(const RadArgs*, RadStream);
 extern "C" int RAD_AR_FN(rad_ar_wres_write_read_had_quant_i8g_4rank)(const RadArgs*, RadStream);
+extern "C" int RAD_AR_FN(rad_ar_wres_write_4rank_i8g32)(const RadArgs*, RadStream);
 extern "C" int RAD_AR_FN(ar_row_decl_ok)(RadInitFn init, RadLaunchFn launch) {
     if (!RAD_AR_FN(ar_init_windows)(init)) return 1;
     return launch == RAD_AR_FN(rad_ar_oneshot_2rank_exact) ||
@@ -4083,6 +4194,7 @@ extern "C" int RAD_AR_FN(ar_row_decl_ok)(RadInitFn init, RadLaunchFn launch) {
            launch == RAD_AR_FN(rad_ar_twoshot_4rank_exact) ||
            launch == RAD_AR_FN(rad_ar_wres_write_4rank) ||
            launch == RAD_AR_FN(rad_ar_wres_write_read_had_quant_i8g_4rank) ||
+           launch == RAD_AR_FN(rad_ar_wres_write_4rank_i8g32) ||
            launch == RAD_AR_FN(rad_ar_rmsnorm_quant_fp8) ||
            launch == RAD_AR_FN(rad_ar_rmsnorm_had_quant_i8g) ||
            launch == RAD_AR_FN(rad_ar_rmsnorm_had_quant_i8g_4rank) ||

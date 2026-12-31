@@ -576,6 +576,23 @@ void r4d_ar_twoshot_4rank_ti8(long peer_scratch0, long peer_scratch1, long peer_
                               long nthreads, long drain, long acq, long pub, long gate,
                               long gate_ctr);
 void r4d_ar_ti8_dims(int* group, int* group_bytes);  // tiered-int8 wire only
+void r4d_ar_twoshot_4rank_i8g32(long peer_scratch0, long peer_scratch1, long peer_scratch2,
+                              long peer_flags0, long peer_flags1, long peer_flags2,
+                              long my_scratch, long my_flags, long seq_ctrs, long slot_stride_bytes,
+                              long inp, long out, long n_elem, long rank, long stream,
+                              long nblocks, long nthreads, long drain, long acq, long pub,
+                              long gate, long gate_ctr, long chain, long pieces, long stage2,
+                              const int* shard_weights);
+int  r4d_ar_twoshot_4rank_i8g32_ok(long n_elem, long dtype, long slot_stride_bytes,
+                                   const int* shard_weights, long stage2);
+void r4d_ar_wres_write_4rank_i8g32(
+    long peer_scratch0, long peer_scratch1, long peer_scratch2,
+    long peer_flags0, long peer_flags1, long peer_flags2,
+    long my_scratch, long my_flags, long seq_ctrs, long slot_stride_bytes,
+    long u, long u2, long wl, long rl, long s_buf,
+    long M, long n, long ns, long sld, long wbf16, long wst, long rbf16, long rst,
+    double mf, long rank, long stream, long nblocks, long nthreads,
+    long drain, long acq, long pub, long gate, long gate_ctr, long chain, long stage2);
 
 // ---- GEMM ----------------------------------------------------------------------------------
 // Skinny bf16 GEMM for M up to 64: C[M,N] = A[M,K] @ W[N,K]^T with 16x16x16 WMMA, so a 16-wide K

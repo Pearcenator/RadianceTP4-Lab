@@ -1546,6 +1546,10 @@ static const RadConstraint cArTi8Ts4[] = {
     C_P2P,
 };
 /* The same at `overlap` 1 (tArTs4Lane). */
+static const RadConstraint cArI8g32Ts4[] = {
+    C_EQ("world_size", 4), C_EQ("exact", 0), C_IN("dtype", "bf16"), C_DIV("numel", 128),
+    C_P2P,
+};
 static const RadConstraint cArTi8Ts4Lane[] = {
     C_EQ("world_size", 4), C_EQ("exact", 0), C_IN("dtype", "bf16 fp16"), C_DIV("numel", 128),
     C_EQ("overlap", 1), C_P2P,
@@ -5659,6 +5663,12 @@ ROW_DEV("ar_twoshot_4rank_ti8_lane", "all_reduce", "ar",
     "bf16 / fp16 payload, int8 + fp16 scale + u32 record per group on the wire, fp32 accumulate in ascending rank order, bit-identical across ranks and to the wide row",
     R4D_PRIO_AR_ONESHOT + 1, cArTi8Ts4Lane, ROW(tArTs4Lane), nullptr, r4d_rad_ar_init, r4d_rad_ar_fini, r4d_rad_ar_twoshot_4rank_ti8, nullptr, nullptr, nullptr, r4d_shape_all_reduce),
 
+ROW_DEV("ar_twoshot_4rank_i8g32", "all_reduce", "ar",
+    "all-reduce (sum), reduce-scatter + all-gather; both hops ride the symmetric int8 group-32 wire (codes + fp16 scale per 32, owner stores the decode of its own hop-2 encode) -- lossy; opt-in via RADIANCE_AR_I8G32=1, below RADIANCE_AR_I8G32_MIN_BYTES the exact one-shot",
+    "exactly 4 ranks, all peer-accessible; bf16, groups of 32; RADIANCE_AR_I8G32_BF16_HOP2=1 takes a bf16 hop 2; cudagraph-safe",
+    "bf16 payload, int8 + fp16 scale per group on the wire, fp32 accumulate in ascending rank order, bit-identical across ranks",
+    R4D_PRIO_AR_ONESHOT, cArI8g32Ts4, ROW(tAr), nullptr, r4d_rad_ar_init, r4d_rad_ar_fini, r4d_rad_ar_twoshot_4rank_i8g32, nullptr, nullptr, nullptr, r4d_shape_all_reduce),
+
 /* ---------------------------------------------------------------------------------- GEMM ---- */
 ROW_DEV("gemm_bf16_nt_m16", "gemm_nt", "gemm",
     "skinny GEMM C[M,N] = A[M,K] @ W[N,K]^T, split-K reduced in LDS",
@@ -6636,6 +6646,12 @@ ROW_DEV("ar_wres_write_4rank", "ar_wres_write", "norm",
     "exactly 4 ranks, all peer-accessible; exact wire only; n a multiple of 64 and u/u2 unpitched, stream pitch a multiple of 8; streams 1..8; windowed 16 MiB coded two-shot; cudagraph-safe",
     "bf16 streams and branch inputs, f32 or bf16 logits; byte-identical to [add(u, u2),] exact all_reduce and wres_write",
     R4D_PRIO_ONLY, cArWresWrite4, ROW(tAr), nullptr, r4d_rad_ar_hc_wide_win_init, r4d_rad_ar_fini, r4d_rad_ar_wres_write_4rank, nullptr, nullptr, nullptr, r4d_shape_wres_write),
+
+ROW_DEV("ar_wres_write_4rank_i8g32", "ar_wres_write", "norm",
+    "fused all-reduce + wide-residual write at 4 ranks on the symmetric int8 group-32 wire -- lossy",
+    "exactly 4 ranks, peer-accessible; bf16, n a multiple of 64, streams 1..8; hop 2 int8 group-32 unless RADIANCE_AR_I8G32_BF16_HOP2=1",
+    "bf16 streams, int8 + fp16 scale per group on the wire, fp32 accumulate in ascending rank order, bit-identical across ranks",
+    R4D_PRIO_ONLY - 1, cArWresWrite4, ROW(tAr), nullptr, r4d_rad_ar_hc_wide_win_init, r4d_rad_ar_fini, r4d_rad_ar_wres_write_4rank_i8g32, nullptr, nullptr, nullptr, r4d_shape_wres_write),
 
 ROW_DEV("ar_wres_write_read_had_quant_i8g", "ar_wres_write_read_had_quant_i8g", "quant",
     "two-rank exact all-reduce of u (after optional local bf16 add u2) fused with NemoChonk's wide-residual write port and 1- or 2-port read + RMSNorm + width-128 FWHT + per-128 int8 quantisation in one launch",

@@ -46,6 +46,7 @@
 #include "r4d_fp8_frag.h"
 #include "r4d_lm_row.h"
 #include "r4d_iqr.h"
+#include "r4d_i8g32.h"
 #include "r4d_ds41_walk.h"   /* R4D_DS41_WALK_SLOT: the DSpark walk's key slot */
 #include "rad_encoding.h"
 #include "rad_kv_fp8.h"
@@ -38220,6 +38221,218 @@ static void ar_wide_ti8(const Plugin& pl, const std::vector<int>& devs, const ch
     if (row->fini) for (ArTi8& a : t) if (a.inst) row->fini(a.inst);
 }
 
+
+struct ArI8g32 {
+    const RadKernelInfo* row = nullptr;
+    int rank = 0, dev = 0;
+    int pieces = 1, chain = 0, drain = 0;
+    std::vector<int64_t> sizes;
+    void* inst = nullptr;
+    int rc_init = RAD_E_STATE, rc_launch = RAD_OK;
+    std::vector<std::vector<uint16_t>> out;
+};
+static void ar_i8g32_worker(ArI8g32* t) {
+    if (st_set_device(t->dev) != hipSuccess) { t->rc_init = RAD_E_DEVICE; return; }
+    int64_t most = 0;
+    for (int64_t n : t->sizes) most = std::max(most, n);
+    std::vector<RadParam> ps = { PI("world_size", 4), PI("numel", most),
+        PS("dtype", "bf16"), PI("exact", 0), PI("min_bytes", 0),
+        PI("pieces", t->pieces), PI("chain", t->chain), PI("drain", t->drain) };
+    ask_ar_windows(ps);
+    t->rc_init = t->row->init(ps.data(), (int)ps.size(), t->rank, 4, &t->inst);
+    if (t->rc_init != RAD_OK) return;
+    void* buf = nullptr;
+    if (hipMalloc(&buf, (size_t)most * 2) != hipSuccess) { t->rc_launch = RAD_E_NOMEM; return; }
+    std::vector<uint16_t> h((size_t)most);
+    for (int64_t n : t->sizes) {
+        for (int64_t i = 0; i < n; ++i) h[(size_t)i] = h_to_bf16(ar_ti8_value(t->rank, i));
+        st_memcpy(buf, h.data(), (size_t)n * 2, hipMemcpyHostToDevice);
+        RadTensor ts[1] = { T(buf, RAD_BF16, { n }) };
+        RadArgs a{};
+        a.t = ts; a.n_t = 1; a.p = ps.data(); a.n_p = (int)ps.size();
+        a.instance = t->inst; a.rank = t->rank; a.world_size = 4;
+        const int rc = t->row->launch(&a, nullptr);
+        st_stream_sync(nullptr);
+        if (rc != RAD_OK && t->rc_launch == RAD_OK) t->rc_launch = rc;
+        std::vector<uint16_t> got((size_t)n);
+        st_memcpy(got.data(), buf, (size_t)n * 2, hipMemcpyDeviceToHost);
+        t->out.push_back(std::move(got));
+    }
+    st_free(buf);
+}
+static void ar_wide_i8g32(const Plugin& pl, const std::vector<int>& devs, const char* name) {
+    FIND_ROW_OR_RETURN(row, pl, name);
+    if ((int)devs.size() < 4) { skip(name, "needs 4 gfx1201 cards"); return; }
+    if (ar_peer_path_ok(devs, 4) == 0) { skip(name, "no peer path between the cards (device.p2p)"); return; }
+    setenv("RADIANCE_AR_I8G32", "1", 1);
+    const std::vector<int64_t> sizes = { 128, 5120 * 4, 5632 * 4, 5632 * 8, 5632 * 8 };
+    for (int stage2 : { 1, 0 }) {
+        setenv("RADIANCE_AR_I8G32_BF16_HOP2", stage2 ? "0" : "1", 1);
+        for (const char* wts : { (const char*)nullptr, "1,0,1,0", "2,1,2,1" }) {
+            if (wts) setenv("R4D_AR4_SHARD_WEIGHTS", wts, 1); else unsetenv("R4D_AR4_SHARD_WEIGHTS");
+            for (int pieces : { 1, 2 }) for (int chain : { 0, 1 }) for (int drain : { 0, 1, 2, 3 }) {
+                std::vector<ArI8g32> t(4);
+                std::vector<std::thread> th;
+                for (int r = 0; r < 4; ++r) {
+                    t[(size_t)r].row = row; t[(size_t)r].rank = r; t[(size_t)r].dev = devs[(size_t)r];
+                    t[(size_t)r].sizes = sizes; t[(size_t)r].pieces = pieces;
+                    t[(size_t)r].chain = chain; t[(size_t)r].drain = drain;
+                    th.emplace_back(ar_i8g32_worker, &t[(size_t)r]);
+                }
+                for (std::thread& x : th) x.join();
+                bool up = true, ran = true; std::string rcs;
+                for (const ArI8g32& a : t) {
+                    up = up && a.rc_init == RAD_OK; ran = ran && a.rc_launch == RAD_OK;
+                    rcs += std::to_string(a.rc_init) + "/" + std::to_string(a.rc_launch) + " ";
+                }
+                const std::string what = std::string(name) + " stage2=" + std::to_string(stage2) +
+                    " weights=" + (wts ? wts : "even") + " pieces=" + std::to_string(pieces) +
+                    " chain=" + std::to_string(chain) + " drain=" + std::to_string(drain);
+                ok((what + " init/launch").c_str(), up && ran, "rc " + rcs);
+                if (up && ran) {
+                    for (size_t k = 0; k < sizes.size(); ++k) {
+                        const int64_t n = sizes[k];
+                        int64_t diff = 0; double se = 0, sx = 0, worst = 0, worst_nospike = 0;
+                        for (int64_t i = 0; i < n; ++i) {
+                            const uint16_t g0 = t[0].out[k][(size_t)i];
+                            for (int r = 1; r < 4; ++r) if (t[(size_t)r].out[k][(size_t)i] != g0) ++diff;
+                            float acc = 0.f;
+                            for (int r = 0; r < 4; ++r) acc += h_bf16(h_to_bf16(ar_ti8_value(r, i)));
+                            const double e = (double)h_bf16(g0) - (double)acc;
+                            se += e * e; sx += (double)acc * acc;
+                            const double rel = std::fabs(e) / (std::fabs((double)acc) + 1.0);
+                            worst = std::max(worst, rel);
+                            bool spike_grp = false;
+                            for (int64_t sp = (i / 32) * 32; sp < (i / 32) * 32 + 32; ++sp)
+                                if (sp % 997 == 13) spike_grp = true;
+                            if (!spike_grp) worst_nospike = std::max(worst_nospike, rel);
+                        }
+                        const double rrms = sx > 0 ? std::sqrt(se / sx) : 0.0;
+                        char d[200];
+                        std::snprintf(d, sizeof(d), "numel %lld stage2=%d relRMS %.4f%% worst %.4f",
+                                      (long long)n, stage2, rrms * 100.0, worst);
+                        std::printf("        %s: %s\n", what.c_str(), d);
+                        ok((what + " numel " + std::to_string(n) + " identical across ranks").c_str(),
+                           diff == 0, std::to_string(diff) + " differ");
+                        ok((what + " numel " + std::to_string(n) + " within i8g32 error of fp32 fold").c_str(),
+                           rrms < 0.02 && worst < 5.0 && worst_nospike < 0.1, d);
+                    }
+                }
+                for (ArI8g32& a : t) if (a.inst && row->fini) row->fini(a.inst);
+            }
+        }
+    }
+    unsetenv("RADIANCE_AR_I8G32");
+}
+
+/* WRES on the i8g32 wire: ns=1..4 x u2 on/off, both hop-2 forms. All ranks must hold
+ * identical streams, within quantisation error of the exact-fold wres oracle. */
+struct ArI8g32Wres {
+    const RadKernelInfo* row = nullptr;
+    int rank = 0, dev = 0, ns = 1, use_u2 = 0;
+    int64_t M = 2, n = 512;
+    void* inst = nullptr;
+    int rc_init = RAD_E_STATE, rc_launch = RAD_OK;
+    std::vector<uint16_t> s_out;
+};
+static void ar_i8g32_wres_worker(ArI8g32Wres* t) {
+    if (st_set_device(t->dev) != hipSuccess) { t->rc_init = RAD_E_DEVICE; return; }
+    std::vector<RadParam> ps = { PI("world_size", 4), PI("numel", t->M * t->n),
+        PS("dtype", "bf16"), PI("exact", 0) };
+    ask_ar_windows(ps);
+    t->rc_init = t->row->init(ps.data(), (int)ps.size(), t->rank, 4, &t->inst);
+    if (t->rc_init != RAD_OK) return;
+    auto val = [&](int64_t idx) { return ar_ti8_value(t->rank, idx); };
+    std::vector<uint16_t> u((size_t)(t->M * t->n)), u2((size_t)(t->M * t->n)),
+        sv((size_t)(t->M * t->ns * t->n));
+    for (int64_t i = 0; i < t->M * t->n; ++i) {
+        u[(size_t)i] = h_to_bf16(val(i));
+        u2[(size_t)i] = h_to_bf16(0.37f * val(i + 7));
+    }
+    for (int64_t i = 0; i < t->M * t->ns * t->n; ++i)
+        sv[(size_t)i] = h_to_bf16(0.11f * (float)(i % 13) - 0.6f);
+    std::vector<float> wl((size_t)t->ns), rl((size_t)t->ns);
+    for (int k = 0; k < t->ns; ++k) { wl[(size_t)k] = 0.9f * (float)k - 1.1f; rl[(size_t)k] = k == 0 ? -12.f : 2.3f - 1.4f * (float)k; }
+    void* du = nullptr; void* dv = nullptr; void* ds = nullptr; void* dw = nullptr; void* dr = nullptr;
+    if (hipMalloc(&du, u.size() * 2) || hipMalloc(&ds, sv.size() * 2) ||
+        hipMalloc(&dw, wl.size() * 4) || hipMalloc(&dr, rl.size() * 4) ||
+        (t->use_u2 && hipMalloc(&dv, u2.size() * 2))) { t->rc_launch = RAD_E_NOMEM; return; }
+    st_memcpy(du, u.data(), u.size() * 2, hipMemcpyHostToDevice);
+    st_memcpy(ds, sv.data(), sv.size() * 2, hipMemcpyHostToDevice);
+    st_memcpy(dw, wl.data(), wl.size() * 4, hipMemcpyHostToDevice);
+    st_memcpy(dr, rl.data(), rl.size() * 4, hipMemcpyHostToDevice);
+    if (t->use_u2) st_memcpy(dv, u2.data(), u2.size() * 2, hipMemcpyHostToDevice);
+    std::vector<RadParam> lp = { PI("M", t->M), PI("n", t->n), PI("streams", t->ns),
+                                 PF("max_forget", 0.85), PS("dtype", "bf16") };
+    std::vector<RadTensor> dt = { T(du, RAD_BF16, { t->M, t->n }),
+                                  t->use_u2 ? T(dv, RAD_BF16, { t->M, t->n }) : RadTensor{},
+                                  T(dw, RAD_F32, { t->ns }), T(dr, RAD_F32, { t->ns }),
+                                  T(ds, RAD_BF16, { t->M, t->ns * t->n }) };
+    RadArgs a{};
+    a.t = dt.data(); a.n_t = 5; a.p = lp.data(); a.n_p = (int)lp.size();
+    a.instance = t->inst; a.rank = t->rank; a.world_size = 4;
+    t->rc_launch = t->row->launch(&a, nullptr);
+    st_stream_sync(nullptr);
+    t->s_out.resize(sv.size());
+    st_memcpy(t->s_out.data(), ds, sv.size() * 2, hipMemcpyDeviceToHost);
+    hipFree(du); hipFree(dv); hipFree(ds); hipFree(dw); hipFree(dr);
+}
+static void ar_wide_i8g32_wres(const Plugin& pl, const std::vector<int>& devs) {
+    const char* name = "ar_wres_write_4rank_i8g32";
+    FIND_ROW_OR_RETURN(row, pl, name);
+    if ((int)devs.size() < 4) { skip(name, "needs 4 gfx1201 cards"); return; }
+    if (ar_peer_path_ok(devs, 4) == 0) { skip(name, "no peer path"); return; }
+    setenv("RADIANCE_AR_I8G32", "1", 1);
+    setenv("RADIANCE_AR_I8G32_MIN_BYTES", "0", 1);
+    for (int stage2 : { 1, 0 }) {
+        setenv("RADIANCE_AR_I8G32_BF16_HOP2", stage2 ? "0" : "1", 1);
+        for (int ns = 1; ns <= 4; ++ns) for (int use_u2 : { 0, 1 }) {
+            std::vector<ArI8g32Wres> t(4);
+            std::vector<std::thread> th;
+            for (int r = 0; r < 4; ++r) {
+                t[(size_t)r].row = row; t[(size_t)r].rank = r; t[(size_t)r].dev = devs[(size_t)r];
+                t[(size_t)r].ns = ns; t[(size_t)r].use_u2 = use_u2;
+                th.emplace_back(ar_i8g32_wres_worker, &t[(size_t)r]);
+            }
+            for (std::thread& x : th) x.join();
+            bool up = true, ran = true;
+            for (const ArI8g32Wres& a : t) { up = up && a.rc_init == RAD_OK; ran = ran && a.rc_launch == RAD_OK; }
+            const std::string what = std::string(name) + " stage2=" + std::to_string(stage2) +
+                " ns=" + std::to_string(ns) + " u2=" + std::to_string(use_u2);
+            ok((what + " init/launch").c_str(), up && ran, "");
+            if (up && ran) {
+                int64_t diff = 0; double se = 0, sx = 0;
+                /* Exact-fold oracle for stream 0..ns-1 of every row: local bf16 sum, i8g32
+                 * hop 1, fp32 fold, hop-2 round, then the wres update. */
+                for (int64_t idx = 0; idx < 2 * ns * 512; ++idx) {
+                    for (int r = 1; r < 4; ++r)
+                        if (t[(size_t)r].s_out[(size_t)idx] != t[0].s_out[(size_t)idx]) ++diff;
+                    const int64_t row = idx / (ns * 512), k = (idx % (ns * 512)) / 512;
+                    const int64_t col = idx % 512;
+                    float acc = 0.f;
+                    for (int r = 0; r < 4; ++r) {
+                        float v = h_bf16(h_to_bf16(ar_ti8_value(r, row * 512 + col)));
+                        if (use_u2) v = h_bf16(h_to_bf16(v + h_bf16(h_to_bf16(0.37f * ar_ti8_value(r, row * 512 + col + 7)))));
+                        acc += v;
+                    }
+                    const float beta = h_bf16(2.f / (1.f + expf(-(0.9f * (float)k - 1.1f))));
+                    const float rl = k == 0 ? -12.f : 2.3f - 1.4f * (float)k;
+                    const float gamma = h_bf16(1.f - 0.85f / (1.f + expf(rl)));
+                    const float s0 = h_bf16(0.11f * (float)(idx % 13) - 0.6f);
+                    const float want = h_bf16(h_bf16(s0 * gamma) + h_bf16(acc) * beta);
+                    const double e = (double)h_bf16(t[0].s_out[(size_t)idx]) - (double)want;
+                    se += e * e; sx += (double)want * want;
+                }
+                const double rrms = sx > 0 ? std::sqrt(se / sx) : 0.0;
+                ok((what + " identical across ranks").c_str(), diff == 0, std::to_string(diff) + " differ");
+                ok((what + " within wres oracle error").c_str(), rrms < 0.02,
+                   "relRMS " + std::to_string(rrms * 100.0) + "%");
+            }
+            for (ArI8g32Wres& a : t) if (a.inst && row->fini) row->fini(a.inst);
+        }
+    }
+}
+
 static void gather_wide_rank(const Plugin& pl, const std::vector<int>& devs, const char* name,
                              int world) {
     FIND_ROW_OR_RETURN(row, pl, name);
@@ -47907,7 +48120,7 @@ static void device_phase(const Plugin& pl) {
     for (const char* base : { "ar_oneshot_2rank_exact", "ar_gather_2rank", "ar_oneshot_3rank_exact",
                               "ar_twoshot_3rank_exact", "ar_twoshot_3rank_ti8", "ar_gather_3rank",
                               "ar_oneshot_4rank_exact", "ar_twoshot_4rank_exact",
-                              "ar_twoshot_4rank_ti8", "ar_gather_4rank", "ar_oneshot_8rank_exact",
+                              "ar_twoshot_4rank_ti8", "ar_twoshot_4rank_i8g32", "ar_gather_4rank", "ar_oneshot_8rank_exact",
                               "ar_twoshot_8rank_exact", "ar_gather_8rank",
                               "ar_oneshot_6rank_exact", "ar_twoshot_6rank_exact", "ar_gather_6rank" }) {
         for (const std::string& n : { std::string(base), std::string(base) + "_host" }) {
@@ -47934,6 +48147,9 @@ static void device_phase(const Plugin& pl) {
              * a coverage hole) and so `--case ar_oneshot_4rank_exact` reproduces one alone. */
             } else if (std::strstr(base, "gather")) {
                 gather_wide_rank(pl, devs, n.c_str(), world);
+            } else if (std::strstr(base, "i8g32")) {
+                ar_wide_i8g32(pl, devs, n.c_str());
+                if (!std::strstr(n.c_str(), "_host")) ar_wide_i8g32_wres(pl, devs);
             } else if (std::strstr(base, "ti8")) {
                 ar_wide_ti8(pl, devs, n.c_str(), world);
             } else if (std::strstr(base, "twoshot")) {

@@ -254,12 +254,23 @@ extern "C" void r4d_ar_wres_write_4rank_oneshot(
     long M, long n, long ns, long sld, long wbf16, long wst, long rbf16, long rst,
     double mf, long rank, long stream, long nblocks, long nthreads,
     long drain, long acq, long pub, long gate, long gate_ctr, long chain);
-
+extern "C" int r4d_rad_ar_wres_write_4rank_i8g32(const RadArgs*, RadStream);
 extern "C" int r4d_rad_ar_wres_write_4rank(const RadArgs* a, RadStream s) {
     const ArInst* in = (const ArInst*)(a ? a->instance : nullptr);
     if (!in) return RAD_E_STATE;
     if (in->world != 4) return RAD_E_SHAPE;
     if (in->dtype != 0) return RAD_E_DTYPE;
+    if (std::getenv("RADIANCE_AR_I8G32") && std::strcmp(std::getenv("RADIANCE_AR_I8G32"), "1") == 0) {
+        const long long M = r4d_geti_or(a, "M", 0), nn = r4d_geti_or(a, "n", 0);
+        const long long min_bytes = std::getenv("RADIANCE_AR_I8G32_MIN_BYTES")
+            ? std::atoll(std::getenv("RADIANCE_AR_I8G32_MIN_BYTES")) : 16384LL;
+        if (nn >= 32 && nn % 32 == 0 && M > 0 && M <= in->max_numel / nn &&
+            M * nn * 2 >= min_bytes &&
+            r4d_ar_twoshot_4rank_i8g32_ok((long)(M * nn), 0, in->slot_bytes, nullptr,
+                !(std::getenv("RADIANCE_AR_I8G32_BF16_HOP2") &&
+                  std::strcmp(std::getenv("RADIANCE_AR_I8G32_BF16_HOP2"), "1") == 0)))
+            return r4d_rad_ar_wres_write_4rank_i8g32(a, s);
+    }
     if (!a || a->n_t < 5) return RAD_E_INVAL;
     if (r4d_geti_or(a, "wire", 0) != 0) return RAD_E_SHAPE;
     const RadTensor* u  = r4d_opt(a, 0);
@@ -354,6 +365,85 @@ extern "C" int r4d_rad_ar_wres_write_4rank(const RadArgs* a, RadStream s) {
     }
     return RAD_OK;
 }
+
+extern "C" int r4d_rad_ar_wres_write_4rank_i8g32(const RadArgs* a, RadStream s) {
+    if (!(std::getenv("RADIANCE_AR_I8G32") && std::strcmp(std::getenv("RADIANCE_AR_I8G32"), "1") == 0))
+        return r4d_rad_ar_wres_write_4rank(a, s);  // stock exact, never lossy when gated off
+    const ArInst* in = (const ArInst*)(a ? a->instance : nullptr);
+    if (!in) return RAD_E_STATE;
+    if (in->world != 4) return RAD_E_SHAPE;
+    if (in->dtype != 0) return RAD_E_DTYPE;
+    if (!a || a->n_t < 5) return RAD_E_INVAL;
+    const RadTensor* u  = r4d_opt(a, 0);
+    const RadTensor* u2 = r4d_opt(a, 1);
+    const RadTensor* wl = r4d_opt(a, 2);
+    const RadTensor* rl = r4d_opt(a, 3);
+    const RadTensor* st = r4d_opt(a, 4);
+    if (!u || !wl || !rl || !st || !u->data || !wl->data || !rl->data || !st->data)
+        return RAD_E_INVAL;
+    if (u2 && !u2->data) u2 = nullptr;
+    if (u->dtype != RAD_BF16 || st->dtype != RAD_BF16 || (u2 && u2->dtype != RAD_BF16))
+        return RAD_E_DTYPE;
+    if ((wl->dtype != RAD_F32 && wl->dtype != RAD_BF16) ||
+        (rl->dtype != RAD_F32 && rl->dtype != RAD_BF16))
+        return RAD_E_DTYPE;
+    const long long n = r4d_geti_or(a, "n", 0), ns = r4d_geti_or(a, "streams", 0);
+    const double mf = r4d_getf(a, "max_forget", -1.0);
+    if (n <= 0 || (n & 63) || ns < 1 || ns > 8 || !(mf >= 0.0 && mf <= 1.0)) return RAD_E_SHAPE;
+    if (r4d_numel(wl) < ns || r4d_numel(rl) < ns) return RAD_E_SHAPE;
+    const long wst = wl->rank >= 1 && wl->stride[wl->rank - 1] > 0 ? (long)wl->stride[wl->rank - 1] : 1;
+    const long rst = rl->rank >= 1 && rl->stride[rl->rank - 1] > 0 ? (long)rl->stride[rl->rank - 1] : 1;
+    long long M = 0, urows = 0, u2rows = 0;
+    const long long sld = r4d_rows_pitch(st, ns * n, &M);
+    const long long uld = r4d_rows_pitch(u, n, &urows);
+    const long long u2ld = u2 ? r4d_rows_pitch(u2, n, &u2rows) : n;
+    if (sld < 0 || uld < 0 || u2ld < 0) return RAD_E_STRIDE;
+    if (M <= 0 || urows < M || (u2 && u2rows < M)) return RAD_E_SHAPE;
+    if (uld != n || u2ld != n || (sld & 7)) return RAD_E_STRIDE;
+    if (((uintptr_t)u->data & 15u) || ((uintptr_t)st->data & 15u) ||
+        (u2 && ((uintptr_t)u2->data & 15u)))
+        return RAD_E_ALIGN;
+    if (u->data == st->data || (u2 && u2->data == st->data)) return RAD_E_INVAL;
+    const long wcap = in->window;
+    if (wcap <= 0) return RAD_E_SHAPE;
+    long rows_w = M;
+    if (M * n > wcap) {
+        rows_w = wcap / n;
+        if (rows_w < 1) return RAD_E_SHAPE;
+    }
+    R4dArCfg cfgv;
+    r4d_cfg_ar(a, &cfgv);
+    const long chain = (long)r4d_geti_or(a, "chain", 0);
+    int nb = cfgv.nblocks > 0 ? cfgv.nblocks : 32;
+    if (nb > in->max_blocks) nb = in->max_blocks;
+    if (nb < 1) nb = 1;
+    const long gate = link_gate(a), early = in->host ? 0L : gate;
+    for (long r0 = 0; r0 < M; r0 += rows_w) {
+        const long mm = (M - r0 < rows_w) ? (M - r0) : rows_w;
+        const long ew = (r0 + mm < M) ? 0L : early;
+        traffic_uncounted_rank();
+        RAD_AR_TRY("ar_wres_write_4rank_i8g32",
+            r4d_ar_wres_write_4rank_i8g32(
+                in->peer_scratch[0], in->peer_scratch[1], in->peer_scratch[2],
+                in->peer_flags[0], in->peer_flags[1], in->peer_flags[2],
+                in->my_scratch, in->my_flags, in->my_seq, in->slot_bytes,
+                r4d_addr(u) + r0 * n * 2,
+                u2 ? r4d_addr(u2) + r0 * n * 2 : 0L,
+                r4d_addr(wl), r4d_addr(rl),
+                r4d_addr(st) + r0 * sld * 2,
+                mm, (long)n, (long)ns, (long)sld,
+                wl->dtype == RAD_BF16 ? 1L : 0L, wst,
+                rl->dtype == RAD_BF16 ? 1L : 0L, rst,
+                mf, in->rank, (long)(uintptr_t)s, nb, 256L,
+                cfgv.drain, cfgv.acq, cfgv.pub, ew,
+                ew ? in->gate_ctr : 0L, chain,
+                (std::getenv("RADIANCE_AR_I8G32_BF16_HOP2") &&
+                 std::strcmp(std::getenv("RADIANCE_AR_I8G32_BF16_HOP2"), "1") == 0) ? 0L : 1L));
+        if (ew) return RAD_LINK_ENDED;
+    }
+    return RAD_OK;
+}
+
 
 extern "C" int r4d_rad_ar_wres_write(const RadArgs* a, RadStream s) {
     const ArInst* in = (const ArInst*)(a ? a->instance : nullptr);
