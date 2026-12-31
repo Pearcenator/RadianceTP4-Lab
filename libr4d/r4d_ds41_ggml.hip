@@ -3973,7 +3973,7 @@ int gg_moe(const RadArgs* a, RadStream s, bool gemv) {
     const long long L = ne < T ? ne : T;       /* experts that can have rows */
     /* Chain routed GGML experts only at low decode heights (<= 4 tokens): at higher concurrency
      * their launched-ahead blocks hold compute units needed by wider kernels in front of them. */
-    const bool chain = r4d_geti_or(a, "chain", 0) != 0 && tokens <= 4 && r4d_chain_rows_ok(tokens);
+    const bool chain = r4d_geti_or(a, "chain", 0) != 0 && tokens <= 64 && T <= kMdMaxT && r4d_chain_rows_ok(tokens);
     /* The decode kernel (gg_md_kernel) when the routing fits its lists and a row fits LDS (64 KiB). */
     /* The I-quants' dot path: bf16 rows, each with its unit sums for IQ1_S. */
     /* Every pass whose sorted rows fit the decode kernels' lists takes them, whichever row (gemv or

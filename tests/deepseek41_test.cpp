@@ -967,7 +967,8 @@ TEST(ds41_moe_ar_out_rows_overrides_ar_wide_write_rows) {
             CHECK(steps_ok(ws));
             const auto ops = issued_ops(b, *ws[0]);
             /* Embedding + 4 layers * (attention + MoE) = 9 collectives total: fused or all_reduce. */
-            const int want_fused = inside ? (n_fused_a + n_fused_f + (m.ar_pcn_fin != 0)) : 0;
+            /* TP4 ar_pcn_f is decode-only, and this kit is pure prefill; TP3 still fuses it. */
+            const int want_fused = inside ? (n_fused_a + (tc.world == 4 ? 0 : n_fused_f) + (m.ar_pcn_fin != 0)) : 0;
             CHECK_EQ(count_issued(ops, fused), want_fused);
             CHECK_EQ(count_issued(ops, "all_reduce"), 9 - want_fused);
         }

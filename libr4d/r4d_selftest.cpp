@@ -24873,6 +24873,73 @@ static bool mr_setup(MrLaunch& L, const Plugin& pl, const MrShape& sh, const MrT
  * form and the first differing output. Also, as information (MRINFO): whether the stock path gives row m of an
  * M-row call the bytes it gives the row alone, for every m < M <= 48 (whether a speculative verify pass's rows can
  * ever differ from plain decode's). */
+
+/* gemm_nt_ggml_qk32_gemv / _tiled against a host q8_0 reference: random q8_0 blocks
+ * (mr_weights) and bf16 activations (mr_acts), M=3, N=37, K=128 (four 32-value blocks).
+ * Both forms must land within 1 bf16 ULP of the f32 dequantised dot, rounded to bf16. */
+static float ggml_f16_to_f32(uint16_t h) {
+    const uint32_t sign = (uint32_t)(h & 0x8000u) << 16;
+    const uint32_t exp = (h >> 10) & 0x1fu;
+    const uint32_t frac = h & 0x3ffu;
+    uint32_t u;
+    if (exp == 0) u = sign | ((frac ? 0x7f800000u : 0u) & 0u) | (frac << 13); /* subnormal: rebase below */
+    else if (exp == 31) u = sign | 0x7f800000u | (frac << 13);
+    else u = sign | ((exp + 112u) << 23) | (frac << 13);
+    if (exp == 0 && frac) { /* subnormal f16: value = frac * 2^-24, exact in f32 */
+        float v = (float)frac * 0x1p-24f; uint32_t sv; std::memcpy(&sv, &v, 4); u = sv | sign;
+    }
+    float f; std::memcpy(&f, &u, 4); return f;
+}
+static int bf16_ord(uint16_t h) { return (h & 0x8000u) ? -(int)(h & 0x7fffu) : (int)h; }
+static void ggml_qk32_gemm_check(const Plugin& pl) {
+    if (!sel("gemm_nt_ggml_qk32_gemv")) return;
+    const int64_t M = 3, N = 37, K = 128;
+    const MrTy ty{ "q8_0", 32, 34 };
+    std::vector<uint8_t> hw;
+    mr_weights(hw, ty, N, K, 0x9E3779B97F4A7C15ull ^ 0x51ED2701ull);
+    std::vector<uint16_t> hx_all;
+    mr_acts(hx_all, K, 0x1234567ull ^ 0x9E3779B9ull);
+    std::vector<uint16_t> hx(hx_all.begin(), hx_all.begin() + (size_t)(M * K));
+    /* Host reference: q8_0 block = f16 d at offset 0, 32 int8 qs at offset 2. */
+    std::vector<uint16_t> ref((size_t)(M * N));
+    for (int64_t m = 0; m < M; ++m)
+        for (int64_t n = 0; n < N; ++n) {
+            float acc = 0.0f;
+            for (int64_t b = 0; b < K / 32; ++b) {
+                const uint8_t* blk = hw.data() + (size_t)n * (K / 32) * 34 + (size_t)b * 34;
+                uint16_t dh; std::memcpy(&dh, blk, 2);
+                const float d = ggml_f16_to_f32(dh);
+                for (int64_t q = 0; q < 32; ++q)
+                    acc += h_bf16(hx[(size_t)(m * K + b * 32 + q)]) * (d * (float)(int8_t)blk[2 + q]);
+            }
+            ref[(size_t)(m * N + n)] = h_to_bf16(acc);
+        }
+    void* d_x = dput(hx), *d_w = dput(hw);
+    if (!d_x || !d_w) { ok("gemm_nt_ggml_qk32_gemv q8_0 host alloc", false, "dput failed"); dfree_all(); return; }
+    for (const char* rn : { "gemm_nt_ggml_qk32_gemv", "gemm_nt_ggml_qk32_tiled" }) {
+        const RadKernelInfo* r = require_row(pl, rn, rn);
+        if (!r) continue;
+        void* d_y = dalloc((size_t)(M * N) * 2);
+        if (!d_y) { ok(rn, false, "dalloc failed"); continue; }
+        std::vector<RadTensor> ts = { T(d_x, RAD_BF16, { M, K }), T(d_w, RAD_U8, { N, (K / 32) * 34 }),
+                                      T(d_y, RAD_BF16, { M, N }) };
+        std::vector<RadParam> ps = { PI("M", M), PI("N", N), PI("K", K), PS("type", "q8_0"),
+                                     PS("dtype", "bf16") };
+        const int rc = launch_sync(r, ts, ps);
+        if (rc != RAD_OK) { ok(rn, false, "launch rc " + std::to_string(rc)); continue; }
+        const std::vector<uint16_t> got = dget<uint16_t>(d_y, (size_t)(M * N));
+        int bad = 0, worst = 0;
+        for (size_t i = 0; i < got.size(); ++i) {
+            const int du = std::abs(bf16_ord(got[i]) - bf16_ord(ref[i]));
+            worst = std::max(worst, du);
+            if (du > 1) ++bad;
+        }
+        ok((std::string(rn) + " q8_0 3x37x128 within 1 ULP of host reference").c_str(), bad == 0,
+           "bad=" + std::to_string(bad) + " worst_ulp=" + std::to_string(worst));
+    }
+    dfree_all();
+}
+
 static void ds_mr_check(const Plugin& pl, const char* tlist) {
     const MrHooks h = mr_hooks(pl);
     if (!h.pin) { std::printf("--mrcheck: r4d_gg_mr_pin absent (a plugin without the multi-row form)\n"); return; }
@@ -44533,6 +44600,7 @@ static void device_phase(const Plugin& pl) {
     embed_lookup_planes_fp8_case(pl);
     embed_lookup_planes_u4_f16_case(pl);
     lora_case(pl);
+    ggml_qk32_gemm_check(pl);
 
     /* --- a weight read into the cache (prefetch): it runs, and takes any stored form --- */
     if (sel("prefetch")) {
