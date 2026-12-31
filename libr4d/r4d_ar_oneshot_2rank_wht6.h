@@ -37,7 +37,7 @@
 #include "r4d_ar_seq.h"
 #include "r4d_common.h"   // r4d_xor_lane
 
-#define R4D_AR_SPIN_MAX 100000000ULL  /* trap well before the 60 s host stuck-exit; see r4d_ar_wide.h */
+#define R4D_AR_SPIN_MAX 200000000ULL  /* ~44 s; trap before the 60 s host stuck-exit; see r4d_ar_wide.h */
 #define R4D_AR_MAX_BLOCKS 512
 #define GROUP 64                  // elements per rotation + scaling group
 #define BITS 6                    // bits per symbol

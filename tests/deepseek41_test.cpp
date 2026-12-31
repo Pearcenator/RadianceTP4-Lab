@@ -1491,7 +1491,7 @@ TEST(ds41_tested_speed_settings_are_defaults_at_tp1_tp2_tp4) {
             CHECK(r.dedup_q);
             CHECK(r.qkv_multi);
             CHECK(r.fuse_conn);
-            CHECK(r.gather_ahead);
+            CHECK(!r.gather_ahead);
             CHECK(r.split_index);
             CHECK_EQ(r.trim, 7);
             CHECK_EQ(r.dsp_cand, 32);
@@ -1508,7 +1508,7 @@ TEST(ds41_tested_speed_settings_are_defaults_at_tp1_tp2_tp4) {
             CHECK(note_has(r, "couple_qtemp 0.95"));
             CHECK(note_has(r, "dspark_cand 32"));
             CHECK(note_has(r, "fuse_conn on"));
-            CHECK(note_has(r, "gather_ahead on"));
+            CHECK(note_has(r, "gather_ahead off"));
             CHECK(note_has(r, "split_index on"));
             CHECK(note_has(r, "ced_mode lab"));
         }
@@ -1524,7 +1524,7 @@ TEST(ds41_tested_speed_settings_are_defaults_at_tp1_tp2_tp4) {
             env.set("RADIANCE_DS41_COUPLE_QTEMP", "0.95");
             env.set("RADIANCE_DS41_DSPARK_CAND", "32");
             env.set("RADIANCE_DS41_FUSE_CONN", "1");
-            env.set("RADIANCE_DS41_ENGRAM_GATHER_AHEAD", "1");
+            env.set("RADIANCE_DS41_ENGRAM_GATHER_AHEAD", "0");
             env.set("RADIANCE_DS41_SPLIT_INDEX", "1");
             env.set("RADIANCE_DS41_CED_MODE", "lab");
             const SpeedDecl r = declare_speed(0, world);
@@ -1577,7 +1577,7 @@ TEST(ds41_each_speed_setting_has_a_working_off_switch) {
         { "RADIANCE_DS41_COUPLE_QTEMP", "0.6", "couple_qtemp 0.6" },
         { "RADIANCE_DS41_DSPARK_CAND", "16", "dspark_cand 16" },
         { "RADIANCE_DS41_FUSE_CONN", "0", "fuse_conn off" },
-        { "RADIANCE_DS41_ENGRAM_GATHER_AHEAD", "0", "gather_ahead off" },
+        { "RADIANCE_DS41_ENGRAM_GATHER_AHEAD", "1", "gather_ahead on" },
         { "RADIANCE_DS41_SPLIT_INDEX", "0", "split_index off" },
     };
     {
@@ -1599,7 +1599,7 @@ TEST(ds41_each_speed_setting_has_a_working_off_switch) {
             CHECK_EQ(r.dedup_q, !is("RADIANCE_DS41_DEDUP_Q"));
             CHECK_EQ(r.qkv_multi, !is("RADIANCE_DS41_QKV_MULTI"));
             CHECK_EQ(r.fuse_conn, !is("RADIANCE_DS41_FUSE_CONN"));
-            CHECK_EQ(r.gather_ahead, !is("RADIANCE_DS41_ENGRAM_GATHER_AHEAD"));
+            CHECK_EQ(r.gather_ahead, is("RADIANCE_DS41_ENGRAM_GATHER_AHEAD"));
             CHECK_EQ(r.split_index, !is("RADIANCE_DS41_SPLIT_INDEX"));
             CHECK_EQ(r.trim, is("RADIANCE_DS41_STEP_TRIM") ? 0 : 7);
             CHECK_EQ(r.dsp_cand, is("RADIANCE_DS41_DSPARK_CAND") ? 16 : 32);
@@ -1661,6 +1661,7 @@ TEST(ds41_each_speed_setting_has_a_working_off_switch) {
     {
         SpeedEnv env;
         for (const Off& o : offs) env.set(o.env, o.val);
+        env.set("RADIANCE_DS41_ENGRAM_GATHER_AHEAD", "0");
         env.set("RADIANCE_DS41_CHAIN", "0");
         const SpeedDecl r = declare_speed(0, 4);
         REQUIRE_EQ(r.rc, RAD_OK);
@@ -2193,6 +2194,7 @@ RadBatch prefill_chunk(int64_t n_tok, int64_t n_ahead) {
 
 TEST(ds41_bounded_engram_ahead_keeps_ced_distance_and_limits_issued_hash_rows) {
     SpeedEnv env;
+    env.set("RADIANCE_DS41_ENGRAM_GATHER_AHEAD", "1");
     for (bool bounded : { false, true }) {
         env.set("RADIANCE_DS41_BOUND_GATHER_AHEAD", bounded ? "1" : "0");
         StepRun run(0, 4, 256, false, true);

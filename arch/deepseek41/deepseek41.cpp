@@ -606,8 +606,9 @@ struct Model {
     int64_t e_cols = 0, e_n = 0;
     /* Tested speed defaults (RADIANCE_DS41_* unset = on); an explicit value still wins, and
      * RADIANCE_DS41_AR_PCN4=0 / RADIANCE_DS41_DEDUP_Q=0 / RADIANCE_DS41_QKV_MULTI=0 /
-     * RADIANCE_DS41_FUSE_CONN=0 / RADIANCE_DS41_ENGRAM_GATHER_AHEAD=0 /
-     * RADIANCE_DS41_SPLIT_INDEX=0 turn each off. */
+     * RADIANCE_DS41_FUSE_CONN=0 / RADIANCE_DS41_SPLIT_INDEX=0 turn each off.
+     * RADIANCE_DS41_ENGRAM_GATHER_AHEAD defaults off (opt-in =1) to avoid per-rank hit/miss
+     * skew on cold disk-mapped Engram tables. */
     bool ar_pcn4 = true;
     bool dedup_q = true;
     bool qkv_multi = true;
@@ -616,7 +617,7 @@ struct Model {
     bool idx_short = true;
     bool fuse_conn = true;
     bool fuse_qb = true;
-    bool gather_ahead = true;
+    bool gather_ahead = false;
     bool bound_gather_ahead = false;
     bool engram_early_ids = true;
     bool split_index = true;
@@ -4974,7 +4975,7 @@ static void step(RadCtx* x, const RadBatch* batch) {
         /* A step of one gather, at any height and phase: rank k scores and selects runs
          * [k rk, (k + 1) rk) of rR rows, the last ones short or empty (rank_split). */
         int64_t rk = 0, rR = 0;
-        if (L.i_join && r > 0 && !(cpart && l == c.cand && c.cand <= ccut) &&
+        if (L.i_join && r > 0 && !i_short && !(cpart && l == c.cand && c.cand <= ccut) &&
             !batch->n_bidi && !batch->n_mm_rows && !batch->lora_slot &&
             !batch->control_vector && !batch->vl_mask)
             rank_split(m, N, std::min<int64_t>(g.max_ctx / r + 1, ((int64_t)batch->max_ctx_len +

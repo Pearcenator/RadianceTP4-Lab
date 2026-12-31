@@ -9,7 +9,9 @@
  * killed the process while waves were still spinning, leaving the gfx1201 MES/CWSR queue dirty
  * and the next process wedged at packet 1. 1e8 polls is still orders of magnitude above any
  * legitimate peer latency. */
-#define R4D_AR_SPIN_MAX 100000000ULL
+/* 2e8 polls (~42-44 s at s_sleep(2)) stays safely below the 60 s host stuck-exit while
+ * tolerating slow cold disk-Engram / NVMe I/O skew across ranks without false traps. */
+#define R4D_AR_SPIN_MAX 200000000ULL
 #define R4D_AR_WIDE_MAX_BLOCKS 64
 #define R4D_AR_NB_DESIGN 16
 #define R4D_AR_WIDE_MAX_PEERS 7

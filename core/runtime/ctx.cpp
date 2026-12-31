@@ -50,7 +50,7 @@ int Ctx::init(const CtxDesc& d) {
         return true;
     };
     const char* legacy = std::getenv("RADIANCE_DS41_ENGRAM_GATHER_AHEAD");
-    gather_ahead_on_ = !legacy || std::strcmp(legacy, "0") != 0;
+    gather_ahead_on_ = legacy && *legacy && std::strcmp(legacy, "0") != 0;
     row_prefetch_on_ = d.row_prefetch;
     engram_stats_ = false;
     ga_stats_ = {};
