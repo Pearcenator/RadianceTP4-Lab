@@ -474,6 +474,8 @@ inline void draft_depth_nosync_targets(const DraftDepthCfg& c, DraftDepthRow* r,
             ++R;
         }
     }
+}
+
 /* Block form of the late choice (D-Cut): all `mx` rounds of a one-pass block drafter already ran,
  * so every row's statistics are known. Level by level (j = 2..mx), take the best prefix of rows
  * still in at j-1 by p_i(j) = cal(conf_i(j), t=2) under draft_depth_load_cost, with no round
