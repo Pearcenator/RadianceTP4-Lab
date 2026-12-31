@@ -1640,6 +1640,8 @@ int launch_form(const Launch& g, RadStream stream) {
     } else if (g.map && g.dec_map) {
         if (wide_k && rtb2)           R4D_MOEIQR_GO(4u, 2u, true, 1u, 1u);
         else if (wide_k)              R4D_MOEIQR_GO(4u, 1u, true, 1u, 1u);
+        else if (!two && g.nkb >= 8u && g.T >= 7u && rtb2)
+                                      R4D_MOEIQR_GO(2u, 2u, true, 1u, 1u);
         else if (two)                 R4D_MOEIQR_GO(1u, 4u, true, 1u, 2u);
         else                          R4D_MOEIQR_GO(1u, 4u, true, 1u, 1u);
     }

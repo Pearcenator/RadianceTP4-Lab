@@ -40223,6 +40223,71 @@ static void embed_lookup_planes_fp8_case(const Plugin& pl) {
            (long long)(GV * E), (long long)sub));
 }
 
+/* embed_lookup_planes over 4-bit unsigned LUT codes (NF4) with f16 scales per 32 and a 16-entry
+ * f32 codebook (embed_planes_vec4_u4_f16_f32 fast path): bit-exact against host gather
+ * rad_f32_to_bf16(table[nibble] * rad_f16_to_f32(scale) * mult). */
+static void embed_lookup_planes_u4_f16_case(const Plugin& pl) {
+    if (!sel("embed_lookup_planes_bf16")) return;
+    const char* what = "embed_lookup_planes U4 LUT codes, f16 scale, f32 table vs host, to the bit";
+    const RadKernelInfo* r = require_row(pl, "embed_lookup_planes_bf16", what); if (!r) return;
+
+    const int64_t V = 521, E = 256, G = 32, M = 41, voff = 7;
+    const float mult = 0.625f;
+    static const float kNf4[16] = {
+        -1.0f, -0.6961928f, -0.52507305f, -0.39491749f, -0.28444138f, -0.18477343f,
+        -0.091050036f, 0.0f, 0.0795803f, 0.1609302f, 0.2461123f, 0.33791524f,
+        0.44070983f, 0.562617f, 0.72295684f, 1.0f
+    };
+    std::vector<uint8_t> codes((size_t)(V * (E / 2)));
+    for (int64_t i = 0; i < (int64_t)codes.size(); ++i)
+        codes[(size_t)i] = (uint8_t)((i * 73 + (i >> 3) * 19) & 0xFF);
+    std::vector<uint16_t> sc((size_t)(V * (E / G)));
+    for (int64_t i = 0; i < (int64_t)sc.size(); ++i) {
+        /* Mix normal f16 scales, subnormals, and negative values (skip Inf/NaN exp=31). */
+        const uint16_t sign = (uint16_t)((i % 7 == 0) ? 0x8000u : 0u);
+        const uint16_t exp = (uint16_t)((i % 29) << 10);
+        const uint16_t man = (uint16_t)((i * 37) & 0x3FFu);
+        sc[(size_t)i] = (uint16_t)(sign | exp | man);
+    }
+    std::vector<int32_t> ids((size_t)M);
+    for (int64_t m = 0; m < M; ++m) ids[(size_t)m] = (int32_t)(voff + (m * 97 + 3) % V);
+    ids[2] = -1;
+    ids[9] = (int32_t)(voff + V);
+    ids[17] = (int32_t)(voff + V - 1);
+
+    std::vector<float> tab(kNf4, kNf4 + 16);
+    void *d_tok = dput(ids), *d_cd = dput(codes), *d_sc = dput(sc), *d_tab = dput(tab);
+    void* d_x = dalloc((size_t)(M * E * 2));
+    st_memset(d_x, 0xFF, (size_t)(M * E * 2));
+    std::vector<RadParam> ps = { PI("M", M), PI("n_embd", E), PI("n_vocab", V), PI("group", G),
+                                 PS("dtype", "bf16"), PI("vocab_offset", voff), PF("mult", mult) };
+    std::vector<RadTensor> ts = { T(d_tok, RAD_I32, { M }), T(d_cd, RAD_U4, { V, E }),
+        T(d_sc, RAD_F16, { V, E / G }), T(d_tab, RAD_F32, { 16 }), T(d_x, RAD_BF16, { M, E }) };
+    RadArgs a = make_args(ts, ps);
+    const int rc = r->launch(&a, nullptr);
+    st_stream_sync(nullptr);
+    std::vector<uint16_t> got((size_t)(M * E), 0);
+    dget_into(d_x, got);
+
+    int64_t wrong = 0, nz = 0;
+    for (int64_t m = 0; m < M; ++m) {
+        const int64_t id = (int64_t)ids[(size_t)m] - voff;
+        for (int64_t i = 0; i < E; ++i) {
+            uint16_t want = 0;
+            if (id >= 0 && id < V) {
+                const uint8_t b = codes[(size_t)(id * (E / 2) + (i >> 1))];
+                const uint32_t nib = (b >> ((i & 1) * 4)) & 15u;
+                want = rad_f32_to_bf16(kNf4[nib] * rad_f16_to_f32(sc[(size_t)((id * E + i) / G)]) * mult);
+            }
+            wrong += got[(size_t)(m * E + i)] != want;
+            nz += (want & 0x7FFF) != 0;
+        }
+    }
+    ok(what, rc == RAD_OK && wrong == 0 && nz > M * E / 2,
+       fmt("rc=%d, %lld of %lld entries differ, %lld nonzero", rc, (long long)wrong,
+           (long long)(M * E), (long long)nz));
+}
+
 /* ngram_ids' `ahead_ids`: the prompt following the step, hashed in the same launch. Step one runs
  * [5, 6] and [11, 42], with three more tokens of the last sequence, [7, 8, 9], in `tok` behind
  * them. Their ids must equal what step two computes for [7, 8, 9] against the window step one
@@ -44466,6 +44531,7 @@ static void device_phase(const Plugin& pl) {
     ngram_hint_case(pl);
     embed_lookup_q_case(pl);
     embed_lookup_planes_fp8_case(pl);
+    embed_lookup_planes_u4_f16_case(pl);
     lora_case(pl);
 
     /* --- a weight read into the cache (prefetch): it runs, and takes any stored form --- */

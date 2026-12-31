@@ -460,7 +460,7 @@ public:
     int64_t  draft_conf_scored() const { std::lock_guard<std::mutex> lk(mu_); return conf_.scored(); }
     int64_t  draft_conf_chosen(int k) const { std::lock_guard<std::mutex> lk(mu_); return conf_.chosen(k); }
     int64_t  draft_conf_refill_skipped() const { std::lock_guard<std::mutex> lk(mu_); return conf_.refill_skipped(); }
-    int64_t  draft_conf_cost_samples(int rows) const { std::lock_guard<std::mutex> lk(mu_); return conf_.cost_samples(rows); }
+    int64_t  draft_conf_cost_samples(int rows, int n_seqs = 1) const { std::lock_guard<std::mutex> lk(mu_); return conf_.cost_samples(rows, n_seqs); }
 
     /* ---------------------------------------------------------- media the encoder owes
      * A request carrying media is admitted only once every item is encoded; until then it keeps

@@ -14066,3 +14066,56 @@ TEST(draft_conf_skips_mover_refill_spikes) {
     CHECK_EQ(delta_off, (int64_t)3);
     CHECK_EQ(skip_off, (int64_t)0);
 }
+
+TEST(draft_conf_isolates_step_cost_by_sequence_count) {
+    DraftConf dc;
+    /* Warm and populate c=1 at rows 1..6 (K=0..5) with realistic TP4 latencies where
+     * verifying 4-5 high-confidence drafts clearly beats K<=2. */
+    const double c1_ms[7] = { 0.0, 15.0, 16.5, 17.8, 19.0, 20.2, 21.4 };
+    for (int r = 1; r <= 6; ++r)
+        for (int i = 0; i < DraftConf::kWarm + 12; ++i)
+            dc.step_time(/*n_seqs=*/1, r, c1_ms[r]);
+
+    double base_cost[7] = {};
+    int64_t base_samples[7] = {};
+    for (int r = 1; r <= 6; ++r) {
+        base_cost[r] = dc.cost(r, /*n_seqs=*/1);
+        base_samples[r] = dc.cost_samples(r, /*n_seqs=*/1);
+        CHECK_EQ(base_samples[r], (int64_t)12);
+    }
+
+    /* High-confidence logits for K=1..5 (~90% conditional acceptance per position): at c=1
+     * with ~15..21.4 ms step times, K=5 wins clearly over K<=2. */
+    const float z[5] = { 2.5f, 2.5f, 2.5f, 2.5f, 2.5f };
+    const int k_before = dc.choose(z, 5, 5, /*rows_other=*/0, /*tok_other=*/0.0, /*n_seqs=*/1);
+    CHECK(k_before >= 4);
+
+    /* Flood c=4 with 300+ high-latency multi-sequence steps (exceeding kOwnStale=256) at
+     * rows=4..8 (~29.2..45.0 ms). Under a shared StepCost table this both overwrote rows=4..6
+     * and aged c=1's seen_at past kOwnStale, locking c=1 into K<=2. */
+    for (int step = 0; step < 320; ++step) {
+        const int r = 4 + (step % 5);
+        dc.step_time(/*n_seqs=*/4, r, 29.2 + 4.0 * (double)(r - 4));
+    }
+
+    /* c=1 prices, sample counts, and chosen K must be completely untouched. */
+    for (int r = 1; r <= 6; ++r) {
+        CHECK_EQ(dc.cost_samples(r, /*n_seqs=*/1), base_samples[r]);
+        CHECK(std::fabs(dc.cost(r, /*n_seqs=*/1) - base_cost[r]) < 1e-12);
+    }
+    const int k_after = dc.choose(z, 5, 5, /*rows_other=*/0, /*tok_other=*/0.0, /*n_seqs=*/1);
+    CHECK_EQ(k_after, k_before);
+    CHECK(k_after >= 4);
+
+    /* c=4 maintains its own curve; c=8 maps to the same c>=4 bucket; c=2 and c=3 stay empty. */
+    CHECK(dc.cost(4, /*n_seqs=*/4) > 28.0);
+    CHECK(std::fabs(dc.cost(4, /*n_seqs=*/8) - dc.cost(4, /*n_seqs=*/4)) < 1e-12);
+    CHECK_EQ(dc.cost_samples(4, /*n_seqs=*/2), (int64_t)0);
+    CHECK_EQ(dc.cost_samples(4, /*n_seqs=*/3), (int64_t)0);
+
+    /* choose_all with n_seqs=1 vs n_seqs=4 selects against each bucket independently. */
+    DraftConf::Row r1{ z, 5, 5 };
+    int k1 = -1;
+    dc.choose_all(&r1, 1, 0, 0.0, &k1, /*n_seqs=*/1);
+    CHECK_EQ(k1, k_before);
+}
