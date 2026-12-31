@@ -96,7 +96,6 @@ docker run --rm -it --device /dev/kfd --device /dev/dri \
   -p 11437:11437 \
   -v /srv/models:/models:ro \
   -v "$PWD/configs:/configs:ro" \
-  -e RADIANCE_HY4_INDEXER=fp8 \
   ghcr.io/pearcenator/radiance-tp4-lab:latest \
   --config /configs/tp4-hy41-flash.yaml
 ```

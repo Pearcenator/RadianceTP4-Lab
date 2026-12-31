@@ -1,8 +1,14 @@
 {
   "schema_version": 1,
-  "build_label": "Radiance v2.14.0 + TP4-Lab (ABI 54, ML5 c=8 & Issue #38 Fixes, PR #50 & #40)",
-  "updated_cst": "Dec 31, 2026 \u00b7 11:08 a.m. CST",
+  "build_label": "Radiance v2.14.0 + TP4-Lab (ABI 54, Lossless BF16 KV & Exact Indexer Config Audit)",
+  "updated_cst": "Dec 31, 2026 \u00b7 2:10 p.m. CST",
   "highlights": [
+    {
+      "date_cst": "Dec 31, 2026",
+      "category": "Config",
+      "title": "Lossless runtime audit: exact Hy4.1 indexer, drop HC_QUANT_E4M3, and BF16 KV across non-DS41 presets",
+      "summary": "Audited every active TP4/TP2 serving config for runtime approximations: removed RADIANCE_HY4_INDEXER=fp8 from Hy4.1 Flash presets and Docker launch docs (reverting to Radiance's default exact BF16 sparse indexer), stripped RADIANCE_HC_QUANT_E4M3=1 from Qwen 4 35B OpenCast, and switched Mistral 5 Nano (8 x 512K), Hemmingway 1.5 (4 x 256K), Mistral 5 Flash 3.60 bpw (4 x 256K, host-pool-mib 155648), Hy4.1 Flash (TP4 8 x 256K, TP2 4 x 256K), and Qwen 3.8 Flash Next (8 x 256K) to lossless bf16 KV. Kept DeepSeek V4.1 Flagship and Compact on kv-cache-dtype: fp8 + RADIANCE_DS41_PACK_KV=global because deepseek41.cpp keeps the sliding window in bf16 and natively roundtrips compressed latents and index keys to fp4_e2m1 even under bf16 KV."
+    },
     {
       "date_cst": "Dec 31, 2026",
       "category": "Models",

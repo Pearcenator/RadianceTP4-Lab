@@ -1,7 +1,7 @@
 # 4 x 32 GiB Radeon AI PRO R9700 (128 GiB VRAM, gfx1201, 210 W); 256 GiB host RAM.
-# Hy4.1 Flash (`hy41-flash-iqr-v4-4.66bpw.rad`, 154 GiB, 256K i8 KV, DFly2.1-5).
-# Launch with:
-#   RADIANCE_HY4_INDEXER=fp8
+# Hy4.1 Flash (`hy41-flash-iqr-v4-4.66bpw.rad`, 154 GiB, 256K bf16 KV, DFly2.1-5).
+# Indexer: uses Radiance's default `RADIANCE_HY4_INDEXER=exact` (BF16 HF parity; avoid `fp8`,
+# which shifts sparse top-k selection and regresses coding/eval accuracy).
 server:
   host: 0.0.0.0
   port: 11437
@@ -20,10 +20,10 @@ models:
     place-shadow-slots: 4
     vision-tower-placement: ram
     ngram-placement: ram
-    kv-cache-dtype: i8
+    kv-cache-dtype: bf16
     prefix-cache-mib: 65536
     max-model-len: 262144
-    max-num-seqs: 16
+    max-num-seqs: 8
     max-num-batched-tokens: 8192
     prefill-staging: "off"
     num-speculative-tokens: 5

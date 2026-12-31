@@ -13,10 +13,10 @@ models:
     model: /models/hemmingway-1.5-iq4r-s-tool-tail-mtp-gptq/hemmingway-1.5-iq4r-s-tool-tail-mtp-gptq.rad
     tp: 2
     tp-wire: exact
-    max-num-seqs: 8
+    max-num-seqs: 4
     max-model-len: 262144
     placement: all_vram
-    kv-cache-dtype: i8
+    kv-cache-dtype: bf16
     num-speculative-tokens: auto
     draft-window: adaptive
     draft-coupling: "on"

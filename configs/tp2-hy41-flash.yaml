@@ -1,12 +1,12 @@
 # 2 x 32 GiB Radeon AI PRO R9700 (64 GiB VRAM, gfx1201, 225 W); 125 GiB host RAM.
 # Hy4.1 Flash (`hy41-flash-iqr-4.66bpw-v1.rad`,
-# 164.8 GB, 256K i8 KV, DFly2.1-5).
-# Launch with:
-#   RADIANCE_HY4_INDEXER=fp8
+# 164.8 GB, 256K bf16 KV, DFly2.1-5).
+# Indexer: uses Radiance's default `RADIANCE_HY4_INDEXER=exact` (BF16 HF parity; avoid `fp8`,
+# which shifts sparse top-k selection and regresses coding/eval accuracy).
 #
-# Measured on 2 x R9700 (TP2, 225 W): decode c=1 ~120 tok/s (71 with spec off),
-# prefill 4K ~2.4-2.7k tok/s, aggregate c=2 171 / c=4 261 / c=8 ~350 tok/s (warm),
-# KV i8 4.3 GiB/card at 256K, 8 slots, ~50 GiB host RAM free.
+# Measured on 2 x R9700 (TP2, 225 W) with earlier i8 KV + fp8 indexer: decode c=1 ~120 tok/s
+# (71 with spec off), prefill 4K ~2.4-2.7k tok/s, aggregate c=2 171 / c=4 261 / c=8 ~350 tok/s.
+# With lossless bf16 KV + exact indexer, 4 slots x 256K keeps the same ~4.3 GiB/card KV budget.
 #
 # Notes:
 # - ngram-placement: disk. With `ram` the 60 GiB Engram table is pinned and only ~32K
@@ -38,9 +38,9 @@ models:
     place-shadow-slots: 4
     vision-tower-placement: ram
     ngram-placement: disk
-    kv-cache-dtype: i8
+    kv-cache-dtype: bf16
     max-model-len: 262144
-    max-num-seqs: 8
+    max-num-seqs: 4
     max-num-batched-tokens: 4096
     prefill-staging: "off"
     num-speculative-tokens: 5

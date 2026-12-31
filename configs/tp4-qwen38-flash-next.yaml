@@ -1,5 +1,5 @@
 # 4 x 32 GiB Radeon AI PRO R9700 (128 GiB VRAM, gfx1201, 210 W); 256 GiB host RAM.
-# Qwen 3.8 Flash Next (114 GiB IQR-V4 container, all_vram at TP4, 256K context, i8 KV).
+# Qwen 3.8 Flash Next (114 GiB IQR-V4 container, all_vram at TP4, 256K context, bf16 KV).
 # Edit `model:` path before starting.
 server:
   host: 127.0.0.1
@@ -14,11 +14,11 @@ models:
     preload: true
     model: /models/qwen3.8-next-flash-iqr-v4/qwen3.8-next-flash-iqr-v4.rad
     tp: 4
-    max-num-seqs: 16
+    max-num-seqs: 8
     max-model-len: 262144
     placement: all_vram
     embedding-placement: vram
-    kv-cache-dtype: i8
+    kv-cache-dtype: bf16
     prefix-cache-mib: 20480
     prefix-cache-ttl: 0
     max-num-batched-tokens: 4096

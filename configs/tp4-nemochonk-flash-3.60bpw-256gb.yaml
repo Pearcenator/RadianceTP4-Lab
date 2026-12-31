@@ -17,14 +17,14 @@ models:
     expert-fast-adapt: false
     copyless-residents: true
     weights-disk-tier: false
-    host-pool-mib: 147456
+    host-pool-mib: 155648
     place-shadow-slots: 4
     place-turnover-floor: 4
     embedding-placement: ram
     vision-tower-placement: ram
-    kv-cache-dtype: fp8
+    kv-cache-dtype: bf16
     max-model-len: 262144
-    max-num-seqs: 8
+    max-num-seqs: 4
     max-num-batched-tokens: 4096
     prefill-span: 4
     prefill-span-first: "on"
