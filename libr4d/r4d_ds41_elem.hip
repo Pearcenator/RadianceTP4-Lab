@@ -1988,10 +1988,60 @@ __device__ __forceinline__ void embed_planes_vec4_e4m3(DS_EMBED_PLANES_PARAMS) {
         *(uint64_t*)(x + m * xp + i) = packed;
     }
 }
+/* Vector-cache global loads with an opaque VGPR zero offset so LLVM emits global_load_*
+ * rather than a scalar load behind r4d_chain_wait_vec() (zero stale-K$ violations under
+ * tests/chain_scalar_audit.py). */
+__device__ __forceinline__ float ds_vload_f32(const float* p) {
+    uint32_t zv = 0u;
+#if defined(__HIP_DEVICE_COMPILE__)
+    asm("" : "+v"(zv));
+#endif
+    return *(const __attribute__((address_space(1))) float*)((const uint8_t*)p + zv);
+}
+__device__ __forceinline__ uint16_t ds_vload_u16(const uint16_t* p) {
+    uint32_t zv = 0u;
+#if defined(__HIP_DEVICE_COMPILE__)
+    asm("" : "+v"(zv));
+#endif
+    return *(const __attribute__((address_space(1))) uint16_t*)((const uint8_t*)p + zv);
+}
+/* Hot vec4 path: 4-bit unsigned LUT codes (NF4) with f16 scales and an f32 16-entry codebook,
+ * when every 4-column block lies inside one scale group (G >= 4 && G % 4 == 0, e.g. G = 32).
+ * Preloads the 16-entry table once into LDS via vector-cache loads (zero scalar loads behind
+ * r4d_chain_wait_vec(), zero dynamic VGPR array spill), loads one packed uint16 (4 nibbles)
+ * and one f16 scale per 4 columns, and preserves exact left-to-right (v * s) * mult rounding. */
+__device__ __forceinline__ void embed_planes_vec4_u4_f16_f32(DS_EMBED_PLANES_PARAMS) {
+    __shared__ float s_lut[16];
+    if (threadIdx.x < 16u) s_lut[threadIdx.x] = ds_vload_f32((const float*)table + threadIdx.x);
+    __syncthreads();
+    const int i = (blockIdx.x * 256 + threadIdx.x) * 4;
+    if (i >= E) return;
+    const long soff = (long)(i / G) * ss;
+    const uint16_t* sp_base = (const uint16_t*)scale;
+    for (long m = blockIdx.y; m < M; m += gridDim.y) {
+        const long id = (long)tok[m * ts] - voff;
+        uint64_t packed = 0;
+        if (id >= 0 && id < V) {
+            const uint16_t w = *(const uint16_t*)(codes + id * rb + (i >> 1));
+            const float sc = ds_f16(ds_vload_u16(sp_base + id * sp + soff));
+#pragma unroll
+            for (int e = 0; e < 4; ++e) {
+                const float v = s_lut[(w >> (4 * e)) & 15u];
+                packed |= (uint64_t)ds_bf16(v * sc * mult) << (16 * e);
+            }
+        }
+        *(uint64_t*)(x + m * xp + i) = packed;
+    }
+}
 __device__ __forceinline__ void embed_planes_vec4(DS_EMBED_PLANES_PARAMS) {
     if (!table && cdt == RAD_F8E4M3 && (sdt == RAD_E8M0 || sdt == RAD_F32 || sdt == RAD_BF16)) {
         embed_planes_vec4_e4m3(tok, ts, codes, rb, cdt, scale, sdt, sp, ss, table, tdt, x, xp, E, G,
             V, voff, mult, M, vec4);
+        return;
+    }
+    if (table && cdt == RAD_U4 && sdt == RAD_F16 && tdt == RAD_F32 && G >= 4 && (G % 4) == 0) {
+        embed_planes_vec4_u4_f16_f32(tok, ts, codes, rb, cdt, scale, sdt, sp, ss, table, tdt, x, xp,
+            E, G, V, voff, mult, M, vec4);
         return;
     }
     const int i = (blockIdx.x * 256 + threadIdx.x) * 4;

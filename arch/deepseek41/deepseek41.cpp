@@ -325,8 +325,11 @@ struct Layer {
     rad_weight e_kv_rows = 0;
     rad_op e_gemm1 = 0, e_gath = 0;
     /* This Engram layer's row ids [T, heads]: one buffer a layer, since step() writes every
-     * layer's ids before the first block runs (see there). */
+     * layer's ids before the first block runs (see there). `ids` lives in the host arena for
+     * host-domain gathers (`--ngram-placement disk`); `ids_dev` lives in device VRAM for
+     * device-direct gathers (`--ngram-placement ram` / `vram`, skipping host PCIe bounce). */
     rad_buf ids = 0;
+    rad_buf ids_dev = 0;
     /* The prompt after this chunk, hashed by the same ngram_ids (engram_ahead_on above). */
     rad_buf ids_ahead = 0;
     /* This layer's gathered rows when the gather runs on a thread (engram_async_on): both
@@ -620,6 +623,7 @@ struct Model {
     bool gather_ahead = false;
     bool bound_gather_ahead = false;
     bool engram_early_ids = true;
+    bool engram_dev_direct = true;
     bool split_index = true;
     bool prefill_pipe = false;
     /* RADIANCE_DS41_STEP_TRIM: a bit for each trim of the step's op program (kTrim*), none of
@@ -1739,7 +1743,11 @@ static int buffers(RadBuilder* b, Model& m) {
          * each row band once per column block. */
         m.emb = db(nm.f("engram_rows"), RAD_BF16, { T, c.ple_heads * c.ple_dim },
                    RAD_BUF_TRANSIENT, RAD_DOMAIN_HOST);
-        m.embd = bf("engram_rows_dev", { T, c.ple_heads * c.ple_dim });
+        /* Persistent in device VRAM so a device-domain Engram gather (ram/vram placement) can
+         * write straight into `m.embd` at L.e_emb and skip the host-bounce `L.e_copy` without
+         * declaring device buffers on `L.e_emb` (which would block `--ngram-placement disk`). */
+        m.embd = db(nm.f("engram_rows_dev"), RAD_BF16, { T, c.ple_heads * c.ple_dim },
+                    RAD_BUF_PERSIST, RAD_DOMAIN_DEVICE);
         /* Each column is the same dot product on the same kernel (the GGML forms sum a column over K
          * alone, whatever the row count), and the gather moves bytes, so every value is the
          * replicated projection's. The gather interleaves the same count of whole 16-byte words
@@ -2055,9 +2063,13 @@ static int layer(RadBuilder* b, Model& m, Layer& L, int l) {
         DS_TRY(rad_bind_layer_kv(b, l, m.tok));
         /* Host domain, like the rows (see m.emb), and persistent rather than liveness-shared:
          * liveness runs over the declared op order, and step() writes these ids before the first
-         * block, far ahead of this layer's gather. */
+         * block, far ahead of this layer's gather. A companion persistent device buffer (`ids_dev`,
+         * not listed on `L.e_emb` so `oi.device_bufs` stays false for `--ngram-placement disk`)
+         * lets `ram` / `vram` device-domain gathers keep ids and output rows entirely in VRAM. */
         L.ids = decl_b(b, nm.f("blk.%d.engram_ids", l), RAD_I32, { T, H }, RAD_BUF_PERSIST,
                        RAD_DOMAIN_HOST);
+        L.ids_dev = decl_b(b, nm.f("blk.%d.engram_ids_dev", l), RAD_I32, { T, H }, RAD_BUF_PERSIST,
+                           RAD_DOMAIN_DEVICE);
         /* One chunk's worth past this one, room for the two the core may name (kAheadChunks). Its
          * rows are the next chunk's gather, and the walker reads them, so it lives as long as the
          * ids do and on the host side of the arena. */
@@ -3726,6 +3738,9 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
         m.bound_gather_ahead = !std::strcmp(s, "1");
     if (const char* s = std::getenv("RADIANCE_DS41_ENGRAM_EARLY_IDS"))
         m.engram_early_ids = !*s || std::strcmp(s, "0") != 0;
+    if (const char* s = std::getenv("RADIANCE_DS41_ENGRAM_DEV_DIRECT"))
+        m.engram_dev_direct = !*s || std::strcmp(s, "0") != 0;
+    if (real) m.engram_dev_direct = real->engram_dev_direct;
     if (const char* s = std::getenv("RADIANCE_DS41_SPLIT_INDEX"))
         m.split_index = !*s || std::strcmp(s, "0") != 0;
     if (const char* s = std::getenv("RADIANCE_DS41_STEP_TRIM")) m.trim = std::atoi(s) & 7;
@@ -4752,7 +4767,15 @@ static void step(RadCtx* x, const RadBatch* batch) {
     /* The prompt past this prefill chunk, when the core has staged one (RadBatch::n_ahead, up to
      * kAheadChunks chunks): ngram_ids hashes it into the ahead buffer and the gather walks its
      * rows, so the next chunk finds them. Zero on a decode step and on the last chunk. */
-    const int64_t ahead_rows = engram_ahead_rows(m, *batch);
+    auto engram_dev_direct = [&](const Layer& L) -> bool {
+        return m.engram_dev_direct && L.ids_dev != 0 && L.e_emb != 0 && L.e_ids != 0 &&
+               rad_op_domain(x, L.e_emb) == RAD_DOMAIN_DEVICE &&
+               rad_op_domain(x, L.e_ids) == RAD_DOMAIN_DEVICE;
+    };
+    bool any_host_engram = false;
+    for (const auto& L : m.layers)
+        if (L.e_ids && !engram_dev_direct(L)) any_host_engram = true;
+    const int64_t ahead_rows = any_host_engram ? engram_ahead_rows(m, *batch) : 0;
     bool engram_ahead_written = false;
     /* The Engram's row ids are a function of the batch's tokens alone (token_map, each Engram
      * layer's token history), never of an activation, so every Engram layer's ngram_ids can be
@@ -4766,6 +4789,9 @@ static void step(RadCtx* x, const RadBatch* batch) {
                         brows(m.ctok, T + ahead_rows));
         for (auto& L : m.layers) {
             if (!L.e_ids) continue;
+            const bool dev_direct = engram_dev_direct(L);
+            const rad_buf id_buf = dev_direct ? L.ids_dev : L.ids;
+            const int64_t ah = dev_direct ? 0 : ahead_rows;
             const int l = L.l;
             const auto* tk = kv_batch(batch, m.tok);
             const int32_t* tk_idx = tk ? tk->state_index : nullptr;
@@ -4777,7 +4803,7 @@ static void step(RadCtx* x, const RadBatch* batch) {
                             praw(batch->cu_seqlens, RAD_I32, Dn + 1), RAD_W(L.e_mult),
                             RAD_W(L.e_vsz), RAD_W(L.e_off), praw(tk_idx, RAD_I32, Dn),
                             praw(batch->ctx_lens, RAD_I32, Dn),
-                            praw(batch->num_accepted, RAD_I32, Dn), brows(L.ids, DT), RAD_NONE);
+                            praw(batch->num_accepted, RAD_I32, Dn), brows(id_buf, DT), RAD_NONE);
             if (P > 0) {
                 /* A checkpoint inside the step (RadBatch::ckpt_cut): this token history is state
                  * the rows past the cut continue from, so it is written in two pieces with the
@@ -4793,21 +4819,21 @@ static void step(RadCtx* x, const RadBatch* batch) {
                                     praw(batch->ckpt_cu + p, RAD_I32, 2), RAD_W(L.e_mult),
                                     RAD_W(L.e_vsz), RAD_W(L.e_off), praw(tk_idx, RAD_I32, 1),
                                     praw(p == 0 ? batch->ctx_lens : batch->positions + r0, RAD_I32, 1),
-                                    RAD_NONE, brows(L.ids, T), RAD_NONE);
+                                    RAD_NONE, brows(id_buf, T), RAD_NONE);
                         if (p == 0) rad_ckpt_snap(x, m.tok, l);
                     }
                 } else {
                     /* The prompt past the chunk rides along when the core staged it (ahead_rows
-                     * above); a step cut by a checkpoint hashes none, since the hint is only worth
-                     * it on a plain chunk. */
-                    if (ahead_rows > 0 && L.ids_ahead) engram_ahead_written = true;
-                    RAD_ISSUE_N(x, L.e_ids, T + ahead_rows, brows(m.ctok, T + ahead_rows),
+                     * above); a step cut by a checkpoint or a device-direct gather hashes none,
+                     * since only host gathers read the ahead hint. */
+                    if (ah > 0 && L.ids_ahead) engram_ahead_written = true;
+                    RAD_ISSUE_N(x, L.e_ids, T + ah, brows(m.ctok, T + ah),
                                 kv_cache(m.tok, l),
                                 praw(batch->cu_seqlens + Dn, RAD_I32, P + 1), RAD_W(L.e_mult),
                                 RAD_W(L.e_vsz), RAD_W(L.e_off),
                                 praw(tk_idx ? tk_idx + Dn : nullptr, RAD_I32, P),
-                                praw(batch->ctx_lens + Dn, RAD_I32, P), RAD_NONE, brows(L.ids, T),
-                                ahead_rows > 0 ? brows(L.ids_ahead, ahead_rows) : RAD_NONE);
+                                praw(batch->ctx_lens + Dn, RAD_I32, P), RAD_NONE, brows(id_buf, T),
+                                ah > 0 ? brows(L.ids_ahead, ah) : RAD_NONE);
                 }
             }
         }
@@ -4899,19 +4925,24 @@ static void step(RadCtx* x, const RadBatch* batch) {
         }
         if (L.e_ids) {
             const int64_t H = c.ple_heads;
-            const rad_buf rows = L.emb ? L.emb : m.emb;   /* see Layer::emb */
+            const bool dev_direct = engram_dev_direct(L);
+            const rad_buf id_buf = dev_direct ? L.ids_dev : L.ids;
+            const rad_buf rows = dev_direct ? m.embd : (L.emb ? L.emb : m.emb);   /* see Layer::emb */
             /* T rows of operands; the gather's band is T * H, one table row per head per token,
-             * read through the ids and rows as flat (rad_block_ple.h does the same). */
+             * read through the ids and rows as flat (rad_block_ple.h does the same). When the
+             * gather runs on the device (`ram`/`vram` placement), write directly into device-domain
+             * `m.embd` from `L.ids_dev` and skip the GPU->host->GPU `L.e_copy` round trip. */
             if (m.ple_eblock)
-                RAD_ISSUE_N(x, L.e_emb, T * H, brows(L.ids, T), RAD_W(m.ple_codes),
+                RAD_ISSUE_N(x, L.e_emb, T * H, brows(id_buf, T), RAD_W(m.ple_codes),
                             RAD_W(m.ple_header), RAD_W(m.ple_exc), brows(rows, T),
-                            engram_ahead_written ? brows(L.ids_ahead, ahead_rows) : RAD_NONE);
+                            (!dev_direct && engram_ahead_written) ? brows(L.ids_ahead, ahead_rows) : RAD_NONE);
             else if (m.ple_group > 0)
-                RAD_ISSUE_N(x, L.e_emb, T * H, brows(L.ids, T), RAD_W(m.ple_codes), RAD_W(m.ple_scale),
+                RAD_ISSUE_N(x, L.e_emb, T * H, brows(id_buf, T), RAD_W(m.ple_codes), RAD_W(m.ple_scale),
                             m.ple_tab ? RAD_W(m.ple_tab) : RAD_NONE, brows(rows, T));
             else
-                RAD_ISSUE_N(x, L.e_emb, T * H, brows(L.ids, T), RAD_W(m.ple_table), brows(rows, T));
-            RAD_ISSUE_N(x, L.e_copy, T, brows(rows, T), brows(m.embd, T));
+                RAD_ISSUE_N(x, L.e_emb, T * H, brows(id_buf, T), RAD_W(m.ple_table), brows(rows, T));
+            if (!dev_direct)
+                RAD_ISSUE_N(x, L.e_copy, T, brows(rows, T), brows(m.embd, T));
             const bool use_e_gath = L.e_gath && T <= 16 && (!m.ekv_full || T == 1);
             const rad_buf ekv_in = (!use_e_gath && m.ekv_full) ? m.ekv_full : m.ekv;
             const rad_op gate_op = (!use_e_gath && L.e_gate_op_full) ? L.e_gate_op_full : L.e_gate_op;
@@ -5486,9 +5517,11 @@ static void step(RadCtx* x, const RadBatch* batch) {
             bs.arg = &mb;
             const int64_t ck = batch->ckpt_cut;
             const bool cut = ck > 0 && ck < T && batch->ckpt_cu;
+            const bool split_moe_ar = L.moe.issues_ar(T, T) && !L.moe.op_moe_ar &&
+                                      !L.moe.op_shared_ar && !L.moe.op_add;
             L.moe.vl_mask_ = batch->vl_mask;
             L.moe.split_tok = cut ? batch->ckpt_cu + 1 : nullptr;
-            L.moe.pass(x, T, 0, T, /*own_ar=*/true, &bs, false);
+            L.moe.pass(x, T, 0, T, /*own_ar=*/!split_moe_ar, &bs, false);
             L.moe.split_tok = nullptr;
             L.moe.route_report(x);
 
@@ -5509,7 +5542,16 @@ static void step(RadCtx* x, const RadBatch* batch) {
                                 sl(m.post, r0_, rn_), sl(m.comb, r0_, rn_), sl(m.h0, r0_, rn_));
                 }
             };
-            run_post_f(0, T);
+            if (split_moe_ar) {
+                on1([&] { RAD_ISSUE_N(x, L.ar_moe_ov, R0 * D, sl(m.act.x, 0, R0), RAD_NONE); });
+                wait1();
+                on1([&] { RAD_ISSUE_N(x, L.ar_moe_ov, R1 * D, sl(m.act.x, R0, R1), RAD_NONE); });
+                run_post_f(0, R0);
+                wait1();
+                run_post_f(R0, R1);
+            } else {
+                run_post_f(0, T);
+            }
             continue;
         }
         /* A wider step keeps the separate all-reduce, on every rank alike (ar_pcn_max_rows), and

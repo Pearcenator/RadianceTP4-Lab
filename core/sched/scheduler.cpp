@@ -1092,7 +1092,8 @@ void Scheduler::conf_choose(const ConfRow* rows, int n, int* k_out) {
         conf_row_[(size_t)i].n = rows[i].n;
         conf_row_[(size_t)i].cap = rows[i].cap;
     }
-    conf_.choose_all(conf_row_.data(), n, fixed, (double)fixed, k_out);
+    const int n_seqs = (int)std::max<int64_t>(decode_rows, (int64_t)n);
+    conf_.choose_all(conf_row_.data(), n, fixed, (double)fixed, k_out, n_seqs);
 }
 
 int Scheduler::set_draft(uint64_t id, const int32_t* tokens, int n, const int32_t* parents) {
@@ -5658,10 +5659,14 @@ void Scheduler::step_finished(RadEvent done_ev, bool synced, uint64_t mover_prom
     if (plan_.phase != RAD_PHASE_DECODE) conf_since_prefill_ = 0;
     if (conf_on_ && plan_.phase == RAD_PHASE_DECODE && wall > 0) {
         int64_t rows = 0;
+        int n_seqs = 0;
         bool mixed = false;
         bool has_suffix = false;
         for (const StepEntry& e : plan_.e) {
-            rows += e.is_prefill ? 0 : e.n_tokens;
+            if (!e.is_prefill) {
+                rows += e.n_tokens;
+                ++n_seqs;
+            }
             mixed = mixed || e.is_prefill;
             has_suffix = has_suffix || e.suffix;
         }
@@ -5673,7 +5678,7 @@ void Scheduler::step_finished(RadEvent done_ev, bool synced, uint64_t mover_prom
         if (!has_suffix) {
             if (rows > 0 && conf_head_now_ && warm && !mixed) {
                 if (refill_spike) conf_.note_refill_skipped();
-                else              conf_.step_time((int)rows, wall * 1e3);
+                else              conf_.step_time(n_seqs, (int)rows, wall * 1e3);
             }
             conf_.observe_step(conf_head_now_, conf_head_prev_, (double)step_decode_tok_, wall * 1e3);
             conf_head_prev_ = conf_head_now_;

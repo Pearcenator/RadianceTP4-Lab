@@ -24,6 +24,9 @@ static int rad_memcpy_async(void* dst, const void* src, int64_t bytes, RadStream
 }
 }
 
+static int g_fake_op_domain = RAD_DOMAIN_HOST;
+extern "C" int rad_op_domain(RadCtx*, rad_op) { return g_fake_op_domain; }
+
 #pragma GCC diagnostic push
 #pragma GCC diagnostic ignored "-Wunused-function"
 #include "../arch/deepseek41/deepseek41.cpp"
@@ -4039,4 +4042,100 @@ TEST(ds41_engram_early_ids_hoists_ngram_ids_before_embed) {
     };
     check_order(nullptr, true);
     check_order("0", false);
+}
+
+TEST(ds41_engram_device_direct_skips_host_bounce_and_keeps_disk_host_path) {
+    struct DomainGuard {
+        int prev;
+        explicit DomainGuard(int next) : prev(g_fake_op_domain) { g_fake_op_domain = next; }
+        ~DomainGuard() { g_fake_op_domain = prev; }
+    };
+    SpeedEnv env;
+    env.set("RADIANCE_DS41_ENGRAM_GATHER_AHEAD", "1");
+
+    auto inspect = [&](int dom, const char* dev_direct_env, bool expect_direct) {
+        if (dev_direct_env) env.set("RADIANCE_DS41_ENGRAM_DEV_DIRECT", dev_direct_env);
+        else unsetenv("RADIANCE_DS41_ENGRAM_DEV_DIRECT");
+        DomainGuard dg(dom);
+        StepRun run(0, 4, 256, false, true);
+        REQUIRE_EQ(run.rc, RAD_OK);
+        const auto& m = *deepseek41::models[0];
+        const auto& L = m.layers[1];
+        REQUIRE(L.e_ids != 0 && L.e_emb != 0 && L.e_copy != 0 && L.ids != 0 && L.ids_dev != 0);
+
+        auto k = kit(run.b, {}, { 8 }, 0);
+        k->tok.resize(8 + 6, 9);
+        k->b.token_ids = k->tok.data();
+        k->b.n_ahead = 6;
+        const auto passes = run_passes(run.b, deepseek41::step, { k.get() }, 0, 4);
+        REQUIRE(steps_ok(passes));
+
+        int n_ids = 0, n_emb = 0, n_copy = 0;
+        for (const auto& is : passes[0]->issues) {
+            if (is.op == L.e_ids) {
+                ++n_ids;
+                CHECK_EQ(is.n, expect_direct ? (int64_t)8 : (int64_t)14);
+                REQUIRE(is.opd.size() >= 10);
+                CHECK_EQ(is.opd[9].kind, RAD_OPK_BUF);
+                CHECK_EQ(is.opd[9].handle, expect_direct ? L.ids_dev : L.ids);
+            } else if (is.op == L.e_emb) {
+                ++n_emb;
+                REQUIRE(is.opd.size() >= 3);
+                CHECK_EQ(is.opd[0].kind, RAD_OPK_BUF);
+                CHECK_EQ(is.opd[0].handle, expect_direct ? L.ids_dev : L.ids);
+                const auto& out = is.opd.back();
+                CHECK_EQ(out.kind, RAD_OPK_BUF);
+                CHECK_EQ(out.handle, expect_direct ? m.embd : (L.emb ? L.emb : m.emb));
+            } else if (is.op == L.e_copy) {
+                ++n_copy;
+            }
+        }
+        CHECK_EQ(n_ids, 1);
+        CHECK_EQ(n_emb, 1);
+        CHECK_EQ(n_copy, expect_direct ? 0 : 1);
+    };
+
+    /* ram / vram (RAD_DOMAIN_DEVICE): device-direct skips host bounce & L.e_copy. */
+    inspect(RAD_DOMAIN_DEVICE, nullptr, true);
+    /* Kill-switch restores host bounce even on device domain for A/B testing. */
+    inspect(RAD_DOMAIN_DEVICE, "0", false);
+    /* disk (RAD_DOMAIN_HOST): always uses host arena + ahead_rows + L.e_copy. */
+    inspect(RAD_DOMAIN_HOST, nullptr, false);
+}
+
+TEST(ds41_prefill_pipe_wires_ar_moe_ov_halves) {
+    SpeedEnv env;
+    env.set("RADIANCE_DS41_PREFILL_PIPE", "1");
+    Ds41Meta dm(2, false, false, 3, /*engram=*/false);
+    /* Give 4 output groups and 16 experts (4 per rank, even) so TP=4 has m.aw == 4. */
+    MetaKV mk(dm.meta);
+    mk.set("deepseek41.attention.output_group_count", "4");
+    mk.set("deepseek41.attention.head_count", "8");
+    mk.set("deepseek41.expert_count", "16");
+    mk.m.n_head = 8;
+    mk.m.n_expert = 16;
+    RadBuilder b;
+    b.kv_block = 2;
+    ds41_encs(b);
+    RadBuildCtx build = ds41_ctx(RAD_BF16, 0, 4);
+    build.max_tok = 2048;
+    build.tp_wire_lossy = 0;
+    REQUIRE_EQ(deepseek41::declare(&b, mk.meta(), &build), RAD_OK);
+    const auto& m = *deepseek41::models[0];
+    REQUIRE(m.prefill_pipe);
+    REQUIRE(m.layers[0].ar_attn_ov != 0 && m.layers[0].ar_moe_ov != 0);
+
+    auto k = kit(b, {}, { 2048 }, 0);
+    const auto passes = run_passes(b, deepseek41::step, { k.get() }, 0, 4);
+    REQUIRE(steps_ok(passes));
+
+    int attn_ov = 0, moe_ov = 0, moe_plain_ar = 0;
+    for (const auto& is : passes[0]->issues) {
+        if (is.op == m.layers[0].ar_attn_ov) ++attn_ov;
+        if (is.op == m.layers[0].ar_moe_ov) ++moe_ov;
+        if (m.layers[0].moe.op_ar && is.op == m.layers[0].moe.op_ar) ++moe_plain_ar;
+    }
+    CHECK_EQ(attn_ov, 2);
+    CHECK_EQ(moe_ov, 2);
+    CHECK_EQ(moe_plain_ar, 0);
 }

@@ -96,7 +96,10 @@ struct DraftConfSeq {
 
 class DraftConf {
 public:
-    enum { kPos = DraftConfSeq::kPos, kBins = 24 };
+    enum { kPos = DraftConfSeq::kPos, kBins = 24, kSeqBuckets = 4 };
+    static int seq_bucket(int n_seqs) {
+        return std::clamp(n_seqs, 1, (int)kSeqBuckets) - 1;
+    }
     /* Logit bins: [kZlo, kZhi) in kBins equal steps, the ends open. */
     static constexpr double kZlo = -6.0, kZhi = 6.0;
     /* The prior weighs as much as 4 outcomes; each bin's counts decay with a half-life of 2048
@@ -182,11 +185,7 @@ public:
         drafting_ = plain_ = probe_d_ = probe_p_ = Rate{};
         for (int j = 0; j < kPos; ++j)
             for (int b = 0; b < kBins; ++b) { hit_[j][b] = 0.0; n_[j][b] = 0.0; }
-        cost_.reset(kRowCost);
-        for (int k = 0; k <= kMaxRows; ++k) { warm_[k] = 0; seen_at_[k] = -(int64_t)1 << 40; }
-        sw_ = sx_ = sy_ = sxx_ = sxy_ = 0.0;
-        fit_n_ = 0;
-        steps_ = 0;
+        for (int s = 0; s < kSeqBuckets; ++s) cost_[s].reset(kRowCost);
         for (int k = 0; k <= kPos; ++k) chose_[k] = 0;
         for (int j = 0; j < kPos; ++j) {
             pos_hit_[j] = pos_n_[j] = 0;
@@ -229,45 +228,54 @@ public:
         if (hit) ++raw_hit_[j][b];
     }
 
-    /* A drafting decode step of `rows` query rows (the drafter's pass included) took `ms`. */
-    void step_time(int rows, double ms) {
+    /* A drafting decode step of `rows` query rows across `n_seqs` decode sequences (the drafter's
+     * pass included) took `ms`. Step-cost tables, warmup counts, linear fits, and staleness clocks
+     * are isolated per sequence-count bucket (c=1, c=2, c=3, c>=4) so multi-sequence steps never
+     * poison single-sequence verify prices or age out single-sequence samples. */
+    void step_time(int n_seqs, int rows, double ms) {
         if (rows < 1 || !(ms > 0.0) || !std::isfinite(ms)) return;
         const int k = rows > kMaxRows ? kMaxRows : rows;
-        ++steps_;
-        if (warm_[k] < kWarm) { ++warm_[k]; return; }
+        CostBucket& cb = cost_[seq_bucket(n_seqs)];
+        ++cb.steps;
+        if (cb.warm[k] < kWarm) { ++cb.warm[k]; return; }
         /* A sample far above the width's own trusted mean (a pass recording, a loan refill burst
          * behind a prefill) is clipped to kFitClip times it, so one bad step cannot price a width out
          * for good. Never against the line over all widths: at a deep context the wide verifies cost
          * far more a row (2:51 3:82 5:207 ms at 32K), the line's intercept fell near zero, and
          * every 1-row sample was clipped to ~0.2 ms -- K = 0 then looked free, the window chose it
          * and drafting measured slower than plain. */
-        if (cost_.samples(rows) >= kOwnTrust) {
-            const double c = cost_.cost(rows);
+        if (cb.cost.samples(rows) >= kOwnTrust) {
+            const double c = cb.cost.cost(rows);
             if (c > 0.0 && ms > kFitClip * c) ms = kFitClip * c;
         }
-        cost_.sample(rows, ms);
-        fit_add((double)rows, ms);
-        seen_at_[k] = steps_;
+        cb.cost.sample(rows, ms);
+        cb.fit_add((double)rows, ms);
+        cb.seen_at[k] = cb.steps;
     }
-    /* A width's price: its own mean while it is sampled recently and often enough, else the line
-     * fitted over every width (T = a + b R, decaying least squares). The policy only samples the
-     * widths it chooses, so without the line a width whose first samples were unlucky would keep
-     * their price forever (the arena loan's refill bursts after each prompt priced 3-6 rows out
-     * and the K = 5 runs vanished, 39.9 vs 41.4 tok/s). */
-    double cost(int rows) const {
+    void step_time(int rows, double ms) { step_time(1, rows, ms); }
+    /* A width's price within its sequence-count bucket: its own mean while it is sampled recently
+     * and often enough, else the line fitted over every width in the same bucket (T = a + b R,
+     * decaying least squares). The policy only samples the widths it chooses, so without the line
+     * a width whose first samples were unlucky would keep their price forever (the arena loan's
+     * refill bursts after each prompt priced 3-6 rows out and the K = 5 runs vanished, 39.9 vs
+     * 41.4 tok/s). */
+    double cost(int rows, int n_seqs = 1) const {
         const int k = rows < 1 ? 1 : rows > kMaxRows ? kMaxRows : rows;
         if (static_policy) return 1.0 + std::max(0.0, static_row_cost) * double(k - 1);
-        const bool own = cost_.samples(rows) >= kOwnTrust && steps_ - seen_at_[k] <= kOwnStale;
+        const CostBucket& cb = cost_[seq_bucket(n_seqs)];
+        const bool own = cb.cost.samples(rows) >= kOwnTrust && cb.steps - cb.seen_at[k] <= kOwnStale;
         /* One row (the plain verify, K = 0) is priced from its own samples or StepCost's prior
          * shape, never from the line (whose intercept a deep context can drag to ~0). */
-        if (own || fit_n_ < kFitTrust || k == 1) return cost_.cost(rows);
-        double f = fit(rows);
+        if (own || cb.fit_n < kFitTrust || k == 1) return cb.cost.cost(rows);
+        double f = cb.fit(rows);
         /* A wider verify never costs less than a narrower width's own trusted price. */
         for (int r = 1; r < k; ++r)
-            if (cost_.samples(r) >= kOwnTrust) f = std::max(f, cost_.cost(r));
-        return f > 0.0 ? f : cost_.cost(rows);
+            if (cb.cost.samples(r) >= kOwnTrust) f = std::max(f, cb.cost.cost(r));
+        return f > 0.0 ? f : cb.cost.cost(rows);
     }
-    int64_t cost_samples(int rows) const { return cost_.samples(rows); }
+    int64_t cost_samples(int rows, int n_seqs = 1) const {
+        return cost_[seq_bucket(n_seqs)].cost.samples(rows);
+    }
 
     /* RADIANCE_DRAFT_FORCE_K (measurement): k >= 0 verifies min(k, cap) every step; -2 (`cycle`)
      * cycles 0, 1, .., cap step by step, so one run times every window on the same text; -3
@@ -287,8 +295,10 @@ public:
      * made for). Fills k_out[0, nr). Each sequence's K is the one with the most expected tokens a
      * millisecond given the others', a larger K winning only by more than kTie; the sweep over the
      * sequences repeats until nothing moves (at most kSweeps). */
-    void choose_all(const Row* rows, int nr, int64_t rows_fixed, double tok_fixed, int* k_out) {
+    void choose_all(const Row* rows, int nr, int64_t rows_fixed, double tok_fixed, int* k_out,
+                    int n_seqs = 0) {
         if (nr <= 0) return;
+        const int ns = n_seqs > 0 ? n_seqs : nr + (int)std::max<int64_t>(0, rows_fixed);
         e_tab_.assign((size_t)nr * (kPos + 1), 1.0);
         cap_.assign((size_t)nr, 0);
         int cap_max = 0;
@@ -322,7 +332,7 @@ public:
                     double best = -1.0;
                     int kb = 0;
                     for (int k = 0; k <= cap_[(size_t)i]; ++k) {
-                        const double t = cost((int)(rows_o + 1 + k));
+                        const double t = cost((int)(rows_o + 1 + k), ns);
                         if (!(t > 0.0)) continue;
                         const double y = (tok_o + e[k]) / t;
                         if (y > best * (1.0 + kTie)) { best = y; kb = k; }
@@ -352,10 +362,11 @@ public:
     /* One sequence alone (the fork's rule): the window for a proposal carrying `n` logits, capped
      * at `cap`, in a step whose other decode rows are `rows_other` emitting about `tok_other`
      * tokens. */
-    int choose(const float* z, int n, int cap, int64_t rows_other, double tok_other) {
+    int choose(const float* z, int n, int cap, int64_t rows_other, double tok_other,
+               int n_seqs = 0) {
         const Row r{z, n, cap};
         int k = 0;
-        choose_all(&r, 1, rows_other, tok_other, &k);
+        choose_all(&r, 1, rows_other, tok_other, &k, n_seqs);
         return k;
     }
 
@@ -390,12 +401,24 @@ public:
                           head_on() ? "on" : "off", drafting_.rate(), (long long)drafting_.n, plain_.rate(),
                           (long long)plain_.n, (long long)switches_, gap_);
         s += buf;
-        s += "\n  step ms by rows:";
-        for (int r = 1; r <= kMaxRows; ++r)
-            if (cost_.samples(r) > 0) {
-                std::snprintf(buf, sizeof buf, " %d:%.1f(%lld)", r, cost_.cost(r), (long long)cost_.samples(r));
-                s += buf;
-            }
+        bool any_bucket = false;
+        for (int sb = 0; sb < kSeqBuckets; ++sb) {
+            bool has_sb = false;
+            for (int r = 1; r <= kMaxRows && !has_sb; ++r)
+                has_sb = cost_[sb].cost.samples(r) > 0;
+            if (!has_sb) continue;
+            any_bucket = true;
+            std::snprintf(buf, sizeof buf, "\n  step ms by rows [c=%d%s]:", sb + 1,
+                          sb + 1 == kSeqBuckets ? "+" : "");
+            s += buf;
+            for (int r = 1; r <= kMaxRows; ++r)
+                if (cost_[sb].cost.samples(r) > 0) {
+                    std::snprintf(buf, sizeof buf, " %d:%.1f(%lld)", r, cost_[sb].cost.cost(r),
+                                  (long long)cost_[sb].cost.samples(r));
+                    s += buf;
+                }
+        }
+        if (!any_bucket) s += "\n  step ms by rows:";
         if (refill_skipped_ > 0) {
             std::snprintf(buf, sizeof buf, " [refill-skipped=%lld]", (long long)refill_skipped_);
             s += buf;
@@ -438,29 +461,40 @@ private:
     double  hit_[kPos][kBins], n_[kPos][kBins];
     int64_t raw_hit_[kPos][kBins] = {}, raw_n_[kPos][kBins] = {};
     int64_t pos_hit_[kPos] = {}, pos_n_[kPos] = {};
-    StepCost cost_{kRowCost};
-    int32_t warm_[kMaxRows + 1];
-    /* The line over all widths: decaying sums (half-life kFitHalfLife samples). */
+    /* The line over all widths: decaying sums (half-life kFitHalfLife samples), isolated per
+     * sequence-count bucket alongside StepCost, warmup, and staleness clocks. */
     static constexpr double kFitHalfLife = 256.0, kFitClip = 2.0;
     static constexpr int64_t kFitTrust = 16, kOwnTrust = 8, kOwnStale = 256;
-    double  sw_ = 0, sx_ = 0, sy_ = 0, sxx_ = 0, sxy_ = 0;
-    int64_t fit_n_ = 0, steps_ = 0;
-    int64_t seen_at_[kMaxRows + 1];
-    void fit_add(double x, double y) {
-        const double d = std::exp2(-1.0 / kFitHalfLife);
-        sw_ = sw_ * d + 1.0; sx_ = sx_ * d + x; sy_ = sy_ * d + y;
-        sxx_ = sxx_ * d + x * x; sxy_ = sxy_ * d + x * y;
-        ++fit_n_;
-    }
-    double fit(double x) const {
-        if (sw_ <= 0.0) return -1.0;
-        const double mx = sx_ / sw_, my = sy_ / sw_;
-        const double vx = sxx_ / sw_ - mx * mx;
-        if (vx < 0.25) return -1.0;               /* one width only: no slope */
-        double b = (sxy_ / sw_ - mx * my) / vx;
-        if (b < 0.0) b = 0.0;                     /* a wider window never costs less */
-        return my + b * (x - mx);
-    }
+    struct CostBucket {
+        StepCost cost{kRowCost};
+        int32_t  warm[kMaxRows + 1] = {};
+        double   sw = 0, sx = 0, sy = 0, sxx = 0, sxy = 0;
+        int64_t  fit_n = 0, steps = 0;
+        int64_t  seen_at[kMaxRows + 1] = {};
+        void reset(double row_cost) {
+            cost.reset(row_cost);
+            for (int k = 0; k <= kMaxRows; ++k) { warm[k] = 0; seen_at[k] = -(int64_t)1 << 40; }
+            sw = sx = sy = sxx = sxy = 0.0;
+            fit_n = 0;
+            steps = 0;
+        }
+        void fit_add(double x, double y) {
+            const double d = std::exp2(-1.0 / kFitHalfLife);
+            sw = sw * d + 1.0; sx = sx * d + x; sy = sy * d + y;
+            sxx = sxx * d + x * x; sxy = sxy * d + x * y;
+            ++fit_n;
+        }
+        double fit(double x) const {
+            if (sw <= 0.0) return -1.0;
+            const double mx = sx / sw, my = sy / sw;
+            const double vx = sxx / sw - mx * mx;
+            if (vx < 0.25) return -1.0;               /* one width only: no slope */
+            double b = (sxy / sw - mx * my) / vx;
+            if (b < 0.0) b = 0.0;                     /* a wider window never costs less */
+            return my + b * (x - mx);
+        }
+    };
+    CostBucket cost_[kSeqBuckets];
     static constexpr int kSweeps = 3;
     std::vector<double> e_tab_;
     std::vector<int> cap_;
