@@ -10686,9 +10686,10 @@ static void moe_iqr_multiwidth_case(const Plugin& pl) {
                 for (int c = 0; c < 4; ++c) {
                     const int64_t r0 = off[(size_t)(c * E_per)];
                     const int64_t r1 = off[(size_t)((c + 1) * E_per)];
-                    /* At Mtok==4 (T=40), cohorts 0..1 (N=512,1024) run KW=4 in yref vs KW=2 in
-                     * fused N=1792 ymw; cohorts 2..3 (N=1536,1792) and all other Mtok share KW. */
-                    const bool cross_kw = (Mtok == 4 && c < 2);
+                    /* At Mtok==4 (T=40), cohorts 0..1 (N=512,1024) run KW=4 in yref and cohorts
+                     * 2..3 (N=1536,1792) run KW=2 in yref vs KW=1 in fused multi-width N=1792 ymw
+                     * (which gates KW=2 on uniform or N>=2048); all other Mtok share KW. */
+                    const bool cross_kw = (Mtok == 4);
                     for (int64_t rr = r0; rr < r1; ++rr) {
                         for (int64_t cc = 0; cc < dims[c]; ++cc) {
                             const uint16_t a = ymw[(size_t)(rr * max_dim + cc)];
