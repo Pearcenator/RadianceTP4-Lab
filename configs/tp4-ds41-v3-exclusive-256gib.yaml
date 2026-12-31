@@ -30,7 +30,7 @@ server:
   port: 11437
   kernels: libr4d,spechub,libavx,libgeneric,libref
 memory:
-  gpu-memory-mib: 32256
+  gpu-headroom-mib: 96
   host-mib: 225280          # shared pin budget cap across the fleet
 scheduler:
   load-timeout: 300s
