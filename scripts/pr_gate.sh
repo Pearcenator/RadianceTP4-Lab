@@ -519,10 +519,26 @@ for m in re.finditer(r'(?:ROW_[A-Z0-9_]*\s*\(\s*|\{\s*)"([a-zA-Z0-9_]+)"\s*,\s*"
 hip_sources = {p: p.read_text(errors="replace") for p in Path("libr4d").glob("*.hip")}
 
 missing = []
+upstream_base = None
+carried_p = Path("docs/carried_prs.json")
+if carried_p.exists():
+    try:
+        upstream_base = json.loads(carried_p.read_text(encoding="utf-8")).get("base_commit")
+    except Exception:
+        upstream_base = None
+
 for hip_path in sorted(changed):
     p = Path(hip_path)
     if not p.exists():
         continue
+    if upstream_base:
+        try:
+            r_up = subprocess.run(["git", "diff", "--quiet", upstream_base, "HEAD", "--", hip_path])
+            if r_up.returncode == 0:
+                print(f"  SKIP {hip_path} -> verbatim upstream ({upstream_base[:8]})")
+                continue
+        except Exception:
+            pass
     src = hip_sources.get(p) or p.read_text(errors="replace")
     syms = set(re.findall(r'\b(r4d_rad_[a-zA-Z0-9_]+)\b', src))
     row_names = set()
