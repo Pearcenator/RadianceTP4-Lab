@@ -7575,7 +7575,6 @@ extern "C" int rad_kernel_chain(int i) {
         /* the routed GEMM's other formats at decode heights (r4d_moe.hip's decode band, the
          * sorted operand's down kernel among them) */
         "moe_gemm_w4a8", "moe_gemm_w4a8_mod4", "moe_gemm_mxfp4a8", "moe_mxfp4_relu2_fp8",
-        "moe_mxfp4_swiglu_fp8",
         "moe_gemm_i8a8", "moe_gemm_i8a8_gated", "moe_gemm_i8a8_mod4", "moe_gemm_w4a8i8", "moe_gemm_w4a8i8_mod4",
         /* the sparse-attention layers' selection: the pages' work list and tail store, the block
          * keys, the WMMA score, the per-query select (its split forms stay plain), and the
@@ -7684,6 +7683,16 @@ extern "C" int rad_kernel_chain(int i) {
         "idx_score_bf16", "dfly_sel_i32", "q_split_rope_bf16", "gate_mul_bf16", "had_quant_act_i8g",
         "dspark_walk_step_f32",
 };
+    /* DSpark MXFP4 gate_up+SwiGLU+FP8 (row name "moe_mxfp4_swiglu_fp8", op
+     * "moe_gemm_q_swiglu_fp8"): in kChained[] below; RADIANCE_MXFP4_SWIGLU_CHAIN
+     * opts out ("0"/"false"/"off"/"no"), default on. Checked first so the
+     * opt-out wins over the kChained[] hit. */
+    if (std::strcmp(k->name, "moe_mxfp4_swiglu_fp8") == 0) {
+        const char* ce = std::getenv("RADIANCE_MXFP4_SWIGLU_CHAIN");
+        if (ce && (!std::strcmp(ce, "0") || !std::strcmp(ce, "false") ||
+                   !std::strcmp(ce, "off") || !std::strcmp(ce, "no")))
+            return 0;
+    }
     for (const char* p : kChained)
         if (std::strcmp(k->name, p) == 0) return 2;
     /* The decode attention with the output gate and its quantiser in the merge, at Flash-Next's

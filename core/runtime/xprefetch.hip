@@ -16,66 +16,65 @@ __device__ __forceinline__ float xp_bf(uint32_t x) { return __uint_as_float(x <<
  * widths above 4096 (5632, 6656, 8192) are not truncated to the first kLgJ slices. The grid is
  * wide on purpose: the router input is read in place and overwritten once the block's GEMMs
  * finish, so a narrower grid waiting for CUs reads it too late. */
-constexpr uint32_t kLgE = 16, kLgJ = 16, kLgLds = 40u << 10;
+constexpr uint32_t kLgE = 16, kLgRowTile = 16, kLgLds = 16u << 10;
 /* On gfx9-4-generic LLVM does not unroll the row loop inside the unrolled K loop and warns per
  * copy; other targets unroll it. Silenced for this kernel only. */
 #pragma clang diagnostic push
 #pragma clang diagnostic ignored "-Wpass-failed"
-__global__ __launch_bounds__(256) void xp_logits(const uint16_t* __restrict__ h,
+__global__ __launch_bounds__(256, 2) void xp_logits(const uint16_t* __restrict__ h,
                                                  const uint16_t* __restrict__ w, float* __restrict__ lg,
                                                  uint32_t rows, uint32_t n_embd, uint32_t ne) {
     __shared__ uint4 s_h[kLgLds / 16];
     const uint32_t lane = threadIdx.x % 32u, grp = threadIdx.x / 32u;
-    const uint32_t e0 = blockIdx.x * kLgE + grp * 2u;
+    const uint32_t n_rt = (rows + kLgRowTile - 1u) / kLgRowTile;
+    const uint32_t rt = blockIdx.x % n_rt, e_blk = blockIdx.x / n_rt;
+    const uint32_t r0 = rt * kLgRowTile;
+    const uint32_t tile_rows = min(kLgRowTile, rows - r0);
+    if (tile_rows == 0) return;
+    const uint32_t e0 = e_blk * kLgE + grp * 2u;
     const uint32_t J = n_embd / 256u;
-    uint4 wv[2][kLgJ];
-    float acc[2][rad::kXpMaxRows];
+    float acc[2][kLgRowTile];
 #pragma unroll
     for (int a = 0; a < 2; ++a)
 #pragma unroll
-        for (int r = 0; r < rad::kXpMaxRows; ++r) acc[a][r] = 0.f;
-    /* A chunk is a whole number of 32-unit columns (one j) for every row, and at most kLgJ
-     * slices so the register tile stays bounded for any J up to kXpMaxEmbd / 256. */
-    const uint32_t jc = max(1u, min(kLgJ, min(J, (kLgLds / 16u) / (rows * 32u))));
+        for (uint32_t r = 0; r < kLgRowTile; ++r) acc[a][r] = 0.f;
+    /* A chunk is a whole number of 32-unit columns (one j) for every row of the tile. */
+    const uint32_t jc = max(1u, min(J, (kLgLds / 16u) / (tile_rows * 32u)));
     for (uint32_t j0 = 0; j0 < J; j0 += jc) {
         const uint32_t j1 = min(J, j0 + jc), w32 = (j1 - j0) * 32u;
-        /* Load this chunk's weights before staging h, so each chunk waits on memory once. */
-#pragma unroll
-        for (int a = 0; a < 2; ++a)
-#pragma unroll
-            for (uint32_t jj = 0; jj < kLgJ; ++jj)
-                if (jj < j1 - j0 && e0 + a < ne)
-                    wv[a][jj] = ((const uint4*)(w + (size_t)(e0 + a) * n_embd))[(j0 + jj) * 32u + lane];
         __syncthreads();
-        for (uint32_t i = threadIdx.x; i < rows * w32; i += blockDim.x) {
+        for (uint32_t i = threadIdx.x; i < tile_rows * w32; i += blockDim.x) {
             const uint32_t r = i / w32, c = i % w32;
-            s_h[r * w32 + c] = ((const uint4*)(h + (size_t)r * n_embd))[j0 * 32u + c];
+            s_h[r * w32 + c] = ((const uint4*)(h + (size_t)(r0 + r) * n_embd))[j0 * 32u + c];
         }
         __syncthreads();
+        for (uint32_t j = j0; j < j1; ++j) {
+            uint4 wv[2];
 #pragma unroll
-        for (uint32_t jj = 0; jj < kLgJ; ++jj) {
-            const uint32_t j = j0 + jj;
-            if (j >= j1) continue;
+            for (int a = 0; a < 2; ++a)
+                wv[a] = (j < J && e0 + (uint32_t)a < ne)
+                            ? ((const uint4*)(w + (size_t)(e0 + (uint32_t)a) * n_embd))[j * 32u + lane]
+                            : make_uint4(0u, 0u, 0u, 0u);
             float wf[2][8];
 #pragma unroll
             for (int a = 0; a < 2; ++a) {
-                const uint32_t x[4] = { wv[a][jj].x, wv[a][jj].y, wv[a][jj].z, wv[a][jj].w };
+                const uint32_t x[4] = { wv[a].x, wv[a].y, wv[a].z, wv[a].w };
 #pragma unroll
-                for (int t = 0; t < 4; ++t) { wf[a][2 * t] = xp_bf(x[t] & 0xffffu); wf[a][2 * t + 1] = xp_bf(x[t] >> 16); }
+                for (int tt = 0; tt < 4; ++tt) { wf[a][2 * tt] = xp_bf(x[tt] & 0xffffu); wf[a][2 * tt + 1] = xp_bf(x[tt] >> 16); }
             }
 #pragma unroll
-            for (int r = 0; r < rad::kXpMaxRows; ++r) {
-                if ((uint32_t)r >= rows) break;
+            for (uint32_t r = 0; r < kLgRowTile; ++r) {
+                if (r >= tile_rows) break;
                 const uint4 hv = s_h[r * w32 + (j - j0) * 32u + lane];
                 const uint32_t y[4] = { hv.x, hv.y, hv.z, hv.w };
                 float hf[8];
 #pragma unroll
-                for (int t = 0; t < 4; ++t) { hf[2 * t] = xp_bf(y[t] & 0xffffu); hf[2 * t + 1] = xp_bf(y[t] >> 16); }
+                for (int tt = 0; tt < 4; ++tt) { hf[2 * tt] = xp_bf(y[tt] & 0xffffu); hf[2 * tt + 1] = xp_bf(y[tt] >> 16); }
 #pragma unroll
                 for (int a = 0; a < 2; ++a) {
                     float d = 0.f;
 #pragma unroll
-                    for (int t = 0; t < 8; ++t) d += wf[a][t] * hf[t];
+                    for (int tt = 0; tt < 8; ++tt) d += wf[a][tt] * hf[tt];
                     acc[a][r] += d;
                 }
             }
@@ -84,12 +83,11 @@ __global__ __launch_bounds__(256) void xp_logits(const uint16_t* __restrict__ h,
 #pragma unroll
     for (int a = 0; a < 2; ++a) {
         const uint32_t e = e0 + (uint32_t)a;
-        /* No unroll pragma: the early exit at `rows` makes the compiler refuse it. */
-        for (int r = 0; r < rad::kXpMaxRows; ++r) {
-            if ((uint32_t)r >= rows) break;
+        for (uint32_t r = 0; r < kLgRowTile; ++r) {
+            if (r >= tile_rows) break;
             float v = acc[a][r];
             for (int o = 16; o > 0; o >>= 1) v += __shfl_xor(v, o, 32);
-            if (lane == 0 && e < ne) lg[(size_t)r * ne + e] = v;
+            if (lane == 0 && e < ne) lg[(size_t)(r0 + r) * ne + e] = v;
         }
     }
 }
@@ -98,27 +96,32 @@ __global__ __launch_bounds__(256) void xp_logits(const uint16_t* __restrict__ h,
 /* logits[r, e] = h[r, :] . w[e, :] for an f32 router (a sigmoid router not stored in bf16): one
  * 32-lane group an expert, eight experts a block, the weight row read once as float4 and every row
  * of h (bf16, at most kXpMaxRows, cached) against it. */
-__global__ __launch_bounds__(256) void xp_logits_f32(const uint16_t* __restrict__ h,
+__global__ __launch_bounds__(256, 2) void xp_logits_f32(const uint16_t* __restrict__ h,
                                                      const float* __restrict__ w, float* __restrict__ lg,
                                                      uint32_t rows, uint32_t n_embd, uint32_t ne) {
-    const uint32_t lane = threadIdx.x % 32u, e = blockIdx.x * 8u + threadIdx.x / 32u;
+    const uint32_t n_rt = (rows + kLgRowTile - 1u) / kLgRowTile;
+    const uint32_t rt = blockIdx.x % n_rt, e_blk = blockIdx.x / n_rt;
+    const uint32_t r0 = rt * kLgRowTile;
+    const uint32_t tile_rows = min(kLgRowTile, rows - r0);
+    if (tile_rows == 0) return;
+    const uint32_t lane = threadIdx.x % 32u, e = e_blk * 8u + threadIdx.x / 32u;
     if (e >= ne) return;
-    float acc[rad::kXpMaxRows];
+    float acc[kLgRowTile];
 #pragma unroll
-    for (int r = 0; r < rad::kXpMaxRows; ++r) acc[r] = 0.f;
+    for (uint32_t r = 0; r < kLgRowTile; ++r) acc[r] = 0.f;
     const float4* wr = (const float4*)(w + (size_t)e * n_embd);
     for (uint32_t i = lane; i < n_embd / 4u; i += 32u) {
         const float4 wv = wr[i];
-        for (uint32_t r = 0; r < rows; ++r) {
-            const uint2 hv = ((const uint2*)(h + (size_t)r * n_embd))[i];
+        for (uint32_t r = 0; r < tile_rows; ++r) {
+            const uint2 hv = ((const uint2*)(h + (size_t)(r0 + r) * n_embd))[i];
             acc[r] += wv.x * xp_bf(hv.x & 0xffffu) + wv.y * xp_bf(hv.x >> 16) +
                       wv.z * xp_bf(hv.y & 0xffffu) + wv.w * xp_bf(hv.y >> 16);
         }
     }
-    for (uint32_t r = 0; r < rows; ++r) {
+    for (uint32_t r = 0; r < tile_rows; ++r) {
         float v = acc[r];
         for (int o = 16; o > 0; o >>= 1) v += __shfl_xor(v, o, 32);
-        if (lane == 0) lg[(size_t)r * ne + e] = v;
+        if (lane == 0) lg[(size_t)(r0 + r) * ne + e] = v;
     }
 }
 
@@ -325,10 +328,10 @@ __global__ __launch_bounds__(256) void xp_plan(const float* __restrict__ lg, uin
  * are earlier in the stream), then points this layer's units at the ring, only where an entry still
  * holds what the plan read (a later heat-engine move wins) and only if `done` holds the request
  * number, which the DMA list writes after its copies. Marks the units it redirects as landed. */
-__global__ __launch_bounds__(128) void xp_step(const rad::XpRec* __restrict__ rrec, const int32_t* __restrict__ rn,
+__global__ __launch_bounds__(256) void xp_step(const rad::XpRec* __restrict__ rrec, const int32_t* __restrict__ rn,
                                                rad::XpRec* __restrict__ prec, const int32_t* __restrict__ pn,
                                                const uint32_t* done, uint32_t seq) {
-    static_assert(rad::kXpMaxSlots * rad::kXpEnts <= 128, "one thread an entry of a group's records");
+    static_assert(rad::kXpMaxSlots * rad::kXpEnts <= 256, "one thread an entry of a group's records");
     const int t = (int)threadIdx.x;
     if (rrec && t < *rn * rad::kXpEnts) {
         const rad::XpRec& r = rrec[t / rad::kXpEnts];
@@ -366,7 +369,7 @@ extern "C" int rad_xp_logits_launch(const uint16_t* h, const uint16_t* w, float*
                                     uint32_t n_embd, uint32_t ne, void* stream) {
     if (rows == 0 || rows > (uint32_t)rad::kXpMaxRows || n_embd % 256u ||
         n_embd > (uint32_t)rad::kXpMaxEmbd) return -1;
-    hipLaunchKernelGGL(xp_logits, dim3((ne + kLgE - 1) / kLgE), dim3(256), 0, (hipStream_t)stream, h, w,
+    hipLaunchKernelGGL(xp_logits, dim3(((ne + kLgE - 1) / kLgE) * ((rows + kLgRowTile - 1) / kLgRowTile)), dim3(256), 0, (hipStream_t)stream, h, w,
                        logits, rows, n_embd, ne);
     return hipGetLastError() == hipSuccess ? 0 : -1;
 }
@@ -375,7 +378,7 @@ extern "C" int rad_xp_logits_f32_launch(const uint16_t* h, const float* w, float
                                         uint32_t n_embd, uint32_t ne, void* stream) {
     if (rows == 0 || rows > (uint32_t)rad::kXpMaxRows || n_embd % 4u ||
         n_embd > (uint32_t)rad::kXpMaxEmbd) return -1;
-    hipLaunchKernelGGL(xp_logits_f32, dim3((ne + 7u) / 8u), dim3(256), 0, (hipStream_t)stream, h, w, logits,
+    hipLaunchKernelGGL(xp_logits_f32, dim3(((ne + 7u) / 8u) * ((rows + kLgRowTile - 1u) / kLgRowTile)), dim3(256), 0, (hipStream_t)stream, h, w, logits,
                        rows, n_embd, ne);
     return hipGetLastError() == hipSuccess ? 0 : -1;
 }
@@ -396,6 +399,6 @@ extern "C" int rad_xp_plan_launch(const float* logits, uint32_t rows, uint32_t n
 
 extern "C" int rad_xp_step_launch(const rad::XpRec* rrec, const int32_t* rn, rad::XpRec* prec,
                                   const int32_t* pn, const uint32_t* done, uint32_t seq, void* stream) {
-    hipLaunchKernelGGL(xp_step, dim3(1), dim3(128), 0, (hipStream_t)stream, rrec, rn, prec, pn, done, seq);
+    hipLaunchKernelGGL(xp_step, dim3(1), dim3(256), 0, (hipStream_t)stream, rrec, rn, prec, pn, done, seq);
     return hipGetLastError() == hipSuccess ? 0 : -1;
 }

@@ -173,8 +173,11 @@ void Ctx::xp_open(const uint64_t* lo, const uint64_t* hi, const uint64_t* stride
     x->slots = std::clamp(max_slots, 1, kXpMaxSlots);
     x->groups = std::clamp(groups, 2, kXpMaxGroups);
     const uint64_t unit_cap = max_unit > 0 ? std::min(max_unit, kXpMaxUnit) : kXpMaxUnit;
+    const int64_t ring_cap = xp_ring_cap_bytes();  /* RADIANCE_XP_RING_MIB, else uncapped */
+    const uint64_t slot_cap = ring_cap > 0
+        ? (uint64_t)(ring_cap / ((int64_t)x->groups * x->slots)) : unit_cap;
     for (int i = 0; i < n && x->pools.n < kXpMaxPools; ++i) {
-        if (stride[i] == 0 || stride[i] > unit_cap || hi[i] < lo[i]) continue;
+        if (stride[i] == 0 || stride[i] > unit_cap || stride[i] > slot_cap || hi[i] < lo[i]) continue;
         x->pools.lo[x->pools.n] = lo[i];
         x->pools.hi[x->pools.n] = hi[i];
         x->pools.stride[x->pools.n] = stride[i];

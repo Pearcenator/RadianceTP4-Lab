@@ -26449,6 +26449,82 @@ static void mx_experts_check(const Plugin& pl, int M, int parts, bool pooled, co
     for (void* p : pinned) hip_ck(hipHostFree(p), "hipHostFree", __LINE__);
 }
 
+/* moe_gemm_q_swiglu_fp8 (DSpark MXFP4 gate_up + clamped SwiGLU + per-32 FP8 quant):
+ * chained (chain=1) and unchained (chain=0) launches are byte-identical on the
+ * small decode form (CT=2, gx*rows <= 96). N=64, K=128, 4 experts, top_k=2,
+ * 2 tokens: one routed row per expert, token order. */
+static void moe_mxfp4_swiglu_chain_case(const Plugin& pl) {
+    const char* name = "moe_mxfp4_swiglu_fp8";
+    const auto* row = find(pl, name);
+    if (!row) { ok(name, false, "row absent"); return; }
+    const int64_t N = 64, K = 128, NE = 4, TOP = 2, M = 2, TR = M * TOP;
+    std::vector<uint8_t> aq((size_t)M * K, 0);
+    for (size_t i = 0; i < aq.size(); ++i) aq[i] = (uint8_t)(i * 7 + 3);
+    std::vector<float> as((size_t)M * (K / 32), 0.01f);
+    std::vector<int> sorted = { 0, 2, 4, 6 }, offsets = { 0, 1, 2, 3, 4 };
+    std::vector<std::vector<std::vector<uint8_t>>> wts(2), scs(2);
+    std::vector<void*> hw[2], hs[2];
+    for (int qi = 0; qi < 2; ++qi) {
+        const int cnt = (int)((NE + 1 - qi) / 2);
+        for (int e = 0; e < cnt; ++e) {
+            wts[qi].push_back(std::vector<uint8_t>((size_t)N * K / 2));
+            for (auto& b : wts[qi].back()) b = (uint8_t)(b * 31 + e * 17 + qi);
+            scs[qi].push_back(std::vector<uint8_t>((size_t)N * (K / 32)));
+            for (auto& b : scs[qi].back()) b = (uint8_t)(120 + b % 8);
+            hw[qi].push_back(dput(wts[qi].back()));
+            hs[qi].push_back(dput(scs[qi].back()));
+        }
+    }
+    void* daq = dput(aq), *das = dput(as), *dsorted = dput(sorted), *doff = dput(offsets);
+    void* dwh[2] = { dput(hw[0]), dput(hw[1]) };
+    void* dsh[2] = { dput(hs[0]), dput(hs[1]) };
+    auto run = [&](int chain, void*& dq, void*& dqs) {
+        std::vector<uint8_t> qz((size_t)TR * (N / 2), 0xa5);
+        std::vector<float> qsz((size_t)TR, 0.0f);
+        dq = dput(qz); dqs = dput(qsz);
+        std::vector<RadTensor> ts = {
+            T(daq, RAD_F8E4M3, { M, K }), T(das, RAD_F32, { M, K / 32 }),
+            T(dwh[0], RAD_FP4E2M1, { 2, N, K }), T(dsh[0], RAD_E8M0, { 2, N, K / 32 }),
+            T(dsorted, RAD_I32, { TR }), T(doff, RAD_I32, { NE + 1 }),
+            T(dwh[1], RAD_FP4E2M1, { 2, N, K }), T(dsh[1], RAD_E8M0, { 2, N, K / 32 }),
+            T(dq, RAD_F8E4M3, { TR, N / 2 }), T(dqs, RAD_F32, { TR, (N / 2) / 32 }) };
+        std::vector<RadParam> ps = { PI("M", M), PI("N", N), PI("K", K), PI("N_odd", N),
+            PI("K_odd", K), PI("n_expert", NE), PI("top_k", TOP), PI("parts", 2),
+            PI("group", 128), PS("a_order", "token"), PS("dtype", "mxfp4a8"),
+            PI("a_group", 32), PF("limit", 10.0), PI("out_group", 32), PI("ue8m0", 1),
+            PI("chain", chain) };
+        return launch_sync(row, ts, ps);
+    };
+    void *q0 = nullptr, *qs0 = nullptr, *q1 = nullptr, *qs1 = nullptr;
+    const int rc0 = run(0, q0, qs0);
+    const int rc1 = run(1, q1, qs1);
+    ok("moe_mxfp4_swiglu_fp8 chain=0 launch", rc0 == RAD_OK, "rc=" + std::to_string(rc0));
+    ok("moe_mxfp4_swiglu_fp8 chain=1 launch", rc1 == RAD_OK, "rc=" + std::to_string(rc1));
+    if (rc0 == RAD_OK && rc1 == RAD_OK) {
+        auto a = dget<uint8_t>(q0, (size_t)TR * (N / 2));
+        auto b = dget<uint8_t>(q1, (size_t)TR * (N / 2));
+        auto sa = dget<uint8_t>(qs0, (size_t)TR * 4);
+        auto sb = dget<uint8_t>(qs1, (size_t)TR * 4);
+        ok("moe_mxfp4_swiglu_fp8 chained == unchained (q)", a == b);
+        ok("moe_mxfp4_swiglu_fp8 chained == unchained (qs)", sa == sb);
+    }
+    /* Free every dput() buffer (weights/scales, inputs, pointer tables, outputs)
+     * and drop them from g_allocs so dfree_all does not double-free. */
+    auto free_dev = [](void* p) {
+        if (!p) return;
+        hipFree(p);
+        auto it = std::find(g_allocs.begin(), g_allocs.end(), p);
+        if (it != g_allocs.end()) g_allocs.erase(it);
+    };
+    for (int qi = 0; qi < 2; ++qi)
+        for (void* p : hw[qi]) free_dev(p);
+    for (int qi = 0; qi < 2; ++qi)
+        for (void* p : hs[qi]) free_dev(p);
+    free_dev(daq); free_dev(das); free_dev(dsorted); free_dev(doff);
+    free_dev(dwh[0]); free_dev(dwh[1]); free_dev(dsh[0]); free_dev(dsh[1]);
+    free_dev(q0); free_dev(qs0); free_dev(q1); free_dev(qs1);
+}
+
 /* ================================================================== NemoChonk's elementwise ops
  *
  * relu2_clamped_bf16, wres_read_bf16 and wres_write_bf16 (r4d_nemochonk_elem_bf16.hip) against
@@ -48073,6 +48149,7 @@ static void device_cases(const Plugin& pl, const std::vector<int>& devs) {
         mx_experts_check(pl, 2, 1, false, "sorted", 8, true, 32, 4, true, 32, 2048);
         mx_experts_check(pl, 1, 2, false, "sorted", 5, false, 512, 10, false, 32, 2048);
     }
+    if (sel("moe_mxfp4_swiglu_fp8")) moe_mxfp4_swiglu_chain_case(pl);
     if (sel("relu2_clamped_bf16")) {
         for (int round : { 0, 1 }) {
             relu2_clamped_check(pl, 1, 4096, round, 16.0, 0);      /* one token's shared expert */
