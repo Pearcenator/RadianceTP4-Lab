@@ -1,8 +1,14 @@
 {
   "schema_version": 1,
   "build_label": "Radiance v2.14.0 + TP4-Lab (ABI 54, ML5 c=8 & Issue #38 Fixes, PR #50 & #40)",
-  "updated_cst": "Dec 31, 2026 \u00b7 8:45 a.m. CST",
+  "updated_cst": "Dec 31, 2026 \u00b7 11:02 a.m. CST",
   "highlights": [
+    {
+      "date_cst": "Dec 31, 2026",
+      "category": "Models",
+      "title": "Opt-in DeepSeek V4.1 V3 two-model exclusive picker template (Flagship 3.19 bpw + Compact 2.48 bpw, TP4 256 GiB)",
+      "summary": "Added opt-in configs/tp4-ds41-v3-exclusive-256gib.yaml, a loopback-only (127.0.0.1:11437) single-server template with deepseek-v4.1-flash (Flagship 3.19 bpw, aliases deepseek41 and deepseek-v4.1-flash-1214) and deepseek-v4.1-flash-compact (Compact 2.48 bpw, no aliases) in exclusive group ds41-v3-exclusive. They swap on demand: park: unload, preload: false, warm-up: false, no pinning, load-timeout 300s, swap-hold 240s and drain-timeout 3600s, keeping the TP4 V3 FP8 KV 262144 8-lane keys and /out V3 model/profile paths with unchanged /models template and draft-confidence files. Template only; no activation, benchmark, speed or hardware claims."
+    },
     {
       "date_cst": "Dec 31, 2026",
       "category": "Engine",

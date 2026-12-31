@@ -1,0 +1,140 @@
+# 4 x 32 GiB Radeon AI PRO R9700; 256 GiB installed host RAM.
+# DeepSeek-V4.1-Flash-1214 V3 two-model picker (exclusive): one server, two named models, no virtual IDs.
+#   deepseek-v4.1-flash          -> Flagship 3.19 bpw (IQ3R-4R, fp8 Engram on disk; aliases deepseek41, deepseek-v4.1-flash-1214)
+#   deepseek-v4.1-flash-compact  -> Compact  2.48 bpw (IQR, nf4 Engram in RAM; no aliases)
+#
+# Swap on demand, not simultaneous residency: both models are in exclusive group "ds41-v3-exclusive",
+# so the fleet never keeps them resident together. A request naming the resident model is served; a
+# request naming the other model unloads the idle one and loads the other ("park: unload" leaves no
+# parked copy in host RAM). Only one model's weights and pinned host pools are held at a time, so the
+# shared memory.host-mib cap (225280 MiB) is not additive: each model is configured to fit it alone.
+# Both models start cold (preload: false + scheduler.warm-up: false), so /health answers 200 while
+# either model alone is serving. No model is pinned (pin: false).
+#
+# Swap timing (exact config.cpp/fleet semantics): scheduler.swap-hold 240s (must stay below
+# load-timeout 300s) keeps a busy model resident while it has in-flight or queued work, up to 240s
+# into the waiting request's wait; a model that goes idle in that window is unloaded and the other
+# loads. If it is still busy at 240s, eviction starts: the engine stops taking new requests and
+# scheduler.drain-timeout 3600s lets in-flight responses finish before the engine ends them. Waiting
+# clients can still hit load-timeout (300s) while a long decode finishes. This is not an infinite
+# guarantee: a response still open after drain-timeout (3600s) can still be ended.
+#
+# Template / portable loopback example: server.host is 127.0.0.1 and server.port is 11437, with no
+# API key. Keep it loopback-only (add api-key-env and allow-host before binding any non-loopback
+# address). Model and profile paths below are the /out layout used for the staged V3 files (matching
+# .profile.json beside each .rad); the chat template and draft-confidence file stay under /models.
+# Template only: no activation, benchmark, speed or hardware claims are made here.
+
+server:
+  host: 127.0.0.1
+  port: 11437
+  kernels: libr4d,spechub,libavx,libgeneric,libref
+memory:
+  gpu-memory-mib: 32256
+  host-mib: 225280          # shared pin budget cap across the fleet
+scheduler:
+  load-timeout: 300s
+  drain-timeout: 3600s      # in-flight responses a forced swap may finish before being ended (bounded, not infinite)
+  swap-hold: 240s           # keep a busy model resident until idle, up to this far into the waiter's wait (below load-timeout)
+  warm-up: false
+groups:
+  ds41-v3-exclusive:
+    exclusive: [deepseek-v4.1-flash, deepseek-v4.1-flash-compact]
+models:
+  deepseek-v4.1-flash:
+    aliases: [deepseek41, deepseek-v4.1-flash-1214]
+    pin: false
+    preload: false
+    park: unload
+    model: /out/deepseek-v4.1-flash-1214-iq3r-4r-3.19bpw-fp8engram-v3.rad
+    override-chat-template: /models/deepseek41-1214-minja.jinja
+    tp: 4
+    tp-wire: exact
+    placement: expert_tiered
+    place-shadow-slots: 4
+    place-turnover-floor: 4
+    expert-fast-adapt: true
+    expert-early-promote: true
+    draft-expert-placement: auto
+    embedding-placement: ram
+    vision-tower-placement: ram
+    ngram-placement: disk
+    host-pool-mib: 135168   # non-VRAM routed experts across all ranks
+    weights-disk-tier: false        # refuses boot instead of silently spilling experts onto NVMe
+    expert-profile: /out/deepseek-v4.1-flash-1214-iq3r-4r-3.19bpw-fp8engram-v3.profile.json
+    expert-pin-top: 0.0245
+    max-model-len: 262144
+    max-num-seqs: 8
+    max-num-batched-tokens: 8192
+    busy-prefill-chunk: 8192
+    checkpoint-interval: 65536
+    checkpoint-policy: tip-only
+    checkpoint-draft-window: true
+    prefill-span: 4
+    prefill-staging: "off"
+    prefill-span-min: 0
+    prefill-span-first: on
+    prefill-span-pass: step
+    prefix-cache-mib: 4096
+    prefix-cache-ttl: 0
+    prefix-resume: nearest
+    kv-cache-dtype: fp8
+    num-speculative-tokens: 5
+    draft-coupling: on
+    draft-verify: traversal
+    draft-hybrid: "off"
+    draft-suffix: "on"
+    draft-confidence: /models/dspark-conf.bin
+    draft-max-lanes: 6
+    temp: 1.0
+    top-p: 0.95
+    top-k: 20
+    reasoning-effort-map: "minimal=20,low=35,medium=55,high=75,xhigh=100,max=100"
+  deepseek-v4.1-flash-compact:
+    pin: false
+    preload: false
+    park: unload
+    model: /out/deepseek-v4.1-flash-1214-iqr-2.48bpw-nf4engram-v3.rad
+    override-chat-template: /models/deepseek41-1214-minja.jinja
+    tp: 4
+    tp-wire: exact
+    placement: expert_tiered
+    place-shadow-slots: 4
+    place-turnover-floor: 4
+    expert-fast-adapt: true
+    expert-early-promote: true
+    draft-expert-placement: auto
+    embedding-placement: ram
+    vision-tower-placement: ram
+    ngram-placement: ram
+    host-pool-mib: 81920   # non-VRAM routed experts across all ranks
+    weights-disk-tier: false        # refuses boot instead of silently spilling experts onto NVMe
+    expert-profile: /out/deepseek-v4.1-flash-1214-iqr-2.48bpw-nf4engram-v3.profile.json
+    expert-pin-top: 0.0245
+    max-model-len: 262144
+    max-num-seqs: 8
+    max-num-batched-tokens: 8192
+    busy-prefill-chunk: 8192
+    checkpoint-interval: 65536
+    checkpoint-policy: tip-only
+    checkpoint-draft-window: true
+    prefill-span: 4
+    prefill-staging: "off"
+    prefill-span-min: 0
+    prefill-span-first: on
+    prefill-span-pass: step
+    prefix-cache-mib: 4096
+    prefix-cache-ttl: 0
+    prefix-resume: nearest
+    kv-cache-dtype: fp8
+    num-speculative-tokens: 5
+    draft-coupling: on
+    draft-verify: traversal
+    draft-hybrid: "off"
+    draft-suffix: "on"
+    draft-confidence: /models/dspark-conf.bin
+    draft-max-lanes: 6
+    temp: 1.0
+    top-p: 0.95
+    top-k: 20
+    reasoning-effort-map: "minimal=20,low=35,medium=55,high=75,xhigh=100,max=100"
