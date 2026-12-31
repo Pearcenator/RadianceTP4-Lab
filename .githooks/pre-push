@@ -66,7 +66,11 @@ if [[ "$PUSHING_MAIN" == "1" ]]; then
   if [[ "$MAIN_REMOTE_SHA" != "$ZERO_SHA" ]] && git cat-file -e "${MAIN_REMOTE_SHA}^{commit}" 2>/dev/null; then
     BASE_REF="$MAIN_REMOTE_SHA"
   fi
-  ./scripts/pr_gate.sh --base "$BASE_REF"
+  PR_GATE_EXTRA=()
+  if [[ "${RADIANCE_ALLOW_MISSING_SELFTEST:-0}" == "1" ]]; then
+    PR_GATE_EXTRA+=(--allow-missing-selftest)
+  fi
+  ./scripts/pr_gate.sh --base "$BASE_REF" "${PR_GATE_EXTRA[@]}"
 
   if [[ "${RADIANCE_ALLOW_NO_HIGHLIGHT:-0}" != "1" ]] && [[ "$MAIN_REMOTE_SHA" != "$ZERO_SHA" ]] && git cat-file -e "${MAIN_REMOTE_SHA}^{commit}" 2>/dev/null; then
     CHANGED_FILES="$(git diff --name-only "${MAIN_REMOTE_SHA}..${MAIN_LOCAL_SHA}")"
