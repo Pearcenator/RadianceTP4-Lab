@@ -43,6 +43,7 @@
 #include <cmath>
 #include <cstdint>
 #include <cstdlib>
+#include <cstring>
 
 #include "rad_spechub.h"
 
@@ -348,6 +349,7 @@ inline void draft_depth_select(const DraftDepthCfg& c, DraftDepthRow* r, int n, 
     const double lam = c.load_lam[nn];
     const int lmin = draft_depth_load_min(c);
     enum { kMaxRows = 64 };
+    const int n_all = n;
     if (n > kMaxRows) n = kMaxRows;
     int R = other_rows < 0 ? 0 : other_rows;
     for (int i = 0; i < n; ++i) {
@@ -359,6 +361,15 @@ inline void draft_depth_select(const DraftDepthCfg& c, DraftDepthRow* r, int n, 
         }
         r[i].done = r[i].lawless;
         R += 1 + r[i].depth;
+    }
+    for (int i = kMaxRows; i < n_all; ++i) {
+        if (r[i].lawless) {
+            if (r[i].depth > rounds) r[i].depth = rounds;
+            if (r[i].depth < 1) r[i].depth = 1;
+        } else {
+            r[i].depth = lmin >= 1 ? 1 : 0;
+        }
+        r[i].done = true;
     }
     const int j_start = lmin >= 1 ? 2 : 1;
     for (int j = j_start; j <= rounds && j <= c.max; ++j) {
@@ -759,7 +770,8 @@ inline int draft_depth_of(const DraftDepthCfg& c, const double* s, int n) {
  * x_1 .. x_{r-1}, so cutting below r - 1 there would drop x_{r-1} by its own token; keeping r - 1
  * (or more) decides only x_{r-1}'s children from x_{r-1}'s own path. */
 inline int draft_depth_block_cut(const RadMtpCoupleState* st, int64_t pitch, int mn, int mx,
-                                 int stat, double stop, int lawless) {
+                                 int stat, double stop, int lawless,
+                                 const RadMtpCoupleDraw* expected_draw = nullptr) {
     if (mx < 1) return 0;
     if (mn > mx) mn = mx;
     if (mn < 1) mn = 1;
@@ -767,7 +779,10 @@ inline int draft_depth_block_cut(const RadMtpCoupleState* st, int64_t pitch, int
     double conf = 1.0;
     int    k    = mn;
     for (int r = 1; r <= mx; ++r) {
-        const double q = draft_depth_stat(st[(int64_t)(r - 1) * pitch], r, stat);
+        const RadMtpCoupleState& cs = st[(int64_t)(r - 1) * pitch];
+        const double q = (expected_draw && std::memcmp(&cs.draw, expected_draw, sizeof cs.draw) != 0)
+                             ? -1.0
+                             : draft_depth_stat(cs, r, stat);
         if (q < 0.0) {
             const int kept = r - 1 > mn ? r - 1 : mn;   /* == k once r > mn */
             return kept > law ? kept : law;

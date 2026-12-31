@@ -1,8 +1,14 @@
 {
   "schema_version": 1,
-  "build_label": "Radiance v2.13.0 + TP4-Lab (Official 20-Pass DS41 Compact 2.48bpw & Flagship 3.19bpw, NF4 Device-Direct Engram)",
-  "updated_cst": "Dec 31, 2026 \u00b7 2:20 a.m. CST",
+  "build_label": "Radiance v2.14.0 + TP4-Lab (ABI 54, ML5 c=8 & Issue #38 Fixes, PR #50 & #40)",
+  "updated_cst": "Dec 31, 2026 \u00b7 8:45 a.m. CST",
   "highlights": [
+    {
+      "date_cst": "Dec 31, 2026",
+      "category": "Engine",
+      "title": "Rebased onto Radiance v2.14.0 (9de96b5f, ABI 54) + Mistral Flash c=8 & Issue #38 fixes + PR #50 & #40",
+      "summary": "Rebased RadianceTP4-Lab onto upstream Radiance v2.14.0 (9de96b5f, RAD_ABI_VERSION 54) with ROCm 10.1.0-full (Clang 24 + llvm-vopd-pairing.patch + g++-14): dropped 22 upstream-merged carried PRs (narrowing #1703 to r4d_gemm_w4a8_prefill.hip, 11 carried PRs remaining) while preserving all DeepSeek V4.1 Compact/Flagship and Mistral Flash TP4-Lab stacks. Fixed the Mistral Flash v2 c=8 regression (extended multi-width dead-WG early-exit from parts==1 to parts>=2, gated dec_map GO(2,2) off narrow multi-width T>=64 batches, eliminated ye double-gather and capped nbw<=8 in PR #48 gather-AR), fixed GitHub Issue #38 (prefix-cache-mib > 0 AQL queue wedge via GPU-completion-aware g_card_aux_sig auxiliary-stream tracking), fixed a mixed-batch buffer-aliasing bug in arch/raon1mini/rad_block_raon_rda.h and a world=1 headstart wire alias in mistrallarge5.cpp, integrated community PR #50 (r4d_ar_wres_word 0-scratch unroll) and PR #40 (configs/tp2-hy41-flash.yaml), passed 259/259 host tests with 0/5,350 chain_scalar_audit violations, and rebuilt out-of-tree RadianceOpenCast against ABI 54 (build-abi54). Verified on 4x R9700 at 210 W (tp-wire: exact, BetterBench 26.12.2.2): Mistral Flash v2 c=2 rose from 197.3 to 206.5 tok/s, c=4 from 254.2 to 273.5 tok/s, and c=8 from 297.7 to 327.9 tok/s (+10.1%, 48/48 OK, native-ref KLD 0.011417 at 2048 and 0.011450 at T=16 decode); DeepSeek V4.1 Compact 2.48 bpw rose from 96.9 to 102.6 tok/s weighted decode, c=8 from 144.5 to 147.9 tok/s, and 64K cold prefill from 6,713.2 to 6,719.7 tok/s (48/48 OK)."
+    },
     {
       "date_cst": "Dec 31, 2026",
       "category": "Benchmarks",

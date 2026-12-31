@@ -153,7 +153,7 @@ static_assert(sizeof(Wres4Args) == 88, "Wres4Args must have no implicit tail pad
 
 template <bool PIECED, class CH = R4dUnchained, bool WRES = false>
 __global__ void twoshot_4rank_coded_u4_kernel(
-    const int4* __restrict__ in4, R4DArWidePeers<char, 3> peers, const char* __restrict__ my_base,
+    const int4* __restrict__ in4, R4DArWidePeers<char, 3> peers, const char* my_base,
     unsigned int* __restrict__ my_flags, int4* __restrict__ out4,
     unsigned int* __restrict__ seq_ctrs, ShardOff sh, long slot_stride_bytes,
     long base_off_bytes, long shad_off_bytes, long b_off_bytes, int rank, int drain, int acq,
@@ -209,6 +209,19 @@ __global__ void twoshot_4rank_coded_u4_kernel(
 #endif
   auto ld_u4 = [](gcu4_t p, long idx) -> uint4 {
     const r4d_u32x4 v = p[idx];
+    return make_uint4(v.x, v.y, v.z, v.w);
+  };
+  auto ld_u4_vgpr = [](gcu4_t p, long idx) -> uint4 {
+    uint32_t zv = 0u;
+#if defined(__HIP_DEVICE_COMPILE__)
+    asm("" : "+v"(zv));
+    const __attribute__((address_space(1))) char* bp =
+        (const __attribute__((address_space(1))) char*)(p + idx) + zv;
+    const r4d_u32x4 v = *(gcu4_t)bp;
+#else
+    (void)zv;
+    const r4d_u32x4 v = p[idx];
+#endif
     return make_uint4(v.x, v.y, v.z, v.w);
   };
   auto st_u4 = [](gu4_t p, long idx, uint4 v) {
@@ -338,7 +351,7 @@ __global__ void twoshot_4rank_coded_u4_kernel(
       const long cbase = (long)c * (kNu4 * kWave) + lane;
       uint4 pbase[NPEERS];
 #pragma unroll
-      for (int p = 0; p < NPEERS; ++p) pbase[p] = ld_u4(peer_base[p], c);
+      for (int p = 0; p < NPEERS; ++p) pbase[p] = ld_u4_vgpr(peer_base[p], c);
 
       auto push_u4 = [&](int u, uint4 q) {
 #pragma unroll
@@ -448,7 +461,7 @@ __global__ void twoshot_4rank_coded_u4_kernel(
       int4* dst = out4 + (size_t)sh.off[owner] * kLpg;
       for (int c = pA + wid; c < cE; c += nwarp) {
         const long cbase = (long)c * (kNu4 * kWave) + lane;
-        const uint4 bu = ld_u4(src_base, c);
+        const uint4 bu = ld_u4_vgpr(src_base, c);
         auto dec_t = [&](int t, unsigned bw, unsigned int w0, unsigned int w1, unsigned int w2) {
           const int g = c * kCg + t * kGpw + gw;
           if (g < g_len) {

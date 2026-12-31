@@ -342,6 +342,8 @@ __global__ __launch_bounds__(128) void xp_step(const rad::XpRec* __restrict__ rr
         s_ready = (__hip_atomic_load((uint32_t*)done, __ATOMIC_ACQUIRE, __HIP_MEMORY_SCOPE_SYSTEM) == seq);
     __syncthreads();
     if (!s_ready) return;
+    /* Acquire agent caches and invalidate K$ so *pn and prec[] written on the prefetch stream
+     * after this packet launched are not served from stale vL0/sL1 lines. */
     __builtin_amdgcn_fence(__ATOMIC_ACQUIRE, "agent");
 #if defined(__GFX12__)
     asm volatile("s_dcache_inv\n\ts_wait_kmcnt 0x0" ::: "memory");

@@ -32,10 +32,10 @@ elif [[ "$BASE_REF" == "origin/main" ]] && git rev-parse --verify "main^{commit}
   RESOLVED_BASE="main"
 fi
 
-echo "=== [1/6] RAD_ABI_VERSION == 53 & version-anchor parity ==="
+echo "=== [1/6] RAD_ABI_VERSION == 54 & version-anchor parity ==="
 ABI_VER="$(awk '/^#define[[:space:]]+RAD_ABI_VERSION[[:space:]]+/ { print $3; exit }' abi/rad_abi.h)"
-if [[ "$ABI_VER" != "53" && "$ABI_VER" != "53u" ]]; then
-  echo "FAIL: RAD_ABI_VERSION is '${ABI_VER}' (must remain 53/53u for out-of-tree plugin ABI compatibility)" >&2
+if [[ "$ABI_VER" != "54" && "$ABI_VER" != "54u" ]]; then
+  echo "FAIL: RAD_ABI_VERSION is '${ABI_VER}' (must remain 54/54u for out-of-tree plugin ABI compatibility)" >&2
   exit 1
 fi
 python3 - "$ABI_VER" <<'PY'
@@ -79,7 +79,7 @@ else:
     tp4_text = tp4_path.read_text(encoding="utf-8")
     if vtag not in tp4_text:
         errors.append(f"TP4-LAB.md missing '{vtag}'")
-    stale_abi = re.findall(r"\bABI\s+5[12]\b", tp4_text)
+    stale_abi = re.findall(r"\bABI\s+5[123]\b", tp4_text)
     if stale_abi:
         errors.append(f"TP4-LAB.md contains stale ABI reference(s): {', '.join(sorted(set(stale_abi)))}")
 

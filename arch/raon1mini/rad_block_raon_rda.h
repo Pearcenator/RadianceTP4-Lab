@@ -190,6 +190,10 @@ struct RdaState {
         const int64_t pitch = st->state_index_pitch > 0 ? st->state_index_pitch : 1;
         int64_t D = 0, DT = 0;
         batch_split(batch, &D, &DT);
+        /* Issue both ple_conv halves first, then rda_v_scale and the beta cast once across all T
+         * rows, then the verify/prefill recurrences. Running op_conv -> op_vscale -> op_beta ->
+         * op_verify inside one loop caused a mixed batch's prefill op_conv to read w.qkv after
+         * op_vscale/op_beta/op_verify had written later-lived buffers that may alias w.qkv. */
         for (int verify = 1; verify >= 0; --verify) {
             const int64_t seq0 = verify ? 0 : D, seqs = verify ? D : S - D, rows = verify ? DT : T;
             if (!seqs) continue;
@@ -201,10 +205,18 @@ struct RdaState {
                         kv_cache(history, layer), cu, RAD_NONE,
                         praw(cv->state_index + seq0, RAD_I32, seqs), init, accepted,
                         brows(w.conv, rows));
-            /* The v slice of conv; beta and delta need no convolution. */
-            RAD_ISSUE_N(ctx, op_vscale, rows, bcol(w.conv, 2 * width, width, rows),
-                        brows(w.beta, rows), brows(w.delta, rows), brows(w.vsc, rows));
-            RAD_ISSUE_N(ctx, op_beta, rows, brows(w.beta, rows), brows(w.beta_r, rows));
+        }
+        /* The v slice of conv; beta and delta need no convolution. */
+        RAD_ISSUE_N(ctx, op_vscale, T, bcol(w.conv, 2 * width, width, T),
+                    brows(w.beta, T), brows(w.delta, T), brows(w.vsc, T));
+        RAD_ISSUE_N(ctx, op_beta, T, brows(w.beta, T), brows(w.beta_r, T));
+        for (int verify = 1; verify >= 0; --verify) {
+            const int64_t seq0 = verify ? 0 : D, seqs = verify ? D : S - D, rows = verify ? DT : T;
+            if (!seqs) continue;
+            const RadOperand cu = praw(batch->cu_seqlens + seq0, RAD_I32, seqs + 1);
+            const RadOperand init = praw(batch->ctx_lens + seq0, RAD_I32, seqs);
+            const RadOperand accepted =
+                verify ? praw(batch->num_accepted, RAD_I32, seqs) : RAD_NONE;
             RAD_ISSUE_N(ctx, verify ? op_verify : op_prefill, rows, bcol(w.conv, 0, width, rows),
                         bcol(w.conv, width, width, rows), brows(w.vsc, rows),
                         brows(w.a, rows), brows(w.beta_r, rows), RAD_W(alog), RAD_W(bias),

@@ -2,29 +2,29 @@
 
 > **Personal lab fork** of [StillDeadcode/radiance](https://codeberg.org/StillDeadcode/radiance) — **not** an official Radiance repository.
 >
-> Everything here is tuned and verified on a **4x AMD Radeon AI PRO R9700 (128 GiB VRAM, `gfx1201`, ROCm 7.2, 210 W / -70 mV, 256 GiB host RAM)** setup. The goal of this repo is to test TP4 optimizations, publish reproducible configs for anyone running a similar 4x R9700 box, rebase onto each new upstream Radiance release, and upstream clean fixes back into main Radiance. Currently based on **Radiance v2.13.0** (`fdf733d9`, **ABI 53**).
+> Everything here is tuned and verified on a **4x AMD Radeon AI PRO R9700 (128 GiB VRAM, `gfx1201`, ROCm 10.1 / Clang 24, 210 W / -70 mV, 256 GiB host RAM)** setup. The goal of this repo is to test TP4 optimizations, publish reproducible configs for anyone running a similar 4x R9700 box, rebase onto each new upstream Radiance release, and upstream clean fixes back into main Radiance. Currently based on **Radiance v2.14.0** (`9de96b5f`, **ABI 54**).
 
 <!-- RECENT-HIGHLIGHTS:START -->
 ## Recent Highlights
 
-_Significant engine, preset, and benchmark updates auto-synced from [`docs/highlights.json`](docs/highlights.json) onto both this README and the [interactive dashboard](https://pearcenator.github.io/RadianceTP4-Lab/) · updated Dec 31, 2026 · 2:20 a.m. CST._
+_Significant engine, preset, and benchmark updates auto-synced from [`docs/highlights.json`](docs/highlights.json) onto both this README and the [interactive dashboard](https://pearcenator.github.io/RadianceTP4-Lab/) · updated Dec 31, 2026 · 8:45 a.m. CST._
 
+- **Dec 31, 2026** (`Engine`) — **Rebased onto Radiance v2.14.0 (9de96b5f, ABI 54) + Mistral Flash c=8 & Issue #38 fixes + PR #50 & #40:** Rebased RadianceTP4-Lab onto upstream Radiance v2.14.0 (9de96b5f, RAD_ABI_VERSION 54) with ROCm 10.1.0-full (Clang 24 + llvm-vopd-pairing.patch + g++-14): dropped 22 upstream-merged carried PRs (narrowing #1703 to r4d_gemm_w4a8_prefill.hip, 11 carried PRs remaining) while preserving all DeepSeek V4.1 Compact/Flagship and Mistral Flash TP4-Lab stacks. Fixed the Mistral Flash v2 c=8 regression (extended multi-width dead-WG early-exit from parts==1 to parts>=2, gated dec_map GO(2,2) off narrow multi-width T>=64 batches, eliminated ye double-gather and capped nbw<=8 in PR #48 gather-AR), fixed GitHub Issue #38 (prefix-cache-mib > 0 AQL queue wedge via GPU-completion-aware g_card_aux_sig auxiliary-stream tracking), fixed a mixed-batch buffer-aliasing bug in arch/raon1mini/rad_block_raon_rda.h and a world=1 headstart wire alias in mistrallarge5.cpp, integrated community PR #50 (r4d_ar_wres_word 0-scratch unroll) and PR #40 (configs/tp2-hy41-flash.yaml), passed 259/259 host tests with 0/5,350 chain_scalar_audit violations, and rebuilt out-of-tree RadianceOpenCast against ABI 54 (build-abi54). Verified on 4x R9700 at 210 W (tp-wire: exact, BetterBench 26.12.2.2): Mistral Flash v2 c=2 rose from 197.3 to 206.5 tok/s, c=4 from 254.2 to 273.5 tok/s, and c=8 from 297.7 to 327.9 tok/s (+10.1%, 48/48 OK, native-ref KLD 0.011417 at 2048 and 0.011450 at T=16 decode); DeepSeek V4.1 Compact 2.48 bpw rose from 96.9 to 102.6 tok/s weighted decode, c=8 from 144.5 to 147.9 tok/s, and 64K cold prefill from 6,713.2 to 6,719.7 tok/s (48/48 OK).
 - **Dec 31, 2026** (`Benchmarks`) — **Official 20-pass BetterBench 26.12.2.2 for DeepSeek V4.1 Compact (2.48 bpw) and Flagship (3.19 bpw) + active roster cleanup:** Recorded official 20-pass BetterBench 26.12.2.2 runs at 210 W (tp-wire: exact, RADIANCE_DS41_PACK_KV=global): DeepSeek V4.1 Compact 2.48 bpw (298.60 GB, 0% down=u2, RAM-pinned 110.6 GB nf4 Engram, 0.0266 native-ref Assistant KLD / 95.46% Top-1) scored 96.9 tok/s weighted decode (json 125.2, math 118.0, file_edit 116.0, summarization 113.1, code 95.3, p99 41.4 ms, TTFT 229 ms), c=1 88.5 / c=2 117.7 / c=4 142.4 / c=8 144.5 tok/s, and 6,713.2 tok/s 64K cold prefill (6,835.7 peak; 0 errors across 352 requests). DeepSeek V4.1 Flagship 3.19 bpw (439.34 GB, 0% u2, untouched 202.8 GB FP8 Engram, 0.0126 native-ref Assistant KLD / 96.9% Top-1) scored 63.5 tok/s weighted decode (file_edit 76.4, math 75.6, json 74.1, code 63.3, p99 73.2 ms, TTFT 418 ms), c=1 58.4 / c=2 71.7 tok/s, and 5,496.3 tok/s 64K cold prefill. Retired ERNIE 5.5 Flash, legacy DeepSeek V1/V2, and Mistral Flash v1 from the active production table while keeping Hemmingway 1.5, Muse Glimmer 1.5, Mistral Nano 95B, and Mistral Flash v2 (3.60 bpw).
 - **Dec 31, 2026** (`Speed`) — **DeepSeek V4.1 Compact 2.48 bpw (0.0266 Assistant native KLD, 105.1 tok/s) + lossless NF4 device-direct Engram & StepCost isolation:** Cooked and verified DeepSeek-V4.1-Flash-1214-Compact-IQR-2.48bpw-Radiance (298.60 GB, 0% down=u2 and 0% u1, 110.6 GB RAM-pinned nf4 Engram + lossless native MXFP4 DSpark): exact native-reference full-vocabulary KLD measured 0.0266 across Assistant turns (95.46% Top-1, coding 0.0264, tools 0.0208, SQL 0.0217, long 32K-64K 0.0133, 0 NaNs over 149,229 BF16 KV positions). Landed 4 lossless engine optimizations (ABI 53 preserved): per-n_seqs DraftConf StepCost isolation removing multi-seq latency poisoning, device-direct RAM/VRAM Engram lookup removing GPU-to-Host-to-GPU roundtrips while keeping m.embd transient, hoisted s_lut[16] + single f16 scale load in embed_planes_vec4_u4_f16_f32 (verified bit-exact in GPU r4d_selftest), and KW=2/RTB=2 inside dec_map + split ar_moe_ov wiring. At 210 W (tp-wire: exact, BetterBench 26.12.2.2, RADIANCE_DS41_PACK_KV=global), DeepSeek Compact rose from 102.1 to 105.1 tok/s weighted decode (json 134.0, file_edit 128.0, summarization 126.1, code 111.4, R=4 step time from 32.3 to 28.4 ms) and 64K cold prefill rose from 6,650 to 6,745 tok/s default (6,818 tok/s with RADIANCE_DS41_PREFILL_PIPE=1). Added configs/tp4-ds41-v3-compact-256gib.yaml and 21 TP1-TP4 rig presets under configs/ds41-v3-compact/.
 - **Dec 30, 2026** (`Stability`) — **Fixed DS41 disk-Engram rank skew and GPU all-reduce spin-timeout crashes (HSA_STATUS_ERROR_EXCEPTION):** Eliminated multi-GPU HSA_STATUS_ERROR_EXCEPTION core dumps on cold disk-mapped Engram tables without disabling coded two-shot all-reduce: defaulted RADIANCE_DS41_ENGRAM_GATHER_AHEAD to off (opt-in =1, removing per-rank 0 ms worker hit/miss skew), moved multi-rank cold row_prefetch onto the beside-gather helper thread so rank 0 no longer stalls ahead of sibling ranks entering GPU all-reduce, raised R4D_AR_SPIN_DEADLINE from 4 s to 45 s and R4D_AR_SPIN_MAX from 100M to 200M polls (staying inside the 60 s host stuck-exit), fixed a TP3 i_short rank_split deadlock in deepseek41.cpp, and added HSA_ENABLE_COREDUMP=0 to Dockerfile (ABI 53 preserved).
 - **Dec 30, 2026** (`Models`) — **DeepSeek V4.1 Flash 3.19 bpw Flagship (0.0126 Assistant / 0.0195 non-prompt native KLD), zero-NaN BF16 mover fix, and PR #46A/#47A/#48 speed pack:** Published DeepSeek-V4.1-Flash-1214-IQ3R-4R-3.19bpw-Radiance (439.3 GB, 0% u2 and 0% u1, untouched lossless FP8 Engram and MXFP4 DSpark) freshly GPTQ-quantized with 15,360 live RADGRAM2 Hessians: exact native-reference full-vocabulary KLD measured 0.0126 across Assistant turns (96.9% Top-1) and 0.0195 across valid non-prompt turns (95.9% Top-1, PPL 3.2657 vs 3.2564 native) with zero NaNs over 149,229 BF16 KV positions after fixing Mover::bind_compute_stream dma_after_ system-scope L2 release. Added ready-to-run V3 Flagship TP4 256 GB and 21-rig presets (configs/tp4-ds41-v3-flagship-256gib.yaml and configs/ds41-v3-flagship/). Integrated community PRs #42, #43, #44, #46A (AQL cross-lane BARRIER=1 fix), #47A (<16 KiB register-cached DS4.1 sparse top-k), and #48 (4-rank gather-AR-RMSNorm-Had-Quant fusion removing 37 launches/step on Mistral Flash v2 with gfx1201 K-cache flush), enabled RADIANCE_MOE_IQR_MULTIWIDTH by default (+4.7 tok/s on Mistral Flash v2 3-pass), added staged HostAsync Engram and multi-threaded AVX decode for single-lane DS4.1, and capped Rank-0 xprefetch stride to expert_unit_max (ABI 53 preserved, 238/238 host tests and 7/7 GPU selftests passing).
 - **Dec 29, 2026** (`Models`) — **Mistral Flash 422B v2 (3.60 bpw, 0.01142 native KLD), narrow-cohort MoE stride fix, Waves 13-18, and OpenCast CAST unlock:** Published NemoChonk-Flash-422B-Pruned-IQ3R-4R-3.60bpw-Radiance (173.56 GB, 0% u2 and 0% u1) freshly GPTQ-quantized from scratch against a 1.4M-token engineering, SQL, planning, tool-calling, and practical-knowledge calibration set: native-reference full-vocabulary KLD improved from 0.013390 to 0.011417 (96.56% Top-1, 0.00719 across 9 real assistant domains) while shrinking from 178.1 GB to 173.56 GB, scoring 147.8 tok/s weighted decode (c=4 279.3, c=8 332.3, p99 23.5 ms) and 4,508.9 tok/s 64K cold prefill on 20-pass BetterBench 26.12.2.2 at 210 W. Fixed narrow-cohort strided moe_gemm_iqr indexing (moe_iqr_rows_pitch) required to boot mixed u4/u3 pruned layers, integrated Waves 13-18 (PR #30/#32/#37 picks, heterogeneous width probing, prefetch_routed, DS41 sparse keep-mask and rank-split), added opt-in Tier-2 lossless ML5 speedups (RADIANCE_XP_TP4 and RADIANCE_MOE_IQR_MULTIWIDTH), unlocked hc=3 and dual-mode CAST/OpenCast steering with trailing-row activation taps on both Mistral Flash and DeepSeek V4.1 (ABI 53 preserved), and codified the HF repo and .rad naming standard in AGENTS.md.
-- **Dec 27, 2026** (`Speed`) — **ROCm 10.1 / Clang 24 upstream toolchain parity, zero-spill MQA, 5 silent kernel fixes, and fleet-wide BetterBench records:** Upgraded the TP4-Lab build and runtime container to upstream ROCm 10.1.0-full (Clang 24 + llvm-vopd-pairing.patch + g++-14, ABI 53 preserved including rebuilt opencast.so), eliminated 115-VGPR Clang 24 spills in nemo_mqa_sparse_bq1_h256_kernel, restored Mistral Flash 4K/8K chunking and AR4_NB_CAP_OV=8, and fixed 4 pre-existing silent kernel bugs caught by full 735-row GPU r4d_selftest (register-form mHC all-reduce RTNE rounding in r4d_ar_oneshot_Nrank_exact.hip, WV>1 LDS drops in r4d_gemm_wa16/wa8_nt_m64.hip, and MB>=2 smem overwrite in r4d_gemm_mxfp4a8_nt_m64.hip). At 210 W, Qwen 4 35B OpenCast rose from 447.4 to 454.2 tok/s decode and 11,200 to 14,036 tok/s 64K prefill (+25.3%, c=4 860.1 / c=8 1,202.2), Qwen 3.8 Flash Next rose from 316.1 to 333.7 tok/s decode and 767.8 to 799.4 c=8, Muse Glimmer 1.5 rose from 265.0 to 272.1 tok/s decode and 658.6 to 697.4 c=8, Hy4.1 Flash 64K prefill rose from 5,935 to 6,076.3 tok/s, Mistral Flash 422B 64K prefill rose from 4,668 to 4,856.5 tok/s at 162.0 decode, and DeepSeek V4.1 64K prefill rose from 7,620 to 7,933.6 tok/s. Enforced a hard 0.035 max native-reference full-vocabulary KLD ceiling in AGENTS.md and scripts/pr_gate.sh.
 <!-- RECENT-HIGHLIGHTS:END -->
 
 ## Active Production Models & Verified Configs
 
-[![RadianceTP4-Lab Production Model Decode and Prefill Benchmarks](docs/benchmarks/summary.svg?v=20261231T071752Z-2bb824d5)](https://pearcenator.github.io/RadianceTP4-Lab/)
+[![RadianceTP4-Lab Production Model Decode and Prefill Benchmarks](docs/benchmarks/summary.svg?v=20261231T071752Z-d7485c11)](https://pearcenator.github.io/RadianceTP4-Lab/)
 
 **[Open Interactive Benchmark Dashboard (filter by model, decode/prefill curves, and history over time)](https://pearcenator.github.io/RadianceTP4-Lab/)** · Raw ledger: [`docs/benchmarks/history.json`](docs/benchmarks/history.json)
 
 <!-- BENCHMARKS-TABLE:START -->
-Measured on **Radiance v2.13.0 + TP4-Lab (Official 20-Pass DS41 Compact 2.48bpw & Flagship 3.19bpw, NF4 Device-Direct Engram)** (`BetterBench v26.12.2.2`, `210 W` per card, `tp-wire: exact`, PCIe 4.0 x16 root ports; auto-synced from [`docs/benchmarks/history.json`](docs/benchmarks/history.json) via [`scripts/record_benchmark.py`](scripts/record_benchmark.py) · updated Dec 31, 2026 · 1:17 a.m. CST):
+Measured on **Radiance v2.14.0 + TP4-Lab (ABI 54, ML5 c=8 & Issue #38 Fixes, PR #50 & #40)** (`BetterBench v26.12.2.2`, `210 W` per card, `tp-wire: exact`, PCIe 4.0 x16 root ports; auto-synced from [`docs/benchmarks/history.json`](docs/benchmarks/history.json) via [`scripts/record_benchmark.py`](scripts/record_benchmark.py) · updated Dec 31, 2026 · 1:17 a.m. CST):
 
 | Model | Role / Quant | Container / Weights | Weighted Decode | Prefill 64K | Concurrency (c4 / c8 / c16) | Code / Reasoning | TTFT p50 | Notes / Required Env | TP4 Config |
 | --- | --- | --- | ---: | ---: | ---: | ---: | ---: | --- | --- |
@@ -42,51 +42,29 @@ Measured on **Radiance v2.13.0 + TP4-Lab (Official 20-Pass DS41 Compact 2.48bpw 
 <!-- UPSTREAM-PRS:START -->
 ## Upstream PRs Carried Here (Not Yet in Base Radiance)
 
-Base upstream release: **[Radiance `v2.13.0`](https://codeberg.org/StillDeadcode/radiance/src/tag/v2.13.0)** (`fdf733d9`, ABI `53`). Carrying **33** upstream PRs (27 open, 6 closed).
+Base upstream release: **[Radiance `v2.14.0`](https://codeberg.org/StillDeadcode/radiance/src/tag/v2.14.0)** (`9de96b5f`, ABI `54`). Carrying **11** upstream PRs (0 open).
 
 | Upstream PR | Author | Area | What It Adds | Live Upstream Status |
 | --- | --- | --- | --- | --- |
-| [#1681](https://codeberg.org/StillDeadcode/radiance/pulls/1681) | gregnetau | Device / Host Pinning | Lock ROCr shared host ranges and warn when vm.compact_unevictable_allowed=1 | Open upstream |
-| [#1680](https://codeberg.org/StillDeadcode/radiance/pulls/1680) | bakon | Config / Prefill Staging | Add --prefill-staging on\|off flag (extended in vram_budget.cpp + engine_bringup.cpp to skip ring reservation) | Open upstream |
-| [#1657](https://codeberg.org/StillDeadcode/radiance/pulls/1657) | ErikBAndersen | Muse Glimmer / libr4d | Windowed decode rows (gqa16w) for sliding layers at q_len <= 16 | Open upstream |
-| [#1649](https://codeberg.org/StillDeadcode/radiance/pulls/1649) | sodre90 | libr4d / DeepSeek V4.1 | Keep fast index_score and 2-level index_topk active past 262,144 positions | Open upstream |
-| [#1645](https://codeberg.org/StillDeadcode/radiance/pulls/1645) | gostar | libr4d / Pixtral Vision | Sweep all M bands per N-tile for M>=2048 in gemm_bf16_nt_tiled | Open upstream |
-| [#1644](https://codeberg.org/StillDeadcode/radiance/pulls/1644) | gostar | libr4d / Pixtral Vision | Generalize 1-pass WMMA FlashAttention embed_attn to head_dim 128 | Open upstream |
-| [#1643](https://codeberg.org/StillDeadcode/radiance/pulls/1643) | gostar | NemoChonk / Pixtral Vision | Run replicated Pixtral encoder only on stage lead rank | Open upstream |
-| [#1641](https://codeberg.org/StillDeadcode/radiance/pulls/1641) | foolian25 | Engine / Bringup | Fix TpCardPause self-deadlock loading an n-gram model next to a resident engine | Open upstream |
-| [#1675](https://codeberg.org/StillDeadcode/radiance/pulls/1675) | demilenos | Muse Glimmer / libr4d | Fuse attention gating and rotated o_proj quantisation via gate_had_quant_i8g | Open upstream |
-| [#1673](https://codeberg.org/StillDeadcode/radiance/pulls/1673) | gregnetau | Device / Host Pinning | Advise MADV_NOHUGEPAGE after pin_pieces locks host memory to stop khugepaged stalls | Open upstream |
-| [#1672](https://codeberg.org/StillDeadcode/radiance/pulls/1672) | gregnetau | libr4d / DeepSeek V4.1 | Walk live experts in r4d_ggml_wmma_moe at every decode height when sharded across ranks | Open upstream |
-| [#1668](https://codeberg.org/StillDeadcode/radiance/pulls/1668) | Pearcenator (vick2djax) | libquant / GPTQ TCQ | Refuse tcq_order=1 with tcq_colf=1 (prevents un-unpermuted scale.col) | Open upstream |
-| [#1581](https://codeberg.org/StillDeadcode/radiance/pulls/1581) | Pearcenator (vick2djax) | DSpark / DeepSeek | Truncate DSpark post-backbone head, top-k, and walk to draft-depth-max | Closed upstream (review) |
-| [#1430](https://codeberg.org/StillDeadcode/radiance/pulls/1430) | Pearcenator (vick2djax) | DeepSeek V4.1 / Scheduler | History-end chat snapshots, helper-thread Engram gather-ahead, and checkpoint-guarded CED prefill skip | Closed upstream (review) |
-| [#1537](https://codeberg.org/StillDeadcode/radiance/pulls/1537) | gostar | TP4 Collectives | all_reduce2: pack two messages through one exact TP4 collective | Closed upstream (review) |
-| [#1561](https://codeberg.org/StillDeadcode/radiance/pulls/1561) | ErikBAndersen | Engine / Offloaded Prefill | Choose prefill chunk size from host-tiered expert traffic with mid-chunk resume checkpoints | Closed upstream (review) |
-| [#1493](https://codeberg.org/StillDeadcode/radiance/pulls/1493) | ErikBAndersen | Engram / Host Pinning | Pin the n-gram table's host copy alongside its disk read | Closed upstream (review) |
-| [#1495](https://codeberg.org/StillDeadcode/radiance/pulls/1495) | meeow | Muse Glimmer / libr4d | Extend gemm_i8a8_multi_m16 to group=256 (IQ8R) and fuse Q+gate+K+V | Open upstream |
-| [#1590](https://codeberg.org/StillDeadcode/radiance/pulls/1590) | demilenos | Prefix Cache | Prefer keeping checkpoints needed by queued text requests | Closed upstream (review) |
-| [#1761](https://codeberg.org/StillDeadcode/radiance/pulls/1761) | meeow | libr4d / Int8 Prefill GEMM | Fold int8 prefill GEMM FMA epilogue in r4d_gemm_8a8_prefill.h | Open upstream |
-| [#1706](https://codeberg.org/StillDeadcode/radiance/pulls/1706) | meeow | libr4d / MLA Attention | 4-wave split-K QK WMMA and direct fragT PV in r4d_mla.hip and plugin/glm | Open upstream |
-| [#1703](https://codeberg.org/StillDeadcode/radiance/pulls/1703) | meeow | libr4d / QSA & Prefill Grids | 1D QSA score and prefill GEMM grids with bounds checks | Open upstream |
-| [#1705](https://codeberg.org/StillDeadcode/radiance/pulls/1705) | ErikBAndersen | libgeneric / Chained Decode | Add r4dchain support on 9 hot decode rows in libgeneric | Open upstream |
-| [#1752](https://codeberg.org/StillDeadcode/radiance/pulls/1752) | ErikBAndersen | Core / Tiered Expert Mover | Track per-class demand_mean_by_class_ in core/place/mover | Open upstream |
-| [#1751](https://codeberg.org/StillDeadcode/radiance/pulls/1751) | ErikBAndersen | Core / Prefill Staging | Recycle prefill staging slots across steps | Open upstream |
-| [#1730](https://codeberg.org/StillDeadcode/radiance/pulls/1730) | Hermsi1337 | Core / Expert Prefetch | Fix BF16 sigmoid router expert-prefetch decoding | Open upstream |
-| [#1745](https://codeberg.org/StillDeadcode/radiance/pulls/1745) | StillDeadcode | Muse Glimmer / Chat | Fix Muse Glimmer 1.5 long-conversation HTTP 400 and template edge cases | Open upstream |
-| [#1767](https://codeberg.org/StillDeadcode/radiance/pulls/1767) | StillDeadcode | Chat Template / Tool Parsing | 20x faster template rendering and tool-channel text preservation | Open upstream |
-| [#1781](https://codeberg.org/StillDeadcode/radiance/pulls/1781) | StillDeadcode | Prefix Cache / Checkpoints | Cold-prefill checkpoint handling fixes | Open upstream |
-| [#1708](https://codeberg.org/StillDeadcode/radiance/pulls/1708) | sodre90 | Engine / Fleet AR Scratch | Park and restore AR VRAM scratch across exclusive model switches | Open upstream |
-| [#1685](https://codeberg.org/StillDeadcode/radiance/pulls/1685) | meeow | libr4d / DSA Indexer | 4x-reuse dsa_token_score8 with NT K-cache loads and 8-wave double-buffered tiled prefill | Open upstream |
-| [#1782](https://codeberg.org/StillDeadcode/radiance/pulls/1782) | ErikBAndersen | libr4d / DSA Top-2048 Select | Chained 1-pass top-2048 decode selection and selftest coverage | Open upstream |
-| [#1765](https://codeberg.org/StillDeadcode/radiance/pulls/1765) | StillDeadcode | Core / Shared Prefix Cache | Shared prefix cache across engines (--prefix-cache-shared) and rad-pshare tool | Open upstream |
+| [#1645](https://codeberg.org/StillDeadcode/radiance/pulls/1645) | gostar | libr4d / Pixtral Vision | Sweep all M bands per N-tile for M>=2048 in gemm_bf16_nt_tiled | Unchecked (API error) |
+| [#1581](https://codeberg.org/StillDeadcode/radiance/pulls/1581) | Pearcenator (vick2djax) | DSpark / DeepSeek | Truncate DSpark post-backbone head, top-k, and walk to draft-depth-max | Unchecked (API error) |
+| [#1430](https://codeberg.org/StillDeadcode/radiance/pulls/1430) | Pearcenator (vick2djax) | DeepSeek V4.1 / Scheduler | History-end chat snapshots, helper-thread Engram gather-ahead, and checkpoint-guarded CED prefill skip | Unchecked (API error) |
+| [#1537](https://codeberg.org/StillDeadcode/radiance/pulls/1537) | gostar | TP4 Collectives | all_reduce2: pack two messages through one exact TP4 collective | Unchecked (API error) |
+| [#1561](https://codeberg.org/StillDeadcode/radiance/pulls/1561) | ErikBAndersen | Engine / Offloaded Prefill | Choose prefill chunk size from host-tiered expert traffic with mid-chunk resume checkpoints | Unchecked (API error) |
+| [#1493](https://codeberg.org/StillDeadcode/radiance/pulls/1493) | ErikBAndersen | Engram / Host Pinning | Pin the n-gram table's host copy alongside its disk read | Unchecked (API error) |
+| [#1495](https://codeberg.org/StillDeadcode/radiance/pulls/1495) | meeow | Muse Glimmer / libr4d | Extend gemm_i8a8_multi_m16 to group=256 (IQ8R) and fuse Q+gate+K+V | Unchecked (API error) |
+| [#1590](https://codeberg.org/StillDeadcode/radiance/pulls/1590) | demilenos | Prefix Cache | Prefer keeping checkpoints needed by queued text requests | Unchecked (API error) |
+| [#1703](https://codeberg.org/StillDeadcode/radiance/pulls/1703) | meeow | libr4d / Prefill Grids (w4a8 remainder) | 1D prefill GEMM grid flattening in r4d_gemm_w4a8_prefill.hip (qsa_score/8a8_prefill/gemm_iqr merged in v2.14.0) | Unchecked (API error) |
+| [#1685](https://codeberg.org/StillDeadcode/radiance/pulls/1685) | meeow | libr4d / DSA Indexer | 4x-reuse dsa_token_score8 with NT K-cache loads and 8-wave double-buffered tiled prefill | Unchecked (API error) |
+| [#1765](https://codeberg.org/StillDeadcode/radiance/pulls/1765) | StillDeadcode | Core / Shared Prefix Cache | Shared prefix cache across engines (--prefix-cache-shared) and rad-pshare tool | Unchecked (API error) |
 
 **Lab-only stacks not yet PR'd upstream:**
 - **Native Apache-2.0 ktq_eblock Lossless BF16 Engram Codec:** Ported Dyluhn/ktquant PR #485 lossless 11-bit BF16 Engram block codec natively into libavx (embed_lookup_eblock), libquant (ktq_eblock), hyv4flash, and deepseek41 (PRs #86-#87)
-- **DeepSeek V4.1 V2 TP4 Stack (Waves 4-7C):** u1_pack10, fused ar_mhc_pcn_hq_tail, swiglu_clamped_had_quant_i8g, pitched-Y gemm_i8a8, 16 MiB weight prefetch, CHAIN_MAX_ROWS=64, lock-free EMA depth cut, 3+ width 0-spill pinning, RADIANCE_ENGRAM_ODIRECT=1, and opt-in RADIANCE_DS41_EFFORT_TIERS=1
-- **NemoChonk TP4 Super-Optimizations & Upstream Safety Guards:** Fused wres_write_read_rmsnorm_had_quant_i8g (toggleable via RADIANCE_ML5_WRN_FUSE=0|1), Wave 1C group=128 ar_rmsnorm_had_quant_i8g_4rank, #1515 router_fuse guard for sigmoid_logit n_group<=1, and 6 TP4 safety guards on merged #1592 ar_wres_write_4rank (wire!=0, alias, M/max_numel bounds, decode-only chaining, Wres4Args pad=0, min_coded slot_bytes floor)
-- **Lab Plugins, Configs & Benchmark Dashboard:** 20-cell DeepSeek & 8-model TP4 verified configs, tools/ds41_presets.py, plugin/glm (Hy4), out-of-tree OpenCast v2 ABI 53 build support, YAML/radisa CI checks, live Codeberg PR tracker, and interactive BetterBench dashboard
+- **DeepSeek V4.1 TP4 Stack (Compact 2.48 bpw & Flagship 3.19 bpw):** NF4 device-direct Engram with transient m.embd, per-n_seqs DraftConf StepCost isolation, u1_pack10, fused ar_mhc_pcn_hq_tail, swiglu_clamped_had_quant_i8g, pitched-Y gemm_i8a8, 16 MiB weight prefetch, CHAIN_MAX_ROWS=64, PR #47A <16 KiB register-cached sparse top-k, disk-Engram rank-skew & 45 s AR spin-deadline fix, system-scope mover dma_after_ L2 release, RADIANCE_DS41_PACK_KV=global, and opt-in RADIANCE_DS41_EFFORT_TIERS=1
+- **NemoChonk / Mistral Flash TP4 Super-Optimizations & Stability Guards:** Fused wres_write_read_rmsnorm_had_quant_i8g (toggleable via RADIANCE_ML5_WRN_FUSE=0|1), Wave 1C group=128 ar_rmsnorm_had_quant_i8g_4rank, PR #48 4-rank gather-AR-RMSNorm-Had-Quant (with single-gather ye cache and nbw<=8 cap), PR #50 zero-scratch r4d_ar_wres_word, multi-width MoE with parts>=2 dead-WG early-exit and narrow-cohort stride fix, #1515 router_fuse guard, 6 TP4 safety guards on ar_wres_write_4rank, PR #46A AQL cross-lane BARRIER=1, and GPU-completion-aware g_card_aux_sig auxiliary-stream barrier guard (GitHub Issue #38)
+- **Lab Plugins, Configs & Benchmark Dashboard:** 21-rig DeepSeek V3 Compact & Flagship matrices + 9-model TP4/TP2 verified configs (incl. PR #40 tp2-hy41-flash.yaml), tools/ds41_presets.py, plugin/glm (Hy4), out-of-tree OpenCast v2 ABI 54 build support (hc=3/CAST trailing-row taps), YAML/radisa CI checks, live Codeberg PR tracker, and interactive BetterBench dashboard
 
-_Auto-checked against Codeberg on Dec 25, 2026 at 4:35 PM CST via [`scripts/sync_upstream_prs.py`](scripts/sync_upstream_prs.py) (manifest: [`docs/carried_prs.json`](docs/carried_prs.json))._
+_Auto-checked against Codeberg on Dec 31, 2026 at 4:52 AM CST via [`scripts/sync_upstream_prs.py`](scripts/sync_upstream_prs.py) (manifest: [`docs/carried_prs.json`](docs/carried_prs.json))._
 <!-- UPSTREAM-PRS:END -->
 
 ## Recent Fix Release (`reasoning_effort` & `block-fp8` Refusal)
@@ -169,25 +147,35 @@ The [`stilldeadcode/radiance`](https://hub.docker.com/r/stilldeadcode/radiance) 
 ```sh
 docker pull stilldeadcode/radiance
 git clone https://codeberg.org/StillDeadcode/radiance.git
-cp -r radiance/deploy/compose ~/radiance-compose && cd ~/radiance-compose
-cp .env.example .env                 # set RADIANCE_MODELS, RADIANCE_API_KEY, device GIDs
+cp -r radiance/deploy ~/radiance-deploy && cd ~/radiance-deploy/compose
+cp .env.example .env && chmod 600 .env
+```
+
+In `.env`, set `RADIANCE_API_KEY` to a random string of your own (`openssl rand -hex 32`), `RADIANCE_MODELS` to the absolute path of your models directory, and `RADIANCE_UID`, `RADIANCE_GID`, `RENDER_GID` and `VIDEO_GID` as the comment there shows; Compose refuses to start without a key or the two device groups. Put a first model in that directory (here `~/models/rad`) and start the server:
+
+```sh
+mkdir -p ~/models/rad
+curl -L -C - -o ~/models/rad/minicpm5-2b-iq8r.rad \
+  https://huggingface.co/StillDeadcode/minicpm5-2b-iq8r/resolve/main/minicpm5-2b-iq8r.rad   # 3.3 GB
 docker compose -f tp2.yaml up -d     # tp1.yaml for 1 card, tp2.yaml for 2, tp4.yaml for 4
 ```
 
 Each compose file serves multiple models behind one port, loading and swapping them on demand ([`docs/MULTIMODEL.md`](docs/MULTIMODEL.md)). Edit the matching `tp*.radiance.yaml` to keep only the models you have. See [`docs/DOCKER.md`](docs/DOCKER.md) for standalone `docker run` and custom `docker/build.sh` targets.
 
-Send a request or open the web dashboard at `http://localhost:8000/`:
+Send a request, or open the web dashboard at `http://localhost:8000/`. `model` is an entry's name under `models:` in the `tp*.radiance.yaml`, not the container's file name; `minicpm5-2b` is in every one but `tp4.radiance.yaml`:
 
 ```sh
-curl -s localhost:8000/v1/chat/completions -H 'Content-Type: application/json' \
-  -d '{"model":"minicpm5-2b-iq8r","messages":[{"role":"user","content":"hi"}],"max_tokens":50}'
+KEY=$(grep ^RADIANCE_API_KEY= .env | cut -d= -f2-)
+curl -s localhost:8000/v1/chat/completions -H "Authorization: Bearer $KEY" \
+  -H 'Content-Type: application/json' \
+  -d '{"model":"minicpm5-2b","messages":[{"role":"user","content":"hi"}],"max_tokens":50}'
 ```
 
 ---
 
 ## Build from Source
 
-Requires Linux, git, CMake 3.21+, Ninja, and C++20 (tested with the `clang` shipped in ROCm 10.1; ROCm 7.2 is also supported; set `ROCM_PATH` if not `/opt/rocm`).
+Requires Linux, git, CMake 3.21+ (3.25+ for the `ctest --preset` commands [below](#test)), Ninja, and C++20 (tested with the `clang` shipped in ROCm 10.1; ROCm 7.2 is also supported; set `ROCM_PATH` if not `/opt/rocm`).
 
 ```sh
 git clone https://codeberg.org/StillDeadcode/radiance.git && cd radiance
@@ -195,6 +183,8 @@ git clone https://codeberg.org/StillDeadcode/radiance.git && cd radiance
 ./build.sh --no-hip                                        # host CPU backend only
 cmake -S . -B build -G Ninja -DRAD_GPU_TARGETS='gfx1201'   # cross-compile for specific targets
 ```
+
+> **Kernel speed:** with ROCm 10.1's stock compiler (LLVM 24) a source build compiles its device kernels with VOPD pairing off, so they can run slower than the Docker image's. See the [ROCm 10.1 note](docs/GUIDE.md#from-source) before comparing timings.
 
 To install, set `-DCMAKE_INSTALL_PREFIX=/opt/radiance` at initial configure time and run `cmake --install build`. (The compiled-in plugin search path comes from that prefix; from a build tree, set `RADIANCE_HOME=$PWD/build/radiance_home`.)
 
@@ -205,7 +195,7 @@ server:
   port: 8000
 models:
   minicpm5-2b-iq8r:
-    model: StillDeadcode/minicpm5-2b-iq8r   # local .rad, HF checkpoint dir, or HF repo id
+    model: StillDeadcode/minicpm5-2b-iq8r   # local .rad, HF checkpoint dir, or HF repo id (fetched with curl and jq)
 ```
 
 ```sh
@@ -239,8 +229,8 @@ Radiance serves self-contained `.rad` containers (weights, tokenizer, chat templ
 | Modality | Models | Pre-built Containers / Conversion |
 |---|---|---|
 | **Image** (`/v1/images/*`) | Qwen-Image 2.1 / Turbo, Qwen-Image-Edit-2511, MOSS-Image, Krea 2 Raw / Turbo, FLUX.3 [klein], FLUX.2 [klein], MiniMax-H3-Image, SDXL & finetunes, Anima, Z-Image / Turbo | [Qwen-Image 2.1](https://huggingface.co/StillDeadcode/radiance-qwen-image-2.1-iq8r) · [Turbo](https://huggingface.co/StillDeadcode/radiance-qwen-image-2.1-turbo-iq8r) · [Krea 2 Turbo](https://huggingface.co/StillDeadcode/krea-2-turbo-radiance-iq8r) · [FLUX.3](https://huggingface.co/StillDeadcode/radiance-flux-3-klein-iq8r) · `data/recipes/minimax-h3-image-i8.recipe` |
-| **Image Upscalers** (`/v1/images/edits`) | ESRGAN, RealPLKSR, DAT, Kandinsky ImageSR 2.0 & Flash, SeedVR2 3B (clips too, through `/v1/videos`) | `rad-convert` (`data/recipes/*{esrgan,realplksr,dat,kandinsky-imagesr,seedvr2}*.recipe`) |
-| **Subject Masks** (`/v1/images/mask`) | U^2-Net (u2netp, u2net), IS-Net | `rad-convert` (`data/recipes/u2net-bf16.recipe`) |
+| **Image Upscalers** (`/v1/images/edits`) | ESRGAN, RealPLKSR, DAT, Kandinsky ImageSR 2.0 & Flash, SeedVR2 3B & 7B (clips too, through `/v1/videos`) | `rad-convert` (`data/recipes/*{esrgan,realplksr,dat,kandinsky-imagesr,seedvr2}*.recipe`) |
+| **Subject Masks** (`/v1/images/mask`) | U^2-Net (u2netp, u2net), IS-Net, BEN2 | `rad-convert` (`data/recipes/u2net-bf16.recipe`, `ben2-bf16.recipe`) |
 | **Video** (`/v1/videos`) | MiniMax-H3 / FastH3 (stereo audio), LTX-2.5 (stereo audio), Wan 2.2 TI2V-5B, FlashVSR+ (upscaling) | [MiniMax-H3](https://huggingface.co/StillDeadcode/minimax-h3-i8) · [FastH3](https://huggingface.co/StillDeadcode/fasth3-8-step-v2-i8) · [LTX-2.5 Distilled](https://huggingface.co/StillDeadcode/radiance-ltx-2.5-distilled-iq8r) |
 | **Speech & Music** (`/v1/audio/speech`) | Breeze-TTS-2 (streaming + WS), Fish Audio drama-3, Ming-3.0-TTS 0.5B (streaming, voice design, zero-shot cloning), MiniMax-Music3 (44.1 kHz stereo) | [Breeze-TTS-2](https://huggingface.co/StillDeadcode/radiance-breeze-tts2-bf16) · [Music3](https://huggingface.co/StillDeadcode/minimax-music3-bf16) · [Ming-3.0-TTS 0.5B](https://huggingface.co/gostar77/ming-3.0-tts-0.5b-bf16-radiance) · `data/recipes/drama3-i8.recipe` · `data/recipes/ming3-tts-bf16.recipe` |
 | **3D Shape** (`/generate`) | Hunyuan3D-2 | `rad-convert` |

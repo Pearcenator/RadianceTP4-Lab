@@ -208,7 +208,7 @@ int r4d_qsa_score_h16_bf16_emit(long q, long bk, long bt, long cu, long nc, long
     const unsigned nbg = (unsigned)((nb + kWaves * kBPW - 1) / (kWaves * kBPW));
     const unsigned nmg = (unsigned)((M + kQT - 1) / kQT);
     const uint64_t gtot = (uint64_t)nbg * (uint64_t)nmg;
-    if (gtot == 0 || gtot > 0xFFFFFFFFull) return R4D_NO(RAD_E_SHAPE);
+    if (gtot == 0 || gtot > 0xFFFFFFFFull / kThreads) return R4D_NO(RAD_E_SHAPE);
 
 #define RAD_QSA_H16_E(V, CH_)                                                                     \
     emit_rc = R4D_EMIT(stream, (qsa_score_h16_kernel<V, CH_>), dim3((unsigned)gtot),              \

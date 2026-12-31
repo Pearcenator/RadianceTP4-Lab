@@ -643,7 +643,6 @@ __global__ __launch_bounds__(kThreads) void relu2_clamped_had_quant_i8g_live_ker
     }
     if (CH::on) r4d_chain_done();
 }
-
 /* ================================================================== wres_read_had_quant_i8g */
 /* One block (8 waves = 256 threads) per row. For n <= 4096 (NemoChonk's 3072 = 24 groups = 3
  * groups/wave), each lane caches its collapsed bf16 elements in registers so S is read exactly

@@ -466,7 +466,12 @@ struct Lin : LinearQ {
             form = code_form(b, wn);
             Codes* c = codes_of(b);
             if (!c) return RAD_E_INVAL;
-            if (fed_codes && fed_codes->q8 && fed_codes->s8 && fed_codes->g8 == form.g8 &&
+            if (a.q8 && a.s8) {
+                q8 = a.q8;
+                s8 = a.s8;
+                g8 = a.g8;
+                fed = a.q8_fed;
+            } else if (fed_codes && fed_codes->q8 && fed_codes->s8 && fed_codes->g8 == form.g8 &&
                 fed_codes->q8_rot == form.rot) {
                 q8 = fed_codes->q8;
                 s8 = fed_codes->s8;
@@ -648,7 +653,7 @@ struct Trunk {
 enum { kjRows4 = 128 };
 inline int64_t junction_ar_rows(int world, int64_t max_tok) {
     if (world != 4) return 0;
-    return kjRows4 < max_tok ? kjRows4 : max_tok;
+    return (int64_t)kjRows4 < max_tok ? (int64_t)kjRows4 : max_tok;
 }
 
 struct Junction {

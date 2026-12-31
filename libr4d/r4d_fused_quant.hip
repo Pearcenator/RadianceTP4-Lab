@@ -915,6 +915,11 @@ __device__ __forceinline__ void gated_quant_fp8_body(R4D_GQ_PARAMS) {
                         const float ua = ucap > 0.0f ? ucap * tanhf(uv / ucap) : uv;
                         h = f2bf(ga * (1.0f / (1.0f + expf(-g))) * ua);
                     } else if constexpr (ACT == 4) {
+                        /* tanh-GELU matching ref_common.h act_gelu_tanh (single bf16 round). */
+                        const float k0 = 0.7978845608028654f, k1 = 0.044715f;
+                        const float a = 0.5f * g * (1.0f + tanhf(k0 * (g + k1 * g * g * g)));
+                        h = f2bf(a * bf2f(ub[j]));
+                    } else if constexpr (ACT == 5) {
                         /* swiglu_clamped: silu(min(gate, limit)) * clamp(up, -limit, limit), one
                          * bf16 rounding before Hadamard/quantisation, byte-identical to
                          * swiglu_clamped + had_quant_act_i8g / quant_act_fp8. */
@@ -1097,6 +1102,10 @@ __device__ __forceinline__ void gated_quant_fp8_g32_body(R4D_GQ_PARAMS) {
                     const float uv = bf2f(ub[j]);
                     const float ua = ucap > 0.0f ? ucap * tanhf(uv / ucap) : uv;
                     h = f2bf(ga * (1.0f / (1.0f + expf(-g))) * ua);
+                } else if constexpr (ACT == 4) {
+                    const float k0 = 0.7978845608028654f, k1 = 0.044715f;
+                    const float a = 0.5f * g * (1.0f + tanhf(k0 * (g + k1 * g * g * g)));
+                    h = f2bf(a * bf2f(ub[j]));
                 } else {
                     const float a = ACT == 0 ? g / (1.0f + expf(-g)) : 1.0f / (1.0f + expf(-g));
                     h = f2bf(a * bf2f(ub[j]));
@@ -1401,7 +1410,7 @@ __device__ __forceinline__ void fq_archk_publish_nw(
     hck = fq_wave_sum_u32(hck);
     if (lane == 0u) s_ck[wave] = hck;
     if (drain == 1 || late) __threadfence_system();
-    else if (drain == 3) asm volatile("s_wait_storecnt 0x0" ::: "memory");
+    else asm volatile("s_wait_storecnt 0x0" ::: "memory");
     r4d_lds_barrier();
     if (tid == 0u) {
         unsigned int t = 0u;
@@ -1431,7 +1440,7 @@ __device__ __forceinline__ void fq_archk_publish(
     hck = fq_wave_sum_u32(hck);
     if (lane == 0u) s_ck[wave] = hck;
     if (drain == 1 || late) __threadfence_system();
-    else if (drain == 3) asm volatile("s_wait_storecnt 0x0" ::: "memory");
+    else asm volatile("s_wait_storecnt 0x0" ::: "memory");
     r4d_lds_barrier();
     if (tid == 0u) {
         unsigned int t = 0u;
@@ -1931,7 +1940,7 @@ __device__ __forceinline__ void fq_word_handshake_prefetch_nw(
     hck = fq_wave_sum_u32(hck);
     if (lane == 0u) s_wput[wave] = hck;
     if (drain == 1 || late) __threadfence_system();
-    else if (drain == 3) asm volatile("s_wait_storecnt 0x0" ::: "memory");
+    else asm volatile("s_wait_storecnt 0x0" ::: "memory");
     r4d_lds_barrier();
     if (tid == 0u) {
         unsigned int t = 0u;
@@ -2004,7 +2013,7 @@ __device__ __forceinline__ void fq_word_handshake_prefetch(
     hck = fq_wave_sum_u32(hck);
     if (lane == 0u) s_wput[wave] = hck;
     if (drain == 1 || late) __threadfence_system();
-    else if (drain == 3) asm volatile("s_wait_storecnt 0x0" ::: "memory");
+    else asm volatile("s_wait_storecnt 0x0" ::: "memory");
     r4d_lds_barrier();
     if (tid == 0u) {
         unsigned int t = 0u;
@@ -2365,8 +2374,8 @@ __global__ __launch_bounds__(768) void ar_rmsnorm_quant_reg_direct_kernel(FqArKa
             if constexpr (WPT == 1) {
                 vp = v[0]; mp = m[0];
             } else if constexpr (WPT == 2) {
-                vp = (p == 0) ? v[0] : v[1];
-                mp = (p == 0) ? m[0] : m[1];
+                if (p == 0) { vp = v[0]; mp = m[0]; }
+                else        { vp = v[1]; mp = m[1]; }
             } else {
                 if (p == 0)      { vp = v[0]; mp = m[0]; }
                 else if (p == 1) { vp = v[1]; mp = m[1]; }
@@ -2382,7 +2391,7 @@ __global__ __launch_bounds__(768) void ar_rmsnorm_quant_reg_direct_kernel(FqArKa
             if constexpr (RES) {
                 r4d_u32x4 rvp;
                 if constexpr (WPT == 1)      rvp = rv[0];
-                else if constexpr (WPT == 2) rvp = (p == 0) ? rv[0] : rv[1];
+                else if constexpr (WPT == 2) { if (p == 0) rvp = rv[0]; else rvp = rv[1]; }
                 else {
                     if (p == 0)      rvp = rv[0];
                     else if (p == 1) rvp = rv[1];
@@ -3595,8 +3604,8 @@ __global__ __launch_bounds__(768) void ar_gather_rmsnorm_quant_reg_direct_kernel
             if constexpr (WPT == 1) {
                 vp = v[0]; mp = m[0];
             } else if constexpr (WPT == 2) {
-                vp = (p == 0) ? v[0] : v[1];
-                mp = (p == 0) ? m[0] : m[1];
+                if (p == 0) { vp = v[0]; mp = m[0]; }
+                else        { vp = v[1]; mp = m[1]; }
             } else {
                 if (p == 0)      { vp = v[0]; mp = m[0]; }
                 else if (p == 1) { vp = v[1]; mp = m[1]; }
@@ -4617,7 +4626,7 @@ struct FqGatherWideKargs {
     uint16_t*         y;
     uint16_t*         x_out;
     R4DArWidePeers<int4, WS - 1> peers;
-    const int4*       my_base;
+    int4*             my_base;
     unsigned int*     my_flags;
     unsigned int*     seq_ctrs;
     long long*        gate;
@@ -4667,21 +4676,28 @@ __global__ __launch_bounds__(THR) void ar_gather_rmsnorm_had_quant_i8g_4rank_ker
     const unsigned int parity = s_slot;
     const int rank = K_arg.rank;
     const int wpr = (int)(K_arg.n >> 3);
+    const bool one_row = (r1 - r0 == 1);
     {
         int4* ps[NPEERS];
 #pragma unroll
         for (int p = 0; p < NPEERS; ++p)
             ps[p] = K_arg.peers.scratch[p] +
                     ((size_t)parity * WS + rank) * (size_t)K_arg.slot_stride16;
+        /* Keep our local gathered word so the post-handshake fold never re-gathers `ye`:
+         * single-row blocks stash it directly in LDS (`rowbuf`); multi-row blocks stash it in
+         * this rank's own unused slot (`rank`) of `my_base` (local VRAM / L2). */
+        int4* const my_slot = K_arg.my_base +
+                              ((size_t)parity * WS + rank) * (size_t)K_arg.slot_stride16;
         for (int row = r0; row < r1; ++row) {
             for (int k = (int)tid; k < wpr; k += (int)THR) {
                 const int4 v = fq_gather_word8<EW_F32, TOPK, false>(
                     K_arg.ye, K_arg.ew, K_arg.sorted_or_inv, nullptr, nullptr, row, 0,
                     K_arg.top_k, K_arg.ye_ld, K_arg.ew_ld, k);
+                if (one_row) ((int4*)rowbuf)[k] = v;
+                else         my_slot[(size_t)row * wpr + k] = v;
 #pragma unroll
                 for (int p = 0; p < NPEERS; ++p) ps[p][(size_t)row * wpr + k] = v;
             }
-            if (row + 1 < r1) __syncthreads();
         }
     }
     {
@@ -4707,9 +4723,8 @@ __global__ __launch_bounds__(THR) void ar_gather_rmsnorm_had_quant_i8g_4rank_ker
         const int x_wpr = (int)(K_arg.x_ld >> 3);
         for (int row = r0; row < r1; ++row) {
             for (int k = (int)tid; k < wpr; k += (int)THR) {
-                const int4 local = fq_gather_word8<EW_F32, TOPK, false>(
-                    K_arg.ye, K_arg.ew, K_arg.sorted_or_inv, nullptr, nullptr, row, 0,
-                    K_arg.top_k, K_arg.ye_ld, K_arg.ew_ld, k);
+                const int4 local = one_row ? ((const int4*)rowbuf)[k]
+                                           : src4[rank][(size_t)row * wpr + k];
                 float acc[8];
 #pragma unroll
                 for (int j = 0; j < 8; ++j) acc[j] = 0.0f;
@@ -5339,11 +5354,11 @@ static int gated_quant_fp8_launch(long gu, long y, long q, long s, int M, int n,
     if (!gu || !q || !s) return -1;
     if (M <= 0 || n <= 0) return -2;
     if (n % 4) return -3;
-    if (mode != 0 && mode != 1 && mode != 3 && mode != 4) return -5;
+    if (mode != 0 && mode != 1 && mode != 3 && mode != 4 && mode != 5) return -5;
     if (rot && (n % (int)kGroup)) return -6;
     if (wide && (!rot || !i8 || n % (2 * (int)kGroup))) return -6;
     if (g32 && (rot || i8 || wide)) return -6;
-    if (g32 && mode == 4 && (n % 32)) return -6;
+    if (g32 && mode == 5 && (n % 32)) return -6;
     if (ue8m0 && !g32) return -6;
     if (!gu_ld) gu_ld = 2 * n;
     if (!y_ld) y_ld = n;
@@ -5374,7 +5389,7 @@ static int gated_quant_fp8_launch(long gu, long y, long q, long s, int M, int n,
             gx  = (uint32_t)((M + rpb - 1) / rpb);
         }
     }
-    const bool ch = chain && (rot || g32 || mode == 4) && M <= (wide ? 64 : 64 * 16);
+    const bool ch = chain && M <= (wide ? 64 : 64 * 16);
 #define R4D_GQ_K(K_)                                                                            \
     emit_rc = R4D_EMIT(stream, K_, dim3(gx), dim3(thr),                                         \
                        0, (const uint16_t*)gu, (uint16_t*)y, (uint8_t*)q,                      \
@@ -5385,24 +5400,22 @@ static int gated_quant_fp8_launch(long gu, long y, long q, long s, int M, int n,
              if (live) R4D_GQ_K((r4dchain_gated_quant_g32<a, UE_, true>));                      \
              else      R4D_GQ_K((r4dchain_gated_quant_g32<a, UE_, false>));                     \
          } else R4D_GQ_K((gated_quant_fp8_g32_kernel<a, UE_>)); } while (0)
-#define R4D_GQ_R(a, R, I, SUB) R4D_GQ_K((gated_quant_fp8_kernel<a, R, I, SUB>))
-/* The rotated (or clamped SwiGLU) forms, plain or chained (LIVE=true invalidates scalar L0). */
+/* Plain or chained (LIVE=true invalidates scalar L0). */
 #define R4D_GQ_C(a, R, I, SUB)                                                                  \
     do { if (ch) {                                                                              \
              if (live) R4D_GQ_K((r4dchain_gated_quant<a, R, I, SUB, true>));                    \
              else      R4D_GQ_K((r4dchain_gated_quant<a, R, I, SUB, false>));                   \
-         } else R4D_GQ_R(a, R, I, SUB); } while (0)
+         } else R4D_GQ_K((gated_quant_fp8_kernel<a, R, I, SUB>)); } while (0)
 #define R4D_GQ_NOG32(a)                                                                         \
     do { if (wide) R4D_GQ_C(a, true, true, 2u);                                                 \
          else if (rot && i8) R4D_GQ_C(a, true, true, 1u);                                       \
          else if (rot) R4D_GQ_C(a, true, false, 1u);                                            \
-         else if (i8) R4D_GQ_R(a, false, true, 1u);                                             \
-         else if (a == 4) R4D_GQ_C(a, false, false, 1u);                                        \
-         else R4D_GQ_R(a, false, false, 1u); } while (0)
+         else if (i8) R4D_GQ_C(a, false, true, 1u);                                             \
+         else R4D_GQ_C(a, false, false, 1u); } while (0)
 #define R4D_GQ(a)                                                                               \
     do { if (g32) { if (ue8m0) R4D_GQ32(a, true); else R4D_GQ32(a, false); }                    \
          else R4D_GQ_NOG32(a); } while (0)
-    if (g32 && mode == 4) {
+    if (g32 && mode == 5) {
         if (ch) {
             if (ue8m0) {
                 if (live) R4D_GQ_K((r4dchain_swiglu_clamped_quant_fp8_g32<true, true>));
@@ -5422,12 +5435,12 @@ static int gated_quant_fp8_launch(long gu, long y, long q, long s, int M, int n,
         }
     } else if (mode == 0) R4D_GQ(0);
     else if (mode == 1)   R4D_GQ(1);
-    else if (mode == 4)   R4D_GQ_NOG32(4);
-    else                  R4D_GQ(3);
+    else if (mode == 3)   R4D_GQ(3);
+    else if (mode == 4)   R4D_GQ(4);
+    else                  R4D_GQ_NOG32(5);
 #undef R4D_GQ
 #undef R4D_GQ_NOG32
 #undef R4D_GQ_C
-#undef R4D_GQ_R
 #undef R4D_GQ32
 #undef R4D_GQ_K
     if (emit_rc != RAD_OK) return -4;
@@ -6442,7 +6455,7 @@ extern "C" int r4d_ar_gather_rmsnorm_had_quant_i8g_4rank(
     K.y              = (uint16_t*)y;
     K.x_out          = (uint16_t*)x_out;
     K.peers          = peers;
-    K.my_base        = (const int4*)my_scratch;
+    K.my_base        = (int4*)my_scratch;
     K.my_flags       = (unsigned int*)my_flags;
     K.seq_ctrs       = (unsigned int*)seq_ctrs;
     K.gate           = (long long*)gate;
@@ -6783,7 +6796,7 @@ extern "C" int r4d_rad_rmsnorm_had_quant_i8g(const RadArgs* a, RadStream s) {
 }
 
 /* The gate's activation: `act` by name overrides `mode` (libr4d's integer: 0 silu, 1 sigmoid,
- * 2 none, 3 situ) when both are given. Returns -1 for an unknown name. */
+ * 2 none, 3 situ, 4 gelu_tanh) when both are given. Returns -1 for an unknown name. */
 static int act_mode(const RadArgs* a, int dflt) {
     const char* act = r4d_gets(a, "act");
     if (!act) return (int)r4d_geti_or(a, "mode", dflt);
@@ -6791,6 +6804,7 @@ static int act_mode(const RadArgs* a, int dflt) {
     if (!std::strcmp(act, "sigmoid")) return 1;
     if (!std::strcmp(act, "none")) return 2;
     if (!std::strcmp(act, "situ")) return 3;
+    if (!std::strcmp(act, "gelu_tanh")) return 4;
     return -1;
 }
 
@@ -6829,7 +6843,7 @@ static int rad_gated_quant_fp8(const RadArgs* a, RadStream stream, bool rot, boo
     const long long yp = y ? r4d_row_pitch(y) : 0;
     if (gp < 0 || qp < 0 || sp < 0 || yp < 0) return R4D_NO(RAD_E_STRIDE);
     const int mode = act_mode(a, 0);                 /* silu: the gated MLP */
-    if (mode != 0 && mode != 1 && !(mode == 3 && ((rot && hi8) || g32)))
+    if (mode != 0 && mode != 1 && mode != 4 && !(mode == 3 && ((rot && hi8) || g32)))
         return R4D_NO(RAD_E_UNSUPPORTED);
     const double gcap = r4d_getf(a, "gate_cap", 0.0), ucap = r4d_getf(a, "up_cap", 0.0);
     if (!(gcap >= 0.0) || !(ucap >= 0.0) || !std::isfinite(gcap) || !std::isfinite(ucap))
@@ -6895,7 +6909,7 @@ static int rad_swiglu_clamped_quant(const RadArgs* a, RadStream stream, bool rot
     const bool ue8m0 = !rot && r4d_geti_or(a, "ue8m0", 0) != 0;
     if (ue8m0 && !g32) return R4D_NO(RAD_E_UNSUPPORTED);
     const int e = gated_quant_fp8_launch(r4d_addr(gu), y ? r4d_addr(y) : 0, r4d_addr(q),
-                                         r4d_addr(sc), (int)M, (int)K, 4, (int)gp, (int)yp,
+                                         r4d_addr(sc), (int)M, (int)K, 5, (int)gp, (int)yp,
                                          (int)qp, (int)sp, stream, rot, rot, wide,
                                          r4d_geti_or(a, "chain", 0) != 0, (float)lim, (float)lim,
                                          g32, ue8m0, lv ? (const int32_t*)lv->data : nullptr);

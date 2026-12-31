@@ -24,7 +24,7 @@ __global__ void validate_cu(const int* x, int64_t stride, int M, int extra, int 
     const int64_t b = x[(int64_t)s * stride], e = x[(int64_t)(s + 1) * stride];
     ok = ok && b >= 0 && e > b && e <= M && e - b <= limit;
   }
-  if (!ok) __builtin_trap();
+  if (!ok) return;
   *valid = 1;
 }
 
@@ -45,7 +45,7 @@ __global__ __launch_bounds__(32) void attention(const uint16_t* q, const uint16_
   for (int t = 0; t < D / 16; ++t) {
     typename BF::frag f;
     for (int e = 0; e < 8; ++e)
-      f[e] = __builtin_bit_cast(__bf16, q[(int64_t)qr * ql + head * D + t * 16 + h * 8 + e]);
+      BF::set(f, e, __builtin_bit_cast(__bf16, q[(int64_t)qr * ql + head * D + t * 16 + h * 8 + e]));
     qf[t] = f;
   }
   __shared__ uint16_t sv[D][24];
@@ -71,7 +71,7 @@ __global__ __launch_bounds__(32) void attention(const uint16_t* q, const uint16_
           typename BF::frag f;
           const int kr = min(kb + c, end - 1);
           for (int e = 0; e < 8; ++e)
-            f[e] = __builtin_bit_cast(__bf16, k[(int64_t)kr * kl + kh * D + t * 16 + h * 8 + e]);
+            BF::set(f, e, __builtin_bit_cast(__bf16, k[(int64_t)kr * kl + kh * D + t * 16 + h * 8 + e]));
           s = BF::wmma(f, qf[t], s);
         }
       }
@@ -112,11 +112,11 @@ __global__ __launch_bounds__(32) void attention(const uint16_t* q, const uint16_
       __syncthreads();
       typename BF::frag pf;
       for (int e = 0; e < 8; ++e)
-        pf[e] = __builtin_bit_cast(__bf16, f32_to_bf16(p[e] / denom));
+        BF::set(pf, e, __builtin_bit_cast(__bf16, f32_to_bf16(p[e] / denom)));
       for (int t = 0; t < D / 16; ++t) {
         typename BF::frag vf;
         for (int e = 0; e < 8; ++e)
-          vf[e] = __builtin_bit_cast(__bf16, sv[t * 16 + c][h * 8 + e]);
+          BF::set(vf, e, __builtin_bit_cast(__bf16, sv[t * 16 + c][h * 8 + e]));
         acc[t] = BF::wmma(vf, pf, acc[t]);
       }
       __syncthreads();

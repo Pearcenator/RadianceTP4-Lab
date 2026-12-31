@@ -424,6 +424,16 @@ struct RowCache {
         if (data) ::munmap(data, rows * (size_t)n);
     }
 
+    void publish_slot(int64_t slot, uint64_t key, const uint8_t* src, long long n_bytes) {
+        std::memcpy(data + (size_t)slot * (size_t)n_bytes, src, (size_t)n_bytes);
+        ref[slot].store(1, std::memory_order_relaxed);
+        word[slot].store(ready(key), std::memory_order_release);
+    }
+
+    void abandon_slot(int64_t slot) {
+        word[slot].store(EMPTY, std::memory_order_release);
+    }
+
     /* Dekker-ordered publish/wait so notify_all() (futex wake syscall) is skipped when nobody
      * is waiting. */
     void notify_published() {
@@ -597,6 +607,7 @@ struct TableFile {
     FileKey                    key{};
     long long                  size  = 0;
     std::shared_ptr<OpenFile>  file;
+    /* Lock-free fast cache for this mapping's row cache (owned by `file->caches`; immutable `n`). */
     mutable std::atomic<RowCache*> cached_rc{nullptr};
 
     int       fd() const    { return file ? file->fd : -1; }
@@ -605,9 +616,11 @@ struct TableFile {
     RowCache* row_cache_fast(long long n) const {
         if (!file) return nullptr;
         if (RowCache* c = cached_rc.load(std::memory_order_acquire); c && c->n == n) return c;
-        RowCache* c = file->cache_for(n).get();
-        cached_rc.store(c, std::memory_order_release);
-        return c;
+        std::shared_ptr<RowCache> sp = file->cache_for(n);
+        if (!sp) return nullptr;
+        RowCache* raw = sp.get();
+        cached_rc.store(raw, std::memory_order_release);
+        return raw;
     }
 };
 
@@ -649,6 +662,7 @@ std::unique_ptr<TableFile> resolve_table_file(const uint8_t* p, long long n, boo
     bool found = false;
     uintptr_t end = 0;
     unsigned long long ino = 0, next_off = 0;
+    unsigned dev_maj = 0, dev_min = 0;
     std::string path;
     while (std::fgets(line, sizeof line, f)) {
         unsigned long long lo = 0, hi = 0, off = 0, inode = 0;
@@ -670,10 +684,12 @@ std::unique_ptr<TableFile> resolve_table_file(const uint8_t* p, long long n, boo
             t->off = (long long)off;
             end = (uintptr_t)hi;
             ino = inode;
+            dev_maj = dmaj;
+            dev_min = dmin;
             next_off = off + (hi - lo);
             path = name;
-        } else if ((uintptr_t)lo == end && inode == ino && name == path && off == next_off &&
-                   perms[0] == 'r' && makedev(dmaj, dmin) == t->key.dev) {
+        } else if ((uintptr_t)lo == end && dmaj == dev_maj && dmin == dev_min && inode == ino &&
+                   name == path && off == next_off && perms[0] == 'r') {
             end = (uintptr_t)hi;
             next_off = off + (hi - lo);
         } else {
@@ -874,34 +890,45 @@ struct ReadRing {
         if (cq_ring && cq_ring != sq_ring)    munmap(cq_ring, cq_sz);
         if (sq_ring)                          munmap(sq_ring, sq_sz);
         if (fd >= 0)                          ::close(fd);
-        sqes = nullptr; sq_ring = cq_ring = nullptr; fd = -1;
+        sqes = nullptr; sq_ring = cq_ring = nullptr; fd = -1; entries = 1;
     }
     ~ReadRing() { shut(); }
 
     /* Reads the aligned span holding each row of `r[0, count)` (count <= entries) into `bounce`,
-     * one span per `stride` bytes, submitting and waiting in one call. Short reads fail. */
+     * one span per `stride` bytes, submitting and waiting in one call. Reads shorter than the
+     * requested row fail; EOF padding past the row in the final aligned block is accepted. */
     int read_spans(const TableFile& tf, const SpanRead* r, unsigned count, long long n,
                    long long stride, uint8_t* bounce) {
         const long long A = tf.align();
         const int tfd = tf.fd();
         if (ring_sync_mode()) {
             for (unsigned i = 0; i < count; ++i) {
-                const long long a   = (long long)r[i].key & ~(A - 1);
-                const long long len = (((long long)r[i].key + n + A - 1) & ~(A - 1)) - a;
+                const long long a    = (long long)r[i].key & ~(A - 1);
+                const long long need = (long long)r[i].key - a + n;
+                const long long len  = (((long long)r[i].key + n + A - 1) & ~(A - 1)) - a;
                 uint8_t* dst = bounce + (size_t)i * stride;
                 for (long long off = 0; off < len;) {
                     const ssize_t got = ::pread(tfd, dst + off, (size_t)(len - off),
                                                 (off_t)(a + off));
-                    if (got <= 0) return RAD_E_IO;
+                    if (got < 0) {
+                        if (errno == EINTR) continue;
+                        return RAD_E_IO;
+                    }
+                    if (got == 0) {
+                        if (off >= need) break;
+                        return RAD_E_IO;
+                    }
                     off += got;
                 }
             }
             return RAD_OK;
         }
+        if (fd < 0) return RAD_E_IO;
         unsigned tail = __atomic_load_n(sq_tail, __ATOMIC_RELAXED);
         for (unsigned i = 0; i < count; ++i) {
             const long long a = (long long)r[i].key & ~(A - 1);
             const long long e = ((long long)r[i].key + n + A - 1) & ~(A - 1);
+            const long long need = (long long)r[i].key - a + n;
             const unsigned idx = tail & *sq_mask;
             io_uring_sqe* s = &sqes[idx];
             std::memset(s, 0, sizeof *s);
@@ -910,7 +937,7 @@ struct ReadRing {
             s->off       = (uint64_t)a;
             s->addr      = (uint64_t)(uintptr_t)(bounce + (size_t)i * stride);
             s->len       = (unsigned)(e - a);
-            s->user_data = (uint64_t)(e - a);
+            s->user_data = (uint64_t)need;
             sq_array[idx] = idx;
             ++tail;
         }
@@ -920,13 +947,26 @@ struct ReadRing {
         while (got < count) {
             const long rc = syscall(__NR_io_uring_enter, fd, to_submit, count - got,
                                     IORING_ENTER_GETEVENTS, nullptr, (size_t)0);
-            if (rc < 0 && errno != EINTR && errno != EAGAIN && errno != EBUSY) return RAD_E_IO;
+            if (rc < 0 && errno != EINTR && errno != EAGAIN && errno != EBUSY) {
+                const unsigned submitted = count - to_submit;
+                while (got < submitted) {
+                    const long drc = syscall(__NR_io_uring_enter, fd, 0u, submitted - got,
+                                             IORING_ENTER_GETEVENTS, nullptr, (size_t)0);
+                    if (drc < 0 && errno != EINTR && errno != EAGAIN && errno != EBUSY) break;
+                    unsigned h = __atomic_load_n(cq_head, __ATOMIC_RELAXED);
+                    const unsigned tl = __atomic_load_n(cq_tail, __ATOMIC_ACQUIRE);
+                    for (; h != tl; ++h, ++got) {}
+                    __atomic_store_n(cq_head, h, __ATOMIC_RELEASE);
+                }
+                if (to_submit > 0 || got < submitted) shut();
+                return RAD_E_IO;
+            }
             if (rc > 0) to_submit -= (unsigned)rc < to_submit ? (unsigned)rc : to_submit;
             unsigned h = __atomic_load_n(cq_head, __ATOMIC_RELAXED);
             const unsigned tl = __atomic_load_n(cq_tail, __ATOMIC_ACQUIRE);
             for (; h != tl; ++h, ++got) {
                 const io_uring_cqe& c = cqes[h & *cq_mask];
-                if (c.res < 0 || (uint64_t)c.res != c.user_data) status = RAD_E_IO;
+                if (c.res < 0 || (uint64_t)c.res < c.user_data) status = RAD_E_IO;
             }
             __atomic_store_n(cq_head, h, __ATOMIC_RELEASE);
         }
@@ -1421,7 +1461,7 @@ inline ReadRing* read_ring(int* why) {
     static thread_local bool tried = false;
     static thread_local int  err   = 0;
     static thread_local std::unique_ptr<ReadRing> r;
-    if (!tried) {
+    if (!tried || (r && r->fd < 0 && !ring_sync_mode())) {
         tried = true;
         std::unique_ptr<ReadRing> p(new ReadRing());
         if (p->init()) r = std::move(p);
@@ -1429,6 +1469,8 @@ inline ReadRing* read_ring(int* why) {
             err = p->err ? p->err : EIO;
             if (ring_sync_mode())
                 r = std::move(p);  /* The reader thread runs; its reads go through pread. */
+            else
+                r.reset();
         }
     }
     if (!r && why) *why = err;
@@ -1481,8 +1523,7 @@ int read_and_publish(const TableFile& tf, RowCache& rc, ReadRing& rr, Gather& g,
         const int rs = bounce ? rr.read_spans(tf, &reads[b], cnt, n, stride, bounce) : RAD_E_NOMEM;
         if (rs != RAD_OK) {
             for (size_t i = b; i < total; ++i)
-                if (reads[i].slot >= 0)
-                    rc.word[reads[i].slot].store(RowCache::EMPTY, std::memory_order_release);
+                if (reads[i].slot >= 0) rc.abandon_slot(reads[i].slot);
             rc.notify_published();
             return rs;
         }
@@ -1499,9 +1540,7 @@ int read_and_publish(const TableFile& tf, RowCache& rc, ReadRing& rr, Gather& g,
                 g.bdm.push_back(r.m);
                 continue;
             }
-            std::memcpy(rc.data + (size_t)r.slot * (size_t)n, row, (size_t)n);
-            rc.ref[r.slot].store(1, std::memory_order_relaxed);
-            rc.word[r.slot].store(RowCache::ready(r.key), std::memory_order_release);
+            rc.publish_slot(r.slot, r.key, row, n);
         }
         rc.notify_published();
         if (!g.bsrc.empty())
@@ -1798,32 +1837,40 @@ int stream_publish(const OpenFile& tf, RowCache& rc, ReadRing& rr, Gather& g,
                 g_urgent_reads.wait(u, std::memory_order_acquire);
             if (tf.cancelled.load(std::memory_order_acquire)) { status = RAD_E_STATE; break; }
             const SpanRead& r = reads[i];
-            const long long a   = (long long)r.key & ~(A - 1);
-            const long long len = (((long long)r.key + n + A - 1) & ~(A - 1)) - a;
+            const long long a    = (long long)r.key & ~(A - 1);
+            const long long need = (long long)r.key - a + n;
+            const long long len  = (((long long)r.key + n + A - 1) & ~(A - 1)) - a;
             bool ok = true;
             for (long long off = 0; off < len;) {
                 const ssize_t got = ::pread(tf.fd, bounce + off, (size_t)(len - off),
                                             (off_t)(a + off));
-                if (got <= 0) { ok = false; break; }
+                if (got < 0) {
+                    if (errno == EINTR) continue;
+                    ok = false;
+                    break;
+                }
+                if (got == 0) {
+                    if (off >= need) break;
+                    ok = false;
+                    break;
+                }
                 off += got;
             }
             if (!ok) { status = RAD_E_IO; break; }
             const uint8_t* row = bounce + (r.key & (uint64_t)(A - 1));
-            std::memcpy(rc.data + (size_t)r.slot * (size_t)n, row, (size_t)n);
-            rc.ref[r.slot].store(1, std::memory_order_relaxed);
-            rc.word[r.slot].store(RowCache::ready(r.key), std::memory_order_release);
+            rc.publish_slot(r.slot, r.key, row, n);
             landed[i] = 1;
             g_rows_read.fetch_add(1, std::memory_order_relaxed);
             rc.notify_published();
         }
         if (status != RAD_OK) {
             for (size_t i = 0; i < total; ++i)
-                if (!landed[i])
-                    rc.word[reads[i].slot].store(RowCache::EMPTY, std::memory_order_release);
+                if (!landed[i]) rc.abandon_slot(reads[i].slot);
             rc.notify_published();
         }
         return status;
     }
+    if (status == RAD_OK && rr.fd < 0) status = RAD_E_IO;
     for (size_t d = 0; d < depth; ++d) freebuf.push_back((uint32_t)(depth - 1 - d));
     size_t next = 0, inflight = 0;
     unsigned pending = 0;                       /* queued in the SQ, not yet submitted */
@@ -1875,13 +1922,11 @@ int stream_publish(const OpenFile& tf, RowCache& rc, ReadRing& rr, Gather& g,
             freebuf.push_back(buf);
             const SpanRead& r = reads[i];
             const long long a = (long long)r.key & ~(A - 1);
-            const long long e = ((long long)r.key + n + A - 1) & ~(A - 1);
-            if (c.res < 0 || (long long)c.res != e - a) { status = RAD_E_IO; continue; }
+            const long long need = (long long)r.key - a + n;
+            if (c.res < 0 || (long long)c.res < need) { status = RAD_E_IO; continue; }
             const uint8_t* row =
                 bounce + (size_t)buf * (size_t)stride + (r.key & (uint64_t)(A - 1));
-            std::memcpy(rc.data + (size_t)r.slot * (size_t)n, row, (size_t)n);
-            rc.ref[r.slot].store(1, std::memory_order_relaxed);
-            rc.word[r.slot].store(RowCache::ready(r.key), std::memory_order_release);
+            rc.publish_slot(r.slot, r.key, row, n);
             landed[i] = 1;
             ++got;
         }
@@ -1891,7 +1936,9 @@ int stream_publish(const OpenFile& tf, RowCache& rc, ReadRing& rr, Gather& g,
             rc.notify_published();
         }
     }
-    /* After an error, drain what is still in flight so the ring is clean for the next job. */
+    /* After an error, drain what is still in flight so the ring is clean for the next job.
+     * If draining fails with requests still in flight or unsubmitted, shut the ring down so
+     * kernel DMA into bounce is cancelled before bounce is reused or freed. */
     while (inflight) {
         const long rc_ = syscall(__NR_io_uring_enter, rr.fd, pending, 1u, IORING_ENTER_GETEVENTS,
                                  nullptr, (size_t)0);
@@ -1902,10 +1949,10 @@ int stream_publish(const OpenFile& tf, RowCache& rc, ReadRing& rr, Gather& g,
         for (; h != tl; ++h) --inflight;
         __atomic_store_n(rr.cq_head, h, __ATOMIC_RELEASE);
     }
+    if (inflight || pending) rr.shut();
     if (status != RAD_OK) {
         for (size_t i = 0; i < total; ++i)
-            if (!landed[i])
-                rc.word[reads[i].slot].store(RowCache::EMPTY, std::memory_order_release);
+            if (!landed[i]) rc.abandon_slot(reads[i].slot);
         rc.notify_published();
     }
     return status;
@@ -2401,10 +2448,10 @@ extern "C" int avx_layout_ngram(const RadParam* p, int n_p, int operand, const R
 
 /* ================= the instance: can this process read the table =================
  *
- * A bf16 gather reads misses through io_uring, so a process that cannot create a ring would fail
- * its first request after the whole model loaded. The instance checks at declare and refuses with
- * the reason. Gathers into other dtypes read the table as memory and need no ring. rad-convert
- * declares without instances, so a sandbox without io_uring can still convert models. */
+ * A bf16 gather reads misses through io_uring when available; if this process cannot create a
+ * ring, the instance logs once at declare and falls back to synchronous pread. Gathers into other
+ * dtypes read the table as memory and need no ring. rad-convert declares without instances, so a
+ * sandbox without io_uring can still convert models. */
 extern "C" int avx_init_ngram(const RadParam* p, int n_p, int rank, int world_size, void** out) {
     (void)rank;
     (void)world_size;

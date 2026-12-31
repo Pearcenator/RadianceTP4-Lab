@@ -38,6 +38,7 @@ class Cache {
     static bool eligible(const mm::Item& it, const RadEncoderDecl& e) {
         if (it.encoded || it.cancelled.load(std::memory_order_acquire) || it.seg_done ||
             e.modalities != RAD_MM_IMAGE || !e.out || e.n_aux != 0 ||
+            e.align_dim != 0 || e.bound_dim != 0 ||
             e.patch_dim <= 0 || e.merge <= 0 || e.n_embd <= 0 || e.n_embd > 65536 ||
             it.kind != mm::Kind::Image || it.grid_t != 1 || it.n_seg != 1 ||
             it.grid_h <= 0 || it.grid_w <= 0 || it.grid_h > 65536 || it.grid_w > 65536 ||

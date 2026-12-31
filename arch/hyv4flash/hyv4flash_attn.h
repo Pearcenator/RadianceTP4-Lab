@@ -853,13 +853,13 @@ struct Attn {
                         brow_slice(w.gate, g0, T - g0, vw), brow_slice(w.ag, g0, T - g0, vw));
         }
         out.step(c, act(w.ag), w.o, T, 0, 0, -1, fused_q);
+        /* After every attention launch of this layer (core/kvstream/stage.h). */
+        if (kb && kb->stream) kv_stage_next(c, kv, layer);
         if (fused_tail) return;
         issue_all_reduce(c, op_ar, w.o, T, s.n_embd);
         t_o_proj.step(c, brows(w.o, T), T);
         RAD_ISSUE_N(c, op_post_norm, T, brows(w.o, T), RAD_W(post_gain), brows(ya, T));
         t_out.step(c, brows(ya, T), T);
-        /* After every attention launch of this layer (core/kvstream/stage.h). */
-        if (kb && kb->stream) kv_stage_next(c, kv, layer);
     }
     void tail_taps(RadCtx* c, int64_t T) const {
         t_o_proj.step(c, brows(w.o, T), T);

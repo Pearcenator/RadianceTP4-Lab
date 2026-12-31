@@ -391,6 +391,7 @@ __global__ __launch_bounds__(wmma_threads(HEADS)) void latent_mqa_wmma_32k(typen
 #include <hip/hip_runtime.h>
 
 #include <algorithm>
+#include <atomic>
 #include <climits>
 #include <cmath>
 #include <cstdint>
@@ -2444,17 +2445,19 @@ constexpr int kSelLdsCap  = 8192;
 constexpr int kSelMaxM    = 64;
 
 static inline int select_lds_cap() {
-    static const int cap = [] {
-        int dev = 0;
-        if (hipGetDevice(&dev) != hipSuccess) return 0;
-        hipDeviceProp_t pr{};
-        if (hipGetDeviceProperties(&pr, dev) != hipSuccess) return 0;
-        const size_t stat = 4096;
-        if (pr.sharedMemPerBlock <= stat) return 0;
-        const size_t room = (pr.sharedMemPerBlock - stat) / sizeof(uint32_t);
-        return (int)(room < (size_t)kSelLdsCap ? room : (size_t)kSelLdsCap);
-    }();
-    return cap;
+    static std::atomic<int> caps[64];
+    int dev = 0;
+    if (hipGetDevice(&dev) != hipSuccess || dev < 0 || dev >= 64) return 0;
+    int cached = caps[dev].load(std::memory_order_acquire);
+    if (cached != 0) return cached < 0 ? 0 : cached;
+    hipDeviceProp_t pr{};
+    int out = 0;
+    if (hipGetDeviceProperties(&pr, dev) == hipSuccess && pr.sharedMemPerBlock > 4096) {
+        const size_t room = (pr.sharedMemPerBlock - 4096) / sizeof(uint32_t);
+        out = (int)(room < (size_t)kSelLdsCap ? room : (size_t)kSelLdsCap);
+    }
+    caps[dev].store(out > 0 ? out : -1, std::memory_order_release);
+    return out;
 }
 
 __device__ __forceinline__ uint32_t dsa_key_from_f32(float v) {
@@ -4177,9 +4180,7 @@ __device__ __forceinline__ void sel1_bitonic_sub128(uint32_t (&v)[4], bool asc, 
     for (int r = 0; r < 4; ++r) sel1_bitonic_sub32(v[r], asc, lane);
 }
 
-__device__ __forceinline__
-void dsa_token_select_1pass_body(TokenSelectArgs a) {
-    (void)a;
+__device__ __forceinline__ void dsa_token_select_1pass_body() {
     struct Sel1Lds {
         union {
             struct {
@@ -4981,12 +4982,12 @@ void dsa_token_select_1pass_body(TokenSelectArgs a) {
     if (t == 0) dsa_stg_i32(Sw->length + (long)m * Sw->len_s, 2048);
 }
 
-template <class CH = R4dUnchained>
-__global__ __launch_bounds__(kSel1Threads)
-void dsa_token_select_1pass_kernel(TokenSelectArgs a) {
-    if constexpr (CH::on) r4d_chain_wait();
-    dsa_token_select_1pass_body(a);
-    if constexpr (CH::on) r4d_chain_done();
+template <class CH>
+__global__ __launch_bounds__(kSel1Threads) void dsa_token_select_1pass_kernel(TokenSelectArgs a) {
+    if (CH::on) r4d_chain_wait();
+    (void)a;
+    dsa_token_select_1pass_body();
+    if (CH::on) r4d_chain_done();
 }
 
 /* ====================================================================== mla_attn_sparse */
@@ -6700,20 +6701,20 @@ static int token_select_impl(const RadArgs* a, RadStream s, bool batched) {
             (int)s_cols
         };
         const bool chain = r4d_geti_or(a, "chain", 0) != 0 && M <= 64;
-        const bool can_1pass = scores != nullptr && topk == 2048 && win == 0 && bs == 16 &&
-                               (((uintptr_t)scores->data & 15u) == 0u) && ((s_ld & 3L) == 0L) &&
-                               sc_lim >= kSel1MinCols;
-        if (can_1pass) {
-            if (chain)
-                return R4D_EMIT(s, dsa_token_select_1pass_kernel<r4dchain>, dim3((unsigned)M),
-                                dim3(kSel1Threads), 0, sargs);
+        const bool one_pass = scores != nullptr && topk == 2048 && win == 0 && bs == 16 &&
+                              (((uintptr_t)scores->data & 15u) == 0u) && ((s_ld & 3L) == 0L) &&
+                              sc_lim >= kSel1MinCols;
+        if (chain && one_pass)
+            return R4D_EMIT(s, dsa_token_select_1pass_kernel<r4dchain>, dim3((unsigned)M),
+                            dim3(kSel1Threads), 0, sargs);
+        if (chain)
+            return R4D_EMIT(s, dsa_token_select_batched_kernel<r4dchain>, dim3((unsigned)M),
+                            dim3(kSelThreads), 0, sargs);
+        if (one_pass) {
             const unsigned gx1 = r4d_cliff_rows((uint32_t)M, 1u, (uint32_t)(kSel1Threads / 32));
             return R4D_EMIT(s, dsa_token_select_1pass_kernel<R4dUnchained>, dim3(gx1),
                             dim3(kSel1Threads), 0, sargs);
         }
-        if (chain)
-            return R4D_EMIT(s, dsa_token_select_batched_kernel<r4dchain>, dim3((unsigned)M),
-                            dim3(kSelThreads), 0, sargs);
         const unsigned gx = r4d_cliff_rows((uint32_t)M, 1u, (uint32_t)(kSelThreads / 32));
         return R4D_EMIT(s, dsa_token_select_batched_kernel<R4dUnchained>, dim3(gx),
                         dim3(kSelThreads), 0, sargs);
