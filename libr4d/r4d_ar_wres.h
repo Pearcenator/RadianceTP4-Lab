@@ -93,9 +93,13 @@ __device__ __forceinline__ void r4d_ar_wres_apply(
     uv[2 * q + 1] = arw_bf((unsigned short)(wu[q] >> 16));
   }
   unsigned short* srow = s + (long)row * sld + i0;
+  /* Unroll over the fixed bound with a k >= ns break (as r4d_ar_wres_load_coeffs does):
+   * a runtime-bound loop indexes c.beta/c.gamma dynamically and forces the whole
+   * 64 B R4dArWresCoeff into private memory (68 B private_segment_fixed_size). */
 #pragma unroll
   for (int k = 0; k < R4D_ARWRES_MAX; ++k) {
-    if (k < ns) {
+    if (k >= ns) break;
+    {
       const float g = c.gamma[k], b = c.beta[k];
       const int4 in = p.h[k];
       const uint32_t w[4] = { (uint32_t)in.x, (uint32_t)in.y, (uint32_t)in.z, (uint32_t)in.w };
@@ -126,9 +130,13 @@ __device__ __forceinline__ void r4d_ar_wres_word(
     uv[2 * q + 1] = arw_bf((unsigned short)(wu[q] >> 16));
   }
   unsigned short* srow = s + (long)row * sld + i0;
+  /* Unroll over the fixed bound with a k >= ns break (as r4d_ar_wres_load_coeffs does):
+   * a runtime-bound loop indexes c.beta/c.gamma dynamically and forces the whole
+   * 64 B R4dArWresCoeff into private memory (68 B private_segment_fixed_size). */
 #pragma unroll
   for (int k = 0; k < R4D_ARWRES_MAX; ++k) {
-    if (k < ns) {
+    if (k >= ns) break;
+    {
       const float g = c.gamma[k], b = c.beta[k];
       int4* sp = reinterpret_cast<int4*>(srow + (long)k * n);
       const int4 in = *sp;

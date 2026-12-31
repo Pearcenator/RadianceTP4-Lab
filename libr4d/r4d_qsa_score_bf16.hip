@@ -423,7 +423,7 @@ static int r4d_qsa_score_bf16_emit(long q, long bk, long bt, long cu, long nc, l
         if (tpw < kMxMinTiles) tpw = kMxMinTiles;
         const unsigned gx = (unsigned)((tiles + tpw * kMxWaves - 1) / (tpw * kMxWaves));
         const uint64_t gtot = (uint64_t)gx * (uint64_t)qt;
-        if (gtot == 0 || gtot > 0xFFFFFFFFull) return R4D_NO(RAD_E_SHAPE);
+        if (gtot == 0 || gtot > 0xFFFFFFFFull / (kMxWaves * kWave)) return R4D_NO(RAD_E_SHAPE);
         const int vec = (out_ld % 4 == 0) && ((out & 15) == 0);
 #define RAD_QSA_MX_E(H, CH_)                                                                      \
         emit_rc = R4D_EMIT(stream, (qsa_score_mx_kernel<H, CH_>), dim3((unsigned)gtot),           \
@@ -448,7 +448,7 @@ static int r4d_qsa_score_bf16_emit(long q, long bk, long bt, long cu, long nc, l
     const unsigned nbg = (unsigned)((nb + kWaves * kBPW - 1) / (kWaves * kBPW));
     const unsigned nmg = (unsigned)((M + kQT - 1) / kQT);
     const uint64_t gtot = (uint64_t)nbg * (uint64_t)nmg;
-    if (gtot == 0 || gtot > 0xFFFFFFFFull) return R4D_NO(RAD_E_SHAPE);
+    if (gtot == 0 || gtot > 0xFFFFFFFFull / kThreads) return R4D_NO(RAD_E_SHAPE);
     /* Dims per lane (n / 32) are a template parameter: as a runtime value the dot is a rolled loop
      * and the block key a runtime-indexed array in scratch. The instantiations cover every n and
      * head count the checks admit (n % 32 == 0, n <= 256, heads <= 8). */

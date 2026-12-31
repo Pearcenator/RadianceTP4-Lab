@@ -206,7 +206,6 @@ static int read_cfg(Cfg& c, const RadModelMeta* m) {
     c.norm_topk = (int)gi(m, "expert_weights_norm", 1);
     {
         /* One clamp for every layer and arm; a per-layer schedule is refused. */
-        const std::vector<int64_t> dummy;
         const char* s = gs(m, "swiglu_clamp_exp");
         c.swiglu_limit = s && *s && *s != '[' ? std::atof(s) : 10.0;
     }
@@ -421,7 +420,7 @@ struct Layer {
  *                 the positions), while rope uses each row's own. The head: hc collapse with the last
  *                 stage's ffn gates, the stage's norm, the trunk's lm_head; the Markov bias
  *                 W2 . W1[prev] walked greedily over the head's top `cand` (dflash_select, as
- *                 arch/common/rad_block_ernie_dspark.h) into the proposal buffer. Every row predicts the token
+ *                 arch/ernie55/rad_block_ernie_dspark.h) into the proposal buffer. Every row predicts the token
  *                 after it (forward_head: logits[i] + bias(output_ids[i]) -> output_ids[i + 1]), so the
  *                 block is the depth.
  *   not applied   the confidence head (adaptive block length; it changes no proposal), and, by default,
@@ -634,6 +633,9 @@ struct Model {
      * default 0.95): read at declare so the boot note below states their effective values. */
     int dsp_cand = 32;
     double couple_qtemp = 0.95;
+    ~Model() {
+        if (ced_bounds_h) rad_dev_free(ced_bounds_h, RAD_MEM_HOST_PINNED);
+    }
     /* kTrimOnes: the shared arm's ones plane filled once a step, not once a layer. */
     rad_op shared_one = 0;
 };
@@ -806,8 +808,8 @@ static rad_weight lw(RadBuilder* b, Model& m, const char* name, int64_t n, int64
                        : wnh                    ? "codes,zero"
                                                 : "codes";
         std::string base(name);
-        const bool suffix = base.size() > 6 && base.compare(base.size() - 6, 6, ".weight") == 0;
-        if (suffix) base.resize(base.size() - 6);
+        const bool suffix = base.size() > 7 && base.compare(base.size() - 7, 7, ".weight") == 0;
+        if (suffix) base.resize(base.size() - 7);
         const char* sn = m.nm.f("%s.scale", base.c_str());
         const bool rowf = form != W8hForm::None && linear_w8h_rowf(e);
         /* IQ8R (`i8 * u8[1x256] * bf16[1x*] / fwht128`, a head): scale and scale.1, the scale at u8 */
@@ -1547,7 +1549,7 @@ static bool engram_ahead_on() {
     return on;
 }
 
-/* RADIANCE_DS41_ENGRAM_GATHER_AHEAD (default on; =0 turns it off): during chunk k, a helper thread
+/* RADIANCE_DS41_ENGRAM_GATHER_AHEAD (default off; =1 turns it on): during chunk k, a helper thread
  * gathers chunk k+1's Engram rows into a persistent runtime buffer, using the ahead ids ngram_ids
  * already hashes for it. At chunk k+1 the host gather compares the chunk's ids with the ids the
  * helper used and, on an exact match, copies those rows instead of gathering them; on any mismatch
@@ -1574,7 +1576,6 @@ static int64_t engram_ahead_rows(const Model& m, const RadBatch& batch) {
     }
     return std::min<int64_t>(batch.n_ahead, kAheadChunks * T);
 }
-
 /* The split of a step's index scoring over the attention ranks, in one gather of at most 1024 rows a
  * rank: `runs` runs of `R` rows each, so that rank k's rows start at k * runs * R. Zero where the
  * step is taller than that, or so small that every rank scoring all of it costs less than the
@@ -2296,7 +2297,8 @@ static int layer(RadBuilder* b, Model& m, Layer& L, int l) {
                                       RAD_F64("value", 0.0) },
                          {}, {}, { m.attn_out });
     } else {
-        if (!L.cn_a && !L.pcn_a) L.norm_a = rmsnorm(b, m, T, L.attn_norm, D, m.xcol, m.xn);
+        if (!L.cn_a && !L.pcn_a)
+            L.norm_a = rmsnorm(b, m, T, L.attn_norm, D, m.xcol, m.xn);
 
         /* ---- attention: the query, the window key */
         L.wq_a = lw(b, m, nm.f("blk.%d.attn_q_a.weight", l), c.q_lora, D, grp);
@@ -3365,6 +3367,7 @@ static int dsp_declare(RadBuilder* b, Model& m, const RadBuildCtx* ctx) {
     if (d.kv_bs < 1) return RAD_E_INVAL;
     for (const auto& L : d.st) DS_TRY(rad_bind_layer_kv(b, L.l, d.kv));
     if (m.zero) DS_TRY(rad_kv_group_zero(b, d.kv));
+    else if (m.aw == g.world && g.world > 1) DS_TRY(rad_kv_group_replicated(b, d.kv));
 
     /* ---- the query pass: [anchor, noise ...] embedded by the trunk's table into hc copies */
     const auto tt = m.wty.find(m.token);
@@ -3755,7 +3758,7 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
         if (v > 0.0 && v <= 1e6) m.couple_qtemp = v;
     }
     m.release = is_release(meta);
-    m.vl = ctx->max_enc_patches > 0;
+    m.vl = ctx->max_enc_patches > 0 && Ds41Vision::present(meta);
     m.n_stage = (int)gi(meta, "nextn_predict_layers", 0);
     naming = &m;
     DS_TRY(geometry(m, ctx));
@@ -3891,7 +3894,7 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
                      { m.token }, {}, { m.xcol });
     /* The encoder's rows overwrite the lookup before its reduction, so the all-reduce counts
      * each image row once (rank 0 holds them, the others zeros). */
-    if (ctx->max_enc_patches > 0) RAD_ARCH_TRY(m.mrows.declare(b, T, D, m.xcol));
+    if (m.vl) RAD_ARCH_TRY(m.mrows.declare(b, T, D, m.xcol));
     if (g.world > 1)
         m.embed_ar = op(b, "all_reduce",
                         { RAD_INT("world_size", g.world), RAD_RANGE("numel", D, T * D),
@@ -4113,6 +4116,17 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
                        { RAD_RANGE("M", 1, g.max_logit_rows), RAD_INT("n_vocab", g.n_vocab),
                          RAD_INT("n_embd", D), RAD_STR("dtype", "bf16") },
                        { m.head }, { m.logit_input }, { m.logits });
+    if (!m.head_op) return RAD_E_INVAL;
+    /* When every rank runs attention (no attention-zero ranks), every paged KV group holds
+     * identical n_head_kv=1 rows across all ranks; mark them replicated so the host tier keeps one
+     * copy per slot instead of world copies. */
+    if (m.aw == g.world && g.world > 1) {
+        if (m.win) DS_TRY(rad_kv_group_replicated(b, m.win));
+        for (const auto& kv : m.comp)
+            if (kv.second) DS_TRY(rad_kv_group_replicated(b, kv.second));
+        for (const auto& kv : m.index)
+            if (kv.second) DS_TRY(rad_kv_group_replicated(b, kv.second));
+    }
     /* The drafter after everything the trunk step issues (llama_fp8's rule: declaration order is
      * liveness, and its passes run behind the step). */
     if (m.dsp.on) DS_TRY(dsp_declare(b, m, ctx));
@@ -4711,7 +4725,7 @@ static void step(RadCtx* x, const RadBatch* batch) {
         return;
     }
     /* An encoder pass: one image's patches through the tower, no text tokens and no KV. */
-    if (batch->enc_n_patch > 0) {
+    if (batch->enc) {
         if (!m.vis.on) {
             rad_step_fail(x, "deepseek41: an encoder pass and no vision tower is declared (the "
                              "container carries no vision_config, or declare ran at max_enc_patches 0)");
@@ -4842,7 +4856,8 @@ static void step(RadCtx* x, const RadBatch* batch) {
     };
     if (m.engram_early_ids) issue_engram_ids();
 
-    RAD_ISSUE_N(x, m.embed, T, praw(batch->token_ids, RAD_I32, T), RAD_W(m.token), brows(m.xcol, T));
+    RAD_ISSUE_N(x, m.embed, T, praw(batch->token_ids, RAD_I32, T), RAD_W(m.token),
+                brows(m.xcol, T));
     m.mrows.step(x, batch, m.xcol, T);
     if (m.embed_ar) RAD_ISSUE_N(x, m.embed_ar, T * D, brows(m.xcol, T), RAD_NONE);
     for (int64_t i = 0; i < c.hc; ++i)

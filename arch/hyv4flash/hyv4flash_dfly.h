@@ -121,7 +121,7 @@ struct Dfly {
      * Never fails: a drafter that cannot be served is declared as the manifest and says why. */
     void configure(RadBuilder* b, const RadModelMeta* m, const Shape& s, const RadBuildCtx* ctx) {
         layers = s.dfly_layers;
-        want = layers > 0 && ctx->max_spec > 0;
+        want = layers > 0 && rad_ctx_draft_head(ctx);
         served = false;
         block_lo = 0;
         if (!want) return;
@@ -175,8 +175,9 @@ struct Dfly {
         fuse012 = false;
         if (fusion_mode && *fusion_mode) {
             if (!std::strcmp(fusion_mode, "fuse012")) fuse012 = true;
-            else if (!std::strcmp(fusion_mode, "slot0")) fuse012 = false;
-            else no("dfly_mtp_fusion '%s' is neither 'slot0' nor 'fuse012'", fusion_mode);
+            else if (!std::strcmp(fusion_mode, "slot0") || !std::strcmp(fusion_mode, "anchor"))
+                fuse012 = false;
+            else no("dfly_mtp_fusion '%s' is neither 'slot0', 'anchor' nor 'fuse012'", fusion_mode);
         }
         if (use_fuse012 == 1) {
             if (fusion_mode && *fusion_mode && !fuse012)
@@ -238,7 +239,10 @@ struct Dfly {
             if (s.world > 1 && s.n_vocab % s.world != 0)
                 no("vocab size %lld does not split evenly over %d ranks for logit_correction out_proj",
                    (long long)s.n_vocab, s.world);
-            if (lc_slots != 0 && lc_slots < depth)
+            if (lc_slots < 0)
+                no("dfly_logit_correction_num_slots %lld must be non-negative",
+                   (long long)lc_slots);
+            if (lc_slots > 0 && lc_slots < depth)
                 no("dfly_logit_correction_num_slots %lld is smaller than --num-speculative-tokens %lld",
                    (long long)lc_slots, (long long)depth);
         }
@@ -437,7 +441,7 @@ struct Dfly {
                op_silu = 0, op_silu_split = 0, op_add = 0, op_head = 0, op_lcast = 0, op_topk = 0,
                op_ctopk = 0, op_tok = 0, op_prev = 0, op_gcp = 0, op_ucp = 0;
         rad_op op_lc_scale = 0, op_lc_out = 0, op_lc_add = 0, op_lc_fused = 0;
-        rad_op op_rowk_lo = 0;   /* rowk at the short block's stride (rounds < block_lo - 1) */
+        rad_op op_rowk_lo = 0;   /* rowk at the short block's stride (rounds < lo_rounds) */
         rad_op op_couple = 0;
         rad_op op_gather = 0, op_merge = 0;   /* TP: the vocabulary shards' merge; 0 at one rank */
         Tap t_corr{}, t_logits{}, t_idx{}, t_val{};
@@ -472,12 +476,11 @@ struct Dfly {
     Proj p_fuse, c_g, c_u, c_d, c_out, p_head;
     rad_weight head_own = 0;
     rad_op op_rowk_1 = 0, op_zk = 0, op_hn = 0, op_base_head = 0;   /* every round's z rows, norm, and batched head */
-    rad_op op_embed = 0, op_row0 = 0, op_row1 = 0, op_row2 = 0, op_row1_lo = 0, op_row2_lo = 0,
-           op_ea = 0, op_ea_s = 0, op_th = 0, op_fen = 0, op_fhn = 0,
+    rad_op op_embed = 0, op_row0 = 0, op_row1 = 0, op_row2 = 0, op_row0_lo = 0, op_row1_lo = 0,
+           op_row2_lo = 0, op_ea = 0, op_ea_s = 0, op_th = 0, op_fen = 0, op_fhn = 0,
            op_fgate = 0, op_fgate1 = 0, op_fgate2 = 0, op_fadd = 0, op_fadd_s = 0,
            op_scatter = 0, op_scatter_s = 0, op_final = 0;
     rad_op op_final_add = 0;   /* the last add with the final norm in one launch */
-    rad_op op_row0_lo = 0;   /* row0 at the short block's stride */
     rad_op op_ident = 0;
     std::vector<Layer> lay;
     std::vector<Step> steps;
@@ -531,7 +534,7 @@ struct Dfly {
         kvg = sparse_group;
         final_hidden = fh;
         head = head_w;
-        W = s.ix_group_topk + 1 + depth / s.ix_pool;
+        W = s.ix_group_topk + std::max<int64_t>(2, (block + s.ix_pool - 1) / s.ix_pool);
         const int64_t S = g.max_seqs;
         Md = std::min<int64_t>(g.max_tok, S * block);
         /* The handles, all or nothing. */
@@ -683,13 +686,13 @@ struct Dfly {
             lbf = bf("logits_bf16", { S, Vr });
             logits = own_head ? lbf : decl_b(b, nm.f("dfly.logits"), RAD_F32, { S, Vr });
         }
+        prev = i32("prev", { S });
         cidx = i32("cand_idx", { S, R });
         /* f32: row_topk's and row_topk_merge's `val` is f32 by the op's contract (docs/OPS.md,
          * libref's shape hook), whatever the logits' dtype; libr4d's kernels write f32 there. A bf16
          * plane here took the card's 4-byte values in 2-byte slots (rows overlapping, the last ones
          * past the buffer): harmless to greedy proposals (ids only), fatal to a coupled law. */
         cval = decl_b(b, nm.f("dfly.cand_val"), RAD_F32, { S, R });
-        prev = i32("prev", { S });
         if (coupled) {
             /* The engine finds the two planes by these names (core/engine_draft.cpp) and stages
              * the draws in the query pass's sequence order, which is the chain's row order. */
@@ -1399,7 +1402,8 @@ struct Dfly {
                 HY4_NEED(st.op_couple, "mtp_couple_propose");
             } else {
                 st.op_tok = decl_copy(b, S, 1, RAD_I32, cidx, tokens);
-                st.op_prev = decl_copy(b, S, 1, RAD_I32, cidx, prev);
+                if (k + 1 < depth)
+                    st.op_prev = decl_copy(b, S, 1, RAD_I32, cidx, prev);
             }
             HY4_NEED(k == 0 || st.op_pe, "embed_lookup");
             HY4_NEED(st.op_en, "rmsnorm");
@@ -1415,7 +1419,7 @@ struct Dfly {
                          "gemm_nt / silu_mul / add");
                 HY4_NEED(st.op_head, "logits_gemm");
             }
-            HY4_NEED((coupled || (st.op_tok && st.op_prev)) &&
+            HY4_NEED((coupled || (st.op_tok && (k + 1 == depth || st.op_prev))) &&
                          (st.op_silu_split || (st.op_gcp && st.op_ucp)), "cast");
             HY4_NEED(st.op_lc_fused || st.op_ctopk || ((own_head || st.op_lcast) && st.op_topk),
                      "cast and row_topk (bf16)");
@@ -1731,8 +1735,8 @@ struct Dfly {
         else
             RAD_ISSUE_N(c, op_final, M, brows(x, M), RAD_W(out_norm), brows(z, M));
         t_final.step(c, brows(z, M), M);
-        /* F. Every round's rows of z and their norm first, one launch each over rounds * n rows
-         *, round k at rows [k * n, (k + 1) * n). */
+        /* F. Every round's rows of z and their norm first, one launch each over rounds * n rows,
+         * round k at rows [k * n, (k + 1) * n). */
         const int64_t RN = rounds * n;
         if (n == 1) {
             RAD_ISSUE_N(c, op_rowk_1, rounds, brows(rowk, rounds));
@@ -1838,7 +1842,8 @@ struct Dfly {
             } else {
                 RAD_ISSUE_N(c, st.op_tok, n, bcol(cidx, 0, 1, n), bcol(tokens, k, 1, n));
                 /* The next round's embedding reads `prev`; the last round has no reader. */
-                if (k + 1 < rounds) RAD_ISSUE_N(c, st.op_prev, n, bcol(cidx, 0, 1, n), brows(prev, n));
+                if (k + 1 < rounds)
+                    RAD_ISSUE_N(c, st.op_prev, n, bcol(cidx, 0, 1, n), brows(prev, n));
             }
         }
         t_tokens.step(c, brows(tokens, n), n);

@@ -2,24 +2,24 @@
 
 > **Unofficial personal lab fork** of [StillDeadcode/radiance](https://codeberg.org/StillDeadcode/radiance) targeting a **4x AMD Radeon AI PRO R9700 (128 GiB VRAM, `gfx1201`)** tensor-parallel (TP4) setup.
 >
-> This is **not** an official upstream Radiance repository. Everything here is developed with the intent to upstream proven fixes and optimizations back into main Radiance, and this branch is based on each new upstream Radiance release (currently **v2.13.0**, commit `fdf733d9`, **ABI 53**).
+> This is **not** an official upstream Radiance repository. Everything here is developed with the intent to upstream proven fixes and optimizations back into main Radiance, and this branch is based on each new upstream Radiance release (currently **v2.14.0**, commit `9de96b5f`, **ABI 54**).
 
 ## Hardware Baseline
 
 - **GPUs:** 4x AMD Radeon AI PRO R9700 32 GiB (`gfx1201`, 64 CUs each, 128 GiB total VRAM)
 - **Power / Clocks:** 210 W power cap per card, -70 mV undervolt, stock 1258/1259 MHz MCLK, PCIe Gen 4/5 x16
 - **Host RAM:** 256 GiB DDR4-3200 ECC RDIMM (used for `expert_tiered` pinned host pools and DeepSeek V4.1's 103 GiB Engram n-gram page cache)
-- **Software:** ROCm 7.2 (`rf-build-env:7.2-openblas` for builds/tests, `rf-build-env:7.2-ffmpeg` for serving), BetterBench v26.12.2.2
+- **Software:** ROCm 10.1.0-full (Clang 24 + `docker/llvm-vopd-pairing.patch` + `g++-14`), BetterBench v26.12.2.2
 
-## Active Production Models (`v2.13.0` + TP4-Lab Build, ABI 53)
+## Active Production Models (`v2.14.0` + TP4-Lab Build, ABI 54)
 
-The live canonical benchmark table, SVG chart, and per-model production configs are maintained automatically from `docs/benchmarks/history.json` in [`README.md`](README.md#active-production-models--verified-configs) and the interactive dashboard at [pearcenator.github.io/RadianceTP4-Lab](https://pearcenator.github.io/RadianceTP4-Lab/). Default live model on `aibuild:11437`: **Hy4.1 Flash** ([`configs/tp4-hy41-flash.yaml`](configs/tp4-hy41-flash.yaml), `RADIANCE_HY4_INDEXER=fp8`). Hy4 Flash Auto Router (`tp4-hy4-flash-ar.yaml`) has been retired.
+The live canonical benchmark table, SVG chart, and per-model production configs are maintained automatically from `docs/benchmarks/history.json` in [`README.md`](README.md#active-production-models--verified-configs) and the interactive dashboard at [pearcenator.github.io/RadianceTP4-Lab](https://pearcenator.github.io/RadianceTP4-Lab/). Default live model on `aibuild:11437`: **DeepSeek V4.1 Compact 2.48 bpw** ([`configs/tp4-ds41-v3-compact-256gib.yaml`](configs/tp4-ds41-v3-compact-256gib.yaml), `RADIANCE_DS41_PACK_KV=global`).
 
-### Active `v2.13.0` Highlights (`ABI 53`, `210 W / -70 mV`, `tp-wire: exact`)
+### Active `v2.14.0` Highlights (`ABI 54`, `210 W / -70 mV`, `tp-wire: exact`)
 
-- **Base release & merge notes:** Rebased on upstream **Radiance `v2.13.0`** (`fdf733d9`, `RAD_ABI_VERSION = 53`; full merge record in [`docs/merges/2026-12-23-v2.13.0.md`](docs/merges/2026-12-23-v2.13.0.md)), carrying 33 upstream PRs plus the TP4-Lab kernel, preset, and plugin stacks.
-- **Dashboard & KLD policy:** Replaced 16K prefill highlights with `64K` cold prefill as the sole headline prefill metric and structured `c=4`, `c=8`, and `c=16` aggregate concurrency metrics across the dashboard, SVG, and `README.md`. All published mean KLD and Top-1 scores are measured against original native unquantized release checkpoints (never quant-to-quant).
-- **TP4 speed, stability & context:** Unlocked prefix-cached AQL `peer_inflight` barrier elimination and `KW=11` `N=1024..1536` decode, landed R9700 MES recycled-queue wedge fixes (PR #25), lossless `Hy4.1-Flash-INT4` import/recipe support (PR #26), DeepSeek V4.1 unified CED + multimodal gate (PR #27), Mistral Flash 422B Wave 1–3 concurrency/arena speedups (`c=8 371.6 tok/s`) plus 1M streaming KV, 512K per-lane context on DeepSeek V4.1 and Mistral Nano 95B, and native Apache-2.0 `ktq_eblock` lossless BF16 Engram support.
+- **Base release & merge notes:** Rebased on upstream **Radiance `v2.14.0`** (`9de96b5f`, `RAD_ABI_VERSION = 54`), dropping 22 carried PRs merged upstream and narrowing `#1703` to `r4d_gemm_w4a8_prefill.hip`, leaving 11 carried PRs plus the TP4-Lab kernel, preset, and plugin stacks.
+- **Regression & stability fixes:** Fixed the Mistral Flash v2 `c=8` regression (`parts>=2` dead-WG early-exit and `dec_map GO(2,2)` gate in `r4d_moe_iqr.hip`, single-gather `ye` cache and `nbw<=8` cap in PR #48 gather-AR), fixed GitHub Issue #38 (`prefix-cache-mib > 0` AQL queue wedge via GPU-completion-aware `g_card_aux_sig`), fixed a mixed-batch buffer-aliasing bug in `arch/raon1mini/rad_block_raon_rda.h`, integrated PR #50 (`r4d_ar_wres_word` zero-scratch) and PR #40 (`configs/tp2-hy41-flash.yaml`), and rebuilt out-of-tree `RadianceOpenCast` against ABI 54 (`build-abi54`).
+- **Dashboard & KLD policy:** `64K` cold prefill is the sole headline prefill metric with structured `c=4`, `c=8`, and `c=16` aggregate concurrency across the dashboard, SVG, and `README.md`. All published mean KLD and Top-1 scores are measured against original native unquantized release checkpoints with a hard `0.035` ceiling.
 
 ### Historical Wave 5 Results (`v2.12.1`, `210 W / -70 mV`, `tp-wire: exact`)
 
@@ -87,7 +87,7 @@ Whenever a push, rebase, or benchmark pass lands in this repo, automatically run
 
 ## Container Image (GHCR)
 
-Pre-built 4x R9700 (`gfx1201`, ABI 53) lab runtime images are published to GitHub Container Registry at **`ghcr.io/pearcenator/radiance-tp4-lab:latest`** (and pinned per release as `:vX.Y.Z-tp4lab.<N>` and `:sha-<short7>`):
+Pre-built 4x R9700 (`gfx1201`, ABI 54) lab runtime images are published to GitHub Container Registry at **`ghcr.io/pearcenator/radiance-tp4-lab:latest`** (and pinned per release as `:vX.Y.Z-tp4lab.<N>` and `:sha-<short7>`):
 
 ```sh
 docker pull ghcr.io/pearcenator/radiance-tp4-lab:latest
@@ -111,4 +111,4 @@ cmake -S . -B build -G Ninja \
 cmake --build build -j
 ```
 
-If serving Qwen 4 35B OpenCast, build the v2 `RadianceOpenCast` plugin in `Release` mode against this tree's `abi/` headers (for ABI 53) and copy `opencast.so` into `build/radiance_home/kernels/opencast.so`.
+If serving Qwen 4 35B OpenCast, build the v2 `RadianceOpenCast` plugin in `Release` mode against this tree's `abi/` headers (for ABI 54) and copy `opencast.so` into `build/radiance_home/kernels/opencast.so`.

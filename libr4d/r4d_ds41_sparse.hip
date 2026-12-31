@@ -1096,11 +1096,13 @@ __global__ __launch_bounds__(256) void ds41_attn_sparse_sink_kernel(DsAttnArgs a
         for (int h = 0; h < HG; ++h) {
             if (h >= hmax) break;
             const float dn = sden[h];
+            const float v0 = dn > 0.0f ? acc[h][0] / dn : 0.0f;
             if constexpr (DPT == 2) {
-                const uint32_t lo = ds_bf16_bits(acc[h][0] / dn), hi = ds_bf16_bits(acc[h][DPT - 1] / dn);
+                const float v1 = dn > 0.0f ? acc[h][DPT - 1] / dn : 0.0f;
+                const uint32_t lo = ds_bf16_bits(v0), hi = ds_bf16_bits(v1);
                 *(uint32_t*)(orow + (long)h * D) = lo | (hi << 16);
             } else {
-                orow[(long)h * D] = (uint16_t)ds_bf16_bits(acc[h][0] / dn);
+                orow[(long)h * D] = (uint16_t)ds_bf16_bits(v0);
             }
         }
         __syncthreads();
@@ -1692,7 +1694,11 @@ __global__ __launch_bounds__(NT) void ds41_attn_dec_kernel(DsAttnArgs a) {
  * Not libref's bits: q.k products are exact but sum in WMMA order, the exponential is v_exp_f32
  * and the softmax online; the decode band keeps the exact kernels above. A key
  * with no entry reads a zero row and scores -inf (0 * NaN from a recycled slot would be NaN). */
+#if defined(RAD_HIP_STRICT_BUILTINS)   // r4d_dt16.h
+typedef short   ds_v8bf __attribute__((ext_vector_type(8)));
+#else
 typedef __bf16 ds_v8bf __attribute__((ext_vector_type(8)));
+#endif
 typedef float ds_v8f __attribute__((ext_vector_type(8)));
 typedef short ds_v8s __attribute__((ext_vector_type(8)));
 typedef __attribute__((address_space(1))) ds_v8s ds_gv8s;
@@ -1722,7 +1728,7 @@ __device__ __forceinline__ uint4 ds_load_tr(const uint16_t* p) {
 }
 __device__ __forceinline__ float ds_xor16(float v) {
     const int x = __builtin_bit_cast(int, v);
-    return __builtin_bit_cast(float, __builtin_amdgcn_permlanex16(x, x, 0x76543210, 0xfedcba98, false, false));
+    return __builtin_bit_cast(float, __builtin_amdgcn_permlanex16(x, x, 0x76543210, 0xfedcba98, true, false));
 }
 __device__ __forceinline__ float ds_ex2(float x) { return __builtin_amdgcn_exp2f(x); }
 __device__ __forceinline__ uint32_t ds_rne_hi(float f) {        /* bf16 of a finite f, high half */

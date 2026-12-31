@@ -162,7 +162,7 @@ TEST(concurrent_streams_async_copies_and_event_waits_are_race_free) {
     CHECK_EQ(failures.load(), 0);
 }
 
-/* 4. Audit 51 / a93c1ef3 / Bug #6: TpStepLock + TpCardPause concurrency contract under TSan.
+/* 4. TpStepLock + TpCardPause concurrency contract under TSan.
  *    - Per-card TpStepLock is exclusive for both TP=1 and TP>=2 so co-resident GPU queues never
  *      overlap on the same card (preventing gfx1201 MES CWSR preemption hazards).
  *    - While a remapper holds TpCardPause, ZERO workers may be active inside TpStepLock!

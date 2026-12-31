@@ -502,12 +502,12 @@ struct DeviceBackend {
     bool    (*trim_idle)(int device);
     /* Like vram_used, but only this process's allocations. Null without a process counter. */
     int     (*process_vram)(int device, int64_t* out);
+    /* Hardware compute queue slots (HQDs) on card `device` (`num_cp_queues`), or 0 when unknown. */
+    int     (*cp_queues)(int device);
     /* ---- see dev_vmem_trim_bytes. Null on a backend that keeps no spares. */
     int64_t (*vmem_trim_bytes)(int device, int64_t want);
     /* ---- rad_aux_stream_create; null falls back to stream_create(out, 0). */
     int     (*aux_stream_create)(RadStream* out);
-    /* Hardware compute queue slots (HQDs) on card `device` (`num_cp_queues`), or 0 when unknown. */
-    int     (*cp_queues)(int device);
 };
 
 
@@ -710,6 +710,7 @@ public:
     int     device() const { return device_; }
     /* Host bytes held for the parked extents (zero once they live only on disk). */
     int64_t host_bytes() const { return parked_.empty() ? 0 : copy_.ram(); }
+    bool    on_disk() const { return !parked_.empty() && copy_.on_disk; }
     /* The disk tier (dev_page_spill): write the parked copy out, or let its host memory go. */
     int     spill(const std::string& dir, const std::function<int()>& gate = {}) {
         return parked_.empty() ? RAD_OK : copy_.spill(dir, gate);

@@ -1666,22 +1666,24 @@ __global__ __launch_bounds__(HG * 128) void attend_rows(const uint16_t* q, const
                     (uint32_t)f32_to_bf16(p[2 * i + 1] - bf16_to_f32(h1)) << 16;
         }
         const bool low = lane < 16;
-        const uint32_t hx0 = r4d_xor_lane_u32<16>(low ? hi[2] : hi[0]),
-                       hx1 = r4d_xor_lane_u32<16>(low ? hi[3] : hi[1]),
-                       lx0 = r4d_xor_lane_u32<16>(low ? lo[2] : lo[0]),
-                       lx1 = r4d_xor_lane_u32<16>(low ? lo[3] : lo[1]);
+        const uint32_t hi0 = hi[0], hi1 = hi[1], hi2 = hi[2], hi3 = hi[3];
+        const uint32_t lo0 = lo[0], lo1 = lo[1], lo2 = lo[2], lo3 = lo[3];
+        const uint32_t hx0 = r4d_xor_lane_u32<16>(low ? hi2 : hi0),
+                       hx1 = r4d_xor_lane_u32<16>(low ? hi3 : hi1),
+                       lx0 = r4d_xor_lane_u32<16>(low ? lo2 : lo0),
+                       lx1 = r4d_xor_lane_u32<16>(low ? lo3 : lo1);
         union {
             uint32_t w[4];
             v8bf f;
         } ph, pl;
-        ph.w[0] = low ? hi[0] : hx0;
-        ph.w[1] = low ? hi[1] : hx1;
-        ph.w[2] = low ? hx0 : hi[2];
-        ph.w[3] = low ? hx1 : hi[3];
-        pl.w[0] = low ? lo[0] : lx0;
-        pl.w[1] = low ? lo[1] : lx1;
-        pl.w[2] = low ? lx0 : lo[2];
-        pl.w[3] = low ? lx1 : lo[3];
+        ph.w[0] = low ? hi0 : hx0;
+        ph.w[1] = low ? hi1 : hx1;
+        ph.w[2] = low ? hx0 : hi2;
+        ph.w[3] = low ? hx1 : hi3;
+        pl.w[0] = low ? lo0 : lx0;
+        pl.w[1] = low ? lo1 : lx1;
+        pl.w[2] = low ? lx0 : lo2;
+        pl.w[3] = low ? lx1 : lo3;
 #pragma unroll
         for (int mt = 0; mt < 8; ++mt) {
             const auto v = fragT(tile, kRowsPitch, quarter * 128 + mt * 16, 0, lane);

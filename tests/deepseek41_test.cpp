@@ -442,6 +442,90 @@ TEST(ds41_sizing_declares_keep_the_real_model_and_the_work_rows) {
     }
 }
 
+TEST(ds41_mixed_experts_keep_corrections_and_checkpoint_ids_together) {
+    struct Env {
+        const char* key = "RADIANCE_DS41_EXPERT_RATES";
+        bool existed = std::getenv(key) != nullptr;
+        std::string old = existed ? std::getenv(key) : "";
+        ~Env() { if (existed) setenv(key, old.c_str(), 1); else unsetenv(key); }
+    } env;
+    /* Automatic detection from checkpoint metadata (env var unset). */
+    unsetenv(env.key);
+    auto trellis = [](int bits) {
+        RadEncoding e{};
+        rad_enc_copy_str(e.scheme, "trellis");
+        rad_enc_add_plane(&e, "codes", bits == 1 ? RAD_U1 : bits == 2 ? RAD_U2 : RAD_U3, 1, 1);
+        rad_enc_add_plane(&e, "scale", RAD_F32, 1, 0);
+        const int t = rad_enc_add_table(&e, "trellis", RAD_I8, 1 << (bits == 3 ? 16 : 15), 1);
+        e.plane[t].block[0] = 512;
+        rad_enc_add_table(&e, "trellis.mad", RAD_U32, 2, 1);
+        rad_enc_add_plane(&e, "scale.col", RAD_F32, 0, 128);
+        rad_enc_copy_str(e.transform, "fwht128");
+        return e;
+    };
+    for (int world : { 2, 4, 6 })
+    for (bool mx : { false, true }) for (int rank = 0; rank < world; ++rank) {
+        Ds41Meta dm(2, false, true);
+        dm.meta.n_expert = 72;
+        for (size_t i = 0; i < dm.k.size(); ++i) {
+            if (dm.k[i] == "deepseek41.expert_count") dm.vp[i] = "72";
+            if (dm.k[i] == "deepseek41.expert_feed_forward_length") dm.vp[i] = "2304";
+        }
+        RadBuildCtx c = ds41_ctx(RAD_F8E4M3, rank, world);
+        c.max_spec = 3;
+        RadBuilder b;
+        b.kv_block = 2;
+        if (mx) {
+            const auto e = rad_enc_affine(RAD_FP4E2M1, RAD_E8M0, 1, 32);
+            b.encs.emplace_back("blk.3.ffn_gate_up_exps", e);
+            b.encs.emplace_back("blk.3.ffn_down_exps", e);
+        }
+        for (int i = 0; i < 72; ++i)
+            b.encs.emplace_back("_exps." + std::to_string(i) + ".weight", trellis(1 + i % 3));
+        b.encs.emplace_back("shexp.weight", rad_enc_affine(RAD_I8, RAD_BF16, 1, 128));
+        REQUIRE_EQ(deepseek41::declare(&b, &dm.meta, &c), RAD_OK);
+        const auto& m = *deepseek41::models[rank];
+        REQUIRE(m.dsp.on);
+        for (const auto* layer : { &m.layers[0], &m.dsp.st[0] }) {
+            const auto& moe = layer->moe;
+            const auto& order = (layer == &m.dsp.st[0])
+                ? layer->dsp_ep_order
+                : (m.ep_order.empty() ? layer->dsp_ep_order : m.ep_order[0]);
+            if (mx && layer == &m.dsp.st[0]) {
+                CHECK(order.empty());
+                CHECK(moe.op_hq != 0 || layer->quant_f != 0);
+                CHECK(moe.gq_exp.op_quant != 0 || moe.gq_exp.clamped_fused);
+                CHECK_EQ(moe.gin_g, rad::arch::RAD_MX_GROUP);
+                continue;
+            }
+            REQUIRE_EQ(order.size(), (size_t)72);
+            for (rad_weight h : {moe.glm_router.projection, moe.glm_router.correction}) {
+                REQUIRE(h && h <= b.weights.size());
+                CHECK(b.weights[h - 1].row_order == order);
+            }
+            const int per = 72 / world;
+            const int per_rate = per / 3;
+            std::set<int> rank_rates;
+            for (int i = 0; i < per; ++i) rank_rates.insert(order[(size_t)(per * rank + i)] % 3);
+            if (layer == &m.dsp.st[0] || m.aw == world)
+                REQUIRE_EQ(moe.cohorts.size(), (size_t)3);
+            else
+                REQUIRE_EQ(moe.cohorts.size(), rank_rates.size());
+            CHECK(moe.op_hq != 0);
+            CHECK(moe.gq_exp.op_quant != 0 || moe.gq_exp.clamped_fused);
+            for (int i = 0; i < per; ++i) {
+                CHECK_EQ(moe.gid(i), order[(size_t)(per * rank + i)]);
+                if (layer == &m.dsp.st[0]) {
+                    const int r = i / per_rate, j = i % per_rate;
+                    CHECK_EQ(moe.gid(i), per * rank + 3 * j + r);
+                } else if (m.aw == world) {
+                    const int r = i / per_rate, j = i % per_rate;
+                    CHECK_EQ(moe.gid(i), 3 * (2 * (world * (j / 2) + rank) + (j % 2)) + r);
+                }
+            }
+        }
+    }
+}
 /* The core compares a sizing declare's ops with the real declare's: the same op at every index, and
  * the same fixed parameters (a capacity -- qsa_work's work -- may only be no larger). At a deep
  * context the indexer scores a step in several runs, one index_score op each; a smaller max_tok must
@@ -2498,12 +2582,13 @@ TEST(ds41_iq8r_head_declares_the_i8a8h_gemm_and_other_heads_declare_as_before) {
         CHECK_EQ(h->issued_logits_gemm, 1);   /* a decode step issues the trunk's head */
     }
     /* Golden hashes updated for PR #7 (`mw.inv` expert inverse map + `idx_short` default-on),
-     * Codeberg #1825/#1826 (`index_score` keep operand + `index_sel` sel_rows), and Waves 13-18
-     * (`prefetch_routed` + whole-weight `i8a8h` head): a bf16 or int8 head's graph is unaffected
+     * Codeberg #1825/#1826 (`index_score` keep operand + `index_sel` sel_rows), Waves 13-18
+     * (`prefetch_routed` + whole-weight `i8a8h` head), and v2.14.0's `.weight` 7-char strip fix
+     * (`output.scale` instead of `output.weight.scale`): a bf16 or int8 head's graph is unaffected
      * by the IQ8R head path. */
     CHECK_EQ(plain->graph, (uint64_t)0xe4bed37474828065ULL);
     CHECK_EQ(i8->graph, (uint64_t)0x7c42a26391d9e588ULL);
-    CHECK_EQ(q->graph, (uint64_t)0x4b10fd9038448474ULL);
+    CHECK_EQ(q->graph, (uint64_t)0xf9bdcf77c07960b9ULL);
     std::fprintf(stderr, "ds41 head graph hash: bf16 %016llx i8 %016llx iq8r %016llx\n",
                  (unsigned long long)plain->graph, (unsigned long long)i8->graph,
                  (unsigned long long)q->graph);
@@ -4138,4 +4223,49 @@ TEST(ds41_prefill_pipe_wires_ar_moe_ov_halves) {
     CHECK_EQ(attn_ov, 2);
     CHECK_EQ(moe_ov, 1);
     CHECK_EQ(moe_plain_ar, 1);
+}
+
+/* Text-only DeepSeek-V4.1 checkpoints (no vision_config.*) declare cleanly even when
+ * max_enc_patches > 0, and TP deployments with no attention-zero ranks mark all paged n_head_kv=1
+ * KV groups replicated while leaving TP worlds with attention-zero ranks non-replicated. */
+TEST(ds41_text_only_with_max_enc_patches_and_tp2_replicated_kv_groups) {
+    {
+        Ds41Meta dm(2, false);
+        RadBuilder b;
+        b.kv_block = 2;
+        ds41_encs(b);
+        RadBuildCtx build = ds41_ctx(RAD_BF16, 0, 1);
+        build.max_enc_patches = 81;
+        REQUIRE_EQ(stderr_of_rc([&] { return deepseek41::declare(&b, &dm.meta, &build); }), RAD_OK);
+        const auto& m = *deepseek41::models[0];
+        CHECK(!m.vl);
+        CHECK(!m.vis.on);
+        for (const auto& w : b.weights)
+            CHECK(w.name.find("v.patch") == std::string::npos);
+    }
+
+    for (int world : { 2, 3 }) {
+        for (int rank = 0; rank < world; ++rank) {
+            Ds41Meta dm(2, false, true);
+            RadBuilder b;
+            b.kv_block = 2;
+            ds41_encs(b);
+            RadBuildCtx build = ds41_ctx(RAD_BF16, rank, world);
+            build.max_spec = 3;
+            REQUIRE_EQ(stderr_of_rc([&] { return deepseek41::declare(&b, &dm.meta, &build); }),
+                       RAD_OK);
+            int n_paged = 0, n_rep = 0;
+            for (const auto& k : b.kv_groups) {
+                const bool paged = k.d.kind == RAD_KV_FULL || k.d.kind == RAD_KV_WINDOW;
+                if (!paged) {
+                    CHECK(!k.replicated);
+                    continue;
+                }
+                ++n_paged;
+                if (k.replicated) ++n_rep;
+            }
+            CHECK(n_paged >= 4);
+            CHECK_EQ(n_rep, world == 2 ? n_paged : 0);
+        }
+    }
 }

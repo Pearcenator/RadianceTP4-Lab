@@ -1,0 +1,58 @@
+# 2 x 32 GiB Radeon AI PRO R9700 (64 GiB VRAM, gfx1201, 225 W); 125 GiB host RAM.
+# Hy4.1 Flash (`hy41-flash-iqr-4.66bpw-v1.rad`,
+# 164.8 GB, 256K i8 KV, DFly2.1-5).
+# Launch with:
+#   RADIANCE_HY4_INDEXER=fp8
+#
+# Measured on 2 x R9700 (TP2, 225 W): decode c=1 ~120 tok/s (71 with spec off),
+# prefill 4K ~2.4-2.7k tok/s, aggregate c=2 171 / c=4 261 / c=8 ~350 tok/s (warm),
+# KV i8 4.3 GiB/card at 256K, 8 slots, ~50 GiB host RAM free.
+#
+# Notes:
+# - ngram-placement: disk. With `ram` the 60 GiB Engram table is pinned and only ~32K
+#   context fits (and it costs ~15% prefill vs disk).
+# - host-pool-mib 50000: on 64 GiB VRAM the experts do not fit (about 16.5 GiB/card in
+#   VRAM; the other ~50 GiB of the 84 GiB go to the pinned host pool). Run `disk` so the
+#   host RAM is not eaten by the Engram table.
+# - max-num-batched-tokens: 4096. With 1024 prefill is ~40% slower (smaller chunks ->
+#   more expert traffic over PCIe).
+# - draft-max-lanes: 4. With the drafter on and 8 sequences each verify step is
+#   6 rows/sequence = 48 rows -> most of a layer's 512 experts -> PCIe bound and c=8
+#   drops to ~121 tok/s agg. Gating drafting off above 4 sequences gives ~350 tok/s agg
+#   at c=8 while c=1 keeps the drafter (~120 tok/s).
+server:
+  host: 127.0.0.1
+  port: 11439
+  kernels: libr4d,spechub,libavx,libgeneric,libref
+memory:
+  gpu-memory-mib: 31744
+  host-mib: 122880
+models:
+  hy4.1-flash:
+    preload: true
+    model: /models/hy41-flash-iqr-4.66bpw-v1.rad
+    tp: 2
+    tp-wire: exact
+    placement: expert_tiered
+    host-pool-mib: 50000
+    place-shadow-slots: 4
+    vision-tower-placement: ram
+    ngram-placement: disk
+    kv-cache-dtype: i8
+    max-model-len: 262144
+    max-num-seqs: 8
+    max-num-batched-tokens: 4096
+    prefill-staging: "off"
+    num-speculative-tokens: 5
+    draft-window: fixed
+    draft-coupling: "on"
+    draft-verify: traversal
+    draft-suffix: "on"
+    draft-max-lanes: 4
+    checkpoint-interval: 8192
+    checkpoint-policy: tip-only
+    reasoning-effort-map:
+      low: high
+      medium: high
+      xhigh: high
+      max: high

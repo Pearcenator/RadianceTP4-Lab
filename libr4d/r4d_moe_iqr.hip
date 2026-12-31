@@ -676,7 +676,21 @@ __device__ __forceinline__ void moe_iqr_body(R4D_MOEIQR_PARAMS, uint32_t bx, uin
             const uint32_t parts_ = (mode >> 8) & 0xffu;
             c.N = de;
             fc = parts_ > 1u ? (de / parts_) : de;
-            if (parts_ == 1u && ycol0 >= c.N) return;
+            /* Early-exit dead padded workgroups on both single-part (w1 ReLU^2) and multi-part
+             * (w1 SwiGLU gate_up, parts_ == 2) when every output tile in the block lies past
+             * this expert's active width `fc` (aligned to 128 so downstream FWHT-128 groups in
+             * [0, fc) never mix with skipped tail columns). */
+            const uint32_t blk_col0 = whole_k ? (by / 4u) * 128u : ycol0;
+            const uint32_t blk_cols = whole_k ? 128u : kCols;
+            if (parts_ == 1u) {
+                if (blk_col0 >= c.N) return;
+            } else if (parts_ >= 2u && (fc & 127u) == 0u) {
+                const uint32_t ty0 = blk_col0 / 16u;
+                const uint32_t ty1 = (blk_col0 + blk_cols - 1u) / 16u;
+                const uint32_t p0 = inv_ft ? __umulhi(ty0, inv_ft) : 0u;
+                const uint32_t p1 = inv_ft ? __umulhi(ty1, inv_ft) : 0u;
+                if (p0 == p1 && (ty0 - p0 * ft) * 16u >= fc) return;
+            }
         }
     }
 
@@ -910,9 +924,9 @@ __device__ __forceinline__ void moe_iqr_body(R4D_MOEIQR_PARAMS, uint32_t bx, uin
         /* For packed prefill (XO: NT > 4), omit the 16-VGPR bn[8] prefetch buffer and issue
          * bq[0] just before rows_mad + frag (~250 cycles of pure VALU/LDS hide L2 latency),
          * freeing 16 VGPRs so 3..6-bit NT=8/12 run spill-free.
-         * pearce: the NT == 4 packed map with wide L16 code keeps its early weight prefetch the same
-         * way: its next activation tile is needed only after the current WMMA accumulations retire,
-         * so it is issued at the end of the iteration (LateActivation). */
+         * For NT == 4 packed-map prefill (F::L == 16, B >= 4) the same one-buffer schedule is
+         * used: the next activation tile is needed only after the current WMMA accumulations
+         * retire, so it is issued at the end of the iteration (LateActivation). */
         constexpr bool LateActivation = !XO && MAP && NT == 4u && F::L == 16u && F::B >= 4u;
         i2v bq[2][8];
         [[maybe_unused]] i2v bn[(XO || LateActivation) ? 1 : 8];
@@ -1640,7 +1654,10 @@ int launch_form(const Launch& g, RadStream stream) {
     } else if (g.map && g.dec_map) {
         if (wide_k && rtb2)           R4D_MOEIQR_GO(4u, 2u, true, 1u, 1u);
         else if (wide_k)              R4D_MOEIQR_GO(4u, 1u, true, 1u, 1u);
-        else if (!two && g.nkb >= 8u && g.T >= 7u && rtb2)
+        /* Restrict KW=2 (RTB=2, 2x ny) to small T (< 64) and uniform or wide-N decode (DS41);
+         * on narrow multi-width ML5 c=4/c=8 (T >= 64) doubling ny hurts occupancy vs GO(1, 4). */
+        else if (!two && g.nkb >= 8u && g.T >= 7u && g.T < 64u &&
+                 (g.mw.end[0] == 0u || g.N >= 2048u) && rtb2)
                                       R4D_MOEIQR_GO(2u, 2u, true, 1u, 1u);
         else if (two)                 R4D_MOEIQR_GO(1u, 4u, true, 1u, 2u);
         else                          R4D_MOEIQR_GO(1u, 4u, true, 1u, 1u);
@@ -1655,7 +1672,8 @@ int launch_form(const Launch& g, RadStream stream) {
      * (4 * kTrBytes = 4 * 2176 B = 8704 B), but each wave's dot_run K-loop halves
      * (kb += KW) and the existing KW>1 LDS partial reduction sums 2 waves in kph
      * order. VGPRs are KW-independent (acc[NR][16], cw/mw arrays); chain form via GO. */
-    else if (!two && g.nkb >= 8u && g.T >= 7u && rtb2)
+    else if (!two && g.nkb >= 8u && g.T >= 7u && g.T < 64u &&
+             (g.mw.end[0] == 0u || g.N >= 2048u) && rtb2)
                                    R4D_MOEIQR_GO(2u, 2u, false, 1u, 1u);
     else if (!two)                 R4D_MOEIQR_GO(1u, 4u, false, 1u, 1u);
     else                           R4D_MOEIQR_GO(1u, 4u, false, 1u, 2u);

@@ -1,8 +1,9 @@
 /* hyv4flash_dfly21_test.cpp -- host-only manifest/declare/step/refusal/schema/liveness tests and
  * standalone C++ numerical oracle for Hy4.1-flash DFly2.1 (`fuse012` + `logit_correction` +
  * `slot_scale` pre-`out_proj` + `dfly_rms_norm_eps=1e-5` + `dfly_sample_from_anchor=1` +
- * `confidence_head [1, E+rank]`) alongside Hy4.0 DFly2 backward compatibility (`slot0` +
- * `hidden_correction` + `depth=5`).
+ * `confidence_head [1, E+rank]`, coupled proposals, short block, IQ8R/block-FP8 linears, and
+ * config refusals) alongside Hy4.0 DFly2 backward compatibility (`slot0` + `hidden_correction` +
+ * `depth=5`).
  *
  * Uses arch_fakes.h (RAD_TESTS_NO_CORE, does not link rad_core or rad_bufplan); validates buffer
  * [first_def, last_use] liveness intervals and declared read/write membership directly over the
@@ -11,6 +12,7 @@
 
 #include "arch_fakes.h"
 #include "plugin_loader.h"
+#include "rad_test.h"
 
 extern "C" int rad_op_domain(RadCtx*, rad_op) { return RAD_DOMAIN_DEVICE; }
 
@@ -51,7 +53,7 @@ RadEncoding make_iq8r_enc() {
     return e;
 }
 
-MetaKV make_hy4_meta(bool dfly21, int lc_slots = 7) {
+MetaKV make_hy4_meta(bool dfly21, int lc_slots = 7, int64_t n_vocab = 256) {
     RadModelMeta m{};
     m.arch_id = "hyv4flash";
     m.name = dfly21 ? "hy41-flash-unit" : "hy4-flash-unit";
@@ -62,7 +64,7 @@ MetaKV make_hy4_meta(bool dfly21, int lc_slots = 7) {
     m.n_head_kv = 8;
     m.head_dim = 128;
     m.n_ff = 512;
-    m.n_vocab = 512;
+    m.n_vocab = n_vocab;
     m.n_ctx_train = 4096;
     m.n_expert = 4;
     m.n_expert_used = 2;
@@ -634,6 +636,79 @@ TEST(hyv4flash_dfly21_manifest_declare_tp1_and_tp4) {
     }
 }
 
+TEST(dfly21_manifest_and_forward_tp1_tp2) {
+    for (int world : { 1, 2 }) {
+        for (int rank = 0; rank < world; ++rank) {
+            MetaKV mk = make_hy4_meta(/*dfly21=*/true, /*lc_slots=*/7);
+            const RadModelMeta* meta = mk.meta();
+            RadBuilder b{};
+            b.kv_block = 4;
+            add_bf16_experts(b);
+
+            RadBuildCtx ctx = spec_ctx(rank, world, 7);
+            CHECK_EQ(hyv4flash::declare(&b, meta, &ctx), RAD_OK);
+            CHECK_EQ(b.drafter.kind, RAD_DRAFT_BLOCK);
+            CHECK_EQ(b.drafter_name, std::string("dfly2.1"));
+            CHECK_EQ(b.drafter.depth, 7);
+            CHECK_EQ(b.drafter.block, 7);
+            CHECK_EQ(b.drafter_short, 4);
+
+            const RecWeight* g1 = find_w(b, "dfly.fusion_gate1");
+            const RecWeight* g2 = find_w(b, "dfly.fusion_gate2");
+            const RecWeight* lcg = find_w(b, "dfly.logit_correct_gate.weight");
+            const RecWeight* lcu = find_w(b, "dfly.logit_correct_up.weight");
+            const RecWeight* lcd = find_w(b, "dfly.logit_correct_down.weight");
+            const RecWeight* lco = find_w(b, "dfly.logit_correct_out.weight");
+            const RecWeight* lcs = find_w(b, "dfly.logit_correct_slot_scale");
+            const RecWeight* conf = find_w(b, "dfly.confidence.weight");
+            CHECK(g1 && g1->d.shape[0] == 512);
+            CHECK(g2 && g2->d.shape[0] == 512);
+            CHECK(lcg && lcg->d.shape[0] == 512 / world && lcg->d.shape[1] == 1024);
+            CHECK(lcu && lcu->d.shape[0] == 512 / world && lcu->d.shape[1] == 1024);
+            CHECK(lcd && lcd->d.shape[0] == 128 && lcd->d.shape[1] == 512 / world);
+            CHECK(lco && lco->d.shape[0] == 256 / world && lco->d.shape[1] == 128);
+            CHECK(lcs && lcs->d.shape[0] == 7);
+            CHECK(conf && conf->d.shape[0] == 1 && conf->d.shape[1] == 640);
+            CHECK(find_w(b, "dfly.correct_gate.weight") == nullptr);
+
+            bool has_eps_1e5 = false;
+            for (const auto& op : b.ops) {
+                if (op.op == "rmsnorm") {
+                    for (const auto& p : op.p)
+                        if (p.key == "eps" && std::abs(p.dval - 1e-5) < 1e-9) has_eps_1e5 = true;
+                }
+            }
+            CHECK_EQ(count_op(b, "logits_gemm_k128_scale_add_topk"), 7);
+            CHECK(has_eps_1e5);
+
+            auto dec = kit(b, { 1, 1 }, {});
+            for (size_t i = 0; i < dec->pos.size(); ++i) dec->pos[i] = 16;
+            auto d_ctx = rad_fake::context_pass(b, *dec);
+            auto d_full = query_pass(b, 2, 7, 7);
+            auto d_short = query_pass(b, 2, 4, 4);
+            std::vector<int32_t> anchors = { 0, 1 };
+            d_full->b.anchor_rows = anchors.data();
+            d_short->b.anchor_rows = anchors.data();
+
+            auto vf = run_passes(b, hyv4flash::step, { d_ctx.get(), d_full.get() }, rank, world);
+            CHECK_PASSES(b, vf);
+            const auto ops_full = issued_ops(b, *vf[1]);
+            CHECK_EQ(count_issued(ops_full, "logits_gemm"), 1);
+            CHECK_EQ(count_issued(ops_full, "logits_gemm_k128_scale_add_topk"), 7);
+            CHECK_EQ(count_issued(ops_full, "mul_weight"), 3);
+            CHECK_EQ(count_issued(ops_full, "all_gather"), world > 1 ? 7 : 0);
+            CHECK_EQ(count_issued(ops_full, "row_topk_merge"), world > 1 ? 7 : 0);
+
+            auto vs = run_passes(b, hyv4flash::step, { d_ctx.get(), d_short.get() }, rank, world);
+            CHECK_PASSES(b, vs);
+            const auto ops_short = issued_ops(b, *vs[1]);
+            CHECK_EQ(count_issued(ops_short, "logits_gemm"), 1);
+            CHECK_EQ(count_issued(ops_short, "logits_gemm_k128_scale_add_topk"), 4);
+            CHECK_EQ(count_issued(ops_short, "mul_weight"), 3);
+        }
+    }
+}
+
 TEST(hyv4flash_dfly20_backward_compatibility) {
     MetaKV mk = hy4_base_meta();
     RadBuilder b;
@@ -725,7 +800,6 @@ TEST(hyv4flash_dfly21_depth1_sample_from_anchor) {
     if (!lv.ok) fprintf(stderr, "    LIVENESS FAIL: %s\n", lv.why.c_str());
     CHECK(lv.ok);
 }
-
 TEST(dfly21_single_sequence_uses_anchor_slot_zero) {
     MetaKV mk = make_hy4_meta(/*dfly21=*/true, /*lc_slots=*/7);
     const RadModelMeta* meta = mk.meta();
@@ -838,7 +912,7 @@ TEST(hy41_int4_block_fp8_linears_and_own_draft_head) {
         const std::string lc = legacy ? "dfly.lc_" : "dfly.logit_correct_";
         const std::string unused = legacy ? "dfly.logit_correct_" : "dfly.lc_";
         for (int rank = 0; rank < world; ++rank) {
-            MetaKV mk = make_hy4_meta(/*dfly21=*/true, /*lc_slots=*/7);
+            MetaKV mk = make_hy4_meta(/*dfly21=*/true, /*lc_slots=*/7, /*n_vocab=*/512);
             mk.set("dfly_has_own_lm_head", "1").drop("dfly_enable_hidden_correction");
             const RadModelMeta* meta = mk.meta();
             RadBuilder b{};
@@ -1302,6 +1376,72 @@ TEST(hyv4flash_preattn_prefetch_suppresses_xp_next) {
     CHECK_EQ(n_one, 0);
     if (old) setenv("RADIANCE_MOE_PREATTN_PREFETCH", saved.c_str(), 1);
     else unsetenv("RADIANCE_MOE_PREATTN_PREFETCH");
+}
+
+TEST(dfly21_invalid_config_is_refused_cleanly) {
+    auto check_declined = [](const RadModelMeta* meta, int spec_depth, const char* needle) {
+        RadBuilder b{};
+        b.kv_block = 4;
+        add_bf16_experts(b);
+        RadBuildCtx ctx = spec_ctx(0, 1, spec_depth);
+        int rc = RAD_OK;
+        const std::string err = stderr_of([&] { rc = hyv4flash::declare(&b, meta, &ctx); });
+        CHECK_EQ(rc, RAD_OK);
+        CHECK_EQ(b.drafter.kind, RAD_DRAFT_NONE);
+        CHECK(err.find(needle) != std::string::npos);
+    };
+
+    {
+        MetaKV mk = make_hy4_meta(/*dfly21=*/true, 7);
+        const RadModelMeta* meta = mk.meta();
+        check_declined(meta, 8, "--num-speculative-tokens 8");
+    }
+    {
+        MetaKV mk = make_hy4_meta(/*dfly21=*/true, 7);
+        mk.set("dfly_enable_hidden_correction", "1");
+        check_declined(mk.meta(), 7, "dfly_enable_hidden_correction");
+    }
+    {
+        MetaKV mk = make_hy4_meta(/*dfly21=*/true, 5);
+        check_declined(mk.meta(), 7, "dfly_logit_correction_num_slots");
+    }
+    {
+        MetaKV mk = make_hy4_meta(/*dfly21=*/true, 7);
+        mk.set("dfly_has_own_lm_head", "1");
+        mk.set("dfly_enable_logit_correction", "0");
+        check_declined(mk.meta(), 7, "dfly_has_own_lm_head");
+    }
+    {
+        MetaKV mk = make_hy4_meta(/*dfly21=*/true, 7);
+        mk.set("dfly_mtp_fusion", "unknown");
+        check_declined(mk.meta(), 7, "dfly_mtp_fusion");
+    }
+}
+
+TEST(dfly2_legacy_manifest_and_forward_unchanged) {
+    MetaKV mk = make_hy4_meta(/*dfly21=*/false);
+    const RadModelMeta* meta = mk.meta();
+    RadBuilder b{};
+    b.kv_block = 4;
+    add_bf16_experts(b);
+
+    RadBuildCtx ctx = spec_ctx(0, 1, 5);
+    CHECK_EQ(hyv4flash::declare(&b, meta, &ctx), RAD_OK);
+    CHECK_EQ(b.drafter.kind, RAD_DRAFT_BLOCK);
+    CHECK_EQ(b.drafter_name, std::string("dfly2"));
+    CHECK_EQ(b.drafter.depth, 5);
+    CHECK_EQ(b.drafter.block, 6);
+    CHECK_EQ(b.drafter_short, 4);
+    CHECK(find_w(b, "dfly.correct_gate.weight") != nullptr);
+    CHECK(find_w(b, "dfly.logit_correct_gate.weight") == nullptr);
+    CHECK(find_w(b, "dfly.fusion_gate1") == nullptr);
+
+    auto d_full = query_pass(b, 2, 6, 5);
+    std::vector<int32_t> anchors = { 0, 1 };
+    d_full->b.anchor_rows = anchors.data();
+    auto v = run_passes(b, hyv4flash::step, { d_full.get() }, 0, 1);
+    CHECK_PASSES(b, v);
+    CHECK_EQ(count_issued(issued_ops(b, *v[0]), "logits_gemm"), 5);
 }
 
 RAD_TEST_MAIN()

@@ -410,25 +410,28 @@ struct MrTab {
 #include "r4d_ds41_gg_mr_forms.h"
 
 bool mr_tab(const R4dGgMrCall& c, int* H, int* R, int* cap, int* WN) {
-    for (const MrTab& t : kMrForms)
-        if (t.H > 0 && t.ty == c.ty && t.f32 == (c.f32out ? 1 : 0) && t.N == c.N && t.K == c.K && c.M >= t.m_lo &&
-            c.M <= t.m_hi) {
+    const int f32 = c.f32out ? 1 : 0;
+    const MrTab* ceil_hit = nullptr;
+    bool has_below = false;
+    for (const MrTab& t : kMrForms) {
+        if (t.H <= 0 || t.ty != c.ty || t.f32 != f32 || t.N != c.N || t.K != c.K) continue;
+        if (c.M >= t.m_lo && c.M <= t.m_hi) {
             *H = t.H; *R = t.R > 0 ? t.R : 1; *cap = t.MT; *WN = t.WN;
             return true;
         }
-    /* Past 16 rows the bench measured only M = 20, 24, 32 and 48, so a verify pass of 17-19, 21-23, 25-31 or
-     * 33-47 rows (three sequences of six rows: 18; five: 30) had no entry and ran the stock kernel. Such a call
-     * takes the form of the next measured M above it: the form's bytes do not depend on M (see "exactness"). */
-    if (c.M > 16) {
-        const MrTab* up = nullptr;
-        for (const MrTab& t : kMrForms)
-            if (t.H > 0 && t.ty == c.ty && t.f32 == (c.f32out ? 1 : 0) && t.N == c.N && t.K == c.K && t.m_lo > c.M &&
-                (!up || t.m_lo < up->m_lo))
-                up = &t;
-        if (up) {
-            *H = up->H; *R = up->R > 0 ? up->R : 1; *cap = up->MT; *WN = up->WN;
-            return true;
+        /* Above M = 16 the bench sampled sparse heights (20, 24, 32, 48). Bridge unmeasured gaps
+         * strictly between two winning entries using the next measured height up. */
+        if (c.M > 16) {
+            if (t.m_hi < c.M) has_below = true;
+            if (t.m_lo > c.M && (!ceil_hit || t.m_lo < ceil_hit->m_lo)) ceil_hit = &t;
         }
+    }
+    if (has_below && ceil_hit) {
+        *H = ceil_hit->H;
+        *R = ceil_hit->R > 0 ? ceil_hit->R : 1;
+        *cap = ceil_hit->MT;
+        *WN = ceil_hit->WN;
+        return true;
     }
     return false;
 }

@@ -26,10 +26,18 @@ __device__ __forceinline__ void dsa_query_body(const uint16_t* x, uint8_t* q, fl
     }
 #pragma unroll
     for (int mask = 16; mask; mask >>= 1) am = fmaxf(am, __shfl_xor(am, mask, 32));
-    const uint32_t bits = __float_as_uint(am * (1.0f / 448.0f));
-    const float sc = __uint_as_float((bits & 0x7f800000u) + ((bits & 0x7fffffu) ? 0x800000u : 0));
+    float sc = 1.0f, inv = 0.0f;
+    if (isfinite(am)) {
+        const float q = am * (1.0f / 448.0f);
+        const uint32_t bits = __float_as_uint(q);
+        const uint32_t e = (bits & 0x7f800000u) + ((bits & 0x7fffffu) ? 0x800000u : 0u);
+        if (e > 0u && e <= 0x7f000000u) {
+            sc = __uint_as_float(e);
+            inv = 1.0f / sc;
+        }
+    }
     if (!lane) scale[(long)r * sp] = sc;
-    const uint32_t packed = gen_e4m3_pack4(v[0], v[1], v[2], v[3], 1.0f / sc);
+    const uint32_t packed = gen_e4m3_pack4(v[0], v[1], v[2], v[3], inv);
     uint8_t* dst = q + (long)r * qp + lane * 4;
     if (((uintptr_t)dst & 3) == 0)
         *(uint32_t*)dst = packed;
@@ -93,11 +101,11 @@ __device__ __forceinline__ void dsa_pool_body(const uint16_t* kg, const float* a
         float num = 0, den = 0;
 #pragma unroll
         for (int j = 0; j < 4; ++j) {
-            const float p = expf(g[j] - mx);
+            const float p = isinf(mx) ? ((mx > 0.0f && g[j] == mx) ? 1.0f : 0.0f) : expf(g[j] - mx);
             num += p * bf16_to_f32(kg[((long)r * 4 + j) * kp + col]);
             den += p;
         }
-        v[d] = bf16_to_f32(f32_to_bf16(num / den));
+        v[d] = bf16_to_f32(f32_to_bf16(den > 0.0f ? num / den : 0.0f));
     }
     gen_fwht_wave<128>(v, lane);
     float am = 1e-4f;
@@ -108,10 +116,18 @@ __device__ __forceinline__ void dsa_pool_body(const uint16_t* kg, const float* a
     }
 #pragma unroll
     for (int mask = 16; mask; mask >>= 1) am = fmaxf(am, __shfl_xor(am, mask, 32));
-    const uint32_t bits = __float_as_uint(am * (1.0f / 448.0f));
-    const float sc = __uint_as_float((bits & 0x7f800000u) + ((bits & 0x7fffffu) ? 0x800000u : 0));
+    float sc = 1.0f, inv = 0.0f;
+    if (isfinite(am)) {
+        const float q = am * (1.0f / 448.0f);
+        const uint32_t bits = __float_as_uint(q);
+        const uint32_t e = (bits & 0x7f800000u) + ((bits & 0x7fffffu) ? 0x800000u : 0u);
+        if (e > 0u && e <= 0x7f000000u) {
+            sc = __uint_as_float(e);
+            inv = 1.0f / sc;
+        }
+    }
     if (!lane) scale[(long)r * sp] = sc;
-    const uint32_t packed = gen_e4m3_pack4(v[0], v[1], v[2], v[3], 1.0f / sc);
+    const uint32_t packed = gen_e4m3_pack4(v[0], v[1], v[2], v[3], inv);
     uint8_t* dst = q + (long)r * qp + lane * 4;
     if (((uintptr_t)dst & 3) == 0)
         *(uint32_t*)dst = packed;

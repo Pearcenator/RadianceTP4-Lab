@@ -57,6 +57,7 @@
 #include <type_traits>
 
 #include "r4d_plugin.h"
+#include "r4d_common.h"
 #include "r4d_launch.h"
 #include "r4d_chain.h"
 #include "rad_plugin.h"
@@ -293,7 +294,7 @@ __device__ void find_tile(const int* cu, int n_seq, int tile, int* s_scan, int* 
             if (lane >= d) x += y;
         }
         if (lane == 31) s_scan[wave] = x;
-        __syncthreads();
+        lds_barrier();
         int before = 0, total = 0;
         for (int w = 0; w < NW; ++w) {
             const int v = s_scan[w];
@@ -303,7 +304,7 @@ __device__ void find_tile(const int* cu, int n_seq, int tile, int* s_scan, int* 
         const int incl = base + before + x;
         if (nt > 0 && tile >= incl - nt && tile < incl) { s_res[0] = s; s_res[1] = tile - (incl - nt); }
         base += total;
-        __syncthreads();
+        lds_barrier();
         if (s_res[0] >= 0 || base > tile) break;
     }
     s_out = s_res[0];
@@ -376,7 +377,7 @@ __device__ __forceinline__ void attn_body(AttnArgs A) {
         if (A.tpar) {
             const int nst = imin(qlen, 64);
             for (int r = tid; r < nst; r += kThreads) s_tpar[r] = A.tpar[tokb + r];
-            __syncthreads();
+            lds_barrier();
         }
     }
 
@@ -494,7 +495,7 @@ __device__ __forceinline__ void attn_body(AttnArgs A) {
     float p_save[RW];                               /* UNION: per-row p, kept for the V phase */
     if (kt_lo < kt_hi) fetch(kt_lo);
     for (int kt = kt_lo; kt < kt_hi; ++kt) {
-        __syncthreads();                             /* the previous tile is consumed */
+        lds_barrier();                               /* the previous tile is consumed */
         if constexpr (UNION) {
             /* K half only, de-interleaved from the slot-interleaved prefetch: key j's K row
              * lands at s_kv[j * K_U4]. The V halves stay in pre[] until the score phase. */
@@ -511,7 +512,7 @@ __device__ __forceinline__ void attn_body(AttnArgs A) {
             for (int i = 0; i < NPT; ++i) s_kv[tid + i * kThreads] = pre[i];
         }
         const bool ok0 = pre_ok[0], ok1 = pre_ok[NB - 1];   /* values: see reduce_scatter */
-        __syncthreads();
+        lds_barrier();
         const int k0 = lo_a + kt * BK;
         /* UNION keeps pre[] for the V stage, so the next fetch waits until after it. */
         if constexpr (!UNION) if (kt + 1 < kt_hi) fetch(kt + 1);
@@ -907,7 +908,7 @@ __global__ __launch_bounds__(kWThreads) void attn_wmma_kernel(AttnArgs A) {
     for (int kt = 0; kt < nkt; ++kt) {
         const int k0 = lo_a + kt * 16;
         const bool tok = pre_ok;                     /* this tile's block is present */
-        __syncthreads();                             /* the previous tile's LDS is consumed */
+        lds_barrier();                               /* the previous tile's LDS is consumed */
 
         /* ---- K: [key][dim] as bf16 */
 #pragma unroll
@@ -1017,7 +1018,7 @@ __global__ __launch_bounds__(kWThreads) void attn_wmma_kernel(AttnArgs A) {
                 }
             }
         }
-        __syncthreads();                             /* V staged; fetch may reuse pk/pv */
+        lds_barrier();                               /* V staged; fetch may reuse pk/pv */
         if (kt + 1 < nkt) fetch(kt + 1);
 
         /* The int8 cache: a key's dot is over its codes, times its K scale. */

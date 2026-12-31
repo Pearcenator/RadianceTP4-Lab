@@ -293,6 +293,7 @@ extern "C" int r4d_rad_ar_wres_write_4rank(const RadArgs* a, RadStream s) {
     if (((uintptr_t)u->data & 15u) || ((uintptr_t)st->data & 15u) ||
         (u2 && ((uintptr_t)u2->data & 15u)))
         return RAD_E_ALIGN;
+    if (u->data == st->data || (u2 && u2->data == st->data)) return RAD_E_INVAL;
     const long wcap = in->window;
     if (wcap <= 0) return RAD_E_SHAPE;
     long rows_w = M;
@@ -390,6 +391,7 @@ extern "C" int r4d_rad_ar_wres_write(const RadArgs* a, RadStream s) {
     if (((uintptr_t)u->data & 15u) || ((uintptr_t)st->data & 15u) ||
         (u2 && ((uintptr_t)u2->data & 15u)))
         return RAD_E_ALIGN;
+    if (u->data == st->data || (u2 && u2->data == st->data)) return RAD_E_INVAL;
     const long words16 = (long)(M * n * 2 / 16);
     if (words16 > in->slot16) return RAD_E_SCRATCH;
 
@@ -696,18 +698,21 @@ extern "C" int r4d_rad_ar_gather_rmsnorm_had_quant_i8g_4rank(const RadArgs* a, R
     const long ew_esize = ew_f32 ? 4L : 2L;
 
     const int overlap = r4d_geti_or(a, "overlap", 0) != 0 ? 1 : 0;
+    (void)overlap;
     for (long r0 = 0; r0 < M; r0 += rows_w) {
         const long long mm = M - r0 < rows_w ? M - r0 : rows_w;
         int nbw = 1;
         if (cfgv.nblocks > 0) {
             nbw = cfgv.nblocks < (int)mm ? cfgv.nblocks : (int)mm;
         } else if (!in->host && K <= 28672 && mm <= 64) {
-            nbw = (mm <= 32) ? (int)mm : 32;
+            /* Cap P2P block count at 8 so c=8 / verify launches do not flood 4-rank PCIe links
+             * with up to 32 colliding handshakes (each block handles ceil(mm/nbw) rows cleanly). */
+            nbw = (mm <= 8) ? (int)mm : 8;
         } else {
             const int nbp = nb_for((long)(mm * K * 2 / 16), in->nb_cap);
             nbw = nbp < (int)mm ? nbp : (int)mm;
         }
-        if (overlap && cfgv.nblocks <= 0 && mm > 64 && nbw > 8) nbw = 8;
+        if (cfgv.nblocks <= 0 && nbw > 8) nbw = 8;
         if (nbw > in->max_blocks) nbw = in->max_blocks;
         if (nbw < 1) nbw = 1;
         const long ew_gate = (r0 + mm < M) ? 0L : early;
@@ -807,6 +812,7 @@ extern "C" int r4d_rad_ar_wres_write_read_had_quant_i8g(const RadArgs* a, RadStr
         (u2 && ((uintptr_t)u2->data & 15u)))
         return RAD_E_ALIGN;
 
+    if (u->data == st->data || (u2 && u2->data == st->data)) return RAD_E_INVAL;
     const long words16 = (long)(M * n * 2 / 16);
     if (words16 > in->slot16) return RAD_E_SCRATCH;
 

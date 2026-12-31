@@ -146,6 +146,7 @@ set(R4D_UNITS
   # launches behind one entry point: the mix depends on every column of the low-rank waist, so it
   # needs a grid-wide barrier.
   "r4d_hc_bf16|"
+  "r4d_hc_bf16_tiled|"
   "r4d_dsa|"
   "r4d_mla|"
   "r4d_hca|"
@@ -199,6 +200,7 @@ set(R4D_UNITS
   "r4d_moe_mxfp4|"
   "r4d_logits_vocab|"
   "r4d_quant_act_fp8|"
+  "r4d_had_rotate|"
   "r4d_fused_quant|"
   "r4d_dflash_conv_fused|"
   "r4d_gram_accum|"
@@ -228,8 +230,21 @@ set(R4D_UNITS
   # Inkling 2 loop controller and plane-copy fusions (device-only).
   "r4d_inkling|"
   # The GEMMs over llama.cpp's native blocks (GGUF imports): gemm_nt_ggml, moe_gemm_ggml,
-  # logits_gemm_ggml and embed_lookup_ggml.
+  # logits_gemm_ggml and embed_lookup_ggml, split across kernel families for parallel builds.
   "r4d_ds41_ggml|"
+  "r4d_ds41_ggml_gemv|"
+  "r4d_ds41_ggml_gemv_iq|"
+  "r4d_ds41_ggml_md|"
+  "r4d_ds41_ggml_md_iq1s|"
+  "r4d_ds41_ggml_md_iq1s_xm|"
+  "r4d_ds41_ggml_md_iq1s_xm2|"
+  "r4d_ds41_ggml_md_iq2|"
+  "r4d_ds41_ggml_mdd|"
+  "r4d_ds41_ggml_mdd_iq2|"
+  "r4d_ds41_ggml_tiled|"
+  "r4d_ds41_ggml_wm_iq|"
+  "r4d_ds41_ggml_wm_q|"
+  "r4d_ds41_ggml_wm_q2|"
   # gemm_nt_ggml / logits_gemm_ggml at decode heights over IQ2_XXS and Q8_0 blocks: the bf16 WMMA
   # with the weight as the B operand (called from r4d_ds41_ggml's gg_gemm).
   "r4d_ggml_wmma|"
