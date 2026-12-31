@@ -2092,7 +2092,7 @@ static int layer(RadBuilder* b, Model& m, Layer& L, int l) {
                                : std::initializer_list<rad_buf>{ L.ids });
         /* Extend transient m.embd liveness back to L.e_ids (which already has device_bufs=true)
          * so device-domain L.e_emb can write m.embd directly without forcing m.embd persistent. */
-        DS_TRY(rad_op_writes(b, L.e_ids, m.embd));
+        DS_TRY(rad_op_writes(b, L.e_ids, &m.embd, 1));
         std::vector<RadParam> emb_base{ RAD_RANGE("M", 1, T * H), RAD_INT("n_embd", c.ple_dim),
                                         RAD_INT("n_vocab", c.ple_rows) };
         if (engram_async_on()) emb_base.push_back(RAD_STR("host_async", "1"));
