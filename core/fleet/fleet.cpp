@@ -2880,11 +2880,24 @@ int Fleet::grant(Model& m, const VramAsk& ask, VramGrant* grant, std::string* wh
     auto widened = [&]() -> int64_t {
         if (!may_raise) return claim;
         trim_spares(ask.cards);
+        /* A pinned or park:unload model on cards no other model can share never parks/restores,
+         * so it does not need the 256 MiB park-fragmentation cushion (room_on already reserves
+         * headroom) nor unused kept queues pre-opened for restores. */
+        const bool no_park = m.entry.pin || m.entry.park.ram == ParkSpec::Ram::Never;
+        const int64_t cushion = no_park ? 0 : 256 * kMiB;
         const int owner = m.engine ? m.engine->owner() : 0;
-        int64_t avail = INT64_MAX;
-        for (int c : ask.cards)
-            avail = std::min(avail, room_on(c) + (owner ? dev_owner_bytes(owner, c) : 0));
-        const int64_t w = std::min(ask.want, avail - 256 * kMiB);
+        auto measure = [&]() {
+            int64_t a = INT64_MAX;
+            for (int c : ask.cards)
+                a = std::min(a, room_on(c) + (owner ? dev_owner_bytes(owner, c) : 0));
+            return a;
+        };
+        int64_t avail = measure();
+        if (no_park && avail - cushion < ask.want &&
+            trim_quiet_queues(m, ask.cards, 0, "dedicated card room") > 0) {
+            avail = measure();
+        }
+        const int64_t w = std::min(ask.want, avail - cushion);
         if (w <= claim) return claim;
         RAD_INFO("model %s: fleet claim raised from %s to %s on card(s) %s (no other model can be "
                  "on them; it could use %s)",
