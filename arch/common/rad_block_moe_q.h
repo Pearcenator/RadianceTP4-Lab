@@ -895,6 +895,7 @@ struct MoeQ {
      * input quant + prefetch + ct_post before/beside the mixer; pass_gemms runs the grouped
      * GEMMs, ct_merge, gather, and optional all-reduce afterwards. */
     struct PassPrepState {
+        bool early_down_pf = false;  /* op_pf_routed_* already issued in pass_prep */
         bool ct_posted  = false;
         bool xp_stepped = false;
         bool sh_first   = false;
@@ -3621,7 +3622,24 @@ inline MoeQ::PassPrepState MoeQ::pass_prep(RadCtx* c_, int64_t T, int64_t r0, in
         }
         ct_posted = pct > 0;
     }
+    /* Early routed down-expert SDMA prefetch: w.eoff is ready after the scatter and the CPU
+     * tail (if any) has posted, so warm the down experts now, before the gate_up IQR GEMM in
+     * pass_gemms, instead of behind it. Rows <= 64 only; RADIANCE_MOE_EARLY_DOWN_PF=0 opts out
+     * (default 1). pass_gemms skips its post-gate_up issue when early_down_pf is set. */
+    bool early_down_pf = false;
+    {
+        const char* edp = std::getenv("RADIANCE_MOE_EARLY_DOWN_PF");
+        if ((op_pf_routed_hi || op_pf_routed_lo) && rows <= 64 && !ct_posted && !c.cyclic6 &&
+            cohorts.size() == 1 && !(edp && *edp && !std::strcmp(edp, "0"))) {
+            RAD_ISSUE(c_, rows <= 8 ? op_pf_routed_hi : op_pf_routed_lo,
+                      RAD_WTAB(w_dn[0], ne), brows(w.eoff, ne + 1));
+            if (op_pf_routed_sc)
+                RAD_ISSUE(c_, op_pf_routed_sc, RAD_WTAB(w_dns[0], ne), brows(w.eoff, ne + 1));
+            early_down_pf = true;
+        }
+    }
     PassPrepState ps{};
+    ps.early_down_pf = early_down_pf;
     ps.ct_posted  = ct_posted;
     ps.xp_stepped = xp_stepped;
     ps.sh_first   = sh_first;
@@ -3760,7 +3778,7 @@ inline void MoeQ::pass_gemms(RadCtx* c_, int64_t T, int64_t r0, int64_t rows, bo
      * single cohort, and no CPU tail (whose post permutes sorted/eoff). Writes nothing, so
      * bit-exact; RADIANCE_ROUTED_PREFETCH=0 disables it in the kernel entry. */
     if ((op_pf_routed_hi || op_pf_routed_lo) && rows <= 64 && !ct_posted && !c.cyclic6 &&
-        cohorts.size() == 1) {
+        cohorts.size() == 1 && !ps.early_down_pf) {
         RAD_ISSUE(c_, rows <= 8 ? op_pf_routed_hi : op_pf_routed_lo,
                   RAD_WTAB(w_dn[0], ne), brows(w.eoff, ne + 1));
         /* Scale plane beside the codes, same gate and eoff; reads only, bit-exact. */
