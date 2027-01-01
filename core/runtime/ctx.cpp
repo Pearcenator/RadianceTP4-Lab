@@ -1124,7 +1124,10 @@ int Ctx::lane_init() {
         lane1_is_high = (lane1_high[0] == '1');
     else if (lane1_normal && *lane1_normal)
         lane1_is_high = (lane1_normal[0] != '1');
-    RAD_TRY(rad_stream_create(&lane1_, lane1_is_high ? 1 : 0));
+    RAD_TRY(xp_yield_stream());
+    const int opened = rad_stream_create_beside(&lane1_, lane1_is_high ? 1 : 0, stream_);
+    xp_resume_stream(opened < 0 ? stream_ : lane1_);
+    if (opened < 0) return opened;
     own_lane1_ = true;
     /* Local scope: a lane join only orders this card's two queues. */
     for (int i = 0; i < 2; ++i) {

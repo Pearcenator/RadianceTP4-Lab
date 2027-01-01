@@ -774,7 +774,8 @@ struct Stream {
     /* Creation parity on the card (0 or 1): MES assigns consecutive compute queues across CP pipes
      * in order, and hsa_amd_queue_set_priority does not migrate an existing queue between pipes.
      * Matching high_priority != 0 (lane 1) to parity 1 and normal streams (lane 0) to parity 0
-     * keeps dual-lane queues on separate CP pipes instead of colliding on one pipe. */
+     * keeps dual-lane queues on separate CP pipes instead of colliding on one pipe. The expert
+     * prefetch's stream takes the parity the stream it works beside does not have. */
     uint8_t         pipe_hint = 0;
     bool            agent_only = false;       /* rad_xp_stream_create: never a system-scope acquire */
     bool            auxiliary = false;        /* rad_aux_stream_create / rad_xp_stream_create: non-compute stream */
@@ -2750,7 +2751,7 @@ void stream_close(Stream* s) {
     delete s;
 }
 
-int a_stream_create_impl(RadStream* out, int high_priority, bool auxiliary) {
+int a_stream_create_impl(RadStream* out, int high_priority, int explicit_pipe, bool auxiliary) {
     if (!out) return RAD_E_INVAL;
     int ord = 0;
     if (hipGetDevice(&ord) != hipSuccess || ord < 0 || ord >= (int)G().dev.size()) {
@@ -2763,10 +2764,10 @@ int a_stream_create_impl(RadStream* out, int high_priority, bool auxiliary) {
         Stream* r = nullptr;
         {
             /* Pipe parity is q_seq & 1 (creation order). Priority is fixed at creation, so
-             * only a spare with the requested priority can be reused; among those, prefer the
-             * pipe the caller asks for (lane 1 / high -> parity 1, lane 0 / normal -> parity 0),
-             * then the parity with fewer live queues on the card, then oldest-first. */
-            const uint8_t want_pipe = high_priority ? 1u : 0u;
+             * only a spare with the requested priority can be reused; among those, honor an
+             * explicit pipe request (`explicit_pipe` 0 or 1, used by rad_xp_stream_create to
+             * stay off `beside`'s CP pipe), otherwise prefer the parity with fewer live queues
+             * on the card (`prefer_parity`), falling back to oldest-first FIFO. */
             std::lock_guard<std::mutex> lk(g_spare_mu);
             auto& v = g_spare[ord];
             if (!v.empty()) {
@@ -2791,12 +2792,16 @@ int a_stream_create_impl(RadStream* out, int high_priority, bool auxiliary) {
                     else if (card_p[0] != card_p[1])
                         prefer_parity = card_p[0] > card_p[1] ? 1 : 0;
                 }
+                const int target_pipe = explicit_pipe >= 0 ? explicit_pipe : prefer_parity;
                 auto fallback = v.end();
                 auto chosen = v.end();
                 for (auto it = v.begin(); it != v.end(); ++it) {
                     if ((*it)->high != want_high) continue;
                     if (fallback == v.end()) fallback = it;
-                    if ((int)((*it)->q_seq & 1u) == (int)want_pipe) { chosen = it; break; }
+                    if (target_pipe >= 0 && (int)((*it)->q_seq & 1u) == target_pipe) {
+                        chosen = it;
+                        break;
+                    }
                     if (chosen == v.end() && prefer_parity >= 0 &&
                         (int)((*it)->q_seq & 1u) == prefer_parity)
                         chosen = it;
@@ -2996,11 +3001,17 @@ int a_stream_create_impl(RadStream* out, int high_priority, bool auxiliary) {
 }
 
 int a_stream_create(RadStream* out, int high_priority) {
-    return a_stream_create_impl(out, high_priority, /*auxiliary=*/false);
+    return a_stream_create_impl(out, high_priority, -1, /*auxiliary=*/false);
+}
+
+int a_stream_create_beside(RadStream* out, int high_priority, RadStream beside) {
+    const Stream* b = ours(beside);
+    const int explicit_pipe = b ? (int)(b->pipe_hint ^ 1u) : -1;
+    return a_stream_create_impl(out, high_priority, explicit_pipe, /*auxiliary=*/false);
 }
 
 int a_aux_stream_create(RadStream* out) {
-    return a_stream_create_impl(out, /*high_priority=*/0, /*auxiliary=*/true);
+    return a_stream_create_impl(out, /*high_priority=*/0, -1, /*auxiliary=*/true);
 }
 
 void a_stream_destroy(RadStream rs) {
@@ -4711,8 +4722,12 @@ bool dma_list_finished(const DmaQueue* q, uint32_t k) {
 
 int a_xp_supported(int device) { return xp_queue(device) != nullptr; }
 
-int a_xp_stream_create(RadStream* out) {
-    const int rc = a_stream_create_impl(out, 0, /*auxiliary=*/true);
+/* Never on `beside`'s pipe if a queue of the other one is kept: with a second busy queue on its pipe
+ * the compute stream starts every ordered dispatch about 10 us later. */
+int a_xp_stream_create(RadStream* out, RadStream beside) {
+    const Stream* b = ours(beside);
+    if (!b) return RAD_E_INVAL;
+    const int rc = a_stream_create_impl(out, 0, (int)(b->pipe_hint ^ 1u), /*auxiliary=*/true);
     if (rc < 0) return rc;
     ours(*out)->agent_only = true;
     return RAD_OK;
@@ -7364,6 +7379,11 @@ int stream_pipe_parity(void* stream) {
     return s ? (int)(s->q_seq & 1u) : -1;
 }
 
+int queue_parity(void* stream) {
+    const Stream* s = ours(stream);
+    return s ? s->pipe_hint : -1;
+}
+
 void aql_test_force_high_refused(bool on) {
     g_force_high_refused.store(on, std::memory_order_relaxed);
 }
@@ -7451,6 +7471,7 @@ const DeviceBackend* aql_backend_if_present(void) {
         g_aql.host_ptr = a_host_ptr;
         g_aql.device_ptr = a_device_ptr;
         g_aql.stream_create = a_stream_create;
+        g_aql.stream_create_beside = a_stream_create_beside;
         g_aql.aux_stream_create = a_aux_stream_create;
         g_aql.stream_destroy = a_stream_destroy;
         g_aql.stream_sync = a_stream_sync;
@@ -7839,6 +7860,7 @@ bool spare_priority_counts(int, int* normal, int* high) {
 }
 bool high_priority_ok(int) { return false; }
 int stream_pipe_parity(void*) { return -1; }
+int queue_parity(void*) { return -1; }
 void aql_test_force_high_refused(bool) {}
 void aql_test_set_high_ok(int, bool) {}
 bool strict_chain_room(void*) { return false; }

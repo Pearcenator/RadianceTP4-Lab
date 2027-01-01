@@ -433,6 +433,10 @@ public:
     void xp_update_pools(const uint64_t* lo, const uint64_t* hi, const uint64_t* stride, int n);
     void xp_close();
     bool xp_on() const { return xp_ != nullptr; }
+    /* Lane 1 needs the CP pipe the prefetch's stream took: xp_yield_stream gives its queue back
+     * ahead of the lane's stream, xp_resume_stream opens another beside `busy`. */
+    int  xp_yield_stream();
+    void xp_resume_stream(RadStream busy);
     /* The CPU tail (cputail.h): host-pool experts computed on the CPU at decode. ct_open at
      * bringup under RADIANCE_CPU_TAIL=1, after placement has made its pinned pools. ct_post
      * returns 1 when it issued its kernel, and the block must then issue ct_merge. */

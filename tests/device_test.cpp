@@ -418,10 +418,79 @@ static void check_chain_marks(RadStream s, unsigned n, int infer_mode) {
 TEST(a_prefetch_stream_launch_reads_its_own_arguments_after_the_ring_has_lapped) {
     if (std::strcmp(rad::device_backend_name(), "aql") != 0) SKIP("the prefetch stream is an AQL stream");
     RadStream xs = nullptr;
-    if (rad_xp_stream_create(&xs) != RAD_OK || !xs) SKIP("no prefetch stream on this device");
+    Stream beside;
+    if (rad_xp_stream_create(&xs, beside.s) != RAD_OK || !xs) SKIP("no prefetch stream on this device");
     check_chain_marks(xs, 3 * 4096 + 517, 1);
     rad_dev_chain_infer(0);
     rad_stream_destroy(xs);
+}
+
+/* Two busy queues on one CP pipe delay each other's starts, so the prefetch stream takes the kept
+ * queue of the pipe the compute stream is not on, whichever that is. */
+TEST(a_prefetch_stream_takes_the_pipe_the_compute_stream_is_not_on) {
+    if (std::strcmp(rad::device_backend_name(), "aql") != 0) SKIP("the prefetch stream is an AQL stream");
+    if (!rad_xp_supported(0)) SKIP("no prefetch stream on this device");
+    REQUIRE(rad::dev_trim_idle(0));
+    {
+        Stream kept[4];     /* two normal queues of each parity, so neither runs out below */
+        int odd = 0;
+        for (const Stream& k : kept) odd += rad::aql::queue_parity(k.s);
+        REQUIRE_EQ(odd, 2);
+    }
+    RadStream c0 = nullptr, c1 = nullptr;
+    REQUIRE_OK(rad_stream_create(&c0, 0));
+    REQUIRE_OK(rad_stream_create(&c1, 0));
+    const int p0 = rad::aql::queue_parity(c0);
+    const int p1 = rad::aql::queue_parity(c1);
+    CHECK(p0 == 0 || p0 == 1);
+    CHECK_EQ(p1, 1 - p0);
+    for (RadStream compute : { c0, c1 }) {
+        RadStream prefetch = nullptr;
+        const int cp = rad::aql::queue_parity(compute);
+        REQUIRE_OK(rad_xp_stream_create(&prefetch, compute));
+        CHECK_EQ(rad::aql::queue_parity(prefetch), 1 - cp);
+        rad_stream_destroy(prefetch);
+    }
+    rad_stream_destroy(c1);
+    rad_stream_destroy(c0);
+}
+
+/* Even when an auxiliary stream (e.g. mover / TierExec) already occupies the opposite CP pipe
+ * (tying per-card live parity counts at 1:1) and the head normal spare shares lane 0's parity,
+ * rad_stream_create_beside selects the opposite-parity normal spare for lane 1 (gfx12 normal
+ * priority included). */
+TEST(lane1_stream_create_beside_takes_opposite_pipe_even_with_auxiliary_tie) {
+    if (std::strcmp(rad::device_backend_name(), "aql") != 0) SKIP("AQL-specific CP pipe selection");
+    REQUIRE(rad::dev_trim_idle(0));
+    RadStream q0 = nullptr, q1 = nullptr, q2 = nullptr, q3 = nullptr;
+    REQUIRE_OK(rad_stream_create(&q0, 0));
+    REQUIRE_OK(rad_stream_create(&q1, 0));
+    REQUIRE_OK(rad_stream_create(&q2, 0));
+    REQUIRE_OK(rad_stream_create(&q3, 0));
+    const int p0 = rad::aql::queue_parity(q0);
+    CHECK_EQ(rad::aql::queue_parity(q1), 1 - p0);
+    CHECK_EQ(rad::aql::queue_parity(q2), p0);
+    CHECK_EQ(rad::aql::queue_parity(q3), 1 - p0);
+    /* Recycle as [q0(P), q1(P^1), q2(P), q3(P^1)]:
+     * - lane0 takes q0(P)
+     * - aux takes q1(P^1) -> live parity counts are now tied 1:1, and head spare is q2(P)!
+     * - lane1 created beside lane0 at normal priority must skip q2(P) and take q3(P^1). */
+    rad_stream_destroy(q0);
+    rad_stream_destroy(q1);
+    rad_stream_destroy(q2);
+    rad_stream_destroy(q3);
+    RadStream lane0 = nullptr, aux = nullptr, lane1 = nullptr;
+    REQUIRE_OK(rad_stream_create(&lane0, 0));
+    REQUIRE_OK(rad_aux_stream_create(&aux));
+    CHECK_EQ(rad::aql::queue_parity(lane0), p0);
+    CHECK_EQ(rad::aql::queue_parity(aux), 1 - p0);
+    REQUIRE_OK(rad_stream_create_beside(&lane1, 0, lane0));
+    CHECK(lane1 == q3);
+    CHECK_EQ(rad::aql::queue_parity(lane1), 1 - p0);
+    rad_stream_destroy(lane1);
+    rad_stream_destroy(aux);
+    rad_stream_destroy(lane0);
+    REQUIRE(rad::dev_trim_idle(0));
 }
 
 TEST(a_chained_launch_reads_its_own_arguments_after_the_ring_has_lapped) {
@@ -3913,7 +3982,7 @@ TEST(aql_strict_chain_room_ignores_auxiliary_streams_but_trips_on_compute_stream
     CHECK(rad::aql::strict_chain_room(aux));
 
     /* Expert prefetch stream (a_xp_stream_create): also auxiliary, must NOT trip c0. */
-    if (rad_xp_stream_create(&xp) == RAD_OK) {
+    if (rad_xp_stream_create(&xp, c0) == RAD_OK) {
         CHECK_EQ(rad::aql::live_compute_streams(0), 1);
         CHECK(!rad::aql::strict_chain_room(c0));
         CHECK(rad::aql::strict_chain_room(xp));
