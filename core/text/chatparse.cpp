@@ -1281,6 +1281,16 @@ ReasoningMarkers ReplyParser::reasoning() const {
     m.open  = F.open_core;
     m.close = F.close_core;
     m.frame = F.f.message_open;
+    if (impl_->breaks) {
+        for (const std::string& b : F.f.reasoning_breaks) {
+            std::string core, trail;
+            split_ws(b, &core, &trail);
+            if (!core.empty() && core != m.close) m.breaks.push_back(std::move(core));
+        }
+    }
+    if (F.f.reasoning_open == "to=self<|message|>" && F.f.content_open == "to=user<|message|>") {
+        m.breaks.push_back("<|eom|><|start|>assistant to=commentary<|message|>");
+    }
     /* `tail` starts at the opener when the prompt holds one; a prompt that also closed the block
      * (thinking off) leaves the reply after it. With no opener the stream starts in the block
      * (after_lead). */

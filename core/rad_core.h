@@ -701,6 +701,7 @@ enum class ReqState { Waiting, Running, Preempted, Finished, Failed, Cancelled }
  * starts any other way has no block. */
 struct ReasoningSpan {
     static constexpr int kMaxSeq = 8;
+    static constexpr int kMaxBreaks = 4;
     int32_t open = -1;            /* the token a reply opens its own block with; -1 for none */
     int32_t close = -1;           /* the token that ends the block; -1: no countable block */
     bool    starts_open = false;  /* the generation prompt left the reply inside the block */
@@ -717,6 +718,13 @@ struct ReasoningSpan {
     int32_t open_alt_first = -1;  /* leading space merged into the first opener token */
     int32_t open_alt_last  = -1;
     int32_t close_alt_last = -1;
+    /* Optional alternative break sequences that exit Think naturally (e.g. tool-call openers from
+     * ChatFormat::reasoning_breaks or non-user channel headers) without altering forced closes. */
+    int32_t break_seqs[kMaxBreaks][kMaxSeq] = {};
+    uint8_t break_len[kMaxBreaks]           = {};
+    int32_t break_alt_first[kMaxBreaks]     = { -1, -1, -1, -1 };
+    int32_t break_alt_last[kMaxBreaks]      = { -1, -1, -1, -1 };
+    uint8_t n_breaks = 0;
     bool known() const { return close >= 0 || n_close > 0; }
 };
 
@@ -735,11 +743,13 @@ struct ReasoningCount {
     int64_t body = 0;             /* the tokens between the markers, which a budget limits */
     uint8_t open_pos = 0;
     uint8_t close_pos = 0;
+    uint8_t break_pos[ReasoningSpan::kMaxBreaks] = {};
 
     void start(const ReasoningSpan& s) {
         st = !s.known() ? Done : s.starts_open ? Think : Lead;
         tokens = body = 0;
         open_pos = close_pos = 0;
+        for (int b = 0; b < ReasoningSpan::kMaxBreaks; ++b) break_pos[b] = 0;
     }
     void push(const ReasoningSpan& s, int32_t tok) {
         if (st == Lead) {
@@ -794,6 +804,46 @@ struct ReasoningCount {
             } else {
                 if (tok == s.close) st = Done;
                 else ++body;
+            }
+            if (st == Think && s.n_breaks > 0) {
+                for (uint8_t b = 0; b < s.n_breaks && b < ReasoningSpan::kMaxBreaks; ++b) {
+                    const uint8_t blen = s.break_len[b];
+                    if (blen == 0) continue;
+                    const uint8_t pos = break_pos[b];
+                    const bool first = (pos == 0);
+                    const bool last  = (pos + 1 == blen);
+                    const bool match = (tok == s.break_seqs[b][pos]) ||
+                                       (first && s.break_alt_first[b] >= 0 && tok == s.break_alt_first[b]) ||
+                                       (last  && s.break_alt_last[b]  >= 0 && tok == s.break_alt_last[b]);
+                    if (match) {
+                        ++break_pos[b];
+                        if (break_pos[b] == blen) {
+                            const int64_t drop_tok  = (int64_t)blen;
+                            const int64_t drop_body = blen > close_pos ? (int64_t)(blen - close_pos) : 0;
+                            tokens = tokens > drop_tok  ? tokens - drop_tok  : 0;
+                            body   = body   > drop_body ? body   - drop_body : 0;
+                            st = Done;
+                            break;
+                        }
+                    } else if (pos > 0) {
+                        uint8_t next_pos = 0;
+                        for (uint8_t len = pos; len >= 1; --len) {
+                            const bool lmatch =
+                                (s.break_seqs[b][len - 1] == tok) ||
+                                (len == 1 && s.break_alt_first[b] >= 0 && tok == s.break_alt_first[b]);
+                            if (!lmatch) continue;
+                            bool prefix_ok = true;
+                            for (uint8_t j = 0; j + 1 < len; ++j) {
+                                if (s.break_seqs[b][j] != s.break_seqs[b][pos - len + 1 + j]) {
+                                    prefix_ok = false;
+                                    break;
+                                }
+                            }
+                            if (prefix_ok) { next_pos = len; break; }
+                        }
+                        break_pos[b] = next_pos;
+                    }
+                }
             }
         }
     }
@@ -971,12 +1021,21 @@ struct Request {
             if (a.open != b.open || a.close != b.close || a.frame != b.frame ||
                 a.starts_open != b.starts_open || a.n_open != b.n_open ||
                 a.n_close != b.n_close || a.open_alt_first != b.open_alt_first ||
-                a.open_alt_last != b.open_alt_last || a.close_alt_last != b.close_alt_last)
+                a.open_alt_last != b.open_alt_last || a.close_alt_last != b.close_alt_last ||
+                a.n_breaks != b.n_breaks)
                 return false;
             for (uint8_t i = 0; i < a.n_open && i < ReasoningSpan::kMaxSeq; ++i)
                 if (a.open_seq[i] != b.open_seq[i]) return false;
             for (uint8_t i = 0; i < a.n_close && i < ReasoningSpan::kMaxSeq; ++i)
                 if (a.close_seq[i] != b.close_seq[i]) return false;
+            for (uint8_t k = 0; k < a.n_breaks && k < ReasoningSpan::kMaxBreaks; ++k) {
+                if (a.break_len[k] != b.break_len[k] ||
+                    a.break_alt_first[k] != b.break_alt_first[k] ||
+                    a.break_alt_last[k] != b.break_alt_last[k])
+                    return false;
+                for (uint8_t i = 0; i < a.break_len[k] && i < ReasoningSpan::kMaxSeq; ++i)
+                    if (a.break_seqs[k][i] != b.break_seqs[k][i]) return false;
+            }
             return true;
         };
         const bool same_span = rc_valid_ && span_same(rc_span_, sp.reasoning);
