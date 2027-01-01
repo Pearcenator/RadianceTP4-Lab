@@ -505,6 +505,7 @@ if not changed:
 selftest_src = Path("libr4d/r4d_selftest.cpp").read_text(errors="replace")
 sel_names = set(re.findall(r'\bsel\("([^"]+)"\)', selftest_src))
 sel_names |= set(re.findall(r'\b(?:gemm_case|require_row)\(\s*pl\s*,\s*"([^"]+)"', selftest_src))
+sel_names |= set(re.findall(r'\{\s*(?:&kSplit\w+\s*,\s*)?"([a-zA-Z0-9_]+)"', selftest_src))
 rows_src = "\n".join(
     p.read_text(errors="replace")
     for p in [Path("libr4d/r4d_rows.cpp"), *sorted(Path("libr4d").glob("*.inc"))]

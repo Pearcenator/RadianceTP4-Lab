@@ -8702,6 +8702,18 @@ static void i8a8_numeric(const Plugin& pl, const char* row, int64_t M, int64_t N
         }
     const double rel = den > 0 ? std::sqrt(num / den) : std::sqrt(num);
     ok(nm, rel < 5e-3, fmt("rel_l2 %.3e", rel));
+    if (M <= 128) return;
+    /* The same rows with five in the last band of 128: the upper waves of a 128-row tile then have
+     * none. gemm_i8a8_tiled takes that tile only from 96 blocks on, rb8 and rb32 always. */
+    const int64_t few = (M - 1) / 128 * 128 + 5;
+    st_memset(d_y, 0xa5, (size_t)(M * N) * 2);
+    ts[0].shape[0] = ts[1].shape[0] = ts[4].shape[0] = few;
+    gp[0] = PI("M", few);
+    rc = launch(r, ts, gp);
+    auto hf = dget<uint16_t>(d_y, (size_t)(M * N));
+    ok((std::string(nm) + ", five rows in the last band").c_str(),
+       rc == RAD_OK && std::equal(hf.begin(), hf.begin() + few * N, hy.begin()) &&
+           std::all_of(hf.begin() + few * N, hf.end(), [](uint16_t v) { return v == 0xa5a5; }));
 }
 
 /* gemm_i8a8_row reads the container's row-major planes. Against a host product, and byte-identical
@@ -46751,6 +46763,7 @@ static void device_cases(const Plugin& pl, const std::vector<int>& devs) {
                  I8Spec{ "gemm_i8a8_nt_m16", 5, 272, 384 }, { "gemm_i8a8_nt_m16", 40, 2560, 6144 },
                  { "gemm_i8a8_nt_m16", 64, 512, 640 }, { "gemm_i8a8_tiled", 200, 256, 640 },
                  { "gemm_i8a8_tiled", 2048, 512, 2560 }, { "gemm_i8a8_tiled", 300, 256, 5632 },
+                 { "gemm_i8a8_tiled", 520, 3072, 512 },
                  { "gemm_i8a8_rb8_tiled", 200, 256, 640, 8 },
                  { "gemm_i8a8_rb8_tiled", 2048, 512, 2560, 8 }, { "gemm_i8a8_rb8_tiled", 300, 256, 5120, 8 },
                  { "gemm_i8a8_rb32_tiled", 200, 256, 640, 32 }, { "gemm_i8a8_rb32_tiled", 300, 256, 5120, 32 },
@@ -46792,6 +46805,25 @@ static void device_cases(const Plugin& pl, const std::vector<int>& devs) {
             for (const IqrCase& f : fs)
                 for (const auto& s : kIqrShapes) iqr_gemm_case(pl, f, s[0], s[1], s[2]);
             iqr_gemm_case(pl, { 6, 4, 0, 16, 1, false, true, true }, 278, 3584, 18944);
+            /* kRowF32 M = 65..128 mid-tile: N <= 2048 m16 chunks, ksplit > 1, and ksplit == 1. */
+            const IqrCase rf6 = { 6, 6, 0, 16, 1, false, true, true };
+            iqr_gemm_case(pl, rf6, 80, 512, 1024);
+            iqr_gemm_case(pl, rf6, 128, 512, 1024);
+            iqr_gemm_case(pl, rf6, 65, 3328, 1024);
+            iqr_gemm_case(pl, rf6, 95, 3328, 1024);
+            iqr_gemm_case(pl, rf6, 112, 3328, 1280);
+            iqr_gemm_case(pl, rf6, 128, 3328, 2560);
+            iqr_gemm_case(pl, rf6, 128, 8192, 1280);
+            /* K % 256 == 128 (e.g. Muse Glimmer --tp 4 ffn_down K=4992): m16, m64 FK=128, m128, prefill. */
+            iqr_gemm_case(pl, { 6, 6, 0, 16, 1, true, true, false }, 32, 512, 1152);
+            iqr_gemm_case(pl, rf6, 64, 512, 1152);
+            iqr_gemm_case(pl, rf6, 128, 512, 1152);
+            iqr_gemm_case(pl, rf6, 256, 6656, 4992);
+            /* Small-K FK=128 shapes (a TP4-sliced latent width, K=384; TP2's K=768). */
+            iqr_gemm_case(pl, rf6, 1, 5632, 384);
+            iqr_gemm_case(pl, rf6, 32, 5632, 384);
+            iqr_gemm_case(pl, rf6, 1, 5632, 768);
+            iqr_gemm_case(pl, { 6, 6, 0, 16, 1, true, true, false }, 32, 5632, 384);
         }
         struct BiasSpec { int64_t M, N, K; int act; bool bias, pitch; bool f32 = false; };
         for (const BiasSpec& s : {
@@ -48481,6 +48513,7 @@ static void device_cases(const Plugin& pl, const std::vector<int>& devs) {
         bf16_tiled_identity(pl, 1000, 2560, 2560);    /* the PLE value projection: one slice */
         bf16_tiled_identity(pl, 333, 1040, 2560);     /* ragged M and N, two slices */
         bf16_tiled_identity(pl, 77, 128, 64);         /* one slice per k step, the band's floor */
+        bf16_tiled_identity(pl, 128, 128, 6656);      /* small-grid auto route to _m64 mb=1 */
         bf16_gemm_numeric(pl, "gemm_bf16_nt_tiled", 300, 1040, 2560);
         /* Qwen3.8 27B at TP2: the delta net's in/z/out, the MLP, the attention's q/k/v and o */
         static const int64_t kNK[][2] = { { 5168, 5120 }, { 3072, 5120 }, { 5120, 3072 },
