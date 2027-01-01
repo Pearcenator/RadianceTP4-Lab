@@ -936,10 +936,37 @@ rad_op Builder::decl_op(const char* opname, const RadParam* p, int n_p,
     bool lora_declined = false;
     if (lora_targets_ && n_w > 0 && oi.op.rfind("gemm_", 0) == 0 && oi.op != "gemm_nt" &&
         oi.op != "gemm_nt_bias" && oi.op != "gemm_nt_q" && oi.op != "gemm_nt_q_bias") {
-        for (int i = 0; i < n_w && !lora_declined; ++i)
-            if (w[i] > 0 && w[i] < prog_.weights.size() &&
-                lora::weight_targeted(prog_, w[i], *lora_targets_))
-                lora_declined = true;
+        bool any_targeted = false;
+        bool all_have_site = (oi.op == "gemm_nt_q_multi");
+        for (int i = 0; i < n_w; ++i) {
+            if (w[i] == 0 || w[i] >= prog_.weights.size() ||
+                !lora::weight_targeted(prog_, w[i], *lora_targets_))
+                continue;
+            any_targeted = true;
+            if (!all_have_site) { lora_declined = true; break; }
+            bool has_site = false;
+            const std::string& src = prog_.weights[w[i]].source;
+            for (size_t j = 1; j < prog_.ops.size(); ++j) {
+                const OpInfo& prev = prog_.ops[j];
+                if (prev.lora_declined || prev.optional_declined) continue;
+                bool prev_live = prev.bands.empty();
+                for (const Band& b : prev.bands)
+                    for (int d = 0; d < RAD_N_DOMAINS && !prev_live; ++d)
+                        if (b.dom[d]) prev_live = true;
+                if (!prev_live) continue;
+                rad_weight sb = 0;
+                if (lora::op_is_site(prog_, prev, &sb, nullptr) && sb &&
+                    prog_.weights[sb].source == src) {
+                    has_site = true;
+                    break;
+                }
+            }
+            if (!has_site) { all_have_site = false; break; }
+        }
+        if (any_targeted) {
+            if (all_have_site) oi.lora_stock_only = true;
+            else               lora_declined = true;
+        }
     }
 
     if (lora_declined) {

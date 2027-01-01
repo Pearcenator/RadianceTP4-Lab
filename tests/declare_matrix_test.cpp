@@ -1378,6 +1378,18 @@ TEST(declare_matrix_deepseek41_tp4_runtime_lora) {
 
             /* 6 weights per layer (wq_a, wq_b, wkv, wo_b, sh_gate_up, sh_down) x 3 trunk layers = 18 sites */
             CHECK_EQ(sites.size(), (size_t)18);
+            /* Stock-only qkv_multi/qb_multi + conn_hq stay declared alongside the unfused LoRA sites
+             * so non-LoRA requests keep full attention/connection fusion. */
+            int stock_multi = 0, conn_hq_ops = 0;
+            for (const OpInfo& oi : b.program().ops) {
+                if (oi.op == "gemm_nt_q_multi" && oi.lora_stock_only && !oi.lora_declined) ++stock_multi;
+                if (oi.op == "mhc_collapse_rmsnorm_had_quant_i8g" ||
+                    oi.op == "mhc_post_collapse_rmsnorm_had_quant_i8g" ||
+                    oi.op == "ar_mhc_post_collapse_rmsnorm_had_quant_i8g")
+                    ++conn_hq_ops;
+            }
+            CHECK(stock_multi >= 3);
+            CHECK(conn_hq_ops >= 3);
             const int64_t sh_w = sh_hi[rank] - sh_lo[rank];
             for (const lora::Site& s : sites) {
                 CHECK(s.fwht128_input);

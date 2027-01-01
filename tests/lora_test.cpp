@@ -988,6 +988,21 @@ TEST(non_capable_consumers_are_reported_never_skipped) {
     un.clear();
     REQUIRE_EQ(lora::find_unsupported_uses(b.program(), t, &un), 1);
     CHECK_EQ(un[0].op, std::string("moe_gemm_q"));
+
+    /* a stock-only gemm_nt_q_multi over a weight that also has a live site is accepted;
+     * without lora_stock_only (or over a weight with no live site) it is still reported */
+    OpInfo multi;
+    multi.op = "gemm_nt_q_multi";
+    multi.weights = { gu.w, gu.ws };
+    multi.weight_opd = { 6, 7 };
+    multi.lora_stock_only = true;
+    const uint32_t mi = push_op(b, multi);
+    un.clear();
+    REQUIRE_EQ(lora::find_unsupported_uses(b.program(), t, &un), 1);
+    CHECK_EQ(un[0].op, std::string("moe_gemm_q"));
+    b.program().ops[mi].lora_stock_only = false;
+    un.clear();
+    REQUIRE_EQ(lora::find_unsupported_uses(b.program(), t, &un), 2);
 }
 
 TEST(a_transformed_or_rotated_weight_is_not_a_site) {

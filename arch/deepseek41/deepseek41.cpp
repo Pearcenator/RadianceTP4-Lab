@@ -339,6 +339,7 @@ struct Layer {
     rad_op q_a = 0, q_an = 0, q_b = 0, q_rope = 0, qb_f = 0;
     rad_op qkv_multi = 0, qkv_multi_q = 0, qb_multi = 0, qb_multi_q = 0, qb_multi_f = 0;
     bool qkv_multi_has_c = false;
+    bool qkv_multi_lora = false, qb_multi_lora = false, oa_multi_lora = false;
     std::vector<int32_t> dsp_ep_order;
     rad_op kv_g = 0, kv_n = 0, kv_rope = 0, kv_q = 0, kv_st = 0;
     rad_op c_gemm = 0, c_work = 0, c_pool = 0, c_norm = 0, c_tab = 0;
@@ -2533,7 +2534,7 @@ static int layer(RadBuilder* b, Model& m, Layer& L, int l) {
         if (m.qkv_multi && rad_op_declared(b, "gemm_nt_q_multi")) {
             auto plain_i8h = [&](const char* wn, rad_weight wt, int64_t nn, int64_t kk) {
                 RadEncoding enc{};
-                return wt && !m.wlora.count(wt) && m.wsc.count(wt) && m.wdt.count(wt) &&
+                return wt && m.wsc.count(wt) && m.wdt.count(wt) &&
                        std::strcmp(m.wdt.at(wt), "i8a8h") == 0 &&
                        m.wgroup.at(wt) == RAD_SCALE_GROUP &&
                        m.qops.count(wt == L.wq_a ? L.q_a : wt == L.wkv ? L.kv_g : wt == L.comp_w ? L.c_gemm : wt == L.iq_w ? L.i_q : L.q_b) &&
@@ -2565,6 +2566,8 @@ static int layer(RadBuilder* b, Model& m, Layer& L, int l) {
                 }
                 if (L.qkv_multi) {
                     L.qkv_multi_has_c = has_c;
+                    L.qkv_multi_lora = m.wlora.count(L.wq_a) != 0 || m.wlora.count(L.wkv) != 0 ||
+                                       (has_c && m.wlora.count(L.comp_w) != 0);
                     L.qkv_multi_q = op(b, "had_quant_act_i8g",
                                        { RAD_RANGE("M", 1, m_hi), RAD_INT("n", D),
                                          RAD_INT("group", RAD_SCALE_GROUP), RAD_STR("dtype", "bf16") },
@@ -2583,6 +2586,7 @@ static int layer(RadBuilder* b, Model& m, Layer& L, int l) {
                     { L.iq_w, m.wsc.at(L.iq_w), L.wq_b, m.wsc.at(L.wq_b) },
                     { m.qm_q8_ql, m.qm_s8_ql }, { m.iq, m.q });
                 if (L.qb_multi) {
+                    L.qb_multi_lora = m.wlora.count(L.iq_w) != 0 || m.wlora.count(L.wq_b) != 0;
                     L.qb_multi_q = op(b, "had_quant_act_i8g",
                                       { RAD_RANGE("M", 1, m_hi), RAD_INT("n", c.q_lora),
                                         RAD_INT("group", RAD_SCALE_GROUP), RAD_STR("dtype", "bf16") },
@@ -2648,7 +2652,7 @@ static int layer(RadBuilder* b, Model& m, Layer& L, int l) {
                 const int gi_ = (int)(m.ar * m.gr + j);
                 const rad_weight wt = L.wo_a[(size_t)j];
                 RadEncoding enc{};
-                if (!wt || m.wlora.count(wt) || !m.wsc.count(wt) || !m.wdt.count(wt) ||
+                if (!wt || !m.wsc.count(wt) || !m.wdt.count(wt) ||
                     std::strcmp(m.wdt.at(wt), "i8a8h") != 0 ||
                     m.wgroup.at(wt) != RAD_SCALE_GROUP || !m.qops.count(L.o_a[(size_t)j]) ||
                     !weight_enc(b, nm.f("blk.%d.attn_output_a.g%d.weight", l, gi_), &enc) ||
@@ -2664,12 +2668,15 @@ static int layer(RadBuilder* b, Model& m, Layer& L, int l) {
             if (all_ok) {
                 L.oa_multi = fused(b, "gemm_nt_q_multi", mp, mwts,
                                    { m.qm_q8_oa, m.qm_s8_oa }, { m.oa });
-                if (L.oa_multi)
+                if (L.oa_multi) {
+                    L.oa_multi_lora =
+                        rad_lora_source_targeted(b, ckpt_name(nm.f("blk.%d.attn_output_a.weight", l))) != 0;
                     L.oa_multi_q = op(b, "had_quant_act_i8g",
                                       { RAD_RANGE("M", 1, m_hi), RAD_INT("n", HD),
                                         RAD_INT("group", RAD_SCALE_GROUP),
                                         RAD_STR("dtype", "bf16") },
                                       {}, { m.o }, { m.qm_q8_oa, m.qm_s8_oa });
+                }
             }
         }
         const int64_t ok = m.gr * c.o_rank;
@@ -3086,7 +3093,7 @@ static int dsp_stage_ops(RadBuilder* b, Model& m, Layer& L, int st_idx) {
                 const int gi_ = (int)(m.ar * m.gr + j);
                 const rad_weight wt = L.wo_a[(size_t)j];
                 RadEncoding enc{};
-                if (!wt || m.wlora.count(wt) || !m.wsc.count(wt) || !m.wdt.count(wt) ||
+                if (!wt || !m.wsc.count(wt) || !m.wdt.count(wt) ||
                     std::strcmp(m.wdt.at(wt), "i8a8h") != 0 ||
                     m.wgroup.at(wt) != RAD_SCALE_GROUP || !m.qops.count(L.o_a[(size_t)j]) ||
                     !weight_enc(b, nm.f("blk.%d.attn_output_a.g%d.weight", l, gi_), &enc) ||
@@ -5046,13 +5053,14 @@ static void step(RadCtx* x, const RadBatch* batch) {
          * - on an attention rank the attention mix goes between the output projection's groups
          *   and attn_output_b, where its launches overlap those GEMVs instead of running nearly
          *   alone at the layer's start; on the attention-zero rank it follows the collapse. */
+        const bool lora_on = batch->lora_slot != nullptr;
         const bool late = !m.zero;
         const auto mix_a = [&] {
             RAD_ISSUE_N(x, L.mix_a, N, rw(part, m.h0), RAD_W(L.hc_a_fn), RAD_W(L.hc_a_scale),
                         RAD_W(L.hc_a_base), rw(part, m.pre_a), rw(part, m.post), rw(part, m.comb));
         };
         const auto col_a = [&] {
-            if (L.cn_aq && conn_hq_rows(L, T, false)) {
+            if ((!lora_on || !L.qkv_multi_lora) && L.cn_aq && conn_hq_rows(L, T, false)) {
                 RAD_ISSUE_N(x, L.cn_aq, N, rw(part, m.h0), rw(part, m.pre_f), rw(part, m.xcol),
                             RAD_W(L.attn_norm), brows(m.qm_q8_d, N), brows(m.qm_s8_d, N), rw(part, m.xn));
                 fed_q = true;
@@ -5155,8 +5163,8 @@ static void step(RadCtx* x, const RadBatch* batch) {
                 const bool rot1 = std::strcmp(m.wdt.at(w1), "i8a8") != 0;
                 return rot0 == rot1 && m.wgroup.at(w0) == m.wgroup.at(w1);
             };
-            const bool use_qkv_m = L.qkv_multi && L.qkv_multi_q && T <= 64;
-            const bool use_qb_m = L.qb_multi && L.qb_multi_q && T <= 64 && !i_short;
+            const bool use_qkv_m = (!lora_on || !L.qkv_multi_lora) && L.qkv_multi && L.qkv_multi_q && T <= 64;
+            const bool use_qb_m = (!lora_on || !L.qb_multi_lora) && L.qb_multi && L.qb_multi_q && T <= 64 && !i_short;
             const bool use_qb_f = !use_qb_m && L.qb_f != 0 &&
                                   (!L.i_score || i_short || !m.qops.count(L.i_q) ||
                                    same_q(L.q_b, L.i_q, L.wq_b, L.iq_w));
@@ -5465,7 +5473,7 @@ static void step(RadCtx* x, const RadBatch* batch) {
                                !L.cvec_tap_op && !batch->lora_slot && !batch->control_vector;
         if (!m.zero && !pipe_step) {
             const int64_t gd = HD / m.gr;
-            if (L.oa_multi && L.oa_multi_q && N <= 64) {
+            if ((!lora_on || !L.oa_multi_lora) && L.oa_multi && L.oa_multi_q && N <= 64) {
                 const int64_t sg = gd / RAD_SCALE_GROUP;
                 RAD_ISSUE_N(x, L.oa_multi_q, N, rw(part, m.o), brows(m.qm_q8_oa, N),
                             brows(m.qm_s8_oa, N));
@@ -5700,8 +5708,8 @@ static void step(RadCtx* x, const RadBatch* batch) {
         if (L.pf_a && hand_ar)
             prefetch_beside(x, L.pf_a, L.pf_a_w, batch->phase == RAD_PHASE_DECODE ? T : INT64_MAX);
         /* The fused form only while the step fits its cap, matching L.moe.issues_ar(T) identically. */
-        if (nx && nx->ar_pcn_a && hand_ar && nx->ar_pcn_aq && conn_hq_rows(*nx, T, true) &&
-            !(cpart && l == ccut)) {
+        if (nx && (!lora_on || !nx->qkv_multi_lora) && nx->ar_pcn_a && hand_ar && nx->ar_pcn_aq &&
+            conn_hq_rows(*nx, T, true) && !(cpart && l == ccut)) {
             RAD_ISSUE_N(x, nx->ar_pcn_aq, N, rw(part, m.act.x), rw(part, m.h1), rw(part, m.post),
                         rw(part, m.comb), rw(part, m.h0), rw(part, m.pre_f), rw(part, m.xcol),
                         RAD_W(nx->attn_norm), brows(m.qm_q8_d, N), brows(m.qm_s8_d, N), rw(part, m.xn));
@@ -5710,7 +5718,8 @@ static void step(RadCtx* x, const RadBatch* batch) {
             RAD_ISSUE_N(x, nx->ar_pcn_a, N, rw(part, m.act.x), rw(part, m.h1), rw(part, m.post),
                         rw(part, m.comb), rw(part, m.h0), rw(part, m.pre_f), rw(part, m.xcol),
                         RAD_W(nx->attn_norm), rw(part, m.xn));
-        else if (nx && nx->pcn_aq && conn_hq_rows(*nx, T, false) && !(cpart && l == ccut)) {
+        else if (nx && (!lora_on || !nx->qkv_multi_lora) && nx->pcn_aq && conn_hq_rows(*nx, T, false) &&
+                 !(cpart && l == ccut)) {
             RAD_ISSUE_N(x, nx->pcn_aq, N, rw(part, m.act.x), rw(part, m.h1), rw(part, m.post),
                         rw(part, m.comb), rw(part, m.h0), rw(part, m.pre_f), rw(part, m.xcol),
                         RAD_W(nx->attn_norm), brows(m.qm_q8_d, N), brows(m.qm_s8_d, N), rw(part, m.xn));

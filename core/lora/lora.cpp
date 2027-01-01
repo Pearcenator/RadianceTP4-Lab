@@ -671,6 +671,27 @@ int find_unsupported_uses(const Program& prog, const TargetSet& targets,
          * delta is applied at the site's expand op, so staging the base planes stays correct.
          * A prefetch neither carries nor invalidates an adapter. */
         if (op.op == "prefetch") continue;
+        /* A stock-only multi-GEMM (`gemm_nt_q_multi` with `lora_stock_only`) runs only when
+         * `!batch->lora_slot` (enforced fail-closed in Ctx::issue_body), provided every targeted
+         * weight it reads also has a live LoRA site in the unfused path. */
+        if (op.lora_stock_only && op.op == "gemm_nt_q_multi") {
+            bool all_covered = true;
+            for (rad_weight h : op.weights) {
+                if (!targeted_idx(prog, mi, h, targets)) continue;
+                bool has_site = false;
+                for (size_t j = 1; j < prog.ops.size(); ++j) {
+                    if (j == i || !op_live(prog.ops[j])) continue;
+                    rad_weight sb = 0;
+                    if (op_is_site(prog, prog.ops[j], &sb, nullptr) && sb &&
+                        prog.weights[sb].source == prog.weights[h].source) {
+                        has_site = true;
+                        break;
+                    }
+                }
+                if (!has_site) { all_covered = false; break; }
+            }
+            if (all_covered) continue;
+        }
         rad_weight b = 0;
         std::string why;
         const bool site = op_is_site(prog, op, &b, &why);
