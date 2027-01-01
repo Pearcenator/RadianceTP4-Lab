@@ -1257,6 +1257,7 @@ TEST(declare_matrix_deepseek41_tp4_runtime_lora) {
         base.rope_theta = 10000.0f;
         MetaKV mk(base);
         mk.set("num_hidden_layers", "3")
+          .set("moe_intermediate_size", "2304")
           .set("qk_rope_head_dim", "64")
           .set("q_lora_rank", "1280")
           .set("o_groups", "8")
@@ -1275,10 +1276,10 @@ TEST(declare_matrix_deepseek41_tp4_runtime_lora) {
           .set("swiglu_limit", "10")
           .set("routed_scaling_factor", "1.5")
           .set("norm_topk_prob", "1")
-          .set("nextn_predict_layers", "1")
+          .set("num_nextn_predict_layers", "1")
           .set("dspark_block_size", "5")
           .set("dspark_noise_token_id", "5")
-          .set("dspark_target_layers", "1 2")
+          .set("dspark_target_layer_ids", "1 2")
           .set("dspark_markov_rank", "32");
         const RadModelMeta* meta = mk.meta();
 
