@@ -4549,7 +4549,7 @@ static void dsp_query(RadCtx* x, Model& m, const RadBatch* batch) {
             if (late) mix_a();
             lin_issue(x, m, L.o_b, T, brows(d.oa, T), L.wo_b, brows(d.attn_out, T));
         }
-        const bool ar_f = L.ar_pcn_f && T <= ar_pcn_cap(m);
+        const bool ar_f = L.ar_pcn_f && T <= ar_pcn_cap(m) && (g.world != 4 || batch->phase == RAD_PHASE_DECODE);
         if (L.pf_f && (L.ar_attn || ar_f)) prefetch_beside(x, L.pf_f, L.pf_f_w, T);
         if (L.ar_attn && !ar_f) RAD_ISSUE_N(x, L.ar_attn, T * D, brows(d.attn_out, T), RAD_NONE);
         bool fq_fed = false;
@@ -5407,7 +5407,7 @@ static void step(RadCtx* x, const RadBatch* batch) {
             }
         }
         const bool cv_w = steer && L.cv_attn.op;
-        const bool ar_f = L.ar_pcn_f && T <= ar_pcn_cap(m) && !cv_w;
+        const bool ar_f = L.ar_pcn_f && T <= ar_pcn_cap(m) && !cv_w && (g.world != 4 || batch->phase == RAD_PHASE_DECODE);
         const bool hand_ar_pre = L.moe.ar_out && T <= L.moe.ar_out_rows;
         const bool pipe_step = m.prefill_pipe && batch->phase == RAD_PHASE_PREFILL && !part &&
                                !m.zero && T >= 2048 && (T & 15) == 0 && L.ar_attn_ov && L.ar_moe_ov &&

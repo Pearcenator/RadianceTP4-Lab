@@ -362,11 +362,14 @@ __device__ __forceinline__ void dot_run(const Ctx& c, uint32_t rt, uint32_t kph,
             return;
         }
     }
-    float acc[NR][16];
+    float acc[NR][16], fsum[NR];
 #pragma unroll
-    for (uint32_t m = 0; m < NR; ++m)
+    for (uint32_t m = 0; m < NR; ++m) {
+        fsum[m] = 0.0f;
 #pragma unroll
         for (uint32_t q = 0; q < 16; ++q) acc[m][q] = 0.0f;
+    }
+    uint32_t nflush = 0;
     uint32_t xc[NR], xn[NR];
     float xsc[NR], xsn[NR];
     bool cur_nz = false, nxt_nz = false;
@@ -411,7 +414,8 @@ __device__ __forceinline__ void dot_run(const Ctx& c, uint32_t rt, uint32_t kph,
                 for (uint32_t e = 0; e < 4; ++e)
                     xs[m][e] = __builtin_amdgcn_perm(0u, xc[m], e * 0x01010101u);
                 s[m] = fb * xsc[m];
-                b0[m] = -__builtin_amdgcn_sudot4(true, (int)xc[m], false, 0x7E7E7E7E, 0, false);
+                fsum[m] += s[m];
+                b0[m] = kRbBias - __builtin_amdgcn_sudot4(true, (int)xc[m], false, 0x7E7E7E7E, 0, false);
             }
             uint32_t cw[4][D::NW], mw[4][D::NW];
             D::columns(cur, cw);
@@ -433,6 +437,29 @@ __device__ __forceinline__ void dot_run(const Ctx& c, uint32_t rt, uint32_t kph,
                 for (uint32_t m = 0; m < NR; ++m)
                     acc[m][15u - q] = __builtin_fmaf((float)d[m], s[m], acc[m][15u - q]);
             }
+        } else if (zskip) {
+            /* ZSKIP, all lanes xc == 0 or xsc == 0: skip fetch + decode, but keep the
+             * bias-only accumulation (d == kRbBias for xc == 0) and fsum update so the
+             * kRbFlush fold is bit-identical even when s[m] != 0. */
+            const float fb = cf[kb];
+#pragma unroll
+            for (uint32_t m = 0; m < NR; ++m) {
+                const float s = fb * xsc[m];
+                fsum[m] += s;
+#pragma unroll
+                for (uint32_t q = 0; q < 16; ++q)
+                    acc[m][q] = __builtin_fmaf(kRbBiasF, s, acc[m][q]);
+            }
+        }
+        if (++nflush == kRbFlush) {
+#pragma unroll
+            for (uint32_t m = 0; m < NR; ++m) {
+#pragma unroll
+                for (uint32_t q = 0; q < 16; ++q)
+                    acc[m][q] = __builtin_fmaf(-kRbBiasF, fsum[m], acc[m][q]);
+                fsum[m] = 0.0f;
+            }
+            nflush = 0;
         }
         cur = nxt;
         cur_nz = nxt_nz;
@@ -446,7 +473,11 @@ __device__ __forceinline__ void dot_run(const Ctx& c, uint32_t rt, uint32_t kph,
         }
     }
 #pragma unroll
-    for (uint32_t m = 0; m < NR; ++m) v[m] = red16(acc[m], lane);
+    for (uint32_t m = 0; m < NR; ++m) {
+#pragma unroll
+        for (uint32_t q = 0; q < 16; ++q) acc[m][q] = __builtin_fmaf(-kRbBiasF, fsum[m], acc[m][q]);
+        v[m] = red16(acc[m], lane);
+    }
 #pragma unroll
     for (uint32_t m = NR; m < kDotRows; ++m) v[m] = 0.0f;
 }
