@@ -1735,18 +1735,14 @@ int RadWriter::finish_append() {
      * points, so restoring it and truncating recovers the file byte for byte. */
     {
         const std::string bak = path_ + ".pre-append";
-        const std::string tmp = bak + ".tmp";
-        const int fb = ::open(tmp.c_str(), O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, 0644);
         const int64_t len = old_size_;
-        if (fb < 0 || write_all(fb, &old_hdr_, sizeof old_hdr_) < 0 ||
-            write_all(fb, &len, sizeof len) < 0 || ::fsync(fb) != 0) {
-            RAD_ERR("%s: %s", tmp.c_str(), std::strerror(errno));
-            if (fb >= 0) ::close(fb);
-            abort();
-            return RAD_E_IO;
-        }
-        ::close(fb);
-        if (::rename(tmp.c_str(), bak.c_str()) != 0) {
+        std::string blob;
+        blob.append(reinterpret_cast<const char*>(&old_hdr_), sizeof old_hdr_);
+        blob.append(reinterpret_cast<const char*>(&len), sizeof len);
+        /* N2 (audit 2026-12 hardening): the house atomic writer -- unique temp name
+         * (O_EXCL|O_NOFOLLOW), fsync, rename -- replacing the predictable `.pre-append.tmp`,
+         * which a co-tenant of the model dir could pre-plant as a symlink. */
+        if (write_file_atomic(bak, blob, 0644) != RAD_OK) {
             RAD_ERR("%s: %s", bak.c_str(), std::strerror(errno));
             abort();
             return RAD_E_IO;
