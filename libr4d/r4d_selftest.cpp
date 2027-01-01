@@ -8702,6 +8702,18 @@ static void i8a8_numeric(const Plugin& pl, const char* row, int64_t M, int64_t N
         }
     const double rel = den > 0 ? std::sqrt(num / den) : std::sqrt(num);
     ok(nm, rel < 5e-3, fmt("rel_l2 %.3e", rel));
+    if (M <= 128) return;
+    /* The same rows with five in the last band of 128: the upper waves of a 128-row tile then have
+     * none. gemm_i8a8_tiled takes that tile only from 96 blocks on, rb8 and rb32 always. */
+    const int64_t few = (M - 1) / 128 * 128 + 5;
+    st_memset(d_y, 0xa5, (size_t)(M * N) * 2);
+    ts[0].shape[0] = ts[1].shape[0] = ts[4].shape[0] = few;
+    gp[0] = PI("M", few);
+    rc = launch(r, ts, gp);
+    auto hf = dget<uint16_t>(d_y, (size_t)(M * N));
+    ok((std::string(nm) + ", five rows in the last band").c_str(),
+       rc == RAD_OK && std::equal(hf.begin(), hf.begin() + few * N, hy.begin()) &&
+           std::all_of(hf.begin() + few * N, hf.end(), [](uint16_t v) { return v == 0xa5a5; }));
 }
 
 /* gemm_i8a8_row reads the container's row-major planes. Against a host product, and byte-identical
@@ -46751,6 +46763,7 @@ static void device_cases(const Plugin& pl, const std::vector<int>& devs) {
                  I8Spec{ "gemm_i8a8_nt_m16", 5, 272, 384 }, { "gemm_i8a8_nt_m16", 40, 2560, 6144 },
                  { "gemm_i8a8_nt_m16", 64, 512, 640 }, { "gemm_i8a8_tiled", 200, 256, 640 },
                  { "gemm_i8a8_tiled", 2048, 512, 2560 }, { "gemm_i8a8_tiled", 300, 256, 5632 },
+                 { "gemm_i8a8_tiled", 520, 3072, 512 },
                  { "gemm_i8a8_rb8_tiled", 200, 256, 640, 8 },
                  { "gemm_i8a8_rb8_tiled", 2048, 512, 2560, 8 }, { "gemm_i8a8_rb8_tiled", 300, 256, 5120, 8 },
                  { "gemm_i8a8_rb32_tiled", 200, 256, 640, 32 }, { "gemm_i8a8_rb32_tiled", 300, 256, 5120, 32 },
