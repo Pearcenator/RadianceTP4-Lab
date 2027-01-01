@@ -12590,6 +12590,271 @@ static void scale_case(const Plugin& pl) {
     }
 }
 
+/* W36 KW=4 FUSED: relu2=1 (parts=1) and relu2=2 SwiGLU (parts=2, N=4608 K=5120
+ * run=512 continuous trellis across fc=2304) vs unfused moe_gemm_iqr +
+ * relu2_clamped_had_quant_i8g / gated_had_quant_i8g. Rows round-robin over 12
+ * experts (per-expert runs up to 6 (r_base batches) for the tested row counts), so off[] boundaries
+ * and row strides are exercised. T < 20: exact (KW=4 dot on both paths). */
+static void moe_iqr_fused_kw4_case(const Plugin& pl) {
+    if (!sel("moe_gemm_iqr")) return;
+    const RadKernelInfo* r = find(pl, "moe_gemm_iqr");
+    const RadKernelInfo* r_relu = find(pl, "relu2_clamped_had_quant_i8g");
+    const RadKernelInfo* r_gate = find(pl, "gated_had_quant_i8g");
+    const RadKernelInfo* r_clamp = find(pl, "swiglu_clamped_had_quant_i8g");
+    if (!r || !r_relu || !r_gate || !r_clamp || !r->layout || !r->relayout) {
+        ok("moe_gemm_iqr KW4 FUSED rows", false, "rows absent"); return;
+    }
+    auto compare = [](const char* nm, const std::vector<int8_t>& a, const std::vector<int8_t>& b,
+                      const std::vector<float>& sa, const std::vector<float>& sb, bool exact) {
+        int64_t qbad = 0, sbad = 0;
+        for (size_t i = 0; i < a.size(); ++i)
+            if (exact ? a[i] != b[i] : std::abs((int)a[i] - (int)b[i]) > 1) ++qbad;
+        for (size_t i = 0; i < sa.size(); ++i)
+            if (exact ? std::memcmp(&sa[i], &sb[i], 4) != 0
+                      : std::fabs(sa[i] - sb[i]) > std::max(2e-3f, 2e-2f * std::fabs(sb[i]))) ++sbad;
+        ok(nm, qbad == 0 && sbad == 0, "qbad=" + std::to_string(qbad) + " sbad=" + std::to_string(sbad));
+    };
+    for (int kind = 1; kind <= 2; ++kind) {
+        const int64_t N = kind == 1 ? 512 : 4608, K = kind == 1 ? 1024 : 5120;
+        const int64_t parts = kind, fc = N / parts, run = 512, topk = kind == 2 ? 6 : 1;
+        /* Case A: max_run <= 2 (6 active experts x <=2 rows) -> unfused dot_run KW=4, bit-exact.
+         * Case B: Tr < 20 with runs > 4 -> unfused wide_k WMMA vs fused dot_run PAIRS (<=1 LSB).
+         * Case C: Tr = 24 (12 rows on expert 0 [class 0] + 12 rows on expert 12 [class 1], 3 r_base
+         *         batches each) with dot_wide=1 -> unfused PAIRS KW=4, bit-exact! */
+        struct Case { int64_t Mtok; int spread; bool exact; };
+        static const Case kCases1[] = { {1, 2, true}, {4, 2, true}, {9, 2, false}, {24, 2, true} };
+        static const Case kCases2[] = { {1, 6, true}, {2, 6, false}, {2, 2, false}, {4, 2, true} };
+        const Case* cases = kind == 1 ? kCases1 : kCases2;
+        const int nlist = 4;
+        StSplitMix64 rnd(0x9236ULL ^ (uint64_t)kind);
+        std::vector<RadParam> lp = { PI("N", N), PI("K", K), PI("N_odd", N), PI("K_odd", K),
+            PI("group", 128), PS("dtype", "i8a8h"), PI("parts", parts) };
+        std::vector<uint8_t> wq, wsc; RadLayout lw{}, ls{};
+        if (!make_trellis_buf(r, lp, 2, 3, 4, 16, run, N, K, rnd, &wq, &wsc, &lw, &ls)) {
+            ok("moe_gemm_iqr KW4 FUSED trellis build", false, "kind=" + std::to_string(kind)); return;
+        }
+        void* d_w = dput(wq); void* d_s = dput(wsc);
+        void* wt[2]{}, *stb[2]{};
+        for (int q = 0; q < 2; ++q) {
+            std::vector<const void*> wp(12, d_w), sp(12, d_s);  /* 24 experts, 12 per class */
+            wt[q] = dput(wp); stb[q] = dput(sp);
+        }
+        for (int li = 0; li < nlist; ++li) {
+            const int64_t Mtok = cases[li].Mtok, Tr = Mtok * topk;
+            const int spread = cases[li].spread; /* spread=2 -> experts {0,12}; spread=6 -> {0,4,8,12,16,20} */
+            std::vector<int32_t> sorted((size_t)Tr, -1), off(25, (int32_t)Tr);
+            {
+                int64_t o = 0;
+                const int step_e = 24 / spread;
+                for (int64_t e = 0; e < 24; ++e) {
+                    off[(size_t)e] = (int32_t)o;
+                    if (e % step_e == 0) {
+                        const int64_t bucket = e / step_e;
+                        for (int64_t s_i = bucket; s_i < Tr; s_i += spread)
+                            sorted[(size_t)o++] = (int32_t)s_i;
+                    }
+                }
+            }
+            std::vector<int8_t> ha((size_t)(Mtok * K));
+            std::vector<float> has((size_t)(Mtok * (K / 128)));
+            for (auto& v : ha) v = (int8_t)((int)(rnd() % 255) - 127);
+            for (auto& v : has) v = (float)(1 + (int)(rnd() % 1000)) / 127.0f * 1e-2f;
+            void* d_a = dput(ha); void* d_as = dput(has); void* d_so = dput(sorted); void* d_of = dput(off);
+            void* d_split = dput(std::vector<int32_t>{0});
+            void* d_y = dalloc((size_t)(Tr * N) * 2);
+            void* d_qf = dalloc((size_t)(Tr * fc)); void* d_sf = dalloc((size_t)(Tr * (fc / 128)) * 4);
+            void* d_qr = dalloc((size_t)(Tr * fc)); void* d_sr = dalloc((size_t)(Tr * (fc / 128)) * 4);
+            std::vector<RadTensor> base = {
+                T(d_a, RAD_I8, { Mtok, K }), T(d_as, RAD_F32, { Mtok, K / 128 }),
+                T(wt[0], lw.dtype, { 12, N, K }), T(stb[0], ls.dtype, { 12, N, K / 128 }),
+                T(d_so, RAD_I32, { Tr }), T(d_of, RAD_I32, { 25 }),
+                T(wt[1], lw.dtype, { 12, N, K }), T(stb[1], ls.dtype, { 12, N, K / 128 }),
+                T(d_y, RAD_BF16, { Tr, N }) };
+            for (int i : {2, 3, 6, 7}) base[(size_t)i].stride[0] = 0;
+            std::vector<RadParam> ps = { PI("M", Mtok), PI("N", N), PI("K", K), PI("n_expert", 24),
+                PI("top_k", topk), PI("group", 128), PS("a_order", "token"), PS("dtype", "i8a8h"),
+                PI("N_odd", N), PI("K_odd", K), PI("parts", parts), PI("a_group", 128), PI("dot_wide", 1) };
+            const int rc0 = launch_sync(r, base, ps);
+            int rc1 = -1;
+            if (rc0 == RAD_OK) {
+                if (kind == 1) rc1 = launch_sync(r_relu, { T(d_y, RAD_BF16, { Tr, N }),
+                    T(d_qr, RAD_I8, { Tr, fc }), T(d_sr, RAD_F32, { Tr, fc / 128 }) },
+                    { PI("M", Tr), PI("n", fc), PF("limit", 16.0), PI("group", 128), PS("dtype", "bf16"), PI("round", 1) });
+                else rc1 = launch_sync(r_gate, { T(d_y, RAD_BF16, { Tr, N }),
+                    T(d_qr, RAD_I8, { Tr, fc }), T(d_sr, RAD_F32, { Tr, fc / 128 }) },
+                    { PI("M", Tr), PI("n", fc), PI("group", 128), PS("dtype", "bf16"), PS("act", "silu") });
+            }
+            std::vector<RadTensor> ft = base;
+            ft.push_back(T(d_split, RAD_I32, { 1 }));
+            ft.push_back(T(d_qf, RAD_I8, { Tr, fc }));
+            ft.push_back(T(d_sf, RAD_F32, { Tr, fc / 128 }));
+            std::vector<RadParam> pf = ps;
+            pf.push_back(PI("relu2", kind));
+            if (kind == 1) { pf.push_back(PF("limit", 16.0)); pf.push_back(PI("round", 1)); }
+            const int rcf = launch_sync(r, ft, pf);
+            const bool sync_ok = st_stream_sync(nullptr) == hipSuccess;
+            std::string nm = fmt("moe_gemm_iqr KW4 FUSED relu2=%d T=%lld spread=%d exact=%d",
+                                 kind, (long long)Tr, spread, (int)cases[li].exact);
+            if (rc0 != RAD_OK || rc1 != RAD_OK || rcf != RAD_OK || !sync_ok) {
+                ok(nm.c_str(), false, "rc0=" + std::to_string(rc0) + " rc1=" + std::to_string(rc1) +
+                    " rcf=" + std::to_string(rcf));
+                continue;
+            }
+            compare(nm.c_str(), dget<int8_t>(d_qf, (size_t)(Tr * fc)), dget<int8_t>(d_qr, (size_t)(Tr * fc)),
+                    dget<float>(d_sf, (size_t)(Tr * (fc / 128))), dget<float>(d_sr, (size_t)(Tr * (fc / 128))),
+                    cases[li].exact);
+        }
+        /* DS4.1 clamped SwiGLU (relu2=2, limit=10.0) including small-cohort !band (n_expert=4,
+         * T=16, with dropped tail rows) bit-identical against unfused + swiglu_clamped_had_quant_i8g. */
+        if (kind == 2) {
+            const int64_t cN = 1024, cK = 1024, cfc = 512, cne = 4, ctopk = 8, cM = 2, cTr = cM * ctopk;
+            StSplitMix64 crnd(0xD541100ULL);
+            std::vector<RadParam> clp = { PI("N", cN), PI("K", cK), PI("N_odd", cN), PI("K_odd", cK),
+                PI("group", 128), PS("dtype", "i8a8h"), PI("parts", 2) };
+            std::vector<uint8_t> cwq, cwsc; RadLayout clw{}, cls{};
+            if (!make_trellis_buf(r, clp, 2, 3, 4, 16, 512, cN, cK, crnd, &cwq, &cwsc, &clw, &cls)) {
+                ok("moe_gemm_iqr KW4 FUSED clamped SwiGLU trellis build", false, "build failed");
+            } else {
+                void* cdw = dput(cwq); void* cds = dput(cwsc);
+                void* cwt[2]{}, *cstb[2]{};
+                for (int q = 0; q < 2; ++q) {
+                    std::vector<const void*> wp((size_t)(cne / 2), cdw), sp((size_t)(cne / 2), cds);
+                    cwt[q] = dput(wp); cstb[q] = dput(sp);
+                }
+                /* 12 live rows across 4 experts + 4 dropped tail rows (skip_tail=0 zero_rows check). */
+                std::vector<int32_t> cso((size_t)cTr, -1), cof = { 0, 4, 6, 10, 12 };
+                for (int64_t i = 0; i < 12; ++i) cso[(size_t)i] = (int32_t)i;
+                std::vector<int8_t> cha((size_t)(cM * cK));
+                std::vector<float> chas((size_t)(cM * (cK / 128)));
+                for (auto& v : cha) v = (int8_t)((int)(crnd() % 255) - 127);
+                for (auto& v : chas) v = (float)(1 + (int)(crnd() % 1000)) / 127.0f * 2.5e-1f;
+                void* d_a = dput(cha); void* d_as = dput(chas);
+                void* d_so = dput(cso); void* d_of = dput(cof);
+                void* d_split = dput(std::vector<int32_t>{0});
+                void* d_y = dalloc((size_t)(cTr * cN) * 2);
+                void* d_qf = dalloc((size_t)(cTr * cfc)); void* d_sf = dalloc((size_t)(cTr * (cfc / 128)) * 4);
+                void* d_qr = dalloc((size_t)(cTr * cfc)); void* d_sr = dalloc((size_t)(cTr * (cfc / 128)) * 4);
+                /* Pre-poison fused outputs so dropped-row zero_rows is genuinely verified. */
+                st_memset(d_qf, 0x5a, (size_t)(cTr * cfc));
+                st_memset(d_sf, 0x5a, (size_t)(cTr * (cfc / 128)) * 4);
+                std::vector<RadTensor> cbase = {
+                    T(d_a, RAD_I8, { cM, cK }), T(d_as, RAD_F32, { cM, cK / 128 }),
+                    T(cwt[0], clw.dtype, { cne / 2, cN, cK }), T(cstb[0], cls.dtype, { cne / 2, cN, cK / 128 }),
+                    T(d_so, RAD_I32, { cTr }), T(d_of, RAD_I32, { cne + 1 }),
+                    T(cwt[1], clw.dtype, { cne / 2, cN, cK }), T(cstb[1], cls.dtype, { cne / 2, cN, cK / 128 }),
+                    T(d_y, RAD_BF16, { cTr, cN }) };
+                for (int i : {2, 3, 6, 7}) cbase[(size_t)i].stride[0] = 0;
+                std::vector<RadParam> cps = { PI("M", cM), PI("N", cN), PI("K", cK), PI("n_expert", cne),
+                    PI("top_k", ctopk), PI("group", 128), PS("a_order", "token"), PS("dtype", "i8a8h"),
+                    PI("N_odd", cN), PI("K_odd", cK), PI("parts", 2), PI("a_group", 128), PI("dot_wide", 1) };
+                /* Unfused ref uses large scratch (blockmap) because 2*16 > 3*4 (!band). */
+                void* d_scr = dalloc(65536);
+                const int rc0 = launch_sync(r, cbase, cps, d_scr, 65536);
+                const int rc1 = rc0 == RAD_OK ? launch_sync(r_clamp, { T(d_y, RAD_BF16, { cTr, cN }),
+                    T(d_qr, RAD_I8, { cTr, cfc }), T(d_sr, RAD_F32, { cTr, cfc / 128 }) },
+                    { PI("M", cTr), PI("n", cfc), PF("limit", 10.0), PI("group", 128), PS("dtype", "bf16") }) : -1;
+                std::vector<RadTensor> cft = cbase;
+                cft.push_back(T(d_split, RAD_I32, { 1 }));
+                cft.push_back(T(d_qf, RAD_I8, { cTr, cfc }));
+                cft.push_back(T(d_sf, RAD_F32, { cTr, cfc / 128 }));
+                std::vector<RadParam> cpf = cps;
+                cpf.push_back(PI("relu2", 2));
+                cpf.push_back(PF("limit", 10.0));
+                /* Fused launch needs zero scratch even when !band. */
+                const int rcf = launch_sync(r, cft, cpf);
+                const bool sync_ok = st_stream_sync(nullptr) == hipSuccess;
+                const char* cnm = "moe_gemm_iqr KW4 FUSED relu2=2 clamped limit=10 small-cohort !band + dropped tail";
+                if (rc0 != RAD_OK || rc1 != RAD_OK || rcf != RAD_OK || !sync_ok) {
+                    ok(cnm, false, "rc0=" + std::to_string(rc0) + " rc1=" + std::to_string(rc1) +
+                        " rcf=" + std::to_string(rcf));
+                } else {
+                    /* !band unfused uses WMMA while fused uses KW=4 dot_run; verify <=1 LSB & exact zero tail. */
+                    const std::vector<int8_t> gq = dget<int8_t>(d_qf, (size_t)(cTr * cfc));
+                    const std::vector<float> gs = dget<float>(d_sf, (size_t)(cTr * (cfc / 128)));
+                    compare(cnm, gq, dget<int8_t>(d_qr, (size_t)(cTr * cfc)),
+                            gs, dget<float>(d_sr, (size_t)(cTr * (cfc / 128))), false);
+                    int64_t tail_bad = 0;
+                    for (int64_t row = 12; row < cTr; ++row) {
+                        for (int64_t col = 0; col < cfc; ++col)
+                            if (gq[(size_t)(row * cfc + col)] != 0) ++tail_bad;
+                        for (int64_t sg = 0; sg < cfc / 128; ++sg)
+                            if (gs[(size_t)(row * (cfc / 128) + sg)] != 1.0f) ++tail_bad;
+                    }
+                    ok("moe_gemm_iqr KW4 FUSED dropped tail rows zeroed (q=0, s=1)", tail_bad == 0,
+                       "tail_bad=" + std::to_string(tail_bad));
+                }
+            }
+            /* Asymmetric class widths (N != N_odd: w0=768, w1=512 -> N=1536, N_odd=1024) + in-band
+             * clamped SwiGLU (limit=10.0) bit-exact check: catches ft vs fc>>4 up-half offset bugs. */
+            {
+                const int64_t aN0 = 1536, aN1 = 1024, aK = 1024, afc = 768, ane = 16, atopk = 4, aM = 1, aTr = aM * atopk;
+                StSplitMix64 arnd(0xA5100DULL);
+                std::vector<RadParam> lp0 = { PI("N", aN0), PI("K", aK), PI("N_odd", aN0), PI("K_odd", aK),
+                    PI("group", 128), PS("dtype", "i8a8h"), PI("parts", 2) };
+                std::vector<RadParam> lp1 = { PI("N", aN1), PI("K", aK), PI("N_odd", aN1), PI("K_odd", aK),
+                    PI("group", 128), PS("dtype", "i8a8h"), PI("parts", 2) };
+                std::vector<uint8_t> wq0, ws0, wq1, ws1; RadLayout lw0{}, ls0{}, lw1{}, ls1{};
+                if (!make_trellis_buf(r, lp0, 2, 3, 4, 16, 256, aN0, aK, arnd, &wq0, &ws0, &lw0, &ls0) ||
+                    !make_trellis_buf(r, lp1, 2, 3, 4, 16, 256, aN1, aK, arnd, &wq1, &ws1, &lw1, &ls1)) {
+                    ok("moe_gemm_iqr KW4 FUSED asymmetric N!=N_odd trellis build", false, "build failed");
+                } else {
+                    void* dw0 = dput(wq0); void* ds0 = dput(ws0);
+                    void* dw1 = dput(wq1); void* ds1 = dput(ws1);
+                    std::vector<const void*> wp0((size_t)(ane / 2), dw0), sp0((size_t)(ane / 2), ds0);
+                    std::vector<const void*> wp1((size_t)(ane / 2), dw1), sp1((size_t)(ane / 2), ds1);
+                    void* awt0 = dput(wp0); void* ast0 = dput(sp0);
+                    void* awt1 = dput(wp1); void* ast1 = dput(sp1);
+                    /* Route 2 rows to even expert 0 (N0=1536) and 2 rows to odd expert 1 (N1=1024). */
+                    std::vector<int32_t> aso = { 0, 1, 2, 3 };
+                    std::vector<int32_t> aof((size_t)(ane + 1), 4);
+                    aof[0] = 0; aof[1] = 2;
+                    std::vector<int8_t> aha((size_t)(aM * aK));
+                    std::vector<float> ahas((size_t)(aM * (aK / 128)));
+                    for (auto& v : aha) v = (int8_t)((int)(arnd() % 255) - 127);
+                    for (auto& v : ahas) v = (float)(1 + (int)(arnd() % 1000)) / 127.0f * 2.5e-1f;
+                    void* da = dput(aha); void* das = dput(ahas);
+                    void* dso = dput(aso); void* dof = dput(aof);
+                    void* dspl = dput(std::vector<int32_t>{0});
+                    void* dy = dalloc((size_t)(aTr * aN0) * 2);
+                    void* dqf = dalloc((size_t)(aTr * afc)); void* dsf = dalloc((size_t)(aTr * (afc / 128)) * 4);
+                    void* dqr = dalloc((size_t)(aTr * afc)); void* dsr = dalloc((size_t)(aTr * (afc / 128)) * 4);
+                    std::vector<RadTensor> abase = {
+                        T(da, RAD_I8, { aM, aK }), T(das, RAD_F32, { aM, aK / 128 }),
+                        T(awt0, lw0.dtype, { ane / 2, aN0, aK }), T(ast0, ls0.dtype, { ane / 2, aN0, aK / 128 }),
+                        T(dso, RAD_I32, { aTr }), T(dof, RAD_I32, { ane + 1 }),
+                        T(awt1, lw1.dtype, { ane / 2, aN1, aK }), T(ast1, ls1.dtype, { ane / 2, aN1, aK / 128 }),
+                        T(dy, RAD_BF16, { aTr, aN0 }) };
+                    for (int i : {2, 3, 6, 7}) abase[(size_t)i].stride[0] = 0;
+                    std::vector<RadParam> aps = { PI("M", aM), PI("N", aN0), PI("K", aK), PI("n_expert", ane),
+                        PI("top_k", atopk), PI("group", 128), PS("a_order", "token"), PS("dtype", "i8a8h"),
+                        PI("N_odd", aN1), PI("K_odd", aK), PI("parts", 2), PI("a_group", 128), PI("dot_wide", 1) };
+                    const int rc0 = launch_sync(r, abase, aps);
+                    const int rc1 = rc0 == RAD_OK ? launch_sync(r_clamp, { T(dy, RAD_BF16, { aTr, aN0 }),
+                        T(dqr, RAD_I8, { aTr, afc }), T(dsr, RAD_F32, { aTr, afc / 128 }) },
+                        { PI("M", aTr), PI("n", afc), PF("limit", 10.0), PI("group", 128), PS("dtype", "bf16") }) : -1;
+                    std::vector<RadTensor> aft = abase;
+                    aft.push_back(T(dspl, RAD_I32, { 1 }));
+                    aft.push_back(T(dqf, RAD_I8, { aTr, afc }));
+                    aft.push_back(T(dsf, RAD_F32, { aTr, afc / 128 }));
+                    std::vector<RadParam> apf = aps;
+                    apf.push_back(PI("relu2", 2));
+                    apf.push_back(PF("limit", 10.0));
+                    const int rcf = launch_sync(r, aft, apf);
+                    const bool sync_ok = st_stream_sync(nullptr) == hipSuccess;
+                    const char* anm = "moe_gemm_iqr KW4 FUSED relu2=2 clamped limit=10 asymmetric N!=N_odd exact";
+                    if (rc0 != RAD_OK || rc1 != RAD_OK || rcf != RAD_OK || !sync_ok)
+                        ok(anm, false, "rc0=" + std::to_string(rc0) + " rc1=" + std::to_string(rc1) +
+                            " rcf=" + std::to_string(rcf));
+                    else
+                        compare(anm, dget<int8_t>(dqf, (size_t)(aTr * afc)), dget<int8_t>(dqr, (size_t)(aTr * afc)),
+                                dget<float>(dsf, (size_t)(aTr * (afc / 128))), dget<float>(dsr, (size_t)(aTr * (afc / 128))),
+                                true);
+                }
+            }
+        }
+    }
+}
+
 /* rope_bf16 against an f32 mirror of rope_kernel at each ladder width. `den` is the ladder's
  * width (`rot` for `rotary`/absent, `head_dim` for `head`). The V head must stay untouched. rel_l2
  * catches a wrong angle, which magnitude alone would not (rotation preserves length). */
@@ -14546,12 +14811,14 @@ void ds41_fp8_kv_cases(const Plugin& pl, bool attn, bool score) {
         }
         if (score) {
             kvf8::score_keep_case(pl, 4, ratio, 2051, 0);    /* the streamed form, WMMA, the scalar one */
+            kvf8::score_keep_case(pl, 6, ratio, 16384, 0);   /* ds41_index_score_decode_mv with keep mask */
             kvf8::score_keep_case(pl, 3, ratio, 2051, 2);
             kvf8::score_keep_case(pl, 80, ratio, 2051, 1);
             kvf8::score_keep_case(pl, 5, ratio, 601, 0);
             kvf8::score_case(pl, 1, 32, ratio);
             /* Streamed FP8 decode, including unreachable keys and a partial block. */
             kvf8::score_case(pl, 3, 32, ratio, 2051);
+            kvf8::score_case(pl, 6, 32, ratio, 16384);
             kvf8::score_case(pl, 8, 32, ratio, 2048);
             /* over 2^18 positions, all but the last few reached */
             if (ratio == 1) kvf8::score_case(pl, 2, 32, ratio, 262300, 262290);
@@ -45478,6 +45745,26 @@ static void device_cases(const Plugin& pl, const std::vector<int>& devs) {
             dget_into(d4, g4);
             ok("prefetch_routed parity-major ncls=2 (plain & chained)",
                g1 == h1 && g4 == h4, "bytes changed or launch failed");
+
+            /* Class-major (`ncls=4`) layout for ne=6: q=0 [0,4] -> [0,1], q=1 [1,5] -> [2,3],
+             * q=2 [2] -> [4], q=3 [3] -> [5]. Route experts 2 (idx=4) and 5 (idx=3); poison
+             * unrouted entries with an aligned non-null fault address so wrong indexing faults. */
+            const void* badp = (const void*)(uintptr_t)0x10;
+            std::vector<const void*> p4ptrs = { badp, badp, badp, d1, d4, badp };
+            void* dp4tab = dput(p4ptrs);
+            std::vector<int32_t> p4eoff = { 0, 0, 0, 2, 2, 2, 5 };
+            void* dp4eoff = dput(p4eoff);
+            std::vector<RadTensor> p4ts = { T(dp4tab, RAD_U8, { p_ne, p_sz }),
+                                            T(dp4eoff, RAD_I32, { p_ne + 1 }) };
+            for (int ch : { 0, 1 }) {
+                std::vector<RadParam> p4ps = { PI("bytes", p_sz), PI("min_bytes", p_sz),
+                                               PI("ncls", 4), PI("chain", ch) };
+                run_case(r, p4ts, p4ps);
+            }
+            dget_into(d1, g1);
+            dget_into(d4, g4);
+            ok("prefetch_routed class-major ncls=4 (plain & chained)",
+               g1 == h1 && g4 == h4, "bytes changed or launch failed");
         }
     }
 
@@ -47930,6 +48217,7 @@ static void device_cases(const Plugin& pl, const std::vector<int>& devs) {
             moe_iqr_pack_case(pl, 4096, true, 3, 15);
             moe_iqr_htf_case(pl);
             moe_iqr_zskip_case(pl);
+            moe_iqr_fused_kw4_case(pl);
             moe_iqr_multiwidth_case(pl);
         }
         if (sel("moe_gemm_w4a8i8_sparse6")) {

@@ -109,6 +109,7 @@ struct SchedReq {
         draft_tree    = false;
         draft_suffix  = false;
         suffix_hot   = false;
+        suffix_match = 0;
         conv_cursor  = 0;
         draft_filled = 0;
         draft_lo     = 0;
@@ -133,6 +134,7 @@ struct SchedReq {
      * commit, where the lookup can run). */
     bool        draft_suffix = false;
     bool        suffix_hot = false;
+    int         suffix_match = 0;
     SuffixIndex suffix_ix;
     /* Prompt lookup's index over prompt ++ output (ngram.h), built at the sequence's first lookup
      * and extended by each later one. It depends on the tokens alone, so preemption keeps it; it

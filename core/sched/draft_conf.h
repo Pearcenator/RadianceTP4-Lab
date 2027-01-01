@@ -193,6 +193,7 @@ public:
         }
         force_n = 0;
         probe_k0_ = 0;
+        probe_k1_ = 0;
         refill_skipped_ = 0;
         scored_ = 0;
         decay_ = std::exp2(-1.0 / kHalfLife);
@@ -321,39 +322,53 @@ public:
             const int f = force_k >= 0 ? force_k : (int)(force_n++ % (cap_max + 1));
             for (int i = 0; i < nr; ++i) k_out[i] = std::min(f, cap_[(size_t)i]);
         } else if (force_k != -3) {
-            int64_t tot_rows = rows_fixed + nr;
-            double tot_tok = tok_fixed;
-            for (int i = 0; i < nr; ++i) tot_tok += e_tab_[(size_t)i * (kPos + 1)];
-            for (int sweep = 0; sweep < kSweeps; ++sweep) {
-                bool moved = false;
-                for (int i = 0; i < nr; ++i) {
-                    const double* e = &e_tab_[(size_t)i * (kPos + 1)];
-                    const int64_t rows_o = tot_rows - (1 + k_out[i]);
-                    const double  tok_o = tot_tok - e[k_out[i]];
-                    double best = -1.0;
-                    int kb = 0;
-                    for (int k = 0; k <= cap_[(size_t)i]; ++k) {
-                        const double t = cost((int)(rows_o + 1 + k), ns);
-                        if (!(t > 0.0)) continue;
-                        const double y = (tok_o + e[k]) / t;
-                        if (y > best * (1.0 + kTie)) { best = y; kb = k; }
-                    }
-                    if (kb != k_out[i]) {
-                        tot_rows += kb - k_out[i];
-                        tot_tok += e[kb] - e[k_out[i]];
-                        k_out[i] = kb;
-                        moved = true;
-                    }
-                }
-                if (!moved) break;
+            /* Exact O(N log N) concave marginal allocation: for each sequence i, marginal expected
+             * tokens delta[i][k] = e_tab[i][k] - e_tab[i][k-1] = prod_{j<k} p_j is monotonically
+             * non-increasing in k. Therefore, for any fixed total extra draft rows D = sum_i k_i,
+             * taking the D largest marginals globally maximizes total expected tokens E*(D).
+             * Single-sequence (nr == 1) reduces identically to scanning k = 0..cap. */
+            struct Marg { double delta; int seq; int k; };
+            std::vector<Marg> margs;
+            margs.reserve((size_t)nr * (size_t)cap_max);
+            int64_t base_rows = rows_fixed + nr;
+            double base_tok = tok_fixed;
+            for (int i = 0; i < nr; ++i) {
+                const double* e = &e_tab_[(size_t)i * (kPos + 1)];
+                base_tok += e[0];
+                for (int k = 1; k <= cap_[(size_t)i]; ++k)
+                    margs.push_back({ e[k] - e[k - 1], i, k });
             }
-            /* Exploration probe: keep j=0 covered on under-sampled bins so coupled grading
-             * (which stops at k_verified) can recover if K=0 is chosen transiently. */
+            std::stable_sort(margs.begin(), margs.end(), [](const Marg& a, const Marg& b) {
+                if (a.delta != b.delta) return a.delta > b.delta;
+                if (a.seq != b.seq) return a.seq < b.seq;
+                return a.k < b.k;
+            });
+            double best_y = -1.0;
+            int best_d = 0;
+            const double t0 = cost((int)base_rows, ns);
+            if (t0 > 0.0) best_y = base_tok / t0;
+            double cum_tok = base_tok;
+            for (size_t d = 0; d < margs.size(); ++d) {
+                cum_tok += margs[d].delta;
+                const double td = cost((int)(base_rows + (int64_t)d + 1), ns);
+                if (!(td > 0.0)) continue;
+                const double y = cum_tok / td;
+                if (best_y < 0.0 || y > best_y * (1.0 + kTie)) {
+                    best_y = y;
+                    best_d = (int)(d + 1);
+                }
+            }
+            for (int d = 0; d < best_d; ++d) ++k_out[margs[(size_t)d].seq];
+            /* Exploration probes: keep j=0 and j=1 covered on under-sampled bins so coupled
+             * grading (which stops at k_verified) can recover from transient K=0 or K=1 censoring. */
             if (!static_policy) {
                 for (int i = 0; i < nr; ++i) {
                     if (k_out[i] == 0 && cap_[(size_t)i] >= 1 && rows[i].z) {
                         const int b0 = bin((double)rows[i].z[0]);
                         if (n_[0][b0] < kPriorWeight && (probe_k0_++ % 8 == 0)) k_out[i] = 1;
+                    } else if (k_out[i] == 1 && cap_[(size_t)i] >= 2 && rows[i].z) {
+                        const int b1 = bin((double)rows[i].z[1]);
+                        if (n_[1][b1] < kPriorWeight && (probe_k1_++ % 16 == 0)) k_out[i] = 2;
                     }
                 }
             }
@@ -464,7 +479,7 @@ private:
     int64_t pos_hit_[kPos] = {}, pos_n_[kPos] = {};
     /* The line over all widths: decaying sums (half-life kFitHalfLife samples), isolated per
      * sequence-count bucket alongside StepCost, warmup, and staleness clocks. */
-    static constexpr double kFitHalfLife = 256.0, kFitClip = 2.0;
+    static constexpr double kFitHalfLife = 64.0, kFitClip = 2.0;
     static constexpr int64_t kFitTrust = 16, kOwnTrust = 8, kOwnStale = 256;
     struct CostBucket {
         StepCost cost{kRowCost};
@@ -501,6 +516,7 @@ private:
     std::vector<int> cap_;
     int64_t chose_[kPos + 1];
     int64_t probe_k0_ = 0;
+    int64_t probe_k1_ = 0;
     int64_t refill_skipped_ = 0;
     int64_t scored_ = 0;
     double  decay_ = 1.0;

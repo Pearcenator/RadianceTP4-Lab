@@ -5455,9 +5455,12 @@ int Scheduler::commit(StepResult& res) {
         /* --draft-suffix: does the history now end in a pattern that recurred? (step_next_locked) */
         if (cfg_.draft_suffix && e.produces_token && r.state == ReqState::Running) {
             int32_t buf[RAD_SCHED_MAX_SPEC];
-            s.suffix_hot = r.may_speculate && suffix_propose(s, buf) > 0;
+            int mlen = 0;
+            s.suffix_hot = r.may_speculate && suffix_propose(s, buf, &mlen) > 0;
+            s.suffix_match = s.suffix_hot ? mlen : 0;
         } else {
             s.suffix_hot = false;
+            s.suffix_match = 0;
         }
 
         /* A request the next step carries (or whose KV blocks an async P2P export is still
@@ -6333,6 +6336,22 @@ int Scheduler::block_begin(int block, int depth, int window, int32_t mask, Block
             }
     }
 
+    /* Skip redundant DSpark query passes on suffix-hot sequences whose strong recurring match
+     * (>= 8 tokens) will be superseded by the suffix automaton in step(), strictly gated on the
+     * same batch condition as step_next_locked (c=1 or >= half active lanes suffix-hot) while
+     * keeping block_.push_back(d) intact so draft KV contiguity never breaks. */
+    bool suffix_skip_batch = false;
+    if (cfg_.draft_suffix && may_draft) {
+        int n_active = 0, n_hot = 0;
+        for (const StepEntry& e : plan_.e) {
+            const SchedReq* sp = draft_slot_locked(e.slot, e.seq);
+            if (!sp || !sp->req || !e.produces_token) continue;
+            ++n_active;
+            if (sp->suffix_hot) ++n_hot;
+        }
+        suffix_skip_batch = n_hot > 0 && (n_active <= 1 || n_hot * 2 >= n_active);
+    }
+
     int n_draft_rows = 0;
     for (size_t i = 0; i < plan_.e.size(); ++i) {
         const StepEntry& e = plan_.e[i];
@@ -6401,7 +6420,8 @@ int Scheduler::block_begin(int block, int depth, int window, int32_t mask, Block
         }
         if (may_draft && have_tok && reach && ok_room && ok_ctx && acc_off) ++m_.draft_acc_gated_steps;
         if (may_draft && have_tok && !reach) ++m_.draft_reach_declined_steps;
-        if (may_draft && have_tok && reach && ok_kv) {
+        const bool suffix_skip = suffix_skip_batch && s.suffix_hot && s.suffix_match >= 8;
+        if (!suffix_skip && may_draft && have_tok && reach && ok_kv) {
             if (probe_due) { s.probing = true; s.probe_at = (int64_t)r.output.size() + s.probe_gap; }
             d.can_draft = true;
             emit_draft_row(out[n_draft_rows++], d.seq, d.slot, d.card);
