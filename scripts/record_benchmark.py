@@ -422,7 +422,7 @@ def load_history(path: Path) -> dict[str, Any]:
         return json.loads(path.read_text())
     return {
         "schema_version": 1,
-        "hardware": "4x AMD Radeon AI PRO R9700 (128 GiB VRAM, gfx1201, ROCm 7.2, 210 W / -70 mV)",
+        "hardware": "4x AMD Radeon AI PRO R9700 (128 GiB VRAM, gfx1201, ROCm 10.1.0-full, 210 W / 0 mV)",
         "updated_utc": dt.datetime.now(dt.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
         "models": MODEL_CATALOG,
         "runs": [],
@@ -671,10 +671,12 @@ def render_readme_highlights(highlights: dict[str, Any]) -> str:
         cat_s = str(item.get("category") or "").strip()
         title_s = str(item.get("title") or "").strip()
         summary_s = str(item.get("summary") or "").strip()
+        stats = [str(s).strip() for s in (item.get("stats") or []) if str(s).strip()]
         prefix = f"**{date_s}**" if date_s else ""
         if cat_s:
             prefix = f"{prefix} (`{cat_s}`)" if prefix else f"(`{cat_s}`)"
-        head = f"{prefix} — **{title_s}:**" if prefix else f"**{title_s}:**"
+        stat_str = f" (`{' · '.join(stats)}`)" if stats else ""
+        head = f"{prefix} — **{title_s}**{stat_str}:" if prefix else f"**{title_s}**{stat_str}:"
         lines.append(f"- {head} {summary_s}")
     lines.append(HIGHLIGHTS_END)
     return "\n".join(lines)
