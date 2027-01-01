@@ -3128,7 +3128,8 @@ inline int MoeQ::declare(RadBuilder* b, Names& nm, const Geom& geom, int l,
         } else {
             sigmoid_scatter_rows = (int64_t)c.rows * c.top_k <= kMoeSortRows
                                        ? c.rows : kMoeSortRows / c.top_k;
-            const bool gate = op_sgate != 0 && c.shared_ungated && !c.shared_fp32_combine;
+            const bool gate = op_sgate != 0 && c.shared_ungated && !c.shared_fp32_combine &&
+                              !c.shared_one_external;
             if (gate && !sgate_concurrent) {
                 fprintf(stderr, "radiance: layer %d: the fused selection writes the shared gate "
                                 "ahead of its declared writer, which needs `sgate` out of the "
@@ -3432,8 +3433,7 @@ inline MoeQ::PassForm MoeQ::pass_form(int64_t T, int64_t r0, int64_t rows) const
     const bool masked_now = glm_router.masked() && vl_mask_;
     f.sgfused = !masked_now && op_sigmoid_gemm_scatter && rows <= sigmoid_gemm_scatter_rows;
     f.sfused = !masked_now && !f.sgfused && op_sigmoid_scatter && rows <= sigmoid_scatter_rows;
-    f.sh_router = op_sgate != 0 && T <= sh_router_rows && c.sigmoid_router &&
-                  !f.sgfused && !f.sfused && !masked_now;
+    f.sh_router = op_sgate != 0 && T <= sh_router_rows && c.sigmoid_router && !masked_now;
     /* Behind a trellis gate_up from kSharedFirstRows routed rows, the shared arm's first stage is
      * issued in front of the routed GEMMs (pass_prep's comment says why). */
     f.sh_first = op_sgate != 0 && gu_trellis && rows * c.top_k >= kSharedFirstRows;
@@ -3519,8 +3519,16 @@ inline MoeQ::PassPrepState MoeQ::pass_prep(RadCtx* c_, int64_t T, int64_t r0, in
                     brow_slice(w.ids, r0, rows, k), brow_slice(w.ew, r0, rows, k),
                     brows(w.sorted, rows * k), brows(w.eoff, ne + 1), ecnt,
                     scatter_inv ? brows(w.inv, rows * k) : RAD_NONE);
+        if (sh_router) {
+            shared_up(c_, T, r0, rows, false);
+            if (beside && beside->fn && r0 == 0) beside->fn(c_, beside->arg);
+        }
     } else if (sfused) {
         glm_router.project(c_, r0, rows, r0);
+        if (sh_router) {
+            shared_up(c_, T, r0, rows, sigmoid_scatter_gate);
+            if (beside && beside->fn && r0 == 0) beside->fn(c_, beside->arg);
+        }
         RAD_ISSUE_N(c_, op_sigmoid_scatter, rows, brow_slice(w.logits, r0, rows, ne_all),
                     RAD_W(glm_router.correction), brow_slice(w.ids, r0, rows, k),
                     brow_slice(w.ew, r0, rows, k), brows(w.sorted, rows * k),

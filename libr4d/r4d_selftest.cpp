@@ -41012,7 +41012,7 @@ static void embed_lookup_planes_vec8_case(const Plugin& pl) {
     const int64_t V = 521, voff = 7;
     const float mult = 0.625f;
     int64_t bad = 0, total = 0;
-    for (int64_t E : {256LL, 512LL, 1024LL, 2048LL, 3072LL}) {
+    for (int64_t E : {128LL, 256LL, 512LL, 1024LL, 2048LL, 3072LL}) {
         for (int64_t G : {8LL, 16LL, 32LL}) {
         std::vector<uint8_t> codes((size_t)(V * (E / 2)));
         for (int64_t i = 0; i < (int64_t)codes.size(); ++i)
@@ -41027,7 +41027,7 @@ static void embed_lookup_planes_vec8_case(const Plugin& pl) {
         void* d_cd = dput(codes), *d_sc = dput(sc);
         std::vector<float> tab(kNf4, kNf4 + 16);
         void* d_tab = dput(tab);
-        for (int64_t M : {1LL, 6LL, 16LL, 64LL}) {
+        for (int64_t M : {1LL, 6LL, 16LL, 64LL, 137LL}) {
             std::vector<int32_t> ids((size_t)M);
             for (int64_t m = 0; m < M; ++m) ids[(size_t)m] = (int32_t)(voff + (m * 97 + 3) % V);
             if (M > 2) { ids[2] = -1; ids[M - 1] = (int32_t)(voff + V); }

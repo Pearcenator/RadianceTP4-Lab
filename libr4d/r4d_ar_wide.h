@@ -28,7 +28,7 @@
 // Nothing reads it; the store only puts traffic on the path to each peer ahead of the push.
 template <int WS, typename S, int NPEERS>
 __device__ __forceinline__ void r4d_ar_wide_link_wake(const R4DArWidePeers<S, NPEERS>& peers) {
-  if (threadIdx.x != 0) return;
+  if (blockIdx.x != 0 || threadIdx.x != 0) return;
 #pragma unroll
   for (int p = 0; p < NPEERS; ++p)
     __hip_atomic_store(&peers.flags[p][(size_t)(WS + 2) * R4D_AR_WIDE_MAX_BLOCKS], blockIdx.x,
@@ -52,17 +52,18 @@ __device__ __forceinline__ void r4d_ar_handshake_lds(const R4DArWidePeers<S, NPE
 #endif
   r4d_lds_barrier();
   const int tid = threadIdx.x;
-  if (tid == 0) {
-    if (drain == 2) __threadfence_system();
+  if (drain == 2 && tid == 0) __threadfence_system();
+  if (drain == 2) r4d_lds_barrier();
+  if (tid < NPEERS) {
+    unsigned int* dst = peers.flags[0];
+#pragma unroll
+    for (int i = 1; i < NPEERS; ++i)
+      if (i == tid) dst = peers.flags[i];
     if (pub) {
       __builtin_amdgcn_fence(__ATOMIC_RELEASE, "");
-#pragma unroll
-      for (int p = 0; p < NPEERS; ++p)
-        r4d_ar_store_sys_rlx(&peers.flags[p][(size_t)b * WS + rank], val);
+      r4d_ar_store_sys_rlx(&dst[(size_t)b * WS + rank], val);
     } else {
-#pragma unroll
-      for (int p = 0; p < NPEERS; ++p)
-        r4d_ar_store_sys_rel(&peers.flags[p][(size_t)b * WS + rank], val);
+      r4d_ar_store_sys_rel(&dst[(size_t)b * WS + rank], val);
     }
   }
   if (tid < NPEERS) {
@@ -78,7 +79,7 @@ __device__ __forceinline__ void r4d_ar_handshake_lds(const R4DArWidePeers<S, NPE
        * than 2^31 steps away cannot occur in a healthy run. */
       if ((int)(flag - val) > 2) __builtin_trap();
       if ((int)(flag - val) >= 0) break;
-      __builtin_amdgcn_s_sleep(2);
+      __builtin_amdgcn_s_sleep(1);
       if (r4d_ar_spin_tick(z, t0)) __builtin_trap();  // lockstep violation
     }
   }

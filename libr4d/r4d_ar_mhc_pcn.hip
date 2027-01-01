@@ -61,7 +61,7 @@ __device__ __forceinline__ float pcn_block_sum(float v, float* lds) {
 
 template <int WS, typename S, int NPEERS>
 __device__ __forceinline__ void pcn_ar_wide_link_wake(const R4DArWidePeers<S, NPEERS>& peers) {
-    if (threadIdx.x != 0) return;
+    if (blockIdx.x != 0 || threadIdx.x != 0) return;
 #pragma unroll
     for (int p = 0; p < NPEERS; ++p) {
         __hip_atomic_store(&peers.flags[p][(size_t)(WS + 2) * R4D_AR_WIDE_MAX_BLOCKS], blockIdx.x,

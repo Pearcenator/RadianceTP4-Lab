@@ -2047,10 +2047,35 @@ __device__ __forceinline__ void embed_planes_vec8_u4_f16_f32(DS_EMBED_PLANES_PAR
     __shared__ float s_lut[16];
     if (threadIdx.x < 16u) s_lut[threadIdx.x] = ds_vload_f32((const float*)table + threadIdx.x);
     __syncthreads();
+    const int col_threads = E >> 3;
+    const uint16_t* sp_base = (const uint16_t*)scale;
+    if (col_threads > 0 && col_threads <= 256 && (256 % col_threads) == 0) {
+        const int rows_per_cta = 256 / col_threads;
+        const int col_tid = (int)threadIdx.x % col_threads;
+        const int row_tid = (int)threadIdx.x / col_threads;
+        const int i = col_tid * 8;
+        const long soff = (long)(i / G) * ss;
+        const long m_stride = (long)gridDim.y * (long)rows_per_cta;
+        for (long m = (long)blockIdx.y * (long)rows_per_cta + (long)row_tid; m < M; m += m_stride) {
+            const long id = (long)tok[m * ts] - voff;
+            uint64_t lo = 0, hi = 0;
+            if (id >= 0 && id < V) {
+                const uint32_t w = *(const uint32_t*)(codes + id * rb + (i >> 1));
+                const float sc = ds_f16(ds_vload_u16(sp_base + id * sp + soff));
+#pragma unroll
+                for (int e = 0; e < 4; ++e) {
+                    lo |= (uint64_t)ds_bf16(s_lut[(w >> (4 * e)) & 15u] * sc * mult) << (16 * e);
+                    hi |= (uint64_t)ds_bf16(s_lut[(w >> (4 * (e + 4))) & 15u] * sc * mult) << (16 * e);
+                }
+            }
+            *(uint64_t*)(x + m * xp + i) = lo;
+            *(uint64_t*)(x + m * xp + i + 4) = hi;
+        }
+        return;
+    }
     const int i = (blockIdx.x * 256 + threadIdx.x) * 8;
     if (i >= E) return;
     const long soff = (long)(i / G) * ss;
-    const uint16_t* sp_base = (const uint16_t*)scale;
     for (long m = blockIdx.y; m < M; m += gridDim.y) {
         const long id = (long)tok[m * ts] - voff;
         uint64_t lo = 0, hi = 0;
@@ -2189,8 +2214,15 @@ int embed_planes_body(const RadArgs* a, RadStream stream) {
                       (xp % 2 == 0) &&
                       (((uintptr_t)cd.data & ((cdt == RAD_U4 || cdt == RAD_I4) ? 1u : 3u)) == 0) &&
                       (((uintptr_t)x.data & 7u) == 0);
+    const int vec8_col_t = vec8 ? (int)(E / 8) : 0;
+    const int vec8_rpc = (vec8 && vec8_col_t > 0 && vec8_col_t <= 256 && (256 % vec8_col_t) == 0)
+                             ? (256 / vec8_col_t) : 1;
+    const unsigned gx = vec8_rpc > 1
+        ? 1u
+        : (unsigned)((vec8 ? (E / 8) : vec4 ? (E / 4) : E) + 255) / 256;
+    const unsigned gy = grid_rows((M + vec8_rpc - 1) / vec8_rpc);
     return R4D_CH_EMIT(ds_chain(a, M), stream, embed_planes_kernel<CH>,
-                       dim3((unsigned)((vec8 ? (E / 8) : vec4 ? (E / 4) : E) + 255) / 256, grid_rows(M)), dim3(256), 0,
+                       dim3(gx, gy), dim3(256), 0,
                        (const int32_t*)tok.data, ts, (const uint8_t*)cd.data, rb, cdt,
                        (const void*)sc.data, sc.dtype, (long)sc.stride[0], (long)sc.stride[1],
                        tab ? (const void*)tb.data : nullptr, tab ? tb.dtype : 0u,

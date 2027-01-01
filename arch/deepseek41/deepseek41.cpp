@@ -4785,7 +4785,7 @@ static void step(RadCtx* x, const RadBatch* batch) {
                              "container carries no vision_config, or declare ran at max_enc_patches 0)");
             return;
         }
-        m.vis.step(x, batch);
+        if (m.g.rank == 0) m.vis.step(x, batch);
         return;
     }
     const auto& c = m.c;
@@ -5705,7 +5705,7 @@ static void step(RadCtx* x, const RadBatch* batch) {
         /* post_f, or post_f with the next collapse + norm (the next layer's pcn_a, or pcn_fin). */
         const Layer* nx = L.l + 1 < c.n_layer ? &m.layers[(size_t)L.l + 1] : nullptr;
         const bool hand_ar = L.moe.ar_out && (band ? N : T) <= L.moe.ar_out_rows;
-        if (L.pf_a && hand_ar)
+        if (L.pf_a)
             prefetch_beside(x, L.pf_a, L.pf_a_w, batch->phase == RAD_PHASE_DECODE ? T : INT64_MAX);
         /* The fused form only while the step fits its cap, matching L.moe.issues_ar(T) identically. */
         if (nx && (!lora_on || !nx->qkv_multi_lora) && nx->ar_pcn_a && hand_ar && nx->ar_pcn_aq &&
