@@ -10952,6 +10952,51 @@ TEST(sweep_dead_slices_shared_root_across_steps_and_preserves_fresh_hits) {
     CHECK_EQ(x.f.pc.restorable_from(q19, {}).size(), (size_t)(kBlocks - 4));
 }
 
+/* A conversation's next turn is published while the sweep of its root is under way. It shares the
+ * last turn's blocks past the snapshot up to the reply, which the client sent back changed. Those
+ * blocks are on the host by then, and the sweep must not take them for the last turn's dead end:
+ * the new turn's chain would break there. */
+TEST(sweep_dead_between_steps_keeps_host_blocks_a_new_turn_was_published_over) {
+    TierFixture x;
+    x.f.cfg.vram_kv_mib = 8;
+    REQUIRE_EQ(x.f.build(/*with_linear=*/true, /*ckpt_slots=*/32), RAD_OK);
+    REQUIRE_EQ(x.t.configure(tier_config(65536 * 64, 64)), RAD_OK);
+    x.f.pc.set_tiers(&x.t);
+    x.f.pc.set_policy(std::make_unique<KeepAll>());
+
+    /* Sessions share their first block, so one sweep covers them all. */
+    const auto session = [](int32_t id, int blocks) {
+        auto tokens = tok_run(500000, blocks * 16);
+        for (size_t i = 16; i < tokens.size(); ++i) tokens[i] = id * 100000 + (int32_t)i;
+        return tokens;
+    };
+    const auto to_host = [&](uint64_t id, const std::vector<int32_t>& tokens, int64_t snapshot) {
+        publish_hybrid(x, id, tokens, { snapshot });
+        x.f.kv.free_sequence(id);
+        copy_now(x.t);
+        (void)x.f.pc.drop_clean();
+    };
+    const auto turn = session(1, 128);
+    to_host(1, turn, 100 * 16);
+    /* 17 more of 2000 blocks each: more than one step's hash budget. */
+    for (int s = 2; s <= 18; ++s) to_host((uint64_t)s, session(s, 2000), 2000 * 16);
+
+    x.f.pc.drop_offdevice(x.f.pc.prefix_key(session(18, 2000), {}, 2000 * 16));
+    x.f.pc.begin_step();
+    REQUIRE_EQ(x.f.pc.stats().dead, 0ll);              /* begun, nothing given up yet */
+
+    auto next = session(30, 200);
+    std::copy(turn.begin(), turn.begin() + 120 * 16, next.begin());
+    publish_hybrid(x, 30, next, { 200 * 16 });
+    CHECK_EQ(x.f.pc.resident(), 80ll);                 /* the shared ones stay on the host */
+    x.f.kv.free_sequence(30);
+    for (int step = 0; step < 64; ++step) x.f.pc.begin_step();
+    CHECK(x.f.pc.stats().dead > 0);
+
+    next.push_back(7);
+    CHECK_EQ(x.f.pc.restorable_from(next, {}).size(), (size_t)120);
+}
+
 /* Two conversations of 0.6 of the pool each, as the scheduler leaves them: A published and copied
  * to the host, B admitted by giving up A's VRAM under pressure, published, and the reserve's trim
  * run while B's sequence still holds its blocks (Scheduler::close_request publishes before it
