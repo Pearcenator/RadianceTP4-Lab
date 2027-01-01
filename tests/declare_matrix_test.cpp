@@ -1286,7 +1286,7 @@ TEST(declare_matrix_deepseek41_tp4_runtime_lora) {
         const int64_t sh_lo[4] = { 0, 768, 1280, 1792 };
         const int64_t sh_hi[4] = { 768, 1280, 1792, 2304 };
         const std::set<std::string> targets = {
-            "wq_a", "wq_b", "wkv", "wo_b",
+            "wq_a", "attn.wq_b", "wkv", "wo_b",
             "shared_experts.w1", "shared_experts.w2", "shared_experts.w3"
         };
 
