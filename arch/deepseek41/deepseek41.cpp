@@ -4929,7 +4929,7 @@ static void step(RadCtx* x, const RadBatch* batch) {
     };
     static const bool early_engram_gather = []() {
         const char* v = std::getenv("RADIANCE_DS41_ENGRAM_EARLY_GATHER");
-        return !v || !*v || std::strcmp(v, "0") != 0;
+        return v && (!std::strcmp(v, "1") || !std::strcmp(v, "true") || !std::strcmp(v, "on"));
     }();
     std::vector<int> dev_engram_layers;
     if (early_engram_gather && !replay) {

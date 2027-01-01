@@ -2515,8 +2515,12 @@ inline int MoeQ::declare(RadBuilder* b, Names& nm, const Geom& geom, int l,
      * keeps op[0]+gq_exp to preserve RAD_ABI_VERSION=54). */
     ml5_fused_gated = false;
     {
+        /* Opt-in via RADIANCE_MOE_IQR_FUSED_GATED=1 (default OFF: TPW=8 serializes 16 tiles/WG
+         * and disables dec_map/kCompactRuns, regressing 4x R9700 DS4.1 decode by ~15 tok/s). */
         const char* ge_env = std::getenv("RADIANCE_MOE_IQR_FUSED_GATED");
-        const bool ge_on = !ge_env || !*ge_env || (std::strcmp(ge_env, "0") && std::strcmp(ge_env, "false") && std::strcmp(ge_env, "FALSE") && std::strcmp(ge_env, "off") && std::strcmp(ge_env, "OFF") && std::strcmp(ge_env, "no") && std::strcmp(ge_env, "NO"));
+        const bool ge_on = ge_env && (!std::strcmp(ge_env, "1") || !std::strcmp(ge_env, "true") ||
+                                      !std::strcmp(ge_env, "TRUE") || !std::strcmp(ge_env, "on") ||
+                                      !std::strcmp(ge_env, "ON"));
         bool any_mw_gu2 = false;
         for (const MwGroup& mg : mw_groups[0]) if (mg.multi || mg.view > 0) any_mw_gu2 = true;
         const bool ge_ok = ge_on && !any_mw_gu2 && !cohorts.empty() && ncls == 2 && !c.cyclic6 &&
@@ -2745,7 +2749,9 @@ inline int MoeQ::declare(RadBuilder* b, Names& nm, const Geom& geom, int l,
         }
     } else if (cohorts.size() > 1 && prot.empty() && !c.cyclic6 && (ncls == 2 || ncls == 4) &&
                !w_dn.empty() && w.eoff && routed_pf_on && rad_op_declared(b, "prefetch_routed")) {
+        const bool rp_explicit_on = rp_env && std::strcmp(rp_env, "0") != 0;
         for (MwGroup& mg : mw_groups[1]) {
+            if (!mg.multi && !rp_explicit_on) continue;
             if (mg.len <= 0 || mg.min_w <= 0) continue;
             const RadEncoding& enc = cohorts[mg.c0].s[1].enc;
             const int bits = enc.n_planes > 0 ? std::max(1, rad_dtype_bits(enc.plane[0].dtype)) : 1;
@@ -3712,16 +3718,13 @@ inline MoeQ::PassPrepState MoeQ::pass_prep(RadCtx* c_, int64_t T, int64_t r0, in
         }
         ct_posted = pct > 0;
     }
-    /* Early routed down-expert SDMA prefetch: w.eoff is ready after the scatter and the CPU
-     * tail (if any) has posted, so warm the down experts now, before the gate_up IQR GEMM in
-     * pass_gemms, instead of behind it. Supports both single-cohort and multi-cohort (e.g.
-     * DS4.1 Compact u2/u3/u4 and Flagship u3/u4) layers. Rows <= 64 only;
-     * RADIANCE_MOE_EARLY_DOWN_PF=0 opts out (default 1). pass_gemms skips its post-gate_up issue
-     * when early_down_pf is set. */
+    /* Early routed down-expert SDMA prefetch: opt-in via RADIANCE_MOE_EARLY_DOWN_PF=1 (default OFF:
+     * issuing prefetch_routed ahead of gate_up on multi-cohort DS4.1 regressed 4x R9700 decode). */
     bool early_down_pf = false;
     {
         const char* edp = std::getenv("RADIANCE_MOE_EARLY_DOWN_PF");
-        const bool edp_on = !(edp && *edp && !std::strcmp(edp, "0"));
+        const bool edp_on = edp && (!std::strcmp(edp, "1") || !std::strcmp(edp, "true") ||
+                                    !std::strcmp(edp, "on"));
         if (edp_on && rows <= 64 && !ct_posted && !c.cyclic6) {
             if ((op_pf_routed_hi || op_pf_routed_lo) && cohorts.size() == 1) {
                 RAD_ISSUE(c_, rows <= 8 ? op_pf_routed_hi : op_pf_routed_lo,

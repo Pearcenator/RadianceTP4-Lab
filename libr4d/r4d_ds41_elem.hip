@@ -2205,7 +2205,9 @@ int embed_planes_body(const RadArgs* a, RadStream stream) {
     /* vec4: E%4==0, codes rows 4-byte (8-bit) or 2-byte (4-bit) aligned, output rows 8-byte
      * aligned (xp even, x 8-byte aligned). Alignment of the bases is host-checked here. */
     const char* vec8_env = std::getenv("RADIANCE_NF4_VEC8");
-    const bool vec8_on = !(vec8_env && !std::strcmp(vec8_env, "0"));
+    /* Opt-in via RADIANCE_NF4_VEC8=1 (default OFF: vec4 beats vec8 by +3.96 tok/s on 103 GiB RAM
+     * PCIe NF4 Engram gathers on 4x R9700). */
+    const bool vec8_on = vec8_env && (!std::strcmp(vec8_env, "1") || !std::strcmp(vec8_env, "true"));
     const bool vec8 = vec8_on && tab && cdt == RAD_U4 && sc.dtype == RAD_F16 && tb.dtype == RAD_F32 &&
                       G >= 8 && (G % 8 == 0) && (E % 8 == 0) && rb > 0 && (rb % 4 == 0) &&
                       (xp % 4 == 0) && (((uintptr_t)cd.data & 3u) == 0) && (((uintptr_t)x.data & 7u) == 0);

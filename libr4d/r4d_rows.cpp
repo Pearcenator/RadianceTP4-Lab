@@ -7685,13 +7685,12 @@ extern "C" int rad_kernel_chain(int i) {
         "dspark_walk_step_f32",
 };
     /* DSpark MXFP4 gate_up+SwiGLU+FP8 (row name "moe_mxfp4_swiglu_fp8", op
-     * "moe_gemm_q_swiglu_fp8"): in kChained[] below; RADIANCE_MXFP4_SWIGLU_CHAIN
-     * opts out ("0"/"false"/"off"/"no"), default on. Checked first so the
-     * opt-out wins over the kChained[] hit. */
+     * "moe_gemm_q_swiglu_fp8"): opt-in via RADIANCE_MXFP4_SWIGLU_CHAIN=1 (default OFF: unchained
+     * beats chained by +3.28 tok/s on 4x R9700 DS4.1 Compact 4x512K decode). */
     if (std::strcmp(k->name, "moe_mxfp4_swiglu_fp8") == 0) {
         const char* ce = std::getenv("RADIANCE_MXFP4_SWIGLU_CHAIN");
-        if (ce && (!std::strcmp(ce, "0") || !std::strcmp(ce, "false") ||
-                   !std::strcmp(ce, "off") || !std::strcmp(ce, "no")))
+        if (!(ce && (!std::strcmp(ce, "1") || !std::strcmp(ce, "true") ||
+                     !std::strcmp(ce, "on") || !std::strcmp(ce, "yes"))))
             return 0;
     }
     for (const char* p : kChained)
