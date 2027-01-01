@@ -1,8 +1,14 @@
 {
   "schema_version": 1,
-  "build_label": "Radiance v2.14.0 + TP4-Lab (ABI 54, DS41 Prefix-Cache & Scheduler Fixes)",
-  "updated_cst": "Dec 31, 2026 \u00b7 11:03 p.m. CST",
+  "build_label": "Radiance v2.14.0 + TP4-Lab Wave 1+2+3 (ABI 54, DS41 4x512K + PR #65)",
+  "updated_cst": "Jan 1, 2027 \u00b7 10:12 a.m. CST",
   "highlights": [
+    {
+      "date_cst": "Jan 1, 2027",
+      "category": "Speed",
+      "title": "DeepSeek V4.1 Wave 1+2+3 + PR #65: 4 x 512K context, 149.5 tok/s c=4 record, 98.9 tok/s 20-pass decode, and +0.000002 native KLD verification",
+      "summary": "Landed the unified Wave 1+2+3 DS4.1 optimization pack alongside community PRs #51, #54, #55, #57, #59, #61, #62, #63, #64, and #65 (#1877 park-cushion VRAM reclaim, #1856/#1941 placement spans, #1902 opposite-pipe xprefetch, #1947 runtime hardening, and opt-in RADIANCE_AQL_MR_BATCH), adding b128/b64 IQR continuation loads, M=2..6 key-sharing sparse index decode, exact concave DraftConf allocation, O_DIRECT table copy (cutting Compact load time from 87 s to 61 s and Flagship to 49 s), and empirically tuned defaults (RADIANCE_HOST_COARSE_MAPPED=1, RADIANCE_DS41_PREFILL_PIPE=1, and opt-in gating of regressive kernels). Passed 265/265 host tests (ABI 54 preserved, 0 chain_scalar_audit violations), 214,375/214,375 GPU device_test checks, 9/9 modified r4d_selftest suites, and a mandatory full-vocabulary native-reference --kld-top 0 regression check across 149,229 positions (engine regression delta +0.000002, Top-1 from 92.408% to 92.410%, preserving 0.0266 native-ref Assistant KLD / 95.46% Top-1). On official 20-pass BetterBench 26.12.2.2 at 210 W / 0 mV stock voltage (tp-wire: exact, c=1,2,4, doubling context from 262K to 512K at 4 lanes): DeepSeek V4.1 Compact 2.48 bpw rose from 96.9 to 98.9 tok/s weighted decode (file_edit 123.8, json 123.1, math 118.0, summarization 111.9, code 99.6, TTFT 233 ms), c=1 rose from 88.5 to 89.5 (99.4 tok/s/lane), c=2 from 117.7 to 119.5 (70.5/l), c=4 set a new record from 142.4 to 149.5 tok/s (46.3/l, beating prior c=8 144.5), and 64K cold prefill rose from 5,879.8 to 5,966.6 tok/s (0 errors); DeepSeek V4.1 Flagship 3.19 bpw (4 x 512K) rose from 58.5 to 60.1 tok/s weighted decode (c=1 55.3, c=2 68.2, c=4 78.8, 64K cold prefill 4,122.7 tok/s, 0 errors)."
+    },
     {
       "date_cst": "Dec 31, 2026",
       "category": "Engine",
