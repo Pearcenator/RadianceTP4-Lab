@@ -87,6 +87,10 @@ private:
      * Yes, a nonzero class (in `ccc`) the caller checks for order. kChange: anything else; an
      * invalid byte reports a length of 1. */
     int classify(const uint8_t* p, size_t n, uint32_t* len, uint32_t* ccc) const {
+        /* L5 (audit 2026-12 hardening): both callers hold n>0; an empty run gets kChange with
+         * zero length so a future caller that forgets the precondition normalises nothing
+         * instead of reading p[0] out of bounds. */
+        if (n == 0) { *len = 0; *ccc = 0; return kChange; }
         const uint32_t b = p[0];
         *ccc = 0;
         if (b < 0x80) { *len = 1; return kBoundary; }

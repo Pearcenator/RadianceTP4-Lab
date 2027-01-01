@@ -115,7 +115,7 @@ __device__ __forceinline__ float uniform01(uint64_t seed, uint64_t pos) {
 }
 
 // A float's order-preserving 32-bit key: flip the sign bit of a positive and every bit of a
-// negative, so unsigned comparison matches float comparison. -infinity and NaN map to 0, so a
+// negative, so unsigned comparison matches float comparison. NaN maps to 0, below -infinity, so a
 // dropped or NaN candidate sorts last and never beats a finite logit.
 __device__ __forceinline__ uint32_t fkey(float f) {
     if (isnan(f)) return 0u;
@@ -123,6 +123,9 @@ __device__ __forceinline__ uint32_t fkey(float f) {
     const uint32_t u = __builtin_bit_cast(uint32_t, f);
     return (u & 0x80000000u) ? ~u : (u | 0x80000000u);
 }
+
+// fkey's value for -infinity; only NaN is lower.
+constexpr uint32_t kKeyMinusInf = 0x007fffffu;
 
 // The wave's largest (key, ~index), by an xor butterfly on gen_xor_lane's exchange. An integer max
 // is order-independent.
@@ -428,7 +431,10 @@ __global__ __launch_bounds__(TH) void argmax_kernel(
 // the sum before it. A walk that never stops ends on the last bin with every bin counted, and so
 // does this. Counts are integers, so the digit and `cum` match the walk. `scan` holds 256 words and
 // `wt` eight.
-template <bool DESC>
+//
+// SKIP_INF leaves -infinity out of the DESC counts, which changes neither the digit nor `cum` where
+// `rank` entries lie above it.
+template <bool DESC, bool SKIP_INF = false>
 __device__ uint32_t radix_select(const float* __restrict__ row, uint32_t n, uint32_t gate,
                                  uint32_t rank, uint32_t* hist, uint32_t* scan, uint32_t* wt,
                                  uint32_t* remaining_out, uint32_t* tie_out) {
@@ -446,6 +452,7 @@ __device__ uint32_t radix_select(const float* __restrict__ row, uint32_t n, uint
         __syncthreads();
         auto count = [&](uint32_t key, uint32_t i) {
             if (!DESC && key != gate) return;
+            if (SKIP_INF && key == kKeyMinusInf) return;
             const uint32_t v = DESC ? key : i;
             if ((v & mask) != prefix) return;
             atomicAdd(&phist[wave >> 2][(v >> shift) & 0xffu], 1u);
@@ -501,6 +508,48 @@ __device__ uint32_t radix_select(const float* __restrict__ row, uint32_t n, uint
     return prefix;
 }
 
+// The block's sum of one count a thread, one atomic a wave.
+__device__ uint32_t block_sum_u32(uint32_t v, uint32_t* sum) {
+    const int lane = (int)(threadIdx.x & (kWave - 1));
+    if (threadIdx.x == 0) *sum = 0;
+    __syncthreads();
+    v = gen_wave_prefix_u32(v, lane);
+    if (lane == (int)kWave - 1) atomicAdd(sum, v);
+    __syncthreads();
+    v = *sum;
+    __syncthreads();
+    return v;
+}
+
+// Whether a grammar mask left most of the row at -infinity, judged by one entry a thread.
+__device__ bool mostly_minus_inf(const float* __restrict__ row, uint32_t n, uint32_t* sum) {
+    const uint32_t i = (uint32_t)((unsigned long long)threadIdx.x * n / kTopkThreads);
+    return 2 * block_sum_u32(fkey(row[i]) == kKeyMinusInf, sum) > kTopkThreads;
+}
+
+// How many entries of the row are -infinity and how many are NaN.
+__device__ void count_inf_nan(const float* __restrict__ row, uint32_t n, uint32_t* sum,
+                              uint32_t* inf_out, uint32_t* nan_out) {
+    uint32_t inf = 0, nan = 0;
+    auto count = [&](float f) {
+        const uint32_t key = fkey(f);
+        inf += key == kKeyMinusInf;
+        nan += key == 0;
+    };
+    if (((uintptr_t)row & 15u) == 0 && (n & 3u) == 0) {
+        scan_row4((const float4*)row, n >> 2, [&](const float4 f, uint32_t) {
+            count(f.x);
+            count(f.y);
+            count(f.z);
+            count(f.w);
+        });
+    } else {
+        for (uint32_t i = threadIdx.x; i < n; i += kTopkThreads) count(row[i]);
+    }
+    *inf_out = block_sum_u32(inf, sum);
+    *nan_out = block_sum_u32(nan, sum);
+}
+
 __device__ __forceinline__ void bitonic_sort_desc(unsigned long long* cand, uint32_t sn,
                                                   uint32_t first = 2u) {
     for (uint32_t sz = first; sz <= sn; sz <<= 1) {
@@ -517,14 +566,30 @@ __device__ __forceinline__ void bitonic_sort_desc(unsigned long long* cand, uint
     }
 }
 
+// `sparse`: most of the row is -infinity. In the select every one of those entries puts its atomic on
+// the same bin, so they are counted first (count_inf_nan) and stay out of it. Where fewer than k
+// entries lie above -infinity the cut is -infinity itself, and the first k + nan ids hold enough of
+// the tie, since at most k - n_eq + nan of them are not in it.
 __device__ __forceinline__ uint32_t radix_topk_sort(
-    const float* __restrict__ row, uint32_t n_vocab, uint32_t k, uint32_t cap,
+    const float* __restrict__ row, uint32_t n_vocab, uint32_t k, uint32_t cap, bool sparse,
     unsigned long long* cand, uint32_t* hist, uint32_t* scan, uint32_t* wt, uint32_t* fill) {
-    uint32_t n_eq = 0, dummy = 0, n_tie = 0;
-    const uint32_t T = radix_select<true>(row, n_vocab, 0, k, hist, scan, wt, &n_eq, &n_tie);
+    uint32_t n_eq = 0, dummy = 0, n_tie = 0, T = kKeyMinusInf, n_ids = n_vocab;
+    uint32_t inf = 0, nan = 0;
+    if (sparse) count_inf_nan(row, n_vocab, hist, &inf, &nan);
+    const uint32_t above = n_vocab - inf - nan;
+    if (inf && k <= above) {
+        T = radix_select<true, true>(row, n_vocab, 0, k, hist, scan, wt, &n_eq, &n_tie);
+    } else if (inf && k <= above + inf) {
+        n_eq = k - above;
+        n_tie = inf;
+        const uint32_t reach = (k + nan + 3u) & ~3u;
+        if (reach < n_vocab) n_ids = reach;
+    } else {
+        T = radix_select<true>(row, n_vocab, 0, k, hist, scan, wt, &n_eq, &n_tie);
+    }
     const uint32_t idx_cut = (n_tie == n_eq)
                                  ? 0xffffffffu
-                                 : radix_select<false>(row, n_vocab, T, n_eq, hist, scan, wt,
+                                 : radix_select<false>(row, n_ids, T, n_eq, hist, scan, wt,
                                                        &dummy, &n_tie);
     if (threadIdx.x == 0) *fill = 0;
     __syncthreads();
@@ -623,7 +688,8 @@ __global__ __launch_bounds__(kTopkThreads) void topk_kernel(
         __syncthreads();
         got = 1;
     } else {
-        got = radix_topk_sort(row, n_vocab, k, kMaxCand, shared_cand, hist, scan, wt, &fill);
+        const bool sparse = (sp[m].flags & SP_MASK) && mostly_minus_inf(row, n_vocab, hist);
+        got = radix_topk_sort(row, n_vocab, k, kMaxCand, sparse, shared_cand, hist, scan, wt, &fill);
     }
     (void)pad;
 
@@ -661,8 +727,8 @@ __global__ __launch_bounds__(kTopkThreads) void logprobs_kernel(
     float* __restrict__ out = st + (size_t)m * st_ld;
     const uint32_t kk = k < n_vocab ? k : n_vocab;
 
-    const uint32_t got_raw = radix_topk_sort(row, n_vocab, kk, kMaxLogprobs, cand, hist, scan, wt,
-                                             &fill);
+    const uint32_t got_raw = radix_topk_sort(row, n_vocab, kk, kMaxLogprobs, false, cand, hist,
+                                             scan, wt, &fill);
     const uint32_t got = got_raw < kk ? got_raw : kk;
 
     const float mx = got ? row[~(uint32_t)(cand[0] & 0xffffffffull)] : -INFINITY;

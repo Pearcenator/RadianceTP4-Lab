@@ -187,6 +187,35 @@ TEST(a_message_dependent_generation_prompt_is_not_served_from_cache) {
     CHECK_EQ(a2.prompt, a.prompt);
 }
 
+/* F-04 (audit 2026-12): the step budget bounds a template's steps and every string operation
+ * caps its own result -- their product bounded nothing, so a loop rendering a capped-sized
+ * part per step grew memory until the process died (the CVE-2026-115911 class: a runaway
+ * template inside a model container). The total output budget refuses it as a failed render:
+ * 300 rounds of a 2 MiB message pass 512 MiB; the same template's smaller sibling renders. */
+TEST(a_runaway_render_is_refused_at_the_total_output_budget) {
+    ChatTemplate t;
+    REQUIRE(t.load("{% for i in range(300) %}{{ messages[0].content }}{% endfor %}", "", "") >= 0);
+    {
+        ChatPrompt p;
+        json msgs = json::array(
+            { { { "role", "user" }, { "content", std::string(2u << 20, 'x') } } });
+        int rc = 0;
+        std::string out = stderr_of([&] { rc = t.apply(msgs, json(), ChatOptions(), &p); });
+        CHECK(rc < 0);
+        CHECK(out.find("512 MiB output budget") != std::string::npos);
+    }
+    {
+        ChatTemplate small;
+        REQUIRE(small.load("{% for i in range(2) %}{{ messages[0].content }}{% endfor %}",
+                           "", "") >= 0);
+        ChatPrompt p;
+        json msgs = json::array(
+            { { { "role", "user" }, { "content", std::string(2u << 20, 'x') } } });
+        CHECK(small.apply(msgs, json(), ChatOptions(), &p) >= 0);
+        CHECK(p.prompt.find(std::string(2u << 20, 'x')) != std::string::npos);
+    }
+}
+
 /* A generation prompt that depends on how many messages there are, ahead of a fixed tail: each
  * request's is its own, whatever an earlier request with fewer messages rendered. */
 TEST(a_generation_prompt_counted_from_the_messages_follows_each_request) {
@@ -2575,3 +2604,51 @@ TEST(flat_tool_calls_with_blank_arguments_and_alias_reasoning_equivalence) {
 }
 
 RAD_TEST_MAIN()
+
+/* ------------------------------------------------------------------ a template with the date */
+
+/* A template that writes the date at the head of the prompt, as Muse Glimmer's does: a
+ * conversation keeps the date of its first turn, or it would miss the prefix cache on a new day. */
+TEST(a_conversation_keeps_the_date_it_started_on) {
+    ChatTemplate t;
+    REQUIRE_EQ(t.load("{%- set d = day | default(strftime_now('%Y-%m-%d')) -%}"
+                      "[{{ d }}]{% for m in messages %}{{ m.role }}:{{ m.content }};{% endfor %}",
+                      "", ""), RAD_OK);
+    constexpr int64_t kDay = 24 * 3600, kNoon = 20000 * kDay + kDay / 2;   /* 2024-10-04 */
+    const auto date = [&](const json& messages, int64_t now, const char* day = nullptr) {
+        ChatOptions opt;
+        opt.now = now;
+        if (day) opt.template_kwargs["day"] = json(day).dump();
+        ChatPrompt out;
+        CHECK_EQ(t.apply(messages, json::array(), opt, &out), RAD_OK);
+        return out.prompt.substr(0, out.prompt.find(']') + 1);
+    };
+    const json sys = { { "role", "system" }, { "content", "s" } };
+    const auto first = [&](const char* text) {
+        return json::array({ sys, json{ { "role", "user" }, { "content", text } } });
+    };
+    const auto later = [&](const char* text) {
+        json m = first(text);
+        m.push_back({ { "role", "assistant" }, { "content", "a" } });
+        m.push_back({ { "role", "user" }, { "content", "more" } });
+        return m;
+    };
+    const std::string day0 = date(first("one"), kNoon);
+    CHECK_EQ(day0, "[2024-10-04]");
+    const std::string day1 = "[2024-10-05]", day2 = "[2024-10-06]";
+    const int64_t next = kNoon + kDay - 3600;
+
+    /* The next day: the running chat keeps its date, a new one and one not seen here do not. */
+    CHECK_EQ(date(later("one"), next), day0);
+    CHECK_EQ(date(first("two"), next), day1);
+    CHECK_EQ(date(later("three"), next), day1);
+    /* Kept from turn to turn, for as long as it is used. */
+    CHECK_EQ(date(later("one"), next + kDay - 3600), day0);
+    /* Not used for more than a day. */
+    CHECK_EQ(date(later("two"), next + kDay + 3600), day2);
+    /* The same first message again starts a chat of its own day. */
+    CHECK_EQ(date(first("one"), next + kDay), day2);
+    CHECK_EQ(date(later("one"), next + kDay), day2);
+    /* A date the request or the deployment gives is the one written. */
+    CHECK_EQ(date(later("one"), next + kDay, "never"), "[never]");
+}

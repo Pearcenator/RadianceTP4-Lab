@@ -173,8 +173,11 @@ void Ctx::xp_open(const uint64_t* lo, const uint64_t* hi, const uint64_t* stride
     x->slots = std::clamp(max_slots, 1, kXpMaxSlots);
     x->groups = std::clamp(groups, 2, kXpMaxGroups);
     const uint64_t unit_cap = max_unit > 0 ? std::min(max_unit, kXpMaxUnit) : kXpMaxUnit;
+    const int64_t ring_cap = xp_ring_cap_bytes();  /* RADIANCE_XP_RING_MIB, else uncapped */
+    const uint64_t slot_cap = ring_cap > 0
+        ? (uint64_t)(ring_cap / ((int64_t)x->groups * x->slots)) : unit_cap;
     for (int i = 0; i < n && x->pools.n < kXpMaxPools; ++i) {
-        if (stride[i] == 0 || stride[i] > unit_cap || hi[i] < lo[i]) continue;
+        if (stride[i] == 0 || stride[i] > unit_cap || stride[i] > slot_cap || hi[i] < lo[i]) continue;
         x->pools.lo[x->pools.n] = lo[i];
         x->pools.hi[x->pools.n] = hi[i];
         x->pools.stride[x->pools.n] = stride[i];
@@ -198,7 +201,7 @@ void Ctx::xp_open(const uint64_t* lo, const uint64_t* hi, const uint64_t* stride
     bool ok = x->ring && x->rec && x->nrec && x->stats && x->logits && x->maps && x->places && x->box &&
               x->done && x->stats_h;
     if (ok && !x->single_queue) {
-        ok = rad_xp_stream_create(&x->stream) >= 0 && rad_event_create_local(&x->tail) >= 0 &&
+        ok = rad_xp_stream_create(&x->stream, stream_) >= 0 && rad_event_create_local(&x->tail) >= 0 &&
              rad_event_create_local(&x->sync) >= 0;
     }
     if (ok) {
@@ -228,6 +231,25 @@ void Ctx::xp_open(const uint64_t* lo, const uint64_t* hi, const uint64_t* stride
              x->single_queue ? " (single-queue lane 0)" : "", x->slots, x->groups,
              humanb(ring).c_str());
     xp_ = std::move(x);
+}
+
+/* A prediction waits for the router's dispatch, which its block issues right behind it and before it
+ * changes lanes, so the drain ends. */
+int Ctx::xp_yield_stream() {
+    if (!xp_ || xp_->single_queue || !xp_->stream) return RAD_OK;
+    RAD_TRY(rad_stream_sync(xp_->stream));
+    rad_stream_destroy(xp_->stream);
+    xp_->stream = nullptr;
+    xp_->tail_live = false;
+    return RAD_OK;
+}
+
+void Ctx::xp_resume_stream(RadStream busy) {
+    if (!xp_ || xp_->single_queue || xp_->stream || rad_xp_stream_create(&xp_->stream, busy) >= 0) return;
+    const char* why = rad_dev_last_error();
+    RAD_WARN("rank %d: expert prefetch off from here: %s", rank_, why && *why ? why : "no stream for it");
+    xp_->stream = nullptr;
+    xp_->rest_until = INT64_MAX;
 }
 
 void Ctx::xp_update_pools(const uint64_t* lo, const uint64_t* hi, const uint64_t* stride, int n) {

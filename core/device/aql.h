@@ -113,6 +113,9 @@ int chain_probe(void* stream, unsigned* x, unsigned* seen, unsigned pairs, unsig
  * store from its own arguments, so a launch that read another's leaves a word unwritten
  * (tests/device_test.cpp). RAD_E_UNSUPPORTED in a build without the backend. */
 int chain_marks(void* stream, unsigned* seen, unsigned n);
+/* The creation parity of `stream`'s hardware queue, which tells the card's two CP pipes apart; -1 for a
+ * stream that is not this backend's. For tests. */
+int queue_parity(void* stream);
 
 /* `n` chained launches onto `stream`, each a card-side copy of `bytes` (a multiple of 16) from
  * `src` to `dst` that also stores at seen[i] whether it found a chain record in its argument
@@ -137,8 +140,10 @@ bool chain_env_off();
  * path; 1..64 batches up to that many dispatches into a single host_writes_out +
  * write-index + doorbell announcement. */
 uint32_t aql_batch_cap();
-/* Test-only: invalidate the cached cap so the next aql_batch_cap() re-parses the
- * environment. Tests call this after setenv()/unsetenv(); production never does. */
+/* Opt-in multi-rank HDP-flush/doorbell batching (RADIANCE_AQL_MR_BATCH=1, default false). */
+bool aql_mr_batch_enabled();
+/* Test-only: invalidate the cached cap so the next aql_batch_cap() / aql_mr_batch_enabled()
+ * re-parses the environment. Tests call this after setenv()/unsetenv(); production never does. */
 void aql_test_reload_batch_cap();
 /* Number of batch flushes that announced at least one pending packet (tests/device_test.cpp). */
 uint64_t aql_batch_flush_count();

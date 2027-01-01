@@ -16305,7 +16305,7 @@ TEST(qwen4exp_serves_trellis_experts_at_two_stored_widths) {
      * what differs is the table, its count and the width its codes view carries. */
     int gu = 0, dn = 0;
     for (const RecOp& o : b.ops) {
-        if (o.op != "moe_gemm_q") continue;
+        if (o.op != "moe_gemm_q" || o.optional) continue;
         REQUIRE(!o.w.empty());
         const RecWeight& w0 = b.weights[(size_t)o.w[0] - 1];
         if (w0.name.rfind("blk.1.", 0) != 0) continue;
@@ -16481,7 +16481,7 @@ TEST(moe_serves_a_layer_of_two_rates_under_the_order_its_caller_gave) {
     CHECK(noted(b, "over the order its architecture gives them"));
     int gu = 0, dn = 0;
     for (const RecOp& o : b.ops) {
-        if (o.op != "moe_gemm_q") continue;
+        if (o.op != "moe_gemm_q" || o.optional) continue;
         REQUIRE(!o.w.empty());
         const RecWeight& w0 = b.weights[(size_t)o.w[0] - 1];
         const int64_t ne = pint(&o, "n_expert");

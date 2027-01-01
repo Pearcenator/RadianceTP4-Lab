@@ -490,8 +490,17 @@ extern "C" int rad_lora_source_targeted(RadBuilder* b, const char* src) {
         }
         return false;
     };
-    if (b->lora_roots.empty()) return !excluded() && b->lora_targets.count(leaf) ? 1 : 0;
-    if (!b->lora_targets.count("*") && !b->lora_targets.count(leaf)) return 0;
+    auto matches = [&]() {
+        if (b->lora_targets.count(leaf)) return true;
+        for (const std::string& t : b->lora_targets)
+            if (t.find('.') != std::string::npos && mod.size() >= t.size() &&
+                mod.compare(mod.size() - t.size(), t.size(), t) == 0 &&
+                (mod.size() == t.size() || mod[mod.size() - t.size() - 1] == '.'))
+                return true;
+        return false;
+    };
+    if (b->lora_roots.empty()) return !excluded() && matches() ? 1 : 0;
+    if (!b->lora_targets.count("*") && !matches()) return 0;
     for (const auto& r : b->lora_roots)
         if (!r.first.empty() && s.compare(0, r.first.size(), r.first) == 0) return 1;
     return 0;

@@ -132,6 +132,14 @@ struct UnsupportedUse {
     std::string why;
 };
 
+/* True when module path `mod` (without `.weight`) matches target `target`: either a bare leaf or
+ * a dot-qualified suffix (e.g. `shared_experts.w1`) aligned on a dot boundary. */
+inline bool target_matches(const std::string& mod, const std::string& target) {
+    if (mod.empty() || target.empty() || mod.size() < target.size()) return false;
+    if (mod.compare(mod.size() - target.size(), target.size(), target) != 0) return false;
+    return mod.size() == target.size() || mod[mod.size() - target.size() - 1] == '.';
+}
+
 /* ---------------------------------------------------------------- the one predicate
  * Is declared weight `w` a LoRA target? Works on a PARTIALLY declared Program (the builder calls
  * it from decl_op): it reads only the weight's own declaration and the name-map entry (or CONCAT

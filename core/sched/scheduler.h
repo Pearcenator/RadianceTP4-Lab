@@ -109,6 +109,7 @@ struct SchedReq {
         draft_tree    = false;
         draft_suffix  = false;
         suffix_hot   = false;
+        suffix_match = 0;
         conv_cursor  = 0;
         draft_filled = 0;
         draft_lo     = 0;
@@ -133,6 +134,7 @@ struct SchedReq {
      * commit, where the lookup can run). */
     bool        draft_suffix = false;
     bool        suffix_hot = false;
+    int         suffix_match = 0;
     SuffixIndex suffix_ix;
     /* Prompt lookup's index over prompt ++ output (ngram.h), built at the sequence's first lookup
      * and extended by each later one. It depends on the tokens alone, so preemption keeps it; it
@@ -182,10 +184,11 @@ struct SchedReq {
     /* Admission waited a step for a sequence's deferred release before cutting its restore
      * (Scheduler::admit_one); it waits once. */
     bool     restore_waited = false;
-    /* Lowest free-block count at which a hold_for_runners whole-restore check was declined;
-     * avoids repeating cache-evicting restore_plan() and full-prompt hashing on every decode step
-     * until free KV room actually grows or runners finish. */
+    /* A runner can leave blocks in the cache or on loan without growing the free list.
+     * Conversely, a cache block becoming free can help a lossless restore without growing
+     * the room an eviction could reach. Retry when either count grows since the decline. */
     int64_t  restore_wait_free = -1;
+    int64_t  restore_wait_room = -1;
     /* That attempt's restore came back cut (SchedMetrics::prefix_restore_cuts, counted once the
      * admission happens). */
     bool     restore_cut = false;
@@ -795,6 +798,7 @@ public:
     void    set_reply_snapshot(bool on) { reply_snap_ = on; }
     bool    replies_due() const { return reply_due_.load(std::memory_order_acquire); }
     std::vector<ReplyDue> take_replies_locked();
+    const Request* reply_request_locked(uint64_t id) const;
     int32_t reserve_reply_locked(const ReplyDue& d);   /* the slot to copy into, -1 for none */
     void    finish_reply_locked(const ReplyDue& d, int32_t slot);
     void    set_cvec_cast(CvecCastState* st) { builder_.set_cvec_cast(st); }
@@ -850,6 +854,9 @@ private:
     int64_t       admit_full_ = 0;
     bool          admit_next_step_ = false;   /* admit_one's refusal is a wait for the next step */
     LongBudget    long_budget_;              /* fixed for the lifetime of each init */
+    int           interactive_priority_ = 100; /* positive priority threshold, 0 to disable */
+    int           interactive_prefills_ = 0;   /* consecutive preferred prefill turns */
+    int64_t       decodes_at_prefill_ = 0;      /* includes decode steps issued ahead */
     enum class AdmissionFailure { None, Capacity, ExternalCapacity, Allocator };
     AdmissionFailure admission_failure_ = AdmissionFailure::None;
     bool          admission_reclaim_pending_ = false; /* eviction hit its per-step work bound */
@@ -1019,6 +1026,12 @@ private:
     int     hybrid_match_ = LookupGate::kLongMatch;
     int64_t hybrid_lookup_ = 0, hybrid_head_ = 0, hybrid_unahead_ = 0;
     bool    hybrid_on() const { return hybrid_ && draft_head_ && debug_oracle_.empty(); }
+    /* At 3+ concurrent running sequences, aborting issue-ahead for the whole batch whenever one
+     * sequence hits a long match or may_repeat() costs more in D6->V stalls (+743 us/step mean at
+     * C8) than lookup replacement saves. Keep the hybrid active for 1-2 concurrent sequences where
+     * single-stream code/copy acceleration wins without stalling large batches. */
+    static constexpr size_t kHybridMaxRunning = 2;
+    bool    hybrid_active() const { return hybrid_on() && running_.size() <= kHybridMaxRunning; }
     /* The deployment declares a draft head (serial or block) that drafts chains. Not a tree head:
      * a tree is verified only on a step issued ahead (Engine::step_loop), and the hybrid plans the
      * steps behind a long match after the commit, where a neighbour's tree could not be verified. */

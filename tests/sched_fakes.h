@@ -57,9 +57,12 @@ __attribute__((weak)) void rad_dev_free(void* p, int) { std::free(p); }
 __attribute__((weak)) int rad_dev_set(int) { return RAD_OK; }
 static int g_fake_stream;
 __attribute__((weak)) int  rad_stream_create(RadStream* s, int) { *s = &g_fake_stream; return RAD_OK; }
+__attribute__((weak)) int  rad_stream_create_beside(RadStream* s, int p, RadStream) { return rad_stream_create(s, p); }
 __attribute__((weak)) int  rad_aux_stream_create(RadStream* s) { return rad_stream_create(s, 0); }
 __attribute__((weak)) void rad_stream_destroy(RadStream) {}
 __attribute__((weak)) int  rad_stream_sync(RadStream) { ++g_fake_stream_syncs; return RAD_OK; }
+__attribute__((weak)) void rad_aql_batch_begin(RadStream*, int) {}
+__attribute__((weak)) void rad_aql_batch_end(RadStream*, int) {}
 
 __attribute__((weak)) int rad_memcpy_async(void* d, const void* s, int64_t n, RadStream) {
     if (g_fake_copy_fail_dst && d == g_fake_copy_fail_dst) return RAD_E_DEVICE;
@@ -455,8 +458,9 @@ struct FakeKV : IKVManager {
      * false the fake has none, which is every other scheduler test. */
     RadKVStream stream{};
     bool        streams = false;
+    int32_t     stream_group = 0;
     const RadKVStream* stream_view(int32_t g) const override {
-        return streams && g == 0 ? &stream : nullptr;
+        return streams && g == stream_group ? &stream : nullptr;
     }
     /* Groups a test says the window snapshot carries (KVGroupPlan::win_snap): a checkpoint slot
      * then holds their window, and a hit at a snapshot seeds them (nothing to copy here). */
@@ -661,6 +665,8 @@ struct FakePC : IPrefixCache {
         *slot_out = next_slot++;
         return RAD_OK;
     }
+    std::vector<int64_t> heads;
+    void keep_head(const Request&, int64_t pos) override { heads.push_back(pos); }
 };
 
 }  /* namespace sched_fake */

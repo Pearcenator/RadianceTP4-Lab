@@ -136,7 +136,7 @@ MODEL_CATALOG: dict[str, dict[str, Any]] = {
         "role": "763B MoE + MLA + RAM NF4 Engram (`2.48 bpw` IQR, `0% down=u2`, 298.6 GB, `0.0266` Asst KLD)",
         "weights_md": "[Pearcenator/DeepSeek-V4.1-Flash-1214-Compact-IQR-2.48bpw-Radiance](https://huggingface.co/Pearcenator/DeepSeek-V4.1-Flash-1214-Compact-IQR-2.48bpw-Radiance)",
         "extra_config_md": " / [21-rig matrix](configs/ds41-v3-compact/tp4-ds41-128gib.yaml)",
-        "readme_notes": "20p (`RADIANCE_DS41_PACK_KV=global`, RAM `nf4` Engram, `0 B` swap), `p99 41.4 ms`, `0.0266` native Asst KLD (`95.46%` Top-1; 32K-64K `0.0133`)",
+        "readme_notes": "20p Jan 1 (`4x512K`, `RADIANCE_DS41_PACK_KV=global`, `COARSE_MAPPED=1`, `PREFILL_PIPE=1`, RAM `nf4` Engram, `61 s` load), `c=4 149.5` (`46.3/l`), `0.0266` native Asst KLD (`95.46%` Top-1; `+0.000002` Wave 1+2+3 KLD gate)",
     },
     "deepseek-v41-flagship": {
         "name": "DeepSeek V4.1 Flagship 3.19 bpw",
@@ -149,7 +149,7 @@ MODEL_CATALOG: dict[str, dict[str, Any]] = {
         "role": "763B MoE + MLA + Lossless FP8 Engram (`3.19 bpw` IQ3R-4R, `0% u2`, 439.3 GB, `0.0126` Asst KLD)",
         "weights_md": "[Pearcenator/DeepSeek-V4.1-Flash-1214-IQ3R-4R-3.19bpw-Radiance](https://huggingface.co/Pearcenator/DeepSeek-V4.1-Flash-1214-IQ3R-4R-3.19bpw-Radiance)",
         "extra_config_md": " / [21-rig matrix](configs/ds41-v3-flagship/tp4-ds41-256gib.yaml)",
-        "readme_notes": "20p (`RADIANCE_DS41_PACK_KV=global`, disk FP8 Engram), `p99 73.2 ms`, `0.0126` native Asst KLD (`96.9%` Top-1; `0.0195` non-prompt)",
+        "readme_notes": "20p Jan 1 (`4x512K`, `RADIANCE_DS41_PACK_KV=global`, `COARSE_MAPPED=1`, `PREFILL_PIPE=1`, disk FP8 Engram, `49 s` load), `c=4 78.8` (`23.1/l`), `0.0126` native Asst KLD (`96.9%` Top-1; `0.0195` non-prompt)",
     },
     "muse-glimmer-1.5": {
         "name": "Muse Glimmer 1.5 30B",

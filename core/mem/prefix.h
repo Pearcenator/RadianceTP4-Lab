@@ -140,7 +140,7 @@ public:
     /* The most snapshots the policy keeps for one session that grows to `ctx` tokens with a
      * checkpoint on every `interval`, retention applied after each: the session's standing share
      * of the store. The base applies select() to its own output one checkpoint at a time, which
-     * is cheap only for a policy that keeps few. */
+     * is cheap only for a policy that keeps few. A snapshot at a shared head comes on top. */
     virtual int64_t held(int64_t ctx, int64_t interval) const;
     /* Tokens before the tip a hit must be able to end at: a drafter whose KV the cache does not
      * hold recomputes that much of the prompt's tail (Scheduler::init, HitCap). 0: none. A policy
@@ -685,6 +685,10 @@ public:
      * its own snapshot, which a retry or a client that rewrites the reply resumes from. */
     int  reserve_reply_checkpoint(uint64_t session, int64_t pos, const BlockHash& prefix,
                                   int32_t* slot_out, const QueueProbe& queued = {});
+    /* The snapshot reserved for `prefix` ends a head other prompts share (Request::checkpoint_at):
+     * retention keeps the deepest such one of a session. A lookup marks a snapshot the same way
+     * when a second request resumes from it. */
+    void keep_head(const BlockHash& prefix);
     /* The state for `prefix` is now in its slot; lookup() offers it only after this (Ckpt::valid). */
     void commit_checkpoint(const BlockHash& prefix);
     /* Retire an uncommitted reservation whose step save was skipped (request cancelled, missing
@@ -692,9 +696,10 @@ public:
     void abort_checkpoint(const BlockHash& prefix);
     /* Every checkpoint of a session, ascending. */
     std::vector<int64_t> checkpoints(uint64_t session) const;
-    /* Apply the retention policy to one session now, keeping hot snapshots and what a lookup
-     * resumed from since the tip was written. Returns how many snapshots were released. A session
-     * left with none is erased from the index. */
+    /* Apply the retention policy to one session now, keeping hot snapshots, what a lookup resumed
+     * from since the session's tip was written, and the deepest snapshot at a shared head
+     * (keep_head; --prefix-cache-save does not keep that mark). Returns how many snapshots were
+     * released. A session left with none is erased from the index. */
     int64_t retain(uint64_t session);
 
     /* Sessions in the checkpoint index. Invariant: since a session is a request id, this tracks
@@ -764,6 +769,8 @@ private:
         /* Marked for retirement by clear() / drop_vram() while pinned in handed_ or reserved_:
          * invisible to lookups and retired as soon as the pin clears (commit/abort or begin_step). */
         bool      doomed = false;
+        bool      head = false;         /* at a shared head (keep_head) */
+        uint64_t  resumer = 0;          /* the request a lookup last resumed here for */
         /* The shared file was offered this snapshot, or it came from there. */
         bool      shared = false;
     };

@@ -779,6 +779,7 @@ static int probe_trunk(RadBuilder* b, Model& m, const Shape& s, const RadBuildCt
                 { m.nm.ckpt("%s.shared_experts.w2.weight", pre) }));
             m.moe_cfg.ln_probed = true;
             m.moe_cfg.ln_i8 = lay.moe.fc2.probed_i8;
+            m.moe_cfg.ln_iqr = lay.moe.fc2.probed_iqr;
             m.moe_cfg.ln_g8 = lay.moe.fc2.probed_g8;
             m.moe_cfg.sff_probed = true;
             m.moe_cfg.sff_i8 = lay.moe.shared.down.probed_i8;
@@ -1438,6 +1439,7 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
             { m.mtp.nm.ckpt("%s.shared_experts.w2.weight", Ml5Mtp::kPre) }));
         m.mtp_moe_cfg.ln_probed = true;
         m.mtp_moe_cfg.ln_i8 = m.mtp_moe.fc2.probed_i8;
+        m.mtp_moe_cfg.ln_iqr = m.mtp_moe.fc2.probed_iqr;
         m.mtp_moe_cfg.ln_g8 = m.mtp_moe.fc2.probed_g8;
         m.mtp_moe_cfg.sff_probed = true;
         m.mtp_moe_cfg.sff_i8 = m.mtp_moe.shared.down.probed_i8;

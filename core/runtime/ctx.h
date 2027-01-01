@@ -96,6 +96,8 @@ struct OpPlan {
     bool          billed = false;
     /* Runtime LoRA: this gemm's row in Program::lora_sites, -1 for every op that is not one. */
     int32_t       lora_site = -1;
+    /* Stock-only multi-GEMM over a LoRA-targeted weight: fail closed if issued with lora_slot. */
+    bool          lora_stock_only = false;
     /* Its position in the declared order, or its anchor's for a core-appended op: what the second
      * lane's window (Program::lane1_w0..lane1_w1) is checked against. */
     int32_t       order = 0;
@@ -103,6 +105,9 @@ struct OpPlan {
      * ahead before the kernel runs. Matched by name once here, like `billed`. */
     bool          row_gather = false;
     bool          planes_gather = false;
+    /* A weight read into the on-die cache (libr4d `prefetch`), left out for a weight that does not
+     * live on the card (Ctx::issue). Matched by name once here, like `billed`. */
+    bool          prefetch = false;
 };
 
 /* ------------------------------------------------------------------ routing handoff */
@@ -430,6 +435,10 @@ public:
     void xp_update_pools(const uint64_t* lo, const uint64_t* hi, const uint64_t* stride, int n);
     void xp_close();
     bool xp_on() const { return xp_ != nullptr; }
+    /* Lane 1 needs the CP pipe the prefetch's stream took: xp_yield_stream gives its queue back
+     * ahead of the lane's stream, xp_resume_stream opens another beside `busy`. */
+    int  xp_yield_stream();
+    void xp_resume_stream(RadStream busy);
     /* The CPU tail (cputail.h): host-pool experts computed on the CPU at decode. ct_open at
      * bringup under RADIANCE_CPU_TAIL=1, after placement has made its pinned pools. ct_post
      * returns 1 when it issued its kernel, and the block must then issue ct_merge. */

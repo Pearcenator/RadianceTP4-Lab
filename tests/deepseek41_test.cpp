@@ -1051,7 +1051,8 @@ TEST(ds41_moe_ar_out_rows_overrides_ar_wide_write_rows) {
             CHECK(steps_ok(ws));
             const auto ops = issued_ops(b, *ws[0]);
             /* Embedding + 4 layers * (attention + MoE) = 9 collectives total: fused or all_reduce. */
-            const int want_fused = inside ? (n_fused_a + n_fused_f + (m.ar_pcn_fin != 0)) : 0;
+            /* TP4 ar_pcn_f is decode-only, and this kit is pure prefill; TP3 still fuses it. */
+            const int want_fused = inside ? (n_fused_a + (tc.world == 4 ? 0 : n_fused_f) + (m.ar_pcn_fin != 0)) : 0;
             CHECK_EQ(count_issued(ops, fused), want_fused);
             CHECK_EQ(count_issued(ops, "all_reduce"), 9 - want_fused);
         }
@@ -3902,15 +3903,15 @@ TEST(ds41_cast_dspark_ced_and_cvec_taps) {
         RadBuildCtx c_cast  = ds41_ctx(RAD_BF16, rank, 3);
         c_cast.cvec = &cv;
         REQUIRE_EQ(deepseek41::declare(&b_stock, &dm.meta, &c_stock), RAD_OK);
+        auto ks_p = kit(b_stock, {}, { 8 });
+        auto ks_d = kit(b_stock, { 1 }, {});
+        auto ps_stock = run_passes(b_stock, deepseek41::step, { ks_p.get(), ks_d.get() }, rank, 3);
+        REQUIRE(steps_ok(ps_stock));
         REQUIRE_EQ(deepseek41::declare(&b_cast,  &dm.meta, &c_cast),  RAD_OK);
         const auto& mc = *deepseek41::models[(size_t)rank];
         CHECK_EQ(mc.layers[2].ar_pcn_a, (rad_op)0);
         CHECK_EQ(mc.layers[3].ar_pcn_a, (rad_op)0);
         CHECK_EQ(mc.ar_pcn_fin, (rad_op)0);
-        auto ks_p = kit(b_stock, {}, { 8 });
-        auto ks_d = kit(b_stock, { 1 }, {});
-        auto ps_stock = run_passes(b_stock, deepseek41::step, { ks_p.get(), ks_d.get() }, rank, 3);
-        REQUIRE(steps_ok(ps_stock));
         auto kc_p = kit(b_cast, {}, { 8 }); kc_p->b.control_vector = 4;
         auto kc_d = kit(b_cast, { 1 }, {}); kc_d->b.control_vector = 1;
         auto ps_cast = run_passes(b_cast, deepseek41::step, { kc_p.get(), kc_d.get() }, rank, 3);

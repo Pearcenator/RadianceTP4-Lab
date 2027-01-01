@@ -186,7 +186,7 @@ void r4d_attn_prefill_kernel(const R4DArgs a)
     // Next-tile prefetch pushes the tuned forms into local-memory scratch, so fetch each tile in
     // its own staging phase instead. Untuned forms retain the original prefetch bit-for-bit.
     constexpr int GPREV = (!H256TUNE && (OPT & O_GPREV) && !V4 && !KVP) ? 1 : 0;
-    constexpr int LDSB  = ((OPT & O_LDSB) && !(KVP && (OPT & O_PSPLIT))) ? 1 : 0;
+    constexpr int LDSB  = (OPT & O_LDSB) ? 1 : 0;
     constexpr int KWIDE = (OPT & O_KWIDE) ? 1 : 0;
     // fp8_v4 takes none of the three (KLATE, the assume, the scale pack): they gain at 100k but lose
     // 3-7 % at 25k and 50k.

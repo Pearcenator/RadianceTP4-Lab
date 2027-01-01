@@ -248,11 +248,11 @@ __device__ __forceinline__ bool ds_log1p_fast(float xi, float& y) {
     return dom & ds_settled(zh, zl, 0x1p-38f);
 }
 
-__device__ __attribute__((noinline)) float ds_exp(float x) {
+__device__ __forceinline__ float ds_exp(float x) {
     float y;
     return ds_exp_fast(x, y) ? y : ds_exp_ref(x);
 }
-__device__ __attribute__((noinline)) float ds_log1p(float x) {
+__device__ __forceinline__ float ds_log1p(float x) {
     float y;
     return ds_log1p_fast(x, y) ? y : ds_log1p_ref(x);
 }

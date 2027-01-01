@@ -347,7 +347,13 @@ std::string xs_json(const XsSnapshot& s) {
 }  /* namespace */
 
 int xs_write_atomic(const std::string& path, const std::string& text) {
-    const int rc = write_file_atomic(path, text, 0666);
+    /* N4 (audit 2026-12 hardening): the explicit 0666 traced to 2.2.0 (`b6b8751c`), which relaxed
+     * the original 0600 to "the one fopen gives, less the umask" so readers kept access -- an
+     * over-broad encoding: under a weak umask the stats file became group/other WRITABLE. 2.8.0
+     * (`ac71a053`) carried the literal into write_file_atomic() with its justifying comment lost.
+     * The house default 0644 delivers the stated intent exactly (readers keep access under any
+     * umask) without the write bit. */
+    const int rc = write_file_atomic(path, text);
     if (rc != RAD_OK)
         RAD_WARN("writing %s failed: %s", path.c_str(), std::strerror(errno));
     return rc;

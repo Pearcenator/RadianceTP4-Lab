@@ -1660,16 +1660,37 @@ const RadBatch* BatchBuilder::build(const StepPlan& plan, const IKVManager& kv, 
         }
         if (sync_err < 0) fatal("step staging failed without proven completion");
     };
+    RadStream mr_ss[64];
+    int mr_n = 0;
+    struct MrBatchGuard {
+        RadStream* p = nullptr;
+        int n = 0;
+        void end() noexcept {
+            if (n > 0) {
+                rad_aql_batch_end(p, n);
+                n = 0;
+            }
+        }
+        ~MrBatchGuard() { end(); }
+    } mr_guard;
+    if (ranks_.size() > 1 && ranks_.size() <= 64) {
+        for (size_t r = 0; r < ranks_.size(); ++r) mr_ss[mr_n++] = ranks_[r].stream;
+        mr_guard.p = mr_ss;
+        mr_guard.n = mr_n;
+        rad_aql_batch_begin(mr_ss, mr_n);
+    }
     for (size_t r = 0; r < ranks_.size(); ++r) {
         const int st = rad_memcpy_ranges_async(s.dev[r], ring_.host + off, s.bt_base, rng, n_rng,
                                                ranks_[r].stream);
         if (st < 0) {
+            mr_guard.end();
             if (r > 0) drain_staged_ranks(r);
             forget_tables();
             RAD_ERR("step batch: rank %zu's upload -> %s", r, rad_strerror(st));
             return fail(st, 0, "step slab upload failed");
         }
     }
+    mr_guard.end();
 
     /* Derivations read the host staging: after the fills, before the event. */
     if (const int st = run_derivations(plan, s, o, step, n_out, ck_rows, n_cut); st < 0) {

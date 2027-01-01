@@ -96,7 +96,8 @@ void stamp_hold(hsa_signal_t h, bool on);
 }
 
 namespace aql {
-uint32_t aql_batch_cap();  /* RADIANCE_AQL_BATCH parser, defined with the test hooks */
+uint32_t aql_batch_cap();        /* RADIANCE_AQL_BATCH parser, defined with the test hooks */
+bool     aql_mr_batch_enabled(); /* RADIANCE_AQL_MR_BATCH parser, defined with the test hooks */
 namespace {
 
 constexpr uint64_t kStreamMagic = 0x5241442d41514c53ull;   /* "RAD-AQLS" */
@@ -177,6 +178,12 @@ thread_local bool       t_ours = false;
 inline hipError_t ret(hipError_t e) { t_err = e; t_ours = true; return e; }
 thread_local uint8_t    t_next_fence = 0;
 thread_local bool       t_peer = false;       /* a_peer_launch: the launches are a collective's */
+/* Per-thread multi-rank live-dispatch batching scope (rad_aql_batch_begin / rad_aql_batch_end).
+ * Scoped strictly to the submitting thread and its registered stream list so concurrent threads
+ * never inherit deferred system-fence announcement. */
+thread_local uint32_t        t_mr_batch_depth = 0;
+thread_local uint32_t        t_mr_n = 0;
+thread_local struct Stream*  t_mr_streams[kMaxDevices] = {};
 
 /* Whether any work was forwarded to a HIP stream (a stream this backend does not own). Until
  * then HIP's default stream is empty and synchronising it is answered here; asking HIP would
@@ -774,7 +781,8 @@ struct Stream {
     /* Creation parity on the card (0 or 1): MES assigns consecutive compute queues across CP pipes
      * in order, and hsa_amd_queue_set_priority does not migrate an existing queue between pipes.
      * Matching high_priority != 0 (lane 1) to parity 1 and normal streams (lane 0) to parity 0
-     * keeps dual-lane queues on separate CP pipes instead of colliding on one pipe. */
+     * keeps dual-lane queues on separate CP pipes instead of colliding on one pipe. The expert
+     * prefetch's stream takes the parity the stream it works beside does not have. */
     uint8_t         pipe_hint = 0;
     bool            agent_only = false;       /* rad_xp_stream_create: never a system-scope acquire */
     bool            auxiliary = false;        /* rad_aux_stream_create / rad_xp_stream_create: non-compute stream */
@@ -1695,6 +1703,12 @@ inline void drop_pending_locked(Stream* s) {
     s->pend_has_hdp = false;
 }
 
+inline bool mr_batch_has(const Stream* s) {
+    for (uint32_t i = 0; i < t_mr_n; ++i)
+        if (t_mr_streams[i] == s) return true;
+    return false;
+}
+
 inline void publish(Stream* s, uint64_t idx, uint16_t header, uint16_t setup,
                     bool flush_hdp = true) {
     s->wr = idx + 1;
@@ -2029,8 +2043,10 @@ int dispatch(Stream* s, const KernelRec* k, dim3 g, dim3 b, void** args, size_t 
     sync_profiler(s);
     /* Read the (cached) cap ONCE per dispatch: the pre-reserve check and the batch
      * decision below share it, so the hot path pays one relaxed atomic load, never
-     * getenv()/strtol(). */
-    const uint32_t cap = aql_batch_cap();
+     * getenv()/strtol(). Inside an explicit thread-local multi-rank batch scope on `s`,
+     * defer up to kAqlBatchMax dispatches until rad_aql_batch_end overlaps the HDP flushes. */
+    const bool mr = t_mr_batch_depth > 0 && mr_batch_has(s);
+    const uint32_t cap = mr ? kAqlBatchMax : aql_batch_cap();
     /* A cap lowered since the last dispatch may already be exceeded: announce first. */
     if (cap != 0 && s->pend_count >= cap) flush_pending_locked(s);
     uint64_t idx = 0;
@@ -2100,11 +2116,12 @@ int dispatch(Stream* s, const KernelRec* k, dim3 g, dim3 b, void** args, size_t 
     /* Immediate announcement: batching off; a peer collective (announce before any dependent
      * chained packet, peer_inflight set below); a ride (its completion signal must be on an
      * announced packet); a tracked auxiliary dispatch (never linger unannounced holding
-     * g_card_aux_sig > 0); a system-scope fence; or an unbarred packet that would reach
-     * kChainUnbarredMax (the boundary packet announces, keeping the reserve() proof). */
+     * g_card_aux_sig > 0); a system-scope fence outside an explicit multi-rank batch scope;
+     * or an unbarred packet that would reach kChainUnbarredMax (the boundary packet announces,
+     * keeping the reserve() proof). */
     if (aux_sig.handle) hsa_signal_add_screlease(aux_sig, 1);
     const bool immediate = cap == 0 || t_peer || has_ride || aux_sig.handle != 0 ||
-                           (fence & (kFenceAcquireSystem | kFenceReleaseSystem)) != 0 ||
+                           (!mr && (fence & (kFenceAcquireSystem | kFenceReleaseSystem)) != 0) ||
                            (!keep && s->unbarred + 1u >= kChainUnbarredMax);
     if (immediate) {
         flush_pending_locked(s);  /* announce earlier packets before this one */
@@ -2750,7 +2767,7 @@ void stream_close(Stream* s) {
     delete s;
 }
 
-int a_stream_create_impl(RadStream* out, int high_priority, bool auxiliary) {
+int a_stream_create_impl(RadStream* out, int high_priority, int explicit_pipe, bool auxiliary) {
     if (!out) return RAD_E_INVAL;
     int ord = 0;
     if (hipGetDevice(&ord) != hipSuccess || ord < 0 || ord >= (int)G().dev.size()) {
@@ -2763,10 +2780,10 @@ int a_stream_create_impl(RadStream* out, int high_priority, bool auxiliary) {
         Stream* r = nullptr;
         {
             /* Pipe parity is q_seq & 1 (creation order). Priority is fixed at creation, so
-             * only a spare with the requested priority can be reused; among those, prefer the
-             * pipe the caller asks for (lane 1 / high -> parity 1, lane 0 / normal -> parity 0),
-             * then the parity with fewer live queues on the card, then oldest-first. */
-            const uint8_t want_pipe = high_priority ? 1u : 0u;
+             * only a spare with the requested priority can be reused; among those, honor an
+             * explicit pipe request (`explicit_pipe` 0 or 1, used by rad_xp_stream_create to
+             * stay off `beside`'s CP pipe), otherwise prefer the parity with fewer live queues
+             * on the card (`prefer_parity`), falling back to oldest-first FIFO. */
             std::lock_guard<std::mutex> lk(g_spare_mu);
             auto& v = g_spare[ord];
             if (!v.empty()) {
@@ -2791,12 +2808,16 @@ int a_stream_create_impl(RadStream* out, int high_priority, bool auxiliary) {
                     else if (card_p[0] != card_p[1])
                         prefer_parity = card_p[0] > card_p[1] ? 1 : 0;
                 }
+                const int target_pipe = explicit_pipe >= 0 ? explicit_pipe : prefer_parity;
                 auto fallback = v.end();
                 auto chosen = v.end();
                 for (auto it = v.begin(); it != v.end(); ++it) {
                     if ((*it)->high != want_high) continue;
                     if (fallback == v.end()) fallback = it;
-                    if ((int)((*it)->q_seq & 1u) == (int)want_pipe) { chosen = it; break; }
+                    if (target_pipe >= 0 && (int)((*it)->q_seq & 1u) == target_pipe) {
+                        chosen = it;
+                        break;
+                    }
                     if (chosen == v.end() && prefer_parity >= 0 &&
                         (int)((*it)->q_seq & 1u) == prefer_parity)
                         chosen = it;
@@ -2996,11 +3017,17 @@ int a_stream_create_impl(RadStream* out, int high_priority, bool auxiliary) {
 }
 
 int a_stream_create(RadStream* out, int high_priority) {
-    return a_stream_create_impl(out, high_priority, /*auxiliary=*/false);
+    return a_stream_create_impl(out, high_priority, -1, /*auxiliary=*/false);
+}
+
+int a_stream_create_beside(RadStream* out, int high_priority, RadStream beside) {
+    const Stream* b = ours(beside);
+    const int explicit_pipe = b ? (int)(b->pipe_hint ^ 1u) : -1;
+    return a_stream_create_impl(out, high_priority, explicit_pipe, /*auxiliary=*/false);
 }
 
 int a_aux_stream_create(RadStream* out) {
-    return a_stream_create_impl(out, /*high_priority=*/0, /*auxiliary=*/true);
+    return a_stream_create_impl(out, /*high_priority=*/0, -1, /*auxiliary=*/true);
 }
 
 void a_stream_destroy(RadStream rs) {
@@ -4711,8 +4738,12 @@ bool dma_list_finished(const DmaQueue* q, uint32_t k) {
 
 int a_xp_supported(int device) { return xp_queue(device) != nullptr; }
 
-int a_xp_stream_create(RadStream* out) {
-    const int rc = a_stream_create_impl(out, 0, /*auxiliary=*/true);
+/* Never on `beside`'s pipe if a queue of the other one is kept: with a second busy queue on its pipe
+ * the compute stream starts every ordered dispatch about 10 us later. */
+int a_xp_stream_create(RadStream* out, RadStream beside) {
+    const Stream* b = ours(beside);
+    if (!b) return RAD_E_INVAL;
+    const int rc = a_stream_create_impl(out, 0, (int)(b->pipe_hint ^ 1u), /*auxiliary=*/true);
     if (rc < 0) return rc;
     ours(*out)->agent_only = true;
     return RAD_OK;
@@ -7213,6 +7244,7 @@ bool chain_env_off() {
  * test-only reload hook), so default-OFF dispatch pays one atomic load, not two env
  * parses. Production never reloads: the cap is fixed for the process lifetime. */
 std::atomic<int> g_batch_cap{-1};
+std::atomic<int> g_mr_batch{-1};
 uint32_t aql_batch_cap() {
     int c = g_batch_cap.load(std::memory_order_relaxed);
     if (c >= 0) return (uint32_t)c;
@@ -7227,9 +7259,20 @@ uint32_t aql_batch_cap() {
     g_batch_cap.store(v, std::memory_order_relaxed);
     return (uint32_t)v;
 }
-/* Test-only: drop the cached cap so the next aql_batch_cap() re-parses the environment.
- * Tests call this after setenv()/unsetenv(); production code never does. */
-void aql_test_reload_batch_cap() { g_batch_cap.store(-1, std::memory_order_relaxed); }
+bool aql_mr_batch_enabled() {
+    int c = g_mr_batch.load(std::memory_order_relaxed);
+    if (c >= 0) return c != 0;
+    const char* e = std::getenv("RADIANCE_AQL_MR_BATCH");
+    const int v = (e && e[0] == '1' && e[1] == '\0') ? 1 : 0;
+    g_mr_batch.store(v, std::memory_order_relaxed);
+    return v != 0;
+}
+/* Test-only: drop the cached caps so the next aql_batch_cap() / aql_mr_batch_enabled()
+ * re-parses the environment. Tests call this after setenv()/unsetenv(); production code never does. */
+void aql_test_reload_batch_cap() {
+    g_batch_cap.store(-1, std::memory_order_relaxed);
+    g_mr_batch.store(-1, std::memory_order_relaxed);
+}
 uint64_t aql_batch_flush_count() { return g_batch_flushes.load(std::memory_order_relaxed); }
 uint64_t aql_batch_packet_count() { return g_batch_packets.load(std::memory_order_relaxed); }
 int64_t aql_batch_pending(void* stream) {
@@ -7364,6 +7407,11 @@ int stream_pipe_parity(void* stream) {
     return s ? (int)(s->q_seq & 1u) : -1;
 }
 
+int queue_parity(void* stream) {
+    const Stream* s = ours(stream);
+    return s ? s->pipe_hint : -1;
+}
+
 void aql_test_force_high_refused(bool on) {
     g_force_high_refused.store(on, std::memory_order_relaxed);
 }
@@ -7451,6 +7499,7 @@ const DeviceBackend* aql_backend_if_present(void) {
         g_aql.host_ptr = a_host_ptr;
         g_aql.device_ptr = a_device_ptr;
         g_aql.stream_create = a_stream_create;
+        g_aql.stream_create_beside = a_stream_create_beside;
         g_aql.aux_stream_create = a_aux_stream_create;
         g_aql.stream_destroy = a_stream_destroy;
         g_aql.stream_sync = a_stream_sync;
@@ -7793,6 +7842,111 @@ hipError_t hipPeekAtLastError(void) {
     return real().peek ? real().peek() : hipSuccess;
 }
 
+void rad_aql_batch_begin(RadStream* ss, int n) {
+    if (!aql_mr_batch_enabled() && t_mr_batch_depth == 0) return;
+    if (t_mr_batch_depth == 0 && (!ss || n <= 1)) return;
+    ++t_mr_batch_depth;
+    if (!ss || n <= 0) return;
+    for (int i = 0; i < n; ++i) {
+        Stream* s = ours(ss[i]);
+        if (!s || mr_batch_has(s) || t_mr_n >= (uint32_t)kMaxDevices) continue;
+        t_mr_streams[t_mr_n++] = s;
+    }
+}
+
+void rad_aql_batch_end(RadStream* ss, int n) {
+    if (t_mr_batch_depth == 0) return;
+    if (ss && n > 0) {
+        for (int i = 0; i < n; ++i) {
+            Stream* s = ours(ss[i]);
+            if (!s || mr_batch_has(s) || t_mr_n >= (uint32_t)kMaxDevices) continue;
+            t_mr_streams[t_mr_n++] = s;
+        }
+    }
+    if (--t_mr_batch_depth > 0) return;
+    const uint32_t count = t_mr_n;
+    t_mr_n = 0;
+    if (count == 0) return;
+    Stream* sorted[kMaxDevices];
+    for (uint32_t i = 0; i < count; ++i) sorted[i] = t_mr_streams[i];
+    std::sort(sorted, sorted + count, [](const Stream* a, const Stream* b) {
+        if (a->ord != b->ord) return a->ord < b->ord;
+        return a->id < b->id;
+    });
+    Stream* active[kMaxDevices];
+    uint32_t m = 0;
+    for (uint32_t i = 0; i < count; ++i) {
+        Stream* s = sorted[i];
+        s->lock();
+        if (G().faulted.load(std::memory_order_acquire) ||
+            s->fault.load(std::memory_order_acquire) != 0) {
+            drop_pending_locked(s);
+            s->unlock();
+            continue;
+        }
+        if (s->pend_count == 0) {
+            s->unlock();
+            continue;
+        }
+        active[m++] = s;
+    }
+    if (m == 0) return;
+    auto abort_active_on_fault = [&]() -> bool {
+        bool faulted = G().faulted.load(std::memory_order_acquire);
+        for (uint32_t i = 0; !faulted && i < m; ++i)
+            faulted = active[i]->fault.load(std::memory_order_acquire) != 0;
+        if (!faulted) return false;
+        for (uint32_t i = 0; i < m; ++i) {
+            drop_pending_locked(active[i]);
+            active[i]->unlock();
+        }
+        return true;
+    };
+    if (abort_active_on_fault()) return;
+    /* Phase 1: store-fence host writes (covering both VRAM BAR and host-karg rings), then post
+     * HDP flush requests across all dirty cards so PCIe paths flush concurrently. */
+    _mm_sfence();
+    bool any_hdp = false;
+    for (uint32_t i = 0; i < m; ++i) {
+        if (active[i]->pend_has_hdp && active[i]->hdp) {
+            *active[i]->hdp = 1;
+            any_hdp = true;
+        }
+    }
+    /* Phase 2: RDNA4 non-posted VRAM readback ack on a separate 256-byte L2 line from chain_ctr
+     * across each card whose HDP flush was posted. */
+    if (any_hdp) {
+        _mm_mfence();
+        for (uint32_t i = 0; i < m; ++i) {
+            if (active[i]->pend_has_hdp && active[i]->hdp) {
+                const uint32_t ack =
+                    *reinterpret_cast<const volatile uint32_t*>(active[i]->chain_ctr + 32);
+                asm volatile("" :: "r"(ack) : "memory");
+            }
+        }
+    }
+    /* Recheck global and per-stream fault state after HDP flush / VRAM readbacks and before
+     * publishing any packet header or ringing any doorbell. */
+    if (abort_active_on_fault()) return;
+    /* Phase 3 & 4: strictly post-flush packet header stores, followed by write-index SC release
+     * and doorbell ring on each stream. */
+    for (uint32_t i = 0; i < m; ++i) {
+        Stream* s = active[i];
+        for (uint32_t j = 0; j < s->pend_count; ++j)
+            store_header(s, s->pend_first + j, s->pend_header[j], s->pend_setup[j]);
+    }
+    for (uint32_t i = 0; i < m; ++i) {
+        Stream* s = active[i];
+        hsa_queue_store_write_index_screlease(s->q, s->pend_last + 1);
+        hsa_signal_store_relaxed(s->q->doorbell_signal, (hsa_signal_value_t)s->pend_last);
+        g_batch_flushes.fetch_add(1, std::memory_order_relaxed);
+        g_batch_packets.fetch_add(s->pend_count, std::memory_order_relaxed);
+        s->pend_count = 0;
+        s->pend_has_hdp = false;
+        s->unlock();
+    }
+}
+
 }  // extern "C"
 
 #else
@@ -7817,6 +7971,7 @@ int chain_marks(void*, unsigned*, unsigned) { return RAD_E_UNSUPPORTED; }
 int chains(void*) { return 0; }
 bool chain_env_off() { return false; }
 uint32_t aql_batch_cap() { return 0; }
+bool aql_mr_batch_enabled() { return false; }
 void aql_test_reload_batch_cap() {}
 uint64_t aql_batch_flush_count() { return 0; }
 uint64_t aql_batch_packet_count() { return 0; }
@@ -7839,11 +7994,15 @@ bool spare_priority_counts(int, int* normal, int* high) {
 }
 bool high_priority_ok(int) { return false; }
 int stream_pipe_parity(void*) { return -1; }
+int queue_parity(void*) { return -1; }
 void aql_test_force_high_refused(bool) {}
 void aql_test_set_high_ok(int, bool) {}
 bool strict_chain_room(void*) { return false; }
 int live_compute_streams(int) { return -1; }
 }  // namespace aql
 }  // namespace rad
+
+extern "C" void rad_aql_batch_begin(RadStream*, int) {}
+extern "C" void rad_aql_batch_end(RadStream*, int) {}
 
 #endif /* RAD_HAVE_HIP */

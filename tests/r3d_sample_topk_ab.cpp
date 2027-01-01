@@ -1,6 +1,6 @@
 /* r3d_sample_topk_ab -- sample_topk against itself, byte for byte, and against a host oracle.
  *
- *   r3d_sample_topk_ab <libr3d.so> [<libr3d-old.so>] [<case-name substring>]
+ *   r3d_sample_topk_ab <libgeneric.so> [<libgeneric-old.so>] [<case-name substring>]
  *
  * The optional third argument runs only the cases whose name contains it, which is how a single
  * shape was hammered while the select's shared-memory handoff was being debugged.
@@ -21,9 +21,11 @@
  * 1024-wide candidate buffer -- at top_k 0 (the whole width, the eval harness's default request),
  * 1024, 64, 40, 17, 1 and 300, over logits that stress the order: random values, exact ties across
  * the k boundary, a whole row of one value, -0.0 beside +0.0 at the boundary, masked (-inf)
- * tails, +infinity scattered and +infinity in more than k columns, scattered NaNs, and a NaN first element (the reference's seed quirk). Pitched operands
- * (lg_ld, ci_ld, cv_ld, pairs_ld above their extents), an unaligned logits base, and a nonzero
- * vocab_off are covered too, and `pairs` is tested present and absent.
+ * tails, rows a grammar left few or no tokens of, +infinity scattered and +infinity in more than k
+ * columns, scattered NaNs, and a NaN first element (the reference's seed quirk). Every case runs
+ * with and without the row's RAD_SP_MASK, which may pick another path and never other candidates.
+ * Pitched operands (lg_ld, ci_ld, cv_ld, pairs_ld above their extents), an unaligned logits base,
+ * and a nonzero vocab_off are covered too, and `pairs` is tested present and absent.
  *
  * Timing: hipEvent, 50 calls a case, for both libraries. It is a wall-clock comparison of the op,
  * not a claim about a step.
@@ -92,6 +94,10 @@ enum Pattern {
     P_ONE_VALUE,    /* the whole row is 0.75 */
     P_ZEROS,        /* -0.0 and +0.0 at the boundary */
     P_MASKED,       /* a finite head, -infinity tail */
+    P_FEW,          /* 300 finite values scattered through -infinity, a grammar's structural state */
+    P_FEW_LOW,      /* the same 300 as the lowest ids */
+    P_FEW_NAN,      /* the 300 scattered ones, NaN in ids 2 to 399 */
+    P_ALL_MASKED,   /* -infinity only, a shard that holds no admissible token */
     P_NAN_SCATTER,  /* NaNs everywhere but the first element, plenty of real values left */
     P_NAN_FIRST,    /* the reference's seed quirk */
     P_POSINF,       /* a few +infinity values scattered through a finite row */
@@ -107,6 +113,10 @@ const char* pattern_name(Pattern p) {
         case P_ONE_VALUE: return "one-value";
         case P_ZEROS: return "zeros";
         case P_MASKED: return "masked";
+        case P_FEW: return "few";
+        case P_FEW_LOW: return "few-low";
+        case P_FEW_NAN: return "few-nan";
+        case P_ALL_MASKED: return "all-masked";
         case P_NAN_SCATTER: return "nan-scatter";
         case P_NAN_FIRST: return "nan-first";
         case P_POSINF: return "posinf";
@@ -154,6 +164,14 @@ void fill(std::vector<float>& row, Pattern p, uint64_t seed, uint32_t k) {
         case P_MASKED:
             for (size_t i = 0; i < n; ++i)
                 row[i] = i < (size_t)k + 700 ? rng.uniform(-3.0f, 3.0f) : -INFINITY;
+            break;
+        case P_FEW:
+        case P_FEW_LOW:
+        case P_FEW_NAN:
+        case P_ALL_MASKED:
+            for (size_t i = 0; i < n; ++i) row[i] = p == P_FEW_NAN && i && i < 400 ? NAN : -INFINITY;
+            for (size_t i = 0; p != P_ALL_MASKED && i < 300; ++i)
+                row[p == P_FEW_LOW ? i : 1 + i * (n / 301)] = rng.uniform(-3.0f, 3.0f);
             break;
         case P_NAN_SCATTER:
             for (size_t i = 0; i < n; ++i) {
@@ -264,7 +282,7 @@ void check_bytes(const char* what, const void* a, const void* b, size_t n) {
 }
 
 /* Both libraries on one case, plus the oracle, plus timing. */
-void run_case(const Case& cs, const Lib& newlib, const Lib* oldlib) {
+void run_case(const Case& cs, const Lib& newlib, const Lib* oldlib, bool mask_flag) {
     g_cur = cs.name;
     const int32_t M = cs.nrow;
     const long long lg_ld = cs.n_vocab + cs.lg_ld_extra;
@@ -283,7 +301,11 @@ void run_case(const Case& cs, const Lib& newlib, const Lib* oldlib) {
     }
     std::vector<RadSampleParams> pr((size_t)M);
     std::memset(pr.data(), 0, pr.size() * sizeof(RadSampleParams));
-    for (int r = 0; r < M; ++r) { pr[r].top_k = cs.top_k; pr[r].temp = 1.0f; }
+    for (int r = 0; r < M; ++r) {
+        pr[r].top_k = cs.top_k;
+        pr[r].temp = 1.0f;
+        pr[r].flags = mask_flag ? RAD_SP_MASK : 0;
+    }
 
     const size_t ci_n = (size_t)M * ci_ld, cv_n = (size_t)M * cv_ld;
     const size_t pr_n = cs.pairs ? (size_t)M * pairs_ld : 0;
@@ -402,9 +424,9 @@ void run_case(const Case& cs, const Lib& newlib, const Lib* oldlib) {
     double us_old = 0.0;
     if (oldlib) us_old = time_it(*oldlib, 1);
 
-    std::printf("%-34s M=%d vocab=%d cand=%d k=%-4d pairs=%d off=%-5d | new %8.2f us%s%s\n",
-                cs.name, M, cs.n_vocab, cs.n_cand, k, (int)cs.pairs, cs.vocab_off, us_new,
-                oldlib ? " | old " : "", oldlib ? std::to_string(us_old).c_str() : "");
+    std::printf("%-34s M=%d vocab=%d cand=%d k=%-4d pairs=%d off=%-5d mask=%d | new %8.2f us%s%s\n",
+                cs.name, M, cs.n_vocab, cs.n_cand, k, (int)cs.pairs, cs.vocab_off, (int)mask_flag,
+                us_new, oldlib ? " | old " : "", oldlib ? std::to_string(us_old).c_str() : "");
     std::fflush(stdout);
 
     hip_check(hipFree(d_lg), "free");
@@ -416,10 +438,9 @@ void run_case(const Case& cs, const Lib& newlib, const Lib* oldlib) {
     }
 }
 
-int device_is_gfx1100() {
-    hipDeviceProp_t p{};
-    if (hipGetDeviceProperties(&p, 0) != hipSuccess) return 0;
-    return std::strncmp(p.gcnArchName, "gfx1100", 7) == 0;
+bool have_card() {
+    int n = 0;
+    return hipGetDeviceCount(&n) == hipSuccess && n > 0;
 }
 
 }  /* namespace */
@@ -427,11 +448,11 @@ int device_is_gfx1100() {
 int main(int argc, char** argv) {
     if (argc < 2) {
         std::fprintf(stderr,
-                     "usage: r3d_sample_topk_ab <libr3d.so> [<libr3d-old.so>] [<case substring>]\n");
+                     "usage: r3d_sample_topk_ab <libgeneric.so> [<old.so>] [<case substring>]\n");
         return 2;
     }
-    if (!device_is_gfx1100()) {
-        std::fprintf(stderr, "r3d_sample_topk_ab: not a gfx1100 card; skipping\n");
+    if (!have_card()) {
+        std::fprintf(stderr, "r3d_sample_topk_ab: no card visible; skipping\n");
         return 77;
     }
     Lib newlib, oldlib;
@@ -461,6 +482,15 @@ int main(int argc, char** argv) {
         { "zeros k=whole",      { P_ZEROS, P_ZEROS }, 1, NV, NC, 0,   0, true, 0, 0, 0 },
         { "zeros k=40",         { P_ZEROS, P_ZEROS }, 1, NV, NC, 40,  0, true, 0, 0, 0 },
         { "masked k=whole",     { P_MASKED, P_MASKED }, 1, NV, NC, 0, 0, true, 0, 0, 0 },
+        { "few k=whole",        { P_FEW, P_FEW }, 1, NV, NC, 0,    0, true, 0, 0, 0 },
+        { "few k=300",          { P_FEW, P_FEW }, 1, NV, NC, 300,  0, true, 0, 0, 0 },
+        { "few k=301 M=2",      { P_FEW, P_RANDOM }, 2, NV, NC, 301, 0, true, 0, 0, 0 },
+        { "few unaligned",      { P_FEW, P_FEW }, 1, NV - 1, NC, 0, 0, true, 0, 0, 1 },
+        { "few odd width",      { P_FEW, P_FEW }, 1, NV - 1, NC, 0, 0, true, 0, 0, 0 },
+        { "few-low k=301",      { P_FEW_LOW, P_FEW_LOW }, 1, NV, NC, 301, 0, true, 0, 0, 0 },
+        { "few-nan k=whole",    { P_FEW_NAN, P_FEW_NAN }, 1, NV, NC, 0, 0, true, 0, 0, 0 },
+        { "few-nan k=301",      { P_FEW_NAN, P_FEW_NAN }, 1, NV, NC, 301, 0, true, 0, 0, 0 },
+        { "all-masked k=whole", { P_ALL_MASKED, P_ALL_MASKED }, 1, NV, NC, 0, 0, true, 0, 0, 0 },
         { "nan-scatter k=whole", { P_NAN_SCATTER, P_NAN_SCATTER }, 1, NV, NC, 0, 0, true, 0, 0, 0 },
         { "nan-first k=whole",  { P_NAN_FIRST, P_NAN_FIRST }, 1, NV, NC, 0, 0, true, 0, 0, 0 },
         { "nan-first k=40",     { P_NAN_FIRST, P_NAN_FIRST }, 1, NV, NC, 40, 0, true, 0, 0, 0 },
@@ -481,7 +511,8 @@ int main(int argc, char** argv) {
     const char* only = argc > 3 ? argv[3] : nullptr;
     for (const Case& cs : cases) {
         if (only && !std::strstr(cs.name, only)) continue;
-        run_case(cs, newlib, argc > 2 ? &oldlib : nullptr);
+        for (bool mask_flag : { false, true })
+            run_case(cs, newlib, argc > 2 ? &oldlib : nullptr, mask_flag);
     }
 
     std::printf("\n%d PASS, %d FAIL\n", (int)g_pass, (int)g_fail);

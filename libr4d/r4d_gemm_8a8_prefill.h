@@ -267,6 +267,25 @@ __device__ __forceinline__ void gemm_8a8_prefill_body(
     for (uint32_t i = 0; i < kPTW; ++i)
         w0[i] = ROWM ? row_stage(i, 0u) : stage8_load(w_wave[i] + w_lane_off, true);
     preload_sa(0u);
+    // The last band is seldom full. A wave whose rows all lie past M would multiply for nothing.
+    // Only waves on the same 64 rows, idle too, read the codes it stages; the lower waves still
+    // read the 32-block activation-scale cache `s_as` that all waves populate via preload_sa(),
+    // so from here on an idle wave only participates in periodic preload_sa() reloads and barriers.
+    // The check comes this late because ahead of the loads the compiler pairs fewer instructions of
+    // the fold, 1.6 % on full bands.
+    if constexpr (PWA > 1u) {
+        if (__builtin_expect(m0 + wa * kPTA * 16u >= M, 0)) {
+            for (uint32_t kb = 0; kb < nkb; ++kb) {
+                if ((kb & (kSaBlk - 1u)) == 0u && kb > 0u) {
+                    lds_barrier();
+                    preload_sa(kb);
+                }
+                for (uint32_t h = 0; h < kTPB; ++h) lds_barrier();
+            }
+            pre.end(bn);
+            return;
+        }
+    }
     /* Stage the first half-0 activation tile ahead of the K loop; subsequent half-0 tiles are
      * stored into the dead s_a[0] buffer during the fold and intermediate half tiles are stored
      * into the alternate s_a buffer under ks=3 WMMAs so ds_store drains before lds_barrier(). */

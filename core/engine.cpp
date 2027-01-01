@@ -3049,17 +3049,14 @@ void Engine::reply_snapshot_open() {
         why = "the prefix cache is off";
     else if (cfg_.prefix_exact)
         why = "it needs --prefix-resume nearest (exact resumes only on the prompt's grid)";
-    else if (linear)
-        why = "the model keeps recurrent or convolution state, which has moved past the reply's last "
-              "block boundary when the reply ends";
+    else if (linear && (why = reply_state_open()))
+        ;
     else if (!kv.has_window_snapshot())
         why = "the model has no sliding window: the prefix cache already resumes inside a reply";
     else if (!ck_store_.enabled())
         why = "there are no snapshot slots (--checkpoint-slots, --checkpoint-interval)";
-    else if (cfg_.n_spec > 0 && d.kind != RAD_DRAFT_NONE && d.depth > 0 && !drafter_snap_)
+    else if (cfg_.n_spec > 0 && d.kind != RAD_DRAFT_NONE && d.depth > 0 && !drafter_snap_ && !linear)
         why = "the drafter's own cache is not in the snapshot (a block drafter's window is)";
-    else if (ranks_.size() > 1)
-        why = "it runs on one GPU";
     if (why) {
         RAD_WARN("--reply-snapshot on does nothing here: %s", why);
         return;
@@ -3068,6 +3065,52 @@ void Engine::reply_snapshot_open() {
     RAD_INFO("reply snapshot: on -- the sliding window is also kept where a reply ends, at its last "
              "%lld-token boundary, one %s copy a reply", (long long)geo_.quantum,
              humanb(kv.checkpoint_bytes()).c_str());
+}
+
+const char* Engine::reply_state_open() {
+    const Program& prog = ranks_[0]->program;
+    if (!prog.meta.arch_id || std::strcmp(prog.meta.arch_id, "deepseek41"))
+        return "the model keeps recurrent or convolution state, which has moved past the reply's last "
+               "block boundary when the reply ends";
+    int conv = 0;
+    for (const KVGroupPlan& p : ranks_[0]->kv.plans()) {
+        if (!p.stateful()) continue;
+        if (p.kind == RAD_KV_CONV && p.name.find("engram_tokens") != std::string::npos) {
+            ++conv;
+            reply_ctx_ = (int)prog.kv_groups[(size_t)p.index].decl.conv_width - 1;
+        } else if (p.kind != RAD_KV_LINEAR || p.name.find("comp_tail") == std::string::npos) {
+            return "the model keeps a state group that is not known at a block boundary";
+        }
+    }
+    if (conv != 1 || reply_ctx_ < 1 || reply_ctx_ > 7) return "the Engram's token history has another shape";
+    for (size_t w = 1; w < prog.weights.size() && reply_map_.empty(); ++w) {
+        if (prog.weights[w].name.find("engram.token_map") == std::string::npos) continue;
+        const void* src = ranks_[0]->ctx.weight_ptr((rad_weight)w);
+        const int64_t n = prog.meta.n_vocab;
+        if (!src || n <= 0) break;
+        reply_map_.resize((size_t)n);
+        (void)rad_dev_set(ranks_[0]->device);
+        if (rad_memcpy_async(reply_map_.data(), src, n * 4, ranks_[0]->ctx.stream()) < 0 ||
+            rad_stream_sync(ranks_[0]->ctx.stream()) < 0)
+            reply_map_.clear();
+    }
+    if (reply_map_.empty()) return "the Engram's token table could not be read";
+    reply_check_ = std::getenv("RADIANCE_REPLY_CHECK") != nullptr;
+    return nullptr;
+}
+
+/* The Engram history a prefill step ending at `pos` leaves: the mapped tokens before it, in order. */
+bool Engine::reply_hist(const Request& r, int64_t pos, std::vector<int32_t>* out) const {
+    const int64_t np = (int64_t)r.prompt.size();
+    if (pos < reply_ctx_ || pos > np + (int64_t)r.output.size()) return false;
+    out->resize((size_t)reply_ctx_);
+    for (int i = 0; i < reply_ctx_; ++i) {
+        const int64_t k = pos - reply_ctx_ + i;
+        const int32_t t = k < np ? r.prompt[(size_t)k] : r.output[(size_t)(k - np)];
+        if (t < 0 || (size_t)t >= reply_map_.size()) return false;
+        (*out)[(size_t)i] = reply_map_[(size_t)t];
+    }
+    return true;
 }
 
 /* The window behind the end of each reply that is due one (Scheduler::close_request keeps its pages
@@ -3079,16 +3122,30 @@ int Engine::save_replies(bool* issued) {
     if (!sched_.replies_due()) return RAD_OK;
     return sched_.locked([&]() -> int {
         KVManager& kv = ranks_[0]->kv;
+        std::vector<int32_t> hist;
         for (const Scheduler::ReplyDue& d : sched_.take_replies_locked()) {
             int32_t slot = -1;
-            if (!state_slots_of(d.id, &ckpt_slots_) || !kv.window_rows(d.id, d.pos, &ckpt_win_)) {
+            const Request* rq = reply_map_.empty() ? nullptr : sched_.reply_request_locked(d.id);
+            if (!reply_map_.empty() && (!rq || !reply_hist(*rq, d.pos, &hist))) {
+                RAD_WARN("reply snapshot: sequence %llu's at %lld is skipped, its tokens are not known",
+                         (unsigned long long)d.id, (long long)d.pos);
+            } else if (!state_slots_of(d.id, &ckpt_slots_) || !kv.window_rows(d.id, d.pos, &ckpt_win_)) {
                 RAD_WARN("reply snapshot: sequence %llu's at %lld is skipped, the window behind it "
                          "is not held", (unsigned long long)d.id, (long long)d.pos);
             } else if ((slot = sched_.reserve_reply_locked(d)) >= 0) {
                 int rc = fence_p2p_snap_locked(slot);
-                if (rc >= 0)
-                    rc = kv.checkpoint_save(ckpt_slots_.data(), (int)ckpt_slots_.size(), slot,
-                                            ranks_[0]->ctx.stream(), &ckpt_win_);
+                for (size_t ri = 0; rc >= 0 && ri < ranks_.size(); ++ri) {
+                    auto& rk = ranks_[ri];
+                    if (ranks_.size() > 1) (void)rad_dev_set(rk->device);
+                    rc = rq ? rk->kv.checkpoint_save_reply(slot, ckpt_win_, hist.data(), (int)hist.size(),
+                                                           reply_check_, rk->ctx.stream())
+                            : rk->kv.checkpoint_save(ckpt_slots_.data(), (int)ckpt_slots_.size(), slot,
+                                                     rk->ctx.stream(), &ckpt_win_);
+                }
+                if (ranks_.size() > 1) (void)rad_dev_set(ranks_[0]->device);
+                if (rc >= 0 && ++reply_saved_ && reply_check_)
+                    RAD_INFO("reply snapshot of sequence %llu at %lld: %lld saved", (unsigned long long)d.id,
+                             (long long)d.pos, (long long)reply_saved_);
                 if (rc < 0) {
                     RAD_ERR("could not snapshot sequence %llu at the end of its reply (%lld) into "
                             "checkpoint slot %d: %s", (unsigned long long)d.id, (long long)d.pos,
@@ -3205,6 +3262,28 @@ int Engine::save_checkpoints() {
                     }
                 }
                 if (ranks_.size() > 1) (void)rad_dev_set(ranks_[0]->device);
+                if (reply_check_ && !inside) {
+                    /* the card's own history at this position against reply_hist's */
+                    std::vector<int32_t> h;
+                    if (reply_hist(*e.req, (int64_t)e.ctx_len + e.ckpt_tok + 1, &h)) {
+                        auto& rk = ranks_[0];
+                        (void)rad_stream_sync(rk->ctx.stream());
+                        const char* p = (const char*)rk->kv.checkpoint_ptr(e.ckpt_slot);
+                        for (const KVGroupPlan& gp : rk->kv.plans()) {
+                            if (!gp.stateful()) continue;
+                            const int64_t lb = gp.ck_layer_bytes_per_state();
+                            if (gp.kind == RAD_KV_CONV)
+                                for (int64_t l = 0; l < gp.n_layers; ++l) {
+                                    const bool same = !std::memcmp(p + l * lb, h.data(), h.size() * 4);
+                                    ++reply_checked_;
+                                    reply_bad_ += !same;
+                                }
+                            p += lb * gp.n_layers;
+                        }
+                        RAD_INFO("reply snapshot check: %lld histories compared with the card's, %lld differ",
+                                 (long long)reply_checked_, (long long)reply_bad_);
+                    }
+                }
                 /* RADIANCE_DEBUG_CKPT_HASH=1: wait for the snapshot and log a digest of each
                  * rank's shard, to compare two builds' snapshots byte for byte, and the range of
                  * each group the slot stores at f32 (the largest magnitude, and how many nonzero

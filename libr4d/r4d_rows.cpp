@@ -2282,9 +2282,10 @@ static const RadConstraint cGemmNtI8A8Rb32Tiled[] = {
     C_IN("dtype", "i8a8 i8a8h"), C_GE("w_rb", 32), C_DIV("w_rb", 32),
 };
 /* The IQR weights (r4d_gemm_iqr.hip): the int8 rows' bands over a weight kept at its codes' width.
- * K a multiple of 256, the narrow tile's K step, which both rows check so they serve one band. */
+ * K a multiple of 128 (the narrow tile picks FK = 256 when K % 256 == 0, else FK = 128, matching
+ * r4d_gemm_i8a8.hip's narrow_fk). */
 static const RadConstraint cGemmNtIqrM64[] = {
-    C_LE("M", 64), C_DIV("K", 256), C_DIV("N", 16), C_EQ("group", R4D_I8_GROUP),
+    C_LE("M", 64), C_DIV("K", R4D_I8_GROUP), C_DIV("N", 16), C_EQ("group", R4D_I8_GROUP),
     C_IN("dtype", "i8a8 i8a8h"),
 };
 /* The gated fold over an IQR gate_up weight, to the 16-token tile's band: the gated width a whole
@@ -2318,7 +2319,7 @@ static const RadConstraint cGemmNtQRelu2HadIq8r[] = {
     C_EQ("group", R4D_I8_GROUP_WIDE), C_IN("dtype", "i8a8h"),
 };
 static const RadConstraint cGemmNtIqrTiled[] = {
-    C_DIV("K", 256), C_DIV("N", R4D_I8_GROUP), C_EQ("group", R4D_I8_GROUP),
+    C_DIV("K", R4D_I8_GROUP), C_DIV("N", R4D_I8_GROUP), C_EQ("group", R4D_I8_GROUP),
     C_IN("dtype", "i8a8 i8a8h"),
 };
 /* libr4d's `K DIV 4`, renamed to docs/OPS.md's `n` as in every quantiser row here. */
@@ -5887,7 +5888,7 @@ ROW_DEV_NOTUNE("gemm_i8a8_rb32_tiled", "gemm_nt_q", "gemm",
 
 ROW_DEV_NOTUNE("gemm_iqr_nt_m64", "gemm_nt_q", "gemm",
     "gemm_i8a8_nt_m16 over an IQR weight (r4d_iqr.h) kept at its codes' width: each wave fetches its 16 rows' codes a K tile ahead and decodes each 64-K supertile into its int8 fragments just before the supertile's WMMA steps (tables and trellis states from LDS)",
-    "M <= 64; K a multiple of 256; N a multiple of 16, and of a trellis's run",
+    "M <= 64; K a multiple of 128; N a multiple of 16, and of a trellis's run",
     "i8 A with an f32 scale per (row, 128 K), W an IQR form's codes, decoding to int8 values with a scale per row per 128 K (bf16, or E4M3 under an f32; on a tcq_rb trellis its block's), bf16 C; above 16 tokens the int8 narrow tile's split, accumulation and fold, so its output bytes; to 16 tokens -- to 64 for the computed trellis under one f32 scale a row or a bf16 scale a (row, 128), whose K-parallel tile takes up to four token tiles a block -- the product within f32 rounding",
     R4D_PRIO_GEMM_I8_M16, cGemmNtIqrM64, r4d_rad_gemm_iqr_m64, r4d_rad_gemm_iqr_m64_scratch, r4d_rad_layout_iqr, r4d_rad_relayout_iqr, nullptr, r4d_rad_unrelayout_iqr),
 
@@ -5899,7 +5900,7 @@ ROW_DEV_NOTUNE("gemm_iqr_gated", "gemm_nt_q_gated", "gemm",
 
 ROW_DEV_NOTUNE("gemm_iqr_tiled", "gemm_nt_q", "gemm",
     "the prefill GEMM over an IQR weight: the call decodes the weight's codes into the int8 fragment plane in its scratch, once, and runs gemm_i8a8_tiled (or its rb8 / rb32 fold on a tcq_rb trellis) over it",
-    "any M; K a multiple of 256 and N of 128",
+    "any M; K a multiple of 128 and N of 128",
     "as gemm_iqr_nt_m64, through the int8 prefill tile's arithmetic and output bytes",
     R4D_PRIO_GEMM_I8_TILED, cGemmNtIqrTiled, r4d_rad_gemm_iqr_tiled, r4d_rad_gemm_iqr_tiled_scratch, r4d_rad_layout_iqr, r4d_rad_relayout_iqr, nullptr, r4d_rad_unrelayout_iqr),
 
@@ -7575,7 +7576,6 @@ extern "C" int rad_kernel_chain(int i) {
         /* the routed GEMM's other formats at decode heights (r4d_moe.hip's decode band, the
          * sorted operand's down kernel among them) */
         "moe_gemm_w4a8", "moe_gemm_w4a8_mod4", "moe_gemm_mxfp4a8", "moe_mxfp4_relu2_fp8",
-        "moe_mxfp4_swiglu_fp8",
         "moe_gemm_i8a8", "moe_gemm_i8a8_gated", "moe_gemm_i8a8_mod4", "moe_gemm_w4a8i8", "moe_gemm_w4a8i8_mod4",
         /* the sparse-attention layers' selection: the pages' work list and tail store, the block
          * keys, the WMMA score, the per-query select (its split forms stay plain), and the
@@ -7684,6 +7684,15 @@ extern "C" int rad_kernel_chain(int i) {
         "idx_score_bf16", "dfly_sel_i32", "q_split_rope_bf16", "gate_mul_bf16", "had_quant_act_i8g",
         "dspark_walk_step_f32",
 };
+    /* DSpark MXFP4 gate_up+SwiGLU+FP8 (row name "moe_mxfp4_swiglu_fp8", op
+     * "moe_gemm_q_swiglu_fp8"): opt-in via RADIANCE_MXFP4_SWIGLU_CHAIN=1 (default OFF: unchained
+     * beats chained by +3.28 tok/s on 4x R9700 DS4.1 Compact 4x512K decode). */
+    if (std::strcmp(k->name, "moe_mxfp4_swiglu_fp8") == 0) {
+        const char* ce = std::getenv("RADIANCE_MXFP4_SWIGLU_CHAIN");
+        if (!(ce && (!std::strcmp(ce, "1") || !std::strcmp(ce, "true") ||
+                     !std::strcmp(ce, "on") || !std::strcmp(ce, "yes"))))
+            return 0;
+    }
     for (const char* p : kChained)
         if (std::strcmp(k->name, p) == 0) return 2;
     /* The decode attention with the output gate and its quantiser in the merge, at Flash-Next's

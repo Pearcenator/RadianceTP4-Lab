@@ -164,6 +164,16 @@ void IdleTiers::release_snapshot(const BlockHash& key) {
 
 /* ------------------------------------------------------------------ the cache's notices */
 
+static uint32_t kv_tier_min_hits() {
+    static const uint32_t v = []() -> uint32_t {
+        const char* e = std::getenv("RADIANCE_KV_TIER_MIN_HITS");
+        if (!e || !*e) return 1u;
+        const long long x = std::atoll(e);
+        return (x >= 1 && x <= 16) ? (uint32_t)x : 1u;
+    }();
+    return v;
+}
+
 void IdleTiers::note_used_locked(const BlockHash& key, const std::vector<int32_t>& blocks,
                                  uint64_t now_ns, int64_t depth) {
     Rec& r = recs_[key];
@@ -172,6 +182,7 @@ void IdleTiers::note_used_locked(const BlockHash& key, const std::vector<int32_t
         r.reborn_blocks = blocks;
         r.reborn_ns = now_ns;
         r.reborn_depth = depth;
+        if (r.reborn_hits < UINT32_MAX) ++r.reborn_hits;
         return;
     }
     if (r.tier == KVTier::Device && !r.pending) r.blocks = blocks;
@@ -180,7 +191,8 @@ void IdleTiers::note_used_locked(const BlockHash& key, const std::vector<int32_t
     /* For a device record this is a timestamp and a hash insert, cheap enough for the publish
      * path. */
     touch(key, r, now_ns);
-    queue_copy(key, r);
+    if (r.hits < UINT32_MAX) ++r.hits;
+    if (r.hits >= kv_tier_min_hits()) queue_copy(key, r);
 }
 
 void IdleTiers::note_used(const BlockHash& key, const std::vector<int32_t>& blocks, uint64_t now_ns,
@@ -201,9 +213,21 @@ void IdleTiers::note_used_batch(const BlockHash* keys, const std::vector<int32_t
 void IdleTiers::note_hits(const BlockHash* keys, int64_t n, uint64_t now_ns) {
     if (!host_on() || !keys || n <= 0) return;
     std::lock_guard lk(mu_);
+    const uint32_t min_h = kv_tier_min_hits();
     for (int64_t i = 0; i < n; ++i) {
         auto it = recs_.find(keys[i]);
-        if (it != recs_.end()) touch(keys[i], it->second, now_ns);
+        if (it != recs_.end()) {
+            if (it->second.pending && it->second.doomed) {
+                if (it->second.reborn && it->second.reborn_hits < UINT32_MAX) {
+                    ++it->second.reborn_hits;
+                    it->second.reborn_ns = now_ns;
+                }
+                continue;
+            }
+            touch(keys[i], it->second, now_ns);
+            if (it->second.hits < UINT32_MAX) ++it->second.hits;
+            if (it->second.hits >= min_h) queue_copy(keys[i], it->second);
+        }
     }
 }
 
@@ -219,10 +243,11 @@ void IdleTiers::rebound(const BlockHash& key, const std::vector<int32_t>& blocks
     r.sh_lin = r.sh_sum = 0;
     r.tier = KVTier::Device;
     r.wb_fails = 0;
+    r.hits = 1;
     r.blocks = blocks;
     r.used_ns = now_ns;
     r.depth = depth;
-    queue_copy(key, r);
+    if (r.hits >= kv_tier_min_hits()) queue_copy(key, r);
 }
 
 bool IdleTiers::doomed(const BlockHash& key) const {
@@ -257,6 +282,7 @@ void IdleTiers::forget_locked(const BlockHash& key) {
         /* Mid-transfer: erasing now would be a use-after-free. report() cleans up. */
         r.doomed = true;
         r.reborn = false;
+        r.reborn_hits = 0;
         r.reborn_blocks.clear();
         return;
     }
@@ -638,8 +664,10 @@ void IdleTiers::report(const TierJob& job, bool ok, uint64_t now_ns) {
             r.blocks = std::move(r.reborn_blocks);
             r.reborn_blocks.clear();
             r.depth = r.reborn_depth;
+            r.hits = r.reborn_hits;
+            r.reborn_hits = 0;
             touch(job.key, r, r.reborn_ns);
-            queue_copy(job.key, r);
+            if (r.hits >= kv_tier_min_hits()) queue_copy(job.key, r);
             return;
         }
         recs_.erase(it);

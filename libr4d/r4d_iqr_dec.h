@@ -292,8 +292,30 @@ struct Dec {
             const uint32_t rp = (rt & (c.run_tiles - 1u)) == 0u ? rt + c.run_tiles - 1u : rt - 1u;
             const r4d_iqr_gu32 up = (r4d_iqr_gu32)(c.W + ((size_t)rp * c.nkb + kb) * ub +
                                                    (size_t)lane * (LANE_BITS / 8u));
+            if constexpr (B == 2u) {
+                /* CB=32, LANE_BITS=128 (16 B/lane): pdw(0..3) = 0,1,2,3 -> single 16B b128 load. */
+                if (live) {
+                    const r4d_iqr_u4v v = *(r4d_iqr_gu4)up;
+                    r.p[0] = v.x; r.p[1] = v.y; r.p[2] = v.z; r.p[3] = v.w;
+                } else {
+                    r.p[0] = r.p[1] = r.p[2] = r.p[3] = 0u;
+                }
+            } else if constexpr (B == 3u) {
+                /* CB=48, LANE_BITS=192 (24 B/lane, 8B aligned): pdw(0..3) = 0,1,3,4.
+                 * up[0..1] is 8B-aligned; up[3..4] sits at +12 B (4B-aligned only -> aligned(4) b64). */
+                typedef uint32_t r4d_u32x2_a4 __attribute__((ext_vector_type(2), aligned(4)));
+                typedef const __attribute__((address_space(1))) r4d_u32x2_a4* r4d_gu2_a4;
+                if (live) {
+                    const r4d_u32x2_a4 v0 = *(r4d_gu2_a4)(up + 0u);
+                    const r4d_u32x2_a4 v1 = *(r4d_gu2_a4)(up + 3u);
+                    r.p[0] = v0.x; r.p[1] = v0.y; r.p[2] = v1.x; r.p[3] = v1.y;
+                } else {
+                    r.p[0] = r.p[1] = r.p[2] = r.p[3] = 0u;
+                }
+            } else {
 #pragma unroll
-            for (uint32_t e = 0; e < 4; ++e) r.p[e] = live ? up[pdw(e)] : 0u;
+                for (uint32_t e = 0; e < 4; ++e) r.p[e] = live ? up[pdw(e)] : 0u;
+            }
         } else {
             r.p[0] = 0u;
         }

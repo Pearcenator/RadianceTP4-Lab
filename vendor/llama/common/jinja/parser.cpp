@@ -662,6 +662,8 @@ private:
 };
 
 program parse_from_tokens(const lexer_result & lexer_res) {
+    render_bytes_reset();  // RADIANCE: a parse is a fresh unit of jinja work: it must not
+                           // inherit the byte total of the render that ran before it
     return parser(lexer_res.tokens, lexer_res.source).parse();
 }
 

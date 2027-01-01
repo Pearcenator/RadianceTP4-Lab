@@ -31,7 +31,7 @@ server:
   kernels: libr4d,spechub,libavx,libgeneric,libref
 memory:
   gpu-headroom-mib: 96
-  host-mib: 225280          # shared pin budget cap across the fleet
+  host-mib: 233472          # shared pin budget cap across the fleet
 scheduler:
   load-timeout: 300s
   drain-timeout: 3600s      # in-flight responses a forced swap may finish before being ended (bounded, not infinite)
@@ -62,20 +62,18 @@ models:
     host-pool-mib: 135168   # non-VRAM routed experts across all ranks
     weights-disk-tier: false        # refuses boot instead of silently spilling experts onto NVMe
     expert-profile: /out/deepseek-v4.1-flash-1214-iq3r-4r-3.19bpw-fp8engram-v3.profile.json
-    expert-pin-top: 0.0245
-    max-model-len: 262144
-    max-num-seqs: 8
+    expert-pin-top: 0.08
+    max-model-len: 524288
+    max-num-seqs: 4
     max-num-batched-tokens: 8192
-    busy-prefill-chunk: 8192
-    checkpoint-interval: 65536
-    checkpoint-policy: tip-only
+    busy-prefill-chunk: 2048
+    prefill-interleave: auto
+    checkpoint-interval: 16384
+    checkpoint-policy: geometric-backoff
     checkpoint-draft-window: true
-    prefill-span: 4
+    prefill-span: 1
     prefill-staging: "off"
-    prefill-span-min: 0
-    prefill-span-first: on
-    prefill-span-pass: step
-    prefix-cache-mib: 4096
+    prefix-cache-mib: 16384
     prefix-cache-ttl: 0
     prefix-resume: nearest
     kv-cache-dtype: fp8
@@ -85,11 +83,11 @@ models:
     draft-hybrid: "off"
     draft-suffix: "on"
     draft-confidence: /models/dspark-conf.bin
-    draft-max-lanes: 6
+    draft-max-lanes: 0
     temp: 1.0
     top-p: 0.95
     top-k: 20
-    reasoning-effort-map: "minimal=20,low=35,medium=55,high=75,xhigh=100,max=100"
+    reasoning-effort-map: "minimal=35,low=50,medium=62,high=75,xhigh=88,max=100"
   deepseek-v4.1-flash-compact:
     pin: false
     preload: false
@@ -110,20 +108,18 @@ models:
     host-pool-mib: 81920   # non-VRAM routed experts across all ranks
     weights-disk-tier: false        # refuses boot instead of silently spilling experts onto NVMe
     expert-profile: /out/deepseek-v4.1-flash-1214-iqr-2.48bpw-nf4engram-v3.profile.json
-    expert-pin-top: 0.0245
-    max-model-len: 262144
-    max-num-seqs: 8
+    expert-pin-top: 0.08
+    max-model-len: 524288
+    max-num-seqs: 4
     max-num-batched-tokens: 8192
-    busy-prefill-chunk: 8192
-    checkpoint-interval: 65536
-    checkpoint-policy: tip-only
+    busy-prefill-chunk: 2048
+    prefill-interleave: auto
+    checkpoint-interval: 16384
+    checkpoint-policy: geometric-backoff
     checkpoint-draft-window: true
-    prefill-span: 4
+    prefill-span: 1
     prefill-staging: "off"
-    prefill-span-min: 0
-    prefill-span-first: on
-    prefill-span-pass: step
-    prefix-cache-mib: 4096
+    prefix-cache-mib: 16384
     prefix-cache-ttl: 0
     prefix-resume: nearest
     kv-cache-dtype: fp8
@@ -133,8 +129,8 @@ models:
     draft-hybrid: "off"
     draft-suffix: "on"
     draft-confidence: /models/dspark-conf.bin
-    draft-max-lanes: 6
+    draft-max-lanes: 0
     temp: 1.0
     top-p: 0.95
     top-k: 20
-    reasoning-effort-map: "minimal=20,low=35,medium=55,high=75,xhigh=100,max=100"
+    reasoning-effort-map: "minimal=35,low=50,medium=62,high=75,xhigh=88,max=100"

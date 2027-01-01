@@ -29,7 +29,11 @@
  * The ring holds kXpGroups layers of kXpSlots copies; a group is reused three layers later, after
  * the step that restored its entries. */
 #pragma once
+#include <algorithm>
 #include <cstdint>
+#if !defined(__HIPCC__)
+#include <cstdlib>
+#endif
 
 namespace rad {
 
@@ -37,9 +41,9 @@ constexpr int kXpSlots      = 2;    /* default TP1 copies a layer: the link fits
 constexpr int kXpGroups     = 3;    /* default TP1 ring groups */
 constexpr int kXpTp4Slots   = 4;    /* TP4 copies a layer (~2 MiB/rank experts) */
 constexpr int kXpTp4Groups  = 4;    /* TP4 ring groups */
-constexpr int kXpMaxSlots   = 4;    /* compile-time upper bound for structs/kernels */
+constexpr int kXpMaxSlots   = 16;   /* compile-time upper bound for structs/kernels (RADIANCE_XP_SLOTS=1..16) */
 constexpr int kXpMaxGroups  = 4;    /* compile-time upper bound for structs/kernels */
-constexpr int kXpMaxRows    = 32;   /* decode passes; a wider pass makes no prediction */
+constexpr int kXpMaxRows    = 64;   /* decode passes; a wider pass makes no prediction */
 constexpr int kXpMaxK       = 16;
 constexpr int kXpMaxNe      = 512;
 constexpr int kXpMaxEmbd    = 8192;  /* widest router input xp_logits serves (5632 Flash, 6656, 8192) */
@@ -88,6 +92,19 @@ struct XpStats {
     unsigned int copied, routed, planned, landed;
 };
 
+/* Ring cap in bytes from RADIANCE_XP_RING_MIB (MiB, at least 16); 0 (uncapped) when unset,
+ * so the TP4 default (kXpTp4Slots x kXpTp4Groups) stays compact. Host-only: the HIP kernels
+ * take max_slots from the launcher, not this cap. */
+inline int64_t xp_ring_cap_bytes() {
+#if defined(__HIPCC__)
+    return 0;
+#else
+    const char* e = std::getenv("RADIANCE_XP_RING_MIB");
+    if (e && *e) { const long v = std::strtol(e, nullptr, 10); if (v >= 16) return v * ((int64_t)1 << 20); }
+    return 0;
+#endif
+}
+
 /* Device bytes the prefetch takes for `layers` routed layers with largest expert unit `unit` bytes:
  * the ring and its side buffers (exactly what Ctx::xp_open allocates), each rounded to the card's
  * 2 MiB allocation grain. */
@@ -95,9 +112,19 @@ inline int64_t xp_device_bytes(int64_t unit, int64_t layers, int slots = kXpSlot
                                int groups = kXpGroups) {
     constexpr int64_t kGrain = (int64_t)2 << 20;
     auto grains = [](int64_t b) { return (b + kGrain - 1) / kGrain * kGrain; };
-    const int64_t s = slots > 0 && slots <= kXpMaxSlots ? slots : kXpSlots;
+    int64_t s = slots > 0 && slots <= kXpMaxSlots ? slots : kXpSlots;
     const int64_t g = groups > 0 && groups <= kXpMaxGroups ? groups : kXpGroups;
-    const int64_t ring  = g * s * unit;
+    /* Mirror xp_open / W35: never reserve above RADIANCE_XP_RING_MIB. Fewer
+     * slots (or a narrower unit) fit wide units without carving
+     * groups*slots slots of VRAM; uncapped (cap==0) keeps the default. */
+    const int64_t cap = xp_ring_cap_bytes();
+    int64_t eff_unit = unit;
+    if (cap > 0) {
+        if (s > 2 && unit > cap / (g * s) && unit <= cap / (g * 2))
+            s = std::max<int64_t>(2, cap / (g * unit));
+        eff_unit = std::min<int64_t>(unit, cap / (g * s));
+    }
+    const int64_t ring  = g * s * eff_unit;
     const int64_t small = (int64_t)sizeof(XpRec) * g * s + 4 * g + (int64_t)sizeof(XpStats) +
                           4 * g * kXpMaxRows * kXpMaxNe + layers * kXpMaxNe * kXpEnts * 8 +
                           layers * kXpMaxNe * 4;

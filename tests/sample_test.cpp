@@ -2455,6 +2455,31 @@ TEST(a_thinking_budget_counts_the_reply_across_steps_and_only_inside_the_block) 
     CHECK_EQ(tok[0], 1);
 }
 
+/* Once a reasoning_break sequence closes the reasoning block (e.g. a tool-call opener on a
+ * channel-framed model), later tokens must not be force-closed even when total output exceeds
+ * thinking_budget. */
+TEST(a_thinking_budget_stops_forcing_after_a_reasoning_break) {
+    HostChain ch(16, 1, 0);
+    NEED_CHAIN(ch)
+    SamplingParams sp = greedy_params();
+    sp.reasoning.open = 4;
+    sp.reasoning.close = 5;
+    sp.reasoning.n_breaks = 1;
+    sp.reasoning.break_len[0] = 2;
+    sp.reasoning.break_seqs[0][0] = 6;
+    sp.reasoning.break_seqs[0][1] = 7;
+    sp.thinking_budget = 2;
+    std::vector<float> lg(16, 0.0f);
+    lg[1] = 40.0f;
+    std::vector<int32_t> tok;
+
+    Request r = make_req(1, { 3 }, sp);
+    /* Opener (4), 1 reasoning token (1), break sequence (6, 7), then 5 tool-call tokens (1...). */
+    r.output = { 4, 1, 6, 7, 1, 1, 1, 1, 1 };
+    CHECK_OK(ch.step({ &r }, lg, &tok));
+    CHECK_EQ(tok[0], 1);                   /* not forced to 5: break already exited Think */
+}
+
 /* grammar_after_reasoning: a lazy call grammar is not offered the reasoning, so a trigger written
  * while the block is open arms nothing; after the block closes it arms as before. Without the
  * gate the same trigger arms it inside the block. Drafts are offered the way committed tokens are.

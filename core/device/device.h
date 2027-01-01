@@ -187,12 +187,18 @@ extern "C" int     rad_event_dma(RadEvent ev, RadStream s, uint32_t** word);
  * signal pool. RAD_E_STATE when no DMA word is outstanding. */
 extern "C" int     rad_event_dma_complete(RadEvent ev, RadStream s);
 extern "C" int     rad_xp_supported(int device);
-extern "C" int     rad_xp_stream_create(RadStream* out);
+/* `beside`: the stream the prefetch works beside. The new one gets a queue on the other CP pipe
+ * where the card keeps one. */
+extern "C" int     rad_xp_stream_create(RadStream* out, RadStream beside);
 /* Auxiliary (non-compute) stream for background KV tiering / maintenance transfers that never
  * issue peer collectives. Falls back to rad_stream_create(out, 0) on backends without a
  * dedicated hook. Excluded from AQL's live-compute-stream count so an idle TierExec stream does
  * not defeat single-stream collective barrier drops (aql_strict_chain_room). */
 extern "C" int     rad_aux_stream_create(RadStream* out);
+/* Compute stream preferring the CP pipe opposite `beside` (e.g. lane 1 beside lane 0,
+ * independent of priority or auxiliary stream parity ties). Falls back to rad_stream_create on
+ * backends without a dedicated hook. */
+extern "C" int     rad_stream_create_beside(RadStream* out, int high_priority, RadStream beside);
 extern "C" int     rad_ride(RadStream s, void** token);
 extern "C" int     rad_ride_wait(RadStream s, void* token);
 extern "C" void    rad_ride_release(void* token, RadStream after, int64_t packets);
@@ -213,6 +219,12 @@ extern "C" int64_t rad_xp_behind(int device);
 extern "C" int     rad_xp_after(int device, RadEvent ev);
 extern "C" void*   rad_dev_alloc_uncached(int64_t bytes);
 extern "C" void    rad_dev_free_uncached(void* p);
+/* Opt-in multi-rank live-dispatch HDP-flush/doorbell overlap (RADIANCE_AQL_MR_BATCH=1; no-op
+ * when unset/0 or on non-AQL backends). Defers packet header/doorbell announcement on the given
+ * streams for the calling thread only, then overlaps PCIe HDP flushes and VRAM readback acks
+ * across all dirty ranks before publishing headers and ringing doorbells. */
+extern "C" void    rad_aql_batch_begin(RadStream* ss, int n);
+extern "C" void    rad_aql_batch_end(RadStream* ss, int n);
 
 /* [foff, foff + bytes) of the open file `fd`, mapped MAP_SHARED and pinned for every card as a
  * RAD_MEM_HOST_MAPPED allocation is: one range at the same address on host and cards. For a table
@@ -428,7 +440,7 @@ struct DeviceBackend {
     /* ---- expert prefetch device half: see rad_xp_supported. Last in the table, so a backend
      * listing its entries positionally leaves them null. */
     int     (*xp_supported)(int device);
-    int     (*xp_stream_create)(RadStream* out);
+    int     (*xp_stream_create)(RadStream* out, RadStream beside);
     int     (*ride)(RadStream s, void** token);
     int     (*ride_wait)(RadStream s, void* token);
     void    (*ride_release)(void* token, RadStream after, int64_t packets);
@@ -508,6 +520,8 @@ struct DeviceBackend {
     int64_t (*vmem_trim_bytes)(int device, int64_t want);
     /* ---- rad_aux_stream_create; null falls back to stream_create(out, 0). */
     int     (*aux_stream_create)(RadStream* out);
+    /* ---- rad_stream_create_beside; null falls back to stream_create(out, high_priority). */
+    int     (*stream_create_beside)(RadStream* out, int high_priority, RadStream beside);
 };
 
 

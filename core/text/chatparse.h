@@ -131,6 +131,10 @@ struct ReasoningMarkers {
     /* The header every message of the reply opens with (ChatFormat::message_open), which comes
      * before the opener when the reply opens its own block; empty for none. */
     std::string frame;
+    /* Alternative sequences that end an open reasoning block naturally (e.g. a tool-call opener
+     * from ChatFormat::reasoning_breaks, or a non-user channel header) without changing the
+     * forced-close sequence (`close`). */
+    std::vector<std::string> breaks;
     bool        starts_open = false;
 };
 

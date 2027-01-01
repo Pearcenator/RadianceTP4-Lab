@@ -6,6 +6,7 @@
 #include "kvstream/plan.h"
 #include "device/device.h"
 
+#include <cstring>
 #include <algorithm>
 #include <cmath>
 
@@ -2097,6 +2098,7 @@ int KVManager::checkpoint_copy_at(char* ck, const int32_t* state_slots, int n_sl
     for (size_t g = 0; g < plans_.size(); ++g) {
         const KVGroupPlan& p = plans_[g];
         if (!p.stateful()) continue;
+        if (ck_window_only_) { off += p.ck_layer_bytes_per_state() * p.n_layers; continue; }
         const int32_t slot = state_slots[g];
         if (slot < 0) {                            /* no state to save, or none to restore into */
             RAD_ERR("checkpoint %s slot %d: the sequence holds no state slot in group %d", dir,
@@ -2196,6 +2198,32 @@ int KVManager::checkpoint_copy_at(char* ck, const int32_t* state_slots, int n_sl
 int KVManager::checkpoint_save(const int32_t* slots, int n, int32_t ck, RadStream s,
                                const std::vector<int32_t>* win) {
     return checkpoint_copy(slots, n, ck, /*save=*/true, s, win);
+}
+int KVManager::checkpoint_save_reply(int32_t ck, const std::vector<int32_t>& win, const int32_t* hist,
+                                     int n_hist, bool poison, RadStream s) {
+    char* host = (char*)checkpoint_ptr(ck);
+    if (!host || !hist) return RAD_E_INVAL;
+    int64_t off = 0;
+    for (const KVGroupPlan& p : plans_) {
+        if (!p.stateful()) continue;
+        const int64_t lb = p.ck_layer_bytes_per_state();
+        if (off + lb * p.n_layers > checkpoint_bytes_) return RAD_E_STATE;
+        if (p.kind == RAD_KV_CONV) {
+            if (p.dtype != RAD_I32 || p.ck_dtype != RAD_I32 || (int64_t)n_hist * 4 > lb) return RAD_E_UNSUPPORTED;
+            std::memset(host + off, 0, (size_t)(lb * p.n_layers));
+            for (int64_t l = 0; l < p.n_layers; ++l) std::memcpy(host + off + l * lb, hist, (size_t)n_hist * 4);
+        } else if (poison && p.ck_dtype == RAD_F32) {
+            for (int64_t i = 0; i < lb * p.n_layers / 4; ++i) ((uint32_t*)(host + off))[i] = 0x7fc00000u;
+        } else {
+            std::memset(host + off, 0, (size_t)(lb * p.n_layers));
+        }
+        off += lb * p.n_layers;
+    }
+    const std::vector<int32_t> none(plans_.size(), -1);
+    ck_window_only_ = true;
+    const int rc = checkpoint_copy(none.data(), (int)none.size(), ck, /*save=*/true, s, &win);
+    ck_window_only_ = false;
+    return rc;
 }
 int KVManager::checkpoint_restore(const int32_t* slots, int n, int32_t ck, RadStream s,
                                   const std::vector<int32_t>* win) {

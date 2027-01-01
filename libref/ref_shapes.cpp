@@ -2332,6 +2332,7 @@ static MoeCodes moe_codes(const RadParam* p, int n_p) {
  * reads both forms. */
 static int moe_gemm_q_classes(const RadParam* p, int n_p, int operand, const char* op,
                               int ncls, const int64_t* Nc, const int64_t* Kc, RadOpdDesc* out) {
+    if (GD("relu2", 0) != 0) return RAD_E_UNSUPPORTED;
     const int64_t M = G("M"), ne = G("n_expert"), k = G("top_k");
     int64_t g = G("group");
     if (M <= 0 || ne <= 0 || k <= 0) return RAD_E_UNSUPPORTED;

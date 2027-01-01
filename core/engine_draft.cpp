@@ -539,6 +539,25 @@ bool Engine::serial_drafting() const {
 /* One advance on every rank against the scheduler's latest build, over its first `rows` rows
  * when given, else all. */
 int Engine::advance_all(int mode, int round, bool from_proposal, int rows) {
+    RadStream mr_ss[64];
+    int mr_n = 0;
+    struct MrBatchGuard {
+        RadStream* p = nullptr;
+        int n = 0;
+        void end() noexcept {
+            if (n > 0) {
+                rad_aql_batch_end(p, n);
+                n = 0;
+            }
+        }
+        ~MrBatchGuard() { end(); }
+    } mr_guard;
+    if (ranks_.size() > 1 && ranks_.size() <= 64) {
+        for (size_t i = 0; i < ranks_.size(); ++i) mr_ss[mr_n++] = ranks_[i]->ctx.stream();
+        mr_guard.p = mr_ss;
+        mr_guard.n = mr_n;
+        rad_aql_batch_begin(mr_ss, mr_n);
+    }
     for (size_t i = 0; i < ranks_.size(); ++i) {
         Rank& rk = *ranks_[i];
         AdvanceArgs a = sched_.advance_args((int)i);

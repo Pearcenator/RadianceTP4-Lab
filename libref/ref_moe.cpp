@@ -777,6 +777,7 @@ static int moe_gemm_impl(const RadArgs* a, bool quant, int ncls = 2) {
 
 int ref_moe_gemm(const RadArgs* a, RadStream)   { return moe_gemm_impl(a, false); }
 int ref_moe_gemm_q(const RadArgs* a, RadStream s) {
+    if (p_int(a, "relu2", 0) != 0) return RAD_E_UNSUPPORTED;
     const char* dt = p_str(a, "dtype", "");
     if (dt && std::strcmp(dt, "w4a4") == 0) return ref_moe_gemm_w4a4(a, s);
     /* w4a8 over bf16 scales has its own body, summed in the order libr3d's kernel sums. Any other

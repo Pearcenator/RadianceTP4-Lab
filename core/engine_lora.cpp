@@ -143,18 +143,22 @@ int Engine::lora_start() {
     /* Every target is a module some rank carries adapters on. A leaf the model lacks, or holds
      * only outside the trunk (embedding, lm_head, a tower, the drafter), would target nothing. */
     if (!lora_targets_.count("*")) {
-        std::set<std::string> carried;
+        std::vector<std::string> carried;
         for (const auto& r : ranks_)
             for (const lora::Site& site : r->lora_sites)
                 for (const lora::SiteSource& src : site.sources)
-                    if (src.targeted) carried.insert(src.module.substr(src.module.rfind('.') + 1));
-        for (const std::string& x : lora_targets_)
-            if (!carried.count(x)) {
+                    if (src.targeted) carried.push_back(src.module);
+        for (const std::string& x : lora_targets_) {
+            bool hit = false;
+            for (const std::string& mod : carried)
+                if (lora::target_matches(mod, x)) { hit = true; break; }
+            if (!hit) {
                 RAD_ERR("lora: the target module '%s' is no trunk linear of this model, so no "
                         "adapter could land on it; leave it out of --lora-target-modules (or of "
                         "the adapters' target_modules)", x.c_str());
                 return RAD_E_UNSUPPORTED;
             }
+        }
     }
     /* The adapter ops run in their GEMM's domain and read the pools on the card, so a targeted
      * GEMM placed on the host could serve no adapter request. On the host backend every op and

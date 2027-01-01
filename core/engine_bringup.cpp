@@ -2828,9 +2828,11 @@ int Engine::plan() {
                 const char* e = getenv("RADIANCE_XP_TP4");
                 return e && e[0] && atoi(e) > 0;
             }();
-            const bool xp_sq = cfg_.tp > 1 || [] {
+            const bool xp_sq = [&] {
                 const char* e = getenv("RADIANCE_XP_SINGLE_QUEUE");
-                return e && e[0] && atoi(e) > 0;
+                if (e && e[0] == '0' && e[1] == '\0') return false;
+                if (e && e[0] == '1' && e[1] == '\0') return true;
+                return cfg_.tp > 1;
             }();
             const int xp_slots = [&] {
                 const char* e = getenv("RADIANCE_XP_SLOTS");
@@ -4271,9 +4273,11 @@ int Engine::start() {
             const char* e = getenv("RADIANCE_XP_TP4");
             return e && e[0] && atoi(e) > 0;
         }();
-        const bool xp_sq = cfg_.tp > 1 || [] {
+        const bool xp_sq = [&] {
             const char* e = getenv("RADIANCE_XP_SINGLE_QUEUE");
-            return e && e[0] && atoi(e) > 0;
+            if (e && e[0] == '0' && e[1] == '\0') return false;
+            if (e && e[0] == '1' && e[1] == '\0') return true;
+            return cfg_.tp > 1;
         }();
         const int xp_slots = [&] {
             const char* e = getenv("RADIANCE_XP_SLOTS");

@@ -2290,6 +2290,61 @@ TEST(mistrallarge5_tp4_shards_group128_fc2) {
     }
 }
 
+/* #1962: when fc2 is an IQR trellis weight (group 128) on an IQ8R group-256 trunk, TP4 must not
+ * column-shard fc2 to 384 columns/rank (falls back to row-sharding fc2 across ranks with full
+ * K = 1536), while TP2 (768 % 256 == 0) still column-shards fc2. */
+TEST(mistrallarge5_tp4_iqr_fc2_on_iq8r_trunk_uses_trunk_group) {
+    Chonk f;
+    f.kv.set("moe.expert_hidden_dim", "1024");
+    f.kv.set("moe.expert_latent_dim", "1536");
+    RadEncoding iq8r = rad_enc_affine(RAD_I8, RAD_U8, 1, 256);
+    rad_enc_add_plane(&iq8r, "scale.1", RAD_BF16, 1, 0);
+    rad_enc_copy_str(iq8r.transform, "fwht128");
+    RadEncoding tq{};
+    rad_enc_clear(&tq);
+    rad_enc_copy_str(tq.scheme, "trellis");
+    rad_enc_add_plane(&tq, "codes", RAD_U4, 1, 1);
+    rad_enc_add_plane(&tq, "scale", RAD_F32, 1, 0);
+    const int t = rad_enc_add_table(&tq, "trellis", RAD_I8, 1 << 16, 1);
+    tq.plane[t].block[0] = 512;
+    rad_enc_add_table(&tq, "trellis.mad", RAD_U32, 2, 1);
+    rad_enc_add_plane(&tq, "scale.col", RAD_F32, 0, 128);
+    rad_enc_copy_str(tq.transform, "fwht128");
+    const RadEncoding mx = rad_enc_affine(RAD_FP4E2M1, RAD_E8M0, 1, 32);
+    for (int world : { 2, 4 }) {
+        for (int rank = 0; rank < world; ++rank) {
+            RadBuilder b;
+            b.encs = {
+                { "ffn_gate_up_exps", mx }, { "ffn_down_exps", mx },
+                { "attn_idx_wkw", rad_enc_plain(RAD_BF16) }, { "mtp.", rad_enc_plain(RAD_BF16) },
+                { "gdp_out", tq }, { "ffn_latent_out", tq },
+                { "gdp_in", iq8r }, { "attn_qkv", iq8r }, { "attn_output", iq8r },
+                { "attn_idx_wq_b", iq8r }, { "ffn_up", iq8r }, { "ffn_down", iq8r },
+                { "ffn_latent_in", iq8r }, { "ffn_up_shexp", iq8r }, { "ffn_down_shexp", iq8r },
+                { "output.weight", rad_enc_affine(RAD_I8, RAD_BF16, 1, 128) },
+                { "", rad_enc_plain(RAD_BF16) },
+            };
+            RadBuildCtx ctx = build_ctx(rank, world);
+            ctx.max_spec = 0;
+            REQUIRE_EQ(mistrallarge5::declare(&b, f.meta(), &ctx), RAD_OK);
+            const auto& m = *mistrallarge5::models[rank];
+            for (const auto& lay : m.layers) {
+                if (lay.bl.ffn != 'E') continue;
+                if (world == 2) {
+                    CHECK_EQ(lay.moe.fc2.a_full_k, (int64_t)1536);
+                    CHECK_EQ(lay.moe.fc2.a_col_off, (int64_t)rank * 768);
+                } else {
+                    CHECK_EQ(lay.moe.fc2.a_full_k, (int64_t)0);
+                    CHECK_EQ(lay.moe.fc2.K, (int64_t)1536);
+                    CHECK(lay.moe.op_add_slice != 0);
+                }
+                CHECK_EQ(lay.moe.op_shared_ar, (rad_op)0);
+                CHECK(lay.moe.needs_reduce());
+            }
+        }
+    }
+}
+
 /* TP>1 weight-prefetch policy: auto resolves to off on TP4 (armW3A 2K prefill safety), off stays
  * off, and explicit "on" remains available when model-level --weight-prefetch is enabled. */
 TEST(mistrallarge5_weight_prefetch_auto_off_on_tp4_explicit_on_allowed) {

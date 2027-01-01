@@ -4316,6 +4316,71 @@ TEST(a_snapshot_handed_out_this_step_is_not_evicted) {
     CHECK_OK(f.pc.reserve_checkpoint(1, 128, hs[7], &s2));
 }
 
+/* The deepest snapshot at a head other prompts share outlives the ladder of the session that took
+ * it, so the next prompt with that head resumes there. One further up goes, and so does the same
+ * position without the mark. */
+TEST(the_deepest_snapshot_at_a_shared_head_outlives_retention) {
+    for (const bool marked : { true, false }) {
+        Fixture f(/*with_linear=*/true, /*ckpt_slots=*/8);
+        const auto head = tok_run(10, 16 * 9);
+        auto prompt = [&](int32_t base) {
+            auto p = head;
+            for (int i = 0; i < 80; ++i) p.push_back(base + i);
+            return p;
+        };
+        Request r;
+        r.id = 1;
+        r.prompt = prompt(1000);
+        publish(f, 1, r.prompt, 224);
+        PCBinding<PrefixCache> bind(&f.pc);
+        for (const int64_t p : { 64, 80, 128, 144, 208 }) {
+            int32_t slot = -1;
+            CHECK_OK(bind.reserve_checkpoint(r, p, &slot));
+            if (marked && (p == 80 || p == 144)) bind.keep_head(r, p);
+            bind.commit_checkpoint(r, p);
+        }
+        f.pc.begin_step();
+        f.pc.retain(1);
+        const auto held = f.pc.checkpoints(1);
+        CHECK_EQ(std::count(held.begin(), held.end(), 80), 0);
+        CHECK_EQ(std::count(held.begin(), held.end(), 208), 1);
+        CHECK_EQ(f.pc.lookup(prompt(2000), {}).n_linear_tokens, marked ? 144 : 128);
+    }
+}
+
+/* A snapshot at the end of a parent's prompt has no mark until a second subagent resumes from it.
+ * One request that looks up twice, as a preempted one does, does not count as two. */
+TEST(a_snapshot_two_requests_resumed_from_outlives_retention) {
+    struct Case { std::vector<uint64_t> resumed_by; int64_t next; };
+    for (const Case& c : { Case{ { 2, 3 }, 144 }, Case{ { 3 }, 128 }, Case{ { 3, 3 }, 128 } }) {
+        Fixture f(/*with_linear=*/true, /*ckpt_slots=*/8);
+        const auto head = tok_run(10, 16 * 9);
+        auto prompt = [&](int32_t base) {
+            auto p = head;
+            for (int i = 0; i < 80; ++i) p.push_back(base + i);
+            return p;
+        };
+        PCBinding<PrefixCache> bind(&f.pc);
+        auto snapshot = [&](uint64_t id, const std::vector<int32_t>& toks, int64_t pos) {
+            Request r;
+            r.id = id;
+            r.prompt = toks;
+            int32_t slot = -1;
+            CHECK_OK(bind.reserve_checkpoint(r, pos, &slot));
+            bind.commit_checkpoint(r, pos);
+        };
+        publish(f, 1, prompt(1000), 224);
+        for (const int64_t p : { 64, 128, 144 }) snapshot(1, prompt(1000), p);
+        for (const uint64_t id : c.resumed_by)
+            CHECK_EQ(f.pc.lookup(prompt(1000 + (int32_t)id * 1000), {}, nullptr, nullptr, id)
+                         .n_linear_tokens, 144);
+        snapshot(3, prompt(4000), 208);
+        f.pc.begin_step();
+        f.pc.retain(3);
+        CHECK_EQ(f.pc.lookup(prompt(9000), {}).n_linear_tokens, c.next);
+    }
+}
+
 /* A reservation made this step is a save target: the engine copies the state into its slot
  * after the step, and nothing checks the slot again before that copy. A later reservation in the
  * same step that finds the store full runs retention over every session, and the policy, placing
@@ -9195,6 +9260,75 @@ TEST(a_checkpoint_carries_linear_state_and_the_window_together) {
     rad_stream_destroy(st);
 }
 
+/* The snapshot where a reply ends (checkpoint_save_reply): the live state has moved on, so the window
+ * pages come from the card, the conv window from the caller's values and the compressor's tail is
+ * blank, or NaN under `poison`. No byte of the live state is read, and a restore seeds a new
+ * sequence with the caller's values. */
+TEST(a_reply_checkpoint_takes_the_window_and_writes_the_state) {
+    if (!host_backend_or_skip("the reply checkpoint")) return;
+    Fixture f;
+    f.cfg.checkpoint_slots = 4;
+    std::vector<KVGroupInfo> g = hybrid_conv_groups();
+    g[(size_t)G_CV].decl.dtype = RAD_I32;
+    g.push_back(paged_group("swa", RAD_KV_WINDOW, 2, 16, { 7, 8 }, 64));   /* handle 4 */
+    REQUIRE_EQ(f.build_groups(g), RAD_OK);
+    const KVGroupPlan *w = f.kv.plan(4), *cv = f.kv.plan(G_CV), *gd = f.kv.plan(G_GDN);
+    REQUIRE(w && w->win_snap && cv->dtype == RAD_I32);
+    const int64_t state = gd->bytes_per_state + cv->bytes_per_state, clb = cv->bytes_per_state / cv->n_layers;
+    const int64_t page = w->bytes_per_block, lb = w->layer_bytes_per_block();
+    const int nh = (int)std::min<int64_t>(3, clb / 4);
+    REQUIRE(nh >= 1);
+    for (int64_t l = 0; l < w->n_layers; ++l)
+        for (int32_t b = 0; b < (int32_t)w->n_blocks; ++b)
+            for (int64_t i = 0; i < lb; ++i)
+                ((unsigned char*)w->base + l * w->layer_stride() + b * lb)[i] = pat(7, l, b, i);
+    f.add_ensure(1, 400);
+    fill_states(f.kv, 0);
+    std::vector<int32_t> rows;
+    REQUIRE(f.kv.window_rows(1, 400, &rows));
+    const int32_t hist[3] = { 101, -7, 100003 };
+    RadStream st = nullptr;
+    REQUIRE_EQ(rad_stream_create(&st, 0), RAD_OK);
+    for (bool poison : { false, true }) {
+        int32_t ck = -1;
+        REQUIRE_EQ(f.kv.alloc_checkpoint(&ck), RAD_OK);
+        unsigned char* blob = (unsigned char*)f.kv.checkpoint_ptr(ck);
+        std::memset(blob, 0x5A, (size_t)f.kv.checkpoint_bytes());
+        CHECK_OK(f.kv.checkpoint_save_reply(ck, rows, hist, nh, poison, st));
+        CHECK_OK(rad_stream_sync(st));
+        int64_t wrong = 0, off = 0;
+        const bool nan = poison && gd->ck_dtype == RAD_F32;
+        for (; off < gd->bytes_per_state; off += 4) {
+            uint32_t v;
+            std::memcpy(&v, blob + off, 4);
+            wrong += v != (nan ? 0x7fc00000u : 0u);
+        }
+        for (int64_t l = 0; l < cv->n_layers; ++l, off += clb) {
+            wrong += std::memcmp(blob + off, hist, (size_t)nh * 4) != 0;
+            for (int64_t i = nh * 4; i < clb; ++i) wrong += blob[off + i] != 0;
+        }
+        CHECK_EQ(off, state);
+        for (int64_t j = 0; j < w->window_blocks; ++j)
+            for (int64_t l = 0; l < w->n_layers; ++l)
+                for (int64_t i = 0; i < lb; ++i)
+                    wrong += blob[state + j * page + l * lb + i] !=
+                             (rows[(size_t)j] >= 0 ? pat(7, l, rows[(size_t)j], i) : 0x5A);
+        CHECK_EQ(wrong, 0ll);
+        /* the next ordinary save copies the state again */
+        const std::vector<int32_t> a = slots_of(f.kv, 1);
+        CHECK_OK(f.kv.checkpoint_save(a.data(), (int)a.size(), ck, st, &rows));
+        CHECK_OK(rad_stream_sync(st));
+        for (int64_t i = 0; i < clb; ++i)
+            wrong += blob[gd->bytes_per_state + i] != pat(0, G_CV * 16, a[(size_t)G_CV], i);
+        CHECK_EQ(wrong, 0ll);
+    }
+    int32_t ck = -1;
+    REQUIRE_EQ(f.kv.alloc_checkpoint(&ck), RAD_OK);
+    CHECK_EQ(f.kv.checkpoint_save_reply(ck, rows, nullptr, nh, false, st), RAD_E_INVAL);
+    CHECK_EQ(f.kv.checkpoint_save_reply(ck, rows, hist, (int)(clb / 4) + 1, false, st), RAD_E_UNSUPPORTED);
+    rad_stream_destroy(st);
+}
+
 /* ================================================================== multimodal prefix keys
  *
  * Placeholder token ids are the same for every picture, so the content key of each media span
@@ -10950,6 +11084,51 @@ TEST(sweep_dead_slices_shared_root_across_steps_and_preserves_fresh_hits) {
     /* First 4 root blocks are in VRAM; blocks 4..1999 remain off-device and restorable. */
     CHECK_EQ(x.f.pc.lookup(q19, {}).n_attn_tokens, 64);
     CHECK_EQ(x.f.pc.restorable_from(q19, {}).size(), (size_t)(kBlocks - 4));
+}
+
+/* A conversation's next turn is published while the sweep of its root is under way. It shares the
+ * last turn's blocks past the snapshot up to the reply, which the client sent back changed. Those
+ * blocks are on the host by then, and the sweep must not take them for the last turn's dead end:
+ * the new turn's chain would break there. */
+TEST(sweep_dead_between_steps_keeps_host_blocks_a_new_turn_was_published_over) {
+    TierFixture x;
+    x.f.cfg.vram_kv_mib = 8;
+    REQUIRE_EQ(x.f.build(/*with_linear=*/true, /*ckpt_slots=*/32), RAD_OK);
+    REQUIRE_EQ(x.t.configure(tier_config(65536 * 64, 64)), RAD_OK);
+    x.f.pc.set_tiers(&x.t);
+    x.f.pc.set_policy(std::make_unique<KeepAll>());
+
+    /* Sessions share their first block, so one sweep covers them all. */
+    const auto session = [](int32_t id, int blocks) {
+        auto tokens = tok_run(500000, blocks * 16);
+        for (size_t i = 16; i < tokens.size(); ++i) tokens[i] = id * 100000 + (int32_t)i;
+        return tokens;
+    };
+    const auto to_host = [&](uint64_t id, const std::vector<int32_t>& tokens, int64_t snapshot) {
+        publish_hybrid(x, id, tokens, { snapshot });
+        x.f.kv.free_sequence(id);
+        copy_now(x.t);
+        (void)x.f.pc.drop_clean();
+    };
+    const auto turn = session(1, 128);
+    to_host(1, turn, 100 * 16);
+    /* 17 more of 2000 blocks each: more than one step's hash budget. */
+    for (int s = 2; s <= 18; ++s) to_host((uint64_t)s, session(s, 2000), 2000 * 16);
+
+    x.f.pc.drop_offdevice(x.f.pc.prefix_key(session(18, 2000), {}, 2000 * 16));
+    x.f.pc.begin_step();
+    REQUIRE_EQ(x.f.pc.stats().dead, 0ll);              /* begun, nothing given up yet */
+
+    auto next = session(30, 200);
+    std::copy(turn.begin(), turn.begin() + 120 * 16, next.begin());
+    publish_hybrid(x, 30, next, { 200 * 16 });
+    CHECK_EQ(x.f.pc.resident(), 80ll);                 /* the shared ones stay on the host */
+    x.f.kv.free_sequence(30);
+    for (int step = 0; step < 64; ++step) x.f.pc.begin_step();
+    CHECK(x.f.pc.stats().dead > 0);
+
+    next.push_back(7);
+    CHECK_EQ(x.f.pc.restorable_from(next, {}).size(), (size_t)120);
 }
 
 /* Two conversations of 0.6 of the pool each, as the scheduler leaves them: A published and copied

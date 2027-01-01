@@ -575,7 +575,7 @@ int build(ArInst* in, int rank, int world, long long max_numel, int dtype_code, 
     }
     /* Four-rank bf16 coded two-shot requires enough slot_bytes for the unweighted chunk count
      * (2 * 256-aligned(sc * 2064 B)), covering both 1-chunk small messages and 4160..4288 cliffs. */
-    if (world == 4 && dtype_code == 0 && !host) {
+    if (world == 4 && dtype_code == 0) {
         const long sc = ((((long)cap_numel + 63L) / 64L + 3L) / 4L + 15L) / 16L;
         const long min_coded = 2L * (((sc * 2064L) + 255L) & ~255L);
         if (in->slot_bytes < min_coded) in->slot_bytes = min_coded;
@@ -2001,8 +2001,8 @@ extern "C" int RAD_AR_FN(rad_ar_twoshot_4rank_exact)(const RadArgs* a, RadStream
         const bool lane = RAD_AR_FN(geti_or)(a, "overlap", 0) == 1;
 #if RAD_AR_EXTENDED
         const int coded_env = ar_exact_coded_env();
-        const bool want_coded = coded_env == 1 ||
-            (coded_env != 0 && (lane || (!in->host && (long long)n * in->esize >= 262144LL)));
+        const bool want_coded = !in->host && (coded_env == 1 ||
+            (coded_env != 0 && (lane || (!in->host && (long long)n * in->esize >= 262144LL))));
         if (weights && !in->host && want_coded && RAD_AR_FN(geti_or)(a, "coded", 1) != 0 &&
             RAD_AR_FN(ar_twoshot_4rank_coded_w_ok)(n, in->dtype, in->slot16, weights)) {
             const long gate = link_gate(a), early = off + n < c.numel ? 0L : gate;
@@ -2020,7 +2020,7 @@ extern "C" int RAD_AR_FN(rad_ar_twoshot_4rank_exact)(const RadArgs* a, RadStream
         }
         if (!weights && want_coded && RAD_AR_FN(geti_or)(a, "coded", 1) != 0 &&
 #else
-        if (lane && ar_exact_coded_env() != 0 && RAD_AR_FN(geti_or)(a, "coded", 1) != 0 &&
+        if (!in->host && lane && ar_exact_coded_env() != 0 && RAD_AR_FN(geti_or)(a, "coded", 1) != 0 &&
 #endif
             RAD_AR_FN(ar_twoshot_coded_ok)(n, in->dtype, 4, in->slot16)) {
             const long gate = link_gate(a), early = (in->host || off + n < c.numel) ? 0L : gate;
@@ -4059,6 +4059,7 @@ int RAD_AR_FN(ar_restore)(long long group) {
                     p->key.numel == s->key.numel &&
                     p->key.host  == s->key.host  &&
                     p->key.whole == s->key.whole &&
+                    p->key.kind  == s->key.kind  &&
                     p->key.rank  == r &&
                     p->in) {
                     peer_sc = p->in->my_scratch;

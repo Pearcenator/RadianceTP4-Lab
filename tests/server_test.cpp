@@ -2269,6 +2269,67 @@ TEST(thinking_budget_recognizes_a_space_merged_into_the_first_opener_token) {
     CHECK(!c.inside());
 }
 
+/* Muse transitions from to=self to a tool call on to=NAME<|message|><atem:function_calls>\n
+ * rather than to=user<|message|>. ReasoningCount must exit Think on reasoning_breaks (including
+ * when the final ">" merges with "\n") so tool-call tokens neither inflate usage.reasoning_tokens
+ * nor trigger a mid-tool-call force_close() under a thinking budget. */
+TEST(thinking_budget_exits_on_reasoning_breaks_during_tool_calls) {
+    struct MuseTok : FakeTokenizer {
+        std::vector<int32_t> encode(const std::string& s, bool add, bool special) const override {
+            if (s == "to=self<|message|>") return {661, 19669, 200023};
+            if (s == " to=self<|message|>") return {328, 19669, 200023};
+            if (s == "<|eom|><|start|>assistant to=user<|message|>")
+                return {200007, 200022, 140680, 328, 76976, 200023};
+            if (s == "<atem:function_calls>") return {27, 501, 502, 503, 29};
+            if (s == "<atem:function_calls>\n") return {27, 501, 502, 503, 397};
+            if (s == "<|eom|><|start|>assistant to=commentary<|message|>")
+                return {200007, 200022, 140680, 328, 88888, 200023};
+            return FakeTokenizer::encode(s, add, special);
+        }
+    } tok;
+    Fixture f;
+    f.tmpl.think_open = "to=self<|message|>";
+    f.tmpl.think_close = "<|eom|><|start|>assistant to=user<|message|>";
+    f.tmpl.think_breaks = { "<atem:function_calls>",
+                            "<|eom|><|start|>assistant to=commentary<|message|>" };
+    OaiDeps d = f.odeps();
+    d.tok = &tok;
+    OaiRequest r;
+    ApiError err;
+    CHECK_OK(parse_chat_request(
+        R"({"messages":[{"role":"user","content":"hi"}],"thinking_token_budget":20})",
+        d, f.limits(), &r, &err));
+    const auto& span = r.sp.reasoning;
+    CHECK_EQ(span.n_breaks, 2);
+
+    /* Tool call turn with newline-merged final ">" (397) exits Think immediately. */
+    ReasoningCount c;
+    c.start(span);
+    for (int id : {328, 19669, 200023, 42, 43, 44}) c.push(span, id);
+    CHECK(c.inside());
+    CHECK_EQ(c.body, 3);
+    /* Channel transition to=write + <atem:function_calls>\n + 30 tool-call tokens. */
+    for (int id : {200007, 200022, 140680, 328, 99999, 200023, 27, 501, 502, 503, 397})
+        c.push(span, id);
+    CHECK(!c.inside());
+    const int64_t body_at_break = c.body;
+    const int64_t toks_at_break = c.tokens;
+    for (int i = 0; i < 30; ++i) c.push(span, 100 + i);
+    CHECK(!c.inside());
+    CHECK_EQ(c.body, body_at_break);
+    CHECK_EQ(c.tokens, toks_at_break);
+
+    /* Commentary channel transition also exits Think cleanly. */
+    c.start(span);
+    for (int id : {661, 19669, 200023, 42, 43}) c.push(span, id);
+    CHECK(c.inside());
+    for (int id : {200007, 200022, 140680, 328, 88888, 200023}) c.push(span, id);
+    CHECK(!c.inside());
+    const int64_t comm_body = c.body;
+    for (int i = 0; i < 30; ++i) c.push(span, 100 + i);
+    CHECK_EQ(c.body, comm_body);
+}
+
 /* The budget reaches the engine in every spelling (vLLM's, Qwen's and llama.cpp's two) with the
  * block it is held on; one the block cannot hold, or two spellings that disagree, are 400s naming
  * the field, and a negative one is llama.cpp's "no budget". */

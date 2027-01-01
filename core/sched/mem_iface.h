@@ -357,6 +357,9 @@ struct IPrefixCache {
     virtual int reserve_reply_checkpoint(const Request& r, int64_t pos, int32_t* slot_out) {
         return reserve_checkpoint(r, pos, slot_out);
     }
+    /* The slot just reserved is for the end of a head other prompts share (Request::checkpoint_at),
+     * so retention keeps it longer than the policy would. */
+    virtual void keep_head(const Request& r, int64_t pos) = 0;
 
     /* The reserved state is now in its slot. Reservation happens at planning, before the step
      * computes the state, so lookup does not offer the slot until this is called. */
@@ -862,6 +865,8 @@ struct PCBinding final : IPrefixCache {
     int reserve_reply_checkpoint(const Request& r, int64_t pos, int32_t* slot_out) override {
         return m->reserve_reply_checkpoint(r.id, pos, prefix_hash(r, pos), slot_out);
     }
+
+    void keep_head(const Request& r, int64_t pos) override { m->keep_head(prefix_hash(r, pos)); }
 
     void commit_checkpoint(const Request& r, int64_t pos) override {
         m->commit_checkpoint(prefix_hash(r, pos));

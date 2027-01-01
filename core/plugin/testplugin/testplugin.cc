@@ -130,7 +130,10 @@ static const RadOperandSpec kOpdMoe[] = {
     { "y", RAD_OPD_OUT, 0 },
 };
 
+[[maybe_unused]] static const RadOperandSpec kOpdPrefetch[] = { { "w", RAD_OPD_WEIGHT, 0 } };
+
 /* ------------------------------------------------------------------ schemas */
+[[maybe_unused]] static const RadParamSpec kPPrefetch[] = { { "bytes", RAD_P_INT, RAD_REQUIRED } };
 static const RadParamSpec kPGemm[] = {
     { "M", RAD_P_INT, RAD_REQUIRED },
     { "N", RAD_P_INT, RAD_REQUIRED },
@@ -234,6 +237,8 @@ static const RadOpSchema kSchemas[] = {
       "a peer kernel and nothing else" },
     { "t_moe", kPTie, NELEM(kPTie), kOpdMoe, NELEM(kOpdMoe),
       "one weight list over eight table operands" },
+    { "prefetch", kPPrefetch, NELEM(kPPrefetch), kOpdPrefetch, NELEM(kOpdPrefetch),
+      "a weight read the core knows by name, with no kernel here" },
 };
 
 static const RadKernelInfo kKernels[] = {
