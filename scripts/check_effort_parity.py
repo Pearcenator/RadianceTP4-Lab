@@ -6,7 +6,7 @@ Verifies:
 1. Every active Radiance TP4 config has tp-wire: exact (never wht6; L-003).
 2. Every local model entry in harness/runtime/pi/models.json and ~/.micropi/agent/models.json
    maps every reasoning level (off..xhigh/max) to a value accepted by its target engine/template
-   without silent clamping (e.g., DeepSeek V4.1 xhigh -> max so it hits 100/100 instead of 75/100;
+   without silent clamping (e.g., DeepSeek V4.1 xhigh -> xhigh mapped to 88/100 and max -> max at 100/100;
    Hy4.1 off -> no_think; Muse Glimmer & Mistral off -> low; ERNIE 5.5 xhigh/max -> high;
    Qwen 3.8 & Qwen 4 max -> xhigh).
 3. DeepSeek V4 / V4.1 entries set requiresReasoningContentOnAssistantMessages=true.
@@ -28,9 +28,9 @@ MICROPI_MODELS = Path.home() / ".micropi" / "agent" / "models.json"
 MODEL_RULES: list[dict[str, object]] = [
     {
         "match": r"deepseek[-_.]?v?4\.?1",
-        "must_map": {"xhigh": "max"},
+        "must_map": {"xhigh": "xhigh"},
         "require_reasoning_content": True,
-        "accepted": {"none", "minimal", "low", "medium", "high", "max"},
+        "accepted": {"none", "minimal", "low", "medium", "high", "xhigh", "max"},
     },
     {
         "match": r"hy4\.?1",
