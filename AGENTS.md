@@ -2,6 +2,19 @@
 
 Repository-specific rules for all agents working in `/Users/stephanpearce/GitPearce/Radiance`.
 
+## Git, GitHub, Gitea & Codeberg Access (Pre-Wired Locally)
+
+All four git remotes and APIs are pre-authenticated on this Mac (and on `aibuild`). Never tell the operator that GitHub or Codeberg push/PR access is missing without first running `python3 scripts/codeberg_tool.py whoami` or `GIT_TERMINAL_PROMPT=0 git ls-remote <remote> HEAD`:
+
+1. **Gitea (`origin` — `ssh://git@192.168.50.196:2222/pearce/radiance-tp4-lab.git`):** SSH key pre-configured. `origin/main` is branch-protected — push a short branch (`git push -u origin <branch>`), create and merge the PR on `pearce/radiance-tp4-lab` via the Gitea MCP `pull_request_write` tool, then `git fetch origin main && git reset --hard origin/main`.
+2. **GitHub (`github` — `https://github.com/Pearcenator/RadianceTP4-Lab.git`):** `gh auth` (`Pearcenator`) is wired globally via `credential.https://github.com.helper`. Plain `git push github main` (or `./scripts/push_main.sh`) and `gh pr ...` work directly without extra credential flags.
+3. **Codeberg (`codeberg-fork` = `https://codeberg.org/vick2djax/radiance.git`, `codeberg-upstream` = `https://codeberg.org/StillDeadcode/radiance.git`):** Authenticated globally on this Mac via macOS login Keychain (`pearce-codeberg-token`, account `vick2djax`) + `~/.gitconfig` credential helper, and on `aibuild` via `/root/.codeberg-token-pearcenator` (never print or copy the token).
+   - Git push/fetch works directly from this Mac: `git fetch codeberg-upstream`, `git push codeberg-fork <branch>`.
+   - Codeberg API & PR CLI works directly from this Mac: `python3 scripts/codeberg_tool.py whoami`, `list-prs`, `get-pr <n>`, `open-pr --head vick2djax:<branch> --base main --title "..." --body-file ...`, `comment-pr <n> ...`.
+   - Carried-PR refresh works directly from this Mac: `python3 scripts/sync_upstream_prs.py --write`.
+   - Remember: anonymous `curl` to `codeberg.org/StillDeadcode/radiance` returns `404`; always use `codeberg_tool.py`, `sync_upstream_prs.py`, or authenticated `git`.
+4. **Read-only upstream mirror (`upstream` — `https://git.stilldeadco.de/radiance/radiance-ro.git`):** Strictly `git ls-remote`/`git fetch`/`git clone` only (`llms.txt` anti-ban rule — never HTTP-scrape web pages or burst unauthenticated API requests).
+
 ## Mandatory Open-PR Awareness Rule
 
 Operator rule (Dec 25, 2026): **"there's open PRs on my radiance tp4 you need to always be aware of them and diagnose and work them. this is a rule"**
@@ -55,7 +68,7 @@ Operator rule (Dec 28, 2026): **"Do first option and then also add bpw to all my
 ## Hardware & Engine Invariants
 
 - **Power cap & voltage:** Strictly `210 W` (`210000000` uW) and stock `0 mV` voltage on all 4 R9700 cards on `aibuild` (`root@192.168.50.207`). Never undervolt or raise/lower the wattage cap.
-- **Upstream Codeberg PRs & `git.stilldeadco.de` anti-ban rule:** Authenticated Codeberg credentials for `StillDeadcode/radiance` (username `vick2djax`, fork `https://codeberg.org/vick2djax/radiance.git`) live on `aibuild` at `/root/.codeberg-token-pearcenator` (never print or copy the token). Always use authenticated API/git from `aibuild` (`Authorization: token ...` or temporary `GIT_ASKPASS`) — anonymous `curl` to `codeberg.org/StillDeadcode/radiance` returns `404`. On `git.stilldeadco.de` (read-only Forgejo mirror), strictly follow `llms.txt`: use `git clone`/`git fetch`/`git ls-remote` only, never HTTP-scrape web pages or burst unauthenticated API requests (`> 1 req/s` or `> 3` 404s triggers a silent 4-hour IP ban).
+- **Upstream Codeberg PRs & `git.stilldeadco.de` anti-ban rule:** See **Git, GitHub, Gitea & Codeberg Access** above — Codeberg (`vick2djax`, `pearce-codeberg-token` in macOS Keychain + `/root/.codeberg-token-pearcenator` on `aibuild`) works directly from both this Mac and `aibuild` via `git` (`codeberg-fork`/`codeberg-upstream`), `scripts/codeberg_tool.py`, and `scripts/sync_upstream_prs.py`. On `git.stilldeadco.de` (read-only Forgejo mirror), strictly follow `llms.txt`: use `git clone`/`git fetch`/`git ls-remote` only, never HTTP-scrape web pages or burst unauthenticated API requests (`> 1 req/s` or `> 3` 404s triggers a silent 4-hour IP ban).
 - **GPTQ cooks (`rad-convert`):** Every GPTQ quantization cook on `aibuild` MUST pass `--gpus 0,1,2,3 --gpu-workers 4` (never copy an RTN-only wrapper that omits `--gpus`) and verify `gpu_busy_percent > 0` across the cards plus ~1 weight/sec progress inside the first 5 minutes.
 - **Upstream toolchain parity:** Always build and ship using upstream `Dockerfile`'s `ROCM_VERSION` (`10.1.0-full`, LLVM/Clang 24 + `docker/llvm-vopd-pairing.patch` + `g++-14`) via `docker/build.sh -t gfx1201`. Never silently stay on an older cached ROCm/Clang container after rebasing onto a newer upstream Radiance release.
 - **TP wire:** Strictly `tp-wire: exact` (`wht6` banned).
@@ -63,4 +76,4 @@ Operator rule (Dec 28, 2026): **"Do first option and then also add bpw to all my
 - **Metrics:** Headline 64K cold prefill; report overall **mean KLD** and **Top-1** only (never median KLD). Use `BetterBench 26.12.2.2` (`/srv/radiance-flash/.venv-bb-26/bin/betterbench`).
 - **Sync & ship:** Every push must pass `./scripts/pr_gate.sh` (`RAD_ABI_VERSION == 54`, `scripts/check_radiance_yaml.py`, `scripts/record_benchmark.py --check`, `scripts/check_effort_parity.py`, and HIP selftest coverage) and host `ctest` for code changes; keep `docs/benchmarks/history.json`, `docs/highlights.json`, `docs/benchmarks/summary.svg`, `README.md`, and `docs/index.html` synced; match `HEAD == origin/main == github/main`; verify GitHub Pages builds cleanly; and for runtime/config releases rebuild & push `ghcr.io/pearcenator/radiance-tp4-lab:latest` and restore live DeepSeek Compact (`2.48 bpw`) on `aibuild:11437`.
 - **macOS tar:** Always use `COPYFILE_DISABLE=1 tar` when copying files to `aibuild`.
-- **GitHub push:** Use `git -c credential.helper= -c credential.helper='!gh auth git-credential' push github main`.
+- **GitHub push:** `gh auth git-credential` is configured globally for `https://github.com`, so plain `git push github main` and `./scripts/push_main.sh` work directly without extra flags.

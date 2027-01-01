@@ -1,13 +1,13 @@
 {
   "schema_version": 1,
   "build_label": "Radiance v2.14.0 + TP4-Lab Wave 1+2+3 (ABI 54, DS41 4x512K + PR #65)",
-  "updated_cst": "Jan 1, 2027 \u00b7 2:43 p.m. CST",
+  "updated_cst": "Jan 1, 2027 \u00b7 2:49 p.m. CST",
   "highlights": [
     {
       "date_cst": "Jan 1, 2027",
       "category": "Tooling",
-      "title": "CI & upstream hygiene: new-ttmp7 ISA guard, advisory >192/>240 VGPR warnings, llms.txt-safe git ls-remote tag sync, and 0 mV / ABI 54 doc sync",
-      "summary": "Hardened scripts/ci/radisa_pr_report.py to block newly introduced gfx1201 ttmp7 (2D/3D grid) references on touched kernels while waiving legacy base kernels, and added advisory VGPR warnings above 192 (soft target) and 240 (5-wave cliff) without making <=192 a hard gate. Updated scripts/sync_upstream_prs.py to discover upstream tags via a single git ls-remote --tags --refs against git.stilldeadco.de/radiance/radiance-ro.git (100% llms.txt compliant, zero HTTP scraping), throttle authenticated Codeberg PR queries from aibuild, and avoid doomed unauthenticated bursts. Documented the aibuild Codeberg PR workflow and git.stilldeadco.de anti-ban rules in AGENTS.md, refreshed live carried-PR statuses, and synced stale README.md voltage (210 W / 0 mV) and ABI (54) references."
+      "title": "CI & upstream hygiene: new-ttmp7 ISA guard, advisory >192/>240 VGPR warnings, local Keychain Codeberg CLI, llms.txt-safe tag sync, and 0 mV / ABI 54 doc sync",
+      "summary": "Hardened scripts/ci/radisa_pr_report.py to block newly introduced gfx1201 ttmp7 (2D/3D grid) references on touched kernels while waiving legacy base kernels, and added advisory VGPR warnings above 192 (soft target) and 240 (5-wave cliff) without making <=192 a hard gate. Added scripts/codeberg_tool.py and macOS login Keychain support (pearce-codeberg-token) to scripts/sync_upstream_prs.py so upstream tag discovery (via a single llms.txt-safe git ls-remote --tags --refs against git.stilldeadco.de), carried-PR refreshes, and Codeberg PR workflows run directly from the Mac as well as aibuild. Documented pre-wired Gitea, GitHub, and Codeberg access in AGENTS.md, refreshed live carried-PR statuses, and synced stale README.md voltage (210 W / 0 mV) and ABI (54) references."
     },
     {
       "date_cst": "Jan 1, 2027",

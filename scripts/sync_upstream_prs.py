@@ -34,9 +34,33 @@ def load_token() -> str | None:
     tok_file = os.environ.get("CODEBERG_TOKEN_FILE", "").strip()
     if tok_file and Path(tok_file).is_file():
         return Path(tok_file).read_text(encoding="utf-8").strip() or None
-    default_file = Path("/root/.codeberg-token-pearcenator")
-    if default_file.is_file():
-        return default_file.read_text(encoding="utf-8").strip() or None
+    if sys.platform == "darwin":
+        try:
+            proc = subprocess.run(
+                [
+                    "security",
+                    "find-generic-password",
+                    "-s",
+                    "pearce-codeberg-token",
+                    "-a",
+                    "vick2djax",
+                    "-w",
+                ],
+                capture_output=True,
+                text=True,
+                timeout=5,
+                check=False,
+            )
+            if proc.returncode == 0 and proc.stdout.strip():
+                return proc.stdout.strip()
+        except Exception:
+            pass
+    for candidate in (
+        Path.home() / ".codeberg-token-pearcenator",
+        Path("/root/.codeberg-token-pearcenator"),
+    ):
+        if candidate.is_file():
+            return candidate.read_text(encoding="utf-8").strip() or None
     return None
 
 

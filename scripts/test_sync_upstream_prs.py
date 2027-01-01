@@ -8,6 +8,7 @@ import unittest
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
+import codeberg_tool as cb
 import sync_upstream_prs as mod
 
 
@@ -37,6 +38,17 @@ class TestSyncUpstreamPRs(unittest.TestCase):
     def test_refuses_http_api_to_stilldeadcode_mirror(self) -> None:
         with self.assertRaises(RuntimeError):
             mod.fetch_json("https://git.stilldeadco.de/api/v1/repos/radiance/radiance-ro/tags")
+        with self.assertRaises(RuntimeError):
+            cb.codeberg_request("GET", "https://git.stilldeadco.de/api/v1/user", "dummy")
+        with self.assertRaises(RuntimeError):
+            cb.codeberg_request("GET", "https://example.com/api/v1/user", "dummy")
+
+    def test_codeberg_tool_parser(self) -> None:
+        parser = cb.build_parser()
+        args = parser.parse_args(["open-pr", "--head", "vick2djax:fix/x", "--title", "Fix X", "--body", "Details"])
+        self.assertEqual(args.cmd, "open-pr")
+        self.assertEqual(args.repo, "StillDeadcode/radiance")
+        self.assertEqual(args.base, "main")
 
     def test_format_pr_status_no_token_fallback(self) -> None:
         st = mod.format_pr_status({"state": "carried_unverified", "merged": False, "error": None}, base_tag="v2.14.0")
