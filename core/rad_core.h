@@ -241,8 +241,9 @@ struct WeightInfo {
      * file-tier weight the loader relayouts on every read (weight_file_relaid). */
     uint64_t       file_plane_offset[RAD_ENC_MAX_PLANES] = {0};
 
-    /* First and last op index that read the weight. Prefetch runs off these, so layer offload is
-     * scheduling rather than prediction (spec §5). */
+    /* First and last op index that read the weight; an op `prefetch` does not count
+     * (Builder::finish_weight_uses). The stager runs off these, so layer offload is scheduling
+     * rather than prediction (spec §5). */
     int32_t        first_use_op = -1;
     int32_t        last_use_op  = -1;
 };

@@ -478,6 +478,7 @@ int Ctx::bind_ops() {
         p.billed     = (oi.op == "all_reduce" || oi.op == "all_reduce2");
         p.row_gather = row_gather_op(oi.op);
         p.planes_gather = oi.op == "embed_lookup_planes";
+        p.prefetch   = (oi.op == "prefetch");
         p.collective = p.billed;
         p.lora_site  = oi.lora_site;
         p.order      = oi.anchor > 0 && (size_t)oi.anchor < P.ops.size() ? P.ops[(size_t)oi.anchor].index

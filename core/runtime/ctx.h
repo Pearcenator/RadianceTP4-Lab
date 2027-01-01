@@ -103,6 +103,9 @@ struct OpPlan {
      * ahead before the kernel runs. Matched by name once here, like `billed`. */
     bool          row_gather = false;
     bool          planes_gather = false;
+    /* A weight read into the on-die cache (libr4d `prefetch`), left out for a weight that does not
+     * live on the card (Ctx::issue). Matched by name once here, like `billed`. */
+    bool          prefetch = false;
 };
 
 /* ------------------------------------------------------------------ routing handoff */
