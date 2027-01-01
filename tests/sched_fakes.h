@@ -455,8 +455,9 @@ struct FakeKV : IKVManager {
      * false the fake has none, which is every other scheduler test. */
     RadKVStream stream{};
     bool        streams = false;
+    int32_t     stream_group = 0;
     const RadKVStream* stream_view(int32_t g) const override {
-        return streams && g == 0 ? &stream : nullptr;
+        return streams && g == stream_group ? &stream : nullptr;
     }
     /* Groups a test says the window snapshot carries (KVGroupPlan::win_snap): a checkpoint slot
      * then holds their window, and a hit at a snapshot seeds them (nothing to copy here). */
