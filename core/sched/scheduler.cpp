@@ -1515,6 +1515,11 @@ std::vector<Scheduler::ReplyDue> Scheduler::take_replies_locked() {
     return std::exchange(replies_, {});
 }
 
+const Request* Scheduler::reply_request_locked(uint64_t id) const {
+    const auto it = by_id_.find(id);
+    return it == by_id_.end() ? nullptr : reqs_[(size_t)it->second]->req.get();
+}
+
 int32_t Scheduler::reserve_reply_locked(const ReplyDue& d) {
     const auto it = by_id_.find(d.id);
     int32_t cs = -1;
@@ -1565,6 +1570,8 @@ int32_t Scheduler::reserve_ckpt_slot(const Request& r, int64_t pos) {
     }
     if (pc_->reserve_checkpoint(r, pos, &cs, queued) < 0 || cs < 0) return -1;
     ++m_.checkpoints_written;
+    if (r.checkpoint_at > 0 && pos == r.checkpoint_at / geo_.quantum * geo_.quantum)
+        pc_->keep_head(r, pos);
     if (r.history_end > 0 && pos == r.history_end / geo_.quantum * geo_.quantum)
         RAD_DEBUG("request %llu: a snapshot at %lld, where its chat history ends (%lld)",
                   (unsigned long long)r.id, (long long)pos, (long long)r.history_end);
@@ -4038,7 +4045,7 @@ const RadBatch* Scheduler::step(int* status) {
                         ngram = false;
                     }
                 }
-            } else if (hybrid_on() && draft_.head_runs()) {
+            } else if (hybrid_active() && draft_.head_runs()) {
                 /* The hybrid (scheduler.h): the head proposed; a long lookup match takes the
                  * window instead, the whole of it. */
                 int32_t look[RAD_SCHED_MAX_SPEC];
@@ -4945,7 +4952,7 @@ const RadBatch* Scheduler::step_next_locked() {
      * current draft plus the target's bonus token, so a new H-token match needs a repeated (H-1)
      * suffix after some accepted prefix. Hold back only in those cases. Off, this is never
      * entered and no step is held back from issuing ahead. */
-    if (hybrid_on() && draft_.head_runs()) {
+    if (hybrid_active() && draft_.head_runs()) {
         for (const StepEntry& e : plan_.e) {
             if (e.slot < 0 || (size_t)e.slot >= reqs_.size()) continue;
             SchedReq& s = *reqs_[(size_t)e.slot];

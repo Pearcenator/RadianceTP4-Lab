@@ -511,6 +511,10 @@ CacheHit PrefixCache::lookup(const std::vector<int32_t>& tokens,
     }
     hit.n_linear_tokens = (int32_t)best->second.pos;
     hit.checkpoint_slot = best->second.slot;
+    /* A second request starts here, so a head they share ends here, though nobody took this
+     * snapshot for that: the end of a parent's prompt, with subagents that start from it. */
+    if (best->second.resumer != 0 && best->second.resumer != session) best->second.head = true;
+    best->second.resumer = session;
     /* take_over records the request id. Retrying an admission should not earn a second
      * hand-out for retention. Anonymous callers count at most once in the same step. */
     if (shared_heads_ && (session ? session != best->second.session : !handed(best->first)))
@@ -1719,10 +1723,12 @@ int64_t PrefixCache::retain(uint64_t session) {
 
     std::vector<std::pair<int64_t, BlockHash>> all;
     std::vector<BlockHash> kept;
+    int64_t head = -1;
     for (const BlockHash& h : it->second) {
         auto e = ck_by_prefix_.find(h);
         if (e == ck_by_prefix_.end()) continue;
         all.push_back({e->second.pos, h});
+        if (e->second.head && e->second.valid) head = std::max(head, e->second.pos);
     }
     std::sort(all.begin(), all.end(),
               [](const auto& a, const auto& b) { return a.first < b.first; });
@@ -1751,6 +1757,10 @@ int64_t PrefixCache::retain(uint64_t session) {
          * chain there (a rewritten last message), and its next turn most likely resumes there
          * again. */
         if (e->second.resumed > tip_made || hot(e->second)) { kept.push_back(a.second); continue; }
+        /* And the deepest one at a head other prompts share: a retry, an edited last message,
+         * another subagent from this history. Only the deepest, or a conversation whose
+         * last message is rewritten every turn would leave one behind a turn. */
+        if (a.first == head) { kept.push_back(a.second); continue; }
         RAD_DEBUG("prefix cache: snapshot at %lld of session %llu released by retention '%s' "
                   "(unused for %.1f s)", (long long)e->second.pos,
                   (unsigned long long)e->second.session, policy_->name(),
@@ -1885,6 +1895,11 @@ int PrefixCache::reserve_reply_checkpoint(uint64_t session, int64_t pos, const B
     const int rc = reserve_checkpoint(session, pos, prefix, slot_out, queued);
     if (rc >= 0) use_own();
     return rc;
+}
+
+void PrefixCache::keep_head(const BlockHash& prefix) {
+    const auto it = ck_by_prefix_.find(prefix);
+    if (it != ck_by_prefix_.end()) it->second.head = true;
 }
 
 void PrefixCache::commit_checkpoint(const BlockHash& prefix) {

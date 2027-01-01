@@ -661,6 +661,8 @@ struct FakePC : IPrefixCache {
         *slot_out = next_slot++;
         return RAD_OK;
     }
+    std::vector<int64_t> heads;
+    void keep_head(const Request&, int64_t pos) override { heads.push_back(pos); }
 };
 
 }  /* namespace sched_fake */

@@ -676,6 +676,14 @@ public:
      * the group is narrowed (checkpoint_dtype). RAD_E_INVAL on a bad slot or an unknown sequence. */
     int checkpoint_save(const int32_t* state_slots, int n_slots, int32_t ck_slot, RadStream s,
                         const std::vector<int32_t>* win = nullptr);
+    /* A snapshot at `pos`, where a reply ends, of a sequence whose live linear state has moved past it
+     * (Engine::save_replies): the window pages are copied, `win` as window_rows names them, and the
+     * state section is written here. A CONV group's rolling window is `hist`, the conv_width - 1
+     * values before pos, in the layout a prefill step leaves. A LINEAR group is a compressor's tail,
+     * whose rows at a multiple of its ratio nobody reads: zeros, or NaN with `poison`, which shows a
+     * reader at once. */
+    int checkpoint_save_reply(int32_t ck_slot, const std::vector<int32_t>& win, const int32_t* hist,
+                              int n_hist, bool poison, RadStream s);
     int checkpoint_restore(const int32_t* state_slots, int n_slots, int32_t ck_slot, RadStream s,
                            const std::vector<int32_t>* win = nullptr);
     /* checkpoint_save into memory the store does not own: a handoff's parcel (core/mem/parcel.h),
@@ -837,6 +845,7 @@ private:
     int64_t   checkpoint_live_bytes_ = 0;   /* checkpoint_live_bytes */
     uint32_t  ck_narrow_ = 0;               /* checkpoint_dtype */
     int64_t   window_ck_bytes_ = 0;   /* the window section of checkpoint_bytes_ */
+    bool      ck_window_only_ = false;      /* checkpoint_save_reply: checkpoint_copy_at skips the state */
     std::vector<RadCopySeg> ck_segs_; /* reusable copy list for checkpoint_copy_at() */
     int64_t   stage_bytes_ = 0;       /* ckpt_stage_bytes */
     int64_t   stage_slots_ = 0;       /* ckpt_stage_slots */

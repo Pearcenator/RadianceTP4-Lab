@@ -1288,7 +1288,7 @@ const std::vector<ConfigOpt>& config_opts() {
                 "off (default) | on -- on a model with sliding-window attention, also\n"
                 "                                    snapshot the window where a reply ends, so a next turn that\n"
                 "                                    carries the reply resumes there instead of computing the\n"
-                "                                    reply again. Needs --prefix-resume nearest; one GPU",
+                "                                    reply again. Needs --prefix-resume nearest",
                 &Config::reply_snapshot, "on", "off", "off or on"),
         opt_str_enum("--checkpoint-policy", "NAME",
                 "which snapshots a session retains: geometric-backoff (default), tip-only, keep-all",
