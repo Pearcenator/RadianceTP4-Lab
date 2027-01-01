@@ -323,7 +323,7 @@ int Scheduler::init(Program& prog, const Config& cfg, IKVManager* kv, IPrefixCac
                  cfg.prefill_interleave_share, (long long)kInterleaveAutoMax);
     const char* isolate = std::getenv("RADIANCE_DS41_ISOLATE_PREFILL");
     ds41_isolate_prefill_ = isolate && !std::strcmp(isolate, "1") && prog.meta.arch_id &&
-        std::string_view(prog.meta.arch_id) == "deepseek41" && cfg.prefill_span == 1 &&
+        std::string_view(prog.meta.arch_id) == "deepseek41" && geo_.span == 1 &&
         cfg.mixed_step_target_ms == 0 && cfg.long_prefill_token_threshold == 0 &&
         cfg.max_tok >= 1280 && (cfg.busy_prefill_chunk <= 0 || cfg.busy_prefill_chunk >= cfg.max_tok);
     if (ds41_isolate_prefill_)
@@ -337,7 +337,7 @@ int Scheduler::init(Program& prog, const Config& cfg, IKVManager* kv, IPrefixCac
         : (ds41 && !std::strcmp(ds41, "1") && prog.meta.arch_id &&
            std::string_view(prog.meta.arch_id) == "deepseek41");
     shared_heads_ = shared_opt_in && cfg.prefix_cache && geo_.checkpoints() &&
-                    !geo_.exact && cfg.prefill_span == 1;
+                    !geo_.exact && geo_.span == 1;
     pc_->set_shared_head_checkpoints(shared_heads_);
     if (shared_heads_)
         RAD_INFO("scheduler: shared system/tool and first-divergence checkpoints enabled");
@@ -355,7 +355,7 @@ int Scheduler::init(Program& prog, const Config& cfg, IKVManager* kv, IPrefixCac
     if (const char* v = std::getenv("RADIANCE_DS41_TAIL_MIN");
         v && *v && prog.meta.arch_id && std::string_view(prog.meta.arch_id) == "deepseek41" &&
         cfg.prefix_cache && cfg.prefill_tail_snapshot && !cfg.prefill_tail_64 &&
-        geo_.checkpoints() && !geo_.exact && !geo_.window_ckpt && cfg.prefill_span == 1) {
+        geo_.checkpoints() && !geo_.exact && !geo_.window_ckpt && geo_.span == 1) {
         char* end = nullptr;
         const long rows = std::strtol(v, &end, 10);
         if (end == v || *end || rows < 0 || rows >= geo_.checkpoint_interval) {
@@ -2311,7 +2311,7 @@ int64_t Scheduler::plan_chunk(int64_t n_computed, int64_t n_target, int64_t budg
          * chunk to the final chunk so both ends arm the staging ring without adding a step or
          * moving any checkpoint. Zero-op when no stager is active or the tail already qualifies. */
         if (stage_rows_ > 0 && !cfg_.prefix_exact && cfg_.prefix_cache &&
-            cfg_.prefill_tail_snapshot && cfg_.prefill_span == 1 && geo_.span == 1 &&
+            cfg_.prefill_tail_snapshot && geo_.span == 1 &&
             !geo_.window_ckpt && !chat && keep_at <= 0 && checkpoint_pos && *checkpoint_pos < 0 &&
             n_computed == 0 && want == budget && budget == cfg_.max_tok &&
             n_target > budget && n_target < I && budget >= 8192 && budget % (8 * geo_.quantum) == 0 &&
@@ -3810,7 +3810,7 @@ const RadBatch* Scheduler::step(int* status) {
     // and the first decode immediately restore the ordinary scheduling path.
     if (!short_turn && cfg_.prefill_interleave < 0 && cfg_.mixed_step_target_ms > 0 &&
         !any_decoding && waiting_.empty() && running_.size() >= 2 && enc_want_.empty() &&
-        !tree_ && cfg_.prefill_span == 1 && cfg_.long_prefill_token_threshold == 0 &&
+        !tree_ && cfg_.long_prefill_token_threshold == 0 &&
         geo_.quantum > 0 && 4096 % geo_.quantum == 0 && geo_.span == 1 && !geo_.exact && geo_.checkpoints() &&
         !geo_.window_ckpt && !prog_->encoder.bidirectional && budget >= 4096 && budget <= 8192 &&
         prog_->meta.arch_id && std::string_view(prog_->meta.arch_id) == "deepseek41") {
@@ -5798,9 +5798,15 @@ void Scheduler::step_finished(RadEvent done_ev, bool synced, uint64_t mover_prom
             conf_.observe_step(conf_head_now_, conf_head_prev_, (double)step_decode_tok_, wall * 1e3);
             conf_head_prev_ = conf_head_now_;
         }
-        if (++conf_steps_ % 256 == 0)
-            RAD_INFO("draft confidence after %lld decode steps:%s", (long long)conf_steps_,
-                     conf_.report().c_str());
+        if (++conf_steps_ % 256 == 0) {
+            const char* conf_log = std::getenv("RADIANCE_DRAFT_CONF_LOG");
+            if (conf_log && !std::strcmp(conf_log, "1"))
+                RAD_INFO("draft confidence after %lld decode steps:%s", (long long)conf_steps_,
+                         conf_.report().c_str());
+            else
+                RAD_DEBUG("draft confidence after %lld decode steps:%s", (long long)conf_steps_,
+                          conf_.report().c_str());
+        }
     }
     if (dtrace_on_) {
         if (plan_.phase == RAD_PHASE_DECODE && wall > 0 && !dtrace_.empty()) {
