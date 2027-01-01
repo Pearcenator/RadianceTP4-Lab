@@ -9653,6 +9653,89 @@ TEST(a_restore_waits_for_active_runners_instead_of_cutting_cached_prefix) {
     CHECK_EQ(f.sch.metrics().prefix_restore_cuts, 0);
 }
 
+TEST(a_waiting_restore_retries_when_a_finished_runner_leaves_cache_only_blocks) {
+    for (int extra_steps : { 0, 20 }) {
+        Fixture f(/*blocks=*/64);
+        f.kv.cache_only = 0;
+        REQUIRE_EQ(f.start(), RAD_OK);
+        const uint64_t a = f.submit(256, 96);
+        const uint64_t b = f.submit(256, 96);
+        f.step_commit();
+        f.step_commit();
+
+        f.pc.decline_whole = true;
+        const uint64_t w = f.submit(560);
+        f.step_commit();
+        REQUIRE_EQ(f.pc.restores.back(), w);
+        REQUIRE(f.pc.restores_whole.back());
+        const size_t attempts = f.pc.restores.size();
+        const int64_t before = f.kv.free_blocks(0);
+        for (int i = 0; i < extra_steps; ++i) f.step_commit();
+        CHECK_EQ(f.pc.restores.size(), attempts);
+
+        /* The cache keeps every complete block. Only the partial tail goes straight back
+         * to the free list, and b may already have consumed its worth while w waited. */
+        const auto& blocks = f.kv.block_table(a, 0);
+        const int64_t complete = f.sch.find(a)->n_computed / 16;
+        REQUIRE_EQ((int64_t)blocks.size(), complete + 1);
+        for (int64_t i = 0; i < complete; ++i) f.kv.retain(0, blocks[(size_t)i]);
+        CHECK_OK(f.sch.cancel(a));
+        f.kv.cache_only = complete;
+        REQUIRE_EQ(f.kv.free_blocks(0) > before, extra_steps == 0);
+
+        f.pc.decline_whole = false;
+        f.step_commit();
+        CHECK_EQ(f.pc.restores.size(), attempts + 1);
+        CHECK_EQ((int)f.sch.find(w)->state, (int)ReqState::Running);
+        CHECK_EQ((int)f.sch.find(b)->state, (int)ReqState::Running);
+    }
+}
+
+TEST(a_waiting_restore_retries_when_either_free_or_recallable_room_grows) {
+    for (bool lend : { false, true }) {
+        Fixture f(/*blocks=*/32);
+        KVGroupInfo coarse;
+        coarse.name = "coarse";
+        coarse.decl.kind = RAD_KV_FULL;
+        coarse.block_size = 32;
+        f.prog.kv_groups.push_back(coarse);
+        f.kv.setup(f.prog.kv_groups, f.cfg.max_ctx, 32, 64);
+        f.pc.groups = { 0, 3 };
+        REQUIRE_EQ(f.start(), RAD_OK);
+        const uint64_t a = f.submit(192);
+        f.step_commit();
+        f.step_commit();
+
+        /* Only the narrower group is short. Drop cache-only blocks (only free grows)
+         * or lend released reservations to the expert slab (only recallable room grows). */
+        const int32_t first = f.kv.grab(0);
+        const int32_t second = f.kv.grab(0);
+        f.kv.cache_only = lend ? 0 : 2;
+        f.pc.decline_whole = true;
+        const uint64_t w = f.submit(320);
+        f.step_commit();
+        REQUIRE_EQ((int)f.sch.find(w)->state, (int)ReqState::Waiting);
+        const size_t attempts = f.pc.restores.size();
+
+        auto release = [&](int32_t block) {
+            f.kv.release(0, block);
+            if (lend) ++f.kv.unbacked;
+            else --f.kv.cache_only;
+        };
+        release(first);
+        for (int i = 0; i < 3; ++i) f.step_commit();
+        CHECK_EQ(f.pc.restores.size(), attempts + 1);
+        CHECK_EQ((int)f.sch.find(w)->state, (int)ReqState::Waiting);
+
+        release(second);
+        f.pc.decline_whole = false;
+        f.step_commit();
+        CHECK_EQ(f.pc.restores.size(), attempts + 2);
+        CHECK_EQ((int)f.sch.find(w)->state, (int)ReqState::Running);
+        CHECK_EQ((int)f.sch.find(a)->state, (int)ReqState::Running);
+    }
+}
+
 /* A cancel between two drafter passes (built one at a time, lock released between) must not free
  * the blocks: the query pass would get a block-table row of -1 under a non-zero length. */
 TEST(a_cancel_between_drafter_passes_keeps_the_blocks_until_the_passes_are_built) {

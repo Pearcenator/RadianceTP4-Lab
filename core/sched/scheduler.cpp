@@ -957,6 +957,7 @@ int Scheduler::add_locked(std::unique_ptr<Request> r) {
      * release and its restore would be cut. */
     s.restore_waited = false;
     s.restore_wait_free = -1;
+    s.restore_wait_room = -1;
     s.restore_cut = false;
     s.media_no_skip = false;
     s.media_skip_checked = false;
@@ -2933,12 +2934,15 @@ int Scheduler::admit_one(SchedReq& s, int64_t budget, int64_t reserve,
         const bool defer_wait = n_deferred_ > 0 && !s.restore_waited;
         const bool hold_for_runners = runners_busy && kv_->can_ever_fit(s.seq_len() + 1);
         const bool whole_only = defer_wait || hold_for_runners;
-        int64_t avail_free = INT64_MAX;
+        int64_t avail_free = INT64_MAX, room = INT64_MAX;
         if (hold_for_runners) {
             const auto& cg = pc_->cached_groups();
-            for (int32_t g : cg) avail_free = std::min(avail_free, kv_->free_blocks(g));
-            if (avail_free == INT64_MAX) avail_free = 0;
-            if (!defer_wait && s.restore_wait_free >= 0 && avail_free <= s.restore_wait_free) {
+            for (int32_t g : cg) {
+                avail_free = std::min(avail_free, kv_->free_blocks(g));
+                room = std::min(room, kv_->available_blocks(g) + kv_->cache_only_blocks(g));
+            }
+            if (cg.empty()) avail_free = room = 0;
+            if (!defer_wait && avail_free <= s.restore_wait_free && room <= s.restore_wait_room) {
                 room_wait_ = true;
                 return kAdmitWait;
             }
@@ -2957,13 +2961,17 @@ int Scheduler::admit_one(SchedReq& s, int64_t budget, int64_t reserve,
                           (unsigned long long)r.id, n_deferred_);
                 return RAD_E_FULL;
             }
-            if (hold_for_runners) s.restore_wait_free = avail_free;
+            if (hold_for_runners) {
+                s.restore_wait_free = avail_free;
+                s.restore_wait_room = room;
+            }
             room_wait_ = true;
             RAD_DEBUG("admit %llu: the restore waits for active runner(s) to free KV room",
                       (unsigned long long)r.id);
             return kAdmitWait;
         }
         s.restore_wait_free = -1;
+        s.restore_wait_room = -1;
         s.restore_cut = rr == RestoreResult::Cut;
         HitCap cap;
         const bool capped = refill_cap(r, &cap);
