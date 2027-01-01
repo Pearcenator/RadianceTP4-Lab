@@ -54,7 +54,8 @@ Operator rule (Dec 28, 2026): **"Do first option and then also add bpw to all my
 
 ## Hardware & Engine Invariants
 
-- **Power cap:** Strictly `210 W` (`210000000` uW) on all 4 R9700 cards on `aibuild` (`root@192.168.50.207`). Never raise or lower it.
+- **Power cap & voltage:** Strictly `210 W` (`210000000` uW) and stock `0 mV` voltage on all 4 R9700 cards on `aibuild` (`root@192.168.50.207`). Never undervolt or raise/lower the wattage cap.
+- **Upstream Codeberg PRs & `git.stilldeadco.de` anti-ban rule:** Authenticated Codeberg credentials for `StillDeadcode/radiance` (username `vick2djax`, fork `https://codeberg.org/vick2djax/radiance.git`) live on `aibuild` at `/root/.codeberg-token-pearcenator` (never print or copy the token). Always use authenticated API/git from `aibuild` (`Authorization: token ...` or temporary `GIT_ASKPASS`) — anonymous `curl` to `codeberg.org/StillDeadcode/radiance` returns `404`. On `git.stilldeadco.de` (read-only Forgejo mirror), strictly follow `llms.txt`: use `git clone`/`git fetch`/`git ls-remote` only, never HTTP-scrape web pages or burst unauthenticated API requests (`> 1 req/s` or `> 3` 404s triggers a silent 4-hour IP ban).
 - **GPTQ cooks (`rad-convert`):** Every GPTQ quantization cook on `aibuild` MUST pass `--gpus 0,1,2,3 --gpu-workers 4` (never copy an RTN-only wrapper that omits `--gpus`) and verify `gpu_busy_percent > 0` across the cards plus ~1 weight/sec progress inside the first 5 minutes.
 - **Upstream toolchain parity:** Always build and ship using upstream `Dockerfile`'s `ROCM_VERSION` (`10.1.0-full`, LLVM/Clang 24 + `docker/llvm-vopd-pairing.patch` + `g++-14`) via `docker/build.sh -t gfx1201`. Never silently stay on an older cached ROCm/Clang container after rebasing onto a newer upstream Radiance release.
 - **TP wire:** Strictly `tp-wire: exact` (`wht6` banned).

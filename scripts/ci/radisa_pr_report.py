@@ -95,6 +95,7 @@ def _parse_asm_per_kernel_stats(asm_path: Path) -> Dict[str, Dict[str, Any]]:
                     "vopd_count": 0,
                     "wmma_count": 0,
                     "wait_count": 0,
+                    "ttmp7_count": 0,
                     "global_inv_dev": 0,
                     "s_dcache_inv": 0,
                     "chain_bad_sload": 0,
@@ -111,6 +112,9 @@ def _parse_asm_per_kernel_stats(asm_path: Path) -> Dict[str, Dict[str, Any]]:
             if op.endswith(":"):
                 continue
             cur["total_inst"] += 1
+            code_part = s.split(";", 1)[0]
+            if re.search(r"\bttmp7\b", code_part):
+                cur["ttmp7_count"] += 1
             if op.startswith("v_dual_"):
                 cur["vopd_count"] += 1
             elif op.startswith(("v_wmma_", "v_swmmac_")):
@@ -673,11 +677,24 @@ def cmd_isa_gate(args: argparse.Namespace) -> int:
                 total_inst = max(1, int(k.get("instructions", st.get("total_inst", 1)) or 1))
                 vopd_cnt = int(st.get("vopd_count", 0))
                 wmma_cnt = int(st.get("wmma_count", 0))
+                ttmp7_cnt = int(st.get("ttmp7_count", 0))
                 vopd_ratio = vopd_cnt / float(total_inst)
 
                 k_findings = k.get("findings", []) or []
                 err_rules = sorted({f.get("rule", "ERR") for f in k_findings if f.get("severity") in ("error", "incomplete")})
                 warn_rules = sorted({f.get("rule", "WARN") for f in k_findings if f.get("severity") == "warning"})
+
+                # Advisory RDNA4 VGPR soft targets (never hard failures; spills stay the hard gate):
+                # <=192 VGPRs = 8 waves/SIMD (0 waste), 193-240 = 6-7 waves (valid for wide WMMA tiles),
+                # 241-256 = 5-wave occupancy cliff.
+                if vgprs is not None:
+                    if vgprs > 240:
+                        warn_rules.append("VGPR_5WAVE_CLIFF(>240)")
+                    elif vgprs > 192:
+                        warn_rules.append("VGPR_ABOVE_192(soft)")
+
+                if ttmp7_cnt > 0 and args.fail_on_ttmp7:
+                    err_rules.append("TTMP7_2D_3D_GRID")
 
                 is_chain = "r4dchain" in kname
                 chain_violation = bool(is_chain and st.get("s_dcache_inv", 0) == 0 and st.get("chain_bad_sload", 0) > 0)
@@ -735,6 +752,7 @@ def cmd_isa_gate(args: argparse.Namespace) -> int:
                     "vopd_count": vopd_cnt,
                     "vopd_pct": round(vopd_ratio * 100.0, 1),
                     "wmma_count": wmma_cnt,
+                    "ttmp7_count": ttmp7_cnt,
                     "err_rules": err_rules,
                     "warn_rules": warn_rules,
                     "meta_from_asm": sorted(from_asm),
@@ -984,6 +1002,9 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     p_isa.add_argument("--max-spill-bytes", type=int, default=0)
     p_isa.add_argument("--fail-on-spill", action="store_true", default=True)
     p_isa.add_argument("--no-fail-on-spill", dest="fail_on_spill", action="store_false")
+    p_isa.add_argument("--fail-on-ttmp7", action="store_true", default=True,
+                       help="fail kernels referencing gfx12 ttmp7 (2D/3D grids); waived automatically when already in base")
+    p_isa.add_argument("--no-fail-on-ttmp7", dest="fail_on_ttmp7", action="store_false")
     p_isa.add_argument("--allow-spill-kernels", default="")
     p_isa.add_argument("--strict", action="store_true", default=False)
     p_isa.add_argument("--jobs", type=int, default=4)

@@ -18,34 +18,54 @@ class TestSyncUpstreamPRs(unittest.TestCase):
         )
 
     def test_manifest_has_expected_entries(self) -> None:
+        self.assertEqual(self.manifest["upstream_git_url"], "https://git.stilldeadco.de/radiance/radiance-ro.git")
         nums = {int(p["number"]) for p in self.manifest["carried_prs"]}
-        for expected in (1589, 1581, 1582, 1537, 1564, 1575, 1576, 1591, 1592, 1493, 1495):
+        for expected in (1645, 1581, 1430, 1537, 1561, 1493, 1495, 1590, 1703, 1685, 1765):
             self.assertIn(expected, nums)
+
+    def test_parse_latest_semver_tag(self) -> None:
+        sample = "\n".join([
+            "aaa111\trefs/tags/v2.9.0",
+            "bbb222\trefs/tags/v2.14.0",
+            "ccc333\trefs/tags/v2.15.0",
+            "ddd444\trefs/tags/v2.14.0-tp4lab.1",
+            "eee555\trefs/tags/v2.2.1",
+        ])
+        self.assertEqual(mod.parse_latest_semver_tag(sample, "v2.14.0"), "v2.15.0")
+        self.assertEqual(mod.parse_latest_semver_tag("aaa111\trefs/tags/v2.13.0", "v2.14.0"), "v2.14.0")
+
+    def test_refuses_http_api_to_stilldeadcode_mirror(self) -> None:
+        with self.assertRaises(RuntimeError):
+            mod.fetch_json("https://git.stilldeadco.de/api/v1/repos/radiance/radiance-ro/tags")
+
+    def test_format_pr_status_no_token_fallback(self) -> None:
+        st = mod.format_pr_status({"state": "carried_unverified", "merged": False, "error": None}, base_tag="v2.14.0")
+        self.assertIn("Carried on `v2.14.0`", st)
 
     def test_render_and_splice_idempotent(self) -> None:
         report = {
-            "checked_central": "Dec 21, 2026 at 2:50 PM CST",
-            "base_tag": "v2.12.0",
-            "base_commit": "45bdf760",
-            "latest_tag": "v2.12.1",
+            "checked_central": "Jan 1, 2027 at 2:40 PM CST",
+            "base_tag": "v2.14.0",
+            "base_commit": "9de96b5f",
+            "latest_tag": "v2.15.0",
             "new_release_available": True,
             "prs": [
                 {
-                    "number": 1589,
-                    "url": "https://codeberg.org/StillDeadcode/radiance/pulls/1589",
-                    "author": "Pearcenator (vick2djax)",
-                    "area": "MoE",
-                    "summary": "Unscoped glm_router stem",
+                    "number": 1645,
+                    "url": "https://codeberg.org/StillDeadcode/radiance/pulls/1645",
+                    "author": "gostar",
+                    "area": "libr4d / Pixtral Vision",
+                    "summary": "Sweep all M bands",
                     "state": "closed",
                     "merged": True,
                     "error": None,
                 },
                 {
-                    "number": 1592,
-                    "url": "https://codeberg.org/StillDeadcode/radiance/pulls/1592",
+                    "number": 1537,
+                    "url": "https://codeberg.org/StillDeadcode/radiance/pulls/1537",
                     "author": "gostar",
-                    "area": "libr4d",
-                    "summary": "ar_wres_write_4rank",
+                    "area": "TP4 Collectives",
+                    "summary": "all_reduce2",
                     "state": "open",
                     "merged": False,
                     "error": None,
@@ -53,7 +73,7 @@ class TestSyncUpstreamPRs(unittest.TestCase):
             ],
         }
         block = mod.render_markdown(self.manifest, report)
-        self.assertIn("[#1589](https://codeberg.org/StillDeadcode/radiance/pulls/1589)", block)
+        self.assertIn("[#1645](https://codeberg.org/StillDeadcode/radiance/pulls/1645)", block)
         self.assertIn("Merged upstream (drop on next rebase)", block)
         self.assertIn("Open upstream", block)
         self.assertIn("New upstream Radiance tag detected", block)
