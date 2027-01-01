@@ -39,6 +39,19 @@ struct ShardOff {
   int sc_max;
 };
 
+/* Wave-uniform pointer held in SGPR pairs: readfirstlane on each 32-bit half, so a
+ * global_load/store_b128 takes its base from SADDR and only a 32-bit VGPR offset,
+ * with no 64-bit VALU carry chain (v_add_co_ci_u32) in the lanes. */
+template <class T>
+__device__ __forceinline__ T* coded_u4_uniform(T* p) {
+  const uint64_t u = (uint64_t)p;
+  const uint32_t lo = (uint32_t)__builtin_amdgcn_readfirstlane((uint32_t)u);
+  const uint32_t hi = (uint32_t)__builtin_amdgcn_readfirstlane((uint32_t)(u >> 32));
+  uint64_t r;
+  asm volatile("s_mov_b64 %0, %1" : "=s"(r) : "s"(((uint64_t)hi << 32) | lo));
+  return (T*)r;
+}
+
 __device__ __forceinline__ void unpack_bf16_add(int4 raw, float* acc) {
   const unsigned w[4] = {(unsigned)raw.x, (unsigned)raw.y, (unsigned)raw.z, (unsigned)raw.w};
 #pragma unroll
@@ -207,31 +220,46 @@ __global__ void twoshot_4rank_coded_u4_kernel(
   using gu32_t  = unsigned int*;
   using gcu32_t = const unsigned int*;
 #endif
-  auto ld_u4 = [](gcu4_t p, long idx) -> uint4 {
-    const r4d_u32x4 v = p[idx];
-    return make_uint4(v.x, v.y, v.z, v.w);
-  };
-  auto ld_u4_vgpr = [](gcu4_t p, long idx) -> uint4 {
-    uint32_t zv = 0u;
 #if defined(__HIP_DEVICE_COMPILE__)
-    asm("" : "+v"(zv));
-    const __attribute__((address_space(1))) char* bp =
-        (const __attribute__((address_space(1))) char*)(p + idx) + zv;
-    const r4d_u32x4 v = *(gcu4_t)bp;
+  using gchar_t  = __attribute__((address_space(1))) char*;
+  using gcchar_t = __attribute__((address_space(1))) const char*;
 #else
-    (void)zv;
-    const r4d_u32x4 v = p[idx];
+  using gchar_t  = char*;
+  using gcchar_t = const char*;
 #endif
+  // Byte offset computed in 32-bit FIRST, then zext i32->i64 in [0,2^32): the
+  // SGPR-pair base + v_off32 form SelectGlobalSAddr matches with no 64-bit
+  // v_add_co_ci_u32 carry chain. p[idx] would GEP-scale by 16/4 into i64.
+  auto ld_u4 = [](gcu4_t p, uint32_t idx) -> uint4 {
+    const uint32_t byte_off = idx * 16u;
+    const r4d_u32x4 v = *(gcu4_t)((gcchar_t)p + (size_t)byte_off);
     return make_uint4(v.x, v.y, v.z, v.w);
   };
-  auto st_u4 = [](gu4_t p, long idx, uint4 v) {
-    p[idx] = r4d_u32x4{ v.x, v.y, v.z, v.w };
+  auto st_u4 = [](gu4_t p, uint32_t idx, uint4 v) {
+    const uint32_t byte_off = idx * 16u;
+    *(gu4_t)((gchar_t)p + (size_t)byte_off) = r4d_u32x4{ v.x, v.y, v.z, v.w };
+  };
+  auto ld_u32 = [](gcu32_t p, uint32_t idx) -> unsigned int {
+    const uint32_t byte_off = idx * 4u;
+    return *(gcu32_t)((gcchar_t)p + (size_t)byte_off);
+  };
+  auto st_u32 = [](gu32_t p, uint32_t idx, unsigned int v) {
+    const uint32_t byte_off = idx * 4u;
+    *(gu32_t)((gchar_t)p + (size_t)byte_off) = v;
+  };
+  auto ld_i4 = [](const int4* p, uint32_t idx) -> int4 {
+    const uint32_t byte_off = idx * 16u;
+    return *(const int4*)((const char*)p + (size_t)byte_off);
+  };
+  auto st_i4 = [](int4* p, uint32_t idx, int4 v) {
+    const uint32_t byte_off = idx * 16u;
+    *(int4*)((char*)p + (size_t)byte_off) = v;
   };
 
   const size_t my_slot_off = ((size_t)parity * WS + rank) * (size_t)slot_stride_bytes;
-  char* const raw_ps0 = peers.scratch[0] + my_slot_off;
-  char* const raw_ps1 = peers.scratch[1] + my_slot_off;
-  char* const raw_ps2 = peers.scratch[2] + my_slot_off;
+  char* const raw_ps0 = coded_u4_uniform(peers.scratch[0] + my_slot_off);
+  char* const raw_ps1 = coded_u4_uniform(peers.scratch[1] + my_slot_off);
+  char* const raw_ps2 = coded_u4_uniform(peers.scratch[2] + my_slot_off);
   const int rmod = (rank == 1) ? 1 : (rank == 2) ? 2 : 0;  // rank % 3, uniform SGPR
   char* pslot[NPEERS] = {
     (rmod == 0) ? raw_ps0 : (rmod == 1 ? raw_ps1 : raw_ps2),
@@ -246,12 +274,30 @@ __global__ void twoshot_4rank_coded_u4_kernel(
 
   const int my_g_len = sh.off[rank + 1] - sh.off[rank];
   const int my_c_len = (my_g_len + kCg - 1) / kCg;
-  const int4* my_in  = in4  + (size_t)sh.off[rank] * kLpg;
-  int4*       my_out = out4 + (size_t)sh.off[rank] * kLpg;
+  const int4* my_in  = coded_u4_uniform(in4  + (size_t)sh.off[rank] * kLpg);
+  int4*       my_out = coded_u4_uniform(out4 + (size_t)sh.off[rank] * kLpg);
 
-  auto wres_store = [&](size_t idx, int4 val) {
+  const int4* in4_u = coded_u4_uniform(in4);
+  const int4* u2_u  = wres.u2_4 ? coded_u4_uniform(wres.u2_4) : nullptr;
+  auto wres_u_word = [&](uint32_t idx) -> int4 {
+    const int4 a = ld_i4(in4_u, idx);
+    if (!u2_u) return a;
+    const int4 b = ld_i4(u2_u, idx);
+    const uint32_t wa[4] = { (uint32_t)a.x, (uint32_t)a.y, (uint32_t)a.z, (uint32_t)a.w };
+    const uint32_t wb[4] = { (uint32_t)b.x, (uint32_t)b.y, (uint32_t)b.z, (uint32_t)b.w };
+    uint32_t o[4];
+#pragma unroll
+    for (int q = 0; q < 4; ++q) {
+      const float s0 = arw_bf((unsigned short)wa[q]) + arw_bf((unsigned short)wb[q]);
+      const float s1 = arw_bf((unsigned short)(wa[q] >> 16)) + arw_bf((unsigned short)(wb[q] >> 16));
+      o[q] = (uint32_t)arw_rne(s0) | ((uint32_t)arw_rne(s1) << 16);
+    }
+    return make_int4((int)o[0], (int)o[1], (int)o[2], (int)o[3]);
+  };
+
+  auto wres_store = [&](uint32_t idx, int4 val) {
     if constexpr (WRES) {
-      const uint32_t u = (uint32_t)idx;
+      const uint32_t u = idx;
       const uint32_t n8 = (uint32_t)wres.n8;
       uint32_t row = __umulhi(u, wres.inv_n8);
       if (row * n8 > u) --row;
@@ -295,24 +341,24 @@ __global__ void twoshot_4rank_coded_u4_kernel(
       const int c_len = (g_len + kCg - 1) / kCg;
       const int cE = pB < c_len ? pB : c_len;
       if (pA >= cE) continue;
-      const int4* src = in4 + (size_t)sh.off[owner] * kLpg;
-      gu4_t  dst_pay   = (gu4_t)pslot[p];
-      gu4_t  dst_base  = (gu4_t)(pslot[p] + base_off_bytes);
-      gu32_t dst_spill = (gu32_t)(pslot[p] + shad_off_bytes);
+      const int4* src = coded_u4_uniform(in4 + (size_t)sh.off[owner] * kLpg);
+      gu4_t  dst_pay   = coded_u4_uniform((gu4_t)pslot[p]);
+      gu4_t  dst_base  = coded_u4_uniform((gu4_t)(pslot[p] + base_off_bytes));
+      gu32_t dst_spill = coded_u4_uniform((gu32_t)(pslot[p] + shad_off_bytes));
       for (int c = pA + wid; c < cE; c += nwarp) {
-        const long cbase = (long)c * (kNu4 * kWave) + lane;
+        const uint32_t cbase = (uint32_t)c * (uint32_t)(kNu4 * kWave) + (uint32_t)lane;
         auto enc_t = [&](int t, unsigned& b32) -> R4dArcEnc {
           const int g = c * kCg + t * kGpw + gw;
           const bool live = (g < g_len);
           const int4 v = live
-              ? (WRES ? r4d_ar_wres_u_word(in4, wres.u2_4, (int)((size_t)(sh.off[owner] + g) * kLpg + lig))
-                      : src[(size_t)g * kLpg + lig])
+              ? (WRES ? wres_u_word((uint32_t)(sh.off[owner] + g) * (uint32_t)kLpg + (uint32_t)lig)
+                      : ld_i4(src, (uint32_t)g * (uint32_t)kLpg + (uint32_t)lig))
               : make_int4(0, 0, 0, 0);
           R4dArcEnc e = r4d_arc_enc_dpp(v, live);
           b32 = pack_wave_bases(e.base);
           if (live && e.base == 0xFFu) {
             e.w[0] = (unsigned)v.x; e.w[1] = (unsigned)v.y; e.w[2] = (unsigned)v.z;
-            dst_spill[((size_t)c * 4 + t) * kWave + lane] = (unsigned)v.w;
+            st_u32(dst_spill, ((uint32_t)c * 4u + (uint32_t)t) * (uint32_t)kWave + (uint32_t)lane, (unsigned)v.w);
           }
           return e;
         };
@@ -324,7 +370,7 @@ __global__ void twoshot_4rank_coded_u4_kernel(
         st_u4(dst_pay, cbase + 1 * kWave, make_uint4(e1.w[1], e1.w[2], e2.w[0], e2.w[1]));
         const R4dArcEnc e3 = enc_t(3, b3);
         st_u4(dst_pay, cbase + 2 * kWave, make_uint4(e2.w[2], e3.w[0], e3.w[1], e3.w[2]));
-        if (lane == 0) st_u4(dst_base, c, make_uint4(b0, b1, b2, b3));
+        if (lane == 0) st_u4(dst_base, (uint32_t)c, make_uint4(b0, b1, b2, b3));
       }
     }
   };
@@ -342,21 +388,21 @@ __global__ void twoshot_4rank_coded_u4_kernel(
 #pragma unroll
     for (int p = 0; p < NPEERS; ++p) {
       const char* base = my_base + ((size_t)parity * WS + peers.rank[p]) * (size_t)slot_stride_bytes;
-      peer_pay[p]   = (gcu4_t)base;
-      peer_base[p]  = (gcu4_t)(base + base_off_bytes);
-      peer_spill[p] = (gcu32_t)(base + shad_off_bytes);
+      peer_pay[p]   = coded_u4_uniform((gcu4_t)base);
+      peer_base[p]  = coded_u4_uniform((gcu4_t)(base + base_off_bytes));
+      peer_spill[p] = coded_u4_uniform((gcu32_t)(base + shad_off_bytes));
     }
 
     for (int c = pA + wid; c < cE; c += nwarp) {
-      const long cbase = (long)c * (kNu4 * kWave) + lane;
+      const uint32_t cbase = (uint32_t)c * (uint32_t)(kNu4 * kWave) + (uint32_t)lane;
       uint4 pbase[NPEERS];
 #pragma unroll
-      for (int p = 0; p < NPEERS; ++p) pbase[p] = ld_u4_vgpr(peer_base[p], c);
+      for (int p = 0; p < NPEERS; ++p) pbase[p] = ld_u4(peer_base[p], (uint32_t)c);
 
       auto push_u4 = [&](int u, uint4 q) {
 #pragma unroll
         for (int p = 0; p < NPEERS; ++p)
-          st_u4((gu4_t)(pslot[p] + b_off_bytes), cbase + u * kWave, q);
+          st_u4(coded_u4_uniform((gu4_t)(pslot[p] + b_off_bytes)), cbase + (uint32_t)u * (uint32_t)kWave, q);
       };
 
       auto do_t = [&](int t, const unsigned int w0[NPEERS], const unsigned int w1[NPEERS],
@@ -367,13 +413,13 @@ __global__ void twoshot_4rank_coded_u4_kernel(
 #pragma unroll
         for (int e = 0; e < kEpl; ++e) acc[e] = 0.f;
         if (live) {
-          const size_t sh_idx = ((size_t)c * 4 + t) * kWave + lane;
+          const uint32_t sh_idx = ((uint32_t)c * 4u + (uint32_t)t) * (uint32_t)kWave + (uint32_t)lane;
 #pragma unroll
           for (int r = 0; r < WS; ++r) {
             int4 v;
             if (r == rank) {
-              v = WRES ? r4d_ar_wres_u_word(in4, wres.u2_4, (int)((size_t)(sh.off[rank] + g) * kLpg + lig))
-                       : my_in[(size_t)g * kLpg + lig];
+              v = WRES ? wres_u_word((uint32_t)(sh.off[rank] + g) * (uint32_t)kLpg + (uint32_t)lig)
+                       : ld_i4(my_in, (uint32_t)g * (uint32_t)kLpg + (uint32_t)lig);
             } else {
               const int pi = (r < rank) ? r : (r - 1);
               const uint4 pb = (pi == 0) ? pbase[0] : (pi == 1 ? pbase[1] : pbase[2]);
@@ -384,7 +430,7 @@ __global__ void twoshot_4rank_coded_u4_kernel(
               const unsigned rw2 = (pi == 0) ? w2[0] : (pi == 1 ? w2[1] : w2[2]);
               if (base == 0xFFu) {
                 gcu32_t sp_ptr = (pi == 0) ? peer_spill[0] : (pi == 1 ? peer_spill[1] : peer_spill[2]);
-                v = make_int4((int)rw0, (int)rw1, (int)rw2, (int)sp_ptr[sh_idx]);
+                v = make_int4((int)rw0, (int)rw1, (int)rw2, (int)ld_u32(sp_ptr, sh_idx));
               } else {
                 v = r4d_arc_dec_fast(rw0, rw1, rw2, base);
               }
@@ -394,17 +440,17 @@ __global__ void twoshot_4rank_coded_u4_kernel(
         }
         const int4 o = live ? pack_bf16_f32(acc) : make_int4(0, 0, 0, 0);
         if (live) {
-          if constexpr (WRES) wres_store((size_t)(sh.off[rank] + g) * kLpg + lig, o);
-          else                my_out[(size_t)g * kLpg + lig] = o;
+          if constexpr (WRES) wres_store((uint32_t)(sh.off[rank] + g) * (uint32_t)kLpg + (uint32_t)lig, o);
+          else                st_i4(my_out, (uint32_t)g * (uint32_t)kLpg + (uint32_t)lig, o);
         }
         R4dArcEnc e = r4d_arc_enc_dpp(o, live);
         b32_out = pack_wave_bases(e.base);
         if (live && e.base == 0xFFu) {
           e.w[0] = (unsigned)o.x; e.w[1] = (unsigned)o.y; e.w[2] = (unsigned)o.z;
-          const size_t sh_idx = ((size_t)c * 4 + t) * kWave + lane;
+          const uint32_t sh_idx = ((uint32_t)c * 4u + (uint32_t)t) * (uint32_t)kWave + (uint32_t)lane;
 #pragma unroll
           for (int p = 0; p < NPEERS; ++p)
-            ((gu32_t)(pslot[p] + b_off_bytes + shad_off_bytes))[sh_idx] = (unsigned)o.w;
+            st_u32(coded_u4_uniform((gu32_t)(pslot[p] + b_off_bytes + shad_off_bytes)), sh_idx, (unsigned)o.w);
         }
         return e;
       };
@@ -438,7 +484,7 @@ __global__ void twoshot_4rank_coded_u4_kernel(
         const uint4 bu = make_uint4(b0, b1, b2, b3);
 #pragma unroll
         for (int p = 0; p < NPEERS; ++p)
-          st_u4((gu4_t)(pslot[p] + b_off_bytes + base_off_bytes), c, bu);
+          st_u4(coded_u4_uniform((gu4_t)(pslot[p] + b_off_bytes + base_off_bytes)), (uint32_t)c, bu);
       }
     }
     }
@@ -455,13 +501,13 @@ __global__ void twoshot_4rank_coded_u4_kernel(
       if (pA >= cE) continue;
       const char* baseB = my_base +
           ((size_t)parity * WS + owner) * (size_t)slot_stride_bytes + b_off_bytes;
-      gcu4_t  src_pay   = (gcu4_t)baseB;
-      gcu4_t  src_base  = (gcu4_t)(baseB + base_off_bytes);
-      gcu32_t src_spill = (gcu32_t)(baseB + shad_off_bytes);
-      int4* dst = out4 + (size_t)sh.off[owner] * kLpg;
+      gcu4_t  src_pay   = coded_u4_uniform((gcu4_t)baseB);
+      gcu4_t  src_base  = coded_u4_uniform((gcu4_t)(baseB + base_off_bytes));
+      gcu32_t src_spill = coded_u4_uniform((gcu32_t)(baseB + shad_off_bytes));
+      int4* dst = coded_u4_uniform(out4 + (size_t)sh.off[owner] * kLpg);
       for (int c = pA + wid; c < cE; c += nwarp) {
-        const long cbase = (long)c * (kNu4 * kWave) + lane;
-        const uint4 bu = ld_u4_vgpr(src_base, c);
+        const uint32_t cbase = (uint32_t)c * (uint32_t)(kNu4 * kWave) + (uint32_t)lane;
+        const uint4 bu = ld_u4(src_base, (uint32_t)c);
         auto dec_t = [&](int t, unsigned bw, unsigned int w0, unsigned int w1, unsigned int w2) {
           const int g = c * kCg + t * kGpw + gw;
           if (g < g_len) {
@@ -469,12 +515,12 @@ __global__ void twoshot_4rank_coded_u4_kernel(
             int4 v;
             if (base == 0xFFu) {
               v = make_int4((int)w0, (int)w1, (int)w2,
-                            (int)src_spill[((size_t)c * 4 + t) * kWave + lane]);
+                            (int)ld_u32(src_spill, ((uint32_t)c * 4u + (uint32_t)t) * (uint32_t)kWave + (uint32_t)lane));
             } else {
               v = r4d_arc_dec_fast(w0, w1, w2, base);
             }
-            if constexpr (WRES) wres_store((size_t)(sh.off[owner] + g) * kLpg + lig, v);
-            else                dst[(size_t)g * kLpg + lig] = v;
+            if constexpr (WRES) wres_store((uint32_t)(sh.off[owner] + g) * (uint32_t)kLpg + (uint32_t)lig, v);
+            else                st_i4(dst, (uint32_t)g * (uint32_t)kLpg + (uint32_t)lig, v);
           }
         };
         const uint4 q0 = ld_u4(src_pay, cbase + 0 * kWave);
@@ -531,12 +577,13 @@ __global__ void twoshot_4rank_coded_u4_kernel(
 }
 
 static inline bool coded_u4_fits_slot(long n_elem, long slot_stride_bytes, const int* shard_weights = nullptr) {
-  if (n_elem < kGroup || n_elem % kGroup != 0) return false;
+  if (n_elem < kGroup || n_elem > (long)R4D_AR_TWOSHOT_WIDE_MAX_ELEMS || n_elem % kGroup != 0)
+    return false;
   long off[5];
   const long sg_l = r4d_ar_shard_table(n_elem / kGroup, 4, shard_weights, off);
   const long sc_max = (sg_l + kCg - 1) / kCg;
   const long b_off = ((sc_max * (long)kChunkBytes) + 255L) & ~255L;
-  return 2 * b_off <= slot_stride_bytes;
+  return 2 * b_off <= slot_stride_bytes && 2 * b_off <= (long)UINT32_MAX;
 }
 
 static void launch_4rank_coded_u4(const long* peer_scratch, const long* peer_flags,
@@ -571,6 +618,10 @@ static void launch_4rank_coded_u4(const long* peer_scratch, const long* peer_fla
   if (2 * b_off > slot_stride_bytes)
     throw std::runtime_error("coded_u4 ar: slot stride " + std::to_string(slot_stride_bytes) +
                              " too small (needs " + std::to_string(2 * b_off) + ")");
+  /* All chunk/group/spill offsets are uint32_t element indices (byte offset = idx * 16u):
+   * the widest message fits with huge headroom (268M BF16 elems = 536 MiB << 4 GiB). */
+  if (2 * b_off > (long)UINT32_MAX || n_elem > (long)R4D_AR_TWOSHOT_WIDE_MAX_ELEMS)
+    throw std::runtime_error("coded_u4 ar: message exceeds uint32_t offset range");
 
   int nb = (int)nblocks;
   if (nb < 1) nb = R4D_AR_NB_DESIGN;

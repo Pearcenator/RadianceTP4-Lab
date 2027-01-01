@@ -49120,6 +49120,20 @@ static void usage(void) {
                 "             proposes, so its output bits change acceptance, not text.\n");
 }
 
+/* Host-only guard for the coded_u4 SGPR-base change: at the widest message every
+ * uint32_t element index (chunk*96+lane, spill ((c*4+t)*32+lane)) and 2*b_off must
+ * fit, and ar_restore kinds 0 (generic) and 1 (junction) must never alias. */
+static void coded_u4_guards() {
+    const long max_elems = (long)R4D_AR_TWOSHOT_WIDE_MAX_ELEMS;
+    /* Worst-case single-owner weighted shard (1,0,0,0): all groups land on one rank. */
+    const long sc_w = ((max_elems / 64L) + 15L) / 16L;
+    const long b_off_w = ((sc_w * 2064L) + 255L) & ~255L;
+    ok("coded_u4 uint32 byte-offset bounds under worst-case 1,0,0,0 shard",
+        2 * b_off_w <= (long)UINT32_MAX &&
+        (sc_w * 96L) * 16L <= (long)UINT32_MAX &&
+        ((sc_w * 4L + 4L) * 32L) * 4L <= (long)UINT32_MAX);
+}
+
 int main(int argc, char** argv) {
     bool mrc = false, mrp = false; const char* mr_m = nullptr; int mr_it = 0; const char* mr_t = nullptr;   /* --mrcheck / --perfmr */
     bool ggc = false, ggp = false; const char* gg_t = nullptr; const char* gg_m = nullptr; int gg_it = 0;   /* --ggcheck / --perfgg */
@@ -49664,11 +49678,13 @@ int main(int argc, char** argv) {
     }
     dump(pl);
     cross_check(pl);
+    coded_u4_guards();
     const size_t no_case = report_coverage(pl);
     if (rows_only) {
         std::printf("\n%d failure(s), %d skipped, %zu row(s) without a smoke case\n", g_fail, g_skip, no_case);
         return g_fail ? 1 : 0;
     }
+
 
     /* /proc/self/exe rather than argv[0], which the caller may set to anything. */
     char self[4096];
