@@ -432,10 +432,11 @@ __device__ __forceinline__ void dot_run(const Ctx& c, uint32_t rt, uint32_t kph,
                     for (uint32_t m = 0; m < NR; ++m)
                         d[m] = __builtin_amdgcn_sudot4(false, (int)h, true, (int)xs[m][e], d[m], false);
                 }
-                /* the stream's position q is tile row 15 - q; exact int32 dot before scaling */
+                /* the stream's position q is tile row 15 - q; kRbBias-biased int32 bit-casts to
+                 * 12582912.0f + dot with zero v_cvt_f32_i32 (|dot| <= 128*127*63 = 1.024e6 < 2^22). */
 #pragma unroll
                 for (uint32_t m = 0; m < NR; ++m)
-                    acc[m][15u - q] = __builtin_fmaf((float)d[m], s[m], acc[m][15u - q]);
+                    acc[m][15u - q] = __builtin_fmaf(__int_as_float(d[m]), s[m], acc[m][15u - q]);
             }
         } else if (zskip) {
             /* ZSKIP, all lanes xc == 0 or xsc == 0: skip fetch + decode, but keep the
