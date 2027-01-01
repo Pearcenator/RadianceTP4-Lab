@@ -40997,6 +40997,89 @@ static void embed_lookup_planes_u4_f16_case(const Plugin& pl) {
            (long long)(M * E), (long long)nz));
 }
 
+
+/* Vec8 NF4 LUT fast path (embed_planes_vec8_u4_f16_f32): E in {256,512,1024,2048,3072},
+ * G=32, M in {1,6,16,64}, chained + unchained, bit-exact vs host reference and vs the vec4
+ * path (RADIANCE_NF4_VEC8=0). Each launch's M rows stand in for multiple heads/planes. */
+static void embed_lookup_planes_vec8_case(const Plugin& pl) {
+    if (!sel("embed_lookup_planes_bf16")) return;
+    const char* what = "embed_lookup_planes vec8 U4 LUT, f16 scale, f32 table vs host and vec4, to the bit";
+    const RadKernelInfo* r = require_row(pl, "embed_lookup_planes_bf16", what); if (!r) return;
+    static const float kNf4[16] = {
+        -1.0f, -0.6961928f, -0.52507305f, -0.39491749f, -0.28444138f, -0.18477343f,
+        -0.091050036f, 0.0f, 0.0795803f, 0.1609302f, 0.2461123f, 0.33791524f,
+        0.44070983f, 0.562617f, 0.72295684f, 1.0f };
+    const int64_t V = 521, voff = 7;
+    const float mult = 0.625f;
+    int64_t bad = 0, total = 0;
+    for (int64_t E : {256LL, 512LL, 1024LL, 2048LL, 3072LL}) {
+        for (int64_t G : {8LL, 16LL, 32LL}) {
+        std::vector<uint8_t> codes((size_t)(V * (E / 2)));
+        for (int64_t i = 0; i < (int64_t)codes.size(); ++i)
+            codes[(size_t)i] = (uint8_t)((i * 73 + (i >> 3) * 19 + E) & 0xFF);
+        std::vector<uint16_t> sc((size_t)(V * (E / G)));
+        for (int64_t i = 0; i < (int64_t)sc.size(); ++i) {
+            const uint16_t sign = (uint16_t)((i % 7 == 0) ? 0x8000u : 0u);
+            const uint16_t exp = (uint16_t)(((i + E) % 29) << 10);
+            const uint16_t man = (uint16_t)((i * 37) & 0x3FFu);
+            sc[(size_t)i] = (uint16_t)(sign | exp | man);
+        }
+        void* d_cd = dput(codes), *d_sc = dput(sc);
+        std::vector<float> tab(kNf4, kNf4 + 16);
+        void* d_tab = dput(tab);
+        for (int64_t M : {1LL, 6LL, 16LL, 64LL}) {
+            std::vector<int32_t> ids((size_t)M);
+            for (int64_t m = 0; m < M; ++m) ids[(size_t)m] = (int32_t)(voff + (m * 97 + 3) % V);
+            if (M > 2) { ids[2] = -1; ids[M - 1] = (int32_t)(voff + V); }
+            void* d_tok = dput(ids);
+            auto run_once = [&](int chain, const char* vec8_env) {
+                setenv("RADIANCE_NF4_VEC8", vec8_env, 1);
+                void* d_x = dalloc((size_t)(M * E * 2));
+                st_memset(d_x, 0xFF, (size_t)(M * E * 2));
+                std::vector<RadParam> ps = { PI("M", M), PI("n_embd", E), PI("n_vocab", V),
+                    PI("group", G), PS("dtype", "bf16"), PI("vocab_offset", voff), PF("mult", mult) };
+                if (chain) ps.push_back(PI("chain", 1));
+                std::vector<RadTensor> ts = { T(d_tok, RAD_I32, { M }), T(d_cd, RAD_U4, { V, E }),
+                    T(d_sc, RAD_F16, { V, E / G }), T(d_tab, RAD_F32, { 16 }),
+                    T(d_x, RAD_BF16, { M, E }) };
+                RadArgs a = make_args(ts, ps);
+                const int rc = r->launch(&a, nullptr);
+                st_stream_sync(nullptr);
+                std::vector<uint16_t> got((size_t)(M * E), 0);
+                dget_into(d_x, got);
+                return std::pair<int, std::vector<uint16_t>>(rc, std::move(got));
+            };
+            for (int chain : {0, 1}) {
+                auto [rc8, got8] = run_once(chain, "1");
+                auto [rc4, got4] = run_once(chain, "0");
+                setenv("RADIANCE_NF4_VEC8", "1", 1);
+                int64_t wrong = 0, nz = 0;
+                for (int64_t m = 0; m < M; ++m) {
+                    const int64_t id = (int64_t)ids[(size_t)m] - voff;
+                    for (int64_t i = 0; i < E; ++i) {
+                        uint16_t want = 0;
+                        if (id >= 0 && id < V) {
+                            const uint8_t b = codes[(size_t)(id * (E / 2) + (i >> 1))];
+                            const uint32_t nib = (b >> ((i & 1) * 4)) & 15u;
+                            want = rad_f32_to_bf16(kNf4[nib] *
+                                rad_f16_to_f32(sc[(size_t)((id * E + i) / G)]) * mult);
+                        }
+                        wrong += got8[(size_t)(m * E + i)] != want;
+                        wrong += got4[(size_t)(m * E + i)] != want;
+                        wrong += got8[(size_t)(m * E + i)] != got4[(size_t)(m * E + i)];
+                        nz += (want & 0x7FFF) != 0;
+                    }
+                }
+                bad += (rc8 != RAD_OK || rc4 != RAD_OK || wrong != 0 || nz == 0) ? 1 : 0;
+                total += 1;
+            }
+        }
+        }
+    }
+    dfree_all();
+    ok(what, bad == 0, fmt("%lld of %lld (E,M,chain) combos differ", (long long)bad, (long long)total));
+}
+
 /* ngram_ids' `ahead_ids`: the prompt following the step, hashed in the same launch. Step one runs
  * [5, 6] and [11, 42], with three more tokens of the last sequence, [7, 8, 9], in `tok` behind
  * them. Their ids must equal what step two computes for [7, 8, 9] against the window step one
@@ -45274,6 +45357,7 @@ static void device_cases(const Plugin& pl, const std::vector<int>& devs) {
     embed_lookup_q_case(pl);
     embed_lookup_planes_fp8_case(pl);
     embed_lookup_planes_u4_f16_case(pl);
+    embed_lookup_planes_vec8_case(pl);
     lora_case(pl);
     ggml_qk32_gemm_check(pl);
 

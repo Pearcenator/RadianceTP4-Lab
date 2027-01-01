@@ -1909,7 +1909,7 @@ int router_scored_vl_body(const RadArgs* a, RadStream stream) {
 #define DS_EMBED_PLANES_PARAMS                                                                     \
     const int32_t* tok, long ts, const uint8_t* codes, long rb, uint32_t cdt, const void* scale,   \
     uint32_t sdt, long sp, long ss, const void* table, uint32_t tdt, uint16_t* x, long xp, int E,  \
-    int G, long V, long voff, float mult, long M, int vec4
+    int G, long V, long voff, float mult, long M, int vec4, int vec8
 /* One code per column, per-thread invariants (group, byte/nibble position) hoisted out of the
  * row loop. The scale index and code byte still depend on the row's id, so they stay inside. */
 __device__ __forceinline__ void embed_planes_scalar(DS_EMBED_PLANES_PARAMS) {
@@ -2037,15 +2037,45 @@ __device__ __forceinline__ void embed_planes_vec4_u4_f16_f32(DS_EMBED_PLANES_PAR
         *(uint64_t*)(x + m * xp + i) = packed;
     }
 }
+
+/* Vec8 NF4 LUT path: 8 contiguous columns per thread (one uint32 = 8 nibbles), one f16 scale
+ * (G >= 8 && G % 8 == 0, so an 8-wide block lies in one scale group), shared f32 LUT, two
+ * uint64 bf16 stores. Same (s_lut[nib] * f16(scale)) * mult order and ds_bf16 rounding as
+ * embed_planes_vec4_u4_f16_f32, so bit-identical. Host gates E % 8 == 0, 4-byte code-row
+ * alignment and the env gate; vec4 remains the fallback. */
+__device__ __forceinline__ void embed_planes_vec8_u4_f16_f32(DS_EMBED_PLANES_PARAMS) {
+    __shared__ float s_lut[16];
+    if (threadIdx.x < 16u) s_lut[threadIdx.x] = ds_vload_f32((const float*)table + threadIdx.x);
+    __syncthreads();
+    const int i = (blockIdx.x * 256 + threadIdx.x) * 8;
+    if (i >= E) return;
+    const long soff = (long)(i / G) * ss;
+    const uint16_t* sp_base = (const uint16_t*)scale;
+    for (long m = blockIdx.y; m < M; m += gridDim.y) {
+        const long id = (long)tok[m * ts] - voff;
+        uint64_t lo = 0, hi = 0;
+        if (id >= 0 && id < V) {
+            const uint32_t w = *(const uint32_t*)(codes + id * rb + (i >> 1));
+            const float sc = ds_f16(ds_vload_u16(sp_base + id * sp + soff));
+#pragma unroll
+            for (int e = 0; e < 4; ++e) {
+                lo |= (uint64_t)ds_bf16(s_lut[(w >> (4 * e)) & 15u] * sc * mult) << (16 * e);
+                hi |= (uint64_t)ds_bf16(s_lut[(w >> (4 * (e + 4))) & 15u] * sc * mult) << (16 * e);
+            }
+        }
+        *(uint64_t*)(x + m * xp + i) = lo;
+        *(uint64_t*)(x + m * xp + i + 4) = hi;
+    }
+}
 __device__ __forceinline__ void embed_planes_vec4(DS_EMBED_PLANES_PARAMS) {
     if (!table && cdt == RAD_F8E4M3 && (sdt == RAD_E8M0 || sdt == RAD_F32 || sdt == RAD_BF16)) {
         embed_planes_vec4_e4m3(tok, ts, codes, rb, cdt, scale, sdt, sp, ss, table, tdt, x, xp, E, G,
-            V, voff, mult, M, vec4);
+            V, voff, mult, M, vec4, vec8);
         return;
     }
     if (table && cdt == RAD_U4 && sdt == RAD_F16 && tdt == RAD_F32 && G >= 4 && (G % 4) == 0) {
         embed_planes_vec4_u4_f16_f32(tok, ts, codes, rb, cdt, scale, sdt, sp, ss, table, tdt, x, xp,
-            E, G, V, voff, mult, M, vec4);
+            E, G, V, voff, mult, M, vec4, vec8);
         return;
     }
     const int i = (blockIdx.x * 256 + threadIdx.x) * 4;
@@ -2086,16 +2116,18 @@ __device__ __forceinline__ void embed_planes_vec4(DS_EMBED_PLANES_PARAMS) {
     }
 }
 __device__ __forceinline__ void embed_planes_run(DS_EMBED_PLANES_PARAMS) {
-    if (vec4) embed_planes_vec4(tok, ts, codes, rb, cdt, scale, sdt, sp, ss, table, tdt, x, xp, E, G,
-        V, voff, mult, M, vec4);
+    if (vec8) embed_planes_vec8_u4_f16_f32(tok, ts, codes, rb, cdt, scale, sdt, sp, ss, table, tdt, x, xp, E, G,
+        V, voff, mult, M, vec4, vec8);
+    else if (vec4) embed_planes_vec4(tok, ts, codes, rb, cdt, scale, sdt, sp, ss, table, tdt, x, xp, E, G,
+        V, voff, mult, M, vec4, vec8);
     else embed_planes_scalar(tok, ts, codes, rb, cdt, scale, sdt, sp, ss, table, tdt, x, xp, E, G,
-        V, voff, mult, M, vec4);
+        V, voff, mult, M, vec4, vec8);
 }
 template <class CH>
 __global__ __launch_bounds__(256) void embed_planes_kernel(DS_EMBED_PLANES_PARAMS) {
     if (CH::on) r4d_chain_wait_vec();
     embed_planes_run(tok, ts, codes, rb, cdt, scale, sdt, sp, ss, table, tdt, x, xp, E, G, V, voff,
-        mult, M, vec4);
+        mult, M, vec4, vec8);
     if (CH::on) r4d_chain_done();
 }
 #undef DS_EMBED_PLANES_PARAMS
@@ -2147,17 +2179,22 @@ int embed_planes_body(const RadArgs* a, RadStream stream) {
     if (rad_tensor_numel(&tok) < M || !lin_step(tok, &ts)) return R4D_NO(RAD_E_SHAPE);
     /* vec4: E%4==0, codes rows 4-byte (8-bit) or 2-byte (4-bit) aligned, output rows 8-byte
      * aligned (xp even, x 8-byte aligned). Alignment of the bases is host-checked here. */
+    const char* vec8_env = std::getenv("RADIANCE_NF4_VEC8");
+    const bool vec8_on = !(vec8_env && !std::strcmp(vec8_env, "0"));
+    const bool vec8 = vec8_on && tab && cdt == RAD_U4 && sc.dtype == RAD_F16 && tb.dtype == RAD_F32 &&
+                      G >= 8 && (G % 8 == 0) && (E % 8 == 0) && rb > 0 && (rb % 4 == 0) &&
+                      (xp % 4 == 0) && (((uintptr_t)cd.data & 3u) == 0) && (((uintptr_t)x.data & 7u) == 0);
     const bool vec4 = rb > 0 && (E % 4 == 0) &&
                       ((cdt == RAD_U4 || cdt == RAD_I4) ? (rb % 2 == 0) : (rb % 4 == 0)) &&
                       (xp % 2 == 0) &&
                       (((uintptr_t)cd.data & ((cdt == RAD_U4 || cdt == RAD_I4) ? 1u : 3u)) == 0) &&
                       (((uintptr_t)x.data & 7u) == 0);
     return R4D_CH_EMIT(ds_chain(a, M), stream, embed_planes_kernel<CH>,
-                       dim3((unsigned)((vec4 ? (E / 4) : E) + 255) / 256, grid_rows(M)), dim3(256), 0,
+                       dim3((unsigned)((vec8 ? (E / 8) : vec4 ? (E / 4) : E) + 255) / 256, grid_rows(M)), dim3(256), 0,
                        (const int32_t*)tok.data, ts, (const uint8_t*)cd.data, rb, cdt,
                        (const void*)sc.data, sc.dtype, (long)sc.stride[0], (long)sc.stride[1],
                        tab ? (const void*)tb.data : nullptr, tab ? tb.dtype : 0u,
-                       (uint16_t*)x.data, xp, (int)E, (int)G, V, voff, mult, M, vec4 ? 1 : 0);
+                       (uint16_t*)x.data, xp, (int)E, (int)G, V, voff, mult, M, vec4 ? 1 : 0, vec8 ? 1 : 0);
 }
 
 /* ==================================================================== fused chains
