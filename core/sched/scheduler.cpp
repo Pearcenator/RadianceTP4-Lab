@@ -1508,6 +1508,11 @@ std::vector<Scheduler::ReplyDue> Scheduler::take_replies_locked() {
     return std::exchange(replies_, {});
 }
 
+const Request* Scheduler::reply_request_locked(uint64_t id) const {
+    const auto it = by_id_.find(id);
+    return it == by_id_.end() ? nullptr : reqs_[(size_t)it->second]->req.get();
+}
+
 int32_t Scheduler::reserve_reply_locked(const ReplyDue& d) {
     const auto it = by_id_.find(d.id);
     int32_t cs = -1;

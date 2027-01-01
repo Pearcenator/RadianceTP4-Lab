@@ -795,6 +795,7 @@ public:
     void    set_reply_snapshot(bool on) { reply_snap_ = on; }
     bool    replies_due() const { return reply_due_.load(std::memory_order_acquire); }
     std::vector<ReplyDue> take_replies_locked();
+    const Request* reply_request_locked(uint64_t id) const;
     int32_t reserve_reply_locked(const ReplyDue& d);   /* the slot to copy into, -1 for none */
     void    finish_reply_locked(const ReplyDue& d, int32_t slot);
     void    set_cvec_cast(CvecCastState* st) { builder_.set_cvec_cast(st); }

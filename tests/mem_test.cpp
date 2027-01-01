@@ -9195,6 +9195,75 @@ TEST(a_checkpoint_carries_linear_state_and_the_window_together) {
     rad_stream_destroy(st);
 }
 
+/* The snapshot where a reply ends (checkpoint_save_reply): the live state has moved on, so the window
+ * pages come from the card, the conv window from the caller's values and the compressor's tail is
+ * blank, or NaN under `poison`. No byte of the live state is read, and a restore seeds a new
+ * sequence with the caller's values. */
+TEST(a_reply_checkpoint_takes_the_window_and_writes_the_state) {
+    if (!host_backend_or_skip("the reply checkpoint")) return;
+    Fixture f;
+    f.cfg.checkpoint_slots = 4;
+    std::vector<KVGroupInfo> g = hybrid_conv_groups();
+    g[(size_t)G_CV].decl.dtype = RAD_I32;
+    g.push_back(paged_group("swa", RAD_KV_WINDOW, 2, 16, { 7, 8 }, 64));   /* handle 4 */
+    REQUIRE_EQ(f.build_groups(g), RAD_OK);
+    const KVGroupPlan *w = f.kv.plan(4), *cv = f.kv.plan(G_CV), *gd = f.kv.plan(G_GDN);
+    REQUIRE(w && w->win_snap && cv->dtype == RAD_I32);
+    const int64_t state = gd->bytes_per_state + cv->bytes_per_state, clb = cv->bytes_per_state / cv->n_layers;
+    const int64_t page = w->bytes_per_block, lb = w->layer_bytes_per_block();
+    const int nh = (int)std::min<int64_t>(3, clb / 4);
+    REQUIRE(nh >= 1);
+    for (int64_t l = 0; l < w->n_layers; ++l)
+        for (int32_t b = 0; b < (int32_t)w->n_blocks; ++b)
+            for (int64_t i = 0; i < lb; ++i)
+                ((unsigned char*)w->base + l * w->layer_stride() + b * lb)[i] = pat(7, l, b, i);
+    f.add_ensure(1, 400);
+    fill_states(f.kv, 0);
+    std::vector<int32_t> rows;
+    REQUIRE(f.kv.window_rows(1, 400, &rows));
+    const int32_t hist[3] = { 101, -7, 100003 };
+    RadStream st = nullptr;
+    REQUIRE_EQ(rad_stream_create(&st, 0), RAD_OK);
+    for (bool poison : { false, true }) {
+        int32_t ck = -1;
+        REQUIRE_EQ(f.kv.alloc_checkpoint(&ck), RAD_OK);
+        unsigned char* blob = (unsigned char*)f.kv.checkpoint_ptr(ck);
+        std::memset(blob, 0x5A, (size_t)f.kv.checkpoint_bytes());
+        CHECK_OK(f.kv.checkpoint_save_reply(ck, rows, hist, nh, poison, st));
+        CHECK_OK(rad_stream_sync(st));
+        int64_t wrong = 0, off = 0;
+        const bool nan = poison && gd->ck_dtype == RAD_F32;
+        for (; off < gd->bytes_per_state; off += 4) {
+            uint32_t v;
+            std::memcpy(&v, blob + off, 4);
+            wrong += v != (nan ? 0x7fc00000u : 0u);
+        }
+        for (int64_t l = 0; l < cv->n_layers; ++l, off += clb) {
+            wrong += std::memcmp(blob + off, hist, (size_t)nh * 4) != 0;
+            for (int64_t i = nh * 4; i < clb; ++i) wrong += blob[off + i] != 0;
+        }
+        CHECK_EQ(off, state);
+        for (int64_t j = 0; j < w->window_blocks; ++j)
+            for (int64_t l = 0; l < w->n_layers; ++l)
+                for (int64_t i = 0; i < lb; ++i)
+                    wrong += blob[state + j * page + l * lb + i] !=
+                             (rows[(size_t)j] >= 0 ? pat(7, l, rows[(size_t)j], i) : 0x5A);
+        CHECK_EQ(wrong, 0ll);
+        /* the next ordinary save copies the state again */
+        const std::vector<int32_t> a = slots_of(f.kv, 1);
+        CHECK_OK(f.kv.checkpoint_save(a.data(), (int)a.size(), ck, st, &rows));
+        CHECK_OK(rad_stream_sync(st));
+        for (int64_t i = 0; i < clb; ++i)
+            wrong += blob[gd->bytes_per_state + i] != pat(0, G_CV * 16, a[(size_t)G_CV], i);
+        CHECK_EQ(wrong, 0ll);
+    }
+    int32_t ck = -1;
+    REQUIRE_EQ(f.kv.alloc_checkpoint(&ck), RAD_OK);
+    CHECK_EQ(f.kv.checkpoint_save_reply(ck, rows, nullptr, nh, false, st), RAD_E_INVAL);
+    CHECK_EQ(f.kv.checkpoint_save_reply(ck, rows, hist, (int)(clb / 4) + 1, false, st), RAD_E_UNSUPPORTED);
+    rad_stream_destroy(st);
+}
+
 /* ================================================================== multimodal prefix keys
  *
  * Placeholder token ids are the same for every picture, so the content key of each media span

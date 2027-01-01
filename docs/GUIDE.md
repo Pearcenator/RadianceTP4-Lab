@@ -145,7 +145,7 @@ Run `radiance --help` for the complete schema. Most commonly used keys:
 | `vision-tower-placement` | `auto` | Set `ram` to keep vision/audio encoders in host RAM and free VRAM for KV (one copy shared across TP ranks), or `disk` to leave them in the container until a picture arrives: each encode then reads them into host memory (about 1 s for 3 GiB on NVMe), holds them for the next turn (`RADIANCE_TOWER_DISK_HOLD_MS`, 30000) and releases them, so they cost no VRAM and no host RAM between pictures |
 | `num-speculative-tokens` | `auto` | Draft depth (`0` disables drafter; `auto` uses container's drafter) |
 | `draft-window` | `fixed` | `fixed` (deterministic) or `adaptive` speculative window (nondeterministic even at temperature 0 because verify width varies across steps) |
-| `reply-snapshot` | `off` | On a model with sliding-window attention, also snapshot the window where a reply ends, so the next turn does not compute the reply again. Needs `prefix-resume: nearest` and one GPU |
+| `reply-snapshot` | `off` | On a model with sliding-window attention, also snapshot the window where a reply ends, so the next turn does not compute the reply again. Needs `prefix-resume: nearest` |
 | `checkpoint-draft-window` | `false` | Include a block drafter's sliding-window KV in linear-state checkpoints so prefix hits restore it instead of re-prefilling it |
 | `draft-coupling` | off / implied | Maximal-coupling verification; `draft-depth: adaptive` and `draft-verify: traversal|block` switch it on automatically |
 | `draft-verify` | token | `token`, `block`, or `traversal`; `draft-depth: adaptive` defaults to traversal unless token/block is explicit |

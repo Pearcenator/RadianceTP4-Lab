@@ -1348,6 +1348,16 @@ private:
     /* --reply-snapshot: switch it on where it can work, and issue the copies that are due. */
     void reply_snapshot_open();
     int  save_replies(bool* issued);
+    /* A model whose linear state is known at any block boundary from the tokens alone (DeepSeek-V4.1:
+     * the Engram's token history, and compressor tails nobody reads there): why not, or null with the
+     * token table read to the host. RADIANCE_REPLY_CHECK=1 compares a prompt's snapshots with the
+     * history built here and poisons what must not be read. */
+    const char* reply_state_open();
+    bool reply_hist(const Request& r, int64_t pos, std::vector<int32_t>* out) const;
+    std::vector<int32_t> reply_map_;
+    int     reply_ctx_ = 0;
+    bool    reply_check_ = false;
+    int64_t reply_saved_ = 0, reply_checked_ = 0, reply_bad_ = 0;
     /* Before a step: a step with a checkpoint inside it arms every rank's Ctx
      * (Ctx::set_ckpt_snap); every other step disarms them. */
     int  ckpt_stage_arm(const RadBatch* b);
