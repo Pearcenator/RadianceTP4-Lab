@@ -1092,9 +1092,9 @@ int moe_params(const RadParam* p, int n_p, int operand, bool mod4, const RadEnco
             if ((mod4) || (relu2_ != 1 && relu2_ != 2)) return RAD_E_SHAPE;                        \
             if (out) {                                                                             \
                 const uint32_t dt_ = (out)->dtype;                                                 \
-                if (RAD_IQR_SYM(is_weight_dtype)(dt_) || RAD_IQR_SYM(is_scale_dtype)(dt_)) {       \
-                    const RAD_IQR_SYM(Form) fm_ = RAD_IQR_SYM(form)(dt_ & RAD_IQR_SYM(kWordMask)); \
-                    if (fm_.kind != RAD_IQR_SYM(kTrellisMad) || fm_.scale != RAD_IQR_SYM(kRowF32)  \
+                if (is_weight_dtype(dt_) || is_scale_dtype(dt_)) {                                 \
+                    const Form fm_ = form(dt_ & kWordMask);                                        \
+                    if (fm_.kind != kTrellisMad || fm_.scale != kRowF32                            \
                         || fm_.lrb != 0 || fm_.lrun < 4)                                           \
                         return RAD_E_SHAPE;                                                        \
                 }                                                                                  \
