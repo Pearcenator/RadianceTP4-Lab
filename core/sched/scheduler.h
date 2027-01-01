@@ -852,6 +852,9 @@ private:
     int64_t       admit_full_ = 0;
     bool          admit_next_step_ = false;   /* admit_one's refusal is a wait for the next step */
     LongBudget    long_budget_;              /* fixed for the lifetime of each init */
+    int           interactive_priority_ = 100; /* positive priority threshold, 0 to disable */
+    int           interactive_prefills_ = 0;   /* consecutive preferred prefill turns */
+    int64_t       decodes_at_prefill_ = 0;      /* includes decode steps issued ahead */
     enum class AdmissionFailure { None, Capacity, ExternalCapacity, Allocator };
     AdmissionFailure admission_failure_ = AdmissionFailure::None;
     bool          admission_reclaim_pending_ = false; /* eviction hit its per-step work bound */

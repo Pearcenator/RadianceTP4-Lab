@@ -15245,3 +15245,240 @@ TEST(exact_resume_splits_unaligned_budget_at_grid_boundary) {
     /* Prompts shorter than one grid chunk stay unsplit. */
     CHECK_EQ(f.sch.plan_chunk(0, 12, 19, &ckpt), 12ll);
 }
+
+/* A chat arrives after a background job has taken an entire chunk. Use
+ * distinct first tokens so a prefix hit cannot explain the first token. */
+TEST(interactive_arrival_gets_the_next_prefill_without_restarting_the_background_job) {
+    for (auto policy : {Config::SchedPolicy::Latency, Config::SchedPolicy::Throughput}) {
+        for (int interleave : {0, 1}) {
+            Fixture f(8192, 64, 4096, 32768);
+            f.prog.meta.n_ctx_train = f.cfg.max_ctx;
+            f.cfg.checkpoint_interval = 4096;
+            f.cfg.sched_policy = policy;
+            f.cfg.prefill_interleave = interleave;
+            f.cfg.busy_prefill_chunk = interleave ? 0 : 4096;
+            alignas(16) uint8_t mirror[256]{};
+            alignas(16) int32_t dummy[16]{};
+            if (interleave) {
+                // Also exercise separate prefill and decode outside the GPU ring.
+                add_stream_group(f);
+                f.cfg.kv_streams = true;
+                f.kv.streams = true;
+                f.kv.stream.host = mirror;
+                f.kv.stream.res = f.kv.stream.slot_block = f.kv.stream.slot_state = f.kv.stream.ctl = dummy;
+                f.kv.stream.block_bytes = 64;
+                f.kv.stream.slots = 8;
+            }
+            REQUIRE_OK(f.start());
+            const auto job = f.submit(24576, 8);
+            f.step_commit();
+            const auto before = f.sch.find(job)->n_computed;
+            REQUIRE_EQ(before, 4096);
+            const auto queued = f.submit(2048, 8);
+            auto chat = f.request(128, 12);
+            chat->prompt[0] = 42;
+            chat->priority = 100;
+            const auto id = f.add(std::move(chat));
+            f.step_commit();
+            REQUIRE_EQ(f.sch.find(id)->output.size(), (size_t)1);
+            CHECK_EQ(f.sch.find(job)->n_computed, before);
+            CHECK(f.sch.find(queued)->state == ReqState::Waiting);
+            for (int i = 0; i < 3; ++i) {
+                f.step_commit();
+                CHECK_EQ(f.sch.find(job)->n_computed, before);
+                CHECK_EQ(f.sch.find(id)->output.size(), (size_t)i + 2);
+            }
+            REQUIRE(f.sch.step());
+            CHECK(f.sch.plan().n_tok <= 512);
+            f.commit_plain();
+            CHECK(f.sch.find(job)->n_computed > before);
+            for (int i = 0; i < 80 && f.sch.step(); ++i) {
+                if (interleave) CHECK(f.sch.plan().phase != RAD_PHASE_MIXED);
+                f.commit_plain();
+            }
+            for (auto done : {job, queued, id}) CHECK(f.sch.find(done)->state == ReqState::Finished);
+            CHECK_EQ(f.sch.metrics().preemptions, 0);
+        }
+    }
+}
+
+TEST(interactive_prefill_yields_to_an_active_background_prompt_under_sustained_load) {
+    Fixture f;
+    f.cfg.busy_prefill_chunk = 0;
+    f.cfg.prefill_interleave = 0;
+    f.cfg.checkpoint_interval = 512;
+    REQUIRE_OK(f.start());
+    const auto job = f.submit(3840, 4);
+    f.step_commit();
+    const auto chat = f.submit(3072, 4, 100);
+    for (int i = 1; i <= 3; ++i) {
+        f.step_commit();
+        CHECK_EQ(f.sch.find(chat)->n_computed, 512 * i);
+        CHECK_EQ(f.sch.find(job)->n_computed, 512);
+    }
+    f.step_commit();
+    CHECK_EQ(f.sch.find(job)->n_computed, 1024);
+    f.step_commit();
+    CHECK_EQ(f.sch.find(chat)->n_computed, 2048);
+}
+
+TEST(interactive_long_waiter_respects_credits_and_does_not_idle_the_engine) {
+    BudgetSetting a("RADIANCE_LONG_TOKEN_BUDGET", "4096");
+    BudgetSetting b("RADIANCE_LONG_THRESHOLD", "1024");
+    Fixture f;
+    f.cfg.busy_prefill_chunk = 0;
+    f.cfg.prefill_interleave = 0;
+    f.cfg.checkpoint_interval = 512;
+    REQUIRE_OK(f.start());
+    const auto job = f.submit(3072, 4);
+    f.step_commit();
+    const auto waiting = f.submit(2048, 4, 100);
+    f.step_commit();
+    CHECK_EQ(f.sch.find(job)->n_computed, 1024);
+    CHECK(f.sch.find(waiting)->state == ReqState::Waiting);
+    const auto short_chat = f.submit(32, 4, 100);
+    f.step_commit();
+    CHECK_EQ(f.sch.find(short_chat)->output.size(), (size_t)1);
+    CHECK(f.sch.find(waiting)->state == ReqState::Waiting);
+    for (int i = 0; i < 80 && f.sch.step(); ++i) f.commit_plain();
+    for (auto done : {job, waiting, short_chat}) CHECK(f.sch.find(done)->state == ReqState::Finished);
+    CHECK_EQ(f.sch.metrics().preemptions, 0);
+}
+
+TEST(interactive_priority_can_be_disabled_and_does_not_change_ordinary_priorities) {
+    for (const char* invalid : {"-1", "high", "2147483648"}) {
+        BudgetSetting setting("RADIANCE_INTERACTIVE_PRIORITY", invalid);
+        Fixture f;
+        CHECK_EQ(f.start(), RAD_E_INVAL);
+    }
+    for (int threshold : {0, 100}) {
+        BudgetSetting setting("RADIANCE_INTERACTIVE_PRIORITY", threshold ? "100" : "0");
+        Fixture f;
+        f.cfg.busy_prefill_chunk = 0;
+        f.cfg.checkpoint_interval = 512;
+        REQUIRE_OK(f.start());
+        const auto job = f.submit(3072, 4);
+        f.step_commit();
+        const auto next = f.submit(32, 4, threshold ? 99 : 100);
+        f.step_commit();
+        CHECK_EQ(f.sch.find(job)->n_computed, 1024);
+        CHECK(f.sch.find(next)->state == ReqState::Waiting);
+    }
+}
+
+TEST(interactive_waiter_cannot_consume_the_turn_reserved_for_a_short_request_when_blocked) {
+    BudgetSetting a("RADIANCE_LONG_TOKEN_BUDGET", "4096");
+    BudgetSetting b("RADIANCE_LONG_THRESHOLD", "1024");
+    Fixture f;
+    f.cfg.busy_prefill_chunk = 0;
+    f.cfg.checkpoint_interval = 512;
+    REQUIRE_OK(f.start());
+    const auto job = f.submit(3072, 4);
+    f.step_commit();
+    const auto waiting = f.submit(2048, 4, 100);
+    const auto small = f.submit(32, 4);
+    f.step_commit();
+    CHECK_EQ(f.sch.find(small)->output.size(), (size_t)1);
+    CHECK(f.sch.find(waiting)->state == ReqState::Waiting);
+    CHECK_EQ(f.sch.find(job)->n_computed, 512);
+}
+
+TEST(interactive_yield_cannot_idle_a_runner_when_the_background_chunk_needs_more_kv) {
+    // 128 blocks of 16 tokens, all held after one ordinary and three preferred chunks.
+    Fixture f(128);
+    f.cfg.busy_prefill_chunk = 0;
+    f.cfg.prefill_interleave = 0;
+    f.cfg.checkpoint_interval = 512;
+    f.cfg.prefix_cache = false;
+    REQUIRE_OK(f.start());
+    const auto job = f.submit(1792, 4);
+    f.step_commit();
+    const auto chat = f.submit(1792, 4, 100);
+    for (int i = 0; i < 3; ++i) f.step_commit();
+    REQUIRE_EQ(f.sch.find(chat)->n_computed, 1536);
+    REQUIRE_EQ(f.sch.find(job)->n_computed, 512);
+    f.step_commit();
+    CHECK_EQ(f.sch.find(chat)->output.size(), (size_t)1);
+    for (int i = 0; i < 50 && f.sch.step(); ++i) f.commit_plain();
+    CHECK(f.sch.find(chat)->state == ReqState::Finished);
+    CHECK(f.sch.find(job)->state == ReqState::Finished);
+}
+
+TEST(interactive_requests_wait_for_a_slot_without_displacing_a_running_request) {
+    Fixture f;
+    f.cfg.max_seqs = 1;
+    REQUIRE_OK(f.start());
+    const auto job = f.submit(800, 4);
+    f.step_commit();
+    const auto id = f.submit(64, 4, 100);
+    f.step_commit();
+    CHECK(f.sch.find(id)->state == ReqState::Waiting);
+    CHECK(f.sch.find(job)->n_computed > 256);
+    for (int i = 0; i < 30 && f.sch.step(); ++i) f.commit_plain();
+    CHECK(f.sch.find(job)->state == ReqState::Finished);
+    CHECK(f.sch.find(id)->state == ReqState::Finished);
+    CHECK_EQ(f.sch.metrics().preemptions, 0);
+}
+
+TEST(interactive_fallback_does_not_retry_a_deferred_restore_in_the_same_step) {
+    Fixture f;
+    f.start_spec(7);
+    f.pc.decline_whole = true;
+    const auto prior = f.submit(160, 64);
+    f.step_commit();
+    Scheduler::BlockRow rows[4];
+    REQUIRE_EQ(f.sch.block_begin(8, 7, 0, 99, rows, 4), 1);
+    REQUIRE(f.sch.block_context(1));
+    CHECK_OK(f.sch.cancel(prior));
+    f.sch.block_end();
+    REQUIRE(f.sch.has_deferred());
+
+    const auto chat = f.submit(200, 8, 100);
+    const auto job = f.submit(64, 4);
+    CHECK(f.sch.step() == nullptr);
+    REQUIRE_EQ(f.pc.restores_whole.size(), (size_t)2);
+    CHECK(f.pc.restores_whole[1]);
+    CHECK(f.sch.find(job)->state == ReqState::Waiting);
+    CHECK(f.sch.find(chat)->state == ReqState::Waiting);
+    f.step_commit();
+    CHECK_EQ(f.sch.find(chat)->output.size(), (size_t)1);
+}
+
+TEST(interactive_decode_protects_progress_in_both_directions) {
+    Fixture f;
+    f.cfg.prefill_interleave = 0;
+    f.cfg.busy_prefill_chunk = 0;
+    f.cfg.checkpoint_interval = 512;
+    REQUIRE_OK(f.start());
+    const auto d = f.submit(64, 64);
+    f.step_commit();
+    const auto p = f.submit(3072, 4, 100);
+    int chunks = 0;
+    for (int i = 0; i < 6; ++i) {
+        REQUIRE(f.sch.step());
+        for (const StepEntry& e : f.sch.plan().e)
+            if (e.seq == p && e.is_prefill && e.n_tokens > 0) ++chunks;
+        f.commit_plain();
+    }
+    // The first chunk shares the step with a decode row. The next one
+    // ends at the checkpoint, so three chunks need not be three full batches.
+    CHECK(f.sch.find(d)->output.size() >= 4);
+    CHECK_EQ(chunks, 3);
+    CHECK_EQ(f.sch.find(p)->n_computed, 1024);
+}
+
+TEST(interactive_decode_still_allows_indivisible_background_embeddings) {
+    Fixture f(4096, 64, 2048);
+    REQUIRE_OK(f.start());
+    const auto chat = f.submit(64, 64, 100);
+    f.step_commit();
+    auto request = f.request(1024, 1);
+    request->embed = true;
+    const auto embed = f.add(std::move(request));
+    for (int i = 0; i < 3; ++i) f.step_commit();
+    REQUIRE(f.sch.step());
+    REQUIRE_EQ(f.sch.plan().e.size(), (size_t)1);
+    CHECK_EQ(f.sch.plan().e[0].seq, embed);
+    CHECK_EQ(f.sch.plan().e[0].n_tokens, 1024);
+    CHECK(f.sch.find(chat)->state == ReqState::Running);
+}
