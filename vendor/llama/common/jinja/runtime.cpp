@@ -64,8 +64,18 @@ static void ensure_key_type_allowed(const value & val) {
 // execute with error handling
 value statement::execute(context & ctx) {
     try {
-        if (ctx.exec_steps && ++(*ctx.exec_steps) > context::kMaxExecSteps) {
+        const int64_t steps = ctx.exec_steps ? ++(*ctx.exec_steps) : 0;
+        if (steps > context::kMaxExecSteps) {
             throw raised_exception("template exceeded maximum execution step budget");
+        }
+        // RADIANCE: the wall clock against a shared deadline: steps bound the count, this bounds
+        // the time. It is read every 1024th statement, not every one -- a steady_clock read per
+        // statement is a measurable cost across a suite that renders tens of thousands of
+        // templates (the unit gate's CPU budgets caught it), and between two reads a render can
+        // still only spend what the step and byte caps already bound.
+        if (ctx.deadline && ctx.exec_steps && (steps & 1023) == 0 &&
+            std::chrono::steady_clock::now() > *ctx.deadline) {
+            throw raised_exception("template exceeded maximum render wall time");
         }
         return execute_impl(ctx);
     } catch (const continue_statement::signal & /* ex */) {

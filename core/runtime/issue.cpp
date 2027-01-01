@@ -624,8 +624,16 @@ void Ctx::free_weight_tables() {
 /* Wraps issue_body with the stager's calls on a pass it armed for. before_op runs before the
  * op's tables are resolved, followed by sync_residency if the stager changed the residency table.
  * after_op runs on the op's stream, where "every reader of this weight is behind us" can be
- * recorded. */
+ * recorded.
+ *
+ * A prefetch of a weight that does not live on the card is left out: a staged layer's slot may
+ * still be filling or hold another layer, and a weight read in place would cross the link twice. */
 int Ctx::issue(rad_op h, const RadOperand* opd, int n_opd, int64_t n) {
+    if (step_status_ >= 0 && (size_t)h < plans_.size() && plans_[h].prefetch && n_opd == 1 &&
+        opd && opd[0].kind == RAD_OPK_WEIGHT && opd[0].handle > 0 &&
+        (size_t)opd[0].handle < program_->weights.size() &&
+        program_->weights[opd[0].handle].site != Site::Device)
+        return RAD_OK;
     if (!staging_) {
         const int rc = issue_body(h, opd, n_opd, n);
         if (rc < 0 || (size_t)h >= plans_.size() || plans_[h].lora_site < 0) return rc;

@@ -255,6 +255,29 @@ TEST(bucket_table_resolves_per_band) {
     CHECK_EQ(b.program().weight(w)->last_use_op, 1);
 }
 
+/* A plugin declares its prefetches behind its layers. They must not stretch a layer's use of its
+ * weights up to there, or the stager of offloaded layers sees them read all at once. */
+TEST(a_prefetch_does_not_extend_a_weights_use) {
+    NEED_PLUGIN(reg)
+    Builder b(reg, make_meta(), make_ctx());
+
+    const rad_weight first = decl_w(b, "blk.0.ffn_gate.weight");
+    const rad_weight second = decl_w(b, "blk.1.ffn_gate.weight");
+    const rad_op reads_first = decl_gemm(b, first);
+    const rad_op reads_second = decl_gemm(b, second);
+    for (const rad_weight w : { first, second }) {
+        const RadParam p[] = { RAD_INT("bytes", 4096) };
+        b.decl_op("prefetch", p, 1, &w, 1);
+    }
+    REQUIRE_EQ((int)b.program().ops.size(), 5);
+    b.finish();
+
+    CHECK_EQ(b.program().weight(first)->first_use_op, (int32_t)reads_first);
+    CHECK_EQ(b.program().weight(first)->last_use_op, (int32_t)reads_first);
+    CHECK_EQ(b.program().weight(second)->first_use_op, (int32_t)reads_second);
+    CHECK_EQ(b.program().weight(second)->last_use_op, (int32_t)reads_second);
+}
+
 TEST(an_op_with_no_ranged_parameter_is_one_band) {
     NEED_PLUGIN(reg)
     Builder b(reg, make_meta(), make_ctx());

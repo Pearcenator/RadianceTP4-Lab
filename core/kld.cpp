@@ -1060,15 +1060,11 @@ int Kld::finish() {
         docs.push_back(std::move(jd));
     }
     m["docs"] = std::move(docs);
-    const std::string tmp = dir_ + "/kld.json.tmp", path = dir_ + "/kld.json";
-    {
-        std::ofstream o(tmp);
-        o << m.dump(1) << "\n";
-        o.close();   /* flushes: a full disk fails here, not silently in the destructor */
-        if (!o) { RAD_ERR("kld: cannot write %s", tmp.c_str()); return RAD_E_IO; }
-    }
-    if (std::rename(tmp.c_str(), path.c_str()) != 0) {
-        RAD_ERR("kld: cannot rename %s: %s", tmp.c_str(), std::strerror(errno));
+    /* N2 (audit 2026-12 hardening): write_file_atomic names the temp uniquely (pid/mono/seq,
+     * O_EXCL|O_NOFOLLOW) instead of the predictable dir_/kld.json.tmp. */
+    const std::string path = dir_ + "/kld.json";
+    if (write_file_atomic(path, m.dump(1) + "\n") != RAD_OK) {
+        RAD_ERR("kld: cannot write %s: %s", path.c_str(), std::strerror(errno));
         return RAD_E_IO;
     }
     RAD_INFO("kld: reference recorded: %lld positions in %s", (long long)n_rows_, dir_.c_str());

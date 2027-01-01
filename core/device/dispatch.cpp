@@ -1231,13 +1231,17 @@ int rad_xp_supported(int device) {
     return d->xp_supported && d->xp_stream_create && d->ride && d->ride_wait && d->ride_release && d->xp_list &&
            d->xp_behind && d->alloc_uncached && d->free_uncached && d->xp_supported(device);
 }
-int rad_xp_stream_create(RadStream* out) {
-    if (const auto f = dev()->xp_stream_create) return f(out);
+int rad_xp_stream_create(RadStream* out, RadStream beside) {
+    if (const auto f = dev()->xp_stream_create) return f(out, beside);
     return RAD_E_UNSUPPORTED;
 }
 int rad_aux_stream_create(RadStream* out) {
     if (const auto f = dev()->aux_stream_create) return f(out);
     return rad_stream_create(out, 0);
+}
+int rad_stream_create_beside(RadStream* out, int high_priority, RadStream beside) {
+    if (const auto f = dev()->stream_create_beside) return f(out, high_priority, beside);
+    return rad_stream_create(out, high_priority);
 }
 int rad_ride(RadStream s, void** token) {
     if (const auto f = dev()->ride) return f(s, token);

@@ -21,13 +21,28 @@ struct string_part {
     bool is_lowercase() const;
 };
 
+// RADIANCE: the total bytes of string materialized by the render on this thread, reset at
+// the entry of every runtime::execute. A chat template is server-side attacker data: its
+// per-string operations are capped, and the step budget bounds its steps, but the sum of
+// what those two allow was not -- a for loop whose every part is a capped 64 MiB string
+// renders forever. render_bytes_add counts each materialized string and refuses the render
+// at the total cap; render_bytes_reset starts a fresh one.
+//
+// The counter is monotone within a render: intermediates count too, so the cap bounds work
+// per render as well as memory. 512 MiB is thousands of times the largest render a real
+// conversation produces. A render that needs the budget is not a template, it is a loop.
+size_t render_bytes_add(size_t bytes);
+void   render_bytes_reset();
+
 struct string {
     std::vector<string_part> parts;
     string() = default;
     string(const std::string & v, bool user_input = false) {
         parts.push_back({user_input, v});
+        render_bytes_add(v.size());
     }
     string(std::string && v, bool user_input = false) {
+        render_bytes_add(v.size());
         parts.push_back({user_input, std::move(v)});
     }
     string(int v) {

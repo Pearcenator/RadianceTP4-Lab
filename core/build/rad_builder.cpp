@@ -2984,9 +2984,13 @@ void Builder::note_v(const char* f, va_list ap) {
 void Builder::finish_weight_uses() {
     /* Declare enumerated every op and its weights in order, so the access sequence is known
      * statically and prefetch is exact (spec §5). Unresolved ops still count, which can only widen
-     * an interval (prefetch earlier, free later): the safe direction. */
+     * an interval (prefetch earlier, free later): the safe direction. The op `prefetch` does not
+     * count: it needs no bytes, the run phase leaves it out for a weight that does not live on the
+     * card (Ctx::issue), and plugins declare it behind their layers, so it would stretch every
+     * weight it names over all of them. */
     for (size_t i = 1; i < prog_.ops.size(); ++i) {
         const OpInfo& o = prog_.ops[i];
+        if (o.op == "prefetch") continue;
         for (rad_weight h : o.weights) {
             if (h == 0 || h >= prog_.weights.size()) continue;
             WeightInfo& w = prog_.weights[h];

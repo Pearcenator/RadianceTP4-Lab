@@ -57,9 +57,12 @@ __attribute__((weak)) void rad_dev_free(void* p, int) { std::free(p); }
 __attribute__((weak)) int rad_dev_set(int) { return RAD_OK; }
 static int g_fake_stream;
 __attribute__((weak)) int  rad_stream_create(RadStream* s, int) { *s = &g_fake_stream; return RAD_OK; }
+__attribute__((weak)) int  rad_stream_create_beside(RadStream* s, int p, RadStream) { return rad_stream_create(s, p); }
 __attribute__((weak)) int  rad_aux_stream_create(RadStream* s) { return rad_stream_create(s, 0); }
 __attribute__((weak)) void rad_stream_destroy(RadStream) {}
 __attribute__((weak)) int  rad_stream_sync(RadStream) { ++g_fake_stream_syncs; return RAD_OK; }
+__attribute__((weak)) void rad_aql_batch_begin(RadStream*, int) {}
+__attribute__((weak)) void rad_aql_batch_end(RadStream*, int) {}
 
 __attribute__((weak)) int rad_memcpy_async(void* d, const void* s, int64_t n, RadStream) {
     if (g_fake_copy_fail_dst && d == g_fake_copy_fail_dst) return RAD_E_DEVICE;

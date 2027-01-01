@@ -713,6 +713,13 @@ struct FleetClaimTestAccess {
         const int64_t most = grant_of(excl, 256 * MiB, p.vram_bytes * 2);
         CHECK(most > 256 * MiB);
         CHECK(most <= p.vram_free - 256 * MiB);
+        /* A pinned dedicated model never parks, so it skips the 256 MiB park cushion. */
+        const std::string pinned =
+            "models:\n  a: {model: /m/a.rad, cards: [0], pin: true}\n"
+            "  b: {model: /m/b.rad, cards: [1]}\n";
+        const int64_t pinned_most = grant_of(pinned, 256 * MiB, p.vram_bytes * 2);
+        CHECK(pinned_most > most);
+        CHECK(pinned_most <= p.vram_free);
         CHECK_EQ(grant_of("groups:\n  one: {exclusive: [a, b]}\n"
                           "models:\n  a: {model: /m/a.rad, gpu-memory-mib: 512}\n"
                           "  b: {model: /m/b.rad}\n",

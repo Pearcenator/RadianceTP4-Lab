@@ -7688,6 +7688,59 @@ TEST(mixed_four_width_pins_hot_classes_and_pools_two_spilled_in_byte_arena) {
     REQUIRE(h.enabled());
 }
 
+TEST(pool_extents_lists_the_expert_pools_ahead_of_static_pinned_classes) {
+    constexpr int kMax = 4, kStatic = kMax, kClasses = kStatic + 2;
+    constexpr int64_t kUnit = 64 * 1024;
+    const int64_t stride = align_up(kUnit, RAD_ALIGN_UNIT);
+    Fixture f;
+    Plan p;
+    std::vector<rad_weight> weights;
+    for (int i = 0; i < kClasses; ++i) {
+        const int expert = i - kStatic;
+        weights.push_back(f.weight("w." + std::to_string(i), kUnit,
+                                   expert >= 0 ? RAD_ACCESS_CONDITIONAL : RAD_ACCESS_PER_TOKEN, 0,
+                                   std::max(expert, -1)));
+        f.op("read", { weights.back() }, false);
+
+        SlabClass sc;
+        sc.name = f.prog.weights[weights.back()].name;
+        sc.kind = expert >= 0 ? 2 : i % 2;
+        sc.stride = stride;
+        sc.n_units = 1;
+        sc.n_stage = i == 0 ? 1 : 0;    /* a static class can own slab slots, too */
+        p.classes.push_back(sc);
+
+        MoveUnit mu;
+        mu.layer = 0;
+        mu.expert = std::max(expert, -1);
+        mu.access = expert >= 0 ? RAD_ACCESS_CONDITIONAL : RAD_ACCESS_PER_TOKEN;
+        mu.weights = { weights.back() };
+        mu.offset = { 0 };
+        mu.bytes = kUnit;
+        mu.tier = Tier::HostPinned;
+        mu.site = Site::DeviceStaged;
+        mu.slab_class = i;
+        p.units.push_back(mu);
+    }
+    p.weight.resize(f.prog.weights.size());
+    for (int i = 0; i < kClasses; ++i) {
+        Placement& pl = p.weight[weights[(size_t)i]];
+        pl.tier = Tier::HostPinned;
+        pl.site = Site::DeviceStaged;
+        pl.unit = i;
+        pl.bytes = kUnit;
+    }
+
+    MoverRig rig;
+    REQUIRE_EQ(rig.init(f.prog, p), RAD_OK);
+    uint64_t lo[kMax] = {}, hi[kMax] = {};
+    CHECK_EQ(rig.m.pool_extents(lo, hi, kMax), kMax);
+    for (int i = 0; i < kClasses - kStatic; ++i) {
+        const uint64_t at = (uint64_t)(uintptr_t)rig.m.unit_base(kStatic + i);
+        CHECK(at >= lo[i] && at + (uint64_t)stride <= hi[i]);
+    }
+}
+
 /* dma_batch word-ownership invariant (hy41 wedge fix): on every refusal / RAD_E_FULL path,
  * dma_batch completes armed-but-unhanded words itself and reports *words == took, so
  * rad_event_dma never leaves an unowned completion word at 1 for dma_wait_on_stream() /

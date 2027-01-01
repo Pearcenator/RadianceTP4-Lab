@@ -131,7 +131,7 @@ TEST(loading_reads_identity_and_calls_open) {
     CHECK_EQ((int)base->kind, RAD_PLUGIN_KERNEL);
     CHECK_EQ(base->version, "0.1");
     CHECK_EQ(base->n_kernels, 17);
-    CHECK_EQ(base->n_schemas, 10);
+    CHECK_EQ(base->n_schemas, 11);
 
     /* The optional open hook runs once, after load and before any selection. */
     auto open_calls = reinterpret_cast<int (*)(void)>(dlsym(base->handle, "radtest_open_calls"));
@@ -310,8 +310,9 @@ TEST(every_row_s_op_has_a_schema) {
     CHECK_OK(load(r));
     CHECK_OK(r.check_complete());
     const auto ops = r.op_names();
-    REQUIRE_EQ(ops.size(), (size_t)10);
-    CHECK_EQ(ops[0], "t_attn");
+    REQUIRE_EQ(ops.size(), (size_t)11);
+    CHECK_EQ(ops[0], "prefetch");
+    CHECK_EQ(ops[1], "t_attn");
 }
 
 /* ================================================================== op schemas */

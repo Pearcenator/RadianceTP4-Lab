@@ -187,6 +187,35 @@ TEST(a_message_dependent_generation_prompt_is_not_served_from_cache) {
     CHECK_EQ(a2.prompt, a.prompt);
 }
 
+/* F-04 (audit 2026-12): the step budget bounds a template's steps and every string operation
+ * caps its own result -- their product bounded nothing, so a loop rendering a capped-sized
+ * part per step grew memory until the process died (the CVE-2026-115911 class: a runaway
+ * template inside a model container). The total output budget refuses it as a failed render:
+ * 300 rounds of a 2 MiB message pass 512 MiB; the same template's smaller sibling renders. */
+TEST(a_runaway_render_is_refused_at_the_total_output_budget) {
+    ChatTemplate t;
+    REQUIRE(t.load("{% for i in range(300) %}{{ messages[0].content }}{% endfor %}", "", "") >= 0);
+    {
+        ChatPrompt p;
+        json msgs = json::array(
+            { { { "role", "user" }, { "content", std::string(2u << 20, 'x') } } });
+        int rc = 0;
+        std::string out = stderr_of([&] { rc = t.apply(msgs, json(), ChatOptions(), &p); });
+        CHECK(rc < 0);
+        CHECK(out.find("512 MiB output budget") != std::string::npos);
+    }
+    {
+        ChatTemplate small;
+        REQUIRE(small.load("{% for i in range(2) %}{{ messages[0].content }}{% endfor %}",
+                           "", "") >= 0);
+        ChatPrompt p;
+        json msgs = json::array(
+            { { { "role", "user" }, { "content", std::string(2u << 20, 'x') } } });
+        CHECK(small.apply(msgs, json(), ChatOptions(), &p) >= 0);
+        CHECK(p.prompt.find(std::string(2u << 20, 'x')) != std::string::npos);
+    }
+}
+
 /* A generation prompt that depends on how many messages there are, ahead of a fixed tail: each
  * request's is its own, whatever an earlier request with fewer messages rendered. */
 TEST(a_generation_prompt_counted_from_the_messages_follows_each_request) {

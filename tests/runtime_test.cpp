@@ -1421,6 +1421,30 @@ TEST(an_op_naming_no_buffer_runs_on_the_second_lane_outside_its_window) {
     }));
 }
 
+/* A prefetch only pays, and is only safe, for a weight that lives on the card: a staged layer's
+ * slot may still be filling, and a weight read in place would cross the link twice. */
+TEST(a_prefetch_is_left_out_for_a_weight_that_does_not_live_on_the_card) {
+    for (const rad::Site site : { rad::Site::Device, rad::Site::DeviceStaged,
+                                  rad::Site::DeviceZeroCopy }) {
+        Fixture f;
+        auto [w, x, y] = f.add_xyw("blk.0.w");
+        const rad_op gemm = f.add_gemm(w);
+        const rad_op prefetch = f.add_op("prefetch", "M", { 8192 }, { k_pre }, { "prefetch" },
+                                         nullptr, { w });
+        f.P.weights[w].site = site;
+        CHECK_OK(f.start());
+
+        g_rec.clear();
+        CHECK_OK(f.step(4, 0, [&](Ctx& c) {
+            const RadOperand read[1] = { RAD_W(w) };
+            CHECK_OK(c.issue(prefetch, read, 1, RAD_N_BATCH));
+            const RadOperand opd[3] = { RAD_B(x), RAD_W(w), RAD_B(y) };
+            CHECK_OK(c.issue(gemm, opd, 3, RAD_N_BATCH));
+        }));
+        CHECK_EQ(g_rec.size(), (size_t)(site == rad::Site::Device ? 2 : 1));
+    }
+}
+
 /* Operands are positional (spec §2.3), so a miscount is silent numerical garbage at the kernel,
  * not a diagnosable failure. The runtime checks the given arity against the schema. */
 TEST(operand_arity_is_checked_against_the_schema) {

@@ -769,9 +769,9 @@ public:
     }
     /* Each class's pinned pool as the card addresses it: [lo, hi) and the unit stride. At most `max`,
      * the classes with VRAM slab slots first: those are the movable units (the routed experts) the
-     * callers (the expert prefetch, the CPU tail) look for, and a model with many static pooled
-     * classes (an embedding, an encoder tower, a draft head) would otherwise fill `max` before the
-     * expert class is reached.
+     * caller (the expert prefetch) looks for, and a model with many static pooled classes (an
+     * embedding, an encoder tower, a draft head) would otherwise fill `max` before the expert class
+     * is reached.
      * For a two-frontier HostArena, each side reports only its live frontier stretch:
      *   - side 0: [dev, dev + used[0])
      *   - side 1: [dev + own_bytes - used[1], dev + own_bytes)
@@ -815,22 +815,27 @@ public:
     }
     /* Full device-addressable pinned pool extents [lo, hi) for membership-only consumers (cputail).
      * Each HostArena is emitted once covering [dev, dev + own_bytes) so moving frontiers stay inside.
-     * Sorted largest-first so large routed-expert pools are never dropped behind small rank-0 RAM slabs. */
+     * The expert classes come first (so static pooled classes like an embedding or encoder tower
+     * never fill `max` ahead of routed experts), sorted largest-first within each category. */
     int pool_extents(uint64_t* lo, uint64_t* hi, int max) const {
-        struct Ext { uint64_t lo, hi; };
+        struct Ext { uint64_t lo, hi; bool expert; };
         std::vector<Ext> exts;
         exts.reserve(host_arenas().size() + pools_.size());
         for (const HostArena* har : host_arenas())
             if (har->dev && har->own_bytes > 0) {
                 const uint64_t rlo = (uint64_t)(uintptr_t)har->dev;
-                exts.push_back({ rlo, rlo + (uint64_t)har->own_bytes });
+                exts.push_back({ rlo, rlo + (uint64_t)har->own_bytes, true });
             }
-        for (const ClassPools& cp : pools_)
+        for (size_t c = 0; c < pools_.size(); ++c) {
+            const ClassPools& cp = pools_[c];
             if (!cp.host_arena && cp.pool_dev && cp.stride > 0 && cp.pool.size() > 0) {
                 const uint64_t rlo = (uint64_t)(uintptr_t)cp.pool_dev;
-                exts.push_back({ rlo, rlo + (uint64_t)cp.pool.size() * (uint64_t)cp.stride });
+                const bool expert = plan_ && c < plan_->classes.size() && plan_->classes[c].kind == 2;
+                exts.push_back({ rlo, rlo + (uint64_t)cp.pool.size() * (uint64_t)cp.stride, expert });
             }
+        }
         std::stable_sort(exts.begin(), exts.end(), [](const Ext& a, const Ext& b) {
+            if (a.expert != b.expert) return a.expert > b.expert;
             return (a.hi - a.lo) > (b.hi - b.lo);
         });
         const int n = std::min<int>((int)exts.size(), max);

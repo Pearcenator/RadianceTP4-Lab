@@ -4,6 +4,7 @@
 #include "value.h"
 
 #include <cassert>
+#include <chrono>
 #include <ctime>
 #include <memory>
 #include <sstream>
@@ -55,11 +56,22 @@ struct context {
     int call_depth = 0;        // macro call nesting depth
     std::shared_ptr<int64_t> exec_steps; // shared statement step budget across scopes/macros
     static constexpr int64_t kMaxExecSteps = 4000000;
+    // RADIANCE: and the wall clock, shared the same way: the step budget counts steps, not the
+    // work inside one (a capped 64 MiB repetition or join is a single step), so steps alone set
+    // no bound on the time a render may take.
+    std::shared_ptr<std::chrono::steady_clock::time_point> deadline;
+    static constexpr int64_t kMaxRenderSeconds = 30;
 
     // src is optional, used for error reporting
     context(std::string src = "")
         : src(std::make_shared<std::string>(std::move(src))),
           exec_steps(std::make_shared<int64_t>(0)) {
+        // RADIANCE: a root context is a render's start: the materialized-byte budget opens
+        // fresh here (string.h). Child and caller contexts share the parent's counters and do
+        // NOT reset -- the budget's whole point is the total one render's steps sum to.
+        render_bytes_reset();
+        deadline = std::make_shared<std::chrono::steady_clock::time_point>(
+            std::chrono::steady_clock::now() + std::chrono::seconds(kMaxRenderSeconds));
         env = mk_val<value_object>();
         env->has_builtins = false; // context object has no builtins
         env->insert("true",  mk_val<value_bool>(true));
@@ -80,6 +92,7 @@ struct context {
         call_depth = parent.call_depth;
         src = parent.src;
         exec_steps = parent.exec_steps;
+        deadline = parent.deadline;
     }
 
     context(const context & caller, const value_object & base_env) : context() {
@@ -91,6 +104,7 @@ struct context {
         call_depth = caller.call_depth + 1;
         src = caller.src;
         exec_steps = caller.exec_steps;
+        deadline = caller.deadline;
     }
 
     value_object shared_env() const { return env; }
@@ -725,6 +739,9 @@ struct runtime {
     explicit runtime(context & ctx) : ctx(ctx) {}
 
     value_array execute(const program & prog) {
+        // RADIANCE: no byte-budget reset here: an execute nested inside a render (an include)
+        // shares its root context's budget, and the root context constructor is where a fresh
+        // render opens one (string.h, runtime.h's context).
         value_array results = mk_val<value_array>();
         for (const auto & stmt : prog.body) {
             value res = stmt->execute(ctx);
