@@ -1636,7 +1636,7 @@ static inline uint32_t moe_iqr_decode_ny(const Launch& g) {
     const bool wide_k = moe_iqr_wide_k(g);
     const bool two = !wide_k && g.nkb < 8u && g.N % (16u * 8u) == 0u &&
                      g.T >= kTwoTileMinRows && g.T <= kTwoTileMaxRows;
-    const bool dot_wide = g.dot_wide && !g.map && !wide_k && g.nkb >= 8u && g.T >= kOneWaveMinRows;
+    const bool dot_wide = g.dot_wide && !g.map && g.nkb >= 8u && g.T >= kOneWaveMinRows;
     const bool kw2 = !wide_k && !two && !dot_wide && g.nkb >= 8u && g.T >= 7u;
     const bool rtb2 = (g.N % 32u) == 0u;
     if (dot_wide || wide_k) return g.N / (rtb2 ? 32u : 16u);
@@ -1718,7 +1718,7 @@ int launch_form(const Launch& g, RadStream stream) {
     const bool wide_k = moe_iqr_wide_k(g);
     const bool two = !wide_k && g.nkb < 8u && g.N % (16u * 8u) == 0u &&
                      g.T >= kTwoTileMinRows && g.T <= kTwoTileMaxRows;
-    const bool dot_wide = g.dot_wide && !g.map && !wide_k && g.nkb >= 8u && g.T >= kOneWaveMinRows;
+    const bool dot_wide = g.dot_wide && !g.map && g.nkb >= 8u && g.T >= kOneWaveMinRows;
     const bool rtb2 = (g.N % 32u) == 0u;
     /* Opt-in mixed-K IQR cohort fusion (RADIANCE_IQR_MIXED_K=1, default off): short runs
      * (<= 2 rows) take whole-K tile accumulation while longer runs split K across 4 waves.
