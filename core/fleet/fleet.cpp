@@ -466,6 +466,7 @@ public:
 private:
     friend struct FleetClaimTestAccess;
     friend struct FleetConfigCheckTestAccess;
+    friend struct FleetStopAllTestAccess;
     friend struct FleetHostFillTestAccess;
     friend struct FleetHostFloorTestAccess;
     friend struct FleetLoadCancelTestAccess;
@@ -5252,13 +5253,21 @@ void Fleet::stop_all() {
     /* Signal the front to unblock any threads waiting in Front::lease() / partner_candidates()
      * before joining model serve threads (whose detach() waits for active request leases). */
     front_.begin_stop();
+    /* Signal every live engine first: an in-flight stepper must see stop_requested_ now,
+     * not after a multi-chunk prefill or load/swap behind op != kIdle. */
+    for (auto& m : models_)
+        if (m->engine) m->engine->request_stop(fc_.drain_timeout_ms);
     for (auto& m : models_) {
-        while (m->op.load() != kIdle) std::this_thread::sleep_for(std::chrono::milliseconds(20));
+        const auto deadline = std::chrono::steady_clock::now() +
+            std::chrono::milliseconds(std::max<int64_t>(fc_.drain_timeout_ms, 0));
+        while (m->op.load() != kIdle && std::chrono::steady_clock::now() < deadline)
+            std::this_thread::sleep_for(std::chrono::milliseconds(20));
+        if (m->op.load() != kIdle)
+            RAD_WARN("fleet: model %s still busy (op %d) after %lld ms drain wait; continuing teardown",
+                     m->entry.name.c_str(), m->op.load(), (long long)fc_.drain_timeout_ms);
         if (m->worker.joinable()) m->worker.join();
         join_spill(*m);
     }
-    for (auto& m : models_)
-        if (m->engine) m->engine->request_stop(fc_.drain_timeout_ms);
     for (auto& m : models_)
         if (m->serve.joinable()) m->serve.join();
     front_.stop();

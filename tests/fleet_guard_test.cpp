@@ -11,6 +11,7 @@
 #include <fstream>
 #include <optional>
 #include <sstream>
+#include <chrono>
 #include <thread>
 
 namespace rad {
@@ -28,6 +29,23 @@ struct EngineMemoryTestAccess {
 
 namespace rad::fleet {
 namespace {
+
+struct FleetStopAllTestAccess {
+    static void bounded_busy_op_returns() {
+        FleetConfig config;
+        config.models.push_back(ModelEntry{});
+        config.models[0].name = "primary";
+        config.drain_timeout_ms = 200;
+        Fleet fleet(config);
+        Fleet::Model* m = fleet.models_.front().get();
+        m->op.store(Fleet::kLoad);
+        const auto t0 = std::chrono::steady_clock::now();
+        fleet.stop_all();
+        const auto elapsed = std::chrono::duration_cast<std::chrono::milliseconds>(
+            std::chrono::steady_clock::now() - t0).count();
+        CHECK(elapsed < 5000);
+    }
+};
 
 struct FleetConfigCheckTestAccess {
     static void exercise() {
@@ -1570,6 +1588,8 @@ TEST(cards_to_itself_follows_groups_and_cards) {
 TEST(grant_gives_want_to_a_model_alone_on_its_cards) {
     rad::fleet::FleetClaimTestAccess::grant_gives_want_to_a_model_alone_on_its_cards();
 }
+TEST(stop_all_bounds_busy_op_wait) { rad::fleet::FleetStopAllTestAccess::bounded_busy_op_returns(); }
+
 TEST(check_validates_candidate_text_without_touching_file_or_fleet) {
     rad::fleet::FleetConfigCheckTestAccess::exercise();
 }

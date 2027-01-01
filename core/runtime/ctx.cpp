@@ -109,8 +109,10 @@ void Ctx::shutdown() {
                      (long long)ga_stats_.jobs, (long long)ga_stats_.matched,
                      (long long)ga_stats_.mismatched, (long long)ga_stats_.errors,
                      ga_stats_.wait_us, ga_stats_.copy_us, (long long)ga_stats_.bytes);
-    if (quiesce() < 0)
-        fatal("refusing to free a runtime context whose compute streams did not drain");
+    const bool initial_sync_failed = quiesce() < 0;
+    if (initial_sync_failed)
+        RAD_ERR("rank %d: initial compute-stream sync did not drain; continuing teardown and "
+                "re-checking before any pinned/arena memory is freed", rank_);
     async_shutdown();          /* stop persistent async host-op worker threads before teardown */
     oracle_close();
     xp_close();
@@ -129,8 +131,11 @@ void Ctx::shutdown() {
      * Drain any in-flight KV stage DMA list before the final stream sync and before the host
      * mirror or pool memory is freed. */
     kvstage_shutdown(this);
-    if (stream_) rad_stream_sync(stream_);
-    if (lane1_) rad_stream_sync(lane1_);
+    bool final_sync_failed = false;
+    if (stream_ && rad_stream_sync(stream_) < 0) final_sync_failed = true;
+    if (lane1_ && rad_stream_sync(lane1_) < 0) final_sync_failed = true;
+    if (final_sync_failed)
+        fatal("refusing to free a runtime context whose compute streams did not drain");
 
     drop_tapes();
 
