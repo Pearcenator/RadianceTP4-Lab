@@ -10680,6 +10680,25 @@ TEST(the_cache_trim_asks_for_the_shortfall_and_not_for_the_whole_cache) {
     CHECK_EQ(f.pc.evict_calls, 0);
 }
 
+/* A streamed pool has no idle tier under it, so the trim would lose what it takes: the reserve there
+ * is a sixteenth, not a quarter. */
+TEST(the_cache_trim_leaves_a_streamed_pool_fuller) {
+    for (const bool streams : { false, true }) {
+        Fixture f(/*blocks=*/40, /*states=*/64);
+        f.kv.streams = streams;
+        CHECK_OK(f.start());
+        f.pc.evict_grant = 1 << 20;
+        f.submit(160, /*max_tokens=*/1);             /* 10 blocks, finishes on the first commit */
+        f.submit(176, /*max_tokens=*/64);            /* 11 blocks each, still running after it */
+        f.submit(176, /*max_tokens=*/64);
+        CHECK(f.sch.step() != nullptr);
+        CHECK_EQ(f.kv.held_blocks(0), 32ll);         /* 8 free: short of 10, not of 2 */
+        f.commit_plain();
+        CHECK_EQ((int)f.pc.published.size(), 1);
+        CHECK_EQ((int)f.pc.trims.size(), streams ? 0 : 1);
+    }
+}
+
 /* The cache gives way to a new request as it does to a running one. With nothing running no other
  * path takes blocks back from the cache, so a pool full of finished conversations would keep the
  * request waiting forever. */

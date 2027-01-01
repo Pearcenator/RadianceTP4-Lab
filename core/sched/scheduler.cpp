@@ -1168,7 +1168,11 @@ static server::Finish finish_of(ReqState st, const std::string& reason) {
  * Live sequences count against the reserve too and can put it out of reach; evicting in LRU
  * order until it is met would drop shared entries (freeing nothing) and the conversation just
  * published. So the trim asks only for the blocks it is short, and the cache gives only what
- * frees a block without losing a conversation (PrefixCache::trim). */
+ * frees a block without losing a conversation (PrefixCache::trim).
+ *
+ * With KV streaming there is no idle tier under the pool: a streamed group's rows are its host
+ * mirror already, so what the trim takes is lost and its conversation is read again from the
+ * start. There the reserve is a sixteenth; an admission that needs more still evicts for it. */
 
 /* Drop every entry, in VRAM or not (IPrefixCache::reset): an eviction does not forget an entry
  * the idle tiers hold a copy of. */
@@ -1285,11 +1289,13 @@ void Scheduler::trim_prefix_cache(const Request* spare, int64_t spare_tokens) {
         const int64_t bs = kvgeom_.g[(size_t)g].block_size;
         if (bs > 0) entry = entry > 0 ? std::lcm(entry, bs) : bs;
     }
+    bool streams = false;
+    for (int32_t g : cg) streams = streams || kv_->stream_view(g) != nullptr;
     int64_t short_by = 0;
     for (int32_t g : cg) {
         const int64_t total = kv_->total_blocks(g), bs = kvgeom_.g[(size_t)g].block_size;
         if (total <= 0 || bs <= 0) continue;
-        const int64_t reserve = total / 4;          /* a quarter of the pool stays free */
+        const int64_t reserve = total / (streams ? 16 : 4);   /* this much of the pool stays free */
         /* Free against the carve, not free_blocks(): on an elastic pool free_blocks() is bounded
          * by the live mark, so a pool that returned its unused top would read as nearly full and
          * the trim would drain the cache for room the pool can grow back into. */
