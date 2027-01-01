@@ -1,7 +1,7 @@
 {
   "schema_version": 1,
   "build_label": "Radiance v2.14.0 + TP4-Lab Wave 1+2+3 (ABI 54, DS41 4x512K + PR #65)",
-  "updated_cst": "Jan 1, 2027 \u00b7 3:25 p.m. CST",
+  "updated_cst": "Jan 1, 2027 \u00b7 3:52 p.m. CST",
   "highlights": [
     {
       "date_cst": "Jan 1, 2027",
@@ -19,14 +19,14 @@
     {
       "date_cst": "Jan 1, 2027",
       "category": "Tooling",
-      "title": "CI kernel ISA guard, scannable dashboard highlights, and local Codeberg CLI",
+      "title": "Dashboard v2: Native-Ref KLD badges, Speed-vs-KLD frontier, per-lane dossier & CI guards",
       "stats": [
-        "0 new ttmp7",
-        "192/240 VGPR warn",
-        "ABI 54 / 0 mV"
+        "KLD ≤ 0.035 gate",
+        "Per-lane c=1..8",
+        "Zero-scroll ledger"
       ],
-      "summary": "Added a CI guard blocking new gfx1201 ttmp7 2D/3D-grid kernels with advisory VGPR warnings, wired direct macOS Keychain Codeberg/GitHub access, and redesigned this highlights panel with compact metric chips and expandable details.",
-      "details": "Hardened scripts/ci/radisa_pr_report.py to block newly introduced gfx1201 ttmp7 references on touched kernels while waiving legacy base kernels, and added advisory VGPR warnings above 192 (soft target) and 240 (5-wave cliff) without enforcing <=192 as a hard gate. Added scripts/codeberg_tool.py and macOS login Keychain support (pearce-codeberg-token) to scripts/sync_upstream_prs.py so upstream tag discovery (via a single llms.txt-safe git ls-remote --tags --refs against git.stilldeadco.de) and Codeberg PR workflows run directly from the Mac as well as aibuild. Added the Mandatory Lossless Runtime & Placement-Invariance Rule to AGENTS.md, refreshed live carried-PR statuses, and synced stale README/dashboard ROCm 10.1.0-full, 0 mV, and ABI 54 references."
+      "summary": "Upgraded the GitHub Pages dashboard and README with native-reference Mean KLD badges, a Speed-vs-KLD frontier chart, a sticky Model Dossier exposing per-lane concurrency and memory splits, a zero-scroll Run Ledger, and new CI kernel/Codeberg tooling.",
+      "details": "Added structured native-reference --kld-top 0 Mean KLD + Top-1 metadata, context lanes, KV dtype, VRAM/RAM split, effort guides, and HF/YAML links to MODEL_CATALOG (syncing history.json, README.md, and docs/index.html) while cleaning stale i8-KV, fp8-indexer, HC_QUANT_E4M3, ROCm 7.2, ABI 53, and -70 mV metadata. Rebuilt docs/index.html with scannable Recent Highlights, balanced KPIs, sticky Model Dossier (Categories, Per-Lane c=1..8, Prefill & 120K+), Spec & Effort Matrix toggle, 3-mode charts (Speed vs. KLD Frontier with 0.035 ceiling, Per-Lane Concurrency Scaling, and 14d Timeline with dashed quant-upgrade transitions), and a compact zero-scroll Run Ledger. Also landed scripts/ci/radisa_pr_report.py new-ttmp7 / soft-VGPR checks, scripts/codeberg_tool.py with macOS Keychain support, llms.txt-safe git ls-remote tag sync, and the Lossless Runtime rule in AGENTS.md."
     },
     {
       "date_cst": "Dec 31, 2026",
