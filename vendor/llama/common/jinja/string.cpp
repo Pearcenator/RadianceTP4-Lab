@@ -6,6 +6,7 @@
 #include <functional>
 #include <optional>
 #include <sstream>
+#include <stdexcept>
 #include <string>
 #include <vector>
 
@@ -36,6 +37,20 @@ bool string_part::is_lowercase() const {
 //
 // string
 //
+
+// RADIANCE: see string.h. Thread-local, reset at every runtime::execute; throwing the same
+// class a runaway template already raises is what turns the cap into a refused render.
+static thread_local size_t render_bytes = 0;
+static constexpr size_t    kRenderBytesCap = 512ull << 20;
+
+size_t render_bytes_add(size_t bytes) {
+    render_bytes += bytes;
+    if (render_bytes > kRenderBytesCap)
+        throw std::runtime_error("template render exceeds the 512 MiB output budget");
+    return render_bytes;
+}
+
+void render_bytes_reset() { render_bytes = 0; }
 
 void string::mark_input() {
     for (auto & part : parts) {
@@ -132,6 +147,13 @@ void string::mark_input_based_on(const string & other) {
 }
 
 string & string::append(const string & other) {
+    // RADIANCE: every rope growth -- the `~` and `+` operators, the gather, the parts join --
+    // comes through here, so the total render budget counts it.
+    size_t bytes = 0;
+    for (const auto & part : other.parts)
+        bytes += part.val.size();
+    if (bytes)
+        render_bytes_add(bytes);
     parts.reserve(parts.size() + other.parts.size());
     for (const auto & part : other.parts) {
         parts.push_back(part);
@@ -145,6 +167,7 @@ using transform_fn = std::function<std::string(const std::string&)>;
 static string apply_transform(string && self, const transform_fn & fn) {
     for (auto & part : self.parts) {
         part.val = fn(part.val);
+        render_bytes_add(part.val.size());  // RADIANCE: each transform materializes its parts
     }
     return std::move(self);
 }

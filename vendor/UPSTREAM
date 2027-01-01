@@ -117,6 +117,18 @@ vendor/llama/common/jinja/                   <- llama.cpp common/jinja/
                    (parser.cpp); shared execution step budget (4000000) across child/macro contexts
                    plus 262144-element array `+` and 64 MiB string `~`/`+` caps (runtime.{h,cpp});
                    overflow-safe bounded count loops in range() and slice() (value.cpp).
+                   Added 2026-12 (audit pass): the budgets' missing product. Steps times the
+                   per-string cap bounded nothing -- a loop whose every part is a capped 64 MiB
+                   string rendered until the process died (CVE-2026-115911 class) -- so every
+                   materialized string counts into one thread-local 512 MiB total per render
+                   (string.{h,cpp}: the string constructors, string::append, apply_transform;
+                   reset at every root context and every parse, so nested includes share a
+                   render's budget) and statement::execute checks a shared 30 s
+                   wall-clock deadline the scopes inherit with the step budget (runtime.{h,cpp}),
+                   read every 1024th step -- per-step clock reads measurably slowed the
+                   template-heavy test binaries; a 1024-step window is bounded work the step and
+                   byte caps already stop, against a 30 s deadline.
+                   Both refuse as a failed render, the class any malformed template already raises.
 
 vendor/llama/common/chat.{h,cpp}
 vendor/llama/common/chat-auto-parser.h
