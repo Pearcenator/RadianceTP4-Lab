@@ -217,6 +217,13 @@ void IdleTiers::note_hits(const BlockHash* keys, int64_t n, uint64_t now_ns) {
     for (int64_t i = 0; i < n; ++i) {
         auto it = recs_.find(keys[i]);
         if (it != recs_.end()) {
+            if (it->second.pending && it->second.doomed) {
+                if (it->second.reborn && it->second.reborn_hits < UINT32_MAX) {
+                    ++it->second.reborn_hits;
+                    it->second.reborn_ns = now_ns;
+                }
+                continue;
+            }
             touch(keys[i], it->second, now_ns);
             if (it->second.hits < UINT32_MAX) ++it->second.hits;
             if (it->second.hits >= min_h) queue_copy(keys[i], it->second);

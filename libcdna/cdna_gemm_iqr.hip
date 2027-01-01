@@ -1997,6 +1997,7 @@ extern "C" int64_t cdna_rad_moe_gemm_iqr_scratch(const RadArgs* a) { return moe_
     extern "C" int cdna_layout_##name(const RadParam* p, int n_p, int operand,                    \
                                       const RadEncoding* enc, const int* sel, const RadTensor* pl,\
                                       int n, RadLayout* out) {                                    \
+        if (rad_param_getdim(p, n_p, "relu2", 0) != 0) return RAD_E_SHAPE;                        \
         MoeParams v;                                                                              \
         const int rc = moe_params(p, n_p, operand, mod4, &v);                                     \
         return rc != RAD_OK ? rc : cdna_layout_gemm_nt_q_iqr(v.p, v.n, v.operand, enc, sel, pl, n, out); \

@@ -60,7 +60,7 @@ static int avx_moe_cb_layout(const RadParam* p, int n_p, int operand, const RadE
                              const int* sel, const RadTensor* pl, int n, RadLayout* out) {
     for (int i = 0; i < n_p; ++i)
         if (p[i].key && std::strcmp(p[i].key, "relu2") == 0 && p[i].ival != 0)
-            return RAD_E_UNSUPPORTED;
+            return RAD_E_SHAPE;
     return rad_host_planes::host_moe_cb_layout<false>(p, n_p, operand, enc, sel, pl, n, out);
 }
 
