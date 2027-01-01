@@ -29,7 +29,7 @@
 <text class="col" x="806" y="99">PREFILL 64K (TOK/S)</text>
 <circle cx="33" cy="130" r="4" fill="#e5484d" />
 <text class="mname" x="44" y="134">Qwen 4 35B OpenCast</text>
-<text class="mmeta" x="44" y="150" clip-path="url(#model-col)">IQ6R + MTP-11 + OpenCast v2</text>
+<text class="mmeta" x="44" y="150" clip-path="url(#model-col)">IQ6R + MTP-11 + OpenCast v5.8b (ABI 54) · all_vram · bf16 KV</text>
 <text class="mmeta" x="44" y="165" clip-path="url(#model-col)">qwen4-35b-a3b-iq6r-long-mtp.rad</text>
 <rect class="track" x="396" y="132" width="312" height="16" rx="4" />
 <rect x="396" y="132" width="312.0" height="16" rx="4" fill="#e5484d" />
@@ -42,7 +42,7 @@
 <line class="grid" x1="28" y1="176" x2="1182" y2="176" />
 <circle cx="33" cy="192" r="4" fill="#38bdf8" />
 <text class="mname" x="44" y="196">Mistral Nano 95B</text>
-<text class="mmeta" x="44" y="212" clip-path="url(#model-col)">IQ8R 4.71 bpw · all_vram · MTP-4 · 512K KV</text>
+<text class="mmeta" x="44" y="212" clip-path="url(#model-col)">IQ8R 4.71 bpw · all_vram · MTP-4 · 8×512K bf16 KV</text>
 <text class="mmeta" x="44" y="227" clip-path="url(#model-col)">nemochonk-nano-95b-iq8r-4.71bpw-v1.rad</text>
 <rect class="track" x="396" y="194" width="312" height="16" rx="4" />
 <rect x="396" y="194" width="259.3" height="16" rx="4" fill="#e5484d" />
@@ -55,7 +55,7 @@
 <line class="grid" x1="28" y1="238" x2="1182" y2="238" />
 <circle cx="33" cy="254" r="4" fill="#f97316" />
 <text class="mname" x="44" y="258">Qwen 3.8 Flash Next</text>
-<text class="mmeta" x="44" y="274" clip-path="url(#model-col)">IQR-V4 · all_vram · i8 KV</text>
+<text class="mmeta" x="44" y="274" clip-path="url(#model-col)">IQR-V4 · all_vram · 8×256K bf16 KV</text>
 <text class="mmeta" x="44" y="289" clip-path="url(#model-col)">qwen3.8-next-flash-iqr-v4.rad</text>
 <rect class="track" x="396" y="256" width="312" height="16" rx="4" />
 <rect x="396" y="256" width="229.2" height="16" rx="4" fill="#e5484d" />
@@ -81,7 +81,7 @@
 <line class="grid" x1="28" y1="362" x2="1182" y2="362" />
 <circle cx="33" cy="378" r="4" fill="#22c55e" />
 <text class="mname" x="44" y="382">Hy4.1 Flash</text>
-<text class="mmeta" x="44" y="398" clip-path="url(#model-col)">IQR-V4 4.66 bpw · DFly2.1-5 · 256K i8 KV</text>
+<text class="mmeta" x="44" y="398" clip-path="url(#model-col)">IQR-V4 4.66 bpw · DFly2.1-5 · 8×256K bf16 KV · exact indexer</text>
 <text class="mmeta" x="44" y="413" clip-path="url(#model-col)">hy41-flash-iqr-v4-4.66bpw.rad</text>
 <rect class="track" x="396" y="380" width="312" height="16" rx="4" />
 <rect x="396" y="380" width="127.5" height="16" rx="4" fill="#e5484d" />
@@ -94,7 +94,7 @@
 <line class="grid" x1="28" y1="424" x2="1182" y2="424" />
 <circle cx="33" cy="440" r="4" fill="#ec4899" />
 <text class="mname" x="44" y="444">Mistral Flash 422B v2</text>
-<text class="mmeta" x="44" y="460" clip-path="url(#model-col)">Pruned IQ3R-4R 3.60 bpw (0% u2) · MTP-5 + Suffix</text>
+<text class="mmeta" x="44" y="460" clip-path="url(#model-col)">Pruned IQ3R-4R 3.60 bpw (0% u2) · MTP-5 + Suffix · 4×256K bf16 KV</text>
 <text class="mmeta" x="44" y="475" clip-path="url(#model-col)">nemochonk-flash-422b-pruned-iq3r-4r-3.60bpw-v2.rad</text>
 <rect class="track" x="396" y="442" width="312" height="16" rx="4" />
 <rect x="396" y="442" width="101.5" height="16" rx="4" fill="#e5484d" />
@@ -107,7 +107,7 @@
 <line class="grid" x1="28" y1="486" x2="1182" y2="486" />
 <circle cx="33" cy="502" r="4" fill="#14b8a6" />
 <text class="mname" x="44" y="506">Hemmingway 1.5</text>
-<text class="mmeta" x="44" y="522" clip-path="url(#model-col)">IQ4R-S · TP2 all_vram · MTP-5</text>
+<text class="mmeta" x="44" y="522" clip-path="url(#model-col)">IQ4R-S · TP2 all_vram · MTP-5 · 4×256K bf16 KV</text>
 <text class="mmeta" x="44" y="537" clip-path="url(#model-col)">hemmingway-1.5-iq4r-s-tool-tail-mtp-gptq.rad</text>
 <rect class="track" x="396" y="504" width="312" height="16" rx="4" />
 <rect x="396" y="504" width="91.4" height="16" rx="4" fill="#e5484d" />
@@ -122,7 +122,7 @@
 <text class="mname" x="44" y="568">DeepSeek V4.1 Compact 2.48 bpw</text>
 <rect class="live" x="206" y="557" width="40" height="15" rx="7.5" />
 <text class="live-txt" x="226" y="567.5" text-anchor="middle">LIVE</text>
-<text class="mmeta" x="44" y="584" clip-path="url(#model-col)">V3 Compact 2.48 bpw (0% down=u2) · RAM NF4 Engram · MXFP4 DSpark</text>
+<text class="mmeta" x="44" y="584" clip-path="url(#model-col)">V3 Compact 2.48 bpw (0% down=u2) · RAM NF4 Engram · 4×512K fp8 KV</text>
 <text class="mmeta" x="44" y="599" clip-path="url(#model-col)">deepseek-v4.1-flash-1214-compact-iqr-2.48bpw-nf4engram-v3.rad</text>
 <rect class="track" x="396" y="566" width="312" height="16" rx="4" />
 <rect x="396" y="566" width="67.9" height="16" rx="4" fill="#e5484d" />
@@ -133,9 +133,9 @@
 <text class="val" x="1106" y="578">5,967</text>
 <text class="valm" x="806" y="594">@64K cold prompt</text>
 <line class="grid" x1="28" y1="610" x2="1182" y2="610" />
-<circle cx="33" cy="626" r="4" fill="#eab308" />
+<circle cx="33" cy="626" r="4" fill="#a855f7" />
 <text class="mname" x="44" y="630">DeepSeek V4.1 Flagship 3.19 bpw</text>
-<text class="mmeta" x="44" y="646" clip-path="url(#model-col)">V3 Flagship 3.19 bpw (0% u2) · Disk FP8 Engram · MXFP4 DSpark</text>
+<text class="mmeta" x="44" y="646" clip-path="url(#model-col)">V3 Flagship 3.19 bpw (0% u2) · Disk FP8 Engram · 4×512K fp8 KV</text>
 <text class="mmeta" x="44" y="661" clip-path="url(#model-col)">deepseek-v4.1-flash-1214-iq3r-4r-3.19bpw-fp8engram-v3.rad</text>
 <rect class="track" x="396" y="628" width="312" height="16" rx="4" />
 <rect x="396" y="628" width="41.4" height="16" rx="4" fill="#e5484d" />

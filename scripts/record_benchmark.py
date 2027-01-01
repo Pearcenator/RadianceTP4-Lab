@@ -34,50 +34,154 @@ MODEL_CATALOG: dict[str, dict[str, Any]] = {
     "qwen4-35b-opencast": {
         "name": "Qwen 4 35B OpenCast",
         "short": "Qwen 4 35B",
-        "quant": "IQ6R + MTP-11 + OpenCast v2",
+        "quant": "IQ6R + MTP-11 + OpenCast v5.8b (ABI 54) · all_vram · bf16 KV",
         "file": "qwen4-35b-a3b-iq6r-long-mtp.rad",
         "tp": 4,
         "config": "configs/tp4-qwen4-35b-opencast.yaml",
         "color": "#e5484d",
-        "role": "35B-A3B MoE (`IQ6R` + MTP-11 + OpenCast `4.1.0`)",
-        "weights_md": "Local IQ6R + `.ocast` v2 (or [StillDeadcode IQ8R-RTN](https://huggingface.co/StillDeadcode/qwen4-35b-a3b-iq8r-rtn))",
-        "readme_notes": "5p (`4K/48G/tip-only`, `HC_QUANT_E4M3=1`), `p99 12.0 ms`, `19.57 GiB` KV",
+        "role": "35B-A3B MoE (`IQ6R` + MTP-11 + OpenCast `v5.8b`, `all_vram`, `bf16` KV)",
+        "weights_md": "Local IQ6R + `.ocast` v5.8b (or [StillDeadcode IQ8R-RTN](https://huggingface.co/StillDeadcode/qwen4-35b-a3b-iq8r-rtn))",
+        "readme_notes": "5p (`4K/48G/tip-only`, exact BF16 hyper-connections), `p99 12.0 ms`, `19.57 GiB` KV *(Dec 28 run predates exact-HC update)*",
+        "kld": {
+            "status": "tbd",
+            "mean": None,
+            "top1_pct": None,
+            "scope": "Pending unsteered --kld-top 0",
+            "note": "Local TP4 bf16-KV --kld-top 0 run queued on base IQ6R with control-vector: off (OpenCast steering intentionally shifts logits).",
+        },
+        "specs": {
+            "params_b": 35,
+            "bpw": None,
+            "size_gb": 29.0,
+            "lanes": 8,
+            "ctx_k": 256,
+            "kv_dtype": "bf16",
+            "prefix_gib": 48,
+            "residency": "100% VRAM (all_vram · ~7.3 GiB/card + 19.6 GiB/card KV)",
+            "boot_s": 12,
+            "best_for": "Ultra-fast local coding, rapid edits & high-concurrency worker swarms",
+            "effort": "high / xhigh (max maps to xhigh)",
+            "max_seqs_note": "8 concurrent lanes with 19.57 GiB/card KV headroom; scales past 1,200 tok/s at c=8.",
+            "long_ctx_note": "Holds 14,036 tok/s cold 64K prefill and 48 GiB prefix cache; stays fast across long sessions in all_vram.",
+        },
+        "links": {
+            "hf": "https://huggingface.co/StillDeadcode/qwen4-35b-a3b-iq8r-rtn",
+            "config": "https://github.com/Pearcenator/RadianceTP4-Lab/blob/main/configs/tp4-qwen4-35b-opencast.yaml",
+        },
     },
     "qwen38-flash-next": {
         "name": "Qwen 3.8 Flash Next",
         "short": "Qwen 3.8 Flash",
-        "quant": "IQR-V4 · all_vram · i8 KV",
+        "quant": "IQR-V4 · all_vram · 8×256K bf16 KV",
         "file": "qwen3.8-next-flash-iqr-v4.rad",
         "tp": 4,
         "config": "configs/tp4-qwen38-flash-next.yaml",
         "color": "#f97316",
-        "role": "MoE (`IQR-V4`, 114 GiB, `all_vram`, i8 KV)",
+        "role": "MoE (`IQR-V4`, 114 GiB, `all_vram`, `bf16` KV)",
         "weights_md": "[StillDeadcode/qwen3.8-next-flash-iqr-v4](https://huggingface.co/StillDeadcode/qwen3.8-next-flash-iqr-v4)",
-        "readme_notes": "5p (`4K/n9`, `prefill-span: 4`, `tip-only`), `10.58 GiB/card` KV, `p99 14.9 ms`, `c=8 767.8`",
+        "readme_notes": "5p (`4K/n9`, `prefill-span: 4`, `tip-only`, `bf16` KV), `p99 14.9 ms`, `c=8 799.4` *(Dec 28 run predates bf16 KV switch)*",
+        "kld": {
+            "status": "tbd",
+            "mean": None,
+            "top1_pct": None,
+            "scope": "Pending local TP4 bf16-KV run",
+            "note": "Local TP4 bf16-KV --kld-top 0 run queued (upstream StillDeadcode TP2 i8-KV card reports 0.0224 Asst / 94.93% Top-1).",
+        },
+        "specs": {
+            "params_b": 235,
+            "bpw": None,
+            "size_gb": 113.3,
+            "lanes": 8,
+            "ctx_k": 256,
+            "kv_dtype": "bf16",
+            "prefix_gib": 32,
+            "residency": "100% VRAM (all_vram · ~28.3 GiB/card)",
+            "boot_s": 22,
+            "best_for": "Fast all-VRAM medium-large MoE for parallel coding and reasoning",
+            "effort": "high / xhigh (max maps to xhigh)",
+            "max_seqs_note": "8 concurrent lanes in all_vram; hits 799.4 tok/s aggregate at c=8.",
+            "long_ctx_note": "7,716 tok/s cold 64K prefill with zero host-RAM expert traffic.",
+        },
+        "links": {
+            "hf": "https://huggingface.co/StillDeadcode/qwen3.8-next-flash-iqr-v4",
+            "config": "https://github.com/Pearcenator/RadianceTP4-Lab/blob/main/configs/tp4-qwen38-flash-next.yaml",
+        },
     },
     "mistral-nano-95b": {
         "name": "Mistral Nano 95B",
         "short": "Mistral Nano 95B",
-        "quant": "IQ8R 4.71 bpw · all_vram · MTP-4 · 512K KV",
+        "quant": "IQ8R 4.71 bpw · all_vram · MTP-4 · 8×512K bf16 KV",
         "file": "nemochonk-nano-95b-iq8r-4.71bpw-v1.rad",
         "tp": 4,
         "config": "configs/tp4-nemochonk-nano-allvram.yaml",
         "color": "#38bdf8",
-        "role": "95B-A7B latent MoE (`IQ8R` `4.71 bpw`, `all_vram`, MTP-4, 512K KV)",
+        "role": "95B-A7B latent MoE (`IQ8R` `4.71 bpw`, `all_vram`, MTP-4, `8×512K` `bf16` KV)",
         "weights_md": "[Pearcenator/NemoChonk-Nano-95B-IQ8R-4.71bpw-Radiance](https://huggingface.co/Pearcenator/NemoChonk-Nano-95B-IQ8R-4.71bpw-Radiance) (or [StillDeadcode IQ8R-RTN](https://huggingface.co/StillDeadcode/mistral-5-nano-iq8r-rtn))",
-        "readme_notes": "5p Dec 26 (Hero #549 prefetch + GDP route-ahead, multi-block `sample_topk`, `512K` ctx), `p99 9.1 ms`, `c=8 943.6`",
+        "readme_notes": "5p Dec 28 (`bf16` KV, Hero #549 prefetch + GDP route-ahead, `8×512K`), `p99 9.1 ms`, `c=8 943.6`",
+        "kld": {
+            "status": "qualified",
+            "mean": 0.00815,
+            "top1_pct": 94.25,
+            "scope": "539-pos preview (re-verify 64K bf16)",
+            "note": "Full 262K vocab vs native BF16-trunk + MXFP4-expert checkpoint over 539 pos (prior fp8 KV). Full 64K bf16-KV pass queued.",
+        },
+        "specs": {
+            "params_b": 95,
+            "bpw": 4.71,
+            "size_gb": 54.9,
+            "lanes": 8,
+            "ctx_k": 512,
+            "kv_dtype": "bf16",
+            "prefix_gib": 16,
+            "residency": "100% VRAM (~13.0 GiB/card weights + RAM vision tower)",
+            "boot_s": 14,
+            "best_for": "High-speed all-VRAM swarms, algorithms, and 512K context worker pools",
+            "effort": "high default (max for xhigh)",
+            "max_seqs_note": "8 × 512K lanes fit entirely in VRAM with 943.6 tok/s aggregate at c=8.",
+            "long_ctx_note": "12,785 tok/s cold 64K prefill with 41 ms TTFT and native 512K window.",
+        },
+        "links": {
+            "hf": "https://huggingface.co/Pearcenator/NemoChonk-Nano-95B-IQ8R-4.71bpw-Radiance",
+            "config": "https://github.com/Pearcenator/RadianceTP4-Lab/blob/main/configs/tp4-nemochonk-nano-allvram.yaml",
+        },
     },
     "hy4.1-flash": {
         "name": "Hy4.1 Flash",
         "short": "Hy4.1 Flash",
-        "quant": "IQR-V4 4.66 bpw · DFly2.1-5 · 256K i8 KV",
+        "quant": "IQR-V4 4.66 bpw · DFly2.1-5 · 8×256K bf16 KV · exact indexer",
         "file": "hy41-flash-iqr-v4-4.66bpw.rad",
         "tp": 4,
         "config": "configs/tp4-hy41-flash.yaml",
         "color": "#22c55e",
-        "role": "220B MoE + Engram + DFly2.1 (`4.66 bpw` IQR-V4 `v2`, 165 GB, 256K i8 KV)",
+        "role": "220B MoE + Engram + DFly2.1 (`4.66 bpw` IQR-V4 `v2`, 165 GB, `bf16` KV)",
         "weights_md": "[Pearcenator/HY4.1-Flash-IQR-4.66bpw-Radiance](https://huggingface.co/Pearcenator/HY4.1-Flash-IQR-4.66bpw-Radiance)",
-        "readme_notes": "5p (`spec=5`, `mb=8k`, `hp=24576`, `RADIANCE_HY4_INDEXER=fp8`), `p99 16.6 ms`, `non-DSA-flip KLD ~0.0103` (`97.9%` top-1; `64K sparse-DSA mean KLD 0.07703` / `94.35%` top-1)",
+        "readme_notes": "5p (`spec=5`, `mb=8k`, `hp=24576`, exact BF16 indexer + `bf16` KV; Dec 28 speed run predates exact+bf16 switch), `p99 16.6 ms`, `non-DSA-flip KLD ~0.0103` (`97.9%` Top-1; `64K sparse-DSA 0.07703` under old `i8` KV — re-verify queued)",
+        "kld": {
+            "status": "qualified",
+            "mean": 0.0103,
+            "top1_pct": 97.9,
+            "scope": "non-DSA-flip (re-verify exact+bf16)",
+            "note": "Prior i8-KV/fp8-indexer pass: ~0.0103 non-DSA-flip (97.9% Top-1), 0.07703 64K sparse-DSA top-k boundary flips (94.35% Top-1). Re-verify on bf16 KV + exact indexer queued.",
+        },
+        "specs": {
+            "params_b": 220,
+            "bpw": 4.66,
+            "size_gb": 165.0,
+            "lanes": 8,
+            "ctx_k": 256,
+            "kv_dtype": "bf16",
+            "prefix_gib": 16,
+            "residency": "VRAM + 24 GiB pinned host expert pool (RAM Engram)",
+            "boot_s": 28,
+            "best_for": "Fast prose, multilingual grounding, and medium-size reasoning",
+            "effort": "high default (off maps to no_think)",
+            "max_seqs_note": "8 × 256K lanes in bf16 KV; scales to 441 tok/s at c=8.",
+            "long_ctx_note": "6,076 tok/s cold 64K prefill; switched to exact BF16 sparse indexer on Dec 31.",
+        },
+        "links": {
+            "hf": "https://huggingface.co/Pearcenator/HY4.1-Flash-IQR-4.66bpw-Radiance",
+            "config": "https://github.com/Pearcenator/RadianceTP4-Lab/blob/main/configs/tp4-hy41-flash.yaml",
+        },
     },
     "hy4-flash-ar": {
         "name": "Hy4 Flash Auto Router",
@@ -102,54 +206,158 @@ MODEL_CATALOG: dict[str, dict[str, Any]] = {
     "mistral-flash-422b": {
         "name": "Mistral Flash 422B v2",
         "short": "Mistral Flash v2",
-        "quant": "Pruned IQ3R-4R 3.60 bpw (0% u2) · MTP-5 + Suffix",
+        "quant": "Pruned IQ3R-4R 3.60 bpw (0% u2) · MTP-5 + Suffix · 4×256K bf16 KV",
         "file": "nemochonk-flash-422b-pruned-iq3r-4r-3.60bpw-v2.rad",
         "tp": 4,
         "config": "configs/tp4-nemochonk-flash-3.60bpw-256gb.yaml",
         "color": "#ec4899",
-        "role": "422B-A24B latent MoE (`IQ3R-4R` `3.60 bpw`, `0% u2`, 173.6 GB, `0.01142` KLD)",
+        "role": "422B-A24B latent MoE (`IQ3R-4R` `3.60 bpw`, `0% u2`, 173.6 GB, `4×256K` `bf16` KV)",
         "weights_md": "[Pearcenator/NemoChonk-Flash-422B-Pruned-IQ3R-4R-3.60bpw-Radiance](https://huggingface.co/Pearcenator/NemoChonk-Flash-422B-Pruned-IQ3R-4R-3.60bpw-Radiance)",
         "extra_config_md": " / [`1M Streaming`](configs/tp4-nemochonk-flash-1m-8lane-256gib.yaml) / [`TP2 192G`](configs/tp2-nemochonk-flash-192gib.yaml)",
-        "readme_notes": "20p Dec 29 (`copyless-residents`, `0.01142` native KLD / `96.56%` Top-1, `8` lanes), `p99 23.5 ms`, `c=4 279.3`, `c=8 332.3`",
+        "readme_notes": "20p Dec 29 (`copyless-residents`, `4×256K` `bf16` KV; separate `1M 8-lane` streaming preset), `p99 23.5 ms`, `c=4 279.3`, `c=8 332.3`",
+        "kld": {
+            "status": "verified",
+            "mean": 0.01142,
+            "top1_pct": 96.56,
+            "scope": "64K full-vocab",
+            "note": "Full-vocab --kld-top 0 vs native unpruned 422B BF16/MXFP4 checkpoint (bf16 KV, 0% u2; 0.00719 across 9 assistant domains).",
+        },
+        "specs": {
+            "params_b": 422,
+            "bpw": 3.60,
+            "size_gb": 173.6,
+            "lanes": 4,
+            "ctx_k": 256,
+            "kv_dtype": "bf16",
+            "prefix_gib": 16,
+            "residency": "VRAM ~96 GiB + RAM ~78 GiB experts (host-pool 152 GiB)",
+            "boot_s": 34,
+            "best_for": "Short-context parallel workers, SQL/TypeScript loops, and structured planning",
+            "effort": "high default (max for xhigh)",
+            "max_seqs_note": "Production bf16 preset sets 4 × 256K lanes for hot VRAM experts; 8-lane 1M streaming config available separately.",
+            "long_ctx_note": "Runs 147.8 tok/s on short BetterBench, settling near 94–105 tok/s on 120K+ deep reasoning turns under heavy bf16 KV (41–44 s cold 125K re-prefill).",
+        },
+        "links": {
+            "hf": "https://huggingface.co/Pearcenator/NemoChonk-Flash-422B-Pruned-IQ3R-4R-3.60bpw-Radiance",
+            "config": "https://github.com/Pearcenator/RadianceTP4-Lab/blob/main/configs/tp4-nemochonk-flash-3.60bpw-256gb.yaml",
+        },
     },
     "hemmingway-1.5": {
         "name": "Hemmingway 1.5",
         "short": "Hemmingway 1.5",
-        "quant": "IQ4R-S · TP2 all_vram · MTP-5",
+        "quant": "IQ4R-S · TP2 all_vram · MTP-5 · 4×256K bf16 KV",
         "file": "hemmingway-1.5-iq4r-s-tool-tail-mtp-gptq.rad",
         "tp": 2,
         "config": "configs/tp4-hemmingway-1.5.yaml",
         "color": "#14b8a6",
-        "role": "27B human-prose fine-tune (`IQ4R-S`, 15 GB, TP2 `all_vram`)",
+        "role": "27B human-prose fine-tune (`IQ4R-S`, 15 GB, TP2 `all_vram`, `bf16` KV)",
         "weights_md": "[gostar77/hemmingway-1.5-iq4r-s-tool-tail-mtp-gptq](https://huggingface.co/gostar77/hemmingway-1.5-iq4r-s-tool-tail-mtp-gptq)",
-        "readme_notes": "TP2 `all_vram` with adaptive MTP-5 (retained for human-sounding prose)",
+        "readme_notes": "TP2 `all_vram` with adaptive MTP-5 & `bf16` KV (retained for human-sounding prose)",
+        "kld": {
+            "status": "tbd",
+            "mean": None,
+            "top1_pct": None,
+            "scope": "Pending --kld-top 0 run",
+            "note": "Local TP2 bf16-KV --kld-top 0 run queued against native BF16 (upstream author card used --kld-top 512 proxy, excluded by project rule).",
+        },
+        "specs": {
+            "params_b": 27,
+            "bpw": None,
+            "size_gb": 14.8,
+            "lanes": 4,
+            "ctx_k": 256,
+            "kv_dtype": "bf16",
+            "prefix_gib": 16,
+            "residency": "100% VRAM on TP2 (~7.4 GiB/card)",
+            "boot_s": 8,
+            "best_for": "Natural human-sounding prose, emails, and long-form writing",
+            "effort": "high default",
+            "max_seqs_note": "Runs on 2 cards (TP2 all_vram) with 4 × 256K bf16 KV lanes.",
+            "long_ctx_note": "3,078 tok/s cold 64K prefill on TP2; concurrency sweep queued for next idle window.",
+        },
+        "links": {
+            "hf": "https://huggingface.co/gostar77/hemmingway-1.5-iq4r-s-tool-tail-mtp-gptq",
+            "config": "https://github.com/Pearcenator/RadianceTP4-Lab/blob/main/configs/tp4-hemmingway-1.5.yaml",
+        },
     },
     "deepseek-v41-flash": {
         "name": "DeepSeek V4.1 Compact 2.48 bpw",
         "short": "DeepSeek Compact",
-        "quant": "V3 Compact 2.48 bpw (0% down=u2) · RAM NF4 Engram · MXFP4 DSpark",
+        "quant": "V3 Compact 2.48 bpw (0% down=u2) · RAM NF4 Engram · 4×512K fp8 KV",
         "file": "deepseek-v4.1-flash-1214-compact-iqr-2.48bpw-nf4engram-v3.rad",
         "tp": 4,
         "config": "configs/tp4-ds41-v3-compact-256gib.yaml",
         "color": "#f59e0b",
         "default_live": True,
-        "role": "763B MoE + MLA + RAM NF4 Engram (`2.48 bpw` IQR, `0% down=u2`, 298.6 GB, `0.0266` Asst KLD)",
+        "role": "763B MoE + MLA + RAM NF4 Engram (`2.48 bpw` IQR, `0% down=u2`, 298.6 GB, `4×512K`)",
         "weights_md": "[Pearcenator/DeepSeek-V4.1-Flash-1214-Compact-IQR-2.48bpw-Radiance](https://huggingface.co/Pearcenator/DeepSeek-V4.1-Flash-1214-Compact-IQR-2.48bpw-Radiance)",
         "extra_config_md": " / [21-rig matrix](configs/ds41-v3-compact/tp4-ds41-128gib.yaml)",
-        "readme_notes": "20p Jan 1 (`4x512K`, `RADIANCE_DS41_PACK_KV=global`, `COARSE_MAPPED=1`, `PREFILL_PIPE=1`, RAM `nf4` Engram, `61 s` load), `c=4 149.5` (`46.3/l`), `0.0266` native Asst KLD (`95.46%` Top-1; `+0.000002` Wave 1+2+3 KLD gate)",
+        "readme_notes": "20p Jan 1 (`4×512K`, `PACK_KV=global`, `COARSE_MAPPED=1`, `PREFILL_PIPE=1`, RAM `nf4` Engram, `61 s` load), `c=4 149.5` (`46.3/lane`), Wave 1–3 KLD delta `+0.000002`",
+        "kld": {
+            "status": "verified",
+            "mean": 0.0266,
+            "top1_pct": 95.46,
+            "scope": "Asst turns (149K pos)",
+            "note": "Full-vocab --kld-top 0 vs native FP8 release checkpoint across 149,229 pos (0% down=u2, 0% u1; Wave 1–3 engine regression delta +0.000002).",
+        },
+        "specs": {
+            "params_b": 763,
+            "bpw": 2.48,
+            "size_gb": 298.6,
+            "lanes": 4,
+            "ctx_k": 512,
+            "kv_dtype": "fp8 (bf16 window)",
+            "prefix_gib": 16,
+            "residency": "VRAM 96 GiB + RAM 84 GiB experts + RAM 103 GiB NF4 Engram",
+            "boot_s": 61,
+            "best_for": "Default daily driver: systems coding, Rust, long-context microPi agents & debugging",
+            "effort": "high (75) tool coding · xhigh (88) one-shot design · max (100) escalation",
+            "max_seqs_note": "Capped at 4 × 512K lanes (2.05M KV tokens) so 24 GiB/card stays dedicated to hot VRAM experts (~50% VRAM residency).",
+            "long_ctx_note": "Stays flat at ~99 tok/s even out at 160K–180K context thanks to compressed MLA KV; 9.7K cached follow-ups drop from 2.48 s cold to 0.31 s (99.7% hit).",
+        },
+        "links": {
+            "hf": "https://huggingface.co/Pearcenator/DeepSeek-V4.1-Flash-1214-Compact-IQR-2.48bpw-Radiance",
+            "config": "https://github.com/Pearcenator/RadianceTP4-Lab/blob/main/configs/tp4-ds41-v3-compact-256gib.yaml",
+        },
     },
     "deepseek-v41-flagship": {
         "name": "DeepSeek V4.1 Flagship 3.19 bpw",
         "short": "DeepSeek Flagship",
-        "quant": "V3 Flagship 3.19 bpw (0% u2) · Disk FP8 Engram · MXFP4 DSpark",
+        "quant": "V3 Flagship 3.19 bpw (0% u2) · Disk FP8 Engram · 4×512K fp8 KV",
         "file": "deepseek-v4.1-flash-1214-iq3r-4r-3.19bpw-fp8engram-v3.rad",
         "tp": 4,
         "config": "configs/tp4-ds41-v3-flagship-256gib.yaml",
-        "color": "#eab308",
-        "role": "763B MoE + MLA + Lossless FP8 Engram (`3.19 bpw` IQ3R-4R, `0% u2`, 439.3 GB, `0.0126` Asst KLD)",
+        "color": "#a855f7",
+        "role": "763B MoE + MLA + Lossless FP8 Engram (`3.19 bpw` IQ3R-4R, `0% u2`, 439.3 GB, `4×512K`)",
         "weights_md": "[Pearcenator/DeepSeek-V4.1-Flash-1214-IQ3R-4R-3.19bpw-Radiance](https://huggingface.co/Pearcenator/DeepSeek-V4.1-Flash-1214-IQ3R-4R-3.19bpw-Radiance)",
         "extra_config_md": " / [21-rig matrix](configs/ds41-v3-flagship/tp4-ds41-256gib.yaml)",
-        "readme_notes": "20p Jan 1 (`4x512K`, `RADIANCE_DS41_PACK_KV=global`, `COARSE_MAPPED=1`, `PREFILL_PIPE=1`, disk FP8 Engram, `49 s` load), `c=4 78.8` (`23.1/l`), `0.0126` native Asst KLD (`96.9%` Top-1; `0.0195` non-prompt)",
+        "readme_notes": "20p Jan 1 (`4×512K`, `PACK_KV=global`, `COARSE_MAPPED=1`, `PREFILL_PIPE=1`, disk FP8 Engram, `49 s` load), `c=4 78.8` (`23.1/lane`)",
+        "kld": {
+            "status": "verified",
+            "mean": 0.0126,
+            "top1_pct": 96.9,
+            "scope": "Asst turns (149K pos)",
+            "note": "Full-vocab --kld-top 0 vs native FP8 release checkpoint across 149,229 pos (0% u2, 0% u1, untouched FP8 Engram; 0.0195 valid non-prompt / 95.9% Top-1).",
+        },
+        "specs": {
+            "params_b": 763,
+            "bpw": 3.19,
+            "size_gb": 439.3,
+            "lanes": 4,
+            "ctx_k": 512,
+            "kv_dtype": "fp8 (bf16 window)",
+            "prefix_gib": 16,
+            "residency": "VRAM 96 GiB + RAM ~154 GiB experts + NVMe 189 GiB FP8 Engram",
+            "boot_s": 49,
+            "best_for": "Maximum-fidelity one-shot architecture, math, and tough audits (0% u2)",
+            "effort": "high (75) tool coding · xhigh (88) design · max (100) escalation",
+            "max_seqs_note": "Capped at 4 × 512K lanes; disk-backed FP8 Engram leaves RAM headroom for 3.19 bpw experts.",
+            "long_ctx_note": "4,123 tok/s cold 64K prefill with untouched lossless FP8 Engram and 49 s cold load.",
+        },
+        "links": {
+            "hf": "https://huggingface.co/Pearcenator/DeepSeek-V4.1-Flash-1214-IQ3R-4R-3.19bpw-Radiance",
+            "config": "https://github.com/Pearcenator/RadianceTP4-Lab/blob/main/configs/tp4-ds41-v3-flagship-256gib.yaml",
+        },
     },
     "muse-glimmer-1.5": {
         "name": "Muse Glimmer 1.5 30B",
@@ -161,7 +369,33 @@ MODEL_CATALOG: dict[str, dict[str, Any]] = {
         "color": "#94a3b8",
         "role": "30B multimodal (`IQ8R`, `all_vram`, DFlash2-15 + coupling, `bf16` KV)",
         "weights_md": "[Danielkgr/Muse-Glimmer-1.5-30B-IQ8R-Radiance](https://huggingface.co/Danielkgr/Muse-Glimmer-1.5-30B-IQ8R-Radiance)",
-        "readme_notes": "5p Dec 26 (PR #24 + Keptn #558 prefetch + `sample_topk`, `thr_sp=512`, `int4` sandwich, RAM vision tower), `p99 21.8 ms`, `c=8 658.6`",
+        "readme_notes": "5p Dec 27 (PR #24 + Keptn #558 prefetch + `sample_topk`, `thr_sp=512`, RAM vision tower), `p99 21.8 ms`, `c=8 697.4`",
+        "kld": {
+            "status": "tbd",
+            "mean": None,
+            "top1_pct": None,
+            "scope": "Pending --kld-top 0 run",
+            "note": "Local TP4 bf16-KV --kld-top 0 run queued against native BF16 (upstream author card used --kld-top 512 proxy, excluded by project rule).",
+        },
+        "specs": {
+            "params_b": 30,
+            "bpw": None,
+            "size_gb": 34.0,
+            "lanes": 8,
+            "ctx_k": 256,
+            "kv_dtype": "bf16",
+            "prefix_gib": 16,
+            "residency": "100% VRAM (~8.5 GiB/card + RAM vision tower)",
+            "boot_s": 10,
+            "best_for": "Fast multimodal planning, decision logic, and lightweight vision tasks",
+            "effort": "high default",
+            "max_seqs_note": "8 concurrent lanes in all_vram with DFlash2 speculative decoding; 697.4 tok/s at c=8.",
+            "long_ctx_note": "5,359 tok/s cold 64K prefill in lossless bf16 KV.",
+        },
+        "links": {
+            "hf": "https://huggingface.co/Danielkgr/Muse-Glimmer-1.5-30B-IQ8R-Radiance",
+            "config": "https://github.com/Pearcenator/RadianceTP4-Lab/blob/main/configs/tp4-muse-glimmer-1.5.yaml",
+        },
     },
 }
 
@@ -430,6 +664,7 @@ def load_history(path: Path) -> dict[str, Any]:
 
 
 def save_history(path: Path, hist: dict[str, Any]) -> None:
+    hist["hardware"] = "4x AMD Radeon AI PRO R9700 (128 GiB VRAM, gfx1201, ROCm 10.1.0-full, 210 W / 0 mV)"
     hist["models"] = MODEL_CATALOG
     hist["runs"] = sorted(hist["runs"], key=lambda r: (r["timestamp_utc"], r["model_key"]))
     latest_ts = max(
@@ -545,7 +780,7 @@ def render_summary_svg_text(hist: dict[str, Any], highlights: dict[str, Any] | N
     pf_w = 290
 
     updated_cst = hist.get("updated_cst") or format_central(dt.datetime.now(dt.timezone.utc))
-    build_label = (highlights or {}).get("build_label") or "Radiance v2.13.0 + TP4-Lab"
+    build_label = (highlights or {}).get("build_label") or "Radiance v2.14.0 + TP4-Lab"
 
     parts: list[str] = [
         f'<svg xmlns="http://www.w3.org/2000/svg" width="{width}" height="{height}" viewBox="0 0 {width} {height}" role="img" aria-label="RadianceTP4-Lab production model decode and prefill benchmarks">',
@@ -724,25 +959,35 @@ def render_readme_table(hist: dict[str, Any], highlights: dict[str, Any] | None 
             else "—"
         )
         ttft_md = f"{ttft:.0f} ms" if ttft is not None else "—"
+        kld = meta.get("kld") or {}
+        k_st = kld.get("status")
+        k_mean = kld.get("mean")
+        k_top1 = kld.get("top1_pct")
+        if k_st == "verified" and k_mean is not None:
+            kld_md = f"**`{k_mean:.4f}`**" + (f" ({k_top1:.1f}%)" if k_top1 is not None else "")
+        elif k_st == "qualified" and k_mean is not None:
+            kld_md = f"`{k_mean:.4f}`* *(re-verify)*"
+        else:
+            kld_md = "_TBD_"
         cfg = meta["config"]
         cfg_md = f"[`{cfg}`]({cfg}){meta.get('extra_config_md', '')}"
         notes = meta.get("readme_notes") or run.get("notes") or ""
         line = (
             f"| {name_md} | {meta.get('role', meta['quant'])} | "
             f"{meta.get('weights_md', meta.get('file', ''))} | "
-            f"{dec_md} | {pf_md} | {conc_md} | {cr_md} | {ttft_md} | {notes} | {cfg_md} |"
+            f"{kld_md} | {dec_md} | {pf_md} | {conc_md} | {cr_md} | {ttft_md} | {notes} | {cfg_md} |"
         )
         rows.append((wtps, line))
 
     rows.sort(key=lambda r: r[0], reverse=True)
     updated_cst = hist.get("updated_cst") or format_central(dt.datetime.now(dt.timezone.utc))
-    build_label = (highlights or {}).get("build_label") or "Radiance v2.13.0 + TP4-Lab"
+    build_label = (highlights or {}).get("build_label") or "Radiance v2.14.0 + TP4-Lab"
     header = [
         README_START,
-        f"Measured on **{build_label}** (`BetterBench v26.12.2.2`, `210 W` per card, `tp-wire: exact`, PCIe 4.0 x16 root ports; auto-synced from [`docs/benchmarks/history.json`](docs/benchmarks/history.json) via [`scripts/record_benchmark.py`](scripts/record_benchmark.py) · updated {updated_cst}):",
+        f"Measured on **{build_label}** (`BetterBench v26.12.2.2`, `210 W / 0 mV` per card, `tp-wire: exact`, PCIe 4.0 x16 root ports; auto-synced from [`docs/benchmarks/history.json`](docs/benchmarks/history.json) via [`scripts/record_benchmark.py`](scripts/record_benchmark.py) · updated {updated_cst}):",
         "",
-        "| Model | Role / Quant | Container / Weights | Weighted Decode | Prefill 64K | Concurrency (c4 / c8 / c16) | Code / Reasoning | TTFT p50 | Notes / Required Env | TP4 Config |",
-        "| --- | --- | --- | ---: | ---: | ---: | ---: | ---: | --- | --- |",
+        "| Model | Role / Quant | Container / Weights | Native Mean KLD (Top-1) | Weighted Decode | Prefill 64K | Concurrency (c4 / c8) | Code / Reasoning | TTFT p50 | Notes / Required Env | TP4 Config |",
+        "| --- | --- | --- | ---: | ---: | ---: | ---: | ---: | ---: | --- | --- |",
     ]
     return "\n".join(header + [line for _, line in rows] + [README_END])
 
@@ -822,7 +1067,7 @@ def main() -> None:
     ap.add_argument("--render-only", action="store_true", help="Only regenerate summary.svg, README.md, and dashboard stamp from history.json + highlights.json")
     ap.add_argument("--check", action="store_true", help="Verify summary.svg, README.md, and docs/index.html match history.json + highlights.json without writing")
     ap.add_argument("--model-key", choices=sorted(MODEL_CATALOG.keys()))
-    ap.add_argument("--radiance-version", default="v2.13.0")
+    ap.add_argument("--radiance-version", default="v2.14.0")
     ap.add_argument("--label", default="")
     ap.add_argument("--decode-json", type=Path)
     ap.add_argument("--prefill-json", type=Path)
