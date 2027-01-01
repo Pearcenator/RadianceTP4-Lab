@@ -12747,9 +12747,8 @@ static void moe_iqr_fused_kw4_case(const Plugin& pl) {
                 std::vector<RadParam> cps = { PI("M", cM), PI("N", cN), PI("K", cK), PI("n_expert", cne),
                     PI("top_k", ctopk), PI("group", 128), PS("a_order", "token"), PS("dtype", "i8a8h"),
                     PI("N_odd", cN), PI("K_odd", cK), PI("parts", 2), PI("a_group", 128), PI("dot_wide", 1) };
-                /* Unfused ref uses large scratch (blockmap) because 2*16 > 3*4 (!band). */
-                void* d_scr = dalloc(65536);
-                const int rc0 = launch_sync(r, cbase, cps, d_scr, 65536);
+                /* Unfused ref uses scratch (blockmap) automatically via make_args because 2*16 > 3*4 (!band). */
+                const int rc0 = launch_sync(r, cbase, cps);
                 const int rc1 = rc0 == RAD_OK ? launch_sync(r_clamp, { T(d_y, RAD_BF16, { cTr, cN }),
                     T(d_qr, RAD_I8, { cTr, cfc }), T(d_sr, RAD_F32, { cTr, cfc / 128 }) },
                     { PI("M", cTr), PI("n", cfc), PF("limit", 10.0), PI("group", 128), PS("dtype", "bf16") }) : -1;
