@@ -480,6 +480,7 @@ int Ctx::bind_ops() {
         p.planes_gather = oi.op == "embed_lookup_planes";
         p.collective = p.billed;
         p.lora_site  = oi.lora_site;
+        p.lora_stock_only = oi.lora_stock_only;
         p.order      = oi.anchor > 0 && (size_t)oi.anchor < P.ops.size() ? P.ops[(size_t)oi.anchor].index
                                                                           : oi.index;
 

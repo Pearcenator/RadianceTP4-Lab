@@ -18,6 +18,7 @@
 #include "build/rad_build.h"
 #include "format/encoding.h"
 #include "format/recipe.h"
+#include "format/safetensors.h"
 #include "lora/config.h"
 #include "lora/declare.h"
 #include "lora/lora.h"
@@ -1207,6 +1208,224 @@ TEST(declare_matrix_cpu_u2net_realplksr_and_gptoss_invariants) {
         Builder b_bad(reg, *mk.meta(), bad);
         b_bad.set_instances(false);
         CHECK_EQ(ap->arch_declare(&b_bad, mk.meta(), &bad), RAD_E_INVAL);
+    }
+}
+
+TEST(declare_matrix_deepseek41_tp4_runtime_lora) {
+    std::string kdir;
+    const auto libs = discover_gpu_libs(&kdir);
+    if (libs.empty()) SKIP("no GPU kernel library found in %s", kdir.c_str());
+
+    const char* kDs41LoraRecipe =
+        "blk.*.attn_q_a.weight           rtn codes=i8 group=128 scale=bf16 transform=fwht128 clamp=sym\n"
+        "blk.*.attn_q_b.weight           rtn codes=i8 group=128 scale=bf16 transform=fwht128 clamp=sym\n"
+        "blk.*.attn_kv.weight            rtn codes=i8 group=128 scale=bf16 transform=fwht128 clamp=sym\n"
+        "blk.*.attn_output_a.g*.weight   rtn codes=i8 group=128 scale=bf16 transform=fwht128 clamp=sym\n"
+        "blk.*.attn_output_b.weight      rtn codes=i8 group=128 scale=bf16 transform=fwht128 clamp=sym\n"
+        "blk.*.attn_compressor_kv.weight rtn codes=i8 group=128 scale=bf16 transform=fwht128 clamp=sym\n"
+        "blk.*.indexer.attn_q_b.weight   rtn codes=i8 group=128 scale=bf16 transform=fwht128 clamp=sym\n"
+        "blk.*.indexer.attn_k.weight     rtn codes=i8 group=128 scale=bf16 transform=fwht128 clamp=sym\n"
+        "blk.*.ffn_gate_up_shexp.weight  rtn codes=i8 group=128 scale=bf16 transform=fwht128 clamp=sym\n"
+        "blk.*.ffn_down_shexp.weight     rtn codes=i8 group=128 scale=bf16 transform=fwht128 clamp=sym\n"
+        "blk.*.ffn_gate_up_exps.*.weight rtn codes=fp4_e2m1 group=32 scale=e8m0\n"
+        "blk.*.ffn_down_exps.*.weight    rtn codes=fp4_e2m1 group=32 scale=e8m0\n"
+        "output.weight                   rtn codes=i8 group=128 scale=bf16 clamp=sym\n";
+
+    for (const std::string& lib : libs) {
+        if (lib != "libr4d") continue;
+        BackendEnv env;
+        REQUIRE(env.init(kdir, lib));
+        const Plugin* ap = env.arch_plugin("deepseek41");
+        REQUIRE(ap && ap->arch_declare);
+        std::string why;
+        CompiledRecipe cr;
+        REQUIRE(cr.load_text(kDs41LoraRecipe, "inline:ds41-lora", env.reg, &why));
+
+        RadModelMeta base{};
+        base.n_layers = 3;
+        base.n_embd = 5120;
+        base.n_head = 64;
+        base.n_head_kv = 1;
+        base.head_dim = 512;
+        base.n_ff = 2304;
+        base.n_vocab = 129280;
+        base.n_ctx_train = 1048576;
+        base.n_expert = 16;
+        base.n_expert_used = 6;
+        base.n_expert_shared = 1;
+        base.rms_eps = 1e-20f;
+        base.rope_theta = 10000.0f;
+        MetaKV mk(base);
+        mk.set("num_hidden_layers", "3")
+          .set("moe_intermediate_size", "2304")
+          .set("qk_rope_head_dim", "64")
+          .set("q_lora_rank", "1280")
+          .set("o_groups", "8")
+          .set("o_lora_rank", "1024")
+          .set("sliding_window", "128")
+          .set("hc_mult", "4")
+          .set("hc_sinkhorn_iters", "20")
+          .set("hc_eps", "1e-6")
+          .set("index_n_heads", "32")
+          .set("index_head_dim", "128")
+          .set("index_topk", "512")
+          .set("compress_rope_theta", "160000")
+          .set("compress_ratios", "0 2 2 0")
+          .set("kv_source_layer_ids", "1")
+          .set("index_source_layer_ids", "1")
+          .set("swiglu_limit", "10")
+          .set("routed_scaling_factor", "1.5")
+          .set("norm_topk_prob", "1")
+          .set("num_nextn_predict_layers", "1")
+          .set("dspark_block_size", "5")
+          .set("dspark_noise_token_id", "5")
+          .set("dspark_target_layer_ids", "1 2")
+          .set("dspark_markov_rank", "32");
+        const RadModelMeta* meta = mk.meta();
+
+        const int64_t sh_lo[4] = { 0, 768, 1280, 1792 };
+        const int64_t sh_hi[4] = { 768, 1280, 1792, 2304 };
+        const std::set<std::string> targets = {
+            "wq_a", "attn.wq_b", "wkv", "wo_b",
+            "shared_experts.w1", "shared_experts.w2", "shared_experts.w3"
+        };
+
+        std::vector<lora::AdapterInfo> infos(4);
+        std::vector<Program> progs(4);
+        /* Build synthetic BF16 LoRA tensors matching neweden-decensor-v6 (r=32, alpha=64). */
+        const int64_t r = 32;
+        std::vector<uint16_t> buf_a(32 * 8192, 0x3c00u);
+        std::vector<uint16_t> buf_b(32768 * 32, 0x3c00u);
+        std::deque<StTensor> st_hold;
+        std::map<std::string, lora::AdModule> mods;
+        auto add_mod = [&](const std::string& name, int64_t N, int64_t K) {
+            StTensor ta{};
+            ta.name = name + ".lora_A.weight";
+            ta.dtype = RAD_BF16;
+            ta.dtype_str = "BF16";
+            ta.shape = { r, K };
+            ta.data = reinterpret_cast<const uint8_t*>(buf_a.data());
+            ta.bytes = (size_t)(r * K * 2);
+            st_hold.push_back(ta);
+            const StTensor* pa = &st_hold.back();
+
+            StTensor tb{};
+            tb.name = name + ".lora_B.weight";
+            tb.dtype = RAD_BF16;
+            tb.dtype_str = "BF16";
+            tb.shape = { N, r };
+            tb.data = reinterpret_cast<const uint8_t*>(buf_b.data());
+            tb.bytes = (size_t)(N * r * 2);
+            st_hold.push_back(tb);
+            const StTensor* pb = &st_hold.back();
+
+            lora::AdModule am;
+            am.name = name;
+            am.A = pa;
+            am.B = pb;
+            am.rank = r;
+            am.alpha = 64.0;
+            am.scale = 2.0f;
+            mods.emplace(name, am);
+        };
+        for (int l = 0; l < 3; ++l) {
+            const std::string pfx = "layers." + std::to_string(l) + ".";
+            add_mod(pfx + "attn.wq_a", 1280, 5120);
+            add_mod(pfx + "attn.wq_b", 32768, 1280);
+            add_mod(pfx + "attn.wkv", 512, 5120);
+            add_mod(pfx + "attn.wo_b", 5120, 8192);
+            add_mod(pfx + "ffn.shared_experts.w1", 2304, 5120);
+            add_mod(pfx + "ffn.shared_experts.w2", 5120, 2304);
+            add_mod(pfx + "ffn.shared_experts.w3", 2304, 5120);
+        }
+
+        for (int rank = 0; rank < 4; ++rank) {
+            RadBuildCtx c2{};
+            c2.rank = rank;
+            c2.world_size = 4;
+            c2.max_tok = 2048;
+            c2.max_seqs = 4;
+            c2.max_ctx = 32768;
+            c2.max_spec = 5;
+            c2.kv_dtype = RAD_F8E4M3;
+            Builder b(env.reg, *meta, c2);
+            b.set_instances(false);
+            b.set_allow_unsized_sources(true);
+            b.set_sources([&](const std::string& name, const Program&, WeightSource* out) -> int {
+                if (!cr.recipe.match(name)) return RAD_E_NOTFOUND;
+                const int64_t dummy_shape[RAD_MAX_RANK] = { 2048, 2048, 0, 0 };
+                cr.encoding_for(name, RAD_BF16, 2, dummy_shape, &out->enc);
+                out->rank = 0;
+                return RAD_OK;
+            });
+            LoraConfig cfg;
+            cfg.max_loras = 2;
+            cfg.max_rank = 32;
+            LoraDeclare d;
+            d.cfg = &cfg;
+            d.targets = targets;
+            std::vector<lora::Site> sites;
+            d.sites_out = &sites;
+            b.set_lora_targets(&d.targets);
+            int rc = ap->arch_declare(&b, meta, &c2);
+            b.set_lora_targets(nullptr);
+            if (rc == RAD_OK) rc = lora_declare(b, d);
+            const int frc = rc == RAD_OK ? b.finish() : rc;
+            const auto misses = b.program().device_holes(/*host_backend=*/false);
+            REQUIRE_EQ(rc, RAD_OK);
+            REQUIRE_EQ(frc, RAD_OK);
+            CHECK_EQ(misses.size(), (size_t)0);
+
+            /* 6 weights per layer (wq_a, wq_b, wkv, wo_b, sh_gate_up, sh_down) x 3 trunk layers = 18 sites */
+            CHECK_EQ(sites.size(), (size_t)18);
+            /* Stock-only qkv_multi/qb_multi + conn_hq stay declared alongside the unfused LoRA sites
+             * so non-LoRA requests keep full attention/connection fusion. */
+            int stock_multi = 0, conn_hq_ops = 0;
+            for (const OpInfo& oi : b.program().ops) {
+                if (oi.op == "gemm_nt_q_multi" && oi.lora_stock_only && !oi.lora_declined) ++stock_multi;
+                if (oi.op == "mhc_collapse_rmsnorm_had_quant_i8g" ||
+                    oi.op == "mhc_post_collapse_rmsnorm_had_quant_i8g" ||
+                    oi.op == "ar_mhc_post_collapse_rmsnorm_had_quant_i8g")
+                    ++conn_hq_ops;
+            }
+            CHECK(stock_multi >= 3);
+            CHECK(conn_hq_ops >= 3);
+            const int64_t sh_w = sh_hi[rank] - sh_lo[rank];
+            for (const lora::Site& s : sites) {
+                CHECK(s.fwht128_input);
+                /* No DSpark stage (blk.3.*) may carry an adapter. */
+                CHECK(s.weight.find("blk.3.") == std::string::npos);
+                if (s.weight.find("attn_q_b") != std::string::npos) {
+                    REQUIRE_EQ(s.parts.size(), (size_t)1);
+                    CHECK_EQ(s.parts[0].src_lo, (int64_t)rank * 8192);
+                    CHECK_EQ(s.parts[0].src_hi, (int64_t)(rank + 1) * 8192);
+                } else if (s.weight.find("attn_output_b") != std::string::npos) {
+                    CHECK_EQ(s.k_lo, (int64_t)rank * 2048);
+                    CHECK_EQ(s.K_r, (int64_t)2048);
+                } else if (s.weight.find("ffn_gate_up_shexp") != std::string::npos) {
+                    REQUIRE_EQ(s.parts.size(), (size_t)2);
+                    CHECK_EQ(s.parts[0].src_lo, sh_lo[rank]);
+                    CHECK_EQ(s.parts[0].src_hi, sh_hi[rank]);
+                    CHECK_EQ(s.parts[0].y_col, (int64_t)0);
+                    CHECK_EQ(s.parts[1].src_lo, sh_lo[rank]);
+                    CHECK_EQ(s.parts[1].src_hi, sh_hi[rank]);
+                    CHECK_EQ(s.parts[1].y_col, sh_w);
+                } else if (s.weight.find("ffn_down_shexp") != std::string::npos) {
+                    CHECK_EQ(s.k_lo, sh_lo[rank]);
+                    CHECK_EQ(s.K_r, sh_w);
+                }
+            }
+
+            std::vector<lora::PackedSite> packed;
+            std::string perr;
+            REQUIRE_EQ(lora::pack_modules(sites, 32, mods, &infos[(size_t)rank], &packed, &perr), RAD_OK);
+            CHECK(infos[(size_t)rank].absent.empty());
+            CHECK_EQ(infos[(size_t)rank].modules.size(), (size_t)21);
+            progs[(size_t)rank] = b.program();
+        }
+
+        std::string cerr;
+        CHECK_EQ(lora::check_placed(infos, &cerr, &progs[0], &targets), RAD_OK);
     }
 }
 

@@ -96,6 +96,8 @@ struct OpPlan {
     bool          billed = false;
     /* Runtime LoRA: this gemm's row in Program::lora_sites, -1 for every op that is not one. */
     int32_t       lora_site = -1;
+    /* Stock-only multi-GEMM over a LoRA-targeted weight: fail closed if issued with lora_slot. */
+    bool          lora_stock_only = false;
     /* Its position in the declared order, or its anchor's for a core-appended op: what the second
      * lane's window (Program::lane1_w0..lane1_w1) is checked against. */
     int32_t       order = 0;

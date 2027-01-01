@@ -803,6 +803,10 @@ int Ctx::issue_body(rad_op h, const RadOperand* opd, int n_opd, int64_t n) {
                           "resolve is RAD_NULL_HANDLE and becomes an error exactly here");
 
     OpPlan& p = plans_[h];
+    if (p.lora_stock_only && batch_ && !batch_->gen && batch_->lora_slot && batch_->draft_pass == 0)
+        return abort_step_msg(h, RAD_E_STATE,
+                              "a stock-only multi-GEMM over a LoRA-targeted weight was issued "
+                              "on a batch carrying runtime LoRA rows");
 
     /* RAD_N_BATCH: the ranged parameter is the step's token count. */
     if (n == RAD_N_BATCH) n = batch_ ? batch_->n_tok : 0;

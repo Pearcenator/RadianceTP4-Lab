@@ -315,6 +315,10 @@ struct OpInfo {
      * follow): recorded unresolved and never handed to the plugin, so it is never issued and the
      * reference-kernel gate does not count it. */
     bool                  lora_declined = false;
+    /* A multi-GEMM (`gemm_nt_q_multi`) over one or more runtime-LoRA-targeted weights whose
+     * unfused per-weight LoRA sites exist alongside it. The plugin must issue it only when
+     * `!batch->lora_slot` (enforced fail-closed in Ctx::issue_body). */
+    bool                  lora_stock_only = false;
     /* Declined at declare because an optional op probe (rad_decl_op_optional / RAD_OP_OPT) did not
      * resolve cleanly on the active device: recorded unresolved and never handed to the plugin, so
      * it is never issued and the reference-kernel gate does not count it. */

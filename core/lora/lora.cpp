@@ -129,14 +129,22 @@ struct MapIndex {
     }
 };
 
-/* Is checkpoint tensor `src` an adapter target? A token model: its leaf is in the target list and
- * it is in the trunk. A generator: it is under a declared root, and its leaf is in the list or the
- * list is "*". */
+bool targets_hit_module(const std::string& mod, const std::string& leaf, const TargetSet& targets) {
+    if (targets.count(leaf)) return true;
+    for (const std::string& t : targets)
+        if (t.find('.') != std::string::npos && target_matches(mod, t)) return true;
+    return false;
+}
+
+/* Is checkpoint tensor `src` an adapter target? A token model: its leaf or dot-qualified suffix is
+ * in the target list and it is in the trunk. A generator: it is under a declared root, and its
+ * leaf is in the list or the list is "*". */
 bool source_hit(const Program& prog, const TargetSet& targets, const std::string& src) {
     std::string leaf;
-    if (module_of(src, &leaf).empty()) return false;
-    if (!gen_scope(prog)) return targets.count(leaf) && !excluded_source(src);
-    if (!targets.count("*") && !targets.count(leaf)) return false;
+    const std::string mod = module_of(src, &leaf);
+    if (mod.empty()) return false;
+    if (!gen_scope(prog)) return targets_hit_module(mod, leaf, targets) && !excluded_source(src);
+    if (!targets.count("*") && !targets_hit_module(mod, leaf, targets)) return false;
     for (const LoraRoot& r : prog.lora_roots)
         if (src.compare(0, r.native.size(), r.native) == 0) return true;
     return false;
@@ -663,6 +671,27 @@ int find_unsupported_uses(const Program& prog, const TargetSet& targets,
          * delta is applied at the site's expand op, so staging the base planes stays correct.
          * A prefetch neither carries nor invalidates an adapter. */
         if (op.op == "prefetch") continue;
+        /* A stock-only multi-GEMM (`gemm_nt_q_multi` with `lora_stock_only`) runs only when
+         * `!batch->lora_slot` (enforced fail-closed in Ctx::issue_body), provided every targeted
+         * weight it reads also has a live LoRA site in the unfused path. */
+        if (op.lora_stock_only && op.op == "gemm_nt_q_multi") {
+            bool all_covered = true;
+            for (rad_weight h : op.weights) {
+                if (!targeted_idx(prog, mi, h, targets)) continue;
+                bool has_site = false;
+                for (size_t j = 1; j < prog.ops.size(); ++j) {
+                    if (j == i || !op_live(prog.ops[j])) continue;
+                    rad_weight sb = 0;
+                    if (op_is_site(prog, prog.ops[j], &sb, nullptr) && sb &&
+                        prog.weights[sb].source == prog.weights[h].source) {
+                        has_site = true;
+                        break;
+                    }
+                }
+                if (!has_site) { all_covered = false; break; }
+            }
+            if (all_covered) continue;
+        }
         rad_weight b = 0;
         std::string why;
         const bool site = op_is_site(prog, op, &b, &why);
@@ -682,7 +711,7 @@ int find_unsupported_uses(const Program& prog, const TargetSet& targets,
                         std::string leaf;
                         const std::string src = m->src[k] ? m->src[k] : "";
                         const std::string mod = module_of(src, &leaf);
-                        if (!mod.empty() && targets.count(leaf) && !excluded_source(src))
+                        if (!mod.empty() && targets_hit_module(mod, leaf, targets) && !excluded_source(src))
                             u.module += (u.module.empty() ? "" : ",") + mod;
                     }
             if (out) out->push_back(u);
@@ -782,14 +811,14 @@ std::string explain_module(const Program& prog, const TargetSet& targets, const 
         any = true;
         std::string why;
         std::string leaf;
-        module_of(src, &leaf);
+        const std::string mod = module_of(src, &leaf);
         rad_weight w = 0;
         for (size_t h = 1; h < prog.weights.size() && !w; ++h)
             if (prog.weights[h].name == m.declared && prog.weights[h].source == m.declared)
                 w = (rad_weight)h;
         if (excluded_source(src)) {
             why = src + " is in a non-trunk scope (drafter / MTP / tower / vocab)";
-        } else if (!targets.count(leaf)) {
+        } else if (!targets_hit_module(mod, leaf, targets)) {
             why = "its leaf '" + leaf + "' is not in the target module list";
         } else if (!w) {
             why = std::string("its declared weight '") + m.declared + "' is not on this rank";

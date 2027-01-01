@@ -708,7 +708,7 @@ struct ErnieMoe {
         using S = ErnieFfnShape;
         const int64_t T = batch->n_tok;
         const bool topk_fused = op_topk_scatter && T <= topk_scatter_rows;
-        if (op_ffn_multi && T <= multi_max_m()) {
+        if (!batch->lora_slot && op_ffn_multi && T <= multi_max_m()) {
             /* The fused multi-GEMM writes router_y / sgu / lat.x in one pass; the router cast
              * (IQ8R) and the act + down half of the shared expert still run separately. */
             if (router_iq8r) {
