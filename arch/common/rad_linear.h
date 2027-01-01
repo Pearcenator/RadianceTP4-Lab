@@ -1285,6 +1285,7 @@ struct LinearQ {
     /* probe() found an int8 weight; lets a model learn its trunk's format from one linear before
      * declaring activation buffers (ActQ::declare_qs's `i8`). */
     bool       probed_i8 = false;
+    bool       probed_iqr = false;
     /* With probed_i8: the weight's scale group along K (linear_w8h_group), which the model's int8
      * activation pairs must share (ActQ::g8). */
     int64_t    probed_g8 = RAD_SCALE_GROUP;
@@ -1677,8 +1678,12 @@ inline int LinearQ::probe(RadBuilder* b, Names& nm, const Geom& g, const char* b
     const bool known = weight_enc(b, wn, &enc);
     const bool plain = known && rad_enc_is(&enc, "plain") && enc.n_planes == 1 &&
                        enc.plane[0].dtype == RAD_BF16;
-    probed_i8 = known && (linear_is_w8(enc) || linear_is_w8t(enc) || linear_is_w8h(enc) ||
+    const W8hForm w8f = known ? linear_w8h_form(enc) : W8hForm::None;
+    probed_i8 = known && (linear_is_w8(enc) || linear_is_w8t(enc) || w8f != W8hForm::None ||
                           linear_is_wnh(enc));
+    probed_iqr = known && !linear_is_wnh(enc) &&
+                 (w8f == W8hForm::Signed || w8f == W8hForm::Zero || w8f == W8hForm::Table ||
+                  w8f == W8hForm::Grid || w8f == W8hForm::Trellis);
     probed_g8 = known ? linear_w8h_group(enc) : (int64_t)RAD_SCALE_GROUP;
     /* llama.cpp's blocks are read against the bf16 plane, as a bf16 weight is. */
     const bool blocks = known && ggml_type_of(enc);

@@ -145,10 +145,12 @@ inline bool mistrallarge5_shard_mlp(const Geom& g, int64_t ff) {
 
 /* Whether routed_expert_up_proj (fc2: [embd, latent]) can be column-sharded across `g.world` ranks
  * without splitting a quantisation/rotation group (e.g., TP2 at g=128: 768/2 = 384, or TP4 with
- * group-128 fc2 on a group-256 trunk: 1536/4 = 384 = 3*128). Prefer `ln`'s actual group size when
- * `ln` is quantisation-fed so mixed-group trunks still shard fc2. */
-inline bool mistrallarge5_shard_fc2(const Geom& g, const NemoChonkFfnShape& s, const ActQ& ln) {
-    const int64_t grp = (ln.q8_fed && ln.cg() > 0)
+ * plain group-128 int8 fc2 on a group-256 trunk: 1536/4 = 384 = 3*128). For an IQR fc2 on a
+ * mixed-group trunk, the trunk's group decides (#1962: slicing an IQR fc2 to 384 columns on a
+ * group-256 trunk read the wrong scale grid and served noise; TP2 768 % 256 == 0 still shards). */
+inline bool mistrallarge5_shard_fc2(const Geom& g, const NemoChonkFfnShape& s, const ActQ& ln,
+                                    bool fc2_iqr = false) {
+    const int64_t grp = (!fc2_iqr && ln.q8_fed && ln.cg() > 0)
                             ? ln.cg()
                             : (g.i8_group ? g.i8_group : (g.w_bf16 ? 1 : (int64_t)RAD_SCALE_GROUP));
     return g.world > 1 && s.latent % g.world == 0 && (s.latent / g.world) % grp == 0 &&
@@ -396,7 +398,7 @@ struct NemoChonkMoe {
         /* Per-linear int8 activation pairs probed before declare_wire (shared_ff and latent_norm). */
         bool    sff_probed = false, sff_i8 = false;
         int64_t sff_g8 = RAD_SCALE_GROUP;
-        bool    ln_probed = false, ln_i8 = false;
+        bool    ln_probed = false, ln_i8 = false, ln_iqr = false;
         int64_t ln_g8 = RAD_SCALE_GROUP;
         /* Live GPTQ / EXPCALIB tap forwarding into MoeQ::Config. */
         bool        calib = false;
@@ -743,7 +745,7 @@ struct NemoChonkMoe {
                                         ln_i8, ln_g8, "rmsnorm_had_quant_i8g"));
         w->fc2_part = 0;
         const bool can_fc2_row = mistrallarge5_shard_mlp(g, s.shared_ff) &&
-                                 !mistrallarge5_shard_fc2(g, s, w->ln) &&
+                                 !mistrallarge5_shard_fc2(g, s, w->ln, c.ln_iqr) &&
                                  g.world > 1 && (s.embd % g.world) == 0 &&
                                  ((s.embd / g.world) % RAD_SCALE_GROUP) == 0;
         if (can_fc2_row) {
@@ -1007,7 +1009,8 @@ struct NemoChonkMoe {
             }
         }
         const bool sh_sh = mistrallarge5_shard_mlp(g, s.shared_ff);
-        const bool sh_fc2 = sh_sh && !fc2_needs_x && mistrallarge5_shard_fc2(g, s, w.ln);
+        const bool sh_fc2 = sh_sh && !fc2_needs_x &&
+                            mistrallarge5_shard_fc2(g, s, w.ln, fc2.probed_iqr || cfg.ln_iqr);
         /* When column-sharding fc2 cannot split `s.latent` on a quantisation group (e.g. Nano TP4
          * latent=768 -> 192), row-shard fc2 across ranks instead: each rank computes its
          * [T, embd/world] slice with full K = latent and adds it into columns

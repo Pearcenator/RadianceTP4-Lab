@@ -46801,6 +46801,16 @@ static void device_cases(const Plugin& pl, const std::vector<int>& devs) {
             iqr_gemm_case(pl, rf6, 112, 3328, 1280);
             iqr_gemm_case(pl, rf6, 128, 3328, 2560);
             iqr_gemm_case(pl, rf6, 128, 8192, 1280);
+            /* K % 256 == 128 (e.g. Muse Glimmer --tp 4 ffn_down K=4992): m16, m64 FK=128, m128, prefill. */
+            iqr_gemm_case(pl, { 6, 6, 0, 16, 1, true, true, false }, 32, 512, 1152);
+            iqr_gemm_case(pl, rf6, 64, 512, 1152);
+            iqr_gemm_case(pl, rf6, 128, 512, 1152);
+            iqr_gemm_case(pl, rf6, 256, 6656, 4992);
+            /* Small-K FK=128 shapes (a TP4-sliced latent width, K=384; TP2's K=768). */
+            iqr_gemm_case(pl, rf6, 1, 5632, 384);
+            iqr_gemm_case(pl, rf6, 32, 5632, 384);
+            iqr_gemm_case(pl, rf6, 1, 5632, 768);
+            iqr_gemm_case(pl, { 6, 6, 0, 16, 1, true, true, false }, 32, 5632, 384);
         }
         struct BiasSpec { int64_t M, N, K; int act; bool bias, pitch; bool f32 = false; };
         for (const BiasSpec& s : {
