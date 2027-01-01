@@ -4655,7 +4655,7 @@ static void dsp_query(RadCtx* x, Model& m, const RadBatch* batch) {
         L.moe.step(x, batch, dbs);
         const Layer* nx = si + 1 < d.st.size() ? &d.st[si + 1] : nullptr;
         const bool hand_ar = L.moe.ar_out && T <= L.moe.ar_out_rows;
-        if (L.pf_a && hand_ar) prefetch_beside(x, L.pf_a, L.pf_a_w, T);
+        if (L.pf_a) prefetch_beside(x, L.pf_a, L.pf_a_w, T);
         if (nx && nx->ar_pcn_a && hand_ar && nx->ar_pcn_aq && conn_hq_rows(*nx, T, true)) {
             RAD_ISSUE_N(x, nx->ar_pcn_aq, T, brows(d.act.x, T), brows(d.h1, T), brows(d.post, T),
                         brows(d.comb, T), brows(d.h0, T), brows(d.pre_f, T), brows(d.x, T),
