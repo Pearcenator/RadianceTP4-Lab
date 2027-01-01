@@ -80,7 +80,8 @@ ceiling (`KVManager::ceiling`), the dense-read floor below, and the token count 
 allocator refuses (`RAD_E_FULL`) and the scheduler does what it does for a full VRAM pool: the
 prefix cache gives blocks back, oldest conversation tail first (an insert touches a chain deepest
 first, so a head outlives its tail and no unreachable tail keeps ids), then the lowest-priority
-request is preempted; the quarter-free trim after every publish applies to it as to any pool. An
+request is preempted. The trim after every publish keeps a sixteenth of a streamed pool free, not the
+quarter of any other: the idle tier is off here, so what it takes is lost (`trim_prefix_cache`). An
 idle engine reclaims from the cache until a fresh prompt fits rather than stopping at
 `kEvictRounds x kEvictBlocks` entries, which a long prompt of four-token entries can exceed. Ids are
 reused far more often than at full length; a reused id's ring slot may still hold its last owner's

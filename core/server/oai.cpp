@@ -1224,7 +1224,8 @@ static bool probe_render(const IChatTemplate& chat, bool think, const char* effo
  * switch there for a template whose text never names it, and that template reads it too. */
 static bool same_render(const ChatRender& a, const ChatRender& b) {
     return a.prompt == b.prompt && a.think_starts_open == b.think_starts_open &&
-           a.think_open == b.think_open && a.think_close == b.think_close;
+           a.think_open == b.think_open && a.think_close == b.think_close &&
+           a.think_breaks == b.think_breaks;
 }
 
 std::vector<std::string> probe_off_efforts(const IChatTemplate& chat) {
@@ -2306,6 +2307,31 @@ static int parse_thinking_budget(const json& b, const OaiDeps& d, const OaiLimit
             if (span.open >= 0 && !render.think_frame.empty()) {
                 const std::vector<int32_t> f = d.tok->encode(render.think_frame, false, true);
                 if (f.size() == 1 && f[0] != span.open && f[0] != span.close) span.frame = f[0];
+            }
+            /* Alternative break sequences (e.g. tool-call openers from reasoning_breaks or
+             * non-user channel headers) that exit Think naturally without altering forced closes. */
+            for (const std::string& brk : render.think_breaks) {
+                if (span.n_breaks >= (uint8_t)ReasoningSpan::kMaxBreaks || brk.empty()) break;
+                const std::vector<int32_t> bv = d.tok->encode(brk, false, true);
+                if (bv.empty() || bv.size() > (size_t)ReasoningSpan::kMaxSeq) continue;
+                const uint8_t idx = span.n_breaks++;
+                span.break_len[idx] = (uint8_t)bv.size();
+                for (size_t i = 0; i < bv.size(); ++i) span.break_seqs[idx][i] = bv[i];
+                const auto b_nl = d.tok->encode(brk + "\n", false, true);
+                if (b_nl.size() == bv.size() &&
+                    std::equal(bv.begin(), bv.end() - 1, b_nl.begin()) &&
+                    b_nl.back() != bv.back())
+                    span.break_alt_last[idx] = b_nl.back();
+                const auto b_pre_nl = d.tok->encode("\n" + brk, false, true);
+                if (b_pre_nl.size() == bv.size() && b_pre_nl.front() != bv.front() &&
+                    std::equal(bv.begin() + 1, bv.end(), b_pre_nl.begin() + 1))
+                    span.break_alt_first[idx] = b_pre_nl.front();
+                else {
+                    const auto b_sp = d.tok->encode(" " + brk, false, true);
+                    if (b_sp.size() == bv.size() && b_sp.front() != bv.front() &&
+                        std::equal(bv.begin() + 1, bv.end(), b_sp.begin() + 1))
+                        span.break_alt_first[idx] = b_sp.front();
+                }
             }
         }
     }

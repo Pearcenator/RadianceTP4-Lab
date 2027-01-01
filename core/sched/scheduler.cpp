@@ -957,6 +957,7 @@ int Scheduler::add_locked(std::unique_ptr<Request> r) {
      * release and its restore would be cut. */
     s.restore_waited = false;
     s.restore_wait_free = -1;
+    s.restore_wait_room = -1;
     s.restore_cut = false;
     s.media_no_skip = false;
     s.media_skip_checked = false;
@@ -1168,7 +1169,11 @@ static server::Finish finish_of(ReqState st, const std::string& reason) {
  * Live sequences count against the reserve too and can put it out of reach; evicting in LRU
  * order until it is met would drop shared entries (freeing nothing) and the conversation just
  * published. So the trim asks only for the blocks it is short, and the cache gives only what
- * frees a block without losing a conversation (PrefixCache::trim). */
+ * frees a block without losing a conversation (PrefixCache::trim).
+ *
+ * With KV streaming there is no idle tier under the pool: a streamed group's rows are its host
+ * mirror already, so what the trim takes is lost and its conversation is read again from the
+ * start. There the reserve is a sixteenth; an admission that needs more still evicts for it. */
 
 /* Drop every entry, in VRAM or not (IPrefixCache::reset): an eviction does not forget an entry
  * the idle tiers hold a copy of. */
@@ -1285,11 +1290,13 @@ void Scheduler::trim_prefix_cache(const Request* spare, int64_t spare_tokens) {
         const int64_t bs = kvgeom_.g[(size_t)g].block_size;
         if (bs > 0) entry = entry > 0 ? std::lcm(entry, bs) : bs;
     }
+    bool streams = false;
+    for (int32_t g : cg) streams = streams || kv_->stream_view(g) != nullptr;
     int64_t short_by = 0;
     for (int32_t g : cg) {
         const int64_t total = kv_->total_blocks(g), bs = kvgeom_.g[(size_t)g].block_size;
         if (total <= 0 || bs <= 0) continue;
-        const int64_t reserve = total / 4;          /* a quarter of the pool stays free */
+        const int64_t reserve = total / (streams ? 16 : 4);   /* this much of the pool stays free */
         /* Free against the carve, not free_blocks(): on an elastic pool free_blocks() is bounded
          * by the live mark, so a pool that returned its unused top would read as nearly full and
          * the trim would drain the cache for room the pool can grow back into. */
@@ -2927,12 +2934,15 @@ int Scheduler::admit_one(SchedReq& s, int64_t budget, int64_t reserve,
         const bool defer_wait = n_deferred_ > 0 && !s.restore_waited;
         const bool hold_for_runners = runners_busy && kv_->can_ever_fit(s.seq_len() + 1);
         const bool whole_only = defer_wait || hold_for_runners;
-        int64_t avail_free = INT64_MAX;
+        int64_t avail_free = INT64_MAX, room = INT64_MAX;
         if (hold_for_runners) {
             const auto& cg = pc_->cached_groups();
-            for (int32_t g : cg) avail_free = std::min(avail_free, kv_->free_blocks(g));
-            if (avail_free == INT64_MAX) avail_free = 0;
-            if (!defer_wait && s.restore_wait_free >= 0 && avail_free <= s.restore_wait_free) {
+            for (int32_t g : cg) {
+                avail_free = std::min(avail_free, kv_->free_blocks(g));
+                room = std::min(room, kv_->available_blocks(g) + kv_->cache_only_blocks(g));
+            }
+            if (cg.empty()) avail_free = room = 0;
+            if (!defer_wait && avail_free <= s.restore_wait_free && room <= s.restore_wait_room) {
                 room_wait_ = true;
                 return kAdmitWait;
             }
@@ -2951,13 +2961,17 @@ int Scheduler::admit_one(SchedReq& s, int64_t budget, int64_t reserve,
                           (unsigned long long)r.id, n_deferred_);
                 return RAD_E_FULL;
             }
-            if (hold_for_runners) s.restore_wait_free = avail_free;
+            if (hold_for_runners) {
+                s.restore_wait_free = avail_free;
+                s.restore_wait_room = room;
+            }
             room_wait_ = true;
             RAD_DEBUG("admit %llu: the restore waits for active runner(s) to free KV room",
                       (unsigned long long)r.id);
             return kAdmitWait;
         }
         s.restore_wait_free = -1;
+        s.restore_wait_room = -1;
         s.restore_cut = rr == RestoreResult::Cut;
         HitCap cap;
         const bool capped = refill_cap(r, &cap);

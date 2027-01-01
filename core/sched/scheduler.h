@@ -182,10 +182,11 @@ struct SchedReq {
     /* Admission waited a step for a sequence's deferred release before cutting its restore
      * (Scheduler::admit_one); it waits once. */
     bool     restore_waited = false;
-    /* Lowest free-block count at which a hold_for_runners whole-restore check was declined;
-     * avoids repeating cache-evicting restore_plan() and full-prompt hashing on every decode step
-     * until free KV room actually grows or runners finish. */
+    /* A runner can leave blocks in the cache or on loan without growing the free list.
+     * Conversely, a cache block becoming free can help a lossless restore without growing
+     * the room an eviction could reach. Retry when either count grows since the decline. */
     int64_t  restore_wait_free = -1;
+    int64_t  restore_wait_room = -1;
     /* That attempt's restore came back cut (SchedMetrics::prefix_restore_cuts, counted once the
      * admission happens). */
     bool     restore_cut = false;

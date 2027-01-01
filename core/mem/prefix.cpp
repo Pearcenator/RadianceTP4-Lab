@@ -400,9 +400,8 @@ PrefixCache::deepest_ckpt(const std::vector<BlockHash>& hs, int64_t limit) const
 }
 
 void PrefixCache::touch(Entry& e, uint64_t now_ns) const {
-    if (!e.in_lru) return;
-    lru_.splice(lru_.end(), lru_, e.lru);
     e.used_ns = now_ns;
+    if (e.in_lru) lru_.splice(lru_.end(), lru_, e.lru);
 }
 
 void PrefixCache::touch(const BlockHash& h, uint64_t now_ns) const {

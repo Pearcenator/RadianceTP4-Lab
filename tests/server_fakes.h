@@ -201,6 +201,7 @@ struct FakeChatTemplate : IChatTemplate {
         else if (with_parser) out->parser = std::make_shared<FakeReplyParser>(!tools.empty());
         out->think_open = think_open;
         out->think_close = think_close;
+        out->think_breaks = think_breaks;
         out->think_starts_open = think_starts_open;
         out->additional_stops = additional_stops;
         return RAD_OK;
@@ -227,6 +228,7 @@ struct FakeChatTemplate : IChatTemplate {
     std::string nothink_effort;
     /* The reasoning block a render reports. FakeTokenizer makes a one-byte marker one token. */
     std::string think_open, think_close;
+    std::vector<std::string> think_breaks;
     bool        think_starts_open = false;
     /* The format's end-of-turn markers, which join the caller's stop strings. */
     std::vector<std::string> additional_stops;

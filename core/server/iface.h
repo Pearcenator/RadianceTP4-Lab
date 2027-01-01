@@ -386,6 +386,9 @@ struct ChatRender {
     /* The message header the reply may write before `think_open` (Inkling 2's
      * <|message_model|>); empty for none. */
     std::string think_frame;
+    /* Alternative markers that close an open reasoning block naturally (e.g. tool-call openers
+     * from ChatFormat::reasoning_breaks) without altering `think_close` for forced closes. */
+    std::vector<std::string> think_breaks;
     bool        think_starts_open = false;
     /* The parser holds a call opener written in an open reasoning block until the block closes
      * or the reply ends (ReplyParser::holds_calls_in_reasoning), so a lazy call grammar must not
