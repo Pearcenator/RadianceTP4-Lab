@@ -2091,8 +2091,12 @@ inline int MoeQ::declare(RadBuilder* b, Names& nm, const Geom& geom, int l,
             mg.c0 = ci;
             mg.base = cohorts[ci].base;
             mg.len = cohorts[ci].len;
-            const int64_t cw_max = cohorts[ci].w_local > 0 ? cohorts[ci].w_local : std::max(wq[0], wq[1]);
-            const int64_t cw_min = cohorts[ci].w_local > 0 ? cohorts[ci].w_local : std::min(wq[0], wq[1]);
+            int64_t cw_max = cohorts[ci].w_local > 0 ? cohorts[ci].w_local : std::max(wq[0], wq[1]);
+            int64_t cw_min = cohorts[ci].w_local > 0 ? cohorts[ci].w_local : std::min(wq[0], wq[1]);
+            if (cohorts[ci].w_local <= 0 && ncls == 4) {
+                cw_max = std::max({ cw_max, wq[2], wq[3] });
+                cw_min = std::min({ cw_min, wq[2], wq[3] });
+            }
             mg.max_w = cw_max;
             mg.min_w = cw_min;
             if (can_mw && cohorts[ci].s[p].f == 11 && cohorts[ci].w_local > 0 &&
@@ -2463,42 +2467,42 @@ inline int MoeQ::declare(RadBuilder* b, Names& nm, const Geom& geom, int l,
                            c.situ_gate_cap == 0.0 && c.situ_up_cap == 0.0 &&
                            c.swiglu_limit == 0.0 && c.swiglu_step == 0 && c.swiglu_alpha == 0.0;
         if (fw_ok) {
-            bool all_fused = true;
-            for (Cohort& co : cohorts) {
-                if (co.s[0].f != 11) { all_fused = false; break; }
+            bool all_elig = true;
+            for (const Cohort& co : cohorts) {
+                if (co.s[0].f != 11) { all_elig = false; break; }
                 const char* const dtype = edtype_of(co, 0);
-                if (!dtype || std::strcmp(dtype, "i8a8h") != 0) { all_fused = false; break; }
+                if (!dtype || std::strcmp(dtype, "i8a8h") != 0) { all_elig = false; break; }
                 const int64_t w0 = co.w_local > 0 ? co.w_local : wq[0];
                 const int64_t w1 = co.w_local > 0 ? co.w_local : wq[1];
-                const bool is_last_co_f = (&co == &cohorts.back());
-                const int skip_tail_co_f = (ep_compact || !is_last_co_f) ? 1 : 0;
-                /* Decode-band guard: the kernel only fuses when 2*T <= 3*n_expert
-                 * (T = rows*top_k, n_expert = co.len); at the step guard's rows <= 4
-                 * that is 8*top_k <= 3*co.len. Outside the band the kernel takes the
-                 * prefill path, writing BF16 egu only and leaving cq/cs stale -- so a
-                 * small cohort must fall back to op[0] + gq_exp, never skip gq_exp.
-                 * Class widths are 128-aligned for the fused 128-group epilogue. */
-                if (8 * c.top_k > 3 * co.len || (w0 & 127) || (w1 & 127)) {
-                    all_fused = false; break;
+                if (8 * c.top_k > 3 * co.len || (w0 & 127) || (w1 & 127)) { all_elig = false; break; }
+            }
+            bool all_fused = all_elig;
+            if (all_elig) {
+                for (Cohort& co : cohorts) {
+                    const char* const dtype = edtype_of(co, 0);
+                    const int64_t w0 = co.w_local > 0 ? co.w_local : wq[0];
+                    const int64_t w1 = co.w_local > 0 ? co.w_local : wq[1];
+                    const bool is_last_co_f = (&co == &cohorts.back());
+                    const int skip_tail_co_f = (ep_compact || !is_last_co_f) ? 1 : 0;
+                    const std::vector<rad_weight> tab = tables(co, w_gu, w_gus);
+                    const RadParam pf[] = { RAD_RANGE("M", 1, c.rows), RAD_INT("N", gu * w0),
+                                            RAD_INT("K", g.n_embd), RAD_INT("n_expert", co.len),
+                                            RAD_INT("top_k", c.top_k),
+                                            RAD_INT("group", RAD_SCALE_GROUP),
+                                            RAD_STR("a_order", "token"),
+                                            RAD_STR("dtype", dtype),
+                                            RAD_INT("N_odd", gu * w1),
+                                            RAD_INT("K_odd", g.n_embd), RAD_INT("parts", gu),
+                                            RAD_INT("skip_tail", skip_tail_co_f),
+                                            RAD_INT("a_group", gin_g), RAD_INT("relu2", 1),
+                                            RAD_F64("limit", act_limit),
+                                            RAD_INT("round", c.relu2_round ? 1 : 0) };
+                    rad_op hf = decl_q("moe_gemm_q", pf, (int)(sizeof pf / sizeof *pf), tab,
+                                       true);
+                    if (hf) co.op_gu_fused = rw(b, hf, {gin_q, gin_s, w.sorted, w.eoff},
+                                                {w.egu, down_eff.cq(), down_eff.cs()});
+                    if (!co.op_gu_fused) all_fused = false;
                 }
-                const std::vector<rad_weight> tab = tables(co, w_gu, w_gus);
-                const RadParam pf[] = { RAD_RANGE("M", 1, c.rows), RAD_INT("N", gu * w0),
-                                        RAD_INT("K", g.n_embd), RAD_INT("n_expert", co.len),
-                                        RAD_INT("top_k", c.top_k),
-                                        RAD_INT("group", RAD_SCALE_GROUP),
-                                        RAD_STR("a_order", "token"),
-                                        RAD_STR("dtype", dtype),
-                                        RAD_INT("N_odd", gu * w1),
-                                        RAD_INT("K_odd", g.n_embd), RAD_INT("parts", gu),
-                                        RAD_INT("skip_tail", skip_tail_co_f),
-                                        RAD_INT("a_group", gin_g), RAD_INT("relu2", 1),
-                                        RAD_F64("limit", act_limit),
-                                        RAD_INT("round", c.relu2_round ? 1 : 0) };
-                rad_op hf = decl_q("moe_gemm_q", pf, (int)(sizeof pf / sizeof *pf), tab,
-                                   true);
-                if (hf) co.op_gu_fused = rw(b, hf, {gin_q, gin_s, w.sorted, w.eoff},
-                                            {w.egu, down_eff.cq(), down_eff.cs()});
-                if (!co.op_gu_fused) all_fused = false;
             }
             ml5_fused_w1 = all_fused;
         }
@@ -2524,28 +2528,36 @@ inline int MoeQ::declare(RadBuilder* b, Names& nm, const Geom& geom, int l,
                            c.situ_gate_cap == 0.0 && c.situ_up_cap == 0.0 &&
                            c.swiglu_limit >= 0.0 && c.swiglu_step == 0 && c.swiglu_alpha == 0.0;
         if (ge_ok) {
-            bool all_fused = true;
-            for (Cohort& co : cohorts) {
-                if (co.s[0].f != 11) { all_fused = false; break; }
+            bool all_elig = true;
+            for (const Cohort& co : cohorts) {
+                if (co.s[0].f != 11) { all_elig = false; break; }
                 const char* const dtype = edtype_of(co, 0);
-                if (!dtype || std::strcmp(dtype, "i8a8h") != 0) { all_fused = false; break; }
+                if (!dtype || std::strcmp(dtype, "i8a8h") != 0) { all_elig = false; break; }
                 const int64_t w0 = co.w_local > 0 ? co.w_local : wq[0];
                 const int64_t w1 = co.w_local > 0 ? co.w_local : wq[1];
-                if (co.len < ncls || (w0 & 127) || (w1 & 127)) { all_fused = false; break; }
-                const bool is_last_co_g = (&co == &cohorts.back());
-                const int skip_tail_co_g = (ep_compact || !is_last_co_g) ? 1 : 0;
-                const std::vector<rad_weight> tab = tables(co, w_gu, w_gus);
-                const RadParam pf[] = { RAD_RANGE("M", 1, c.rows), RAD_INT("N", gu * w0),
-                    RAD_INT("K", g.n_embd), RAD_INT("n_expert", co.len), RAD_INT("top_k", c.top_k),
-                    RAD_INT("group", RAD_SCALE_GROUP), RAD_STR("a_order", "token"),
-                    RAD_STR("dtype", dtype), RAD_INT("N_odd", gu * w1), RAD_INT("K_odd", g.n_embd),
-                    RAD_INT("parts", gu), RAD_INT("skip_tail", skip_tail_co_g),
-                    RAD_INT("a_group", gin_g), RAD_INT("relu2", 2),
-                    RAD_F64("limit", c.swiglu_limit) };
-                rad_op hf = decl_q("moe_gemm_q", pf, (int)(sizeof pf / sizeof *pf), tab, true);
-                if (hf) co.op_gu_fused = rw(b, hf, {gin_q, gin_s, w.sorted, w.eoff},
-                                            {w.egu, down_eff.cq(), down_eff.cs()});
-                if (!co.op_gu_fused) all_fused = false;
+                if (co.len < ncls || (w0 & 127) || (w1 & 127)) { all_elig = false; break; }
+            }
+            bool all_fused = all_elig;
+            if (all_elig) {
+                for (Cohort& co : cohorts) {
+                    const char* const dtype = edtype_of(co, 0);
+                    const int64_t w0 = co.w_local > 0 ? co.w_local : wq[0];
+                    const int64_t w1 = co.w_local > 0 ? co.w_local : wq[1];
+                    const bool is_last_co_g = (&co == &cohorts.back());
+                    const int skip_tail_co_g = (ep_compact || !is_last_co_g) ? 1 : 0;
+                    const std::vector<rad_weight> tab = tables(co, w_gu, w_gus);
+                    const RadParam pf[] = { RAD_RANGE("M", 1, c.rows), RAD_INT("N", gu * w0),
+                        RAD_INT("K", g.n_embd), RAD_INT("n_expert", co.len), RAD_INT("top_k", c.top_k),
+                        RAD_INT("group", RAD_SCALE_GROUP), RAD_STR("a_order", "token"),
+                        RAD_STR("dtype", dtype), RAD_INT("N_odd", gu * w1), RAD_INT("K_odd", g.n_embd),
+                        RAD_INT("parts", gu), RAD_INT("skip_tail", skip_tail_co_g),
+                        RAD_INT("a_group", gin_g), RAD_INT("relu2", 2),
+                        RAD_F64("limit", c.swiglu_limit) };
+                    rad_op hf = decl_q("moe_gemm_q", pf, (int)(sizeof pf / sizeof *pf), tab, true);
+                    if (hf) co.op_gu_fused = rw(b, hf, {gin_q, gin_s, w.sorted, w.eoff},
+                                                {w.egu, down_eff.cq(), down_eff.cs()});
+                    if (!co.op_gu_fused) all_fused = false;
+                }
             }
             ml5_fused_gated = all_fused;
         }
@@ -2758,16 +2770,25 @@ inline int MoeQ::declare(RadBuilder* b, Names& nm, const Geom& geom, int l,
                                             (int)pf_tab.size()),
                              {w.eoff}, {});
             if (!w_dns.empty() && cohorts[mg.c0].s[1].ef.sgk >= 32) {
-                std::vector<rad_weight> pf_sc;
-                pf_sc.reserve((size_t)mg.len);
-                for (int q = 0; q < ncls; ++q)
-                    for (size_t ci = mg.c0; ci < mg.c1; ++ci)
-                        for (int64_t j = q; j < cohorts[ci].len; j += ncls)
-                            pf_sc.push_back(w_dns[(size_t)(cohorts[ci].base + j)]);
-                const RadParam pr_sc[] = { RAD_INT("bytes", 64 * 1024), RAD_INT("ncls", ncls) };
-                mg.op_pf_sc = rw(b, rad_decl_op(b, "prefetch_routed", pr_sc, 2, pf_sc.data(),
-                                                (int)pf_sc.size()),
-                                 {w.eoff}, {});
+                const int64_t sgk = cohorts[mg.c0].s[1].ef.sgk;
+                const int sbits = std::max(8, rad_dtype_bits(cohorts[mg.c0].s[1].ef.sdt));
+                const int64_t min_sc_bytes = cohorts[mg.c0].s[1].f == 11
+                    ? (g.n_embd * 4 + ((mg.min_w + 127) / 128) * 4)
+                    : ((g.n_embd * ((mg.min_w + sgk - 1) / sgk) * sbits) / 8);
+                if (min_sc_bytes >= 16) {
+                    std::vector<rad_weight> pf_sc;
+                    pf_sc.reserve((size_t)mg.len);
+                    for (int q = 0; q < ncls; ++q)
+                        for (size_t ci = mg.c0; ci < mg.c1; ++ci)
+                            for (int64_t j = q; j < cohorts[ci].len; j += ncls)
+                                pf_sc.push_back(w_dns[(size_t)(cohorts[ci].base + j)]);
+                    const RadParam pr_sc[] = { RAD_INT("bytes", 64 * 1024),
+                                               RAD_INT("min_bytes", min_sc_bytes),
+                                               RAD_INT("ncls", ncls) };
+                    mg.op_pf_sc = rw(b, rad_decl_op(b, "prefetch_routed", pr_sc, 3, pf_sc.data(),
+                                                    (int)pf_sc.size()),
+                                     {w.eoff}, {});
+                }
             }
         }
     }

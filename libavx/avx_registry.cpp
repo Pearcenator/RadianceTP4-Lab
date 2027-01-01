@@ -54,11 +54,20 @@ static const RadConstraint cWorld1[]     = { RAD_CLE("world_size", 1) };
       nullptr, nullptr, nullptr, caps }
 
 /* ---- the codebook experts' layout hooks, on moe_gemm_q and moe_gemm_q_mod4
- * (abi/rad_host_planes.h, rejecting m2xfp4 so libref serves it). */
+ * (abi/rad_host_planes.h, rejecting m2xfp4 so libref serves it and rejecting fused relu2 != 0
+ * probes which only libr4d implements). */
+static int avx_moe_cb_layout(const RadParam* p, int n_p, int operand, const RadEncoding* enc,
+                             const int* sel, const RadTensor* pl, int n, RadLayout* out) {
+    for (int i = 0; i < n_p; ++i)
+        if (p[i].key && std::strcmp(p[i].key, "relu2") == 0 && p[i].ival != 0)
+            return RAD_E_UNSUPPORTED;
+    return rad_host_planes::host_moe_cb_layout<false>(p, n_p, operand, enc, sel, pl, n, out);
+}
+
 #define ROW_CB(nm, opname, fam, what, dts, fn)                                                    \
     { nm, opname, fam, what, SHAPE_ANY, dts, RAD_DOMAIN_HOST, 0,                                  \
       nullptr, 0, nullptr, 0, nullptr, nullptr, nullptr, fn, nullptr,                             \
-      rad_host_planes::host_moe_cb_layout<false>, rad_host_planes::host_moe_cb_relayout<false>,   \
+      avx_moe_cb_layout, rad_host_planes::host_moe_cb_relayout<false>,                            \
       nullptr, rad_host_planes::host_moe_cb_unrelayout<false>, nullptr }
 
 /* A row whose weight operands may be joined over several planes (avx_planes.h /

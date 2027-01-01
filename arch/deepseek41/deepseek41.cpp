@@ -1384,7 +1384,7 @@ static int64_t keep_words(int64_t width, int64_t block) {
  * step is over irows / 2 >= 128 rows, as tall as any form's threshold. A step of at most irows
  * rows is one run, the unsplit op. */
 static constexpr int64_t kScorePlane = 96ll << 20;
-static constexpr int64_t kScoreRunMin = 96;
+static constexpr int64_t kScoreRunMin = 256;
 static void index_runs(Model& m) {
     const auto& g = m.g;
     const auto& c = m.c;
@@ -4065,6 +4065,10 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
                        { RAD_RANGE("M", 1, engram_ids_ahead_on(m) ? T * (1 + kAheadChunks) : T),
                          RAD_INT("n_vocab", c.n_vocab) },
                        { m.tmap }, {}, { m.ctok });
+        /* Anchor transient m.embd liveness at step start (m.tok_map / m.embed) so step-start
+         * Lane-0 device-direct Engram gathers never alias Layer-0 transients in plan_buffers(). */
+        if (m.embd && (m.tok_map || m.embed))
+            DS_TRY(rad_op_writes(b, m.tok_map ? m.tok_map : m.embed, &m.embd, 1));
     }
     m.layers.resize((size_t)c.n_layer);
     {
@@ -4929,8 +4933,10 @@ static void step(RadCtx* x, const RadBatch* batch) {
     }();
     std::vector<int> dev_engram_layers;
     if (early_engram_gather && !replay) {
-        for (const auto& L : m.layers)
+        for (const auto& L : m.layers) {
+            if (plan.path == CedPath::Skip && L.l > m.ced_cut) continue;
             if (L.e_ids && engram_dev_direct(L)) dev_engram_layers.push_back(L.l);
+        }
     }
     int pre_gathered_layer = -1;
     auto maybe_pre_gather_first = [&]() {

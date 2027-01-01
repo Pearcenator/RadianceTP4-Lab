@@ -6049,22 +6049,6 @@ int Scheduler::serial_begin(int* rounds, SerialRow* out, int max) {
         if (want > 0 && *rounds > want) *rounds = want;
     }
 
-    /* Skip redundant DSpark query passes on suffix-hot sequences whose strong recurring match
-     * (>= 8 tokens) will be superseded by the suffix automaton in step(), strictly gated on the
-     * same batch condition as step_next_locked (c=1 or >= half active lanes suffix-hot) while
-     * keeping block_.push_back(d) intact so draft KV contiguity never breaks. */
-    bool suffix_skip_batch = false;
-    if (cfg_.draft_suffix && may_draft) {
-        int n_active = 0, n_hot = 0;
-        for (const StepEntry& e : plan_.e) {
-            const SchedReq* sp = draft_slot_locked(e.slot, e.seq);
-            if (!sp || !sp->req || !e.produces_token) continue;
-            ++n_active;
-            if (sp->suffix_hot) ++n_hot;
-        }
-        suffix_skip_batch = n_hot > 0 && (n_active <= 1 || n_hot * 2 >= n_active);
-    }
-
     int n_draft_rows = 0;
     int64_t cu = 0;                     /* this entry's first token in the step just run */
     for (size_t i = 0; i < plan_.e.size(); ++i) {

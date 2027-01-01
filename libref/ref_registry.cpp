@@ -121,7 +121,16 @@ static int ref_check_dtypes(const char* op, const RadArgs* a) {
       },                                                                                         \
       nullptr, nullptr, nullptr, fn##_shape, nullptr, nullptr, caps }
 
-/* A grouped GEMM row with the codebook experts' layout hooks (abi/rad_host_planes.h). */
+/* A grouped GEMM row with the codebook experts' layout hooks (abi/rad_host_planes.h), rejecting
+ * fused relu2 != 0 probes (only libr4d's IQR kernel implements the fused epilogue). */
+static int ref_moe_cb_layout(const RadParam* p, int n_p, int operand, const RadEncoding* enc,
+                             const int* sel, const RadTensor* pl, int n, RadLayout* out) {
+    for (int i = 0; i < n_p; ++i)
+        if (p[i].key && std::strcmp(p[i].key, "relu2") == 0 && p[i].ival != 0)
+            return RAD_E_UNSUPPORTED;
+    return rad_host_planes::host_moe_cb_layout<true>(p, n_p, operand, enc, sel, pl, n, out);
+}
+
 #define ROW_CB(nm, opname, fam, what, dts, fn)                                                   \
     { nm, opname, fam, what, SHAPE_ANY, dts, RAD_DOMAIN_HOST, 0,                                 \
       nullptr, 0, nullptr, 0, nullptr, nullptr, nullptr,                                         \
@@ -129,7 +138,7 @@ static int ref_check_dtypes(const char* op, const RadArgs* a) {
           const int rc = ref_check_dtypes(opname, a);                                            \
           return rc < 0 ? rc : fn(a, s);                                                         \
       },                                                                                         \
-      nullptr, rad_host_planes::host_moe_cb_layout<true>,                                        \
+      nullptr, ref_moe_cb_layout,                                                                \
       rad_host_planes::host_moe_cb_relayout<true>, fn##_shape,                                   \
       rad_host_planes::host_moe_cb_unrelayout<true> }
 

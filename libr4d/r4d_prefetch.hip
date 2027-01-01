@@ -17,6 +17,7 @@
 #include "r4d_args.h"
 #include "r4d_chain.h"
 #include "r4d_emit.h"
+#include "r4d_iqr.h"
 #include <cstdint>
 
 namespace {
@@ -145,7 +146,17 @@ extern "C" int r4d_rad_prefetch_routed(const RadArgs* a, RadStream stream) {
          * codes plus scale planes), hence n/8 bytes is always inside the buffer. For core
          * dtypes the code plane alone (n*bits/8) is likewise a lower bound on the stored
          * bytes, since scale/aux planes live in separate weights or follow the codes. */
-        if (tab->rank >= 2) {
+        if (tab->rank == 3 && (r4d_iqr::is_scale_dtype(tab->dtype) ||
+                               r4d_iqr::is_weight_dtype(tab->dtype))) {
+            const r4d_iqr::Form fm = r4d_iqr::form(tab->dtype & r4d_iqr::kWordMask);
+            const int64_t N = r4d_dim(tab, 1);
+            const int64_t K = r4d_iqr::is_scale_dtype(tab->dtype) ? r4d_dim(tab, 2) * 128
+                                                                  : r4d_dim(tab, 2);
+            const long long have = r4d_iqr::is_scale_dtype(tab->dtype)
+                                       ? (long long)r4d_iqr::scale_bytes(fm, N, K)
+                                       : (long long)r4d_iqr::weight_bytes(fm, N, K);
+            if (have > 0 && bytes > have) bytes = have;
+        } else if (tab->rank >= 2) {
             long long n = 1;
             for (uint32_t i = 1; i < tab->rank; ++i) n *= r4d_dim(tab, i);
             const int bits = rad_dtype_bits(tab->dtype);

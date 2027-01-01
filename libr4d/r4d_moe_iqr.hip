@@ -804,7 +804,7 @@ __device__ __forceinline__ void moe_iqr_body(R4D_MOEIQR_PARAMS, uint32_t bx, uin
         if constexpr (fus_kind == 2u) {
             uint32_t part_; bool pad_; uint32_t rt_, row0_;
             info_(ty, part_, pad_, rt_, row0_); stage_(rt_, row0_, pad_, s_fus);
-            info_(ty + (fc >> 4), part_, pad_, rt_, row0_); stage_(rt_, row0_, pad_, s_fus_up);
+            info_(ty + ft, part_, pad_, rt_, row0_); stage_(rt_, row0_, pad_, s_fus_up);
         } else {
             uint32_t part_; bool pad_; uint32_t rt_, row0_;
             info_(ty, part_, pad_, rt_, row0_); stage_(rt_, row0_, pad_, s_fus);
@@ -2036,7 +2036,8 @@ int moe_iqr_launch(const RadArgs* a, RadStream stream, int ncls) {
             long long Tq = 0, Ts = 0;
             const long long ql = moe_iqr_rows_pitch(Q, fc_out, &Tq);
             const long long sl = moe_iqr_rows_pitch(Sc, fc_out / 128, &Ts);
-            if (ql < 0 || Tq < T || sl < 0 || Ts < T) return R4D_NO(RAD_E_STRIDE);
+            if (ql < 0 || Tq < T || sl < 0 || Ts < T || (ql & 3) || ((uintptr_t)Q->data & 3u))
+                return R4D_NO(RAD_E_STRIDE);
             g.fused = true; g.fused_kind = (uint32_t)relu2v; g.yq = (int8_t*)Q->data; g.ys = (float*)Sc->data;
             g.q_ld = (uint32_t)ql; g.s_ld = (uint32_t)sl;
             g.r_limit = (float)lim; g.r_inv = lim > 0.0 ? (float)(1.0 / lim) : 0.0f;

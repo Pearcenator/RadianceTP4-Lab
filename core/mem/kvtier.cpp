@@ -182,6 +182,7 @@ void IdleTiers::note_used_locked(const BlockHash& key, const std::vector<int32_t
         r.reborn_blocks = blocks;
         r.reborn_ns = now_ns;
         r.reborn_depth = depth;
+        if (r.reborn_hits < UINT32_MAX) ++r.reborn_hits;
         return;
     }
     if (r.tier == KVTier::Device && !r.pending) r.blocks = blocks;
@@ -274,6 +275,7 @@ void IdleTiers::forget_locked(const BlockHash& key) {
         /* Mid-transfer: erasing now would be a use-after-free. report() cleans up. */
         r.doomed = true;
         r.reborn = false;
+        r.reborn_hits = 0;
         r.reborn_blocks.clear();
         return;
     }
@@ -655,8 +657,10 @@ void IdleTiers::report(const TierJob& job, bool ok, uint64_t now_ns) {
             r.blocks = std::move(r.reborn_blocks);
             r.reborn_blocks.clear();
             r.depth = r.reborn_depth;
+            r.hits = r.reborn_hits;
+            r.reborn_hits = 0;
             touch(job.key, r, r.reborn_ns);
-            queue_copy(job.key, r);
+            if (r.hits >= kv_tier_min_hits()) queue_copy(job.key, r);
             return;
         }
         recs_.erase(it);

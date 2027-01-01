@@ -1084,6 +1084,30 @@ int moe_params(const RadParam* p, int n_p, int operand, bool mod4, const RadEnco
 #define RAD_IQR_MOE_PARTS_GUARD(v, enc) ((void)0)
 #endif
 
+#if defined(RAD_IQR_HAS_FUSED_RELU2) && RAD_IQR_HAS_FUSED_RELU2
+#define RAD_IQR_MOE_RELU2_GUARD(v, mod4, out)                                                      \
+    do {                                                                                           \
+        const long long relu2_ = RAD_IQR_FN(pgeti_or)((v).p, (v).n, "relu2", 0);                   \
+        if (relu2_ != 0) {                                                                         \
+            if ((mod4) || (relu2_ != 1 && relu2_ != 2)) return RAD_E_UNSUPPORTED;                  \
+            if (out) {                                                                             \
+                const uint32_t dt_ = (out)->dtype;                                                 \
+                if (RAD_IQR_SYM(is_weight_dtype)(dt_) || RAD_IQR_SYM(is_scale_dtype)(dt_)) {       \
+                    const RAD_IQR_SYM(Form) fm_ = RAD_IQR_SYM(form)(dt_ & RAD_IQR_SYM(kWordMask)); \
+                    if (fm_.kind != RAD_IQR_SYM(kTrellisMad) || fm_.scale != RAD_IQR_SYM(kRowF32)  \
+                        || fm_.lrb != 0 || fm_.lrun < 4)                                           \
+                        return RAD_E_UNSUPPORTED;                                                  \
+                }                                                                                  \
+            }                                                                                      \
+        }                                                                                          \
+    } while (0)
+#else
+#define RAD_IQR_MOE_RELU2_GUARD(v, mod4, out)                                                      \
+    do {                                                                                           \
+        if (RAD_IQR_FN(pgeti_or)((v).p, (v).n, "relu2", 0) != 0) return RAD_E_UNSUPPORTED;         \
+    } while (0)
+#endif
+
 #define RAD_IQR_MOE_HOOKS(name, mod4)                                                              \
     extern "C" int RAD_IQR_FN2(rad_layout_, name)(const RadParam* p, int n_p, int operand,         \
                                                   const RadEncoding* enc, const int* sel,          \
@@ -1091,8 +1115,12 @@ int moe_params(const RadParam* p, int n_p, int operand, bool mod4, const RadEnco
         MoeParams v;                                                                               \
         const int rc = moe_params(p, n_p, operand, mod4, enc, sel, pl, n, &v);                     \
         if (rc != RAD_OK) return rc;                                                               \
+        RAD_IQR_MOE_RELU2_GUARD(v, mod4, (const RadLayout*)nullptr);                               \
         RAD_IQR_MOE_PARTS_GUARD(v, enc);                                                           \
-        return RAD_IQR_FN(rad_layout_iqr)(v.p, v.n, v.operand, enc, sel, pl, n, out);              \
+        const int lrc = RAD_IQR_FN(rad_layout_iqr)(v.p, v.n, v.operand, enc, sel, pl, n, out);     \
+        if (lrc != RAD_OK) return lrc;                                                             \
+        RAD_IQR_MOE_RELU2_GUARD(v, mod4, out);                                                     \
+        return RAD_OK;                                                                             \
     }                                                                                              \
     extern "C" int RAD_IQR_FN2(rad_relayout_, name)(const RadParam* p, int n_p, int operand,       \
                                                     const RadEncoding* enc, const int* sel,        \

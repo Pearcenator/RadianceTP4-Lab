@@ -12769,9 +12769,86 @@ static void moe_iqr_fused_kw4_case(const Plugin& pl) {
                         " rcf=" + std::to_string(rcf));
                 } else {
                     /* !band unfused uses WMMA while fused uses KW=4 dot_run; verify <=1 LSB & exact zero tail. */
-                    compare(cnm, dget<int8_t>(d_qf, (size_t)(cTr * cfc)), dget<int8_t>(d_qr, (size_t)(cTr * cfc)),
-                            dget<float>(d_sf, (size_t)(cTr * (cfc / 128))), dget<float>(d_sr, (size_t)(cTr * (cfc / 128))),
-                            false);
+                    const std::vector<int8_t> gq = dget<int8_t>(d_qf, (size_t)(cTr * cfc));
+                    const std::vector<float> gs = dget<float>(d_sf, (size_t)(cTr * (cfc / 128)));
+                    compare(cnm, gq, dget<int8_t>(d_qr, (size_t)(cTr * cfc)),
+                            gs, dget<float>(d_sr, (size_t)(cTr * (cfc / 128))), false);
+                    int64_t tail_bad = 0;
+                    for (int64_t row = 12; row < cTr; ++row) {
+                        for (int64_t col = 0; col < cfc; ++col)
+                            if (gq[(size_t)(row * cfc + col)] != 0) ++tail_bad;
+                        for (int64_t sg = 0; sg < cfc / 128; ++sg)
+                            if (gs[(size_t)(row * (cfc / 128) + sg)] != 1.0f) ++tail_bad;
+                    }
+                    ok("moe_gemm_iqr KW4 FUSED dropped tail rows zeroed (q=0, s=1)", tail_bad == 0,
+                       "tail_bad=" + std::to_string(tail_bad));
+                }
+            }
+            /* Asymmetric class widths (N != N_odd: w0=768, w1=512 -> N=1536, N_odd=1024) + in-band
+             * clamped SwiGLU (limit=10.0) bit-exact check: catches ft vs fc>>4 up-half offset bugs. */
+            {
+                const int64_t aN0 = 1536, aN1 = 1024, aK = 1024, afc = 768, ane = 16, atopk = 4, aM = 1, aTr = aM * atopk;
+                StSplitMix64 arnd(0xA5100DULL);
+                std::vector<RadParam> lp0 = { PI("N", aN0), PI("K", aK), PI("N_odd", aN0), PI("K_odd", aK),
+                    PI("group", 128), PS("dtype", "i8a8h"), PI("parts", 2) };
+                std::vector<RadParam> lp1 = { PI("N", aN1), PI("K", aK), PI("N_odd", aN1), PI("K_odd", aK),
+                    PI("group", 128), PS("dtype", "i8a8h"), PI("parts", 2) };
+                std::vector<uint8_t> wq0, ws0, wq1, ws1; RadLayout lw0{}, ls0{}, lw1{}, ls1{};
+                if (!make_trellis_buf(r, lp0, 2, 3, 4, 16, 256, aN0, aK, arnd, &wq0, &ws0, &lw0, &ls0) ||
+                    !make_trellis_buf(r, lp1, 2, 3, 4, 16, 256, aN1, aK, arnd, &wq1, &ws1, &lw1, &ls1)) {
+                    ok("moe_gemm_iqr KW4 FUSED asymmetric N!=N_odd trellis build", false, "build failed");
+                } else {
+                    void* dw0 = dput(wq0); void* ds0 = dput(ws0);
+                    void* dw1 = dput(wq1); void* ds1 = dput(ws1);
+                    std::vector<const void*> wp0((size_t)(ane / 2), dw0), sp0((size_t)(ane / 2), ds0);
+                    std::vector<const void*> wp1((size_t)(ane / 2), dw1), sp1((size_t)(ane / 2), ds1);
+                    void* awt0 = dput(wp0); void* ast0 = dput(sp0);
+                    void* awt1 = dput(wp1); void* ast1 = dput(sp1);
+                    /* Route 2 rows to even expert 0 (N0=1536) and 2 rows to odd expert 1 (N1=1024). */
+                    std::vector<int32_t> aso = { 0, 1, 2, 3 };
+                    std::vector<int32_t> aof((size_t)(ane + 1), 4);
+                    aof[0] = 0; aof[1] = 2;
+                    std::vector<int8_t> aha((size_t)(aM * aK));
+                    std::vector<float> ahas((size_t)(aM * (aK / 128)));
+                    for (auto& v : aha) v = (int8_t)((int)(arnd() % 255) - 127);
+                    for (auto& v : ahas) v = (float)(1 + (int)(arnd() % 1000)) / 127.0f * 2.5e-1f;
+                    void* da = dput(aha); void* das = dput(ahas);
+                    void* dso = dput(aso); void* dof = dput(aof);
+                    void* dspl = dput(std::vector<int32_t>{0});
+                    void* dy = dalloc((size_t)(aTr * aN0) * 2);
+                    void* dqf = dalloc((size_t)(aTr * afc)); void* dsf = dalloc((size_t)(aTr * (afc / 128)) * 4);
+                    void* dqr = dalloc((size_t)(aTr * afc)); void* dsr = dalloc((size_t)(aTr * (afc / 128)) * 4);
+                    std::vector<RadTensor> abase = {
+                        T(da, RAD_I8, { aM, aK }), T(das, RAD_F32, { aM, aK / 128 }),
+                        T(awt0, lw0.dtype, { ane / 2, aN0, aK }), T(ast0, ls0.dtype, { ane / 2, aN0, aK / 128 }),
+                        T(dso, RAD_I32, { aTr }), T(dof, RAD_I32, { ane + 1 }),
+                        T(awt1, lw1.dtype, { ane / 2, aN1, aK }), T(ast1, ls1.dtype, { ane / 2, aN1, aK / 128 }),
+                        T(dy, RAD_BF16, { aTr, aN0 }) };
+                    for (int i : {2, 3, 6, 7}) abase[(size_t)i].stride[0] = 0;
+                    std::vector<RadParam> aps = { PI("M", aM), PI("N", aN0), PI("K", aK), PI("n_expert", ane),
+                        PI("top_k", atopk), PI("group", 128), PS("a_order", "token"), PS("dtype", "i8a8h"),
+                        PI("N_odd", aN1), PI("K_odd", aK), PI("parts", 2), PI("a_group", 128), PI("dot_wide", 1) };
+                    const int rc0 = launch_sync(r, abase, aps);
+                    const int rc1 = rc0 == RAD_OK ? launch_sync(r_clamp, { T(dy, RAD_BF16, { aTr, aN0 }),
+                        T(dqr, RAD_I8, { aTr, afc }), T(dsr, RAD_F32, { aTr, afc / 128 }) },
+                        { PI("M", aTr), PI("n", afc), PF("limit", 10.0), PI("group", 128), PS("dtype", "bf16") }) : -1;
+                    std::vector<RadTensor> aft = abase;
+                    aft.push_back(T(dspl, RAD_I32, { 1 }));
+                    aft.push_back(T(dqf, RAD_I8, { aTr, afc }));
+                    aft.push_back(T(dsf, RAD_F32, { aTr, afc / 128 }));
+                    std::vector<RadParam> apf = aps;
+                    apf.push_back(PI("relu2", 2));
+                    apf.push_back(PF("limit", 10.0));
+                    const int rcf = launch_sync(r, aft, apf);
+                    const bool sync_ok = st_stream_sync(nullptr) == hipSuccess;
+                    const char* anm = "moe_gemm_iqr KW4 FUSED relu2=2 clamped limit=10 asymmetric N!=N_odd exact";
+                    if (rc0 != RAD_OK || rc1 != RAD_OK || rcf != RAD_OK || !sync_ok)
+                        ok(anm, false, "rc0=" + std::to_string(rc0) + " rc1=" + std::to_string(rc1) +
+                            " rcf=" + std::to_string(rcf));
+                    else
+                        compare(anm, dget<int8_t>(dqf, (size_t)(aTr * afc)), dget<int8_t>(dqr, (size_t)(aTr * afc)),
+                                dget<float>(dsf, (size_t)(aTr * (afc / 128))), dget<float>(dsr, (size_t)(aTr * (afc / 128))),
+                                true);
                 }
             }
         }
@@ -14734,6 +14811,7 @@ void ds41_fp8_kv_cases(const Plugin& pl, bool attn, bool score) {
         }
         if (score) {
             kvf8::score_keep_case(pl, 4, ratio, 2051, 0);    /* the streamed form, WMMA, the scalar one */
+            kvf8::score_keep_case(pl, 6, ratio, 16384, 0);   /* ds41_index_score_decode_mv with keep mask */
             kvf8::score_keep_case(pl, 3, ratio, 2051, 2);
             kvf8::score_keep_case(pl, 80, ratio, 2051, 1);
             kvf8::score_keep_case(pl, 5, ratio, 601, 0);
@@ -45669,8 +45747,10 @@ static void device_cases(const Plugin& pl, const std::vector<int>& devs) {
                g1 == h1 && g4 == h4, "bytes changed or launch failed");
 
             /* Class-major (`ncls=4`) layout for ne=6: q=0 [0,4] -> [0,1], q=1 [1,5] -> [2,3],
-             * q=2 [2] -> [4], q=3 [3] -> [5]. Route experts 2 (idx=4) and 5 (idx=3). */
-            std::vector<const void*> p4ptrs = { nullptr, nullptr, nullptr, d1, d4, nullptr };
+             * q=2 [2] -> [4], q=3 [3] -> [5]. Route experts 2 (idx=4) and 5 (idx=3); poison
+             * unrouted entries with an aligned non-null fault address so wrong indexing faults. */
+            const void* badp = (const void*)(uintptr_t)0x10;
+            std::vector<const void*> p4ptrs = { badp, badp, badp, d1, d4, badp };
             void* dp4tab = dput(p4ptrs);
             std::vector<int32_t> p4eoff = { 0, 0, 0, 2, 2, 2, 5 };
             void* dp4eoff = dput(p4eoff);
