@@ -322,7 +322,7 @@ struct Layer {
     /* W38-P1 hoist (RADIANCE_DS41_ENGRAM_HOIST, T <= kEngramPrefetchMaxRows, device-direct
      * NF4 planes only): e_emb_prefetch gathers into this layer's own persistent slice and
      * e_gemm_prefetch projects it, so every gather can run on lane 1 ahead of Layer 0. */
-    rad_op e_emb_prefetch = 0, e_gemm_prefetch = 0;
+    rad_op e_emb_prefetch = 0, e_gemm_prefetch = 0, e_gemm1_prefetch = 0;
     rad_buf emb_prefetch = 0;
     /* Over several ranks, a one-token step's GEMM over this rank's block of the weight's rows and
      * the all_gather that lays the blocks out in ekv (Model::e_cols). */
@@ -2160,10 +2160,14 @@ static int layer(RadBuilder* b, Model& m, Layer& L, int l) {
                       {}, { rows }, { m.embd });
         const rad_buf ekv_full = m.ekv_full ? m.ekv_full : m.ekv;
         L.e_gemm = linear(b, m, T, L.e_kv, (c.hc + 1) * D, H * c.ple_dim, m.embd, ekv_full);
-        /* Hoist slice: only for the NF4 planes form (ple_group + table) on the replicated
-         * projection with a non-IQR weight (linear() would otherwise share m.iqr_q8 with
-         * lane 0). Declared unconditionally in that case; step() uses it only for T <= 64. */
-        if (m.engram_hoist && m.ple_group > 0 && m.ple_tab && !m.e_cols && !m.wsc.count(L.e_kv)) {
+        /* Hoist slice: only for the NF4 planes form (ple_group + table) with a non-IQR
+         * weight (linear() would otherwise share m.iqr_q8 with lane 0). The gather is
+         * hoisted on every rank, sharded or not: step() projects the slice with
+         * e_gemm_prefetch (the replicated projection, T <= 64) or, when the step is
+         * narrow enough for the row-sharded projection, with e_gemm1_prefetch (declared
+         * with e_gemm1 below). Declared unconditionally in that case; step() uses it
+         * only for T <= 64. */
+        if (m.engram_hoist && m.ple_group > 0 && m.ple_tab && !m.wsc.count(L.e_kv)) {
             L.emb_prefetch = decl_b(b, nm.f("blk.%d.engram_prefetch", l), RAD_BF16,
                                     { kEngramPrefetchMaxRows, H * c.ple_dim }, RAD_BUF_PERSIST,
                                     RAD_DOMAIN_DEVICE);
@@ -2187,6 +2191,9 @@ static int layer(RadBuilder* b, Model& m, Layer& L, int l) {
         if (m.e_cols) {
             const int64_t e_part_rows = std::min<int64_t>(T, 16);
             L.e_gemm1 = linear(b, m, e_part_rows, L.e_kv_rows, m.e_n, H * c.ple_dim, m.embd, m.ekv_part);
+            if (L.emb_prefetch && m.engram_hoist && m.ple_group > 0 && m.ple_tab && !m.wsc.count(L.e_kv_rows))
+                L.e_gemm1_prefetch = linear(b, m, e_part_rows, L.e_kv_rows, m.e_n, H * c.ple_dim,
+                                            L.emb_prefetch, m.ekv_part);
             L.e_gath = op(b, "all_gather",
                           { RAD_INT("world_size", m.g.world),
                             RAD_RANGE("numel", m.e_cols, e_part_rows * m.e_cols),
@@ -4895,21 +4902,27 @@ static void step(RadCtx* x, const RadBatch* batch) {
      * sanctioned rad_lane overlap, as pipe_step's ar_*_ov) into its own slice, ordered after
      * the ids above and overlapped with Layer 0+ compute. Joined lazily at the first PLE
      * layer's projection below; the runtime also joins lane 1 at step end. */
-    bool engram_hoist_active = m.engram_hoist && m.engram_early_ids && T > 0 && T <= kEngramPrefetchMaxRows;
+    /* A layer's hoist is usable when its gather ran (or can run) on lane 1 and the
+     * projection that follows it exists for this step's height: the row-sharded
+     * e_gemm1_prefetch for the narrow steps that take e_gath, else the replicated
+     * e_gemm_prefetch. */
+    auto hoist_usable = [&](const Layer& L) -> bool {
+        if (!L.e_emb_prefetch || !engram_dev_direct(L)) return false;
+        const bool use_gath = L.e_gath && T <= 16 && (!m.ekv_full || T == 1);
+        return use_gath ? L.e_gemm1_prefetch != 0 : L.e_gemm_prefetch != 0;
+    };
+    bool engram_hoist_active = m.engram_hoist && m.engram_early_ids && T > 0 &&
+                               T <= kEngramPrefetchMaxRows;
     if (engram_hoist_active) {
         bool any = false;
-        for (const auto& L : m.layers) {
-            if (!L.e_emb_prefetch) continue;
-            any = true;
-            if (!L.e_gemm_prefetch || !engram_dev_direct(L)) engram_hoist_active = false;
-        }
+        for (const auto& L : m.layers) any = any || hoist_usable(L);
         if (!any) engram_hoist_active = false;
     }
     if (engram_hoist_active) {
         rad_lane(x, 1);
         rad_lane_join(x, 0, 1);
         for (const auto& L : m.layers) {
-            if (!L.e_emb_prefetch || !engram_dev_direct(L)) continue;
+            if (!hoist_usable(L)) continue;
             RAD_ISSUE_N(x, L.e_emb_prefetch, T * c.ple_heads, brows(L.ids_dev, T),
                         RAD_W(m.ple_codes), RAD_W(m.ple_scale), RAD_W(m.ple_tab),
                         brows(L.emb_prefetch, T));
@@ -5002,9 +5015,11 @@ static void step(RadCtx* x, const RadBatch* batch) {
         }
         if (L.e_ids) {
             const int64_t H = c.ple_heads;
-            const bool use_prefetch = engram_hoist_active && L.e_emb_prefetch && L.e_gemm_prefetch &&
-                                      engram_dev_direct(L);
+            const bool use_prefetch = engram_hoist_active && hoist_usable(L);
             if (use_prefetch) rad_lane_join(x, 1, 0);
+            const bool use_e_gath = L.e_gath && T <= 16 && (!m.ekv_full || T == 1);
+            const rad_buf ekv_in = (!use_e_gath && m.ekv_full) ? m.ekv_full : m.ekv;
+            const rad_op gate_op = (!use_e_gath && L.e_gate_op_full) ? L.e_gate_op_full : L.e_gate_op;
             const bool dev_direct = engram_dev_direct(L);
             const rad_buf id_buf = dev_direct ? L.ids_dev : L.ids;
             const rad_buf rows = dev_direct ? m.embd : (L.emb ? L.emb : m.emb);   /* see Layer::emb */
@@ -5014,30 +5029,33 @@ static void step(RadCtx* x, const RadBatch* batch) {
              * `m.embd` from `L.ids_dev` and skip the GPU->host->GPU `L.e_copy` round trip. */
             if (use_prefetch) {
                 /* Gather already ran on lane 1; project the slice instead of m.embd. */
-                lin_issue(x, m, L.e_gemm_prefetch, T, brows(L.emb_prefetch, T), L.e_kv,
-                          brows(m.ekv, T));
-            } else if (!use_prefetch && m.ple_eblock)
+                if (use_e_gath) {
+                    lin_issue(x, m, L.e_gemm1_prefetch, T, brows(L.emb_prefetch, T), L.e_kv_rows,
+                              m.e_n < m.e_cols ? bcol(m.ekv_part, 0, m.e_n, T) : brows(m.ekv_part, T));
+                    RAD_ISSUE_N(x, L.e_gath, T * m.e_cols, brows(m.ekv_part, T), brows(m.ekv, T));
+                } else {
+                    lin_issue(x, m, L.e_gemm_prefetch, T, brows(L.emb_prefetch, T), L.e_kv,
+                              brows(ekv_in, T));
+                }
+            } else if (m.ple_eblock)
                 RAD_ISSUE_N(x, L.e_emb, T * H, brows(id_buf, T), RAD_W(m.ple_codes),
                             RAD_W(m.ple_header), RAD_W(m.ple_exc), brows(rows, T),
                             (!dev_direct && engram_ahead_written) ? brows(L.ids_ahead, ahead_rows) : RAD_NONE);
-            else if (!use_prefetch && m.ple_group > 0)
+            else if (m.ple_group > 0)
                 RAD_ISSUE_N(x, L.e_emb, T * H, brows(id_buf, T), RAD_W(m.ple_codes), RAD_W(m.ple_scale),
                             m.ple_tab ? RAD_W(m.ple_tab) : RAD_NONE, brows(rows, T));
-            else if (!use_prefetch)
+            else
                 RAD_ISSUE_N(x, L.e_emb, T * H, brows(id_buf, T), RAD_W(m.ple_table), brows(rows, T));
             if (!dev_direct)
                 RAD_ISSUE_N(x, L.e_copy, T, brows(rows, T), brows(m.embd, T));
-            const bool use_e_gath = L.e_gath && T <= 16 && (!m.ekv_full || T == 1);
-            const rad_buf ekv_in = (!use_e_gath && m.ekv_full) ? m.ekv_full : m.ekv;
-            const rad_op gate_op = (!use_e_gath && L.e_gate_op_full) ? L.e_gate_op_full : L.e_gate_op;
-            if (use_e_gath) {
+            if (!use_prefetch && use_e_gath) {
                 lin_issue(x, m, L.e_gemm1, T, brows(m.embd, T), L.e_kv_rows,
                           m.e_n < m.e_cols ? bcol(m.ekv_part, 0, m.e_n, T) : brows(m.ekv_part, T));
                 RAD_ISSUE_N(x, L.e_gath, T * m.e_cols, brows(m.ekv_part, T), brows(m.ekv, T));
-            } else {
+            } else if (!use_prefetch) {
                 /* Contiguous unpadded buffer when ekv's rows are padded past (hc + 1) * D
                  * (three ranks): gemm_nt_q requires stride[0] == N for M > 1. */
-                if (!use_prefetch) lin_issue(x, m, L.e_gemm, T, brows(m.embd, T), L.e_kv, brows(ekv_in, T));
+                lin_issue(x, m, L.e_gemm, T, brows(m.embd, T), L.e_kv, brows(ekv_in, T));
             }
             /* Image-span rows shut the Engram gate (model.py: engram_mask = ~image_mask). */
             if (batch->vl_mask)

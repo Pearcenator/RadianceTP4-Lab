@@ -935,7 +935,7 @@ struct StepRun {
     StepRun(int rank, int world, int64_t max_tok = 64, bool quant_q = false, bool engram = false) {
         Ds41Meta dm(2, false, false, 4, engram);
         MetaKV mk(dm.meta);   /* an even count of whole experts a rank */
-        if (world == 4) { mk.set("deepseek41.expert_count", "16"); mk.m.n_expert = 16; }
+        if (world == 4) { mk.set("deepseek41.expert_count", "16"); mk.m.n_expert = 16; } else if (world == 7) { mk.set("deepseek41.expert_count", "14"); mk.m.n_expert = 14; mk.set("deepseek41.expert_feed_forward_length", "896"); mk.m.n_vocab = 1190; }
         b.kv_block = 2;
         ds41_encs(b);
         if (quant_q) {
@@ -1051,7 +1051,8 @@ TEST(ds41_moe_ar_out_rows_overrides_ar_wide_write_rows) {
             CHECK(steps_ok(ws));
             const auto ops = issued_ops(b, *ws[0]);
             /* Embedding + 4 layers * (attention + MoE) = 9 collectives total: fused or all_reduce. */
-            const int want_fused = inside ? (n_fused_a + n_fused_f + (m.ar_pcn_fin != 0)) : 0;
+            /* TP4 ar_pcn_f is decode-only, and this kit is pure prefill; TP3 still fuses it. */
+            const int want_fused = inside ? (n_fused_a + (tc.world == 4 ? 0 : n_fused_f) + (m.ar_pcn_fin != 0)) : 0;
             CHECK_EQ(count_issued(ops, fused), want_fused);
             CHECK_EQ(count_issued(ops, "all_reduce"), 9 - want_fused);
         }
@@ -1436,7 +1437,7 @@ struct SpeedDecl {
 SpeedDecl declare_speed(int rank, int world) {
     Ds41Meta dm(2, false, true, 3);
     MetaKV mk(dm.meta);   /* an even count of whole experts a rank */
-    if (world == 4) { mk.set("deepseek41.expert_count", "16"); mk.m.n_expert = 16; }
+    if (world == 4) { mk.set("deepseek41.expert_count", "16"); mk.m.n_expert = 16; } else if (world == 7) { mk.set("deepseek41.expert_count", "14"); mk.m.n_expert = 14; mk.set("deepseek41.expert_feed_forward_length", "896"); mk.m.n_vocab = 1190; }
     RadBuilder b;
     b.kv_block = 2;
     ds41_encs(b);
@@ -4186,6 +4187,196 @@ TEST(ds41_engram_device_direct_skips_host_bounce_and_keeps_disk_host_path) {
     inspect(RAD_DOMAIN_DEVICE, "0", false);
     /* disk (RAD_DOMAIN_HOST): always uses host arena + ahead_rows + L.e_copy. */
     inspect(RAD_DOMAIN_HOST, nullptr, false);
+}
+
+
+/* W39: the lane-1 NF4 PLE Engram hoist on sharded ranks (m.e_cols != 0). The gather
+ * hoists on every rank; narrow steps project the slice through the row-sharded
+ * e_gemm1_prefetch + e_gath, wider steps through the replicated e_gemm_prefetch, and
+ * T > 64 falls back untouched. Hoist on vs off must issue the same program apart
+ * from the gather/GEMM substitution -- the same kernels on the same operands, so
+ * bit-exact. */
+TEST(ds41_engram_hoist_sharded_e_cols) {
+    struct EnvRestore {
+        const char* names[3] = { "RADIANCE_DS41_ENGRAM_HOIST", "RADIANCE_DS41_ENGRAM_EARLY_IDS", "RADIANCE_DS41_ENGRAM_DEV_DIRECT" };
+        std::string val[3]; bool set[3];
+        EnvRestore() { for (int i=0;i<3;++i) { const char* v=std::getenv(names[i]); val[i]=v?v:""; set[i]=v!=nullptr; } }
+        ~EnvRestore() { for (int i=0;i<3;++i) { if (set[i]) setenv(names[i], val[i].c_str(), 1); else unsetenv(names[i]); } }
+    } env_restore;
+    struct DomainGuard {
+        int prev;
+        explicit DomainGuard(int next) : prev(g_fake_op_domain) { g_fake_op_domain = next; }
+        ~DomainGuard() { g_fake_op_domain = prev; }
+    };
+    struct Res {
+        bool ok = false;
+        int64_t e_cols = 0, e_n = 0;
+        int64_t gemm1_out_cols = -1, gemm1_out_offset = -1, gemm1_out_rows = -1;
+        int64_t l1_gemm1_idx = -1, l2_prefetch_idx = -1, l2_gemm1_idx = -1, join_at = -1;
+        rad_op l1_prefetch_h = 0, l2_prefetch_h = 0;
+        bool ekv_full = false;
+        int64_t n_prefetch = 0, n_gemm_prefetch = 0, n_gemm1_prefetch = 0;
+        int64_t n_emb = 0, n_gemm = 0, n_gemm1 = 0, n_gath = 0, n_copy = 0;
+        int prefetch_lane = -1;
+        bool join_1_0 = false;
+        int64_t gemm_in = -1, gemm_out = -1, pref_in = -1, pref_out = -1;
+        int64_t emb_prefetch_h = -1, embd_h = -1, ekv_h = -1, ekv_full_h = -1, ekv_part_h = -1, ids_dev_h = -1;
+        std::vector<std::string> seq;
+    };
+    auto run = [&](int world, int rank, int64_t T, const char* hoist, bool mixed = false) -> Res {
+        Res r;
+        Ds41Meta dm(2, false, false, 3, /*engram=*/true);
+        if (mixed) for (size_t i = 0; i < dm.k.size(); ++i) if (dm.k[i] == "deepseek41.ple.layers") dm.v[i] = "1,2";
+        MetaKV mk(dm.meta);
+        if (world == 4) { mk.set("deepseek41.expert_count", "16"); mk.m.n_expert = 16; } else if (world == 7) { mk.set("deepseek41.expert_count", "14"); mk.m.n_expert = 14; mk.set("deepseek41.expert_feed_forward_length", "896"); mk.m.n_vocab = 1190; }
+        RadBuilder b;
+        b.kv_block = 2;
+        ds41_encs(b);
+        RadEncoding ple = rad_enc_affine(RAD_I8, RAD_BF16, 1, 32);
+        rad_enc_add_table(&ple, "table", RAD_F32, 1, 16);
+        b.encs.insert(b.encs.begin(), { "per_layer_token_embd.weight", ple });
+        if (mixed) b.encs.push_back({ "blk.1.engram_kv", rad_enc_affine(RAD_I8, RAD_BF16, 1, 128) });
+        RadBuildCtx build = ds41_ctx(RAD_BF16, rank, world);
+        build.max_tok = std::max<int64_t>(128, T);
+        setenv("RADIANCE_DS41_ENGRAM_HOIST", hoist, 1);
+        setenv("RADIANCE_DS41_ENGRAM_EARLY_IDS", "1", 1);  /* a sibling test leaves it "0" */
+        unsetenv("RADIANCE_DS41_ENGRAM_DEV_DIRECT");
+        DomainGuard dg(RAD_DOMAIN_DEVICE);
+        int rc = RAD_OK;
+        const std::string err = stderr_of([&] { rc = deepseek41::declare(&b, mk.meta(), &build); });
+        if (rc != RAD_OK) std::fprintf(stderr, "%s", err.c_str());
+        if (rc != RAD_OK) return r;
+        const auto& m = *deepseek41::models[rank];
+        const auto& L = m.layers[1];
+        r.e_cols = m.e_cols; r.e_n = m.e_n;
+        r.l1_prefetch_h = m.layers[1].e_emb_prefetch;
+        if (m.layers.size() > 2) r.l2_prefetch_h = m.layers[2].e_emb_prefetch;
+        r.ekv_full = m.ekv_full != 0;
+        r.emb_prefetch_h = L.emb_prefetch; r.embd_h = m.embd; r.ekv_h = m.ekv;
+        r.ekv_full_h = m.ekv_full; r.ekv_part_h = m.ekv_part; r.ids_dev_h = L.ids_dev;
+        CHECK(m.e_cols != 0);
+        if (hoist[0] == '1' && !mixed) CHECK(L.e_emb_prefetch != 0 && L.e_gemm_prefetch != 0 && L.e_gemm1_prefetch != 0);
+        else CHECK(L.e_emb_prefetch == 0 && L.e_gemm_prefetch == 0 && L.e_gemm1_prefetch == 0);
+        if (hoist[0] == '1' && !mixed) {
+            CHECK(L.emb_prefetch != 0);
+            const RecBuf* pf = find_b(b, "blk.1.engram_prefetch");
+            if (!pf) return r;
+            CHECK_EQ(pf->d.shape[0], (int64_t)64);
+            CHECK_EQ(pf->d.shape[1], (int64_t)128);  /* 4 heads x 32-wide ple_dim */
+        } else CHECK(L.emb_prefetch == 0);
+        auto k = kit(b, {}, { (int)T }, 0);
+        const auto passes = run_passes(b, deepseek41::step, { k.get() }, rank, world);
+        r.ok = steps_ok(passes);
+        for (size_t ii = 0; ii < passes[0]->issues.size(); ++ii) { const auto& is = passes[0]->issues[ii];
+            const RecOp* ro = b.op_of(is.op);
+            if (is.op == L.e_emb_prefetch || (m.layers.size() > 2 && is.op == m.layers[2].e_emb_prefetch)) {
+                ++r.n_prefetch; r.prefetch_lane = is.lane;
+                if (is.opd.size() >= 2) { r.pref_in = is.opd[0].handle; r.pref_out = is.opd.back().handle; }
+                if (m.layers.size() > 2 && is.op == m.layers[2].e_emb_prefetch) r.l2_prefetch_idx = (int64_t)ii;
+            } else if (is.op == L.e_gemm_prefetch || is.op == L.e_gemm1_prefetch || is.op == L.e_gemm ||
+                       is.op == L.e_gemm1) {
+                if (is.op == L.e_gemm_prefetch) ++r.n_gemm_prefetch;
+                if (is.op == L.e_gemm1_prefetch) ++r.n_gemm1_prefetch;
+                if (is.op == L.e_gemm) ++r.n_gemm;
+                if (is.op == L.e_gemm1) ++r.n_gemm1;
+                if (is.opd.size() >= 3) { r.gemm_in = is.opd[0].handle; r.gemm_out = is.opd[2].handle; }
+                if (is.op == L.e_gemm1_prefetch || is.op == L.e_gemm1) { r.gemm1_out_cols = is.opd[2].cols; r.gemm1_out_offset = is.opd[2].offset; r.gemm1_out_rows = is.opd[2].rows; if (is.op == L.e_gemm1) r.l1_gemm1_idx = (int64_t)ii; }
+                if (m.layers.size() > 2 && is.op == m.layers[2].e_emb_prefetch) r.l2_prefetch_idx = (int64_t)ii;
+                if (m.layers.size() > 2 && (is.op == m.layers[2].e_gemm1_prefetch || is.op == m.layers[2].e_gemm_prefetch)) r.l2_gemm1_idx = (int64_t)ii;
+            } else if (m.layers.size() > 2 && (is.op == m.layers[2].e_gemm1_prefetch || is.op == m.layers[2].e_gemm_prefetch)) { r.l2_gemm1_idx = (int64_t)ii; }
+            else if (is.op == L.e_emb) ++r.n_emb;
+            else if (is.op == L.e_gath) ++r.n_gath;
+            else if (is.op == L.e_copy) ++r.n_copy;
+            else if (ro) r.seq.push_back(ro->op);
+        }
+        for (const auto& j : passes[0]->joins) if (j.from == 1 && j.to == 0) { r.join_1_0 = true; if (r.join_at < 0) r.join_at = (int64_t)j.at; }
+        return r;
+    };
+    for (int world : { 2, 3, 4 }) {
+        for (int64_t T : { (int64_t)1, (int64_t)4, (int64_t)16, (int64_t)17, (int64_t)64, (int64_t)65 }) {
+            const Res on = run(world, 0, T, "1");
+            const Res off = run(world, 0, T, "0");
+            CHECK(on.ok && off.ok);
+            CHECK_EQ(on.e_cols, off.e_cols);
+            CHECK(on.e_cols != 0);
+            /* Same program apart from the hoisted gather / projection substitution. */
+            CHECK(on.seq == off.seq);
+            const bool use_gath = T <= 16 && (!on.ekv_full || T == 1);
+            if (T <= 64) {
+                CHECK_EQ(on.n_prefetch, (int64_t)1);
+                CHECK_EQ(on.prefetch_lane, 1);
+                CHECK(on.join_1_0);
+                CHECK_EQ(on.n_emb, (int64_t)0);
+                CHECK_EQ(on.n_copy, (int64_t)0);
+                if (use_gath) {
+                    CHECK_EQ(on.n_gemm1_prefetch, (int64_t)1);
+                    CHECK_EQ(on.n_gemm_prefetch, (int64_t)0);
+                    CHECK_EQ(on.n_gath, (int64_t)1);
+                } else {
+                    CHECK_EQ(on.n_gemm_prefetch, (int64_t)1);
+                    CHECK_EQ(on.n_gemm1_prefetch, (int64_t)0);
+                    CHECK_EQ(on.n_gath, (int64_t)0);
+                }
+            } else {
+                CHECK_EQ(on.n_prefetch, (int64_t)0);
+                CHECK_EQ(on.n_gemm_prefetch, (int64_t)0);
+                CHECK_EQ(on.n_gemm1_prefetch, (int64_t)0);
+                CHECK_EQ(on.n_emb, (int64_t)1);
+                CHECK_EQ(on.n_gemm, (int64_t)1);
+            }
+            /* The off program takes the stock path for the same height. */
+            CHECK_EQ(off.n_prefetch, (int64_t)0);
+            CHECK_EQ(off.n_emb, (int64_t)1);
+            if (use_gath) {
+                CHECK_EQ(off.n_gemm1, (int64_t)1);
+                CHECK_EQ(off.n_gemm, (int64_t)0);
+                CHECK_EQ(off.n_gath, (int64_t)1);
+            } else {
+                CHECK_EQ(off.n_gemm, (int64_t)1);
+                CHECK_EQ(off.n_gemm1, (int64_t)0);
+                CHECK_EQ(off.n_gath, (int64_t)0);
+            }
+            /* Operand wiring: the hoisted GEMM reads the slice, not m.embd. */
+            const int64_t want_out = use_gath ? on.ekv_part_h : (on.ekv_full ? on.ekv_full_h : on.ekv_h);
+            CHECK_EQ(off.gemm_in, off.embd_h);
+            CHECK_EQ(off.gemm_out, want_out);
+            if (T <= 64) {
+                CHECK_EQ(on.pref_in, on.ids_dev_h);
+                CHECK_EQ(on.pref_out, on.emb_prefetch_h);
+                CHECK_EQ(on.gemm_in, on.emb_prefetch_h);
+                CHECK_EQ(on.gemm_out, want_out);
+            }
+        }
+    }
+    /* Tail rank: world=3, rank=2, m.e_n < m.e_cols. Sharded GEMM writes only the
+     * bcol(m.ekv_part, 0, m.e_n, T) slice, ON and OFF alike. */
+    for (int64_t T : { (int64_t)1 }) {
+        const Res on = run(3, 2, T, "1");
+        const Res off = run(3, 2, T, "0");
+        CHECK(on.ok && off.ok);
+        CHECK(on.e_n > 0 && on.e_n < on.e_cols && on.e_n == off.e_n);
+        CHECK_EQ(on.gemm1_out_cols, on.e_n);
+        CHECK_EQ(off.gemm1_out_cols, off.e_n);
+        CHECK_EQ(on.gemm1_out_offset, (int64_t)0);
+        CHECK_EQ(off.gemm1_out_offset, (int64_t)0);
+        CHECK_EQ(on.gemm1_out_rows, T);
+        CHECK_EQ(off.gemm1_out_rows, T);
+        CHECK_EQ(on.n_gemm1_prefetch, (int64_t)1);
+        CHECK_EQ(off.n_gemm1, (int64_t)1);
+    }
+    /* Mixed usability: PLE layers 1,2; layer 1 IQR-shared (non-usable), layer 2 bf16
+     * (usable). Only layer 2 gathers on lane 1; join(1->0) fires after layer 1 stock
+     * projection and before layer 2 hoisted projection. */
+    {
+        const Res on = run(2, 0, 4, "1", /*mixed=*/true);
+        CHECK(on.ok);
+        CHECK_EQ(on.l1_prefetch_h, (rad_op)0);
+        CHECK(on.l2_prefetch_h != 0);
+        CHECK_EQ(on.n_prefetch, (int64_t)1);
+        CHECK(on.l2_prefetch_idx >= 0 && on.l1_gemm1_idx >= 0 && on.l2_gemm1_idx >= 0);
+        CHECK(on.join_at > on.l1_gemm1_idx && on.join_at <= on.l2_gemm1_idx);
+    }
+    /* EnvRestore restores HOIST / EARLY_IDS / DEV_DIRECT at exit. */
 }
 
 TEST(ds41_prefill_pipe_wires_ar_moe_ov_halves) {
