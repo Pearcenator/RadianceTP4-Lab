@@ -1,6 +1,7 @@
 /* table_copy.cpp -- see table_copy.h. */
 #include "table_copy.h"
 
+#include "../device/directio.h"
 #include "../rad_internal.h"
 
 #include <fcntl.h>
@@ -91,24 +92,49 @@ int table_copy_fill(const RadFile& file, const uint8_t* src, int64_t n, int64_t 
      * in memory twice keeps its pages, so the next start of the model copies from memory instead
      * of reading the drive again (a cold read ran at 0.4-0.6 GB/s here, a cached one at over 10).
      * RADIANCE_TABLE_KEEP_CACHE=1 or 0 overrides the rule. */
-    const int nt = (int)std::max(1u, std::min(16u, std::thread::hardware_concurrency()));
-    const int64_t piece = (int64_t)64 << 20;
     const char* env = std::getenv("RADIANCE_TABLE_KEEP_CACHE");
     if (env && *env && std::strcmp(env, "0") != 0 && std::strcmp(env, "1") != 0)
         RAD_WARN("placement: RADIANCE_TABLE_KEEP_CACHE=%s is not 0 or 1; the rule decides", env);
     const bool keep = table_copy_keep_cache(n, mem_total_bytes(), env);
     const int64_t resident = table_copy_resident(src, n);
+    /* When page-cache retention is off, read directly into the pinned hugepage destination via
+     * O_DIRECT (6 concurrent streams) so large tables (e.g. DS4.1 110.6 GB Engram) bypass the
+     * Linux page cache completely instead of double-copying + fadvise(DONTNEED) thrashing. */
+    const int nt_max = keep ? 16 : 6;
+    const int nt = (int)std::max(1u, std::min((unsigned)nt_max, std::thread::hardware_concurrency()));
+    const int64_t piece = (int64_t)64 << 20;
+    const int64_t dio_align = DirectFile::alignment();
+    const bool try_dio = !keep && file.path() && *file.path() &&
+                         (foff % dio_align) == 0 && ((uintptr_t)buf % (uintptr_t)dio_align) == 0;
     const std::vector<TableSpan> spans = table_copy_spans(n, nt, huge);
     std::atomic<int> err{RAD_OK};
     std::vector<std::thread> rd;
     for (const TableSpan& sp : spans) {
         const int64_t lo = sp.lo, hi = sp.hi;
         rd.emplace_back([&, lo, hi] {
+            DirectFile df;
+            const bool use_dio = try_dio &&
+                                 df.open(file.path(), RAD_DIO_READ | RAD_DIO_ALLOW_BUFFERED) == RAD_OK &&
+                                 df.direct();
             for (int64_t o = lo; o < hi && err.load() == RAD_OK; o += piece) {
                 const int64_t b = std::min(piece, hi - o);
-                const int rc = file.read_at(buf + o, b, foff + o);
-                if (rc < 0) { err.store(rc); return; }
-                if (!keep) file.drop_range(foff + o, b);
+                if (use_dio) {
+                    const int64_t aligned_b = (b / dio_align) * dio_align;
+                    if (aligned_b > 0) {
+                        const int rc = df.read_at(buf + o, foff + o, aligned_b);
+                        if (rc < 0) { err.store(rc); return; }
+                    }
+                    if (aligned_b < b) {
+                        const int rc = file.read_at(buf + o + aligned_b, b - aligned_b,
+                                                    foff + o + aligned_b);
+                        if (rc < 0) { err.store(rc); return; }
+                        file.drop_range(foff + o + aligned_b, b - aligned_b);
+                    }
+                } else {
+                    const int rc = file.read_at(buf + o, b, foff + o);
+                    if (rc < 0) { err.store(rc); return; }
+                    if (!keep) file.drop_range(foff + o, b);
+                }
             }
         });
     }

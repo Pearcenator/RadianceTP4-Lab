@@ -570,6 +570,7 @@ struct MoeQ {
      * opts out): decode passes of <= 4 rows take it and skip gq_exp; all other passes keep
      * op[0] + gq_exp. */
     bool ml5_fused_w1 = false;
+    bool ml5_fused_gated = false;  /* DS41-2: FUSED==2 SwiGLU, parts==2 */
     /* The routed arm's activations are int8: rotated codes with an f32 scale per (row, group),
      * which the grouped GEMMs meet with the iu8 WMMA (the `a8i8` and `i8a8h` dtypes). The
      * architecture asks for it by feeding `Wire::eff` int8 (ActQ::q8_fed with q8_rot); int8
@@ -842,7 +843,7 @@ struct MoeQ {
         int64_t view = 0, view_s = 0;  /* narrowed activation/scale cols when max_w < c.n_ff_exp */
         bool    multi = false;         /* true iff c1 - c0 > 1 (uses mw_runs) */
         rad_op  op = 0;
-        rad_op  op_pf_hi = 0, op_pf_lo = 0;  /* multi-cohort prefetch_routed (down only) */
+        rad_op  op_pf_hi = 0, op_pf_lo = 0, op_pf_sc = 0;  /* multi-cohort prefetch_routed (down only) */
     };
     std::vector<MwGroup> mw_groups[2];
     /* The labels this layer's experts take when their rates are not one run: place -> the
@@ -2442,16 +2443,16 @@ inline int MoeQ::declare(RadBuilder* b, Names& nm, const Geom& geom, int l,
     {
         const char* fw_env = std::getenv("RADIANCE_ML5_FUSED_W1");
         int fw_exp = 0;
-        /* Opt-in via RADIANCE_ML5_FUSED_W1=1: live 4x R9700 A/B on NemoChonk-Flash-422B
-         * showed the KW=1 fused kernel wins c4 (+16-23%, 428-452 vs 368 tok/s) but
-         * regresses c1 verify (rows=4 across 36 trunk layers, 107 vs 144 tok/s, -25%).
-         * Keep default OFF so c1 stays fast; opt in for c4+ batch serving. */
-        const bool fw_on = fw_env && (std::strcmp(fw_env, "1") == 0 ||
-                                      std::strcmp(fw_env, "true") == 0 ||
-                                      std::strcmp(fw_env, "True") == 0 ||
-                                      std::strcmp(fw_env, "TRUE") == 0);
+        /* Default ON (KW=4 multi-row fused, decode-band); opt out with 0/false/off/no. */
+        auto env_on = [](const char* e) {
+            if (!e || !*e) return true;
+            return std::strcmp(e, "0") && std::strcmp(e, "false") && std::strcmp(e, "FALSE") &&
+                   std::strcmp(e, "off") && std::strcmp(e, "OFF") && std::strcmp(e, "no") &&
+                   std::strcmp(e, "NO");
+        };
+        const bool fw_on = env_on(fw_env);
         bool any_mw_gu = false;
-        for (const MwGroup& mg : mw_groups[0]) if (mg.multi) any_mw_gu = true;
+        for (const MwGroup& mg : mw_groups[0]) if (mg.multi || mg.view > 0) any_mw_gu = true;
         const bool fw_ok = fw_on && !any_mw_gu && !cohorts.empty() && ncls == 2 && !c.cyclic6 &&
                            prot.empty() && gu == 1 && !src.experts_gate_up_bias && !c.calib &&
                            !c.calib_exp_hook.fn && !down_codebook_fp8 && a8 && rot &&
@@ -2500,6 +2501,53 @@ inline int MoeQ::declare(RadBuilder* b, Names& nm, const Geom& geom, int l,
                 if (!co.op_gu_fused) all_fused = false;
             }
             ml5_fused_w1 = all_fused;
+        }
+    }
+    /* DS41-2 fused SwiGLU (FUSED==2, relu2=2, parts==2): IQR fmt 11 gate_up with plain or
+     * clamped SwiGLU (c.swiglu_limit >= 0.0 -> 0.0 unclamped, 10.0 DS4.1 clamped), KW=4
+     * epilogue + FWHT-128 + group-128 int8 quantisation. Supports multi-cohort layers (such as
+     * DS4.1 Compact u2/u3/u4 and Flagship u3/u4) at layer-level decode band (2*rows*k <= 3*ne,
+     * rows*k <= 512). Requires ncls==2 (kRadSo_167 carries optional q/q_scale slots; ncls==4
+     * keeps op[0]+gq_exp to preserve RAD_ABI_VERSION=54). */
+    ml5_fused_gated = false;
+    {
+        const char* ge_env = std::getenv("RADIANCE_MOE_IQR_FUSED_GATED");
+        const bool ge_on = !ge_env || !*ge_env || (std::strcmp(ge_env, "0") && std::strcmp(ge_env, "false") && std::strcmp(ge_env, "FALSE") && std::strcmp(ge_env, "off") && std::strcmp(ge_env, "OFF") && std::strcmp(ge_env, "no") && std::strcmp(ge_env, "NO"));
+        bool any_mw_gu2 = false;
+        for (const MwGroup& mg : mw_groups[0]) if (mg.multi || mg.view > 0) any_mw_gu2 = true;
+        const bool ge_ok = ge_on && !any_mw_gu2 && !cohorts.empty() && ncls == 2 && !c.cyclic6 &&
+                           prot.empty() && gu == 2 && !src.experts_gate_up_bias && !c.calib &&
+                           !c.calib_exp_hook.fn && !down_codebook_fp8 && a8 && rot &&
+                           down_eff.q8_fed && down_eff.q8_rot && down_eff.g8 == RAD_SCALE_GROUP &&
+                           gin_g == RAD_SCALE_GROUP && !gq_exp.silu_only &&
+                           !std::strcmp(gact, "silu") &&
+                           c.situ_gate_cap == 0.0 && c.situ_up_cap == 0.0 &&
+                           c.swiglu_limit >= 0.0 && c.swiglu_step == 0 && c.swiglu_alpha == 0.0;
+        if (ge_ok) {
+            bool all_fused = true;
+            for (Cohort& co : cohorts) {
+                if (co.s[0].f != 11) { all_fused = false; break; }
+                const char* const dtype = edtype_of(co, 0);
+                if (!dtype || std::strcmp(dtype, "i8a8h") != 0) { all_fused = false; break; }
+                const int64_t w0 = co.w_local > 0 ? co.w_local : wq[0];
+                const int64_t w1 = co.w_local > 0 ? co.w_local : wq[1];
+                if (co.len < ncls || (w0 & 127) || (w1 & 127)) { all_fused = false; break; }
+                const bool is_last_co_g = (&co == &cohorts.back());
+                const int skip_tail_co_g = (ep_compact || !is_last_co_g) ? 1 : 0;
+                const std::vector<rad_weight> tab = tables(co, w_gu, w_gus);
+                const RadParam pf[] = { RAD_RANGE("M", 1, c.rows), RAD_INT("N", gu * w0),
+                    RAD_INT("K", g.n_embd), RAD_INT("n_expert", co.len), RAD_INT("top_k", c.top_k),
+                    RAD_INT("group", RAD_SCALE_GROUP), RAD_STR("a_order", "token"),
+                    RAD_STR("dtype", dtype), RAD_INT("N_odd", gu * w1), RAD_INT("K_odd", g.n_embd),
+                    RAD_INT("parts", gu), RAD_INT("skip_tail", skip_tail_co_g),
+                    RAD_INT("a_group", gin_g), RAD_INT("relu2", 2),
+                    RAD_F64("limit", c.swiglu_limit) };
+                rad_op hf = decl_q("moe_gemm_q", pf, (int)(sizeof pf / sizeof *pf), tab, true);
+                if (hf) co.op_gu_fused = rw(b, hf, {gin_q, gin_s, w.sorted, w.eoff},
+                                            {w.egu, down_eff.cq(), down_eff.cs()});
+                if (!co.op_gu_fused) all_fused = false;
+            }
+            ml5_fused_gated = all_fused;
         }
     }
     /* Fused routed gate_up + SiLU + FWHT-128 + int8 quantisation (moe_gemm_q_gated) when a single
@@ -2667,8 +2715,9 @@ inline int MoeQ::declare(RadBuilder* b, Names& nm, const Geom& geom, int l,
      * over-reads past narrow experts. */
     const char* rp_env = std::getenv("RADIANCE_ROUTED_PREFETCH");
     const bool routed_pf_on = rp_env ? std::strcmp(rp_env, "0") != 0 : c.routed_prefetch != 0;
-    const bool uniform_w_dn = cohorts.size() == 1 && prot.empty() && !c.cyclic6 && ncls == 2 &&
-                              (cohorts[0].w_local > 0 || wq[0] == wq[1]);
+    const bool uniform_w_dn = cohorts.size() == 1 && prot.empty() && !c.cyclic6 &&
+                              (ncls == 2 || ncls == 4) &&
+                              (cohorts[0].w_local > 0 || (wq[0] == wq[1] && (ncls == 2 || (wq[0] == wq[2] && wq[0] == wq[3]))));
     if (uniform_w_dn && !w_dn.empty() && w.eoff && routed_pf_on &&
         rad_op_declared(b, "prefetch_routed")) {
         const RadParam pr_hi[] = { RAD_INT("bytes", 256 * 1024), RAD_INT("ncls", ncls) };
@@ -2682,7 +2731,7 @@ inline int MoeQ::declare(RadBuilder* b, Names& nm, const Geom& geom, int l,
             op_pf_routed_sc = rw(b, rad_decl_op(b, "prefetch_routed", pr_sc, 2, w_dns.data(), (int)ne),
                                  {w.eoff}, {});
         }
-    } else if (mw_env_on && cohorts.size() > 1 && prot.empty() && !c.cyclic6 && ncls == 2 &&
+    } else if (cohorts.size() > 1 && prot.empty() && !c.cyclic6 && (ncls == 2 || ncls == 4) &&
                !w_dn.empty() && w.eoff && routed_pf_on && rad_op_declared(b, "prefetch_routed")) {
         for (MwGroup& mg : mw_groups[1]) {
             if (mg.len <= 0 || mg.min_w <= 0) continue;
@@ -2708,6 +2757,18 @@ inline int MoeQ::declare(RadBuilder* b, Names& nm, const Geom& geom, int l,
             mg.op_pf_lo = rw(b, rad_decl_op(b, "prefetch_routed", pr_lo, 3, pf_tab.data(),
                                             (int)pf_tab.size()),
                              {w.eoff}, {});
+            if (!w_dns.empty() && cohorts[mg.c0].s[1].ef.sgk >= 32) {
+                std::vector<rad_weight> pf_sc;
+                pf_sc.reserve((size_t)mg.len);
+                for (int q = 0; q < ncls; ++q)
+                    for (size_t ci = mg.c0; ci < mg.c1; ++ci)
+                        for (int64_t j = q; j < cohorts[ci].len; j += ncls)
+                            pf_sc.push_back(w_dns[(size_t)(cohorts[ci].base + j)]);
+                const RadParam pr_sc[] = { RAD_INT("bytes", 64 * 1024), RAD_INT("ncls", ncls) };
+                mg.op_pf_sc = rw(b, rad_decl_op(b, "prefetch_routed", pr_sc, 2, pf_sc.data(),
+                                                (int)pf_sc.size()),
+                                 {w.eoff}, {});
+            }
         }
     }
     /* ---- The protected experts' own GEMM pair. Their weights belong to the layer group, not to
@@ -3632,18 +3693,33 @@ inline MoeQ::PassPrepState MoeQ::pass_prep(RadCtx* c_, int64_t T, int64_t r0, in
     }
     /* Early routed down-expert SDMA prefetch: w.eoff is ready after the scatter and the CPU
      * tail (if any) has posted, so warm the down experts now, before the gate_up IQR GEMM in
-     * pass_gemms, instead of behind it. Rows <= 64 only; RADIANCE_MOE_EARLY_DOWN_PF=0 opts out
-     * (default 1). pass_gemms skips its post-gate_up issue when early_down_pf is set. */
+     * pass_gemms, instead of behind it. Supports both single-cohort and multi-cohort (e.g.
+     * DS4.1 Compact u2/u3/u4 and Flagship u3/u4) layers. Rows <= 64 only;
+     * RADIANCE_MOE_EARLY_DOWN_PF=0 opts out (default 1). pass_gemms skips its post-gate_up issue
+     * when early_down_pf is set. */
     bool early_down_pf = false;
     {
         const char* edp = std::getenv("RADIANCE_MOE_EARLY_DOWN_PF");
-        if ((op_pf_routed_hi || op_pf_routed_lo) && rows <= 64 && !ct_posted && !c.cyclic6 &&
-            cohorts.size() == 1 && !(edp && *edp && !std::strcmp(edp, "0"))) {
-            RAD_ISSUE(c_, rows <= 8 ? op_pf_routed_hi : op_pf_routed_lo,
-                      RAD_WTAB(w_dn[0], ne), brows(w.eoff, ne + 1));
-            if (op_pf_routed_sc)
-                RAD_ISSUE(c_, op_pf_routed_sc, RAD_WTAB(w_dns[0], ne), brows(w.eoff, ne + 1));
-            early_down_pf = true;
+        const bool edp_on = !(edp && *edp && !std::strcmp(edp, "0"));
+        if (edp_on && rows <= 64 && !ct_posted && !c.cyclic6) {
+            if ((op_pf_routed_hi || op_pf_routed_lo) && cohorts.size() == 1) {
+                RAD_ISSUE(c_, rows <= 8 ? op_pf_routed_hi : op_pf_routed_lo,
+                          RAD_WTAB(w_dn[0], ne), brows(w.eoff, ne + 1));
+                if (op_pf_routed_sc)
+                    RAD_ISSUE(c_, op_pf_routed_sc, RAD_WTAB(w_dns[0], ne), brows(w.eoff, ne + 1));
+                early_down_pf = true;
+            } else if (cohorts.size() > 1) {
+                for (const MwGroup& mg : mw_groups[1]) {
+                    const rad_op pf_op = rows <= 8 ? mg.op_pf_hi : mg.op_pf_lo;
+                    if (!pf_op) continue;
+                    RAD_ISSUE(c_, pf_op, RAD_WTAB(w_dn[(size_t)mg.base], mg.len),
+                              brow_slice(w.eoff, mg.base, mg.len + 1, 1));
+                    if (mg.op_pf_sc)
+                        RAD_ISSUE(c_, mg.op_pf_sc, RAD_WTAB(w_dns[(size_t)mg.base], mg.len),
+                                  brow_slice(w.eoff, mg.base, mg.len + 1, 1));
+                    early_down_pf = true;
+                }
+            }
         }
     }
     PassPrepState ps{};
@@ -3715,12 +3791,22 @@ inline void MoeQ::pass_gemms(RadCtx* c_, int64_t T, int64_t r0, int64_t rows, bo
         rows * k < std::max<int64_t>(512, 4 * cohorts[0].len) &&
         !(2 * ct_wq[0] <= 1024 && g.n_embd >= 2048);
     const bool use_gu_fused = use_gu_gated || use_gu_relu2_fp8 || use_gu_swiglu_fp8;
-    /* ML5 fused IQR-V4 w1 (opt-in via RADIANCE_ML5_FUSED_W1=1): rows <= 4 bounds every
-     * expert run to <= 4; larger passes keep op[0] + gq_exp (egu + standalone quant). The
+    /* ML5/DS41-2 fused IQR-V4 w1 (default ON): KW=4 batch loop handles runs of any
+     * length in the decode band; passes outside the band keep op[0] + gq_exp. The
      * fused launch carries a split-slot operand (RAD_NONE when no split) because
      * moe_iqr_launch reads q/s one and two slots past it. */
-    const bool use_gu_fused_iqr = ml5_fused_w1 && !use_gu_fused && !ct_posted && !split_on &&
-                                  !op_gu_bias && rows <= 4;
+    /* Decode-band (2*T <= 3*n_expert per cohort, T = rows*top_k) gates the fused
+     * launch; the KW=4 batch loop handles runs of any length, so c1/c4/c8 verify
+     * passes take it whenever the band holds, not only rows <= 4. */
+    bool fused_band = false;
+    if (ml5_fused_gated && !cohorts.empty()) {
+        fused_band = (2 * rows * k <= 3 * ne) && (rows * k <= 512);
+    } else if (ml5_fused_w1 && !cohorts.empty()) {
+        fused_band = true;
+        for (const Cohort& co : cohorts) if (2 * rows * k > 3 * co.len) fused_band = false;
+    }
+    const bool use_gu_fused_iqr = fused_band && !use_gu_fused && !ct_posted && !split_on &&
+                                  !op_gu_bias;
     if (act_bf16())
         RAD_ISSUE_N(c_, op_gu, rows, brow_slice(w.h.x, r0, rows, g.n_embd),
                     RAD_WTAB(w_gu[0], ne), brows(w.sorted, rows * k), brows(w.eoff, ne + 1),
@@ -3792,12 +3878,15 @@ inline void MoeQ::pass_gemms(RadCtx* c_, int64_t T, int64_t r0, int64_t rows, bo
         /* Scale plane beside the codes, same gate and eoff; reads only, bit-exact. */
         if (op_pf_routed_sc)
             RAD_ISSUE(c_, op_pf_routed_sc, RAD_WTAB(w_dns[0], ne), brows(w.eoff, ne + 1));
-    } else if (rows <= 64 && !ct_posted && !c.cyclic6 && cohorts.size() > 1) {
+    } else if (rows <= 64 && !ct_posted && !c.cyclic6 && cohorts.size() > 1 && !ps.early_down_pf) {
         for (const MwGroup& mg : mw_groups[1]) {
             const rad_op pf_op = rows <= 8 ? mg.op_pf_hi : mg.op_pf_lo;
             if (!pf_op) continue;
             RAD_ISSUE(c_, pf_op, RAD_WTAB(w_dn[(size_t)mg.base], mg.len),
                       brow_slice(w.eoff, mg.base, mg.len + 1, 1));
+            if (mg.op_pf_sc)
+                RAD_ISSUE(c_, mg.op_pf_sc, RAD_WTAB(w_dns[(size_t)mg.base], mg.len),
+                          brow_slice(w.eoff, mg.base, mg.len + 1, 1));
         }
     }
     /* The shared arm's down projection in front of the routed down GEMM on a step of

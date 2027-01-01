@@ -58,6 +58,19 @@ __global__ __launch_bounds__(256) void r4dchain_prefetch(const int4* __restrict_
  * the down weights that will actually be streamed. Writes nothing, like the single-weight form.
  * The chained form waits with the full r4d_chain_wait() (not _vec): eoff and the wtab entry are
  * uniform scalar loads, which the vector-only wait leaves in the scalar data cache. */
+__device__ __forceinline__ int prefetch_routed_idx(int e, int ne, int ncls) {
+    if (ncls == 2) return (e & 1) * ((ne + 1) >> 1) + (e >> 1);
+    if (ncls == 4) {
+        const int q = e & 3;
+        const int b0 = (ne + 3) >> 2;
+        const int b1 = (ne + 2) >> 2;
+        const int b2 = (ne + 1) >> 2;
+        const int base = q == 0 ? 0 : q == 1 ? b0 : q == 2 ? (b0 + b1) : (b0 + b1 + b2);
+        return base + (e >> 2);
+    }
+    return e;
+}
+
 __global__ __launch_bounds__(256) void r4dchain_prefetch_routed(const void* const* __restrict__ wtab,
                                                                 const int* __restrict__ eoff,
                                                                 int ne, size_t n16, int ncls) {
@@ -65,8 +78,8 @@ __global__ __launch_bounds__(256) void r4dchain_prefetch_routed(const void* cons
     r4d_chain_done();
     const int e = (int)blockIdx.x;
     if (e >= ne || eoff[e + 1] <= eoff[e]) return;
-    /* Parity-major tables (ncls == 2) lay out even experts [0..ceil(ne/2)) then odd experts. */
-    const int idx = (ncls == 2) ? ((e & 1) * ((ne + 1) >> 1) + (e >> 1)) : e;
+    /* Class-major tables lay out experts grouped by e % ncls (ncls == 1, 2, or 4). */
+    const int idx = prefetch_routed_idx(e, ne, ncls);
     const int4* p = (const int4*)wtab[idx];
     if (!p || (((uintptr_t)p) & 15u)) return;
     unsigned acc = 0;
@@ -83,7 +96,7 @@ __global__ __launch_bounds__(256) void prefetch_routed(const void* const* __rest
                                                        int ne, size_t n16, int ncls) {
     const int e = (int)blockIdx.x;
     if (e >= ne || eoff[e + 1] <= eoff[e]) return;
-    const int idx = (ncls == 2) ? ((e & 1) * ((ne + 1) >> 1) + (e >> 1)) : e;
+    const int idx = prefetch_routed_idx(e, ne, ncls);
     const int4* p = (const int4*)wtab[idx];
     if (!p || (((uintptr_t)p) & 15u)) return;
     unsigned acc = 0;
@@ -144,7 +157,7 @@ extern "C" int r4d_rad_prefetch_routed(const RadArgs* a, RadStream stream) {
         if (bytes < 16) return RAD_OK;
         if ((uintptr_t)tab->data % 16 || (uintptr_t)eo->data % 4) return R4D_NO(RAD_E_ALIGN);
         const int ncls = (int)r4d_geti_or(a, "ncls", 1);
-        if (ncls != 1 && ncls != 2) return R4D_NO(RAD_E_INVAL);
+        if (ncls != 1 && ncls != 2 && ncls != 4) return R4D_NO(RAD_E_INVAL);
         const bool ch = r4d_geti_or(a, "chain", 0) != 0;
         /* One block per expert; unrouted experts return immediately. */
         return R4D_EMIT(stream, (ch ? r4dchain_prefetch_routed : prefetch_routed),

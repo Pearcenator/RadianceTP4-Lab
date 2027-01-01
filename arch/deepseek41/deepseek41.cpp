@@ -1383,8 +1383,8 @@ static int64_t keep_words(int64_t width, int64_t block) {
  * runs WMMA above 48 rows, a different dot order from the decode form's), and a run of a split
  * step is over irows / 2 >= 128 rows, as tall as any form's threshold. A step of at most irows
  * rows is one run, the unsplit op. */
-static constexpr int64_t kScorePlane = 256ll << 20;
-static constexpr int64_t kScoreRunMin = 256;
+static constexpr int64_t kScorePlane = 96ll << 20;
+static constexpr int64_t kScoreRunMin = 96;
 static void index_runs(Model& m) {
     const auto& g = m.g;
     const auto& c = m.c;
@@ -4908,7 +4908,42 @@ static void step(RadCtx* x, const RadBatch* batch) {
             }
         }
     };
-    if (m.engram_early_ids) issue_engram_ids();
+    auto issue_engram_gather = [&](const Layer& L) {
+        const int64_t H = c.ple_heads;
+        const bool dev_direct = engram_dev_direct(L);
+        const rad_buf id_buf = dev_direct ? L.ids_dev : L.ids;
+        const rad_buf rows = dev_direct ? m.embd : (L.emb ? L.emb : m.emb);   /* see Layer::emb */
+        if (m.ple_eblock)
+            RAD_ISSUE_N(x, L.e_emb, T * H, brows(id_buf, T), RAD_W(m.ple_codes),
+                        RAD_W(m.ple_header), RAD_W(m.ple_exc), brows(rows, T),
+                        (!dev_direct && engram_ahead_written) ? brows(L.ids_ahead, ahead_rows) : RAD_NONE);
+        else if (m.ple_group > 0)
+            RAD_ISSUE_N(x, L.e_emb, T * H, brows(id_buf, T), RAD_W(m.ple_codes), RAD_W(m.ple_scale),
+                        m.ple_tab ? RAD_W(m.ple_tab) : RAD_NONE, brows(rows, T));
+        else
+            RAD_ISSUE_N(x, L.e_emb, T * H, brows(id_buf, T), RAD_W(m.ple_table), brows(rows, T));
+    };
+    static const bool early_engram_gather = []() {
+        const char* v = std::getenv("RADIANCE_DS41_ENGRAM_EARLY_GATHER");
+        return !v || !*v || std::strcmp(v, "0") != 0;
+    }();
+    std::vector<int> dev_engram_layers;
+    if (early_engram_gather && !replay) {
+        for (const auto& L : m.layers)
+            if (L.e_ids && engram_dev_direct(L)) dev_engram_layers.push_back(L.l);
+    }
+    int pre_gathered_layer = -1;
+    auto maybe_pre_gather_first = [&]() {
+        if (!dev_engram_layers.empty()) {
+            const int fl = dev_engram_layers[0];
+            issue_engram_gather(m.layers[(size_t)fl]);
+            pre_gathered_layer = fl;
+        }
+    };
+    if (m.engram_early_ids) {
+        issue_engram_ids();
+        maybe_pre_gather_first();
+    }
 
     RAD_ISSUE_N(x, m.embed, T, praw(batch->token_ids, RAD_I32, T), RAD_W(m.token),
                 brows(m.xcol, T));
@@ -4923,7 +4958,10 @@ static void step(RadCtx* x, const RadBatch* batch) {
         RAD_ISSUE_N(x, m.rope_a, T, pos_all, brows(m.cs_a, g.max_ctx));
         RAD_ISSUE_N(x, m.rope_b_step, T, pos_all, brows(m.cs_b, g.max_ctx));
     }
-    if (!m.engram_early_ids) issue_engram_ids();
+    if (!m.engram_early_ids) {
+        issue_engram_ids();
+        maybe_pre_gather_first();
+    }
 
     int64_t tap_r0 = 0, tap_rn = T;
     if (m.dsp.on && !m.zero) {
@@ -4995,23 +5033,13 @@ static void step(RadCtx* x, const RadBatch* batch) {
                        (live + c.cand_block - 1) / c.cand_block <= c.cand_blocks);
         }
         if (L.e_ids) {
-            const int64_t H = c.ple_heads;
             const bool dev_direct = engram_dev_direct(L);
-            const rad_buf id_buf = dev_direct ? L.ids_dev : L.ids;
             const rad_buf rows = dev_direct ? m.embd : (L.emb ? L.emb : m.emb);   /* see Layer::emb */
             /* T rows of operands; the gather's band is T * H, one table row per head per token,
              * read through the ids and rows as flat (rad_block_ple.h does the same). When the
              * gather runs on the device (`ram`/`vram` placement), write directly into device-domain
              * `m.embd` from `L.ids_dev` and skip the GPU->host->GPU `L.e_copy` round trip. */
-            if (m.ple_eblock)
-                RAD_ISSUE_N(x, L.e_emb, T * H, brows(id_buf, T), RAD_W(m.ple_codes),
-                            RAD_W(m.ple_header), RAD_W(m.ple_exc), brows(rows, T),
-                            (!dev_direct && engram_ahead_written) ? brows(L.ids_ahead, ahead_rows) : RAD_NONE);
-            else if (m.ple_group > 0)
-                RAD_ISSUE_N(x, L.e_emb, T * H, brows(id_buf, T), RAD_W(m.ple_codes), RAD_W(m.ple_scale),
-                            m.ple_tab ? RAD_W(m.ple_tab) : RAD_NONE, brows(rows, T));
-            else
-                RAD_ISSUE_N(x, L.e_emb, T * H, brows(id_buf, T), RAD_W(m.ple_table), brows(rows, T));
+            if (pre_gathered_layer != l) issue_engram_gather(L);
             if (!dev_direct)
                 RAD_ISSUE_N(x, L.e_copy, T, brows(rows, T), brows(m.embd, T));
             const bool use_e_gath = L.e_gath && T <= 16 && (!m.ekv_full || T == 1);
@@ -5034,6 +5062,17 @@ static void step(RadCtx* x, const RadBatch* batch) {
             else
                 RAD_ISSUE_N(x, gate_op, T, brows(m.h0, T), bcol(ekv_in, 0, c.hc * D, T),
                             bcol(ekv_in, c.hc * D, D, T), RAD_W(L.e_gate), brows(m.h0, T));
+            /* As soon as this layer finishes consuming m.embd, launch the next device-direct
+             * Engram layer's gather into m.embd on lane 0 so its PCIe NF4 reads overlap all
+             * intermediate layers (e.g. L14 overlapping Layers 1..13) with zero extra VRAM. */
+            for (size_t di = 0; di + 1 < dev_engram_layers.size(); ++di) {
+                if (dev_engram_layers[di] == l) {
+                    const int nl = dev_engram_layers[di + 1];
+                    issue_engram_gather(m.layers[(size_t)nl]);
+                    pre_gathered_layer = nl;
+                    break;
+                }
+            }
         }
         if (L.tap && !kv_only) {
             const int64_t src = tap_r0 - (band ? row0 : 0);

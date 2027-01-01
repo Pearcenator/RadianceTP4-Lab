@@ -375,6 +375,102 @@ __global__ __launch_bounds__(256) void ds41_index_score_decode(DsScoreArgs a) {
     if (CH::on) r4d_chain_done();
 }
 
+/* Multi-row single-sequence verify form (S == 1, 2 <= M <= 6): shares one packed FP8/E2M1 index
+ * key load and E4M3/E2M1 unpack across all M verify rows in the same workgroup, cutting global
+ * key reads and unpack instructions up to 6x at >= 32K context while preserving bit-identical
+ * FMA order, BF16 rounding points, and head reduction order. */
+template <bool PACKED, class CH>
+__global__ __launch_bounds__(256) void ds41_index_score_decode_mv(DsScoreArgs a) {
+    if (CH::on) r4d_chain_wait();
+    constexpr int EPB = 64, N = 8, kMaxM = 6;
+    const int wave = __builtin_amdgcn_readfirstlane((int)(threadIdx.x >> 5));
+    const int e = wave / 4 * 32 + (threadIdx.x & 31), h0 = (wave % 4) * N;
+    const int cb = __builtin_amdgcn_readfirstlane((int)blockIdx.x);
+    const long j = (long)cb * EPB + e;
+    const int M = a.M <= kMaxM ? a.M : kMaxM;
+    uint32_t live_mask = 0u;
+    long max_reach = 0;
+    for (int m = 0; m < M; ++m) {
+        const long reach = m < a.Mv ? ((long)a.pos[m * a.ps] + 1) / a.ratio : 0;
+        if (reach > max_reach) max_reach = reach;
+        if (j < a.C && j < reach && j < a.nbt && ds_kept(a, m, j)) live_mask |= (1u << m);
+    }
+    const long blk = (live_mask != 0u && j < a.C && j < max_reach && j < a.nbt) ? a.bt[j] : -1;
+    if (blk < 0 || blk >= a.nblk) live_mask = 0u;
+    float* part = (float*)r4d_ds41_sparse_dyn;
+    float dots[kMaxM][N];
+    if (live_mask != 0u) {
+#pragma unroll
+        for (int m = 0; m < kMaxM; ++m)
+#pragma unroll
+            for (int h = 0; h < N; ++h) dots[m][h] = 0.0f;
+        const auto* b = (const unsigned char*)ds_iptr<true>(a, blk, j);
+        const uint32_t s4 = *(const uint32_t*)(b + (PACKED ? 64 : kDsIdxScales));
+        typedef const __attribute__((address_space(4))) ds_gv4u cq4;
+        const uint16_t* qbase = a.q;
+        if constexpr (CH::on) asm volatile("" : "+s"(qbase));
+#pragma unroll 1
+        for (int d = 0; d < 128; d += 8) {
+            const uint2 v = ds_cache8(b, (unsigned)d, PACKED);
+            const float scale = ds_ue8m0s(s4 >> ((d >> 5) * 8));
+            const float2 lo = ds_e4m3x2<false>(v.x), hi = ds_e4m3x2<true>(v.x);
+            const float2 lo2 = ds_e4m3x2<false>(v.y), hi2 = ds_e4m3x2<true>(v.y);
+            const float k[8] = { lo.x * scale, lo.y * scale, hi.x * scale, hi.y * scale,
+                                 lo2.x * scale, lo2.y * scale, hi2.x * scale, hi2.y * scale };
+            for (int m = 0; m < M; ++m) {
+                if (!((live_mask >> m) & 1u)) continue;
+                const uint16_t* qrow = qbase + (long)m * a.qr;
+                uint4 q[N];
+#pragma unroll
+                for (int h = 0; h < N; ++h) {
+                    if constexpr (CH::on) {
+                        const ds_gv4u v4 = *(cq4*)(qrow + (h0 + h) * 128 + d);
+                        q[h] = make_uint4(v4.x, v4.y, v4.z, v4.w);
+                    } else {
+                        q[h] = *(const uint4*)(qrow + (h0 + h) * 128 + d);
+                    }
+                }
+#pragma unroll
+                for (int h = 0; h < N; ++h) {
+                    const uint32_t qw[4] = { q[h].x, q[h].y, q[h].z, q[h].w };
+#pragma unroll
+                    for (int u = 0; u < 4; ++u) {
+                        dots[m][h] = __builtin_fmaf(bf16w_lo(qw[u]), k[2 * u], dots[m][h]);
+                        dots[m][h] = __builtin_fmaf(bf16w_hi(qw[u]), k[2 * u + 1], dots[m][h]);
+                    }
+                }
+            }
+        }
+    }
+    typedef const __attribute__((address_space(4))) uint16_t cu16;
+    const uint16_t* wbase = a.w;
+    if constexpr (CH::on) asm volatile("" : "+s"(wbase));
+    for (int m = 0; m < M; ++m) {
+        const bool live = ((live_mask >> m) & 1u) != 0u;
+        if (live) {
+            const uint16_t* wrow = wbase + (long)m * a.wr;
+#pragma unroll
+            for (int h = 0; h < N; ++h) {
+                const float dot = ds_round_bf16(dots[m][h]);
+                uint16_t wv;
+                if constexpr (CH::on) wv = ((cu16*)wrow)[h0 + h];
+                else wv = wrow[h0 + h];
+                const float wh = ds_round_bf16(ds_bf(wv) * a.wscale);
+                part[(h0 + h) * EPB + e] = ds_round_bf16((dot < 0.0f ? 0.0f : dot) * wh);
+            }
+        }
+        __syncthreads();
+        if (h0 == 0 && j < a.C) {
+            float acc = 0.0f;
+            if (live)
+                for (int h = 0; h < 32; ++h) acc += part[h * EPB + e];
+            a.sc[(long)m * a.sr + j] = live ? ds_round_bf16(acc) : -kDsInf;
+        }
+        if (m + 1 < M) __syncthreads();
+    }
+    if (CH::on) r4d_chain_done();
+}
+
 /* One thread an entry; HS waves of a block share 32 entries, each wave a slice of the heads (its
  * q then uniform, read through scalar loads). A thread holds its key as 128 floats. CH: the
  * chained form (r4d_chain.h), launched at decode heights when the row's `chain` is set; so for
@@ -2395,9 +2491,19 @@ int index_score_body(const RadArgs* a, RadStream stream) {
         const long long grid_blocks = (long long)n_cb * (long long)s.M;
         if (grid_blocks <= 0 || grid_blocks > UINT_MAX) return R4D_NO(RAD_E_SHAPE);
         s.n_cb = n_cb;
-        const dim3 grid((unsigned)grid_blocks);
         constexpr unsigned lds = 32 * 64 * sizeof(float);
         const bool packed = (kf == RAD_KVF_E2M1_UE8M0_32);
+        if (s.S == 1 && s.M >= 2 && s.M <= 6 && s.M == s.Mv && n_cb >= 256) {
+            const dim3 grid_mv((unsigned)n_cb);
+            if (ds_chain(a, s.M))
+                return packed
+                    ? R4D_EMIT(stream, (ds41_index_score_decode_mv<true, r4dchain>), grid_mv, dim3(256), lds, s)
+                    : R4D_EMIT(stream, (ds41_index_score_decode_mv<false, r4dchain>), grid_mv, dim3(256), lds, s);
+            return packed
+                ? R4D_EMIT(stream, (ds41_index_score_decode_mv<true, R4dUnchained>), grid_mv, dim3(256), lds, s)
+                : R4D_EMIT(stream, (ds41_index_score_decode_mv<false, R4dUnchained>), grid_mv, dim3(256), lds, s);
+        }
+        const dim3 grid((unsigned)grid_blocks);
         if (ds_chain(a, s.M))
             return packed
                 ? R4D_EMIT(stream, (ds41_index_score_decode<true, r4dchain>), grid, dim3(256), lds, s)
