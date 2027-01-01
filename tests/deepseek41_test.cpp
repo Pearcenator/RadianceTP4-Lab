@@ -4379,6 +4379,75 @@ TEST(ds41_engram_hoist_sharded_e_cols) {
     /* EnvRestore restores HOIST / EARLY_IDS / DEV_DIRECT at exit. */
 }
 
+
+/* W40: sliding-window RADIANCE_DS41_HOIST_AHEAD pacing of the lane-1 PLE hoist.
+ * 7 PLE layers (1..7) on world=4, T=4: exactly one lane-1 gather per PLE layer, only
+ * the first AHEAD before the first lane-0 issue, and gather k+AHEAD immediately after
+ * PLE layer k's join(1->0) (before that layer's lane-0 projection). */
+TEST(ds41_engram_hoist_ahead_sliding_window) {
+    struct EnvRestore {
+        const char* names[4] = { "RADIANCE_DS41_ENGRAM_HOIST", "RADIANCE_DS41_ENGRAM_EARLY_IDS",
+                                 "RADIANCE_DS41_ENGRAM_DEV_DIRECT", "RADIANCE_DS41_HOIST_AHEAD" };
+        std::string val[4]; bool set[4];
+        EnvRestore() { for (int i=0;i<4;++i) { const char* v=std::getenv(names[i]); val[i]=v?v:":"; set[i]=v!=nullptr; } }
+        ~EnvRestore() { for (int i=0;i<4;++i) { if (set[i]) setenv(names[i], val[i].c_str(), 1); else unsetenv(names[i]); } }
+    } env_restore;
+    struct DomainGuard { int prev; explicit DomainGuard(int n) : prev(g_fake_op_domain) { g_fake_op_domain = n; } ~DomainGuard() { g_fake_op_domain = prev; } };
+    auto run = [&](const char* ahead) {
+        struct Res { bool ok=false; std::vector<int> pre_layer; std::vector<size_t> pre_idx; std::vector<int> pre_lane;
+                     std::vector<size_t> join10_at; size_t embed_idx = SIZE_MAX; int n_emb=0; int n_pref=0; };
+        Res r;
+        Ds41Meta dm(2, false, false, 8, /*engram=*/true);
+        for (size_t i=0;i<dm.k.size();++i) if (dm.k[i]=="deepseek41.ple.layers") dm.v[i]= "1,2,3,4,5,6,7";
+        MetaKV mk(dm.meta); mk.set("deepseek41.expert_count", "16"); mk.m.n_expert = 16;
+        RadBuilder b; b.kv_block = 2; ds41_encs(b);
+        RadEncoding ple = rad_enc_affine(RAD_I8, RAD_BF16, 1, 32);
+        rad_enc_add_table(&ple, "table", RAD_F32, 1, 16);
+        b.encs.insert(b.encs.begin(), { "per_layer_token_embd.weight", ple });
+        RadBuildCtx build = ds41_ctx(RAD_BF16, 0, 4); build.max_tok = 128;
+        setenv("RADIANCE_DS41_ENGRAM_HOIST", "1", 1);
+        setenv("RADIANCE_DS41_ENGRAM_EARLY_IDS", "1", 1);
+        unsetenv("RADIANCE_DS41_ENGRAM_DEV_DIRECT");
+        if (ahead) setenv("RADIANCE_DS41_HOIST_AHEAD", ahead, 1); else unsetenv("RADIANCE_DS41_HOIST_AHEAD");
+        DomainGuard dg(RAD_DOMAIN_DEVICE);
+        int rc = RAD_OK; const std::string err = stderr_of([&] { rc = deepseek41::declare(&b, mk.meta(), &build); });
+        if (rc != RAD_OK) { std::fprintf(stderr, "%s", err.c_str()); return r; }
+        const auto& m = *deepseek41::models[0]; CHECK(m.e_cols != 0);
+        std::map<rad_op,int> pref_layer, emb_layer;
+        for (int li=0; li<(int)m.layers.size(); ++li) { if (m.layers[li].e_emb_prefetch) pref_layer[m.layers[li].e_emb_prefetch]=li; if (m.layers[li].e_emb) emb_layer[m.layers[li].e_emb]=li; }
+        auto k = kit(b, {}, { 4 }, 0);
+        const auto passes = run_passes(b, deepseek41::step, { k.get() }, 0, 4);
+        r.ok = steps_ok(passes);
+        for (size_t ii=0; ii<passes[0]->issues.size(); ++ii) { const auto& is = passes[0]->issues[ii];
+            if (is.op == m.embed && r.embed_idx==SIZE_MAX) r.embed_idx = ii;
+            auto it = pref_layer.find(is.op); if (it != pref_layer.end()) { ++r.n_pref; r.pre_layer.push_back(it->second); r.pre_idx.push_back(ii); r.pre_lane.push_back(is.lane); }
+            if (emb_layer.count(is.op)) ++r.n_emb;
+        }
+        for (const auto& j : passes[0]->joins) if (j.from==1 && j.to==0) r.join10_at.push_back(j.at);
+        return r;
+    };
+    for (auto* ahead : { (const char*)nullptr, (const char*)"4", (const char*)"1", (const char*)"0", (const char*)"2" }) {
+        const auto r = run(ahead);
+        CHECK(r.ok);
+        CHECK_EQ(r.n_pref, 7); CHECK_EQ(r.n_emb, 0);
+        std::vector<int> want = {1,2,3,4,5,6,7};
+        CHECK(r.pre_layer == want);
+        for (int ln : r.pre_lane) CHECK_EQ(ln, 1);
+        const int eff = !ahead ? 4 : std::atoi(ahead);
+        const size_t init_n = eff <= 0 ? 7 : (size_t)std::min(eff, 7);
+        size_t before = 0; for (size_t idx : r.pre_idx) if (idx < r.embed_idx) ++before;
+        CHECK_EQ(before, init_n);
+        if (eff > 0) {
+            CHECK_EQ(r.join10_at.size(), (size_t)7);
+            for (size_t kk=0; kk+ (size_t)eff < 7; ++kk) {
+                /* gather k+eff is the very next issue after layer k's join(1->0) */
+                CHECK(kk + (size_t)eff < r.pre_idx.size() && r.pre_idx[kk+eff] == r.join10_at[kk]);
+                
+            }
+        }
+    }
+}
+
 TEST(ds41_prefill_pipe_wires_ar_moe_ov_halves) {
     SpeedEnv env;
     env.set("RADIANCE_DS41_PREFILL_PIPE", "1");

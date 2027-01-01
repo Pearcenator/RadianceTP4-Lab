@@ -2009,6 +2009,13 @@ __device__ __forceinline__ uint16_t ds_vload_u16(const uint16_t* p) {
 #endif
     return *(const __attribute__((address_space(1))) uint16_t*)((const uint8_t*)p + zv);
 }
+__device__ __forceinline__ uint32_t ds_vload_u32(const uint32_t* p) {
+    uint32_t zv = 0u;
+#if defined(__HIP_DEVICE_COMPILE__)
+    asm("" : "+v"(zv));
+#endif
+    return *(const __attribute__((address_space(1))) uint32_t*)((const uint8_t*)p + zv);
+}
 /* Hot vec4 path: 4-bit unsigned LUT codes (NF4) with f16 scales and an f32 16-entry codebook,
  * when every 4-column block lies inside one scale group (G >= 4 && G % 4 == 0, e.g. G = 32).
  * Preloads the 16-entry table once into LDS via vector-cache loads (zero scalar loads behind
@@ -2026,7 +2033,7 @@ __device__ __forceinline__ void embed_planes_vec4_u4_f16_f32(DS_EMBED_PLANES_PAR
         const long id = (long)tok[m * ts] - voff;
         uint64_t packed = 0;
         if (id >= 0 && id < V) {
-            const uint16_t w = *(const uint16_t*)(codes + id * rb + (i >> 1));
+            const uint16_t w = ds_vload_u16((const uint16_t*)(codes + id * rb + (i >> 1)));
             const float sc = ds_f16(ds_vload_u16(sp_base + id * sp + soff));
 #pragma unroll
             for (int e = 0; e < 4; ++e) {
@@ -2055,7 +2062,7 @@ __device__ __forceinline__ void embed_planes_vec8_u4_f16_f32(DS_EMBED_PLANES_PAR
         const long id = (long)tok[m * ts] - voff;
         uint64_t lo = 0, hi = 0;
         if (id >= 0 && id < V) {
-            const uint32_t w = *(const uint32_t*)(codes + id * rb + (i >> 1));
+            const uint32_t w = ds_vload_u32((const uint32_t*)(codes + id * rb + (i >> 1)));
             const float sc = ds_f16(ds_vload_u16(sp_base + id * sp + soff));
 #pragma unroll
             for (int e = 0; e < 4; ++e) {
@@ -2124,7 +2131,7 @@ __device__ __forceinline__ void embed_planes_run(DS_EMBED_PLANES_PARAMS) {
         V, voff, mult, M, vec4, vec8);
 }
 template <class CH>
-__global__ __launch_bounds__(256) void embed_planes_kernel(DS_EMBED_PLANES_PARAMS) {
+__global__ __launch_bounds__(256) __attribute__((amdgpu_waves_per_eu(8, 8))) void embed_planes_kernel(DS_EMBED_PLANES_PARAMS) {
     if (CH::on) r4d_chain_wait_vec();
     embed_planes_run(tok, ts, codes, rb, cdt, scale, sdt, sp, ss, table, tdt, x, xp, E, G, V, voff,
         mult, M, vec4, vec8);

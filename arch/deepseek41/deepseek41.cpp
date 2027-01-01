@@ -4918,16 +4918,33 @@ static void step(RadCtx* x, const RadBatch* batch) {
         for (const auto& L : m.layers) any = any || hoist_usable(L);
         if (!any) engram_hoist_active = false;
     }
+    /* Sliding-window pacing (RADIANCE_DS41_HOIST_AHEAD, default 4; <=0 unbounded, >0 clamped
+     * to 1..128): at most AHEAD lane-1 gathers in flight, so a high-priority lane 1 burst
+     * cannot starve lane 0's queue under host-page churn. Read per step (like the tests'
+     * setenv between runs), not cached at declare. */
+    int hoist_ahead = 4;
+    if (const char* s = std::getenv("RADIANCE_DS41_HOIST_AHEAD")) {
+        const int v = std::atoi(s);
+        hoist_ahead = v <= 0 ? v : (v > 128 ? 128 : v);
+    }
+    std::vector<const Layer*> hoist_layers;
+    std::vector<char> hoist_issued;
+    auto issue_hoist_gather = [&](const Layer& L) {
+        RAD_ISSUE_N(x, L.e_emb_prefetch, T * c.ple_heads, brows(L.ids_dev, T),
+                    RAD_W(m.ple_codes), RAD_W(m.ple_scale), RAD_W(m.ple_tab),
+                    brows(L.emb_prefetch, T));
+    };
     if (engram_hoist_active) {
-        rad_lane(x, 1);
-        rad_lane_join(x, 0, 1);
-        for (const auto& L : m.layers) {
-            if (!hoist_usable(L)) continue;
-            RAD_ISSUE_N(x, L.e_emb_prefetch, T * c.ple_heads, brows(L.ids_dev, T),
-                        RAD_W(m.ple_codes), RAD_W(m.ple_scale), RAD_W(m.ple_tab),
-                        brows(L.emb_prefetch, T));
+        for (const auto& L : m.layers) if (hoist_usable(L)) hoist_layers.push_back(&L);
+        hoist_issued.assign(hoist_layers.size(), 0);
+        const int64_t n_hoist = (int64_t)hoist_layers.size();
+        const int64_t init_n = (hoist_ahead <= 0 || hoist_ahead >= n_hoist) ? n_hoist : hoist_ahead;
+        if (init_n > 0) {
+            rad_lane(x, 1);
+            rad_lane_join(x, 0, 1);
+            for (int64_t h = 0; h < init_n; ++h) { issue_hoist_gather(*hoist_layers[h]); hoist_issued[h] = 1; }
+            rad_lane(x, 0);
         }
-        rad_lane(x, 0);
     }
     RAD_ISSUE_N(x, m.embed, T, praw(batch->token_ids, RAD_I32, T), RAD_W(m.token),
                 brows(m.xcol, T));
@@ -5016,7 +5033,23 @@ static void step(RadCtx* x, const RadBatch* batch) {
         if (L.e_ids) {
             const int64_t H = c.ple_heads;
             const bool use_prefetch = engram_hoist_active && hoist_usable(L);
-            if (use_prefetch) rad_lane_join(x, 1, 0);
+            if (use_prefetch) {
+                rad_lane_join(x, 1, 0);
+                /* This layer's gather has retired from lane 1; top up the window with the
+                 * gather AHEAD layers on. No rad_lane_join(0,1): the gather reads only
+                 * ids_dev (already joined before m.embed) and immutable weights and writes
+                 * its own slice, so lane 1 must not wait behind this layer's compute. */
+                int64_t h_idx = -1;
+                for (int64_t h = 0; h < (int64_t)hoist_layers.size(); ++h)
+                    if (hoist_layers[h] == &L) { h_idx = h; break; }
+                if (h_idx >= 0 && hoist_ahead > 0 && h_idx + hoist_ahead < (int64_t)hoist_layers.size() &&
+                    !hoist_issued[h_idx + hoist_ahead]) {
+                    rad_lane(x, 1);
+                    issue_hoist_gather(*hoist_layers[h_idx + hoist_ahead]);
+                    hoist_issued[h_idx + hoist_ahead] = 1;
+                    rad_lane(x, 0);
+                }
+            }
             const bool use_e_gath = L.e_gath && T <= 16 && (!m.ekv_full || T == 1);
             const rad_buf ekv_in = (!use_e_gath && m.ekv_full) ? m.ekv_full : m.ekv;
             const rad_op gate_op = (!use_e_gath && L.e_gate_op_full) ? L.e_gate_op_full : L.e_gate_op;
