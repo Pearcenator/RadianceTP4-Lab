@@ -3945,6 +3945,80 @@ TEST(aql_batch_tape_cut_flushes_and_plays_back) {
     CHECK_EQ(bad, 0);
 }
 
+TEST(aql_mr_batch_defers_for_owning_thread_and_flushes_deduped_sorted_streams) {
+    if (std::strcmp(rad::device_backend_name(), "aql") != 0) SKIP("AQL backend only");
+    struct MrEnv {
+        std::string prev_mr;
+        bool had_mr = false;
+        explicit MrEnv(const char* v) {
+            if (const char* p = std::getenv("RADIANCE_AQL_MR_BATCH")) { prev_mr = p; had_mr = true; }
+            if (v) setenv("RADIANCE_AQL_MR_BATCH", v, 1);
+            else unsetenv("RADIANCE_AQL_MR_BATCH");
+            rad::aql::aql_test_reload_batch_cap();
+        }
+        ~MrEnv() {
+            if (had_mr) setenv("RADIANCE_AQL_MR_BATCH", prev_mr.c_str(), 1);
+            else unsetenv("RADIANCE_AQL_MR_BATCH");
+            rad::aql::aql_test_reload_batch_cap();
+        }
+    };
+    BatchEnv b_off(nullptr);
+    {
+        MrEnv off(nullptr);
+        CHECK(!rad::aql::aql_mr_batch_enabled());
+        Stream s0, s1;
+        DevBuf<uint8_t> d0(256, RAD_MEM_DEVICE), d1(256, RAD_MEM_DEVICE);
+        REQUIRE(d0 && d1);
+        RadStream ss[2] = { s0.s, s1.s };
+        rad_aql_batch_begin(ss, 2);
+        CHECK_OK(rad_memset_async(d0.p, 0x11, 256, s0.s));
+        CHECK_EQ(rad::aql::aql_batch_pending(s0.s), 0);  /* default OFF: immediate */
+        rad_aql_batch_end(ss, 2);
+        CHECK_OK(rad_stream_sync(s0.s));
+    }
+    {
+        MrEnv on("1");
+        CHECK(rad::aql::aql_mr_batch_enabled());
+        Stream s0, s1, s_other;
+        DevBuf<uint8_t> hsrc(256, RAD_MEM_HOST_PINNED), d0(256, RAD_MEM_DEVICE),
+                        d1(256, RAD_MEM_DEVICE), d_other(256, RAD_MEM_DEVICE),
+                        back0(256, RAD_MEM_HOST_PINNED), back1(256, RAD_MEM_HOST_PINNED);
+        REQUIRE(hsrc && d0 && d1 && d_other && back0 && back1);
+        std::memset(hsrc.p, 0x5c, 256);
+        /* Reverse/duplicate list tests deduplication and canonical lock sorting. */
+        RadStream ss[3] = { s1.s, s0.s, s1.s };
+        const uint64_t f0 = rad::aql::aql_batch_flush_count();
+        rad_aql_batch_begin(ss, 3);
+        /* System-fence H2D copy inside MR scope defers on registered streams only. */
+        CHECK_OK(rad_memcpy_async(d0.p, hsrc.p, 256, s0.s));
+        CHECK_OK(rad_memcpy_async(d1.p, hsrc.p, 256, s1.s));
+        CHECK_OK(rad_memset_async(d_other.p, 0x22, 256, s_other.s));
+        CHECK_EQ(rad::aql::aql_batch_pending(s0.s), 1);
+        CHECK_EQ(rad::aql::aql_batch_pending(s1.s), 1);
+        CHECK_EQ(rad::aql::aql_batch_pending(s_other.s), 0);  /* unregistered stream stays immediate */
+        /* Nested scope holds until outer end. */
+        rad_aql_batch_begin(ss, 2);
+        CHECK_OK(rad_memset_async(d1.p, 0x7a, 128, s1.s));
+        rad_aql_batch_end(ss, 2);
+        CHECK_EQ(rad::aql::aql_batch_pending(s1.s), 2);
+        rad_aql_batch_end(ss, 3);
+        CHECK_EQ(rad::aql::aql_batch_pending(s0.s), 0);
+        CHECK_EQ(rad::aql::aql_batch_pending(s1.s), 0);
+        CHECK(rad::aql::aql_batch_flush_count() >= f0 + 2);
+        CHECK_OK(rad_memcpy_async(back0.p, d0.p, 256, s0.s));
+        CHECK_OK(rad_memcpy_async(back1.p, d1.p, 256, s1.s));
+        CHECK_OK(rad_stream_sync(s0.s));
+        CHECK_OK(rad_stream_sync(s1.s));
+        CHECK_OK(rad_stream_sync(s_other.s));
+        int bad = 0;
+        for (int i = 0; i < 256; ++i) {
+            bad += back0.p[i] != 0x5c;
+            bad += back1.p[i] != (i < 128 ? 0x7a : 0x5c);
+        }
+        CHECK_EQ(bad, 0);
+    }
+}
+
 TEST(aux_stream_create_works_and_syncs) {
     REQUIRE_OK(rad_dev_set(0));
     RadStream aux = nullptr;

@@ -219,6 +219,12 @@ extern "C" int64_t rad_xp_behind(int device);
 extern "C" int     rad_xp_after(int device, RadEvent ev);
 extern "C" void*   rad_dev_alloc_uncached(int64_t bytes);
 extern "C" void    rad_dev_free_uncached(void* p);
+/* Opt-in multi-rank live-dispatch HDP-flush/doorbell overlap (RADIANCE_AQL_MR_BATCH=1; no-op
+ * when unset/0 or on non-AQL backends). Defers packet header/doorbell announcement on the given
+ * streams for the calling thread only, then overlaps PCIe HDP flushes and VRAM readback acks
+ * across all dirty ranks before publishing headers and ringing doorbells. */
+extern "C" void    rad_aql_batch_begin(RadStream* ss, int n);
+extern "C" void    rad_aql_batch_end(RadStream* ss, int n);
 
 /* [foff, foff + bytes) of the open file `fd`, mapped MAP_SHARED and pinned for every card as a
  * RAD_MEM_HOST_MAPPED allocation is: one range at the same address on host and cards. For a table

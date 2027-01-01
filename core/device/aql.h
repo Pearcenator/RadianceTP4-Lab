@@ -140,8 +140,10 @@ bool chain_env_off();
  * path; 1..64 batches up to that many dispatches into a single host_writes_out +
  * write-index + doorbell announcement. */
 uint32_t aql_batch_cap();
-/* Test-only: invalidate the cached cap so the next aql_batch_cap() re-parses the
- * environment. Tests call this after setenv()/unsetenv(); production never does. */
+/* Opt-in multi-rank HDP-flush/doorbell batching (RADIANCE_AQL_MR_BATCH=1, default false). */
+bool aql_mr_batch_enabled();
+/* Test-only: invalidate the cached cap so the next aql_batch_cap() / aql_mr_batch_enabled()
+ * re-parses the environment. Tests call this after setenv()/unsetenv(); production never does. */
 void aql_test_reload_batch_cap();
 /* Number of batch flushes that announced at least one pending packet (tests/device_test.cpp). */
 uint64_t aql_batch_flush_count();
