@@ -129,14 +129,22 @@ struct MapIndex {
     }
 };
 
-/* Is checkpoint tensor `src` an adapter target? A token model: its leaf is in the target list and
- * it is in the trunk. A generator: it is under a declared root, and its leaf is in the list or the
- * list is "*". */
+bool targets_hit_module(const std::string& mod, const std::string& leaf, const TargetSet& targets) {
+    if (targets.count(leaf)) return true;
+    for (const std::string& t : targets)
+        if (t.find('.') != std::string::npos && target_matches(mod, t)) return true;
+    return false;
+}
+
+/* Is checkpoint tensor `src` an adapter target? A token model: its leaf or dot-qualified suffix is
+ * in the target list and it is in the trunk. A generator: it is under a declared root, and its
+ * leaf is in the list or the list is "*". */
 bool source_hit(const Program& prog, const TargetSet& targets, const std::string& src) {
     std::string leaf;
-    if (module_of(src, &leaf).empty()) return false;
-    if (!gen_scope(prog)) return targets.count(leaf) && !excluded_source(src);
-    if (!targets.count("*") && !targets.count(leaf)) return false;
+    const std::string mod = module_of(src, &leaf);
+    if (mod.empty()) return false;
+    if (!gen_scope(prog)) return targets_hit_module(mod, leaf, targets) && !excluded_source(src);
+    if (!targets.count("*") && !targets_hit_module(mod, leaf, targets)) return false;
     for (const LoraRoot& r : prog.lora_roots)
         if (src.compare(0, r.native.size(), r.native) == 0) return true;
     return false;
@@ -682,7 +690,7 @@ int find_unsupported_uses(const Program& prog, const TargetSet& targets,
                         std::string leaf;
                         const std::string src = m->src[k] ? m->src[k] : "";
                         const std::string mod = module_of(src, &leaf);
-                        if (!mod.empty() && targets.count(leaf) && !excluded_source(src))
+                        if (!mod.empty() && targets_hit_module(mod, leaf, targets) && !excluded_source(src))
                             u.module += (u.module.empty() ? "" : ",") + mod;
                     }
             if (out) out->push_back(u);
@@ -782,14 +790,14 @@ std::string explain_module(const Program& prog, const TargetSet& targets, const 
         any = true;
         std::string why;
         std::string leaf;
-        module_of(src, &leaf);
+        const std::string mod = module_of(src, &leaf);
         rad_weight w = 0;
         for (size_t h = 1; h < prog.weights.size() && !w; ++h)
             if (prog.weights[h].name == m.declared && prog.weights[h].source == m.declared)
                 w = (rad_weight)h;
         if (excluded_source(src)) {
             why = src + " is in a non-trunk scope (drafter / MTP / tower / vocab)";
-        } else if (!targets.count(leaf)) {
+        } else if (!targets_hit_module(mod, leaf, targets)) {
             why = "its leaf '" + leaf + "' is not in the target module list";
         } else if (!w) {
             why = std::string("its declared weight '") + m.declared + "' is not on this rank";

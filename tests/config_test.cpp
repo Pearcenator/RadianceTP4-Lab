@@ -322,8 +322,14 @@ TEST(the_lora_flags_reach_their_fields_and_refuse_what_serves_no_adapter) {
     refused({ "--max-lora-rank", "32" }, "--max-lora-rank sizes runtime LoRA slots");
     refused({ "--lora-target-modules", "q_proj" }, "--lora-target-modules sizes");
     refused({ "--lora-dir", "/no/such/dir" }, "is not a directory");
-    refused({ "--lora", "a=/x", "--lora-target-modules", "self_attn.q_proj" }, "leaf names");
+    refused({ "--lora", "a=/x", "--lora-target-modules", ".q_proj" }, "malformed");
+    refused({ "--lora", "a=/x", "--lora-target-modules", "self_attn..q_proj" }, "malformed");
     refused({ "--lora", "a=/x", "--lora-target-modules", ".*proj" }, "leaf names");
+    {
+        Config dq;
+        CHECK_OK(parse({ "--lora", "a=/x", "--lora-target-modules", "wq_a,shared_experts.w1" }, &dq));
+        CHECK(dq.lora.targets == std::vector<std::string>({ "shared_experts.w1", "wq_a" }));
+    }
     refused({ "--lora", "a=/x", "--lora-target-modules", " , " }, "names no module");
     refused({ "--edit-lora", "a" }, "none is served");
     refused({ "--lora", "a=/x", "--edit-lora", "b" }, "'b' is not one of");
