@@ -15261,7 +15261,6 @@ TEST(interactive_arrival_gets_the_next_prefill_without_restarting_the_background
             alignas(16) int32_t dummy[16]{};
             if (interleave) {
                 // Also exercise separate prefill and decode outside the GPU ring.
-                add_stream_group(f);
                 f.cfg.kv_streams = true;
                 f.kv.streams = true;
                 f.kv.stream.host = mirror;
