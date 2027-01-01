@@ -15246,6 +15246,15 @@ TEST(exact_resume_splits_unaligned_budget_at_grid_boundary) {
     CHECK_EQ(f.sch.plan_chunk(0, 12, 19, &ckpt), 12ll);
 }
 
+static void add_stream_group(Fixture& f) {
+    KVGroupInfo core = f.prog.kv_groups[0];
+    core.name = "stream_core";
+    f.kv.stream_group = (int32_t)f.prog.kv_groups.size();
+    f.prog.kv_groups.push_back(core);
+    f.kv.setup(f.prog.kv_groups, f.cfg.max_ctx, 4096, 64);
+    f.pc.groups.push_back(f.kv.stream_group);
+}
+
 /* A chat arrives after a background job has taken an entire chunk. Use
  * distinct first tokens so a prefix hit cannot explain the first token. */
 TEST(interactive_arrival_gets_the_next_prefill_without_restarting_the_background_job) {
@@ -15261,6 +15270,7 @@ TEST(interactive_arrival_gets_the_next_prefill_without_restarting_the_background
             alignas(16) int32_t dummy[16]{};
             if (interleave) {
                 // Also exercise separate prefill and decode outside the GPU ring.
+                add_stream_group(f);
                 f.cfg.kv_streams = true;
                 f.kv.streams = true;
                 f.kv.stream.host = mirror;
