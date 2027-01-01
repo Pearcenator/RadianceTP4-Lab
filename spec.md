@@ -1181,13 +1181,15 @@ differently, as greedy text under batching differs (§17).
 
 Snapshots are large (at a 2048-token interval a 128K session on Qwen3.5-27B is 64 checkpoints,
 about 9 GiB), so retention is budgeted. Retention keeps the session tip, which an appending agent
-transcript resumes from, and any snapshot a lookup resumed from since the tip was written, which a
-client rewriting its last message resumes from again. `checkpoint-policy` chooses the rest: `geometric-backoff` (the
-default) keeps, at every scale S = interval x 2^k, the shallowest checkpoint in the tip's S-token
-bucket and in the bucket before it. Depths behind the tip grow geometrically, a session keeps about
-log2(n) + 2 snapshots, and a turn that diverges d tokens behind the tip resumes less than
-max(2d, two intervals) below the divergence. The buckets are fixed token ranges, so applying the
-rule again each time the store fills keeps the same ladder instead of thinning it towards the tip.
+transcript resumes from, any snapshot a lookup resumed from since the tip was written, which a
+client rewriting its last message resumes from again, and the deepest one at the end of a head
+other prompts share: taken there for them (`Request::checkpoint_at`), or two requests resumed from
+it (both until a restart). `checkpoint-policy` chooses the rest: `geometric-backoff` (the default)
+keeps, at every scale S = interval x 2^k, the shallowest checkpoint in the tip's S-token bucket and
+in the bucket before it. Depths behind the tip grow geometrically, a session keeps about log2(n) + 2
+snapshots, and a turn that diverges d tokens behind the tip resumes less than max(2d, two intervals)
+below the divergence. The buckets are fixed token ranges, so applying the rule again each time the
+store fills keeps the same ladder instead of thinning it towards the tip.
 `tip-only` and `keep-all` are the two ends of that trade, for comparison. Retention is a policy
 class (`core/mem/prefix.h`), so a new policy is a new class (§19.1).
 

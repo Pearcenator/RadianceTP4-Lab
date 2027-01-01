@@ -4316,6 +4316,71 @@ TEST(a_snapshot_handed_out_this_step_is_not_evicted) {
     CHECK_OK(f.pc.reserve_checkpoint(1, 128, hs[7], &s2));
 }
 
+/* The deepest snapshot at a head other prompts share outlives the ladder of the session that took
+ * it, so the next prompt with that head resumes there. One further up goes, and so does the same
+ * position without the mark. */
+TEST(the_deepest_snapshot_at_a_shared_head_outlives_retention) {
+    for (const bool marked : { true, false }) {
+        Fixture f(/*with_linear=*/true, /*ckpt_slots=*/8);
+        const auto head = tok_run(10, 16 * 9);
+        auto prompt = [&](int32_t base) {
+            auto p = head;
+            for (int i = 0; i < 80; ++i) p.push_back(base + i);
+            return p;
+        };
+        Request r;
+        r.id = 1;
+        r.prompt = prompt(1000);
+        publish(f, 1, r.prompt, 224);
+        PCBinding<PrefixCache> bind(&f.pc);
+        for (const int64_t p : { 64, 80, 128, 144, 208 }) {
+            int32_t slot = -1;
+            CHECK_OK(bind.reserve_checkpoint(r, p, &slot));
+            if (marked && (p == 80 || p == 144)) bind.keep_head(r, p);
+            bind.commit_checkpoint(r, p);
+        }
+        f.pc.begin_step();
+        f.pc.retain(1);
+        const auto held = f.pc.checkpoints(1);
+        CHECK_EQ(std::count(held.begin(), held.end(), 80), 0);
+        CHECK_EQ(std::count(held.begin(), held.end(), 208), 1);
+        CHECK_EQ(f.pc.lookup(prompt(2000), {}).n_linear_tokens, marked ? 144 : 128);
+    }
+}
+
+/* A snapshot at the end of a parent's prompt has no mark until a second subagent resumes from it.
+ * One request that looks up twice, as a preempted one does, does not count as two. */
+TEST(a_snapshot_two_requests_resumed_from_outlives_retention) {
+    struct Case { std::vector<uint64_t> resumed_by; int64_t next; };
+    for (const Case& c : { Case{ { 2, 3 }, 144 }, Case{ { 3 }, 128 }, Case{ { 3, 3 }, 128 } }) {
+        Fixture f(/*with_linear=*/true, /*ckpt_slots=*/8);
+        const auto head = tok_run(10, 16 * 9);
+        auto prompt = [&](int32_t base) {
+            auto p = head;
+            for (int i = 0; i < 80; ++i) p.push_back(base + i);
+            return p;
+        };
+        PCBinding<PrefixCache> bind(&f.pc);
+        auto snapshot = [&](uint64_t id, const std::vector<int32_t>& toks, int64_t pos) {
+            Request r;
+            r.id = id;
+            r.prompt = toks;
+            int32_t slot = -1;
+            CHECK_OK(bind.reserve_checkpoint(r, pos, &slot));
+            bind.commit_checkpoint(r, pos);
+        };
+        publish(f, 1, prompt(1000), 224);
+        for (const int64_t p : { 64, 128, 144 }) snapshot(1, prompt(1000), p);
+        for (const uint64_t id : c.resumed_by)
+            CHECK_EQ(f.pc.lookup(prompt(1000 + (int32_t)id * 1000), {}, nullptr, nullptr, id)
+                         .n_linear_tokens, 144);
+        snapshot(3, prompt(4000), 208);
+        f.pc.begin_step();
+        f.pc.retain(3);
+        CHECK_EQ(f.pc.lookup(prompt(9000), {}).n_linear_tokens, c.next);
+    }
+}
+
 /* A reservation made this step is a save target: the engine copies the state into its slot
  * after the step, and nothing checks the slot again before that copy. A later reservation in the
  * same step that finds the store full runs retention over every session, and the policy, placing

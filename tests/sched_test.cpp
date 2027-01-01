@@ -687,6 +687,16 @@ TEST(a_hit_at_a_shared_head_takes_a_snapshot_there) {
         CHECK_EQ(f.sch.metrics().checkpoints_written, 2ll);
         const std::vector<int64_t> want = { 640, 1072 };
         CHECK(f.pc.committed == want);
+        CHECK(f.pc.heads == std::vector<int64_t>{ 640 });
+    }
+    {   /* a head that ends inside a quantum: its snapshot is at the quantum before */
+        Fixture f;
+        CHECK_OK(f.start());
+        f.pc.seed(656);
+        f.pc.branch_at = 656;
+        f.submit(1100, 1);
+        for (int i = 0; i < 8 && f.sch.step(); ++i) f.commit_plain();
+        CHECK(f.pc.heads == std::vector<int64_t>{ 640 });
     }
     for (int c = 0; c < 3; ++c) {   /* a hybrid model, interval 256, quantum 64 */
         Fixture f;

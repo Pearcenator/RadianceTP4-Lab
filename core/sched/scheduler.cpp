@@ -1563,6 +1563,8 @@ int32_t Scheduler::reserve_ckpt_slot(const Request& r, int64_t pos) {
     }
     if (pc_->reserve_checkpoint(r, pos, &cs, queued) < 0 || cs < 0) return -1;
     ++m_.checkpoints_written;
+    if (r.checkpoint_at > 0 && pos == r.checkpoint_at / geo_.quantum * geo_.quantum)
+        pc_->keep_head(r, pos);
     if (r.history_end > 0 && pos == r.history_end / geo_.quantum * geo_.quantum)
         RAD_DEBUG("request %llu: a snapshot at %lld, where its chat history ends (%lld)",
                   (unsigned long long)r.id, (long long)pos, (long long)r.history_end);
