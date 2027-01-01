@@ -1,6 +1,7 @@
 {
   "upstream_repo": "StillDeadcode/radiance",
   "upstream_url": "https://codeberg.org/StillDeadcode/radiance",
+  "upstream_git_url": "https://git.stilldeadco.de/radiance/radiance-ro.git",
   "base_tag": "v2.14.0",
   "base_commit": "9de96b5f",
   "abi_version": 54,

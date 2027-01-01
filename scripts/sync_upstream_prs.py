@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
-"""Check live Codeberg status for carried upstream Radiance PRs and latest tag,
-and update the auto-managed PR table in README.md.
+"""Check upstream Radiance tags (via git ls-remote, llms.txt compliant) and
+authenticated Codeberg status for carried PRs, and update README.md.
 
 Standard-library only (Python 3.10+).
 """
@@ -10,7 +10,10 @@ import argparse
 import datetime as dt
 import json
 import os
+import re
+import subprocess
 import sys
+import time
 import urllib.error
 import urllib.request
 from pathlib import Path
@@ -20,6 +23,8 @@ from zoneinfo import ZoneInfo
 CENTRAL = ZoneInfo("America/Chicago")
 START_MARKER = "<!-- UPSTREAM-PRS:START -->"
 END_MARKER = "<!-- UPSTREAM-PRS:END -->"
+DEFAULT_UPSTREAM_GIT_URL = "https://git.stilldeadco.de/radiance/radiance-ro.git"
+_SEMVER_TAG_RE = re.compile(r"^v(\d+)\.(\d+)\.(\d+)$")
 
 
 def load_token() -> str | None:
@@ -35,8 +40,49 @@ def load_token() -> str | None:
     return None
 
 
+def parse_latest_semver_tag(ls_remote_stdout: str, fallback: str) -> str:
+    """Return the highest `vMAJOR.MINOR.PATCH` tag from `git ls-remote --tags --refs` output."""
+    best_ver: tuple[int, int, int] | None = None
+    best_tag = fallback
+    m_fb = _SEMVER_TAG_RE.match(fallback.strip())
+    if m_fb:
+        best_ver = (int(m_fb.group(1)), int(m_fb.group(2)), int(m_fb.group(3)))
+    for line in ls_remote_stdout.splitlines():
+        parts = line.strip().split()
+        if len(parts) < 2:
+            continue
+        ref = parts[1]
+        if not ref.startswith("refs/tags/"):
+            continue
+        tag = ref[len("refs/tags/"):]
+        m = _SEMVER_TAG_RE.match(tag)
+        if not m:
+            continue
+        ver = (int(m.group(1)), int(m.group(2)), int(m.group(3)))
+        if best_ver is None or ver > best_ver:
+            best_ver = ver
+            best_tag = tag
+    return best_tag
+
+
+def fetch_latest_tag_git(git_url: str, fallback: str, timeout: int = 20) -> str:
+    """Query latest release tag via a single `git ls-remote --tags --refs` (no HTTP scraping)."""
+    proc = subprocess.run(
+        ["git", "ls-remote", "--tags", "--refs", git_url],
+        capture_output=True,
+        text=True,
+        timeout=timeout,
+        check=False,
+    )
+    if proc.returncode != 0:
+        raise RuntimeError(proc.stderr.strip() or f"git ls-remote exited {proc.returncode}")
+    return parse_latest_semver_tag(proc.stdout, fallback)
+
+
 def fetch_json(url: str, token: str | None = None, timeout: int = 20) -> Any:
-    headers = {"User-Agent": "RadianceTP4-Lab-PR-Checker/1.0", "Accept": "application/json"}
+    if "git.stilldeadco.de" in url:
+        raise RuntimeError("Refusing HTTP API request to git.stilldeadco.de (use git ls-remote only per llms.txt)")
+    headers = {"User-Agent": "RadianceTP4-Lab-PR-Checker/1.1", "Accept": "application/json"}
     if token:
         headers["Authorization"] = f"token {token}"
     req = urllib.request.Request(url, headers=headers)
@@ -44,20 +90,31 @@ def fetch_json(url: str, token: str | None = None, timeout: int = 20) -> Any:
         return json.loads(resp.read().decode("utf-8"))
 
 
-def query_upstream(manifest: dict[str, Any], token: str | None = None) -> dict[str, Any]:
+def query_upstream(
+    manifest: dict[str, Any],
+    token: str | None = None,
+    throttle_s: float = 0.25,
+) -> dict[str, Any]:
     repo = manifest["upstream_repo"]
     api_base = f"https://codeberg.org/api/v1/repos/{repo}"
+    git_url = manifest.get("upstream_git_url") or DEFAULT_UPSTREAM_GIT_URL
 
     latest_tag = manifest["base_tag"]
     try:
-        tags = fetch_json(f"{api_base}/tags?limit=5", token=token)
-        if isinstance(tags, list) and tags:
-            latest_tag = str(tags[0].get("name") or latest_tag)
+        latest_tag = fetch_latest_tag_git(git_url, latest_tag)
     except Exception as exc:
-        print(f"WARN: could not query upstream tags: {exc}", file=sys.stderr)
+        print(f"WARN: git ls-remote tag check failed ({exc}); trying authenticated Codeberg API if available", file=sys.stderr)
+        if token:
+            try:
+                tags = fetch_json(f"{api_base}/tags?limit=5", token=token)
+                if isinstance(tags, list) and tags:
+                    latest_tag = str(tags[0].get("name") or latest_tag)
+            except Exception as exc2:
+                print(f"WARN: could not query upstream tags: {exc2}", file=sys.stderr)
 
     statuses: list[dict[str, Any]] = []
-    for entry in manifest.get("carried_prs", []):
+    consecutive_404 = 0
+    for idx, entry in enumerate(manifest.get("carried_prs", [])):
         num = int(entry["number"])
         url = f"{manifest['upstream_url']}/pulls/{num}"
         status = {
@@ -67,20 +124,34 @@ def query_upstream(manifest: dict[str, Any], token: str | None = None) -> dict[s
             "area": entry.get("area", ""),
             "summary": entry.get("summary", ""),
             "notes": entry.get("notes", ""),
-            "state": "unknown",
+            "state": "carried_unverified",
             "merged": False,
             "merged_at": None,
             "upstream_title": "",
             "error": None,
         }
+        if not token:
+            statuses.append(status)
+            continue
+        if consecutive_404 >= 3:
+            status["error"] = "skipped after 3 consecutive 404 responses"
+            statuses.append(status)
+            continue
+        if idx > 0 and throttle_s > 0:
+            time.sleep(throttle_s)
         try:
             data = fetch_json(f"{api_base}/pulls/{num}", token=token)
+            consecutive_404 = 0
             status["state"] = str(data.get("state") or "unknown").lower()
             status["merged"] = bool(data.get("merged"))
             status["merged_at"] = data.get("merged_at")
             status["upstream_title"] = str(data.get("title") or "")
             if data.get("html_url"):
                 status["url"] = str(data["html_url"])
+        except urllib.error.HTTPError as exc:
+            if exc.code == 404:
+                consecutive_404 += 1
+            status["error"] = str(exc)
         except Exception as exc:
             status["error"] = str(exc)
         statuses.append(status)
@@ -92,16 +163,20 @@ def query_upstream(manifest: dict[str, Any], token: str | None = None) -> dict[s
         "base_commit": manifest["base_commit"],
         "latest_tag": latest_tag,
         "new_release_available": latest_tag != manifest["base_tag"],
+        "pr_api_authenticated": bool(token),
         "prs": statuses,
     }
 
 
-def format_pr_status(pr: dict[str, Any]) -> str:
+def format_pr_status(pr: dict[str, Any], base_tag: str = "") -> str:
     if pr.get("error"):
         return "Unchecked (API error)"
     if pr.get("merged"):
         return "Merged upstream (drop on next rebase)"
     st = pr.get("state", "unknown")
+    if st == "carried_unverified":
+        suffix = f" on `{base_tag}`" if base_tag else ""
+        return f"Carried{suffix} (run with Codeberg token to refresh)"
     if st == "open":
         return "Open upstream"
     if st == "closed":
@@ -150,7 +225,7 @@ def render_markdown(manifest: dict[str, Any], report: dict[str, Any]) -> str:
         summary = pr["summary"].replace("|", "\\|")
         area = pr["area"].replace("|", "\\|")
         author = pr["author"].replace("|", "\\|")
-        st = format_pr_status(pr)
+        st = format_pr_status(pr, base_tag=base_tag)
         lines.append(f"| {pr_link} | {author} | {area} | {summary} | {st} |")
 
     stacks = manifest.get("lab_only_stacks", [])
@@ -162,7 +237,7 @@ def render_markdown(manifest: dict[str, Any], report: dict[str, Any]) -> str:
 
     lines.append("")
     lines.append(
-        f"_Auto-checked against Codeberg on {report['checked_central']} via "
+        f"_Auto-checked via `git ls-remote` + authenticated Codeberg API on {report['checked_central']} via "
         f"[`scripts/sync_upstream_prs.py`](scripts/sync_upstream_prs.py) "
         f"(manifest: [`docs/carried_prs.json`](docs/carried_prs.json))._"
     )
