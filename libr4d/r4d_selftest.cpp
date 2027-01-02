@@ -14853,6 +14853,8 @@ void attn_wf8_case(const Plugin& pl, int64_t M, int64_t H, bool comp) {
 void ds41_fp8_kv_cases(const Plugin& pl, bool attn, bool score) {
     if (attn) {
         kvf8::attn_wf8_case(pl, 1, 16, true);
+        kvf8::attn_wf8_case(pl, 2, 16, true);
+        kvf8::attn_wf8_case(pl, 4, 16, true);
         kvf8::attn_wf8_case(pl, 6, 16, true);
         kvf8::attn_wf8_case(pl, 64, 16, true);
         kvf8::attn_wf8_case(pl, 1, 16, false);
@@ -14894,6 +14896,7 @@ void ds41_fp8_kv_cases(const Plugin& pl, bool attn, bool score) {
             kvf8::score_case(pl, 80, 32, ratio);
             kvf8::score_case(pl, 64, 64, ratio);
             kvf8::score_part_case(pl, 14, 4, ratio, 2051);   /* the streamed form, a short last run */
+            kvf8::score_part_case(pl, 12, 12, ratio, 16384); /* multi-seq decode_mv (S=2, 5+7 rows) */
             kvf8::score_part_case(pl, 7, 2, ratio, 601);     /* and the scalar one */
         }
     }
@@ -37312,8 +37315,8 @@ static void ar_mhc_pcn_case(const Plugin& pl, const std::vector<int>& devs, cons
         skip(name, "no peer path between the cards (device.p2p)");
         return;
     }
-    const std::vector<int64_t> ms = { 1, 4, 6, 8, 16, 32 };
-    const int64_t n = 5120, hc = 4, M_max = 32;
+    const std::vector<int64_t> ms = { 1, 4, 6, 8, 16, 32, 48 };
+    const int64_t n = 5120, hc = 4, M_max = 48;
     std::vector<float> w_in((size_t)n);
     {
         uint64_t ws = 0xD1B54A32D192ED03ull;

@@ -17,24 +17,24 @@
 <!-- RECENT-HIGHLIGHTS:START -->
 ## Recent Highlights
 
-_Significant engine, preset, and benchmark updates auto-synced from [`docs/highlights.json`](docs/highlights.json) onto both this README and the [interactive dashboard](https://pearcenator.github.io/RadianceTP4-Lab/) · updated Jan 2, 2027 · 1:40 a.m. CST._
+_Significant engine, preset, and benchmark updates auto-synced from [`docs/highlights.json`](docs/highlights.json) onto both this README and the [interactive dashboard](https://pearcenator.github.io/RadianceTP4-Lab/) · updated Jan 2, 2027 · 3:35 a.m. CST._
 
+- **Jan 2, 2027** (`Speed`) — **DS41 Wave 1 Kernel & VRAM Unlocks: 109.4 tok/s Weighted Decode (+10.5) & +1.00 GiB Expert VRAM** (`109.4 tok/s (+10.5) · c=4 154.8 tok/s · +1.00 GiB VRAM · KLD +0.000002`): Lifted DeepSeek V4.1 Compact weighted decode from 98.9 to 109.4 tok/s (code from 99.6 to 122.2 tok/s) and c=4 concurrency from 149.5 to 154.8 tok/s while reclaiming 1.00 GiB of expert VRAM across 4x R9700 cards at 210 W / 0 mV, with lossless native-reference KLD verified across 149,229 positions.
 - **Jan 2, 2027** (`Engine`) — **Community PRs #66, #53 & #56: Teardown Hardening, SDSA i6r/i4r KV & Hy4.1 4-Rank Row-Split** (`0 scalar violations · 231/231 host tests · ABI 54 preserved`): Merged three silicon-verified community PRs: hardened fleet stop/Ctx drain and AQL spare-queue trim before exit (PR #66), opt-in rotated i6r/i4r SDSA KV-cache support for MistralLarge5 (PR #53, byte-exact BF16/FP8 defaults), and 4-part row-split in TP4 ar_rmsnorm_ihc_junction_4rank lifting M<=8 occupancy from 1–8 to 4–32 CUs (PR #56).
 - **Jan 2, 2027** (`Config`) — **TP4 Field Troubleshooting Guide & 63 Regenerated DS41 Presets (No More 256K Dead Zone)** (`16K ckpt (was 64K) · 0 mV & sysctl guard · NF4 vs FP8 Engram`): Fixed all 63 generated DeepSeek V4.1 presets from checkpoint-interval 65536 (16,384-token prefix dead zone above 262,144) to 16384 with prefill-span: 1 and gpu-headroom-mib: 96, and published a field troubleshooting guide covering 0 mV stability, vm.compact_unevictable_allowed=0, c<=4 concurrency, and NF4 vs FP8 RADIANCE_ENGRAM_READER rules.
 - **Jan 1, 2027** (`Speed`) — **DeepSeek V4.1 Wave 1–3: 4×512K context & 149.5 tok/s c=4 record** (`c=4 149.5 tok/s · Weighted 98.9 · 64K PF 5,967 · KLD +0.000002`): Doubled DeepSeek Compact and Flagship from 262K to 512K per lane across 4 lanes while pushing Compact weighted decode from 96.9 to 98.9 tok/s and cutting model load time from 87 s to 61 s, with lossless native-reference KLD verified across 149,229 positions.
 - **Jan 1, 2027** (`Tooling`) — **Dashboard v2: Native-Ref KLD badges, Speed-vs-KLD frontier, per-lane dossier & CI guards** (`KLD ≤ 0.035 gate · Per-lane c=1..8 · Zero-scroll ledger`): Upgraded the GitHub Pages dashboard and README with native-reference Mean KLD badges, a Speed-vs-KLD frontier chart, a sticky Model Dossier exposing per-lane concurrency and memory splits, a zero-scroll Run Ledger, and new CI kernel/Codeberg tooling.
 - **Dec 31, 2026** (`Engine`) — **DeepSeek prefix-cache scheduler fix cuts follow-up latency by 8x** (`2.48 s → 0.31 s · 99.7% cache hit · xhigh = 88`): Fixed five scheduler span gates that blocked DeepSeek tail snapshots and shared prompt checkpoints, dropping a 9.7K-token follow-up from 2.48 s cold to 0.31 s cached while quieting 256-step draft logs.
-- **Dec 31, 2026** (`Config`) — **Lossless runtime audit: exact BF16 KV & indexers across active presets** (`BF16 KV (non-DS) · Exact Hy4.1 indexer · tp-wire: exact`): Removed every default-on runtime approximation across active TP4 and TP2 presets, moving Mistral Flash, Mistral Nano, Hemmingway, Hy4.1, and Qwen 3.8 to lossless BF16 KV while keeping DeepSeek on native FP8 compressed latents.
 <!-- RECENT-HIGHLIGHTS:END -->
 
 ## Active Production Models & Verified Configs
 
-[![RadianceTP4-Lab Production Model Decode and Prefill Benchmarks](docs/benchmarks/summary.svg?v=20270101T152826Z-6b3a5687)](https://pearcenator.github.io/RadianceTP4-Lab/)
+[![RadianceTP4-Lab Production Model Decode and Prefill Benchmarks](docs/benchmarks/summary.svg?v=20270101T152826Z-aaa640b2)](https://pearcenator.github.io/RadianceTP4-Lab/)
 
 **[Open Interactive Benchmark Dashboard (filter by model, decode/prefill curves, and history over time)](https://pearcenator.github.io/RadianceTP4-Lab/)** · Raw ledger: [`docs/benchmarks/history.json`](docs/benchmarks/history.json)
 
 <!-- BENCHMARKS-TABLE:START -->
-Measured on **Radiance v2.14.0 + TP4-Lab Wave 1+2+3 + PRs #53/#56/#66 (ABI 54)** (`BetterBench v26.12.2.2`, `210 W / 0 mV` per card, `tp-wire: exact`, PCIe 4.0 x16 root ports; auto-synced from [`docs/benchmarks/history.json`](docs/benchmarks/history.json) via [`scripts/record_benchmark.py`](scripts/record_benchmark.py) · updated Jan 1, 2027 · 9:28 a.m. CST):
+Measured on **Radiance v2.14.0 + TP4-Lab Overnight Wave 1 (ABI 54)** (`BetterBench v26.12.2.2`, `210 W / 0 mV` per card, `tp-wire: exact`, PCIe 4.0 x16 root ports; auto-synced from [`docs/benchmarks/history.json`](docs/benchmarks/history.json) via [`scripts/record_benchmark.py`](scripts/record_benchmark.py) · updated Jan 1, 2027 · 9:28 a.m. CST):
 
 | Model | Role / Quant | Container / Weights | Native Mean KLD (Top-1) | Weighted Decode | Prefill 64K | Concurrency (c4 / c8) | Code / Reasoning | TTFT p50 | Notes / Required Env | TP4 Config |
 | --- | --- | --- | ---: | ---: | ---: | ---: | ---: | ---: | --- | --- |

@@ -3736,11 +3736,11 @@ TEST(ds41_fast_dsa_indexer_past_256k_to_1m_context) {
     const auto* m = deepseek41::models[(size_t)rank].get();
     REQUIRE(m != nullptr);
     CHECK_EQ(m->cmax, 1048577);
-    CHECK_EQ(m->irows, 256);
-    CHECK_EQ(m->iparts, 4);
+    CHECK_EQ(m->irows, 128);
+    CHECK_EQ(m->iparts, 8);
     const RecBuf* score = find_b(full, "index_score");
     REQUIRE(score != nullptr);
-    CHECK_EQ(score->d.shape[0], 256);
+    CHECK_EQ(score->d.shape[0], 128);
     CHECK_EQ(score->d.shape[1], 1048577);
 
     /* Shape probe at 48 rows must name the same graph and shrink only the run height. */

@@ -1828,7 +1828,10 @@ static inline int moe_iqr_zskip_mode() {
 }
 
 /* Host-Tier-First & LPT 1-WG decode unit-table kill switch (RADIANCE_MOE_IQR_HTF):
- *   0: default disabled (avoids c=8 PCIe-wave serialization on 512-expert ML5 and c=1 map barrier on DS41)
+ *   unset (-1): auto-enabled strictly when host pools are present, n_expert <= 128, and the
+ *               decode-band map launch is already active (T >= dec_map_min) — zero extra launches,
+ *               leaves M=1 unmapped and 512-expert ML5 untouched
+ *   0: force disabled
  *   1: opt-in enabled for decode band when host pools are present, n_expert >= 256, or T >= dec_map_min
  *   2: forced for all decode-band launches (any n_expert, T >= 1) */
 static std::atomic<int> g_moe_iqr_htf_pin{-1};
@@ -1837,7 +1840,7 @@ static inline int moe_iqr_htf_mode() {
     if (pin >= 0) return pin;
     static const int env = []() -> int {
         const char* s = std::getenv("RADIANCE_MOE_IQR_HTF");
-        if (!s || !*s) return 0;
+        if (!s || !*s) return -1;
         if (s[0] == '0') return 0;
         if (s[0] == '2') return 2;
         return 1;
@@ -2052,9 +2055,11 @@ int moe_iqr_launch(const RadArgs* a, RadStream stream, int ncls) {
         g.dot_wide = r4d_geti_or(a, "dot_wide", 0) != 0;
         const bool wide_k = moe_iqr_wide_k(g);
         const int htf_mode = moe_iqr_htf_mode();
-        const HtfPools pools = htf_mode > 0 ? htf_pools_for_launch(a->scratch, a->rank) : HtfPools{};
+        const HtfPools pools = htf_mode != 0 ? htf_pools_for_launch(a->scratch, a->rank) : HtfPools{};
         const long long dcap = r4d_moe_blockmap_cap(T, n_expert, kRows);
-        const bool htf_elig = htf_mode >= 2 ||
+        const bool htf_auto = htf_mode < 0 && pools.n > 0u && n_expert <= 128 &&
+                              dec_map_min > 0 && T >= dec_map_min;
+        const bool htf_elig = htf_auto || htf_mode >= 2 ||
                               (htf_mode == 1 && (pools.n > 0u || n_expert >= 256 ||
                                                  (dec_map_min > 0 && T >= dec_map_min)));
         const bool want_dec_map = !g.fused && !g.dot_wide && (wide_k || (N / 16) % 4 == 0) &&

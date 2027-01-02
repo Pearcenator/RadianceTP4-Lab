@@ -375,10 +375,10 @@ __global__ __launch_bounds__(256) void ds41_index_score_decode(DsScoreArgs a) {
     if (CH::on) r4d_chain_done();
 }
 
-/* Multi-row single-sequence verify form (S == 1, 2 <= M <= 6): shares one packed FP8/E2M1 index
- * key load and E4M3/E2M1 unpack across all M verify rows in the same workgroup, cutting global
- * key reads and unpack instructions up to 6x at >= 32K context while preserving bit-identical
- * FMA order, BF16 rounding points, and head reduction order. */
+/* Multi-row per-sequence verify form (S >= 1, 2 <= M <= 48): shares one packed FP8/E2M1 index
+ * key load and E4M3/E2M1 unpack across up to 6 verify rows of each sequence in the same workgroup,
+ * cutting global key reads and unpack instructions up to 6x at >= 4K..32K context while preserving
+ * bit-identical FMA order, BF16 rounding points, and head reduction order. */
 template <bool PACKED, class CH>
 __global__ __launch_bounds__(256) void ds41_index_score_decode_mv(DsScoreArgs a) {
     if (CH::on) r4d_chain_wait();
@@ -386,87 +386,97 @@ __global__ __launch_bounds__(256) void ds41_index_score_decode_mv(DsScoreArgs a)
     const int wave = __builtin_amdgcn_readfirstlane((int)(threadIdx.x >> 5));
     const int e = wave / 4 * 32 + (threadIdx.x & 31), h0 = (wave % 4) * N;
     const int cb = __builtin_amdgcn_readfirstlane((int)blockIdx.x);
+    const int seq = __builtin_amdgcn_readfirstlane((int)blockIdx.y);
     const long j = (long)cb * EPB + e;
-    const int M = a.M <= kMaxM ? a.M : kMaxM;
-    uint32_t live_mask = 0u;
-    long max_reach = 0;
-    for (int m = 0; m < M; ++m) {
-        const long reach = m < a.Mv ? ((long)a.pos[m * a.ps] + 1) / a.ratio : 0;
-        if (reach > max_reach) max_reach = reach;
-        if (j < a.C && j < reach && j < a.nbt && ds_kept(a, m, j)) live_mask |= (1u << m);
-    }
-    const long blk = (live_mask != 0u && j < a.C && j < max_reach && j < a.nbt) ? a.bt[j] : -1;
-    if (blk < 0 || blk >= a.nblk) live_mask = 0u;
+    const int r0 = __builtin_amdgcn_readfirstlane(a.cu[seq * a.cs]);
+    const int r1 = __builtin_amdgcn_readfirstlane(a.cu[(seq + 1) * a.cs]);
+    const int* bt_seq = a.bt + (long)seq * a.btr;
     float* part = (float*)r4d_ds41_sparse_dyn;
-    float dots[kMaxM][N];
-    if (live_mask != 0u) {
-#pragma unroll
-        for (int m = 0; m < kMaxM; ++m)
-#pragma unroll
-            for (int h = 0; h < N; ++h) dots[m][h] = 0.0f;
-        const auto* b = (const unsigned char*)ds_iptr<true>(a, blk, j);
-        const uint32_t s4 = *(const uint32_t*)(b + (PACKED ? 64 : kDsIdxScales));
-        typedef const __attribute__((address_space(4))) ds_gv4u cq4;
-        const uint16_t* qbase = a.q;
-        if constexpr (CH::on) asm volatile("" : "+s"(qbase));
-#pragma unroll 1
-        for (int d = 0; d < 128; d += 8) {
-            const uint2 v = ds_cache8(b, (unsigned)d, PACKED);
-            const float scale = ds_ue8m0s(s4 >> ((d >> 5) * 8));
-            const float2 lo = ds_e4m3x2<false>(v.x), hi = ds_e4m3x2<true>(v.x);
-            const float2 lo2 = ds_e4m3x2<false>(v.y), hi2 = ds_e4m3x2<true>(v.y);
-            const float k[8] = { lo.x * scale, lo.y * scale, hi.x * scale, hi.y * scale,
-                                 lo2.x * scale, lo2.y * scale, hi2.x * scale, hi2.y * scale };
-            for (int m = 0; m < M; ++m) {
-                if (!((live_mask >> m) & 1u)) continue;
-                const uint16_t* qrow = qbase + (long)m * a.qr;
-                uint4 q[N];
-#pragma unroll
-                for (int h = 0; h < N; ++h) {
-                    if constexpr (CH::on) {
-                        const ds_gv4u v4 = *(cq4*)(qrow + (h0 + h) * 128 + d);
-                        q[h] = make_uint4(v4.x, v4.y, v4.z, v4.w);
-                    } else {
-                        q[h] = *(const uint4*)(qrow + (h0 + h) * 128 + d);
-                    }
-                }
-#pragma unroll
-                for (int h = 0; h < N; ++h) {
-                    const uint32_t qw[4] = { q[h].x, q[h].y, q[h].z, q[h].w };
-#pragma unroll
-                    for (int u = 0; u < 4; ++u) {
-                        dots[m][h] = __builtin_fmaf(bf16w_lo(qw[u]), k[2 * u], dots[m][h]);
-                        dots[m][h] = __builtin_fmaf(bf16w_hi(qw[u]), k[2 * u + 1], dots[m][h]);
-                    }
-                }
-            }
-        }
-    }
+    typedef const __attribute__((address_space(4))) ds_gv4u cq4;
     typedef const __attribute__((address_space(4))) uint16_t cu16;
+    const uint16_t* qbase = a.q;
     const uint16_t* wbase = a.w;
-    if constexpr (CH::on) asm volatile("" : "+s"(wbase));
-    for (int m = 0; m < M; ++m) {
-        const bool live = ((live_mask >> m) & 1u) != 0u;
-        if (live) {
-            const uint16_t* wrow = wbase + (long)m * a.wr;
+    if constexpr (CH::on) {
+        asm volatile("" : "+s"(qbase));
+        asm volatile("" : "+s"(wbase));
+    }
+    for (int base = r0; base < r1; base += kMaxM) {
+        const int M = (r1 - base) <= kMaxM ? (r1 - base) : kMaxM;
+        uint32_t live_mask = 0u;
+        long max_reach = 0;
+        for (int m = 0; m < M; ++m) {
+            const int row = base + m;
+            const long reach = row < a.Mv ? ((long)a.pos[row * a.ps] + 1) / a.ratio : 0;
+            if (reach > max_reach) max_reach = reach;
+            if (j < a.C && j < reach && j < a.nbt && ds_kept(a, row, j)) live_mask |= (1u << m);
+        }
+        const long blk = (live_mask != 0u && j < a.C && j < max_reach && j < a.nbt) ? bt_seq[j] : -1;
+        if (blk < 0 || blk >= a.nblk) live_mask = 0u;
+        float dots[kMaxM][N];
+        if (live_mask != 0u) {
 #pragma unroll
-            for (int h = 0; h < N; ++h) {
-                const float dot = ds_round_bf16(dots[m][h]);
-                uint16_t wv;
-                if constexpr (CH::on) wv = ((cu16*)wrow)[h0 + h];
-                else wv = wrow[h0 + h];
-                const float wh = ds_round_bf16(ds_bf(wv) * a.wscale);
-                part[(h0 + h) * EPB + e] = ds_round_bf16((dot < 0.0f ? 0.0f : dot) * wh);
+            for (int m = 0; m < kMaxM; ++m)
+#pragma unroll
+                for (int h = 0; h < N; ++h) dots[m][h] = 0.0f;
+            const auto* b = (const unsigned char*)ds_iptr<true>(a, blk, j);
+            const uint32_t s4 = *(const uint32_t*)(b + (PACKED ? 64 : kDsIdxScales));
+#pragma unroll 1
+            for (int d = 0; d < 128; d += 8) {
+                const uint2 v = ds_cache8(b, (unsigned)d, PACKED);
+                const float scale = ds_ue8m0s(s4 >> ((d >> 5) * 8));
+                const float2 lo = ds_e4m3x2<false>(v.x), hi = ds_e4m3x2<true>(v.x);
+                const float2 lo2 = ds_e4m3x2<false>(v.y), hi2 = ds_e4m3x2<true>(v.y);
+                const float k[8] = { lo.x * scale, lo.y * scale, hi.x * scale, hi.y * scale,
+                                     lo2.x * scale, lo2.y * scale, hi2.x * scale, hi2.y * scale };
+                for (int m = 0; m < M; ++m) {
+                    if (!((live_mask >> m) & 1u)) continue;
+                    const uint16_t* qrow = qbase + (long)(base + m) * a.qr;
+                    uint4 q[N];
+#pragma unroll
+                    for (int h = 0; h < N; ++h) {
+                        if constexpr (CH::on) {
+                            const ds_gv4u v4 = *(cq4*)(qrow + (h0 + h) * 128 + d);
+                            q[h] = make_uint4(v4.x, v4.y, v4.z, v4.w);
+                        } else {
+                            q[h] = *(const uint4*)(qrow + (h0 + h) * 128 + d);
+                        }
+                    }
+#pragma unroll
+                    for (int h = 0; h < N; ++h) {
+                        const uint32_t qw[4] = { q[h].x, q[h].y, q[h].z, q[h].w };
+#pragma unroll
+                        for (int u = 0; u < 4; ++u) {
+                            dots[m][h] = __builtin_fmaf(bf16w_lo(qw[u]), k[2 * u], dots[m][h]);
+                            dots[m][h] = __builtin_fmaf(bf16w_hi(qw[u]), k[2 * u + 1], dots[m][h]);
+                        }
+                    }
+                }
             }
         }
-        __syncthreads();
-        if (h0 == 0 && j < a.C) {
-            float acc = 0.0f;
-            if (live)
-                for (int h = 0; h < 32; ++h) acc += part[h * EPB + e];
-            a.sc[(long)m * a.sr + j] = live ? ds_round_bf16(acc) : -kDsInf;
+        for (int m = 0; m < M; ++m) {
+            const int row = base + m;
+            const bool live = ((live_mask >> m) & 1u) != 0u;
+            if (live) {
+                const uint16_t* wrow = wbase + (long)row * a.wr;
+#pragma unroll
+                for (int h = 0; h < N; ++h) {
+                    const float dot = ds_round_bf16(dots[m][h]);
+                    uint16_t wv;
+                    if constexpr (CH::on) wv = ((cu16*)wrow)[h0 + h];
+                    else wv = wrow[h0 + h];
+                    const float wh = ds_round_bf16(ds_bf(wv) * a.wscale);
+                    part[(h0 + h) * EPB + e] = ds_round_bf16((dot < 0.0f ? 0.0f : dot) * wh);
+                }
+            }
+            __syncthreads();
+            if (h0 == 0 && j < a.C) {
+                float acc = 0.0f;
+                if (live)
+                    for (int h = 0; h < 32; ++h) acc += part[h * EPB + e];
+                a.sc[(long)row * a.sr + j] = live ? ds_round_bf16(acc) : -kDsInf;
+            }
+            if (m + 1 < M || base + kMaxM < r1) __syncthreads();
         }
-        if (m + 1 < M) __syncthreads();
     }
     if (CH::on) r4d_chain_done();
 }
@@ -2493,8 +2503,9 @@ int index_score_body(const RadArgs* a, RadStream stream) {
         s.n_cb = n_cb;
         constexpr unsigned lds = 32 * 64 * sizeof(float);
         const bool packed = (kf == RAD_KVF_E2M1_UE8M0_32);
-        if (s.S == 1 && s.M >= 2 && s.M <= 6 && s.M == s.Mv && n_cb >= 256) {
-            const dim3 grid_mv((unsigned)n_cb);
+        if (s.S >= 1 && s.S <= 65535 && s.M >= 2 && s.M > s.S && s.M == s.Mv &&
+            (long long)n_cb * (long long)s.S >= 256) {
+            const dim3 grid_mv((unsigned)n_cb, (unsigned)s.S);
             if (ds_chain(a, s.M))
                 return packed
                     ? R4D_EMIT(stream, (ds41_index_score_decode_mv<true, r4dchain>), grid_mv, dim3(256), lds, s)
@@ -3001,7 +3012,14 @@ static_assert(96u * sizeof(uint4) <= 3840u * sizeof(int));
 // Each wave owns a 64-channel slice, so adjacent 16-channel code loads and
 // their four scales can be fetched before any conversions. Both formats are
 // interpreted using the same conversion helpers and scale order as ds6.
-__device__ __forceinline__ void verify_window(uint4 (&out)[8], const uint16_t* p, unsigned w) {
+__device__ __forceinline__ void verify_window(uint4 (&out)[8], const uint16_t* p, unsigned w,
+                                              int wslot) {
+    if (wslot == 512) {
+        /* Raw BF16 window entry (PACK_KV=global): 64 values = 128 bytes per wave. */
+#pragma unroll
+        for (unsigned i = 0; i < 8; ++i) out[i] = ds_gld16(p, w * 128u + 16u * i);
+        return;
+    }
     uint4 raw[4];
 #pragma unroll
     for (unsigned i = 0; i < 4; ++i)
@@ -3085,11 +3103,12 @@ template <class CH> __global__ __launch_bounds__(256) void verify_scores(DsAttnA
         // Lane i holds position i. All needed positions arrive in one
         // coalesced read and every lane checks linearity against a 64-bit
         // expected index, including positions near INT_MIN and INT_MAX.
-        const int val = a.pos[lane < 6u ? lane : 0u];
+        const unsigned vm = (unsigned)a.M;
+        const int val = a.pos[lane < vm ? lane : 0u];
         const int last = a.cu[1], used = a.wused[0];
         const long p0 = __builtin_amdgcn_readlane(val, 0);
-        const bool linear = __builtin_amdgcn_ballot_w32(lane < 6u && (long)val != p0 + lane) == 0;
-        const unsigned lr = last <= 0 ? 0u : (last >= 6 ? 5u : (unsigned)last - 1u);
+        const bool linear = __builtin_amdgcn_ballot_w32(lane < vm && (long)val != p0 + lane) == 0;
+        const unsigned lr = last <= 0 ? 0u : ((unsigned)last >= vm ? vm - 1u : (unsigned)last - 1u);
         const long first = (long)__builtin_amdgcn_readlane(val, lr) + 1L - (long)used;
         const long j = (long)__builtin_amdgcn_readlane(val, m) - 127L + k;
         const long r = j - first;
@@ -3122,7 +3141,7 @@ template <class CH> __global__ __launch_bounds__(256) void verify_scores(DsAttnA
         uint4 widened[8];
         const uint16_t* p = ptr ? ptr : kDsZeroKey;
         if (g < 4u)
-            verify_window(widened, p, wave);
+            verify_window(widened, p, wave, a.wslot ? a.wslot : 264);
         else
             verify_latent(widened, p, wave, (long)a.cbs * (long)a.cslot);
 #pragma unroll
@@ -3334,12 +3353,13 @@ template <int H, bool AUX, class CH>
 static int verify_issue(RadStream stream, DsAttnArgs s, uint16_t* scratch) {
     constexpr unsigned nt = 256 * H + 32 * AUX;
     static_assert(sizeof(DsAttnArgs) + sizeof(uint4*) <= RAD_CHAIN_KARG_OFF);
-    const int rc = R4D_EMIT(stream, (verify_scores<CH>), dim3(20, 6, (s.H + 15) / 16), dim3(256), 0, s,
+    const unsigned vm = (unsigned)s.M;
+    const int rc = R4D_EMIT(stream, (verify_scores<CH>), dim3(20, vm, (s.H + 15) / 16), dim3(256), 0, s,
                             (uint4*)scratch);
     if (rc != RAD_OK) return rc;
     s.cc = scratch;
     s.cbt = (const int*)(scratch + 3840u * 512u);
-    return R4D_EMIT(stream, (verify_output<H, AUX, CH>), dim3(s.H / H, 6), dim3(nt), 0, s);
+    return R4D_EMIT(stream, (verify_output<H, AUX, CH>), dim3(s.H / H, vm), dim3(nt), 0, s);
 }
 
 static constexpr int64_t verify_bytes(int heads) {
@@ -3445,7 +3465,8 @@ int attn_body(const RadArgs* a, RadStream stream) {
     // including a partially occupied last group. Fall back for odd counts.
     // UP-02: the staged loader is parameterized on the latent entry size
     // (288B E2M1, 544B E4M3, 1024B BF16), not hard-coded to packed E2M1.
-    if (wf8 && (lf8 || lf == RAD_KVF_BF16) && S == 1 && s.M == 6 && H >= 2 && H <= 96 && !(H % 2) && s.nk == 640 &&
+    if ((wf8 || wf == RAD_KVF_BF16) && (lf8 || lf == RAD_KVF_BF16) && S == 1 &&
+        s.M >= 2 && s.M <= 6 && H >= 2 && H <= 96 && !(H % 2) && s.nk == 640 &&
         s.win == 128 && (ratio == 1 || ratio == 2) && cbs == ratio &&
         (cslots == 288 || cslots == 544 || cslots == 1024) && s.ncbt > 0 &&
         s.bs == 16 && cs == 1 && ps == 1 && s.selc == 1 && s.wbtc == 1 && s.cbtc == 1 && a->scratch &&
@@ -3602,6 +3623,17 @@ extern "C" int64_t r4d_ds41_window_scratch(const RadArgs* a) {
      * Larger configurations must still fit the checked runtime view. */
     const int64_t cap=80*1024;
     const int64_t rows=win>0 && m>0 && m<=cap/win ? m*win : cap;
-    if (win == 128 && m >= 6 && rows * 1024 < verify_bytes(96)) return verify_bytes(96);
+    if (win == 128 && m >= 2 && rows * 1024 < verify_bytes(96)) return verify_bytes(96);
     return rows*1024;
+}
+
+extern "C" int64_t r4d_ds41_bf16_verify_scratch(const RadArgs* a) {
+    if (!a) return 0;
+    const int64_t win = r4d_geti_or(a, "window", 0);
+    const int64_t ratio = r4d_geti_or(a, "ratio", 0);
+    const int64_t heads = r4d_geti_or(a, "heads", 96);
+    const int64_t m = r4d_geti_or(a, "M", 8192);
+    return (win == 128 && ratio > 0 && m >= 2 && heads >= 2 && heads <= 96)
+               ? verify_bytes((int)heads)
+               : 0;
 }
