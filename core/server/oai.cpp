@@ -2496,10 +2496,10 @@ static int parse_logprobs(const json& b, const OaiLimits& lim, Endpoint ep, OaiR
     return RAD_OK;
 }
 
-/* The history is tokenised again rather than the generation prompt alone: what has to hold is
- * that the history's own tokens are the prompt's first ones, which a match at the end does not
- * show where a merge reaches across the boundary. The tokenizer's segment cache has just seen the
- * same text, so the second pass costs little. */
+/* Determine the exact token count of the history prefix before `generation_prompt`.
+ * Fast path: encode `generation_prompt` and verify a >=64-byte trailing boundary window cannot
+ * merge across the split; falls back to full prefix tokenization (now backed by SegmentCache)
+ * only if the boundary check is inconclusive. */
 int64_t chat_history_end(const ITokenizer& tok, const std::string& rendered,
                          const std::string& generation_prompt, const std::vector<int32_t>& tokens,
                          int64_t lead,
@@ -2508,6 +2508,52 @@ int64_t chat_history_end(const ITokenizer& tok, const std::string& rendered,
         !rendered.ends_with(generation_prompt) || lead < 0 || lead > (int64_t)tokens.size())
         return 0;
     const size_t n = rendered.size() - generation_prompt.size();
+    /* Fast O(1) tail-boundary verification for long multi-turn histories (> 4 KiB): confirm
+     * `tokens` ends with `generation_prompt` AND a local >=64-byte pre-boundary slice starting
+     * on whitespace/newline encodes identically alone vs concatenated with `generation_prompt`. */
+    if (n > 4096) {
+        const std::vector<int32_t> g = tok.encode(generation_prompt, false, /*parse_special=*/true);
+        if (!g.empty() && (int64_t)tokens.size() > lead + (int64_t)g.size() &&
+            std::equal(g.begin(), g.end(), tokens.end() - (ptrdiff_t)g.size())) {
+            const size_t search_lo = n > 256 ? n - 256 : 0;
+            const size_t search_hi = n > 64 ? n - 64 : 0;
+            size_t cut = std::string::npos;
+            for (size_t p = search_hi; p > search_lo; --p) {
+                const unsigned char ch = (unsigned char)rendered[p - 1];
+                if (ch == '\n' || ch == ' ' || ch == '\t') { cut = p; break; }
+            }
+            if (cut != std::string::npos && cut < n) {
+                auto shift_spans = [&](size_t base, size_t len) {
+                    std::vector<std::pair<size_t, size_t>> out;
+                    if (!input_spans) return out;
+                    const size_t hi = base + len;
+                    for (const auto& sp : *input_spans) {
+                        const size_t a = std::max(sp.first, base);
+                        const size_t b = std::min(sp.second, hi);
+                        if (a < b) out.emplace_back(a - base, b - base);
+                    }
+                    return out;
+                };
+                const std::string tail_p = rendered.substr(cut, n - cut);
+                const std::string tail_b = rendered.substr(cut);
+                const auto sp_p = shift_spans(cut, tail_p.size());
+                const auto sp_b = shift_spans(cut, tail_b.size());
+                const std::vector<int32_t> tp = !sp_p.empty()
+                    ? tok.encode_no_special_spans(tail_p, false, sp_p)
+                    : tok.encode(tail_p, false, /*parse_special=*/true);
+                const std::vector<int32_t> tb = !sp_b.empty()
+                    ? tok.encode_no_special_spans(tail_b, false, sp_b)
+                    : tok.encode(tail_b, false, /*parse_special=*/true);
+                if (!tp.empty() && tb.size() == tp.size() + g.size() &&
+                    std::equal(tp.begin(), tp.end(), tb.begin()) &&
+                    std::equal(g.begin(), g.end(), tb.begin() + (ptrdiff_t)tp.size()) &&
+                    (int64_t)tokens.size() >= lead + (int64_t)tb.size() &&
+                    std::equal(tb.begin(), tb.end(), tokens.end() - (ptrdiff_t)tb.size())) {
+                    return (int64_t)tokens.size() - (int64_t)g.size();
+                }
+            }
+        }
+    }
     const std::string prefix = rendered.substr(0, n);
     const std::vector<int32_t> h = input_spans && !input_spans->empty()
         ? tok.encode_no_special_spans(prefix, false, slice_spans(*input_spans, 0, n))

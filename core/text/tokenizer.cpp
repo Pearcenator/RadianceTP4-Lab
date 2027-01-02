@@ -479,14 +479,14 @@ class SegmentCache {
 public:
     using Ids = std::shared_ptr<const std::vector<int32_t>>;
 
-    bool lookup(std::string_view key, uint64_t h, std::vector<int32_t>& out) {
+    bool lookup(std::string_view key, uint64_t h, bool no_special, std::vector<int32_t>& out) {
         Ids ids;
         {
             std::lock_guard<std::mutex> lk(mu_);
             auto range = index_.equal_range(h);
             for (auto it = range.first; it != range.second; ++it) {
                 const Entry& e = *it->second;
-                if (e.key.size() != key.size() ||
+                if (e.no_special != no_special || e.key.size() != key.size() ||
                     std::memcmp(e.key.data(), key.data(), key.size()) != 0)
                     continue;
                 ids = e.ids;
@@ -500,19 +500,20 @@ public:
         return true;
     }
 
-    void insert(std::string_view key, uint64_t h, const int32_t* ids, size_t n) {
+    void insert(std::string_view key, uint64_t h, bool no_special, const int32_t* ids, size_t n) {
         const size_t cost = key.size() + n * sizeof(int32_t) + kOverhead;
         if (cost > limit_.load(std::memory_order_relaxed)) return;
         std::list<Entry> node;
         node.push_back(Entry{ std::string(key), std::make_shared<const std::vector<int32_t>>(ids, ids + n),
-                              h, cost });
+                              h, cost, no_special });
         std::list<Entry> evicted;
         {
             std::lock_guard<std::mutex> lk(mu_);
             auto range = index_.equal_range(h);
             for (auto it = range.first; it != range.second; ++it) {
                 const Entry& e = *it->second;
-                if (e.key.size() == key.size() && std::memcmp(e.key.data(), key.data(), key.size()) == 0)
+                if (e.no_special == no_special && e.key.size() == key.size() &&
+                    std::memcmp(e.key.data(), key.data(), key.size()) == 0)
                     return;                              /* another encode got here first */
             }
             lru_.splice(lru_.begin(), node);
@@ -555,6 +556,7 @@ private:
         Ids         ids;
         uint64_t    hash;
         size_t      cost;
+        bool        no_special;
     };
     /* A list node, a hash node, the shared vector's control block and heap headers, rounded up. */
     static constexpr size_t kOverhead = 160;
@@ -1977,20 +1979,29 @@ static int encode_impl(const Vocab& v, const TokEncoder& e, bool use_cache, std:
         /* The cache is keyed on the segment's bytes, so a segment whose ids also depend on
          * starting the text bypasses it. */
         const bool at_start = f.off == 0;
-        const bool seg_overlaps = no_special && overlaps_any(f.off, (size_t)f.off + f.len, *no_special);
-        /* A segment's ids also depend on parse_special / no_special when added tokens are matched
-         * in its normalised text; the cache holds only the unconstrained parse_special form. */
+        const size_t seg_end = (size_t)f.off + f.len;
+        bool seg_covered = !parse_special;
+        if (!seg_covered && no_special) {
+            for (const auto& sp : *no_special) {
+                if (sp.first <= f.off && seg_end <= sp.second) { seg_covered = true; break; }
+            }
+        }
+        const bool seg_overlaps = !seg_covered && no_special && overlaps_any(f.off, seg_end, *no_special);
+        /* Cache both unconstrained (parse_special=true) and fully suppressed (no_special=true)
+         * segments under distinct cache tags; only partially-overlapping segments bypass. */
         if (!use_cache || seg.size() < Tokenizer::kSegmentCacheMin || (at_start && e.prepend_first) ||
-            (e.has_nspecials && (!parse_special || seg_overlaps))) {
+            (e.has_nspecials && seg_overlaps)) {
             RAD_TRY(encode_segment(v, e, seg, out, sc, words, at_start, parse_special,
                                    seg_overlaps ? no_special : nullptr, f.off));
             continue;
         }
-        const uint64_t h = tok_hash(seg);
-        if (e.cache.lookup(seg, h, out)) continue;
+        const bool cache_ns = e.has_nspecials && seg_covered;
+        const uint64_t h = tok_hash(seg) ^ (cache_ns ? 0x9E3779B97F4A7C15ull : 0ull);
+        if (e.cache.lookup(seg, h, cache_ns, out)) continue;
         const size_t start = out.size();
-        RAD_TRY(encode_segment(v, e, seg, out, sc, words, at_start, parse_special));
-        e.cache.insert(seg, h, out.data() + start, out.size() - start);
+        RAD_TRY(encode_segment(v, e, seg, out, sc, words, at_start,
+                               cache_ns ? false : parse_special, nullptr, f.off));
+        e.cache.insert(seg, h, cache_ns, out.data() + start, out.size() - start);
     }
 
     if (add_special && v.add_eos() && v.eos() >= 0) out.push_back(v.eos());
