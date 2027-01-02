@@ -2478,6 +2478,13 @@ static const RadConstraint cArGatherRmsNormHadQuantIq8r[] = {
     C_EQ("world_size", 2),
     C_P2P,
 };
+/* Two-rank decode/verify form: group 128 only, wide one-shot transport, M <= 64. */
+static const RadConstraint cArGatherRmsNormHadQuantI8g2[] = {
+    C_GE("M", 1), C_LE("M", 64), C_DIV("n", R4D_I8_GROUP), C_EQ("group", R4D_I8_GROUP),
+    C_LE("n", 28672), C_GE("top_k", 1), C_LE("top_k", 64), C_IN("dtype", "bf16"),
+    C_EQ("world_size", 2), C_EQ("wire", 0),
+    C_P2P,
+};
 /* Four-rank decode/verify form: group 128 only, wide one-shot transport, M <= 64. */
 static const RadConstraint cArGatherRmsNormHadQuantI8g4[] = {
     C_GE("M", 1), C_LE("M", 64), C_DIV("n", R4D_I8_GROUP), C_EQ("group", R4D_I8_GROUP),
@@ -2629,6 +2636,12 @@ static const RadConstraint cArMhcPcn4[] = {
     C_GE("M", 1),  C_LE("M", 96), C_DIV("n", 16), C_GE("n", 16), C_LE("n", 16384),
     C_GE("hc", 2), C_LE("hc", 8), C_IN("dtype", "bf16"), C_EQ("world_size", 4), C_P2P,
 };
+/* Two ranks: the exact wire only. */
+static const RadConstraint cArMhcPcn2[] = {
+    C_GE("M", 1),  C_LE("M", 96), C_DIV("n", 16), C_GE("n", 16), C_LE("n", 16384),
+    C_GE("hc", 2), C_LE("hc", 8), C_IN("dtype", "bf16"), C_EQ("world_size", 2), C_P2P,
+    C_EQ("wire", 0),
+};
 /* Three ranks: the exact wire only. */
 static const RadConstraint cArMhcPcn3[] = {
     C_GE("M", 1),  C_LE("M", 96), C_DIV("n", 16), C_GE("n", 16), C_LE("n", 16384),
@@ -2645,6 +2658,12 @@ static const RadConstraint cArMhcPcnHq3[] = {
     C_GE("M", 1),  C_LE("M", 96), C_DIV("n", R4D_I8_GROUP), C_GE("n", R4D_I8_GROUP),
     C_LE("n", 16384), C_EQ("group", R4D_I8_GROUP),
     C_GE("hc", 2), C_LE("hc", 8), C_IN("dtype", "bf16"), C_EQ("world_size", 3), C_P2P,
+    C_EQ("wire", 0),
+};
+static const RadConstraint cArMhcPcnHq2[] = {
+    C_GE("M", 1),  C_LE("M", 96), C_DIV("n", R4D_I8_GROUP), C_GE("n", R4D_I8_GROUP),
+    C_LE("n", 16384), C_EQ("group", R4D_I8_GROUP),
+    C_GE("hc", 2), C_LE("hc", 8), C_IN("dtype", "bf16"), C_EQ("world_size", 2), C_P2P,
     C_EQ("wire", 0),
 };
 static const RadConstraint cArMhcPcn6[] = {
@@ -6522,6 +6541,12 @@ ROW_DEV("ar_mhc_post_collapse_rmsnorm_4rank", "ar_mhc_post_collapse_rmsnorm", "n
     "bf16 in and out; exact ascending-rank fp32 fold into x, then mhc_post -> mhc_collapse -> rmsnorm into out, xc, y -- byte-identical to all_reduce + mhc_post_collapse_rmsnorm",
     R4D_PRIO_ONLY, cArMhcPcn4, ROW(tArQ84), nullptr, r4d_rad_ar_mhc_wide_init, r4d_rad_ar_fini, r4d_rad_ar_mhc_post_collapse_rmsnorm, nullptr, nullptr, nullptr, r4d_shape_ar_mhc_post_collapse_rmsnorm, nullptr, r4d_fuse_ar_mhc_post_collapse_rmsnorm),
 
+ROW_DEV("ar_mhc_post_collapse_rmsnorm_2rank", "ar_mhc_post_collapse_rmsnorm", "norm",
+    "the two-rank exact all-reduce of x and mhc_post_collapse_rmsnorm (mhc_post -> mhc_collapse -> rmsnorm) after it, in one kernel",
+    "exactly 2 ranks, all peer-accessible; exact wire only; n a multiple of 16 (n <= 16384) and x unpitched 16-byte aligned; hc 2..8; one-shot wide by default, with two-shot tail (`tail`) for 5..32 rows; cudagraph-safe",
+    "bf16 in and out; exact ascending-rank fp32 fold into x (the two-rank one-shot's), then mhc_post -> mhc_collapse -> rmsnorm into out, xc, y -- byte-identical to all_reduce + mhc_post_collapse_rmsnorm",
+    R4D_PRIO_ONLY, cArMhcPcn2, ROW(tArQ84), nullptr, r4d_rad_ar_mhc_wide_init, r4d_rad_ar_fini, r4d_rad_ar_mhc_post_collapse_rmsnorm, nullptr, nullptr, nullptr, r4d_shape_ar_mhc_post_collapse_rmsnorm, nullptr, r4d_fuse_ar_mhc_post_collapse_rmsnorm),
+
 ROW_DEV("ar_mhc_post_collapse_rmsnorm_3rank", "ar_mhc_post_collapse_rmsnorm", "norm",
     "the three-rank exact all-reduce of x and mhc_post_collapse_rmsnorm (mhc_post -> mhc_collapse -> rmsnorm) after it, in one kernel",
     "exactly 3 ranks, all peer-accessible; exact wire only; n a multiple of 16 (n <= 16384) and x unpitched 16-byte aligned; hc 2..8; one-shot wide by default, with two-shot tail (`tail`) for 5..32 rows; cudagraph-safe",
@@ -6545,6 +6570,12 @@ ROW_DEV("ar_mhc_post_collapse_rmsnorm_had_quant_i8g_4rank", "ar_mhc_post_collaps
     "exactly 4 ranks, all peer-accessible; exact wire only; M 1..96, n a multiple of 128 (n <= 16384), group 128, and x unpitched 16-byte aligned; hc 2..8; one-shot wide by default, with two-shot tail (`tail`) for 5..32 rows; cudagraph-safe",
     "bf16 in, bf16 out/xc, int8 q, f32 scale, and optional unrotated bf16 out_bf16; byte-identical to all_reduce + mhc_post_collapse_rmsnorm + had_quant_act_i8g",
     R4D_PRIO_ONLY, cArMhcPcnHq4, ROW(tArQ84), nullptr, r4d_rad_ar_mhc_wide_init, r4d_rad_ar_fini, r4d_rad_ar_mhc_post_collapse_rmsnorm_had_quant_i8g, nullptr, nullptr, nullptr, r4d_shape_ar_mhc_post_collapse_rmsnorm_had_quant_i8g, nullptr, r4d_fuse_ar_mhc_post_collapse_rmsnorm_had_quant_i8g),
+
+ROW_DEV("ar_mhc_post_collapse_rmsnorm_had_quant_i8g_2rank", "ar_mhc_post_collapse_rmsnorm_had_quant_i8g", "quant",
+    "the two-rank exact all-reduce of x and mhc_post_collapse_rmsnorm_had_quant_i8g (mhc_post -> mhc_collapse -> rmsnorm -> FWHT128 -> i8g) after it, in one kernel",
+    "exactly 2 ranks, all peer-accessible; exact wire only; M 1..96, n a multiple of 128 (n <= 16384), group 128, and x unpitched 16-byte aligned; hc 2..8; one-shot wide by default, with two-shot tail (`tail`) for 5..32 rows; cudagraph-safe",
+    "bf16 in, bf16 out/xc, int8 q, f32 scale, and optional unrotated bf16 out_bf16; byte-identical to all_reduce + mhc_post_collapse_rmsnorm + had_quant_act_i8g",
+    R4D_PRIO_ONLY, cArMhcPcnHq2, ROW(tArQ84), nullptr, r4d_rad_ar_mhc_wide_init, r4d_rad_ar_fini, r4d_rad_ar_mhc_post_collapse_rmsnorm_had_quant_i8g, nullptr, nullptr, nullptr, r4d_shape_ar_mhc_post_collapse_rmsnorm_had_quant_i8g, nullptr, r4d_fuse_ar_mhc_post_collapse_rmsnorm_had_quant_i8g),
 
 ROW_DEV("ar_mhc_post_collapse_rmsnorm_had_quant_i8g_3rank", "ar_mhc_post_collapse_rmsnorm_had_quant_i8g", "quant",
     "the three-rank exact all-reduce of x and mhc_post_collapse_rmsnorm_had_quant_i8g (mhc_post -> mhc_collapse -> rmsnorm -> FWHT128 -> i8g) after it, in one kernel",
@@ -6621,6 +6652,12 @@ ROW_DEV("ar_rmsnorm_had_quant_iq8r_4rank", "ar_rmsnorm_had_quant_i8g", "quant",
     "exactly 4 ranks, all peer-accessible; exact wire only (wire 0); n a multiple of 256 (n <= 28672) and group 256; x unpitched; wide transport; cudagraph-safe",
     "bf16 in, int8 out with an f32 scale per (row, 256 columns) and optional bf16 out; ascending-rank fp32 fold into x, byte-identical to all_reduce + rmsnorm_had_quant_iq8r",
     R4D_PRIO_ONLY, cArRmsNormHadQuantIq8r4, ROW(tAr), nullptr, r4d_rad_ar_hc_wide_win_init, r4d_rad_ar_fini, r4d_rad_ar_rmsnorm_had_quant_i8g_4rank, nullptr, nullptr, nullptr, r4d_shape_ar_rmsnorm_had_quant_i8g),
+
+ROW_DEV("ar_gather_rmsnorm_had_quant_i8g_2rank", "ar_gather_rmsnorm_had_quant_i8g", "quant",
+    "moe_gather, two-rank exact one-shot all-reduce, RMS norm, 128-wide Hadamard and per-(row, 128) int8 quantisation in one kernel",
+    "exactly 2 ranks, all peer-accessible; decode/verify M <= 64; n a multiple of 128 (n <= 28672) and group 128; top_k 1..64; exact wire only (wire 0); wide transport; cudagraph-safe",
+    "bf16 y_expert, f32/bf16 expert_w and norm gain, i32 sorted/inv; int8 codes and f32 scales out; byte-identical to moe_gather + two-rank exact all_reduce + rmsnorm_had_quant_i8g",
+    R4D_PRIO_ONLY + 1, cArGatherRmsNormHadQuantI8g2, ROW(tAr), nullptr, r4d_rad_ar_hc_wide_init, r4d_rad_ar_fini, r4d_rad_ar_gather_rmsnorm_had_quant_i8g_2rank, r4d_rad_ar_gather_rmsnorm_had_quant_i8g_2rank_scratch, nullptr, nullptr, r4d_shape_ar_gather_rmsnorm_had_quant_i8g),
 
 ROW_DEV("ar_gather_rmsnorm_had_quant_i8g", "ar_gather_rmsnorm_had_quant_i8g", "quant",
     "moe_gather, two-rank exact all-reduce, RMS norm, 128-wide Hadamard and per-(row, 128) int8 quantisation in one kernel",
@@ -7548,9 +7585,11 @@ extern "C" int rad_kernel_chain(int i) {
         "ar_rmsnorm_bf16", "ar_rmsnorm_bf16_4rank",
         "ar_mhc_post_collapse_rmsnorm_4rank", "ar_mhc_post_collapse_rmsnorm_4rank_ti8",
         "ar_mhc_post_3rank", "ar_mhc_post_4rank", "ar_mhc_post_4rank_ti8",
+        "ar_mhc_post_collapse_rmsnorm_2rank",
         "ar_mhc_post_collapse_rmsnorm_3rank", "ar_mhc_post_collapse_rmsnorm_6rank",
         "ar_mhc_post_collapse_rmsnorm_had_quant_i8g_4rank",
         "ar_mhc_post_collapse_rmsnorm_had_quant_i8g_3rank",
+        "ar_mhc_post_collapse_rmsnorm_had_quant_i8g_2rank",
         /* the 31B's full layers: the windowed attention and its merge (r4d_attn_paged_window.hip,
          * at decode heights) and the int8 quantiser before o_proj; h512 at every TP's gqa */
         "attn_qrow_h512_gqa2_i8kv", "attn_qrow_h512_gqa2_bf16kv",
@@ -7632,7 +7671,7 @@ extern "C" int rad_kernel_chain(int i) {
         "ar_wres_write_read_rmsnorm_had_quant_iq8r_4rank",
         "relu2_clamped_had_quant_iq8r",
         "ar_gather_rmsnorm_had_quant_i8g", "ar_gather_rmsnorm_had_quant_iq8r",
-        "ar_gather_rmsnorm_had_quant_i8g_4rank",
+        "ar_gather_rmsnorm_had_quant_i8g_2rank", "ar_gather_rmsnorm_had_quant_i8g_4rank",
         /* ...and the four-rank exact pair (r4d_ar_oneshot_Nrank_exact.hip), at up to 32 rows: their
          * one-shot and register forms chain; the gather's inverse-table form stays plain */
         "ar_hc_write_4rank", "ar_gather_hc_write_4rank",
@@ -7864,7 +7903,7 @@ extern "C" int rad_kernel_collective(int i) {
         r4d_rad_ar_wres_write_4rank,
         r4d_rad_ar_wres_write_read_had_quant_i8g,
         r4d_rad_ar_wres_write_read_had_quant_i8g_4rank,
-        r4d_rad_ar_rmsnorm_had_quant_i8g, r4d_rad_ar_gather_rmsnorm_had_quant_i8g, r4d_rad_ar_gather_rmsnorm_had_quant_i8g_4rank,
+        r4d_rad_ar_rmsnorm_had_quant_i8g, r4d_rad_ar_gather_rmsnorm_had_quant_i8g, r4d_rad_ar_gather_rmsnorm_had_quant_i8g_2rank, r4d_rad_ar_gather_rmsnorm_had_quant_i8g_4rank,
         r4d_rad_ar_oneshot_4rank_exact, r4d_rad_ar_oneshot2_4rank_exact,
         r4d_rad_ar_rmsnorm_had_quant_i8g_4rank, r4d_rad_ar_rmsnorm_post_had_quant_i8g_4rank, r4d_rad_ar_rmsnorm_4rank, r4d_rad_ar_twoshot_4rank_exact,
         r4d_rad_ar_wres_write_read_rmsnorm_4rank, r4d_rad_ar_wres_write_read_rmsnorm_had_quant_i8g_4rank,

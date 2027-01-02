@@ -645,6 +645,8 @@ int  r4d_rad_ar_rmsnorm_had_quant_i8g(const RadArgs*, RadStream);
 int  r4d_rad_ar_rmsnorm_had_quant_i8g_4rank(const RadArgs*, RadStream);
 int  r4d_rad_ar_gather_rmsnorm_had_quant_i8g(const RadArgs*, RadStream);
 int64_t r4d_rad_ar_gather_rmsnorm_had_quant_i8g_scratch(const RadArgs*);
+int r4d_rad_ar_gather_rmsnorm_had_quant_i8g_2rank(const RadArgs*, RadStream);
+int64_t r4d_rad_ar_gather_rmsnorm_had_quant_i8g_2rank_scratch(const RadArgs*);
 int r4d_rad_ar_gather_rmsnorm_had_quant_i8g_4rank(const RadArgs*, RadStream);
 int64_t r4d_rad_ar_gather_rmsnorm_had_quant_i8g_4rank_scratch(const RadArgs*);
 int  r4d_rad_ar_rmsnorm_post_had_quant_i8g_2rank(const RadArgs*, RadStream);

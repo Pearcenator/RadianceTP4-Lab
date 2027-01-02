@@ -6385,6 +6385,125 @@ extern "C" int r4d_ar_rmsnorm_4rank(
 // quantisation (ar_gather_rmsnorm_had_quant_i8g_4rank). Decode/verify only (M <= 64); `sorted_or_inv`
 // is the inverse table when `inv_given` is non-zero, otherwise sorted_tok (the entry builds the
 // inverse once for the whole launch, so the kernel always reads inv).
+extern "C" int r4d_ar_gather_rmsnorm_had_quant_i8g_2rank(
+    long peer_scratch0, long peer_flags0,
+    long my_scratch, long my_flags, long seq_ctrs, long slot_stride16,
+    long ye, long ew, long sorted_or_inv, long w, long q, long s, long y, long x_out,
+    int M, int n, int top_k, float eps, float wadd, int w_f32, int ew_f32,
+    int ye_ld, int ew_ld, int y_ld, int x_ld, int q_ld, int s_ld,
+    int rank, long stream, int nblocks, int drain, int acq, int pub,
+    long gate, long gate_ctr, int chain) {
+    constexpr int WS = 2, NPEERS = WS - 1;
+    const long ps[NPEERS] = { peer_scratch0 };
+    const long pf[NPEERS] = { peer_flags0 };
+    if (!ye || !ew || !sorted_or_inv || !w || !q || !s) return -1;
+    if (!my_scratch || !my_flags || !seq_ctrs) return -1;
+    if (gate && !gate_ctr) return -1;
+    if (rank < 0 || rank >= WS) return -1;
+    if (M <= 0 || M > 64 || n <= 0 || top_k < 1 || top_k > 64) return -2;
+    if (n % (int)kGroup) return -12;
+    if ((size_t)n * sizeof(uint16_t) > 56 * 1024) return -6;
+    if ((long)M * n / 8 > slot_stride16) return -7;
+    if (!ye_ld) ye_ld = n;
+    if (!ew_ld) ew_ld = top_k;
+    if (!y_ld) y_ld = n;
+    if (!x_ld) x_ld = n;
+    if (!q_ld) q_ld = n;
+    if ((ye_ld % 8) || (((uintptr_t)ye & 15u) != 0u)) return -5;
+    if (x_out && ((x_ld % 8) || (((uintptr_t)x_out & 15u) != 0u))) return -5;
+    const int nkb = n / (int)kGroup;
+    if (!s_ld) s_ld = nkb;
+
+    R4DArWidePeers<int4, NPEERS> peers{};
+    for (int i = 0; i < NPEERS; ++i) {
+        if (!ps[i] || !pf[i]) return -1;
+        peers.scratch[i] = (int4*)ps[i];
+        peers.flags[i] = (unsigned int*)pf[i];
+        peers.rank[i] = i < rank ? i : i + 1;
+    }
+    int nb = nblocks < 1 ? 1 : nblocks;
+    if (nb > M) nb = M;
+    if (nb > R4D_AR_WIDE_MAX_BLOCKS) nb = R4D_AR_WIDE_MAX_BLOCKS;
+    try {
+        const long slot_bytes = 2L * WS * slot_stride16 * 16;
+        const long flag_bytes = (long)nb * WS * (long)sizeof(unsigned int);
+        r4d_ar_check_extent(my_scratch, slot_bytes,
+                            "ar_gather_rmsnorm_had_quant_i8g_2rank", "my_scratch");
+        r4d_ar_check_extent(my_flags, flag_bytes,
+                            "ar_gather_rmsnorm_had_quant_i8g_2rank", "my_flags");
+        r4d_ar_check_extent(seq_ctrs, 2L * R4D_AR_WIDE_MAX_BLOCKS * (long)sizeof(unsigned int),
+                            "ar_gather_rmsnorm_had_quant_i8g_2rank", "seq_ctrs");
+        for (int i = 0; i < NPEERS; ++i) {
+            r4d_ar_check_extent(ps[i], slot_bytes,
+                                "ar_gather_rmsnorm_had_quant_i8g_2rank", "peer scratch");
+            r4d_ar_check_extent(pf[i], flag_bytes,
+                                "ar_gather_rmsnorm_had_quant_i8g_2rank", "peer flags");
+        }
+    } catch (...) {
+        return -8;
+    }
+
+    FqGatherWideKargs<WS> K;
+    std::memset(&K, 0, sizeof(K));
+    K.ye             = (const uint16_t*)ye;
+    K.ew             = (const void*)ew;
+    K.sorted_or_inv  = (const int*)sorted_or_inv;
+    K.w              = (const void*)w;
+    K.q              = (uint8_t*)q;
+    K.s              = (float*)s;
+    K.y              = (uint16_t*)y;
+    K.x_out          = (uint16_t*)x_out;
+    K.peers          = peers;
+    K.my_base        = (int4*)my_scratch;
+    K.my_flags       = (unsigned int*)my_flags;
+    K.seq_ctrs       = (unsigned int*)seq_ctrs;
+    K.gate           = (long long*)gate;
+    K.gate_ctr       = (unsigned int*)gate_ctr;
+    K.M              = M;
+    K.n              = (uint32_t)n;
+    K.top_k          = top_k;
+    K.nkb            = (uint32_t)nkb;
+    K.eps            = eps;
+    K.wadd           = wadd;
+    K.ye_ld          = (uint32_t)ye_ld;
+    K.ew_ld          = (uint32_t)ew_ld;
+    K.y_ld           = (uint32_t)y_ld;
+    K.x_ld           = (uint32_t)x_ld;
+    K.q_ld           = (uint32_t)q_ld;
+    K.s_ld           = (uint32_t)s_ld;
+    K.slot_stride16  = (int)slot_stride16;
+    K.rank           = rank;
+    K.drain          = drain;
+    K.acq            = acq;
+    K.pub            = pub;
+
+    const int thr = (n == 2048) ? 256 : r4d_act_threads(M, n);
+    const size_t lds_bytes = (size_t)n * sizeof(uint16_t);
+#define R4D_AGH2_LAUNCH(EF, WF, TK, T, CH)                                                          \
+    R4D_EMIT((hipStream_t)stream,                                                                    \
+             (ar_gather_rmsnorm_had_quant_i8g_4rank_kernel<EF, WF, TK, T, WS, CH>),                 \
+             dim3((uint32_t)nb), dim3(T), lds_bytes, K)
+#define R4D_AGH2_C(EF, WF, TK, T)                                                                    \
+    do { if (chain) R4D_AGH2_LAUNCH(EF, WF, TK, T, r4dchain);                                       \
+         else       R4D_AGH2_LAUNCH(EF, WF, TK, T, R4dUnchained); } while (0)
+#define R4D_AGH2_T(EF, WF, TK)                                                                       \
+    do { if (thr == 256)      R4D_AGH2_C(EF, WF, TK, 256);                                          \
+         else if (thr == 512) R4D_AGH2_C(EF, WF, TK, 512);                                          \
+         else                 R4D_AGH2_C(EF, WF, TK, 1024); } while (0)
+    if (top_k == 10) {
+        if (ew_f32) { if (w_f32) R4D_AGH2_T(true, true, 10); else R4D_AGH2_T(true, false, 10); }
+        else        { if (w_f32) R4D_AGH2_T(false, true, 10); else R4D_AGH2_T(false, false, 10); }
+    } else {
+        if (ew_f32) { if (w_f32) R4D_AGH2_T(true, true, 0); else R4D_AGH2_T(true, false, 0); }
+        else        { if (w_f32) R4D_AGH2_T(false, true, 0); else R4D_AGH2_T(false, false, 0); }
+    }
+#undef R4D_AGH2_T
+#undef R4D_AGH2_C
+#undef R4D_AGH2_LAUNCH
+    return hipGetLastError() == hipSuccess ? 0 : -4;
+}
+
+
 extern "C" int r4d_ar_gather_rmsnorm_had_quant_i8g_4rank(
     long peer_scratch0, long peer_scratch1, long peer_scratch2,
     long peer_flags0, long peer_flags1, long peer_flags2,

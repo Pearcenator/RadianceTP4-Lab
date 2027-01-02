@@ -37356,6 +37356,9 @@ struct ArMhcPcn {
     std::vector<int64_t> ms;
     std::vector<std::vector<uint16_t>> x_in, h_in, x_out, out_got, xc_got, y_got;
     std::vector<std::vector<float>> post_in, comb_in, pre_in;
+    bool hq = false;
+    std::vector<std::vector<uint8_t>> q_got;
+    std::vector<std::vector<float>> s_got;
     std::vector<float> w_in;
     void* inst = nullptr;
     int rc_init = RAD_OK, rc_launch = RAD_OK;
@@ -37368,18 +37371,23 @@ static void ar_mhc_pcn_worker(ArMhcPcn* t) {
         PI("world_size", t->world), PS("dtype", "bf16"), PI("wire", 0),
         PF("wadd", 0.0), PF("mult", 1.0),
     };
+    if (t->hq) ip.push_back(PI("group", 128));
     ask_ar_windows(ip);
     t->rc_init = t->row->init(ip.data(), (int)ip.size(), t->rank, t->world, &t->inst);
     if (t->rc_init != RAD_OK) return;
 
     void *dx = nullptr, *dh = nullptr, *dpost = nullptr, *dcomb = nullptr, *dout = nullptr;
     void *dpre = nullptr, *dxc = nullptr, *dw = nullptr, *dy = nullptr;
+    void *dq = nullptr, *dsc = nullptr;
     const size_t xb = (size_t)(t->M_max * t->n * 2);
     const size_t hb = (size_t)(t->M_max * t->hc * t->n * 2);
     const size_t pb = (size_t)(t->M_max * t->hc * 4);
     const size_t cb = (size_t)(t->M_max * t->hc * t->hc * 4);
     const size_t wb = (size_t)(t->n * 4);
-    if (hipMalloc(&dx, xb) != hipSuccess || hipMalloc(&dh, hb) != hipSuccess ||
+    if (t->hq && (hipMalloc(&dq, (size_t)(t->M_max * t->n)) != hipSuccess ||
+        hipMalloc(&dsc, (size_t)(t->M_max * (t->n / 128)) * 4) != hipSuccess)) {
+        t->rc_launch = RAD_E_NOMEM;
+    } else if (hipMalloc(&dx, xb) != hipSuccess || hipMalloc(&dh, hb) != hipSuccess ||
         hipMalloc(&dpost, pb) != hipSuccess || hipMalloc(&dcomb, cb) != hipSuccess ||
         hipMalloc(&dout, hb) != hipSuccess || hipMalloc(&dpre, pb) != hipSuccess ||
         hipMalloc(&dxc, xb) != hipSuccess || hipMalloc(&dw, wb) != hipSuccess ||
@@ -37397,8 +37405,13 @@ static void ar_mhc_pcn_worker(ArMhcPcn* t) {
             st_memset(dout, 0, (size_t)(M * t->hc * t->n * 2));
             st_memset(dxc, 0, (size_t)(M * t->n * 2));
             st_memset(dy, 0, (size_t)(M * t->n * 2));
+            if (t->hq) {
+                st_memset(dq, 0x5a, (size_t)(M * t->n));
+                std::vector<float> sc_fill((size_t)(M * (t->n / 128)), -7.0f);
+                st_memcpy(dsc, sc_fill.data(), sc_fill.size() * 4, hipMemcpyHostToDevice);
+            }
 
-            RadTensor ts[9] = {
+            RadTensor ts[11] = {
                 T(dx, RAD_BF16, { M, t->n }),
                 T(dh, RAD_BF16, { M, t->hc * t->n }),
                 T(dpost, RAD_F32, { M, t->hc }),
@@ -37407,15 +37420,19 @@ static void ar_mhc_pcn_worker(ArMhcPcn* t) {
                 T(dpre, RAD_F32, { M, t->hc }),
                 T(dxc, RAD_BF16, { M, t->n }),
                 T(dw, RAD_F32, { t->n }),
+                T(dq, RAD_I8, { M, t->n }),
+                T(dsc, RAD_F32, { M, t->n / 128 }),
                 T(dy, RAD_BF16, { M, t->n }),
             };
+            if (!t->hq) { ts[8] = ts[10]; ts[9] = RadTensor{}; ts[10] = RadTensor{}; }
             std::vector<RadParam> lp = {
                 PI("M", M), PI("n", t->n), PI("hc", t->hc), PF("eps", 1e-6),
                 PI("world_size", t->world), PS("dtype", "bf16"), PI("wire", 0),
                 PF("wadd", 0.0), PF("mult", 1.0), PI("chain", (s & 1) ? 1 : 0),
             };
+            if (t->hq) lp.push_back(PI("group", 128));
             RadArgs a{};
-            a.t = ts; a.n_t = 9;
+            a.t = ts; a.n_t = t->hq ? 11 : 9;
             a.p = lp.data(); a.n_p = (int)lp.size();
             a.instance = t->inst;
             a.rank = t->rank;
@@ -37431,14 +37448,20 @@ static void ar_mhc_pcn_worker(ArMhcPcn* t) {
                 st_memcpy(t->out_got[s].data(), dout, (size_t)(M * t->hc * t->n * 2), hipMemcpyDeviceToHost);
                 st_memcpy(t->xc_got[s].data(), dxc, (size_t)(M * t->n * 2), hipMemcpyDeviceToHost);
                 st_memcpy(t->y_got[s].data(), dy, (size_t)(M * t->n * 2), hipMemcpyDeviceToHost);
+                if (t->hq) {
+                    t->q_got[s].resize((size_t)(M * t->n));
+                    t->s_got[s].resize((size_t)(M * (t->n / 128)));
+                    st_memcpy(t->q_got[s].data(), dq, (size_t)(M * t->n), hipMemcpyDeviceToHost);
+                    st_memcpy(t->s_got[s].data(), dsc, (size_t)(M * (t->n / 128)) * 4, hipMemcpyDeviceToHost);
+                }
             }
         }
     }
-    for (void* p : { dx, dh, dpost, dcomb, dout, dpre, dxc, dw, dy }) if (p) st_free(p);
+    for (void* p : { dx, dh, dpost, dcomb, dout, dpre, dxc, dw, dy, dq, dsc }) if (p) st_free(p);
 }
 
 static void ar_mhc_pcn_case(const Plugin& pl, const std::vector<int>& devs, const char* name,
-                            int world) {
+                            int world, bool hq = false) {
     const RadKernelInfo* row = require_row(pl, name, "ar_mhc_pcn_case");
     if (!row) return;
     if ((int)devs.size() < world) {
@@ -37462,12 +37485,13 @@ static void ar_mhc_pcn_case(const Plugin& pl, const std::vector<int>& devs, cons
     std::vector<ArMhcPcn> t((size_t)world);
     for (int r = 0; r < world; ++r) {
         ArMhcPcn& x = t[(size_t)r];
-        x.row = row; x.rank = r; x.dev = devs[(size_t)r]; x.world = world;
+        x.row = row; x.rank = r; x.dev = devs[(size_t)r]; x.world = world; x.hq = hq;
         x.M_max = M_max; x.n = n; x.hc = hc; x.ms = ms; x.w_in = w_in;
         x.x_in.resize(ms.size()); x.h_in.resize(ms.size());
         x.post_in.resize(ms.size()); x.comb_in.resize(ms.size()); x.pre_in.resize(ms.size());
         x.x_out.resize(ms.size()); x.out_got.resize(ms.size());
         x.xc_got.resize(ms.size()); x.y_got.resize(ms.size());
+        if (hq) { x.q_got.resize(ms.size()); x.s_got.resize(ms.size()); }
         for (size_t s = 0; s < ms.size(); ++s) {
             const int64_t M = ms[s];
             uint64_t rs = 0x9E3779B97F4A7C15ull ^ ((uint64_t)(r + 1) * 1315423911ull) ^
@@ -37500,6 +37524,40 @@ static void ar_mhc_pcn_case(const Plugin& pl, const std::vector<int>& devs, cons
         rcs += std::to_string(a.rc_init) + "/" + std::to_string(a.rc_launch) + " ";
     }
     ok((std::string(name) + " init and launch across M=1,4,6,8,16,32 (THR 512/1024 tail)").c_str(), up, rcs);
+    if (hq && up) {
+        const RadKernelInfo* rq = find(pl, "had_quant_act_i8g");
+        if (!rq) {
+            ok((std::string(name) + " HQ reference row").c_str(), false, "reference absent");
+        } else {
+            int64_t bad_q = 0, bad_s = 0;
+            int ref_rc = RAD_OK;
+            for (const ArMhcPcn& a : t) for (size_t s2 = 0; s2 < ms.size(); ++s2) {
+                const int64_t M = ms[s2];
+                st_set_device(a.dev);
+                const std::vector<uint8_t> q0((size_t)(M * n), 0x5a);
+                const std::vector<float> s0((size_t)(M * (n / 128)), -7.0f);
+                void* dy_ref = dput(a.y_got[s2]);
+                void* dq = dput(q0);
+                void* ds = dput(s0);
+                const std::vector<RadParam> pn = { PI("M", M), PI("n", n), PI("group", 128), PS("dtype", "bf16") };
+                const int rc = launch_row(rq, { T(dy_ref, RAD_BF16, { M, n }), T(dq, RAD_I8, { M, n }), T(ds, RAD_F32, { M, n / 128 }) }, pn);
+                if (rc != RAD_OK) ref_rc = rc;
+                else {
+                    const std::vector<uint8_t> want_q = dget<uint8_t>(dq, q0.size());
+                    const std::vector<float> want_s = dget<float>(ds, s0.size());
+                    for (size_t i = 0; i < q0.size(); ++i)
+                        bad_q += a.q_got[s2][i] != want_q[i];
+                    for (size_t i = 0; i < s0.size(); ++i)
+                        bad_s += std::memcmp(&a.s_got[s2][i], &want_s[i], sizeof(float)) != 0;
+                }
+                dfree_all();
+            }
+            ok((std::string(name) + " HQ q/sc byte-identical to had_quant_act_i8g(y)").c_str(),
+               ref_rc == RAD_OK && bad_q == 0 && bad_s == 0,
+               "ref rc=" + std::to_string(ref_rc) + ", bad q=" + std::to_string(bad_q) +
+               ", bad s=" + std::to_string(bad_s));
+        }
+    }
     if (up) {
         int64_t bad_x = 0, bad_out = 0, bad_xc = 0, bad_y = 0;
         for (size_t s = 0; s < ms.size(); ++s) {
@@ -40705,13 +40763,13 @@ static void ar_nc_coded_case(const Plugin& pl, const std::vector<int>& devs, con
 /* Four-rank exact fused gather + all-reduce + RMSNorm + Hadamard + group-128 int8 quantisation
  * (ar_gather_rmsnorm_had_quant_i8g_4rank): bit-exact parity across all 4 ranks against the exact
  * per-rank moe_gather + ascending-rank fold + single-rank rmsnorm_had_quant_i8g (group 128). */
-static void ar_gather_rmsnorm_4rank_case(const Plugin& pl, const std::vector<int>& devs,
-                                         const char* name) {
+static void ar_gather_rmsnorm_world_case(const Plugin& pl, const std::vector<int>& devs,
+                                         const char* name, int world_in) {
     const RadKernelInfo* row = find(pl, name);
     const RadKernelInfo* rq = find(pl, "rmsnorm_had_quant_i8g");
     if (!row || !rq) { ok(name, false, "row absent"); return; }
-    constexpr int world = 4;
-    if ((int)devs.size() < world) { skip(name, "needs 4 gfx1201 cards"); return; }
+    const int world = world_in;
+    if ((int)devs.size() < world) { skip(name, (std::string("needs ") + std::to_string(world) + " gfx1201 cards").c_str()); return; }
     if (!ar_peer_path_ok(devs, world)) {
         skip(name, "no peer path between the cards (device.p2p)");
         return;
@@ -40877,12 +40935,21 @@ static void ar_gather_rmsnorm_4rank_case(const Plugin& pl, const std::vector<int
                 skew  += gx[i] != t[0].buf[7].bytes[i];
             }
         }
-        ok((nm + at + ": byte-identical across 4 ranks to moe_gather + 4-rank exact AR + rmsnorm_had_quant_i8g").c_str(),
+        ok((nm + at + ": byte-identical across " + std::to_string(world) + " ranks to moe_gather + exact AR + rmsnorm_had_quant_i8g").c_str(),
            rc1 == RAD_OK && bad_q == 0 && bad_s == 0 && bad_y == 0 && bad_x == 0 && skew == 0,
            fmt("ref rc=%d, bad bytes q=%lld s=%lld y=%lld x=%lld, rank skew=%lld",
                rc1, (long long)bad_q, (long long)bad_s, (long long)bad_y, (long long)bad_x,
                (long long)skew));
     }
+}
+
+static void ar_gather_rmsnorm_2rank_case(const Plugin& pl, const std::vector<int>& devs,
+                                         const char* name) {
+    ar_gather_rmsnorm_world_case(pl, devs, name, 2);
+}
+static void ar_gather_rmsnorm_4rank_case(const Plugin& pl, const std::vector<int>& devs,
+                                         const char* name) {
+    ar_gather_rmsnorm_world_case(pl, devs, name, 4);
 }
 
 /* ------------------------------------------------------------------ the fused junction (ar_rmsnorm_quant_i8) */
@@ -49691,6 +49758,14 @@ static void device_cases(const Plugin& pl, const std::vector<int>& devs) {
         if (!g_case) std::printf("\ncross-rank ar_mhc_post_collapse_rmsnorm, 4\n");
         ar_mhc_pcn_case(pl, devs, "ar_mhc_post_collapse_rmsnorm_4rank", 4);
     }
+    if (sel("ar_mhc_post_collapse_rmsnorm_2rank")) {
+        if (!g_case) std::printf("\ncross-rank ar_mhc_post_collapse_rmsnorm, 2\n");
+        ar_mhc_pcn_case(pl, devs, "ar_mhc_post_collapse_rmsnorm_2rank", 2);
+    }
+    if (sel("ar_mhc_post_collapse_rmsnorm_had_quant_i8g_2rank")) {
+        if (!g_case) std::printf("\ncross-rank ar_mhc_post_collapse_rmsnorm_had_quant_i8g, 2\n");
+        ar_mhc_pcn_case(pl, devs, "ar_mhc_post_collapse_rmsnorm_had_quant_i8g_2rank", 2, true);
+    }
     /* The four-rank two-shot's lane row and its host twin, plain and coded (ar_lane_forms). */
     for (const char* n : { "ar_twoshot_4rank_exact_lane", "ar_twoshot_4rank_exact_lane_host" }) {
         if (!sel(n)) continue;
@@ -49779,6 +49854,11 @@ static void device_cases(const Plugin& pl, const std::vector<int>& devs) {
         if (!g_case) std::printf("\ncross-rank, NemoChonk wide-residual 4-rank collective\n");
         std::printf("  %s\n", n);
         ar_nc_coded_case(pl, devs, n);
+    }
+    if (sel("ar_gather_rmsnorm_had_quant_i8g_2rank")) {
+        if (!g_case) std::printf("\ncross-rank, NemoChonk fused gather + norm 2-rank collective\n");
+        std::printf("  ar_gather_rmsnorm_had_quant_i8g_2rank\n");
+        ar_gather_rmsnorm_2rank_case(pl, devs, "ar_gather_rmsnorm_had_quant_i8g_2rank");
     }
     if (sel("ar_gather_rmsnorm_had_quant_i8g_4rank")) {
         if (!g_case) std::printf("\ncross-rank, NemoChonk fused gather + norm 4-rank collective\n");
