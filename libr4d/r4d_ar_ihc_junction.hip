@@ -259,7 +259,8 @@ template <int HC, bool POST, bool TAIL, bool ADD, class CH>
 __global__ __launch_bounds__(kThreads) void ar_ihc_junction_4rank_kernel(
     R4D_ARIJ_ROWPARAMS, ArijPeers pa, const int4* __restrict__ my_base,
     unsigned int* __restrict__ my_flags, unsigned int* __restrict__ seq_ctrs, int slot_stride16,
-    int rank, int drain, int acq, int pub, long long* gate, unsigned int* gate_ctr, int lds_rows) {
+    int rank, int drain, int acq, int pub, long long* gate, unsigned int* gate_ctr, int lds_rows,
+    JuncSplit* __restrict__ split, int split_on) {
     constexpr int WS = 4, NPEERS = WS - 1;
     if (CH::on) r4d_chain_flush_scalar();
     // Stage peers in LDS: the local R4DArWidePeers copy (72 B private) and its runtime-indexed
@@ -286,16 +287,38 @@ __global__ __launch_bounds__(kThreads) void ar_ihc_junction_4rank_kernel(
     R4D_DYN_LDS(uint4, jbuf);
     __shared__ JuncLds<HC, POST> L;
     __shared__ unsigned int s_seq, s_slot;
+    __shared__ unsigned int s_split_parity;
     const int bk = (int)blockIdx.x, nb = (int)gridDim.x, tid = (int)threadIdx.x;  // staging above used threadIdx.x/blockIdx.x directly
-    const int r0 = (int)(((long)bk * M) / nb), r1 = (int)(((long)(bk + 1) * M) / nb);
     const int wpr = (int)(r.n >> 3);
-    const int k0 = r0 * wpr, k1 = r1 * wpr;
+    // HY4-1 split path: 1 <= M <= kSplitRows, grid is exactly kSplitParts blocks per row.
+    // row = bk / kSplitParts, part = bk % kSplitParts. Whole-row path unchanged otherwise.
+    const bool is_split = split_on && split != nullptr && M >= 1 && M <= kSplitRows &&
+                          nb == (int)M * kSplitParts;
+    const int row = is_split ? bk / kSplitParts : 0;
+    const int part = is_split ? bk % kSplitParts : 0;
+    const int r0 = is_split ? row : (int)(((long)bk * M) / nb);
+    const int r1 = is_split ? row + 1 : (int)(((long)(bk + 1) * M) / nb);
+    const int wlo = is_split ? part * (kWaves / kSplitParts) : 0;
+    const int whi = is_split ? (part + 1) * (kWaves / kSplitParts) : 0;
+    const int w0 = is_split ? (part * wpr) / kSplitParts : 0;
+    const int w1 = is_split ? ((part + 1) * wpr) / kSplitParts : 0;
+    const int k0 = is_split ? row * wpr + w0 : r0 * wpr;
+    const int k1 = is_split ? row * wpr + w1 : r1 * wpr;
     int4* const a4 = (int4*)a;
 
     const long long gate_word = r4d_ar_link_word(gate, (unsigned int)tid);
     r4d_ar_seq_take(seq_ctrs, R4D_AR_WIDE_MAX_BLOCKS, s_seq, s_slot);
     const unsigned int s = s_seq;
     const int parity = (int)s_slot;
+    // Split parity from split_ctrs[bk] (lockstep across the row's 4 blocks), NOT s_slot:
+    // seq_ctrs handshake words advance only for blocks that ran, so a prior whole-row
+    // launch with a different nb would desync the four blocks' s_slot.
+    if (is_split) {
+        if (tid == 0)
+            s_split_parity = __hip_atomic_fetch_add(&split->split_ctrs[bk], 1u,
+                                                    __ATOMIC_ACQ_REL, __HIP_MEMORY_SCOPE_AGENT) & 1u;
+        __syncthreads();
+    }
     for (int k = k0 + tid; k < k1; k += kThreads) {
         int4 v = a4[k];
         if (ADD) {
@@ -349,7 +372,33 @@ __global__ __launch_bounds__(kThreads) void ar_ihc_junction_4rank_kernel(
     for (int k = k0 + tid; k < k1; k += kThreads)
         a4[k] = arij_foldN<WS>((const int4*)a4, my_base, parity, slot_stride16, rank, (size_t)k);
     __syncthreads();
-    arij_rows<HC, POST, TAIL>(L, (uint16_t*)jbuf, a, r, r0, r1, pp, hp, xnp, yp, xp, lds_rows);
+    if (is_split) {
+        // Cross-block fold-before-ybuf-read barrier: arij_row_split copies the whole row
+        // into ybuf, so all 4 parts' folds must be visible before any part reads a4.
+        // junction_row_split's last arriver resets folded/arrive only after all 4
+        // blocks have passed this wait.
+        const int sp_par = (int)s_split_parity;
+        __threadfence();
+        __syncthreads();  // all waves drained before tid 0 publishes this block fold
+        if (tid == 0)
+            __hip_atomic_fetch_add(&split->folded[sp_par][row], 1u, __ATOMIC_ACQ_REL,
+                                   __HIP_MEMORY_SCOPE_AGENT);
+        {
+            unsigned long long z = 0, t0 = 0;
+            for (;;) {
+                if (arij_load_acq_ag(&split->folded[sp_par][row]) == (unsigned int)kSplitParts)
+                    break;
+                if (r4d_ar_spin_late(z, t0)) __builtin_trap();
+                __builtin_amdgcn_s_sleep(2);
+            }
+        }
+        __syncthreads();
+        arij_row_split<HC, POST, TAIL>(L, (uint16_t*)jbuf, a, r, row, wlo, whi, pp, hp, xnp, yp,
+                                       xp, kSplitParts, &split->part[sp_par][row][0][0],
+                                       &split->arrive[sp_par][row], &split->folded[sp_par][row]);
+    } else {
+        arij_rows<HC, POST, TAIL>(L, (uint16_t*)jbuf, a, r, r0, r1, pp, hp, xnp, yp, xp, lds_rows);
+    }
     if (CH::on) r4d_chain_done();
 }
 
@@ -369,12 +418,19 @@ extern "C" int r4d_ar_ihc_junction_4rank(long peer_scratch0, long peer_scratch1,
                                          long peer_flags2, long my_scratch, long my_flags,
                                          long seq_ctrs, long slot_stride16, const void* jv,
                                          int rank, long stream, int nblocks, int drain, int acq,
-                                         int pub, int chain, long gate, long gate_ctr) {
+                                         int pub, int chain, long gate, long gate_ctr,
+                                         long split) {
     constexpr int WS = 4, NPEERS = WS - 1;
     const R4dIhcJunction& j = *(const R4dIhcJunction*)jv;
     const long ps[NPEERS] = { peer_scratch0, peer_scratch1, peer_scratch2 };
     const long pf[NPEERS] = { peer_flags0, peer_flags1, peer_flags2 };
     if (!my_scratch || !my_flags || !seq_ctrs) return -1;
+    // HY4-1 split gate: RADIANCE_ARIJ4_SPLIT default 1; =0/false/off/no disables.
+    bool split_env = true;
+    if (const char* e = std::getenv("RADIANCE_ARIJ4_SPLIT")) {
+        split_env = !(std::strcmp(e, "0") == 0 || std::strcmp(e, "false") == 0 ||
+                      std::strcmp(e, "off") == 0 || std::strcmp(e, "no") == 0);
+    }
     if (rank < 0 || rank >= WS) return -1;
     if (j.ap != (long long)j.r.n || !j.r.n) return -2;
     if (j.M < 1 || j.M > 128) return -6;   /* the audited one-shot bound (see header) */
@@ -394,9 +450,19 @@ extern "C" int r4d_ar_ihc_junction_4rank(long peer_scratch0, long peer_scratch1,
      * ignored, so no per-rank tuning/env variance can make ranks launch different grids.
      * r4d_ar_seq_take increments only blocks that run; a divergent nb is a permanent hang. */
     (void)nblocks;
-    int nb = M < R4D_AR_WIDE_MAX_BLOCKS ? M : R4D_AR_WIDE_MAX_BLOCKS;
-    if (nb < 1) nb = 1;
-    nb = arij_off_cliff(nb);
+    // Split path (1 <= M <= kSplitRows, wpr >= kSplitParts, split allocated, env on):
+    // nb = M * kSplitParts exactly (no off_cliff: nb must stay a multiple of 4).
+    // Otherwise the whole-row path, unchanged.
+    const bool split_on = split_env && split != 0 && M >= 1 && M <= kSplitRows &&
+                          (j.r.n >> 3) >= kSplitParts;
+    int nb;
+    if (split_on) {
+        nb = M * kSplitParts;
+    } else {
+        nb = M < R4D_AR_WIDE_MAX_BLOCKS ? M : R4D_AR_WIDE_MAX_BLOCKS;
+        if (nb < 1) nb = 1;
+        nb = arij_off_cliff(nb);
+    }
     try {
         const long slot_bytes = 2L * WS * slot_stride16 * 16;
         const long flag_bytes = (long)nb * WS * (long)sizeof(unsigned int);
@@ -406,6 +472,9 @@ extern "C" int r4d_ar_ihc_junction_4rank(long peer_scratch0, long peer_scratch1,
         r4d_ar_check_extent(my_flags, flag_bytes, "ar_rmsnorm_ihc_junction", "my_flags");
         r4d_ar_check_extent(seq_ctrs, 2L * R4D_AR_WIDE_MAX_BLOCKS * (long)sizeof(unsigned int),
                             "ar_rmsnorm_ihc_junction", "seq_ctrs");
+        if (split_on)
+            r4d_ar_check_extent(split, (long)sizeof(JuncSplit), "ar_rmsnorm_ihc_junction",
+                                "split");
         for (int i = 0; i < NPEERS; ++i) {
             r4d_ar_check_extent(ps[i], slot_bytes, "ar_rmsnorm_ihc_junction", "peer scratch");
             r4d_ar_check_extent(pf[i], flag_bytes, "ar_rmsnorm_ihc_junction", "peer flags");
@@ -417,7 +486,7 @@ extern "C" int r4d_ar_ihc_junction_4rank(long peer_scratch0, long peer_scratch1,
     const bool ch = chain != 0;
     const bool add = j.b != nullptr;
     const int want_b = (j.hc <= 4) ? 4 : 2;
-    int lds_rows = (j.tail && M >= nb * want_b && j.r.n <= 6144u) ? want_b : 1;
+    int lds_rows = (!split_on && j.tail && M >= nb * want_b && j.r.n <= 6144u) ? want_b : 1;
     /* Dynamic LDS plus the static JuncLds/peer-table allowance (max 1424 B in the res table)
      * must stay inside 32 KiB: clamp a batched row count that would not. A clamped count below
      * want_b only drops the batched path in arij_rows (single-row loop, same bytes). */
@@ -432,7 +501,7 @@ extern "C" int r4d_ar_ihc_junction_4rank(long peer_scratch0, long peer_scratch1,
              (uint64_t)j.pp, (uint64_t)j.hp, (uint64_t)j.xnp, (uint64_t)j.yp, (uint64_t)j.xp,       \
              (int64_t)M, peers, (const int4*)my_scratch, (unsigned int*)my_flags, (unsigned int*)seq_ctrs,     \
              (int)slot_stride16, rank, drain, acq, pub, (long long*)gate, (unsigned int*)gate_ctr, \
-             lds_rows)
+             lds_rows, (JuncSplit*)split, split_on ? 1 : 0)
 #define R4D_ARIJ4_C(HC_, PO_, TA_, AD_)                                                            \
     (ch ? R4D_ARIJ4_K(HC_, PO_, TA_, AD_, r4dchain) : R4D_ARIJ4_K(HC_, PO_, TA_, AD_, R4dUnchained))
 #define R4D_ARIJ4_A(HC_, PO_, TA_)                                                                 \
