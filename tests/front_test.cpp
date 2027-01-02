@@ -2292,4 +2292,57 @@ TEST(malformed_declared_caps_json_does_not_throw_on_models) {
     CHECK(!c->contains("capabilities"));
 }
 
+/* A model configured with --control-vector-variant lists base:variant in /v1/models and serves
+ * GET /v1/models/base:variant with the full qualified id + parent both when cold and when open. */
+TEST(front_lists_control_vector_variant_when_cold_and_open) {
+    LoopbackFront lf;
+    Front& front = lf.front;
+    front.add("ds41", {}, 100, false, {}, false, 524288, false, {}, {}, {}, {}, "uncensored");
+    REQUIRE(lf.start());
+    httplib::Client client = lf.client(2);
+
+    /* Cold discovery: base + base:uncensored both appear with parent + state=cold. */
+    {
+        const auto list = client.Get("/v1/models");
+        REQUIRE(list && list->status == 200);
+        const json data = json::parse(list->body)["data"];
+        const json* base = find_card(data, "ds41");
+        const json* var = find_card(data, "ds41:uncensored");
+        REQUIRE(base != nullptr);
+        REQUIRE(var != nullptr);
+        CHECK_EQ(var->value("parent", ""), "ds41");
+        CHECK_EQ(var->value("state", ""), "cold");
+        CHECK_EQ(var->value("max_model_len", (int64_t)0), (int64_t)524288);
+
+        const auto one = client.Get("/v1/models/ds41:uncensored");
+        REQUIRE(one && one->status == 200);
+        const json card = json::parse(one->body);
+        CHECK_EQ(card.value("id", ""), "ds41:uncensored");
+        CHECK_EQ(card.value("parent", ""), "ds41");
+        CHECK_EQ(card.value("state", ""), "cold");
+    }
+
+    /* Open discovery: attached engine emits variant card; both list and retrieve keep ds41:uncensored. */
+    Fixture srv(Fixture::Tweak{[](ServerOptions& o, Deps&) {
+        o.model_id = "ds41";
+        o.control_vector_variant = "uncensored";
+    }});
+    front.attach("ds41", {}, srv.srv.get());
+    {
+        const auto list = client.Get("/v1/models");
+        REQUIRE(list && list->status == 200);
+        const json data = json::parse(list->body)["data"];
+        const json* var = find_card(data, "ds41:uncensored");
+        REQUIRE(var != nullptr);
+        CHECK_EQ(var->value("parent", ""), "ds41");
+
+        const auto one = client.Get("/v1/models/ds41:uncensored");
+        REQUIRE(one && one->status == 200);
+        const json card = json::parse(one->body);
+        CHECK_EQ(card.value("id", ""), "ds41:uncensored");
+        CHECK_EQ(card.value("parent", ""), "ds41");
+    }
+    front.detach("ds41", 1000);
+}
+
 RAD_TEST_MAIN()

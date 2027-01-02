@@ -394,7 +394,7 @@ struct Layer {
      * cv_attn the summed attention output (direction l + 1, GLP's companion writer), and cv_cn
      * redoes the collapse + norm the previous layer's fused post wrote from the unprojected
      * streams. */
-    rad_op cv_fold = 0, cv_cn = 0;
+    rad_op cv_fold = 0, cv_cn = 0, cv_cn_q = 0;
     const float* cv_dir = nullptr;
     HcProject cv_attn{};
     /* RADIANCE_DS41_CVEC_TAPS=1: shallow post-FFN m.h0 tap (dbg.cvec.<l>, [min(T,256), hc*D]). */
@@ -1195,6 +1195,9 @@ static void conn_hq(RadBuilder* b, const Model& m, Layer& L, int64_t rows, rad_b
     if (L.cn_a)
         L.cn_aq = fused(b, "mhc_collapse_rmsnorm_had_quant_i8g", ps, { L.attn_norm }, { h0, pre },
                         { xc, m.qm_q8_d, m.qm_s8_d, xn });
+    if (L.cv_cn)
+        L.cv_cn_q = fused(b, "mhc_collapse_rmsnorm_had_quant_i8g", ps, { L.attn_norm }, { h0, pre },
+                          { xc, m.qm_q8_d, m.qm_s8_d, xn });
     if (L.pcn_a)
         L.pcn_aq = fused(b, "mhc_post_collapse_rmsnorm_had_quant_i8g", ps, { L.attn_norm },
                          { in, h1, post, comb, pre }, { h0, xc, m.qm_q8_d, m.qm_s8_d, xn });
@@ -1209,7 +1212,7 @@ static void conn_hq(RadBuilder* b, const Model& m, Layer& L, int64_t rows, rad_b
                                 { L.attn_norm }, { in, h1, post, comb, pre },
                                 { h0, in, xc, m.qm_q8_d, m.qm_s8_d, xn });
     }
-    if (L.cn_aq || L.pcn_aq || L.ar_pcn_aq) L.conn_rows = rows;
+    if (L.cn_aq || L.cv_cn_q || L.pcn_aq || L.ar_pcn_aq) L.conn_rows = rows;
 }
 /* Whether blk.<l>'s shared gate_up either reads bf16 or accepts rotated group-128 int8 codes. */
 static bool shared_shgu_compatible_hi8(RadBuilder* b, Model& m, int l, const MoeQ::Src& s) {
@@ -3959,14 +3962,9 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
     m.cv_on = HcProject::declare_mask(b, nm.f("projection_on"), g, m.cvec);
     if (m.is_cast_cv)
         m.row_gates = HcProject::declare_row_gates(b, nm.f("cvec_row_gates"), g, m.cvec);
-    /* GLP's fold and writer sit in the trunk only, so GLP is not served beside DSpark; CAST /
-     * OpenCast steers the 4-stream residual before DSpark taps it and stays compatible with
-     * speculative drafting. */
-    if (!m.is_cast_cv && m.cv_on && m.dsp.on) {
-        fprintf(stderr, "radiance: deepseek41: a GLP control vector is not served beside the DSpark "
-                        "drafter, whose stages it does not fold; set num-speculative-tokens: 0\n");
-        return RAD_E_UNSUPPORTED;
-    }
+    /* Both CAST/OpenCast and GLP work beside the DSpark drafter: DSpark only proposes candidate
+     * blocks while the trunk runs exact verification with GLP active (and L.tap reads m.h0 after
+     * layer l-1's GLP fold), and unsteered steps skip GLP ops with zero overhead. */
     /* The drafter's source rows, one hc-mean row a target layer, written by the trunk step. */
     if (m.dsp.on && !m.zero &&
         !(m.dsp.src = decl_b(b, nm.f("dspark_src"), RAD_BF16, { g.max_tok, (int64_t)m.dsp.taps.size() * c.n_embd })))
@@ -4438,7 +4436,7 @@ static CedPlan ced_plan(const Model& m, const RadBatch& b, const RadKVGroupBatch
     if (b.n_out > 1) return full("outputs");
     if (b.enc || b.enc_n_patch || b.n_mm_rows || b.n_mm_aux || b.n_bidi ||
         b.vl_mask || b.rope_mixed) return full("multimodal");
-    if ((!m.is_cast_cv && (m.cvec || m.cv_on)) || b.control_vector || b.lora_slot) return full("steering");
+    if (b.control_vector || b.lora_slot) return full("steering");
     if (m.cvec_taps) return full("taps");
     if (m.calib_hi > m.calib_lo) return full("calibration");
     if (m.ced_cut < 0) return full("shape");
@@ -5887,9 +5885,12 @@ static void step(RadCtx* x, const RadBatch* batch) {
         const bool hand_ar = L.moe.ar_out && (band ? N : T) <= L.moe.ar_out_rows;
         if (L.pf_a)
             prefetch_beside(x, L.pf_a, L.pf_a_w, batch->phase == RAD_PHASE_DECODE ? T : INT64_MAX);
-        /* The fused form only while the step fits its cap, matching L.moe.issues_ar(T) identically. */
-        if (nx && (!lora_on || !nx->qkv_multi_lora) && nx->ar_pcn_a && hand_ar && nx->ar_pcn_aq &&
-            conn_hq_rows(*nx, T, true) && !(cpart && l == ccut)) {
+        /* The fused form only while the step fits its cap, matching L.moe.issues_ar(T) identically.
+         * Skip pre-fold had_quant (ar_pcn_aq / pcn_aq) when GLP's fold will rewrite m.h0 next so
+         * layer l+1 never reads stale unsteered int8 activations into qkv_multi. */
+        const bool fold_next = steer && L.cv_fold;
+        if (nx && !fold_next && (!lora_on || !nx->qkv_multi_lora) && nx->ar_pcn_a && hand_ar &&
+            nx->ar_pcn_aq && conn_hq_rows(*nx, T, true) && !(cpart && l == ccut)) {
             RAD_ISSUE_N(x, nx->ar_pcn_aq, N, rw(part, m.act.x), rw(part, m.h1), rw(part, m.post),
                         rw(part, m.comb), rw(part, m.h0), rw(part, m.pre_f), rw(part, m.xcol),
                         RAD_W(nx->attn_norm), brows(m.qm_q8_d, N), brows(m.qm_s8_d, N), rw(part, m.xn));
@@ -5898,8 +5899,8 @@ static void step(RadCtx* x, const RadBatch* batch) {
             RAD_ISSUE_N(x, nx->ar_pcn_a, N, rw(part, m.act.x), rw(part, m.h1), rw(part, m.post),
                         rw(part, m.comb), rw(part, m.h0), rw(part, m.pre_f), rw(part, m.xcol),
                         RAD_W(nx->attn_norm), rw(part, m.xn));
-        else if (nx && (!lora_on || !nx->qkv_multi_lora) && nx->pcn_aq && conn_hq_rows(*nx, T, false) &&
-                 !(cpart && l == ccut)) {
+        else if (nx && !fold_next && (!lora_on || !nx->qkv_multi_lora) && nx->pcn_aq &&
+                 conn_hq_rows(*nx, T, false) && !(cpart && l == ccut)) {
             RAD_ISSUE_N(x, nx->pcn_aq, N, rw(part, m.act.x), rw(part, m.h1), rw(part, m.post),
                         rw(part, m.comb), rw(part, m.h0), rw(part, m.pre_f), rw(part, m.xcol),
                         RAD_W(nx->attn_norm), brows(m.qm_q8_d, N), brows(m.qm_s8_d, N), rw(part, m.xn));
@@ -5923,15 +5924,23 @@ static void step(RadCtx* x, const RadBatch* batch) {
             RAD_ISSUE_N(x, L.post_f, N, rw(part, m.act.x), rw(part, m.h1), rw(part, m.post),
                         rw(part, m.comb), rw(part, m.h0));
         /* CAST / OpenCast 4-stream residual steering (honors both & 1 and & 4), or GLP's fold
-         * site with collapse + norm redo where a fused post already read the streams. */
+         * site with collapse + norm (and fused had_quant when eligible) redo where a fused post
+         * already read the streams. */
         if (m.is_cast_cv && L.proj.steered_step(batch)) {
             L.proj.step(x, batch, part ? cw0 : 0, N);
-        } else if (steer && L.cv_fold) {
+        } else if (fold_next) {
             const int32_t* cv_rows = (const int32_t*)rad_buf_ptr(x, m.cv_on) + (part ? cw0 : 0);
             RAD_ISSUE_N(x, L.cv_fold, N, rw(part, m.h0), praw(L.cv_dir, RAD_F32, D),
                         praw(cv_rows, RAD_I32, N));
+            conn_fed = false;
             if (!nx) {
                 fin_redo = m.pcn_fin != 0;
+            } else if ((!lora_on || !nx->qkv_multi_lora) && nx->cv_cn_q &&
+                       conn_hq_rows(*nx, T, false)) {
+                RAD_ISSUE_N(x, nx->cv_cn_q, N, rw(part, m.h0), rw(part, m.pre_f), rw(part, m.xcol),
+                            RAD_W(nx->attn_norm), brows(m.qm_q8_d, N), brows(m.qm_s8_d, N),
+                            rw(part, m.xn));
+                conn_fed = true;
             } else if (nx->cv_cn) {
                 RAD_ISSUE_N(x, nx->cv_cn, N, rw(part, m.h0), rw(part, m.pre_f), rw(part, m.xcol),
                             RAD_W(nx->attn_norm), rw(part, m.xn));

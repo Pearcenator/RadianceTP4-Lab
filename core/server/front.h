@@ -113,7 +113,8 @@ public:
              bool required, const std::vector<std::string>& members = {}, bool cvec_names = false,
              int64_t max_model_len = 0, bool balance = false,
              const std::string& declared_caps = {}, const LoraConfig& lora = {},
-             const std::string& metadata = {}, const std::string& request_defaults = {});
+             const std::string& metadata = {}, const std::string& request_defaults = {},
+             const std::string& cvec_variant = {});
     /* True for a virtual name (which no fleet command -- load, park, unload, pin, unpin --
      * addresses). */
     bool is_virtual(const std::string& name) const;
@@ -161,7 +162,7 @@ public:
                 bool required, bool cvec_names = false, int64_t max_model_len = 0,
                 const std::string& declared_caps = {}, bool reconfigured = false,
                 const LoraConfig& lora = {}, const std::string& metadata = {},
-                const std::string& request_defaults = {});
+                const std::string& request_defaults = {}, const std::string& cvec_variant = {});
     /* Called when a request needs a Cold or Parked model, or a Failed one past its retry time, and
      * again on every wake-up while the request waits for it. It runs under the Front's lock, so it
      * must not block or call back into the Front; the fleet queues a load. */
@@ -335,6 +336,7 @@ private:
         bool                     removed = false;
         bool                     abort_waiters = false;
         bool                     cvec_names = false;
+        std::string              cvec_variant;      /* --control-vector-variant, listed while cold */
         int64_t                  max_model_len = 0; /* --max-model-len, shown while no engine is open */
         int64_t                  leases = 0;
         int64_t                  quiet_leases = 0;
