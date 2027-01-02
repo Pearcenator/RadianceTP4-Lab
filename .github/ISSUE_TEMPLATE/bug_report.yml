@@ -9,21 +9,82 @@ body:
         Thanks for reporting! Before filing, please skim the **Field Troubleshooting & Host Tuning** section in `TP4-LAB.md` — most 4× R9700 hangs trace back to undervolting (`< 0 mV`), missing kernel flags, or `RADIANCE_ENGRAM_READER=hybrid` on NF4 Engram weights.
         *(Note: TP4 on 4× R9700 `gfx1201` is the primary target; TP1/TP2 is community best-effort.)*
 
-  - type: input
-    id: hardware
+  - type: dropdown
+    id: gpu_count
     attributes:
-      label: GPU, CPU & RAM Setup
-      description: Exact GPU count/model, TP degree, CPU, system RAM, and OS/kernel version.
-      placeholder: "e.g., 4x Radeon AI PRO R9700 (TP4), Threadripper PRO 5965WX, 256 GiB RAM, Ubuntu 24.04 / kernel 7.0.0-48"
+      label: Number of GPUs
+      description: Total GPUs installed in the serving host.
+      options:
+        - "4 GPUs"
+        - "3 GPUs"
+        - "2 GPUs"
+        - "1 GPU"
+        - "Other (specify in CPU & Host Details)"
+    validations:
+      required: true
+
+  - type: dropdown
+    id: tp_degree
+    attributes:
+      label: Tensor Parallel (TP) Degree
+      options:
+        - "TP4"
+        - "TP3"
+        - "TP2 (community best-effort)"
+        - "TP1 (community best-effort)"
     validations:
       required: true
 
   - type: input
-    id: power_voltage
+    id: gpu_model
     attributes:
-      label: GPU Power Cap & Voltage Offset
-      description: Undervolting (even -25 mV to -50 mV) causes MES REMOVE_QUEUE hangs and mode-1 resets under heavy prefill or multi-lane decode on 4× R9700.
-      placeholder: "e.g., 210 W cap, 0 mV (stock voltage)"
+      label: GPU Model & VRAM per Card
+      placeholder: "e.g., Radeon AI PRO R9700 (32 GiB each, gfx1201)"
+    validations:
+      required: true
+
+  - type: dropdown
+    id: system_ram
+    attributes:
+      label: System RAM
+      description: Total host RAM available for Engram tables, host expert pools, and prefix cache.
+      options:
+        - "64 GiB or less"
+        - "96 GiB"
+        - "128 GiB"
+        - "192 GiB"
+        - "256 GiB"
+        - "384 GiB"
+        - "512 GiB+"
+    validations:
+      required: true
+
+  - type: input
+    id: cpu_and_os
+    attributes:
+      label: CPU, Linux Distro & Kernel Version
+      description: Include `uname -r` and `amdgpu-dkms` version if installed.
+      placeholder: "e.g., Threadripper PRO 5965WX, Ubuntu 24.04, kernel 7.0.0-48, amdgpu-dkms 6.19.4"
+    validations:
+      required: true
+
+  - type: dropdown
+    id: voltage_offset
+    attributes:
+      label: GPU Voltage Offset
+      description: Any undervolt (even -25 mV to -50 mV) causes MES REMOVE_QUEUE hangs and mode-1 resets under heavy prefill or multi-lane decode on 4× R9700.
+      options:
+        - "0 mV (stock voltage — confirmed)"
+        - "Undervolted (specify mV below — please retest at 0 mV first)"
+        - "Not sure / not checked"
+    validations:
+      required: true
+
+  - type: input
+    id: power_cap
+    attributes:
+      label: GPU Power Cap per Card
+      placeholder: "e.g., 210 W (stock / project standard)"
     validations:
       required: true
 
@@ -38,16 +99,29 @@ body:
   - type: input
     id: model_file
     attributes:
-      label: Exact Model `.rad` Filename & Engram Type
-      description: Include the exact filename (e.g., `nf4engram` vs `fp8engram`). Note that `RADIANCE_ENGRAM_READER=hybrid` only works with FP8 Engram.
-      placeholder: "e.g., deepseek-v4.1-flash-compact-iqr-2.48bpw-nf4engram-v3.rad"
+      label: Exact Model `.rad` Filename
+      placeholder: "e.g., deepseek-v4.1-flash-1214-compact-iqr-2.48bpw-nf4engram-v3.rad"
+    validations:
+      required: true
+
+  - type: dropdown
+    id: engram_type
+    attributes:
+      label: Engram Table Type & Residency
+      description: "`RADIANCE_ENGRAM_READER=hybrid` only works with FP8 Engram (`E4M3/E8M0`), not NF4 Engram."
+      options:
+        - "NF4 Engram in host RAM"
+        - "NF4 Engram on NVMe/disk"
+        - "FP8 Engram in host RAM"
+        - "FP8 Engram on NVMe/disk"
+        - "Model has no Engram table (e.g., Mistral 5 / Qwen / Glimmer)"
     validations:
       required: true
 
   - type: textarea
     id: config_and_env
     attributes:
-      label: Config YAML & Environment Variables
+      label: Active Config YAML & `RADIANCE_*` Environment Variables
       description: Paste your active model config block and any `RADIANCE_*` environment overrides.
       render: yaml
     validations:
@@ -57,7 +131,7 @@ body:
     id: description
     attributes:
       label: What Happened & How to Reproduce
-      description: Include concurrency (`c=4`, `c=8`), prompt/context length, and the exact error or hang dump / `dmesg` snippet.
+      description: Include concurrency (`c=1`, `c=4`, `c=8`), prompt/context length, and the exact error, hang dump, or `dmesg` snippet.
     validations:
       required: true
 
