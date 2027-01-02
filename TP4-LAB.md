@@ -157,3 +157,7 @@ cmake --build build -j
 ```
 
 If serving Qwen 4 35B OpenCast, build the v2 `RadianceOpenCast` plugin in `Release` mode against this tree's `abi/` headers (for ABI 54) and copy `opencast.so` into `build/radiance_home/kernels/opencast.so`.
+
+## DeepSeek V4.1 Uncensored Control Vectors (GLP v3 + DSpark)
+
+See [`docs/DEEPSEEK-CONTROL-VECTORS.md`](docs/DEEPSEEK-CONTROL-VECTORS.md) for the 3-line YAML setup (`control-vector: "off"`, `control-vector-file`, `control-vector-variant: uncensored`) to run GLP v3 refusal steering alongside full DSpark speculative decoding with zero stock speed loss and zero model reloads.
