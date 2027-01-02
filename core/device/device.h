@@ -967,6 +967,13 @@ int64_t rad_dev_vmem_committed(void);
  * this first when it may have stamped. No-op when nothing was stamped; safe twice. */
 void rad_dev_flush_stamps(void);
 
+/* Trim every initialized device's spare AQL queues (and its idle SDMA queues, via the
+ * backend's stream_trim when no live streams remain) before std::_Exit, so kernel
+ * /dev/kfd release does not tear down all doorbells at once. Safe and idempotent;
+ * a no-op on a backend with no stream_trim (e.g. host). Call only after the last
+ * engine has left and nothing launches on any card. */
+void rad_dev_shutdown_all(void);
+
 #if defined(RAD_HAVE_HIP) && RAD_HAVE_HIP
 /* Null when the build has HIP but the machine shows no device, so a machine with ROCm installed
  * but no card runs the host backend instead of failing at the first hipMalloc. Configure decides

@@ -312,6 +312,15 @@ void rad_dev_flush_stamps(void) {
     aql::stamps_at_exit();
 }
 
+void rad_dev_shutdown_all(void) {
+    static std::atomic<bool> done{false};
+    if (done.exchange(true, std::memory_order_acq_rel)) return;
+    const DeviceBackend* b = dev();
+    if (!b || !b->stream_trim) return;
+    const int n = b->count();
+    for (int i = 0; i < n; ++i) (void)b->stream_trim(i, 0);
+}
+
 /* Both checks: a backend may have the entries on a driver with no virtual memory manager
  * (granularity 0). Checking only the pointers would reserve a range that can never be backed. */
 bool    VMem::supported()   { return dev()->vmem_reserve != nullptr && VMem::granularity() > 0; }

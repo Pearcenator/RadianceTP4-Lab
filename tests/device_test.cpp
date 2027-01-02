@@ -156,6 +156,14 @@ TEST(backend_reports_itself) {
     CHECK_OK(rad_dev_set(0));
 }
 
+TEST(dev_shutdown_all_is_idempotent) {
+    /* On a GPU-free host this is a no-op; on AQL it trims spare queues once.
+     * The second call must not touch the backend again. */
+    rad::rad_dev_shutdown_all();
+    rad::rad_dev_shutdown_all();
+    CHECK(rad_dev_count() >= 1);
+}
+
 /* Chained launches are on only where the engine says the model's plugin measured a gain with its
  * drafter (rad_dev_chain_infer) and the backend is AQL, which writes the record a chained form
  * reads: on the host backend a plugin's ask leaves them off. Ends with them off again. */

@@ -72,6 +72,7 @@ int main(int argc, char** argv) {
     if (!offline) {
         const int rc = rad::fleet::run(fleet);
         /* See the note at the end of main: leave the device runtime no exit to enter. */
+        rad::rad_dev_shutdown_all();
         rad::rad_dev_flush_stamps();
         fflush(nullptr);
         std::_Exit(rc);
@@ -123,6 +124,7 @@ int main(int argc, char** argv) {
      * runtime mutex held by parked HIP worker threads after a tiered model run. Since the engine
      * already fenced the devices and the OS reclaims device state on fd close, flush buffered
      * RADIANCE_AQL_STAMP rows and stdio here and exit directly. */
+    rad::rad_dev_shutdown_all();
     rad::rad_dev_flush_stamps();
     fflush(nullptr);
     std::_Exit(rc != 0 ? 1 : 0);

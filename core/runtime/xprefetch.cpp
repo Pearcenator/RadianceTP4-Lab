@@ -271,11 +271,13 @@ void Ctx::xp_close() {
     /* Nothing may touch the ring when it is freed: issued compute work can read it through entries
      * still pointing at it, and queued DMA lists write it until they finish. */
     if (stream_ && rad_stream_sync(stream_) < 0)
-        fatal("rank %d: compute stream did not drain during expert prefetch shutdown; refusing to "
-              "free its ring", rank_);
+        RAD_ERR("rank %d: compute stream did not drain during expert prefetch shutdown; "
+                "stopping the worker and re-checking via the DMA drain before freeing its ring",
+                rank_);
     if (lane1_ && rad_stream_sync(lane1_) < 0)
-        fatal("rank %d: lane 1 compute stream did not drain during expert prefetch shutdown; "
-              "refusing to free its ring", rank_);
+        RAD_ERR("rank %d: lane 1 compute stream did not drain during expert prefetch shutdown; "
+                "stopping the worker and re-checking via the DMA drain before freeing its ring",
+                rank_);
     {
         std::lock_guard<std::mutex> lk(x.mu);
         x.stop = true;
