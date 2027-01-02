@@ -1,20 +1,20 @@
 {
   "schema_version": 1,
   "build_label": "Radiance v2.14.0 + TP4-Lab Waves 1-4 + PRs #36/#45/#58/#60 + #68/#41 Fixes (ABI 54)",
-  "updated_cst": "Jan 2, 2027 \u00b7 11:36 a.m. CST",
+  "updated_cst": "Jan 2, 2027 \u00b7 11:46 a.m. CST",
   "highlights": [
     {
       "date_cst": "Jan 2, 2027",
       "category": "Stability",
-      "title": "Issue #68 & #41 Fixes: 8K-Chunk CED Arena Bounds + TP2 MoE KW=2 Over-Split Guard",
+      "title": "Issue #68 & #41 Fixes: 8K-Chunk CED Arena Bounds, lane1_release Tape Fix & TP2 MoE KW=2 Guard",
       "stats": [
         "Fixes Issue #68",
+        "Fixes AQL_CHAIN=0 crash",
         "TP2 KW=2 guard (#41)",
-        "Zero TP4 regression",
-        "GHCR refreshed"
+        "ROCm 7.1 header fix"
       ],
-      "summary": "Fixed two community-reported engine issues: bounded DeepSeek V4.1 rank_split() against the active 4096-row arena level on 8K-chunk CED prefills (Issue #68), and gated MoE IQR KW=2 split-K to K >= 2048 and T*(N/64) <= 1024 so TP2 DeepSeek V4.1 down projections stop doubling workgroups to 7,168 with an LDS barrier per tile (Issue #41).",
-      "details": "1) Issue #68: bounded rank_split() and multi-pass split in arch/deepseek41/deepseek41.cpp against the active arena level's guaranteed index_sel_part and index_sel rows (next power of two >= 64, capped at plan max), preventing all_gather from writing past [4096, 512] on 4096-token CED prefill steps inside 8192-token plans while keeping 100% of 4K prefill and decode MTP rank-splitting, covered by ds41_rank_split_respects_active_arena_level_index_sel_bounds. 2) Issue #41: unified moe_iqr_use_kw2() across moe_iqr_decode_ny() and launch_form() in libr4d/r4d_moe_iqr.hip, requiring nkb >= 16 (K >= 2048) and T*(N/64) <= 1024 with an explicit RADIANCE_MOE_IQR_KW2=0 opt-out so TP4 DS4.1 w1 stays identical while TP2 DS4.1 w2 (K=1024, N=7168) stops doubling workgroups from 3,584 to 7,168 and paying an LDS barrier on every 8-block tile. Also clarified PCIe x8/x8/x8/x8 wording in README.md/TP4-LAB.md and codified mandatory git-backed issue diagnosis in AGENTS.md."
+      "summary": "Fixed three community-reported engine bugs: bounded DeepSeek V4.1 rank_split() against the active 4096-row arena level on 8K-chunk CED prefills (Issue #68), fixed a Ctx::lane1_release() parallel tape_keys_ desync that crashed DSpark under RADIANCE_AQL_CHAIN=0 (Issue #41), gated MoE IQR KW=2 against TP2 down-projection over-splitting, and restored ROCm 7.1 header builds.",
+      "details": "1) Issue #68: bounded rank_split() and multi-pass split in arch/deepseek41/deepseek41.cpp against the active arena level's guaranteed index_sel_part and index_sel rows (next power of two >= 64, capped at plan max), covered by ds41_rank_split_respects_active_arena_level_index_sel_bounds. 2) Issue #41 crash: Ctx::lane1_release() in core/runtime/ctx.cpp erased lane1_used entries from tapes_ without erasing matching entries from tape_keys_ or resetting last_tape_idx_, desynchronizing parallel indices and causing immediate recorded-pass mismatch crashes under RADIANCE_AQL_CHAIN=0; fixed and covered by lane1_release_keeps_parallel_tape_keys_in_sync in tests/runtime_test.cpp. 3) Issue #41 TP2 perf & build: unified moe_iqr_use_kw2() in libr4d/r4d_moe_iqr.hip (nkb >= 16, T*(N/64) <= 1024, RADIANCE_MOE_IQR_KW2=0 opt-out) so TP4 stays identical while TP2 DS4.1 w2 stops doubling workgroups to 7,168 with an LDS barrier per tile, and used numeric value 3 for HSA_AMD_SYSTEM_SHUTDOWN_EVENT in core/device/aql.cpp and tests/aql_event_test.cpp so ROCm 7.1 headers build cleanly."
     },
     {
       "date_cst": "Jan 2, 2027",

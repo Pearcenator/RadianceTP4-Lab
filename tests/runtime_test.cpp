@@ -4514,4 +4514,37 @@ TEST(drop_tapes_clears_parallel_keys_and_rerecords_cleanly) {
     for (int s = 4; s < 8; ++s) CHECK_OK(run_one(s));
 }
 
+TEST(lane1_release_keeps_parallel_tape_keys_in_sync) {
+    Fixture f;
+    auto [w, x, y] = f.add_xyw();
+    rad_op op = f.add_gemm(w);
+    CHECK_OK(f.start(nullptr, false, /*record=*/true));
+    auto run_lane1_pass = [&](int s) {
+        f.batch.draft_pass = 0;
+        return f.step(1, s, [&](Ctx& c) {
+            RadOperand o[3] = { RAD_B(x), RAD_W(w), RAD_B(y) };
+            CHECK_OK(c.set_lane(1));
+            CHECK_OK(c.issue(op, o, 3, RAD_N_BATCH));
+            CHECK_OK(c.set_lane(0));
+            CHECK_OK(c.lane_join(1, 0));
+        });
+    };
+    auto run_lane0_draft = [&](int s) {
+        f.batch.draft_pass = 1;
+        return f.step(1, s, [&](Ctx& c) {
+            RadOperand o[3] = { RAD_B(x), RAD_W(w), RAD_B(y) };
+            CHECK_OK(c.issue(op, o, 3, RAD_N_BATCH));
+            CHECK_OK(c.issue(op, o, 3, RAD_N_BATCH));
+        });
+    };
+    /* Record a lane-1 pass at tapes_[0], then a lane-0 draft pass at tapes_[1]. */
+    CHECK_OK(run_lane1_pass(0));
+    CHECK_OK(run_lane0_draft(1));
+    /* Releasing lane 1 drops tapes_[0] (lane1_used) and must erase tape_keys_[0] alongside it
+     * and reset last_tape_idx_, so auditing/playing the surviving lane-0 draft pass resolves to
+     * its own tape rather than indexing out of bounds or comparing against a mismatched tape. */
+    CHECK_OK(f.ctx.lane1_release());
+    for (int s = 2; s < 6; ++s) CHECK_OK(run_lane0_draft(s));
+}
+
 RAD_TEST_MAIN_HOST_KARGS()

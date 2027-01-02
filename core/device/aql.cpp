@@ -1220,7 +1220,10 @@ hsa_status_t on_card_reset(const hsa_amd_gpu_hw_exception_info_t& x) {
 hsa_status_t on_system_event(const hsa_amd_event_t* e, void*) {
     if (!e) return HSA_STATUS_ERROR;
     if (e->event_type == HSA_AMD_GPU_HW_EXCEPTION_EVENT) return on_card_reset(e->hw_exception);
-    if (e->event_type == HSA_AMD_SYSTEM_SHUTDOWN_EVENT) return HSA_STATUS_SUCCESS;
+    /* HSA_AMD_SYSTEM_SHUTDOWN_EVENT (enum value 3, added in ROCm 7.2+): compare numerically so
+     * ROCm 7.1 headers still compile cleanly. */
+    constexpr int kHsaSystemShutdownEvent = 3;
+    if ((int)e->event_type == kHsaSystemShutdownEvent) return HSA_STATUS_SUCCESS;
     if (e->event_type != HSA_AMD_GPU_MEMORY_FAULT_EVENT) {
         /* A failed free (HSA_AMD_GPU_MEMORY_ERROR_EVENT) or a type newer than this code. */
         RAD_ERR("device: the runtime reported system event type %d, which has no handling here; "

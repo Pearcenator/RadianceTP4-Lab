@@ -17,9 +17,9 @@
 <!-- RECENT-HIGHLIGHTS:START -->
 ## Recent Highlights
 
-_Significant engine, preset, and benchmark updates auto-synced from [`docs/highlights.json`](docs/highlights.json) onto both this README and the [interactive dashboard](https://pearcenator.github.io/RadianceTP4-Lab/) · updated Jan 2, 2027 · 11:36 a.m. CST._
+_Significant engine, preset, and benchmark updates auto-synced from [`docs/highlights.json`](docs/highlights.json) onto both this README and the [interactive dashboard](https://pearcenator.github.io/RadianceTP4-Lab/) · updated Jan 2, 2027 · 11:46 a.m. CST._
 
-- **Jan 2, 2027** (`Stability`) — **Issue #68 & #41 Fixes: 8K-Chunk CED Arena Bounds + TP2 MoE KW=2 Over-Split Guard** (`Fixes Issue #68 · TP2 KW=2 guard (#41) · Zero TP4 regression · GHCR refreshed`): Fixed two community-reported engine issues: bounded DeepSeek V4.1 rank_split() against the active 4096-row arena level on 8K-chunk CED prefills (Issue #68), and gated MoE IQR KW=2 split-K to K >= 2048 and T*(N/64) <= 1024 so TP2 DeepSeek V4.1 down projections stop doubling workgroups to 7,168 with an LDS barrier per tile (Issue #41).
+- **Jan 2, 2027** (`Stability`) — **Issue #68 & #41 Fixes: 8K-Chunk CED Arena Bounds, lane1_release Tape Fix & TP2 MoE KW=2 Guard** (`Fixes Issue #68 · Fixes AQL_CHAIN=0 crash · TP2 KW=2 guard (#41) · ROCm 7.1 header fix`): Fixed three community-reported engine bugs: bounded DeepSeek V4.1 rank_split() against the active 4096-row arena level on 8K-chunk CED prefills (Issue #68), fixed a Ctx::lane1_release() parallel tape_keys_ desync that crashed DSpark under RADIANCE_AQL_CHAIN=0 (Issue #41), gated MoE IQR KW=2 against TP2 down-projection over-splitting, and restored ROCm 7.1 header builds.
 - **Jan 2, 2027** (`Engine`) — **Community PRs #36, #45, #58 & #60: Hy4.1 Wave 20-25, DS41 IQ4_NL WMMA & TP2 Fused Collectives** (`4 PRs merged · 0 scalar violations · 2-rank & Hy4.1 GPU verified · ABI 54 preserved`): Merged four silicon-verified community PRs from goodman-b: Hy4.1-Flash opt-in Wave 20-25 speedups (PR #36), DS41 GG_IQ4_NL BF16 WMMA and SDMA host-expert staging (PR #45), TP2 2-rank fused ar_mhc_post_collapse_rmsnorm and ar_gather_rmsnorm_had_quant_i8g (PR #58), and TP2 fused iHC junction ar_rmsnorm_ihc_junction_2rank (PR #60).
 - **Jan 2, 2027** (`Speed`) — **Overnight Waves 1-4 Production Lock-In: 109.3 tok/s Decode (+10.4), c=4 155.5 tok/s, 67 s Load & GHCR Image** (`109.3 tok/s (+10.5%) · c=4 155.5 (51/lane) · Load 67 s (-27 s) · KLD +0.000000`): Shipped the full Waves 1-4 production container (ghcr.io/pearcenator/radiance-tp4-lab:latest, ROCm 10.1.0-full, ABI 54), lifting DeepSeek V4.1 Compact weighted decode from 98.9 to 109.3 tok/s across every category, c=1 from 89.5 to 98.0 tok/s, c=4 from 149.5 to 155.5 tok/s (51.0 tok/s per lane), and cutting cold load from 94.2 s to 67.0 s with zero native-reference KLD drift.
 - **Jan 2, 2027** (`Engine`) — **Wave 4: Thinking-Budget Safeguards, Nano 512K Distributed SDSA & Automated KLD/A-B Tooling** (`Nano 512K dist SDSA · Zero answer starvation · KLD/AB gate scripts · 231/231 tests`): Enforced thinking_budget=0 for off-efforts on models without a native template off switch and reserved at least one-third of max_tokens for answers and tool calls, extended MistralLarge5 distributed TP4 sparse attention from 256K to 512K context, and shipped native-reference KLD and 210 W BetterBench A/B gate scripts plus gfx1201 platform advisories.
@@ -29,7 +29,7 @@ _Significant engine, preset, and benchmark updates auto-synced from [`docs/highl
 
 ## Active Production Models & Verified Configs
 
-[![RadianceTP4-Lab Production Model Decode and Prefill Benchmarks](docs/benchmarks/summary.svg?v=20270102T143703Z-95904e7b)](https://pearcenator.github.io/RadianceTP4-Lab/)
+[![RadianceTP4-Lab Production Model Decode and Prefill Benchmarks](docs/benchmarks/summary.svg?v=20270102T143703Z-3bad7ed3)](https://pearcenator.github.io/RadianceTP4-Lab/)
 
 **[Open Interactive Benchmark Dashboard (filter by model, decode/prefill curves, and history over time)](https://pearcenator.github.io/RadianceTP4-Lab/)** · Raw ledger: [`docs/benchmarks/history.json`](docs/benchmarks/history.json)
 

@@ -1166,9 +1166,15 @@ int Ctx::lane1_release() {
      * packets onto a destroyed stream. Erase every lane1_used tape, then bump the epoch so
      * pass_key() can never reproduce a pre-release key even after lane_init() rebuilds the lane. */
     for (size_t i = 0; i < tapes_.size();) {
-        if (tapes_[i].lane1_used) { tape_drop(tapes_[i]); tapes_.erase(tapes_.begin() + (ptrdiff_t)i); }
-        else ++i;
+        if (tapes_[i].lane1_used) {
+            tape_drop(tapes_[i]);
+            tapes_.erase(tapes_.begin() + (ptrdiff_t)i);
+            if (i < tape_keys_.size()) tape_keys_.erase(tape_keys_.begin() + (ptrdiff_t)i);
+        } else {
+            ++i;
+        }
     }
+    last_tape_idx_ = 0;
     ++lane1_epoch_;
     lane1_idle_decode_ = 0;
     for (int i = 0; i < 2; ++i) {

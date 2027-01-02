@@ -142,7 +142,8 @@ TEST(an_unknown_event_is_named_and_left_to_the_runtime) {
 
 TEST(the_runtime_shutting_down_is_no_error) {
     hsa_amd_event_t e = {};
-    e.event_type = HSA_AMD_SYSTEM_SHUTDOWN_EVENT;
+    /* HSA_AMD_SYSTEM_SHUTDOWN_EVENT = 3 (ROCm 7.2+; cast numerically for ROCm 7.1 headers). */
+    e.event_type = (hsa_amd_event_type_t)3;
     const Out o = deliver(e);
     CHECK_EQ(o.status, (int)HSA_STATUS_SUCCESS);
     CHECK(!has(o, "system event type"));
