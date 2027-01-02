@@ -55,7 +55,9 @@ public:
     }
 
     /* The expected wall time of a step of `rows` rows: ms once anything is timed, else the
-     * unitless prior. */
+     * unitless prior. Respects hardware tile-width cliffs (16 -> 17, 32 -> 33, 48 -> 49, 64 -> 65)
+     * so linear interpolation between two timed counts never smooths across a WMMA/GEMV tile step
+     * when one side lies in a different 16-row tile band. */
     double cost(int64_t rows) const {
         if (rows < 1) rows = 1;
         const double R = (double)rows;
@@ -69,6 +71,14 @@ public:
         if (lo >= 0 && hi >= 0) {
             const double r0 = r_[lo], r1 = r_[hi];
             if (lo == hi || r1 <= r0) return ms_[lo];
+            /* If the two timed anchors straddle a 16-row tile cliff (16->17, 32->33, 48->49,
+             * 64->65), bias interpolation via the tile-aware prior ratio so predictions on the
+             * lower side of a cliff do not pay for the jump above it and vice versa. */
+            const int b0 = tile_band(r0), b1 = tile_band(r1);
+            if (b0 != b1) {
+                const double p0 = prior(r0), p1 = prior(r1), pR = prior(R);
+                if (p1 > p0) return ms_[lo] + (ms_[hi] - ms_[lo]) * (pR - p0) / (p1 - p0);
+            }
             return ms_[lo] + (ms_[hi] - ms_[lo]) * (R - r0) / (r1 - r0);
         }
         if (lo >= 0) return ms_[lo] * prior(R) / prior(r_[lo]);
@@ -91,7 +101,19 @@ private:
         const int64_t k = kExact + (rows - kExact - 1) / kBand;
         return (int)(k < kKeys ? k : kKeys - 1);
     }
-    double prior(double rows) const { return 1.0 + row_cost_ * (rows - 1.0); }
+    static int tile_band(double rows) {
+        if (rows <= 16.0) return 0;
+        if (rows <= 32.0) return 1;
+        if (rows <= 48.0) return 2;
+        if (rows <= 64.0) return 3;
+        return 4;
+    }
+    /* Tile-aware prior: linear row slope plus modest step increments at the 16-row WMMA/GEMV
+     * dispatch boundaries (16->17, 32->33, 48->49, 64->65) when row_cost_ > 0. */
+    double prior(double rows) const {
+        const double cliff = row_cost_ > 0.0 ? 0.5 * row_cost_ * (double)tile_band(rows) : 0.0;
+        return 1.0 + row_cost_ * (rows - 1.0) + cliff;
+    }
 };
 
 }  /* namespace rad */

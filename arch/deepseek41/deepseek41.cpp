@@ -438,6 +438,8 @@ struct Dsp {
     int64_t kv_bs = 0;
     /* the trunk's taps and the context pass, max_tok rows */
     rad_buf src = 0, c = 0, cn = 0, ckv = 0, ckvn = 0;
+    rad_buf ckv_m[3] = { 0, 0, 0 };
+    rad_buf ckvn_m[3] = { 0, 0, 0 };
     /* the query pass, Q rows */
     rad_buf x = 0, xn = 0, h0 = 0, h1 = 0, pre_a = 0, pre_f = 0, post = 0, comb = 0;
     /* The head's own pre-norm collapse (the `x` of the final collapse + norm ops), persistent so the
@@ -451,7 +453,7 @@ struct Dsp {
     MoeQ::Wire mw{};
     MoeQ::Config moe_cfg0{};
     rad_weight fc = 0, main_norm = 0, norm = 0, mk1 = 0, mk2 = 0;
-    rad_op c_tab = 0, c_fc = 0, c_norm = 0, sizing = 0;
+    rad_op c_tab = 0, c_fc = 0, c_norm = 0, c_norm_q = 0, dkv_multi = 0, sizing = 0;
     rad_op embed = 0, embed_ar = 0, expand = 0, pre0 = 0, pre1 = 0, shared_one = 0, q_tab = 0, poff_op = 0, apos_op = 0;
     rad_op head_qa = 0, head_cast = 0;   /* an IQ8R head's quantiser and cast (head_iq8r_declare) */
     rad_op contract = 0, fnorm = 0, cn_fin = 0, pcn_fin = 0, ar_pcn_fin = 0, gather = 0, head = 0, topk = 0, pgather = 0, merge = 0, select = 0,
@@ -3416,6 +3418,48 @@ static int dsp_declare(RadBuilder* b, Model& m, const RadBuildCtx* ctx) {
             if (!L.d_kv || (!L.d_kv_f && (!L.d_kvn || !L.d_kvrope)) || !L.d_kvst) return RAD_E_INVAL;
         }
         if (!d.c_tab || !d.c_fc || !d.c_norm) return RAD_E_INVAL;
+        /* Wave 2: stack all 3 DSpark context KV projections (512x5120 each) into one 3-way
+         * gemm_nt_q_multi fed by fused rmsnorm_had_quant_i8g (c_norm_q) for decode/verify M<=64. */
+        if (m.qkv_multi && d.st.size() == 3 && m.qm_q8_d && m.qm_s8_d &&
+            rad_op_declared(b, "gemm_nt_q_multi") && (hd % 16) == 0 && (D % RAD_SCALE_GROUP) == 0) {
+            bool all_i8h = true;
+            for (int s = 0; s < 3; ++s) {
+                const auto& L = d.st[(size_t)s];
+                RadEncoding enc{};
+                const char* wn = nm.f("blk.%d.attn_kv.weight", L.l);
+                if (!L.wkv || !m.wsc.count(L.wkv) || !m.wdt.count(L.wkv) ||
+                    std::strcmp(m.wdt.at(L.wkv), "i8a8h") != 0 ||
+                    m.wgroup.at(L.wkv) != RAD_SCALE_GROUP || !m.qops.count(L.d_kv) ||
+                    !weight_enc(b, wn, &enc) || !rotated_plain_i8_enc(enc)) {
+                    all_i8h = false;
+                    break;
+                }
+            }
+            const int64_t m_hi = std::min<int64_t>(T, 64);
+            if (all_i8h && m_hi >= 1) {
+                for (int s = 0; s < 3; ++s) {
+                    d.ckv_m[s]  = decl_b(b, nm.f("dspark_ckv_m%d", s), RAD_BF16, { m_hi, hd }, RAD_BUF_PERSIST);
+                    d.ckvn_m[s] = decl_b(b, nm.f("dspark_ckvn_m%d", s), RAD_BF16, { m_hi, hd }, RAD_BUF_PERSIST);
+                }
+                if (d.ckv_m[0] && d.ckv_m[1] && d.ckv_m[2] && d.ckvn_m[0] && d.ckvn_m[1] && d.ckvn_m[2]) {
+                    d.dkv_multi = fused(
+                        b, "gemm_nt_q_multi",
+                        { RAD_RANGE("M", 1, m_hi), RAD_INT("K", D), RAD_INT("group", RAD_SCALE_GROUP),
+                          RAD_STR("dtype", "i8a8h"), RAD_INT("N0", hd), RAD_INT("N1", hd), RAD_INT("N2", hd),
+                          RAD_INT("src0", 0), RAD_INT("src1", 0), RAD_INT("src2", 0) },
+                        { d.st[0].wkv, m.wsc.at(d.st[0].wkv), d.st[1].wkv, m.wsc.at(d.st[1].wkv),
+                          d.st[2].wkv, m.wsc.at(d.st[2].wkv) },
+                        { m.qm_q8_d, m.qm_s8_d }, { d.ckv_m[0], d.ckv_m[1], d.ckv_m[2] });
+                    if (d.dkv_multi) {
+                        d.c_norm_q = fused(
+                            b, "rmsnorm_had_quant_i8g",
+                            { RAD_RANGE("M", 1, m_hi), RAD_INT("n", D), RAD_F64("eps", c.eps),
+                              RAD_INT("group", RAD_SCALE_GROUP), RAD_STR("dtype", "bf16"), RAD_F64("wadd", 0.0) },
+                            { d.main_norm }, { d.c }, { m.qm_q8_d, m.qm_s8_d, d.cn });
+                    }
+                }
+            }
+        }
     }
     d.kv_bs = rad_kv_block_size(b, d.kv);
     if (d.kv_bs < 1) return RAD_E_INVAL;
@@ -4437,6 +4481,35 @@ static void dsp_context(RadCtx* x, Model& m, const RadBatch* batch) {
     const RadOperand pos = praw(batch->positions + r0, RAD_I32, rn);
     RAD_ISSUE_N(x, d.c_tab, rn, pos, brows(m.cs_a, g.max_ctx));
     lin_issue(x, m, d.c_fc, rn, brows(d.src, rn), d.fc, brows(d.c, rn));
+    if (d.dkv_multi && d.c_norm_q && rn <= 64 && d.st.size() == 3) {
+        const RadOperand aq = brows(m.qm_q8_d, rn);
+        const RadOperand as = brows(m.qm_s8_d, rn);
+        RAD_ISSUE_N(x, d.c_norm_q, rn, brows(d.c, rn), RAD_NONE, RAD_W(d.main_norm), aq, as,
+                    brows(d.cn, rn));
+        RAD_ISSUE_N(x, d.dkv_multi, rn, aq, as, RAD_NONE, RAD_NONE, RAD_NONE, RAD_NONE,
+                    RAD_W(d.st[0].wkv), RAD_W(m.wsc.at(d.st[0].wkv)),
+                    RAD_W(d.st[1].wkv), RAD_W(m.wsc.at(d.st[1].wkv)),
+                    RAD_W(d.st[2].wkv), RAD_W(m.wsc.at(d.st[2].wkv)),
+                    RAD_NONE, RAD_NONE, RAD_NONE, RAD_NONE,
+                    brows(d.ckv_m[0], rn), brows(d.ckv_m[1], rn), brows(d.ckv_m[2], rn),
+                    RAD_NONE, RAD_NONE);
+        for (size_t s = 0; s < 3; ++s) {
+            const auto& L = d.st[s];
+            const rad_buf ckv_b = d.ckv_m[s];
+            const rad_buf ckvn_b = d.ckvn_m[s];
+            if (L.d_kv_f) {
+                RAD_ISSUE_N(x, L.d_kv_f, rn, brows(ckv_b, rn), RAD_W(L.kv_norm), brows(ckvn_b, rn),
+                            brows(m.cs_a, g.max_ctx), pos);
+            } else {
+                RAD_ISSUE_N(x, L.d_kvn, rn, brows(ckv_b, rn), RAD_W(L.kv_norm), brows(ckvn_b, rn));
+                RAD_ISSUE_N(x, L.d_kvrope, rn, brows(ckvn_b, rn), brows(m.cs_a, g.max_ctx), pos);
+                if (L.d_kvq) RAD_ISSUE_N(x, L.d_kvq, rn, brows(ckvn_b, rn));
+            }
+            RAD_ISSUE_N(x, L.d_kvst, rn, bcol(ckvn_b, 0, hd / 2, rn), bcol(ckvn_b, hd / 2, hd / 2, rn),
+                        praw(kb->slot_mapping + r0, RAD_I32, rn), kv_cache(d.kv, L.l));
+        }
+        return;
+    }
     RAD_ISSUE_N(x, d.c_norm, rn, brows(d.c, rn), RAD_W(d.main_norm), brows(d.cn, rn));
     rad_op prev_ctx_kv = 0;
     rad_weight prev_ctx_w = 0;

@@ -1,8 +1,21 @@
 {
   "schema_version": 1,
-  "build_label": "Radiance v2.14.0 + TP4-Lab Overnight Wave 1 (ABI 54)",
-  "updated_cst": "Jan 2, 2027 \u00b7 3:35 a.m. CST",
+  "build_label": "Radiance v2.14.0 + TP4-Lab Overnight Wave 1+2 (ABI 54)",
+  "updated_cst": "Jan 2, 2027 \u00b7 7:25 a.m. CST",
   "highlights": [
+    {
+      "date_cst": "Jan 2, 2027",
+      "category": "Speed",
+      "title": "DS41 Wave 2: 157.3 tok/s c=4 Concurrency Record, Single-Wave NF4 Engram & 3-Way DSpark Fusion",
+      "stats": [
+        "c=4 157.3 tok/s (+7.8)",
+        "50.7 tok/s per lane",
+        "64K PF 5,982",
+        "p99 38.2 ms"
+      ],
+      "summary": "Lifted DeepSeek V4.1 Compact c=4 concurrency from 149.5 to 157.3 tok/s (50.7 tok/s per lane) and 64K prefill from 5,966.6 to 5,981.9 tok/s (2K prefill to 2,606.3 tok/s) with single-wave NF4 Engram gather (8x intra-wave scale dedup), 3-way stacked DSpark context KV GEMM + fused rmsnorm_had_quant_i8g, and tile-cliff-aware StepCost.",
+      "details": "Shipped Wave 2 silicon-verified optimizations while preserving RAD_ABI_VERSION 54: (1) single-wave (32-thread = 1 CTA/row, zero LDS, register-shuffled LUT, 8x FP16 scale dedup) NF4 Engram gather in libr4d/r4d_ds41_elem.hip (+3.5 to +4.8 tok/s over vec4 on 4x R9700, plus opt-in seqlock raw-NF4 VRAM cache RADIANCE_NF4_VRAM_CACHE_MB); (2) 3-way stacked gemm_nt_q_multi + fused rmsnorm_had_quant_i8g in DSpark context pass (arch/deepseek41/deepseek41.cpp); (3) 16-row hardware tile-cliff awareness in StepCost (core/sched/step_cost.h); and (4) coalescing best-fit N-class ByteArena + HostArena (opt-in via RADIANCE_NCLASS_ARENA=1 after silicon A/B confirmed 100%-VRAM-resident u4 classes must stay statically pinned against heat/bytes PCIe eviction). Verified on 4x R9700 (210 W / 0 mV, tp-wire: exact): 231/231 unit tests, 0 scalar-cache violations, bit-identical GPU r4d_selftest (plain wave32 and forced VRAM cache), 5-pass BetterBench 26.12.2.2 (weighted 106.9, update p99 38.2 ms, c=1 95.3 / c=2 121.2 / c=4 157.3 tok/s, 64K PF 5,981.9 tok/s), and lossless native-ref --kld-top 0."
+    },
     {
       "date_cst": "Jan 2, 2027",
       "category": "Speed",

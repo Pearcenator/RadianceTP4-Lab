@@ -31,6 +31,7 @@
 #include <cstdint>
 #include <cstdlib>
 #include <cstring>
+#include <mutex>
 #include <type_traits>
 
 namespace {
@@ -2009,6 +2010,248 @@ __device__ __forceinline__ uint16_t ds_vload_u16(const uint16_t* p) {
 #endif
     return *(const __attribute__((address_space(1))) uint16_t*)((const uint8_t*)p + zv);
 }
+__device__ __forceinline__ uint32_t ds_vload_u32(const uint32_t* p) {
+    uint32_t zv = 0u;
+#if defined(__HIP_DEVICE_COMPILE__)
+    asm("" : "+v"(zv));
+#endif
+    return *(const __attribute__((address_space(1))) uint32_t*)((const uint8_t*)p + zv);
+}
+__device__ __forceinline__ int32_t ds_vload_i32(const int32_t* p) {
+    uint32_t zv = 0u;
+#if defined(__HIP_DEVICE_COMPILE__)
+    asm("" : "+v"(zv));
+#endif
+    return *(const __attribute__((address_space(1))) int32_t*)((const uint8_t*)p + zv);
+}
+
+/* Lock-free seqlock raw-NF4 Hot-Ngram VRAM cache slot (128 B = 2 cachelines, E <= 192, G == 32).
+ * Stores raw packed 4-bit codes + FP16 scales so 128 MiB/card holds 1,048,576 cached rows.
+ * Even ver = stable, odd ver = writer active; readers verify v1 == v2 && tag == id + 1. */
+struct alignas(64) Nf4VramSlot {
+    uint64_t ver;
+    uint64_t tag;
+    uint32_t codes[24];
+    uint16_t scales[6];
+    uint16_t pad[2];
+};
+static_assert(sizeof(Nf4VramSlot) == 128, "Nf4VramSlot must be 128 bytes");
+
+struct Nf4VramCacheEntry {
+    Nf4VramSlot* dev_slots = nullptr;
+    const void*  codes_key = nullptr;
+    int64_t      bytes     = 0;
+    uint32_t     shift     = 44;  /* 64 - log2(n_slots) */
+    int          dev       = -1;
+};
+
+static std::mutex& nf4_cache_mu() { static std::mutex m; return m; }
+static Nf4VramCacheEntry* nf4_cache_table() { static Nf4VramCacheEntry t[16]; return t; }
+
+static void nf4_cache_on_freed(const char* lo, const char* hi) {
+    std::vector<std::pair<int, void*>> gone;
+    {
+        std::lock_guard<std::mutex> lk(nf4_cache_mu());
+        Nf4VramCacheEntry* t = nf4_cache_table();
+        for (int i = 0; i < 16; ++i) {
+            if (!t[i].dev_slots || !t[i].codes_key) continue;
+            const char* p = static_cast<const char*>(t[i].codes_key);
+            if (p >= lo && p < hi) {
+                gone.emplace_back(t[i].dev, (void*)t[i].dev_slots);
+                t[i] = Nf4VramCacheEntry{};
+            }
+        }
+    }
+    if (!gone.empty()) {
+        int was = 0;
+        const bool had = hipGetDevice(&was) == hipSuccess;
+        for (const auto& [d, ptr] : gone) {
+            (void)hipSetDevice(d);
+            (void)hipFree(ptr);
+        }
+        if (had) (void)hipSetDevice(was);
+    }
+}
+static const int g_nf4_cache_freed_reg = r4d::on_freed(nf4_cache_on_freed);
+
+static Nf4VramSlot* nf4_vram_cache_get(const void* codes_key, long E, long V, uint32_t* out_shift,
+                                       RadStream stream) {
+    static const int cfg_mb = [] {
+        const char* v = std::getenv("RADIANCE_NF4_VRAM_CACHE_MB");
+        if (!v || !*v) return 0; /* opt-in: pure wave32 without atomic VRAM cache beat 128 MiB cache by +4.1 tok/s on 4x R9700 */
+        const int mb = std::atoi(v);
+        return mb <= 0 ? 0 : (mb > 512 ? 512 : mb);
+    }();
+    static const bool force_cache = [] {
+        const char* v = std::getenv("RADIANCE_NF4_VRAM_CACHE_FORCE");
+        return v && (!std::strcmp(v, "1") || !std::strcmp(v, "true"));
+    }();
+    if (cfg_mb <= 0 || E > 192 || (!force_cache && V < 1048576)) return nullptr;
+    int dev = 0;
+    if (hipGetDevice(&dev) != hipSuccess || dev < 0 || dev >= 16) return nullptr;
+    std::lock_guard<std::mutex> lk(nf4_cache_mu());
+    Nf4VramCacheEntry& e = nf4_cache_table()[dev];
+    if (e.dev_slots) {
+        if (e.codes_key != codes_key) {
+            (void)hipMemsetAsync(e.dev_slots, 0, (size_t)e.bytes, (hipStream_t)stream);
+            e.codes_key = codes_key;
+        }
+        *out_shift = e.shift;
+        return e.dev_slots;
+    }
+    /* Power-of-two slot count fitting cfg_mb MiB, guarded by >= 512 MiB free VRAM headroom. */
+    uint32_t log2_slots = 10; /* 1024 slots minimum (128 KiB) */
+    const uint64_t cap_bytes = (uint64_t)cfg_mb << 20;
+    while (((1ull << (log2_slots + 1)) * sizeof(Nf4VramSlot)) <= cap_bytes && log2_slots < 22)
+        ++log2_slots;
+    const size_t bytes = (size_t)(1ull << log2_slots) * sizeof(Nf4VramSlot);
+    if (!force_cache) {
+        size_t free_b = 0, tot_b = 0;
+        if (hipMemGetInfo(&free_b, &tot_b) != hipSuccess || free_b < bytes + (512ull << 20))
+            return nullptr;
+    }
+    void* p = nullptr;
+    if (hipMalloc(&p, bytes) != hipSuccess || !p) return nullptr;
+    if (hipMemset(p, 0, bytes) != hipSuccess || hipDeviceSynchronize() != hipSuccess) {
+        (void)hipFree(p);
+        return nullptr;
+    }
+    e.dev_slots = static_cast<Nf4VramSlot*>(p);
+    e.codes_key = codes_key;
+    e.bytes = (int64_t)bytes;
+    e.shift = 64u - log2_slots;
+    e.dev = dev;
+    *out_shift = e.shift;
+    return e.dev_slots;
+}
+
+/* Single-wave (32-thread = 1 CTA per row) NF4 gather with zero LDS, register-shuffled 16-entry
+ * LUT, intra-wave 8x FP16 scale dedup (1 scale load per 4 lanes = 32 cols), vector-only loads
+ * (0 chain_scalar_audit violations), and optional lock-free seqlock raw-NF4 VRAM cache.
+ * Preserves exact (lut[nib] * f16(scale)) * mult and ds_bf16 rounding (bit-identical to vec4). */
+template <class CH>
+__global__ __launch_bounds__(32) void embed_planes_wave32_u4_f16_f32_kernel(
+    const int32_t* tok, long ts, const uint8_t* codes, long rb,
+    const uint16_t* sp_base, long sp, long ss, const float* table,
+    uint16_t* x, long xp, int E, long V, long voff, float mult, long M,
+    Nf4VramSlot* cache, uint32_t cache_shift) {
+    if (CH::on) r4d_chain_wait_vec();
+    const int lane = (int)threadIdx.x;
+    const float lut_val = lane < 16 ? ds_vload_f32(table + lane) : 0.0f;
+    for (long m = (long)blockIdx.y; m < M; m += (long)gridDim.y) {
+        const long id = (long)ds_vload_i32(tok + m * ts) - voff;
+        const bool valid = (id >= 0 && id < V);
+        if (E <= 192) {
+            const int i = lane * 8;
+            const bool active = (i < E);
+            uint32_t w = 0u;
+            uint16_t my_sc = 0u;
+            if (valid) {
+                bool got = false;
+                Nf4VramSlot* sl = nullptr;
+                uint64_t v1 = 0ull;
+                if (cache) {
+                    const uint32_t b = (uint32_t)(((uint64_t)id * 0x9E3779B97F4A7C15ull) >> cache_shift);
+                    sl = cache + b;
+                    uint64_t t1 = 0ull;
+                    if (lane == 0) {
+                        v1 = __hip_atomic_load(&sl->ver, __ATOMIC_ACQUIRE, __HIP_MEMORY_SCOPE_AGENT);
+                        t1 = __hip_atomic_load(&sl->tag, __ATOMIC_ACQUIRE, __HIP_MEMORY_SCOPE_AGENT);
+                    }
+                    const uint32_t v1_lo = __shfl_sync(0xffffffffull, (uint32_t)v1, 0);
+                    const uint32_t v1_hi = __shfl_sync(0xffffffffull, (uint32_t)(v1 >> 32), 0);
+                    v1 = ((uint64_t)v1_hi << 32) | (uint64_t)v1_lo;
+                    const int maybe_hit = __shfl_sync(
+                        0xffffffffull, (int)(((v1 & 1ull) == 0ull) && (t1 == (uint64_t)(id + 1))), 0);
+                    if (maybe_hit) {
+                        if (active) w = ds_vload_u32(&sl->codes[lane]);
+                        if (active && (lane & 3) == 0) my_sc = ds_vload_u16(&sl->scales[lane >> 2]);
+                        __scoped_atomic_thread_fence(__ATOMIC_ACQUIRE, __HIP_MEMORY_SCOPE_AGENT);
+                        int confirmed = 0;
+                        if (lane == 0) {
+                            const uint64_t v2 = __hip_atomic_load(&sl->ver, __ATOMIC_ACQUIRE,
+                                                                  __HIP_MEMORY_SCOPE_AGENT);
+                            const uint64_t t2 = __hip_atomic_load(&sl->tag, __ATOMIC_ACQUIRE,
+                                                                  __HIP_MEMORY_SCOPE_AGENT);
+                            confirmed = (v1 == v2 && t2 == (uint64_t)(id + 1)) ? 1 : 0;
+                        }
+                        got = (__shfl_sync(0xffffffffull, confirmed, 0) != 0);
+                    }
+                }
+                if (!got) {
+                    if (active) w = ds_vload_u32((const uint32_t*)(codes + id * rb + (i >> 1)));
+                    if (active && (lane & 3) == 0)
+                        my_sc = ds_vload_u16(sp_base + id * sp + (long)(i >> 5) * ss);
+                    if (sl && ((v1 & 1ull) == 0ull)) {
+                        int won = 0;
+                        if (lane == 0) {
+                            uint64_t exp = v1;
+                            won = __hip_atomic_compare_exchange_strong(
+                                      &sl->ver, &exp, v1 + 1ull,
+                                      __ATOMIC_ACQ_REL, __ATOMIC_RELAXED,
+                                      __HIP_MEMORY_SCOPE_AGENT) ? 1 : 0;
+                        }
+                        if (__shfl_sync(0xffffffffull, won, 0) != 0) {
+                            __scoped_atomic_thread_fence(__ATOMIC_RELEASE, __HIP_MEMORY_SCOPE_AGENT);
+                            if (active) sl->codes[lane] = w;
+                            if (active && (lane & 3) == 0) sl->scales[lane >> 2] = my_sc;
+                            if (lane == 0) sl->tag = (uint64_t)(id + 1);
+                            __scoped_atomic_thread_fence(__ATOMIC_RELEASE, __HIP_MEMORY_SCOPE_AGENT);
+                            if (lane == 0)
+                                __hip_atomic_store(&sl->ver, v1 + 2ull, __ATOMIC_RELEASE,
+                                                   __HIP_MEMORY_SCOPE_AGENT);
+                        }
+                    }
+                }
+            }
+            const uint16_t grp_sc = (uint16_t)__shfl_sync(0xffffffffull, (uint32_t)my_sc, lane & ~3);
+            const float sc = ds_f16(grp_sc);
+            uint64_t lo = 0ull, hi = 0ull;
+#pragma unroll
+            for (int e = 0; e < 4; ++e) {
+                const float v0 = __shfl_sync(0xffffffffull, lut_val, (int)((w >> (4 * e)) & 15u));
+                const float v1_f = __shfl_sync(0xffffffffull, lut_val, (int)((w >> (4 * (e + 4))) & 15u));
+                if (valid) {
+                    lo |= (uint64_t)ds_bf16(v0 * sc * mult) << (16 * e);
+                    hi |= (uint64_t)ds_bf16(v1_f * sc * mult) << (16 * e);
+                }
+            }
+            if (active) {
+                *(uint64_t*)(x + m * xp + i) = lo;
+                *(uint64_t*)(x + m * xp + i + 4) = hi;
+            }
+        } else {
+            for (int base = 0; base < E; base += 256) {
+                const int i = base + lane * 8;
+                const bool active = (i < E);
+                uint32_t w = 0u;
+                uint16_t my_sc = 0u;
+                if (valid) {
+                    if (active) w = ds_vload_u32((const uint32_t*)(codes + id * rb + (i >> 1)));
+                    if (active && (lane & 3) == 0)
+                        my_sc = ds_vload_u16(sp_base + id * sp + (long)(i >> 5) * ss);
+                }
+                const uint16_t grp_sc = (uint16_t)__shfl_sync(0xffffffffull, (uint32_t)my_sc, lane & ~3);
+                const float sc = ds_f16(grp_sc);
+                uint64_t lo = 0ull, hi = 0ull;
+#pragma unroll
+                for (int e = 0; e < 4; ++e) {
+                    const float v0 = __shfl_sync(0xffffffffull, lut_val, (int)((w >> (4 * e)) & 15u));
+                    const float v1_f = __shfl_sync(0xffffffffull, lut_val, (int)((w >> (4 * (e + 4))) & 15u));
+                    if (valid) {
+                        lo |= (uint64_t)ds_bf16(v0 * sc * mult) << (16 * e);
+                        hi |= (uint64_t)ds_bf16(v1_f * sc * mult) << (16 * e);
+                    }
+                }
+                if (active) {
+                    *(uint64_t*)(x + m * xp + i) = lo;
+                    *(uint64_t*)(x + m * xp + i + 4) = hi;
+                }
+            }
+        }
+    }
+    if (CH::on) r4d_chain_done();
+}
 /* Hot vec4 path: 4-bit unsigned LUT codes (NF4) with f16 scales and an f32 16-entry codebook,
  * when every 4-column block lies inside one scale group (G >= 4 && G % 4 == 0, e.g. G = 32).
  * Preloads the 16-entry table once into LDS via vector-cache loads (zero scalar loads behind
@@ -2204,6 +2447,27 @@ int embed_planes_body(const RadArgs* a, RadStream stream) {
     if (rad_tensor_numel(&tok) < M || !lin_step(tok, &ts)) return R4D_NO(RAD_E_SHAPE);
     /* vec4: E%4==0, codes rows 4-byte (8-bit) or 2-byte (4-bit) aligned, output rows 8-byte
      * aligned (xp even, x 8-byte aligned). Alignment of the bases is host-checked here. */
+    /* Single-wave (32-thread = 1 CTA/row) NF4 gather with intra-wave 8x scale dedup and
+     * lock-free raw-NF4 Hot-Ngram VRAM cache. Default ON for G==32, E%8==0; RADIANCE_NF4_WAVE32=0
+     * falls back to vec4. */
+    static const bool wave32_on = [] {
+        const char* v = std::getenv("RADIANCE_NF4_WAVE32");
+        return !(v && !std::strcmp(v, "0"));
+    }();
+    const bool wave32 = wave32_on && tab && cdt == RAD_U4 && sc.dtype == RAD_F16 &&
+                        tb.dtype == RAD_F32 && G == 32 && (E % 8 == 0) && rb > 0 &&
+                        (rb % 4 == 0) && (xp % 4 == 0) && (((uintptr_t)cd.data & 3u) == 0) &&
+                        (((uintptr_t)x.data & 7u) == 0);
+    if (wave32) {
+        uint32_t cshift = 44u;
+        Nf4VramSlot* cache = nf4_vram_cache_get(cd.data, E, V, &cshift, stream);
+        return R4D_CH_EMIT(ds_chain(a, M), stream, embed_planes_wave32_u4_f16_f32_kernel<CH>,
+                           dim3(1u, grid_rows(M)), dim3(32u), 0,
+                           (const int32_t*)tok.data, ts, (const uint8_t*)cd.data, rb,
+                           (const uint16_t*)sc.data, (long)sc.stride[0], (long)sc.stride[1],
+                           (const float*)tb.data, (uint16_t*)x.data, xp, (int)E, V, voff, mult, M,
+                           cache, cshift);
+    }
     const char* vec8_env = std::getenv("RADIANCE_NF4_VEC8");
     /* Opt-in via RADIANCE_NF4_VEC8=1 (default OFF: vec4 beats vec8 by +3.96 tok/s on 103 GiB RAM
      * PCIe NF4 Engram gathers on 4x R9700). */

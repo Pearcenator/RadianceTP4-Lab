@@ -374,7 +374,8 @@ int Mover::init(const Program& prog, const Plan& plan, const MoverConfig& cfg, P
                                               RAD_ALIGN_UNIT);
     }
 
-    /* ---- Two-frontier opposing-ends arena per pooled expert kind ---------------------------- */
+    /* ---- Shared VRAM & host arena per pooled expert kind (2-frontier for 2 classes,
+     * strip-tiled N-class pool for >=3 classes) --------------------------------------------- */
     std::map<int, std::shared_ptr<ByteArena>> arena_by_kind;
     std::map<int, std::shared_ptr<HostArena>> host_arena_by_kind;
     std::vector<int> arena_side(plan.classes.size(), -1);
@@ -384,19 +385,17 @@ int Mover::init(const Program& prog, const Plan& plan, const MoverConfig& cfg, P
             if (plan.classes[c].pooled) by_kind[plan.classes[c].kind].push_back(c);
 
         for (auto& [kind, cls] : by_kind) {
-            if (cls.size() != 2) {
-                RAD_ERR("mover: pooled kind %d has %zu size classes; opposing-ends arena packs exactly two",
+            if (cls.size() < 2) {
+                RAD_ERR("mover: pooled kind %d has %zu size classes; pooled arena requires >= 2",
                         kind, cls.size());
                 return RAD_E_INVAL;
             }
-            /* Side 0 = smaller stride (e.g. 3-bit, left edge); Side 1 = larger stride (4-bit, right). */
-            if (plan.classes[cls[0]].stride > plan.classes[cls[1]].stride)
-                std::swap(cls[0], cls[1]);
-            const size_t c0 = cls[0], c1 = cls[1];
-            const SlabClass& sc0 = plan.classes[c0];
-            const SlabClass& sc1 = plan.classes[c1];
-            arena_side[c0] = 0;
-            arena_side[c1] = 1;
+            /* Sort ascending by stride: index 0 = narrowest (e.g. u2/u3), back() = widest (u4). */
+            std::sort(cls.begin(), cls.end(), [&](size_t a, size_t b) {
+                return plan.classes[a].stride < plan.classes[b].stride;
+            });
+            for (size_t i = 0; i < cls.size(); ++i) arena_side[cls[i]] = (int)i;
+            const bool paged = (cls.size() > 2);
 
             int64_t exact = 0, need = 0, total_res = 0;
             for (size_t c : cls) {
@@ -427,12 +426,15 @@ int Mover::init(const Program& prog, const Plan& plan, const MoverConfig& cfg, P
                 return RAD_E_NOMEM;
             }
             auto ar = std::make_shared<ByteArena>();
-            ar->widest = std::max(sc0.stride, sc1.stride);
+            ar->widest = plan.classes[cls.back()].stride;
             ar->own_bytes = own;
-            ar->klass[0] = (int)c0;
-            ar->klass[1] = (int)c1;
+            ar->paged = paged;
+            ar->klass[0] = (int)cls.front();
+            ar->klass[1] = (int)cls.back();
+            ar->klasses.reserve(cls.size());
+            for (size_t c : cls) ar->klasses.push_back((int)c);
 
-            /* One shared shadow runway (held once for both classes instead of twice): full
+            /* One shared shadow runway (held once for all classes instead of per class): full
              * RAD_PLACE_SHADOW_SLOTS widest slots so recalls never leave the arena starved. */
             const int64_t sh_slots =
                 plan.dynamic
@@ -442,10 +444,6 @@ int Mover::init(const Program& prog, const Plan& plan, const MoverConfig& cfg, P
             int64_t mid_sh = sh_slots * ar->widest;
             if (own - need < mid_sh) mid_sh = own - need;
             ar->mid_shadow = mid_sh;
-            /* Match one class's turnover ceiling (RAD_PLACE_TURNOVER_SLOTS widest = half of
-             * two unpooled classes' 2x turnover), capped at 320 MiB/rank so large unsharded
-             * experts on 16 GB cards never dump ~1 GiB of hot lent experts on a transient burst
-             * while sharded experts on 32 GB cards still get the full 160-slot ceiling. */
             const int64_t max_turn_bytes =
                 std::min<int64_t>(RAD_PLACE_TURNOVER_SLOTS * ar->widest, (int64_t)320 << 20);
             const int64_t turn_cap_slots =
@@ -458,62 +456,103 @@ int Mover::init(const Program& prog, const Plan& plan, const MoverConfig& cfg, P
                 turn_cap_slots, std::max<int64_t>(cfg.turnover_floor / 2, 8));
             ar->turn_now = cfg.turnover_adaptive ? floor_slots * ar->widest : ar->turn_max;
 
-            /* Optimal low-waste lent strip width in [2*widest, 6*widest] minimizing max waste
-             * across both strides to keep lent-strip rounding waste low. */
-            const int64_t lo_seg = 2 * ar->widest;
-            const int64_t hi_seg = 6 * ar->widest;
-            int64_t best_seg = align_up(lo_seg, RAD_ALIGN_UNIT);
-            double best_waste = 1.0;
-            auto try_seg = [&](int64_t raw) {
-                const int64_t seg = align_up(raw, RAD_ALIGN_UNIT);
-                if (seg < lo_seg || seg > hi_seg) return;
-                const double w0 = (double)(seg % sc0.stride) / (double)seg;
-                const double w1 = (double)(seg % sc1.stride) / (double)seg;
-                const double w = std::max(w0, w1);
-                if (w < best_waste - 1e-6 || (std::fabs(w - best_waste) <= 1e-6 && seg < best_seg)) {
-                    best_waste = w;
-                    best_seg = seg;
+            /* Optimal low-waste strip width minimizing max waste across ALL pooled classes. */
+            auto pick_best_seg = [&](int64_t lo_s, int64_t hi_s, int64_t cap_bytes,
+                                     const std::vector<int64_t>* init_counts,
+                                     double* out_waste) -> int64_t {
+                int64_t best = align_up(lo_s, RAD_ALIGN_UNIT);
+                double best_w = 2.0;
+                auto check = [&](int64_t raw) {
+                    const int64_t seg = align_up(raw, RAD_ALIGN_UNIT);
+                    if (seg < lo_s || seg > hi_s || seg < ar->widest) return;
+                    if (init_counts) {
+                        int64_t need_st = 0;
+                        for (size_t c : cls) {
+                            const int64_t per = seg / plan.classes[c].stride;
+                            if (per <= 0) return;
+                            need_st += ((*init_counts)[c] + per - 1) / per;
+                        }
+                        if (need_st * seg > cap_bytes) return;
+                    }
+                    double w = 0.0;
+                    for (size_t c : cls) {
+                        const double wc = (double)(seg % plan.classes[c].stride) / (double)seg;
+                        if (wc > w) w = wc;
+                    }
+                    if (w < best_w - 1e-6 || (std::fabs(w - best_w) <= 1e-6 && seg < best)) {
+                        best_w = w;
+                        best = seg;
+                    }
+                };
+                for (size_t c : cls)
+                    for (int m = 1; m <= 12; ++m) check((int64_t)m * plan.classes[c].stride);
+                if (best_w > 1.5) {
+                    best = align_up(ar->widest, RAD_ALIGN_UNIT);
+                    best_w = 0.0;
+                    for (size_t c : cls)
+                        best_w = std::max(best_w, (double)(best % plan.classes[c].stride) / (double)best);
                 }
+                if (out_waste) *out_waste = best_w;
+                return best;
             };
-            for (int m = 1; m <= 8; ++m) {
-                try_seg((int64_t)m * sc0.stride);
-                try_seg((int64_t)m * sc1.stride);
+            double best_waste = 1.0;
+            ar->seg_bytes = pick_best_seg(2 * ar->widest, 6 * ar->widest, INT64_MAX, nullptr, &best_waste);
+
+            if (paged) {
+                ar->free_extents = { ByteArena::Extent{ 0, own } };
+                ar->free_bytes = own;
             }
-            ar->seg_bytes = best_seg;
 
             ar->base = (char*)reserve("expert arena", own + RAD_ALIGN_UNIT, RAD_MEM_DEVICE);
             if (!ar->base) {
-                RAD_ERR("mover: no VRAM for two-frontier expert arena of %s", humanb(own).c_str());
+                RAD_ERR("mover: no VRAM for pooled expert arena of %s", humanb(own).c_str());
                 return RAD_E_NOMEM;
             }
             arena_by_kind[kind] = ar;
-            RAD_INFO("mover: two-frontier expert arena %s: side0 %s (%lld res, %s) <- mid %s "
-                     "(shadow %s) -> side1 %s (%lld res, %s); lent strip %s (max waste %.2f%%)",
-                     humanb(own).c_str(), sc0.name.c_str(), (long long)n_slab[c0],
-                     humanb(sc0.stride).c_str(), humanb(own - need).c_str(),
-                     humanb(ar->mid_shadow).c_str(), sc1.name.c_str(), (long long)n_slab[c1],
-                     humanb(sc1.stride).c_str(), humanb(ar->seg_bytes).c_str(),
-                     best_waste * 100.0);
+            if (!paged) {
+                const SlabClass& sc0 = plan.classes[cls[0]];
+                const SlabClass& sc1 = plan.classes[cls[1]];
+                RAD_INFO("mover: two-frontier expert arena %s: side0 %s (%lld res, %s) <- mid %s "
+                         "(shadow %s) -> side1 %s (%lld res, %s); lent strip %s (max waste %.2f%%)",
+                         humanb(own).c_str(), sc0.name.c_str(), (long long)n_slab[cls[0]],
+                         humanb(sc0.stride).c_str(), humanb(own - need).c_str(),
+                         humanb(ar->mid_shadow).c_str(), sc1.name.c_str(), (long long)n_slab[cls[1]],
+                         humanb(sc1.stride).c_str(), humanb(ar->seg_bytes).c_str(),
+                         best_waste * 100.0);
+            } else {
+                RAD_INFO("mover: N-class extent expert arena %s (%zu classes, free slack %s, "
+                         "shadow %s, lent strip %s max waste %.2f%%)",
+                         humanb(own).c_str(), cls.size(), humanb(own - need).c_str(),
+                         humanb(ar->mid_shadow).c_str(), humanb(ar->seg_bytes).c_str(),
+                         best_waste * 100.0);
+            }
 
-            /* Symmetric two-frontier pinned host arena for this pooled kind: side 0 packs right
-             * from `base`, side 1 packs left from `base + own_bytes`. Any spare_host becomes
-             * shared host middle buffer, and cross-class swaps self-fund in host RAM even when
-             * spare_host == 0 or one side started with 0 host slots. */
-            const int64_t host_need = n_pool[c0] * sc0.stride + n_pool[c1] * sc1.stride;
-            const int64_t host_max_extra = n_slab[c0] * sc0.stride + n_slab[c1] * sc1.stride;
+            /* Symmetric pinned host arena for this pooled kind (2-frontier for 2 classes,
+             * coalescing extent pool for >=3 classes with 0% packing waste). */
+            int64_t host_need = 0, host_max_extra = 0;
+            for (size_t c : cls) {
+                host_need      += n_pool[c] * plan.classes[c].stride;
+                host_max_extra += n_slab[c] * plan.classes[c].stride;
+            }
             const int64_t host_extra = plan.dynamic
                                            ? std::min<int64_t>(host_max_extra, spare_host)
                                            : 0;
             const int64_t host_own = host_need + host_extra;
             auto har = std::make_shared<HostArena>();
             har->widest = ar->widest;
+            har->paged = paged;
+            har->klass[0] = (int)cls.front();
+            har->klass[1] = (int)cls.back();
+            har->klasses = ar->klasses;
             har->own_bytes = host_own;
-            har->klass[0] = (int)c0;
-            har->klass[1] = (int)c1;
+            if (paged && host_own > 0) {
+                har->free_extents = { HostArena::Extent{ 0, host_own } };
+                har->free_bytes = host_own;
+            }
             if (host_own > 0) {
                 har->base = (char*)reserve("expert host arena", host_own, RAD_MEM_HOST_PINNED);
                 if (!har->base) {
-                    RAD_ERR("mover: no pinned host memory for two-frontier expert host arena (%s)",
+                    RAD_ERR("mover: no pinned host memory for pooled expert host arena (%s)",
                             humanb(host_own).c_str());
                     return RAD_E_NOMEM;
                 }
@@ -526,9 +565,9 @@ int Mover::init(const Program& prog, const Plan& plan, const MoverConfig& cfg, P
                 spare_host = std::max<int64_t>(0, spare_host - used_extra - RAD_ALIGN_UNIT);
             }
             host_arena_by_kind[kind] = har;
-            RAD_INFO("mover: two-frontier host arena %s: side0 %lld + side1 %lld pooled slots, "
-                     "shared host middle %s",
-                     humanb(host_own).c_str(), (long long)n_pool[c0], (long long)n_pool[c1],
+            RAD_INFO("mover: %s host arena %s (%zu classes, shared host slack %s)",
+                     paged ? "N-class extent" : "two-frontier",
+                     humanb(host_own).c_str(), cls.size(),
                      humanb(std::max<int64_t>(0, host_own - host_need)).c_str());
         }
     }
@@ -550,18 +589,27 @@ int Mover::init(const Program& prog, const Plan& plan, const MoverConfig& cfg, P
             cp.arena_side = side;
             cp.own_cap = own_cap;
             cp.n_own = n_init;
-            cp.n_floor = sc.n_stage;          /* residents float freely across the arena */
-            cp.n_fixed = own_cap;             /* segment 0 is [0, own_cap); flex is >= own_cap */
-            cp.n_work = 0;                    /* shared middle buffer replaces per-class n_work */
+            cp.n_floor = sc.n_stage;
+            cp.n_fixed = own_cap;
+            cp.n_work = 0;
             cp.n_turn = 0;
             cp.turn_now = 0;
             cp.strip_idx.assign(1, -1);
             cp.slab.init(n_init, sc.stride, own_cap);
-            ar->used[side] = n_init * sc.stride;
+            if (!ar->paged) {
+                ar->used[side] = n_init * sc.stride;
+            } else {
+                cp.own_off.assign((size_t)own_cap, -1);
+                for (int64_t s = 0; s < n_init; ++s) {
+                    const int64_t o = ar->alloc_extent(sc.stride);
+                    if (o < 0) return RAD_E_NOMEM;
+                    cp.own_off[(size_t)s] = o;
+                }
+            }
             if (reserve_stage) {
                 cp.layer_stage_slots.reserve((size_t)sc.n_stage);
                 for (int64_t s = n_slab[c]; s < n_init; ++s) cp.layer_stage_slots.push_back(s);
-                cp.n_floor = n_init;          /* staging slots pinned until end of stage range */
+                cp.n_floor = n_init;
             }
             total_slab += n_init;
             if (side == 0) {
@@ -575,7 +623,18 @@ int Mover::init(const Program& prog, const Plan& plan, const MoverConfig& cfg, P
             cp.p_own = n_pool[c];
             total_pool += n_pool[c];
             cp.pool.init(n_pool[c], sc.stride, cp.pool_own_cap);
-            if (har) har->used[side] = n_pool[c] * sc.stride;
+            if (har) {
+                if (!har->paged) {
+                    har->used[side] = n_pool[c] * sc.stride;
+                } else {
+                    cp.pool_off.assign((size_t)cp.pool_own_cap, -1);
+                    for (int64_t s = 0; s < n_pool[c]; ++s) {
+                        const int64_t o = har->alloc_extent(sc.stride);
+                        if (o < 0) return RAD_E_NOMEM;
+                        cp.pool_off[(size_t)s] = o;
+                    }
+                }
+            }
             continue;
         }
 
@@ -2190,9 +2249,9 @@ int Mover::lend_from(int lender, const std::vector<LoanStrip>& strips) {
         const ClassPools& cp = pools_[c];
         if (cp.arena) {
             if (cp.arena_side != 0) continue;
-            const int c1 = cp.arena->klass[1];
-            const int64_t btot = want_bytes[c] +
-                                 ((c1 >= 0 && (size_t)c1 < nc) ? want_bytes[(size_t)c1] : 0);
+            int64_t btot = 0;
+            for (int ck : cp.arena->klasses)
+                if (ck >= 0 && (size_t)ck < nc) btot += want_bytes[(size_t)ck];
             want_bytes[c] = btot;
             weight[c] = (double)btot * plan_->classes[c].loan_weight;
         } else if (cp.stride > 0) {
@@ -2712,7 +2771,7 @@ void Mover::publish_gap() {
 }
 
 bool Mover::frontier_advance(ClassPools& cp, bool allow_shadow) {
-    if (!cp.arena || cp.n_own >= cp.own_cap) return false;
+    if (!cp.arena || cp.arena->paged || cp.n_own >= cp.own_cap) return false;
     ByteArena& ar = *cp.arena;
     const int64_t floor = allow_shadow ? 0 : ar.mid_shadow;
     if (ar.gap() - cp.stride < floor) return false;
@@ -2726,7 +2785,7 @@ bool Mover::frontier_advance(ClassPools& cp, bool allow_shadow) {
 }
 
 void Mover::frontier_retreat(ClassPools& cp) {
-    if (!cp.arena) return;
+    if (!cp.arena || cp.arena->paged) return;
     const int64_t keep = std::max(cp.n_floor, cp.slab.top_held(0) + 1);
     bool moved = false;
     while (cp.n_own > keep) {
@@ -2798,6 +2857,57 @@ int64_t Mover::slab_take(ClassPools& cp, bool allow_shadow, bool allow_flex,
         }
         return where ? cp.slab.take_where(where) : cp.slab.take();
     }
+    if (cp.arena->paged) {
+        ByteArena& ar = *cp.arena;
+        auto take_own = [&](bool shadow_ok) -> int64_t {
+            const int64_t floor = shadow_ok ? 0 : ar.mid_shadow;
+            if (ar.gap() - cp.stride < floor) return -1;
+            const int64_t off = ar.alloc_extent(cp.stride);
+            if (off < 0) return -1;
+            int64_t s = cp.slab.take_where([&](int64_t x) {
+                return !cp.is_flex(x) && (!where || where(x));
+            });
+            if (s < 0 && cp.n_own < cp.own_cap && (!where || where(cp.n_own))) {
+                ++cp.n_own;
+                cp.slab.set_target(0, cp.n_own);
+                s = cp.slab.take_where([&](int64_t x) {
+                    return !cp.is_flex(x) && (!where || where(x));
+                });
+            }
+            if (s < 0) {
+                ar.free_extent(off, cp.stride);
+                return -1;
+            }
+            cp.own_off[(size_t)s] = off;
+            ++stats_.pool_claims;
+            stats_.pool_claimed_bytes += (uint64_t)cp.stride;
+            publish_gap();
+            return s;
+        };
+        /* 1. Own VRAM above mid_shadow. */
+        int64_t s = take_own(/*shadow_ok=*/false);
+        if (s >= 0) return s;
+        /* 2. Covered lent strips before dipping into mid_shadow. */
+        if (allow_flex) {
+            s = cp.slab.take_where([&](int64_t x) {
+                return cp.is_flex(x) && (!where || where(x));
+            });
+            if (s >= 0) return s;
+            if (strip_claim(cp)) {
+                s = cp.slab.take_where([&](int64_t x) {
+                    return cp.is_flex(x) && (!where || where(x));
+                });
+                if (s >= 0) return s;
+            }
+        }
+        /* 3. Last resort: dip into mid_shadow. */
+        if (allow_shadow) {
+            s = take_own(/*shadow_ok=*/true);
+            if (s >= 0) return s;
+            ++stats_.pool_starved_full;
+        }
+        return -1;
+    }
     /* 1. Prefer an in-region hole nearest the outer edge (SlotPool min-heap, segment 0). */
     int64_t s = cp.slab.take_where([&](int64_t x) {
         return !cp.is_flex(x) && (!where || where(x));
@@ -2837,20 +2947,80 @@ int64_t Mover::slab_take(ClassPools& cp, bool allow_shadow, bool allow_flex,
 }
 
 void Mover::slab_give(ClassPools& cp, int64_t slot) {
+    if (cp.arena && cp.arena->paged && !cp.is_flex(slot) && slot >= 0 &&
+        (size_t)slot < cp.own_off.size() && cp.own_off[(size_t)slot] >= 0) {
+        cp.arena->free_extent(cp.own_off[(size_t)slot], cp.stride);
+        cp.own_off[(size_t)slot] = -1;
+        ++stats_.pool_returns;
+        publish_gap();
+    }
     cp.slab.add_free(slot);
     if (!cp.arena) return;
-    if (!cp.is_flex(slot)) frontier_retreat(cp);
-    else strip_release(cp, slot);
+    if (cp.is_flex(slot)) strip_release(cp, slot);
+    else if (!cp.arena->paged) frontier_retreat(cp);
 }
 
-/* Proactive async frontier compaction: moves idle resident units sitting at the frontier down
- * into the lowest in-region free holes via normal quarantined Move::Kind::Migrate (D2D copy).
- * Zero synchronous GPU stalls, zero races, keeps deep holes from pinning the middle buffer. */
+/* Proactive async frontier/extent compaction: in 2-frontier mode moves frontier units down
+ * into lower holes; in paged N-class mode relocates highest-offset residents into strictly
+ * lower free extents via normal quarantined DMA Move::Kind::Migrate to coalesce free space. */
 int Mover::compact_frontier(ClassPools& cp, int max_moves, HeatEngine* heat) {
     if (!cp.arena || !compute_ || !mover_ || max_moves <= 0) return 0;
-    if (cp.n_own <= cp.n_floor || cp.slab.seg_free(0) <= 0) return 0;
     const int klass_id = class_index(cp);
     if (klass_id < 0) return 0;
+    if (cp.arena->paged) {
+        ByteArena& ar = *cp.arena;
+        if (ar.free_extents.size() < 2) return 0;
+        std::vector<std::pair<int64_t, int32_t>> cands;
+        for (int32_t u = 0; u < (int32_t)unit_.size(); ++u) {
+            const UnitState& us = unit_[(size_t)u];
+            if (us.klass != klass_id || us.slab_slot < 0 || cp.is_flex(us.slab_slot)) continue;
+            if (us.tier != Tier::VRAM || us.site != Site::Device || unit_in_flight(u)) continue;
+            if (heat && heat->busy(u)) continue;
+            const int64_t off = cp.own_off[(size_t)us.slab_slot];
+            if (off >= 0) cands.emplace_back(off, u);
+        }
+        std::sort(cands.begin(), cands.end(),
+                  [](const auto& a, const auto& b) { return a.first > b.first; });
+        int moved = 0;
+        for (const auto& [off, u] : cands) {
+            if (moved >= max_moves) break;
+            const int64_t new_off = ar.alloc_extent(cp.stride, /*max_off=*/off);
+            if (new_off < 0) break;
+            int64_t hole = cp.slab.take_where([&](int64_t s) { return !cp.is_flex(s); });
+            if (hole < 0 && cp.n_own < cp.own_cap) {
+                ++cp.n_own;
+                cp.slab.set_target(0, cp.n_own);
+                hole = cp.slab.take_where([&](int64_t s) { return !cp.is_flex(s); });
+            }
+            if (hole < 0) {
+                ar.free_extent(new_off, cp.stride);
+                break;
+            }
+            cp.own_off[(size_t)hole] = new_off;
+            const int rec = free_move_record();
+            if (rec < 0 || check_compute() < 0) {
+                if (rec < 0) ++stats_.no_record;
+                slab_give(cp, hole);
+                break;
+            }
+            const UnitState& us = unit_[(size_t)u];
+            queue_move_copy(cp.slot_ptr(hole), cp.slot_ptr(us.slab_slot), us.bytes, rec);
+            Move& m = moves_[(size_t)rec];
+            m.state = Move::State::Copying;
+            m.kind = Move::Kind::Migrate;
+            m.unit = u;
+            m.slab_slot = us.slab_slot;
+            m.pool_slot = -1;
+            m.to_slot = hole;
+            ++copying_[(size_t)u];
+            if (heat) heat->set_busy(u, true);
+            ++stats_.pool_squeezes;
+            ++moved;
+        }
+        if (moved > 0) publish_gap();
+        return moved;
+    }
+    if (cp.n_own <= cp.n_floor || cp.slab.seg_free(0) <= 0) return 0;
 
     /* Index own-region residents near the top for O(1) lookup. */
     const int64_t top0 = cp.n_own - 1;
@@ -2899,7 +3069,7 @@ std::vector<Mover::HostArena*> Mover::host_arenas() const {
 }
 
 bool Mover::host_frontier_advance(ClassPools& cp) {
-    if (!cp.host_arena || cp.p_own >= cp.pool_own_cap) return false;
+    if (!cp.host_arena || cp.host_arena->paged || cp.p_own >= cp.pool_own_cap) return false;
     HostArena& har = *cp.host_arena;
     if (har.gap() < cp.stride) return false;
     ++cp.p_own;
@@ -2910,7 +3080,7 @@ bool Mover::host_frontier_advance(ClassPools& cp) {
 }
 
 void Mover::host_frontier_retreat(ClassPools& cp) {
-    if (!cp.host_arena) return;
+    if (!cp.host_arena || cp.host_arena->paged) return;
     const int64_t keep = cp.pool.top_held(0) + 1;
     bool moved = false;
     while (cp.p_own > keep) {
@@ -2924,6 +3094,24 @@ void Mover::host_frontier_retreat(ClassPools& cp) {
 }
 
 int64_t Mover::pool_take(ClassPools& cp, const std::function<bool(int64_t)>& where) {
+    if (cp.host_arena && cp.host_arena->paged) {
+        HostArena& har = *cp.host_arena;
+        const int64_t off = har.alloc_extent(cp.stride);
+        if (off < 0) return -1;
+        int64_t g = where ? cp.pool.take_where(where) : cp.pool.take();
+        if (g < 0 && cp.p_own < cp.pool_own_cap && (!where || where(cp.p_own))) {
+            ++cp.p_own;
+            cp.pool.set_target(0, cp.p_own);
+            g = where ? cp.pool.take_where(where) : cp.pool.take();
+        }
+        if (g < 0) {
+            har.free_extent(off, cp.stride);
+            return -1;
+        }
+        cp.pool_off[(size_t)g] = off;
+        ++pool_ranges_epoch_;
+        return g;
+    }
     int64_t g = where ? cp.pool.take_where(where) : cp.pool.take();
     if (g >= 0 || !cp.host_arena) return g;
     if (!where || where(cp.p_own)) {
@@ -2936,21 +3124,79 @@ int64_t Mover::pool_take(ClassPools& cp, const std::function<bool(int64_t)>& whe
 }
 
 void Mover::pool_give(ClassPools& cp, int64_t slot) {
+    if (cp.host_arena && cp.host_arena->paged && slot >= 0 &&
+        (size_t)slot < cp.pool_off.size() && cp.pool_off[(size_t)slot] >= 0) {
+        cp.host_arena->free_extent(cp.pool_off[(size_t)slot], cp.stride);
+        cp.pool_off[(size_t)slot] = -1;
+        ++pool_ranges_epoch_;
+    }
     cp.pool.add_free(slot);
-    if (cp.host_arena) host_frontier_retreat(cp);
+    if (cp.host_arena && !cp.host_arena->paged) host_frontier_retreat(cp);
 }
 
-/* Proactive host-arena frontier compaction: copies pinned host weights from near the host
- * frontier into the lowest free host slot (CPU DDR memcpy, zero PCIe traffic), then quarantines
- * the old slot on compute_ via Move::Kind::HostMigrate so no in-flight zero-copy kernel reads it. */
+/* Proactive host-arena frontier/extent compaction. */
 int Mover::compact_host_frontier(ClassPools& cp, int max_moves, HeatEngine* heat) {
     if (!cp.host_arena || !compute_ || max_moves <= 0) return 0;
-    /* Defer CPU host-slot compaction while an async prefill stage list may still be reading pool
-     * slots, because stage_read_ is not ordered behind compute_'s HostMigrate quarantine. */
     if (stage_pending()) return 0;
-    if (cp.p_own <= 0 || cp.pool.seg_free(0) <= 0) return 0;
     const int klass_id = class_index(cp);
     if (klass_id < 0) return 0;
+    if (cp.host_arena->paged) {
+        HostArena& har = *cp.host_arena;
+        if (har.free_extents.size() < 2) return 0;
+        std::vector<std::pair<int64_t, int32_t>> cands;
+        for (int32_t u = 0; u < (int32_t)unit_.size(); ++u) {
+            const UnitState& us = unit_[(size_t)u];
+            if (us.klass != klass_id || us.pool_slot < 0) continue;
+            if (unit_in_flight(u) || (heat && heat->busy(u))) continue;
+            const int64_t off = cp.pool_off[(size_t)us.pool_slot];
+            if (off >= 0) cands.emplace_back(off, u);
+        }
+        std::sort(cands.begin(), cands.end(),
+                  [](const auto& a, const auto& b) { return a.first > b.first; });
+        int moved = 0;
+        for (const auto& [off, u] : cands) {
+            if (moved >= max_moves) break;
+            const int64_t new_off = har.alloc_extent(cp.stride, /*max_off=*/off);
+            if (new_off < 0) break;
+            int64_t hole = cp.pool.take();
+            if (hole < 0 && cp.p_own < cp.pool_own_cap) {
+                ++cp.p_own;
+                cp.pool.set_target(0, cp.p_own);
+                hole = cp.pool.take();
+            }
+            if (hole < 0) {
+                har.free_extent(new_off, cp.stride);
+                break;
+            }
+            cp.pool_off[(size_t)hole] = new_off;
+            const int rec = free_move_record();
+            if (rec < 0) {
+                ++stats_.no_record;
+                pool_give(cp, hole);
+                break;
+            }
+            UnitState& us = unit_[(size_t)u];
+            const int64_t slot = us.pool_slot;
+            std::memcpy(cp.pool_ptr(hole), cp.pool_ptr(slot), (size_t)us.bytes);
+            Move& m = moves_[(size_t)rec];
+            m.state = Move::State::Published;
+            m.kind = Move::Kind::HostMigrate;
+            m.unit = u;
+            m.slab_slot = -1;
+            m.pool_slot = slot;
+            m.to_slot = hole;
+            us.pool_slot = hole;
+            if (us.tier == Tier::HostPinned) republish(u);
+            if (heat) heat->set_busy(u, true);
+            ++moved;
+        }
+        if (moved > 0) {
+            ++pool_ranges_epoch_;
+            rad_dev_host_wrote();
+        }
+        return moved;
+    }
+    if (cp.p_own <= 0 || cp.pool.seg_free(0) <= 0) return 0;
 
     const int64_t top0 = cp.p_own - 1;
     const int64_t scan_lo = std::max<int64_t>(0, top0 - (int64_t)max_moves * 4);
@@ -2996,14 +3242,15 @@ int Mover::compact_host_frontier(ClassPools& cp, int max_moves, HeatEngine* heat
 }
 
 int Mover::balance_arena(ByteArena& ar, HeatEngine* heat, bool* touched) {
-    const int k0 = ar.klass[0], k1 = ar.klass[1];
-    if (k0 < 0 || k1 < 0) return RAD_OK;
-    ClassPools& cp0 = pools_[(size_t)k0];
-    ClassPools& cp1 = pools_[(size_t)k1];
+    if (ar.klasses.empty()) return RAD_OK;
+    const int64_t min_stride = pools_[(size_t)ar.klasses.front()].stride;
+    auto in_arena = [&](int32_t uk) -> bool {
+        return uk >= 0 && (size_t)uk < pools_.size() && pools_[(size_t)uk].arena.get() == &ar;
+    };
     bool drained = false;
 
     /* 1. Empty any lent strip whose `need` exceeds its lender's current loan (copyless drops). */
-    for (int ki : { k0, k1 }) {
+    for (int ki : ar.klasses) {
         ClassPools& cp = pools_[(size_t)ki];
         if (!cp.strand_check) continue;
         bool left = false;
@@ -3035,29 +3282,37 @@ int Mover::balance_arena(ByteArena& ar, HeatEngine* heat, bool* touched) {
         if (drained) *touched = true;
     }
 
-    /* 2. Demand-gated async frontier compaction: let 1-3 interior holes stay as zero-cost
-     * landing pads for same-class promotions; only compact when the shared middle gap is low
-     * and trapped holes behind a frontier actually need to return to the middle. */
-    for (int ki : { k0, k1 }) {
+    /* 2. Demand-gated async frontier/extent compaction. */
+    for (int ki : ar.klasses) {
         ClassPools& cp = pools_[(size_t)ki];
-        if ((cp.slab.seg_free(0) >= 2 && ar.gap() < ar.mid_shadow) ||
-            (cp.slab.seg_free(0) >= 1 && ar.gap() < 4 * ar.widest)) {
-            const int n_comp = (ar.gap() < ar.mid_shadow / 2) ? 4 : 2;
-            if (compact_frontier(cp, n_comp, heat) > 0) *touched = true;
+        if (!ar.paged) {
+            if ((cp.slab.seg_free(0) >= 2 && ar.gap() < ar.mid_shadow) ||
+                (cp.slab.seg_free(0) >= 1 && ar.gap() < 4 * ar.widest)) {
+                const int n_comp = (ar.gap() < ar.mid_shadow / 2) ? 4 : 2;
+                if (compact_frontier(cp, n_comp, heat) > 0) *touched = true;
+            }
+        } else if (ar.free_extents.size() >= 2 && ar.largest_free() < 2 * ar.widest) {
+            if (compact_frontier(cp, 2, heat) > 0) *touched = true;
         }
-        if (cp.host_arena &&
-            ((cp.pool.seg_free(0) >= 2 && cp.host_arena->gap() < 4 * cp.host_arena->widest) ||
-             (cp.pool.seg_free(0) >= 1 && cp.host_arena->gap() < cp.host_arena->widest))) {
-            if (compact_host_frontier(cp, 8, heat) > 0) *touched = true;
+        if (cp.host_arena) {
+            if (!cp.host_arena->paged) {
+                if ((cp.pool.seg_free(0) >= 2 && cp.host_arena->gap() < 4 * cp.host_arena->widest) ||
+                    (cp.pool.seg_free(0) >= 1 && cp.host_arena->gap() < cp.host_arena->widest)) {
+                    if (compact_host_frontier(cp, 8, heat) > 0) *touched = true;
+                }
+            } else if (cp.host_arena->free_extents.size() >= 2 &&
+                       cp.host_arena->largest_free() < 2 * cp.host_arena->widest) {
+                if (compact_host_frontier(cp, 4, heat) > 0) *touched = true;
+            }
         }
     }
 
-    /* 3. Compute shared middle + lent runway and adaptive turnover (held ONCE for both classes). */
+    /* 3. Compute shared middle + lent runway and adaptive turnover (held ONCE for all classes). */
     int64_t pending_own_bytes = 0, pending_flex_bytes = 0;
     for (const Move& m : moves_) {
         if (m.state == Move::State::Free || m.unit < 0 || m.slab_slot < 0) continue;
         const int32_t uk = unit_[(size_t)m.unit].klass;
-        if (uk != k0 && uk != k1) continue;
+        if (!in_arena(uk)) continue;
         const ClassPools& cp = pools_[(size_t)uk];
         if (!m.frees_slab()) continue;
         if (!cp.is_flex(m.slab_slot)) pending_own_bytes += cp.stride;
@@ -3065,7 +3320,8 @@ int Mover::balance_arena(ByteArena& ar, HeatEngine* heat, bool* touched) {
     }
     if (cfg_.turnover_adaptive) {
         const MoverAux& aux = mover_aux(this);
-        const bool ar_boost = aux.boost(k0) > 0 || aux.boost(k1) > 0 || turn_boost_ > 0;
+        bool ar_boost = (turn_boost_ > 0);
+        for (int ki : ar.klasses) if (aux.boost(ki) > 0) ar_boost = true;
         const int64_t floor_b = std::min<int64_t>(
             ar.turn_max, std::max<int64_t>(cfg_.turnover_floor / 2, 8) * ar.widest);
         const int64_t want_b = ar_boost
@@ -3081,11 +3337,10 @@ int Mover::balance_arena(ByteArena& ar, HeatEngine* heat, bool* touched) {
         ar.turn_now = ar.turn_max;
     }
 
-    const int64_t free_own_bytes =
-        cp0.slab.seg_free(0) * cp0.stride + cp1.slab.seg_free(0) * cp1.stride;
-    int64_t free_flex_slots_bytes = 0;
-    for (int ki : { k0, k1 }) {
+    int64_t free_own_bytes = 0, free_flex_slots_bytes = 0;
+    for (int ki : ar.klasses) {
         const ClassPools& cp = pools_[(size_t)ki];
+        if (!ar.paged) free_own_bytes += cp.slab.seg_free(0) * cp.stride;
         for (int seg = 1; seg < cp.slab.n_segments(); ++seg)
             free_flex_slots_bytes += cp.slab.seg_free(seg) * cp.stride;
     }
@@ -3094,13 +3349,8 @@ int Mover::balance_arena(ByteArena& ar, HeatEngine* heat, bool* touched) {
         ar.gap() + free_own_bytes + free_flex_slots_bytes + free_lent_bytes +
         pending_own_bytes + pending_flex_bytes;
 
-    /* Keep one shared shadow runway + adaptive turnover (only when lent capacity is present),
-     * plus a small cross-class floor so neither side starves while free bytes sit in the other's
-     * interior holes. */
     const int64_t lent_offered = ar.lent_offered_bytes(loan_);
     const bool has_loans = (lent_offered > 0);
-    /* Never let turnover reserve exceed half of currently offered lent memory (so a boost on a
-     * tight loan never empties the lent pool). */
     const int64_t eff_turn = has_loans ? std::min<int64_t>(ar.turn_now, lent_offered / 2) : 0;
     const int64_t want_reserve = ar.mid_shadow + eff_turn;
     int64_t short_bytes = want_reserve - total_free_bytes;
@@ -3113,7 +3363,7 @@ int Mover::balance_arena(ByteArena& ar, HeatEngine* heat, bool* touched) {
         drop_cand_.clear();
         for (int32_t u = 0; u < (int32_t)unit_.size(); ++u) {
             const UnitState& us = unit_[(size_t)u];
-            if ((us.klass != k0 && us.klass != k1) || us.slab_slot < 0) continue;
+            if (!in_arena(us.klass) || us.slab_slot < 0) continue;
             const ClassPools& cp = pools_[(size_t)us.klass];
             if (!cp.is_flex(us.slab_slot) || us.tier != Tier::VRAM || us.site != Site::Device ||
                 us.pool_slot < 0)
@@ -3125,7 +3375,6 @@ int Mover::balance_arena(ByteArena& ar, HeatEngine* heat, bool* touched) {
                   [&](const std::pair<float, int32_t>& a, const std::pair<float, int32_t>& b) {
                       const int64_t ba = heat_band(a.first), bb = heat_band(b.first);
                       if (ba != bb) return ba < bb;
-                      /* Within coldness band, drop highest flex slot first (nearest recall edge). */
                       const int64_t sa = unit_[(size_t)a.second].slab_slot;
                       const int64_t sb = unit_[(size_t)b.second].slab_slot;
                       if (sa != sb) return sa > sb;
@@ -3140,9 +3389,6 @@ int Mover::balance_arena(ByteArena& ar, HeatEngine* heat, bool* touched) {
             drained = true;
         }
     }
-    /* Keep the budgeted mid_shadow runway intact independently of lent memory so a subsequent
-     * KV/arena recall never exposes an empty middle gap. Demote up to 4 coldest near-middle
-     * own-region units when below half of mid_shadow, or 1 when recovering the top half. */
     int64_t own_runway = ar.gap() + free_own_bytes + pending_own_bytes;
     if (own_runway < ar.mid_shadow) {
         const int max_dem = (own_runway < ar.mid_shadow / 2) ? 4 : 1;
@@ -3152,7 +3398,7 @@ int Mover::balance_arena(ByteArena& ar, HeatEngine* heat, bool* touched) {
             int64_t best_slot = -1;
             for (int32_t u = 0; u < (int32_t)unit_.size(); ++u) {
                 const UnitState& us = unit_[(size_t)u];
-                if ((us.klass != k0 && us.klass != k1) || us.slab_slot < 0) continue;
+                if (!in_arena(us.klass) || us.slab_slot < 0) continue;
                 const ClassPools& cp = pools_[(size_t)us.klass];
                 if (cp.is_flex(us.slab_slot) || us.tier != Tier::VRAM || us.site != Site::Device) continue;
                 if (!plan_->units[(size_t)u].movable && !us.hot) continue;
@@ -3181,14 +3427,7 @@ int Mover::balance_arena(ByteArena& ar, HeatEngine* heat, bool* touched) {
     }
     if (drained) { *touched = true; return RAD_OK; }
 
-    /* 5. Fast unified fill: promote globally hottest off-card units across BOTH classes into
-     * surplus middle buffer AND free covered lent strips (above reserve) in ONE balance() call.
-     * When loans exist, also keep own VRAM filled down to a 4*widest frontier cushion even when
-     * lent strips are full: own-VRAM promotions free their HostArena backup slot (preventing
-     * unnecessary SSD evictions) and survive prefill recalls. Keep own-region holes reserved for
-     * mid_shadow intact so Step 5 never refills holes Step 4 maintains, preventing D2H/H2D
-     * thrashing under active loans. During reclaim_cooldown_, hold off lent-strip refills
-     * (total_fill = 0) while still allowing own-VRAM promotions (own_fill). */
+    /* 5. Fast unified fill across ALL classes in this arena. */
     const int64_t total_fill = (reclaim_cooldown_ > 0)
         ? 0
         : std::max<int64_t>(
@@ -3198,12 +3437,12 @@ int Mover::balance_arena(ByteArena& ar, HeatEngine* heat, bool* touched) {
             ? std::max<int64_t>(0, (ar.gap() + free_own_bytes) - 4 * ar.widest)
             : 0;
     const int64_t fill_budget = std::max(total_fill, own_fill);
-    if (fill_budget < cp0.stride) return RAD_OK;
+    if (fill_budget < min_stride) return RAD_OK;
 
     fill_cand_.clear();
     for (int32_t u = 0; u < (int32_t)unit_.size(); ++u) {
         const UnitState& us = unit_[(size_t)u];
-        if ((us.klass != k0 && us.klass != k1) || us.tier != Tier::HostPinned || us.pool_slot < 0)
+        if (!in_arena(us.klass) || us.tier != Tier::HostPinned || us.pool_slot < 0)
             continue;
         if (!plan_->units[(size_t)u].movable) continue;
         if (heat && heat->busy(u)) continue;
@@ -3221,7 +3460,7 @@ int Mover::balance_arena(ByteArena& ar, HeatEngine* heat, bool* touched) {
     int64_t bytes_left = fill_budget;
     int64_t flex_left = total_fill;
     int64_t own_surplus = std::max<int64_t>(0, (ar.gap() + free_own_bytes) - ar.mid_shadow);
-    for (size_t i = 0; i < fill_cand_.size() && bytes_left >= cp0.stride;) {
+    for (size_t i = 0; i < fill_cand_.size() && bytes_left >= min_stride;) {
         size_t j = i;
         while (j < fill_cand_.size() && fill_cand_[j].h == fill_cand_[i].h) ++j;
         fill_layers_.clear();
@@ -3239,7 +3478,7 @@ int Mover::balance_arena(ByteArena& ar, HeatEngine* heat, bool* touched) {
         }
         std::make_heap(fill_heap_.begin(), fill_heap_.end(), std::greater<Key>());
         bool stop = false;
-        while (!fill_heap_.empty() && bytes_left >= cp0.stride) {
+        while (!fill_heap_.empty() && bytes_left >= min_stride) {
             std::pop_heap(fill_heap_.begin(), fill_heap_.end(), std::greater<Key>());
             const Key k = fill_heap_.back();
             fill_heap_.pop_back();
@@ -3271,7 +3510,7 @@ int Mover::balance_arena(ByteArena& ar, HeatEngine* heat, bool* touched) {
             const int64_t slot = slab_take(cp, /*allow_shadow=*/own_ok, /*allow_flex=*/flex_ok,
                                            only_flex);
             if (slot < 0) {
-                if (cp.stride <= cp0.stride) break;
+                if (cp.stride <= min_stride) break;
                 if (!us_list.empty()) {
                     fill_heap_.push_back({ k.first, k.second });
                     std::push_heap(fill_heap_.begin(), fill_heap_.end(), std::greater<Key>());
@@ -3705,13 +3944,18 @@ int Mover::drop_slab(HeatEngine* heat, std::vector<std::pair<const void*, int64_
     /* What stays in a budgeted slot, per class; every other slot's stretch is free. */
     for (const ByteArena* ar : arenas()) {
         if (!ar->base || ar->own_bytes <= 0) continue;
-        if (ar->gap() > 0)
-            free_ranges->push_back({ ar->base + ar->used[0], ar->gap() });
+        if (!ar->paged) {
+            if (ar->gap() > 0)
+                free_ranges->push_back({ ar->base + ar->used[0], ar->gap() });
+        } else {
+            for (const ByteArena::Extent& e : ar->free_extents)
+                if (e.len > 0) free_ranges->push_back({ ar->base + e.off, e.len });
+        }
     }
     for (size_t k = 0; k < pools_.size(); ++k) {
         ClassPools& cp = pools_[k];
         if (cp.arena) {
-            if (!cp.arena->base || cp.stride <= 0 || cp.n_own <= 0) continue;
+            if (cp.arena->paged || !cp.arena->base || cp.stride <= 0 || cp.n_own <= 0) continue;
             std::vector<char> used((size_t)cp.n_own, 0);
             for (const UnitState& us : unit_)
                 if ((size_t)us.klass == k && us.slab_slot >= 0 && us.slab_slot < cp.n_own) used[(size_t)us.slab_slot] = 1;
