@@ -12,8 +12,14 @@
 > - **Memory pinning, swap & compaction:** pass `--ulimit memlock=-1` to Docker/Podman, disable swap (`swapoff -a`), and set **`sudo sysctl -w vm.compact_unevictable_allowed=0`** (persist in `/etc/sysctl.d/99-radiance.conf`) so Linux compaction does not stall all four GPUs for seconds when 80–230 GiB of host RAM is pinned.
 > - **Do not set `RADIANCE_ENGRAM_READER=hybrid` on NF4 Engram builds:** `hybrid` only supports **FP8 (`E4M3`/`E8M0`)** Engram (`fp8engram` / Flagship). On **NF4 Engram** (`nf4engram` / Compact) or mixed multi-model servers, leave `RADIANCE_ENGRAM_READER` unset (`mapped`) or `libavx` will stop startup with `RAD_E_UNSUPPORTED`.
 > - **DeepSeek V4.1 concurrency & prefix reuse:** cap concurrency at **`c=4`** (`max-num-seqs: 4`; avoid `c=8`/`c=16` runs on tiered MoE) and keep **`checkpoint-interval: 16384`** with **`prefill-span: 1`** (avoid `65536`, which leaves a 16,384-token tail-snapshot dead zone above `262,144` that looks like a 256K prefix cache limit).
-> - **DeepSeek V4.1 Uncensored Control Vectors (GLP v3 + DSpark):** run zero-reload `<model>:uncensored` steering alongside full DSpark speculative decode (`150–159 tok/s` steered, `0%` stock speed loss) — see **[`docs/DEEPSEEK-CONTROL-VECTORS.md`](docs/DEEPSEEK-CONTROL-VECTORS.md)** for the 3-line YAML setup.
 > - **Hit a hang, slow prefill, or startup error?** See **[Field Troubleshooting & Host Tuning in `TP4-LAB.md`](TP4-LAB.md#field-troubleshooting--host-tuning-lessons-from-live-tp4-rigs)**.
+
+## Uncensored DeepSeek V4.1 Control Vectors (GLP v3 + DSpark)
+
+> [!TIP]
+> **Full DSpark Speed, Zero Model Reload, `0%` Stock Speed Penalty:** `RadianceTP4-Lab` lets you serve stock `deepseek-v4.1-flash-compact` and `deepseek-v4.1-flash-compact:uncensored` from the exact same loaded weights (`150–159 tok/s` steered vs `~57 tok/s` without DSpark, `~0.84 MiB`/card VRAM, salted KV cache isolation) with 3 lines in your YAML.
+>
+> **[Read the 3-step setup guide (`docs/DEEPSEEK-CONTROL-VECTORS.md`)](docs/DEEPSEEK-CONTROL-VECTORS.md)**
 
 <!-- RECENT-HIGHLIGHTS:START -->
 ## Recent Highlights
