@@ -309,6 +309,7 @@ static const RadParamSpec kRadSp_251[] = { RAD_SP_I("M"), RAD_SP_I("heads"), RAD
 static const RadParamSpec kRadSp_252[] = { RAD_SP_I("M"), RAD_SP_I("N"), RAD_SP_I("n_expert"), RAD_SP_I("top_k"), RAD_SP_S("dtype") };
 static const RadParamSpec kRadSp_253[] = { RAD_SP_I("M"), RAD_SP_I("n"), RAD_SP_F("alpha"), RAD_SP_F("limit"), RAD_SP_S("dtype") };
 static const RadParamSpec kRadSp_254[] = { RAD_SP_I("M"), RAD_SP_I("K"), RAD_SP_I("N0"), RAD_SP_IO("N1"), RAD_SP_IO("N2"), RAD_SP_S("dtype"), RAD_SP_IO("src0"), RAD_SP_IO("src1"), RAD_SP_IO("src2") };
+static const RadParamSpec kRadSp_gemm_multi_bias[] = { RAD_SP_I("M"), RAD_SP_I("K"), RAD_SP_I("N0"), RAD_SP_IO("N1"), RAD_SP_IO("N2"), RAD_SP_S("dtype"), RAD_SP_IO("src0"), RAD_SP_IO("src1"), RAD_SP_IO("src2") };
 static const RadParamSpec kRadSp_255[] = { RAD_SP_I("M"), RAD_SP_I("n"), RAD_SP_I("head_dim"), RAD_SP_I("n_head_kv"), RAD_SP_I("block_size"), RAD_SP_S("kv_dtype"), RAD_SP_F("eps"), RAD_SP_FO("wadd"), RAD_SP_S("dtype"), RAD_SP_FO("k_scale"), RAD_SP_FO("v_scale") };
 static const RadParamSpec kRadSp_256[] = { RAD_SP_I("M"), RAD_SP_I("n"), RAD_SP_I("group"), RAD_SP_S("dtype"), RAD_SP_SO("act"), RAD_SP_FO("gate_cap"), RAD_SP_FO("up_cap") };
 static const RadParamSpec kRadSp_257[] = { RAD_SP_I("M"), RAD_SP_I("n"), RAD_SP_I("group"), RAD_SP_S("dtype"), RAD_SP_SO("act"), RAD_SP_IO("x_groups") };
@@ -664,6 +665,7 @@ static const RadOperandSpec kRadSo_283[] = { RAD_SO_IN("stream"), RAD_SO_IN("bra
 static const RadOperandSpec kRadSo_284[] = { RAD_SO_IN("v"), RAD_SO_IN("beta"), RAD_SO_IN("delta"), RAD_SO_OUT("o") };
 static const RadOperandSpec kRadSo_285[] = { RAD_SO_IO("y"), RAD_SO_WGT("bias"), RAD_SO_IN("expert_offset") };
 static const RadOperandSpec kRadSo_286[] = { RAD_SO_IN("a0"), RAD_SO_WGT("b0"), RAD_SO_WGTO("b1"), RAD_SO_WGTO("b2"), RAD_SO_OUT("y0"), RAD_SO_OUTO("y1"), RAD_SO_OUTO("y2"), RAD_SO_INO("a1") };
+static const RadOperandSpec kRadSo_gemm_multi_bias[] = { RAD_SO_IN("a0"), RAD_SO_WGT("b0"), RAD_SO_WGTO("b1"), RAD_SO_WGTO("b2"), RAD_SO_WGT("bias0"), RAD_SO_WGTO("bias1"), RAD_SO_WGTO("bias2"), RAD_SO_OUT("y0"), RAD_SO_OUTO("y1"), RAD_SO_OUTO("y2"), RAD_SO_INO("a1") };
 static const RadOperandSpec kRadSo_287[] = { RAD_SO_IN("x"), RAD_SO_WGT("w"), RAD_SO_OUT("y"), RAD_SO_IN("slot_mapping"), RAD_SO_IO("kv_cache") };
 static const RadOperandSpec kRadSo_288[] = { RAD_SO_IN("x"), RAD_SO_WGT("u"), RAD_SO_OUT("part") };
 static const RadOperandSpec kRadSo_289[] = { RAD_SO_IN("x"), RAD_SO_WGT("v"), RAD_SO_IN("part"), RAD_SO_OUT("out") };
@@ -975,6 +977,7 @@ static const RadOpSchema kRadOpSchemas[] = {
     { "gemm_nt_f32", RAD_SCH_ARR(kRadSp_87), RAD_SCH_ARR(kRadSo_98), "BF16 activations times F32 or BF16 weights, F32 accumulation and output; preserves routing and index gate precision." },
     { "gemm_nt_ggml", RAD_SCH_ARR(kRadSp_88), RAD_SCH_ARR(kRadSo_100), "y = a . w^T with w llama.cpp's own blocks of GGUF type `type` (\\\"iq1_s\\\", \\\"q6_K\\\", ...), relayouted from the type's planes at load: each row dequantised as llama.cpp does, f32 dot in index order, rounded once to dtype. A float [N, K] w is the logical form." },
     { "gemm_nt_multi", RAD_SCH_ARR(kRadSp_254), RAD_SCH_ARR(kRadSo_286), "up to three gemm_nt at one M, K and dtype in one launch: y<i> = a<src<i>> @ b<i>^T, each slice's bytes those gemm_nt gives that linear alone at that M." },
+    { "gemm_nt_multi_bias", RAD_SCH_ARR(kRadSp_gemm_multi_bias), RAD_SCH_ARR(kRadSo_gemm_multi_bias), "up to three gemm_nt_bias at one M, K and dtype in one launch, over separate weight and f32 bias operands: y<i> = a<src<i>> @ b<i>^T + bias<i>, each slice's bytes those gemm_nt_bias gives that linear alone at that M. Runtime pair fusion on existing containers: no stacked weight is needed." },
     { "gemm_nt_q", RAD_SCH_ARR(kRadSp_89), RAD_SCH_ARR(kRadSo_101), "gemm_nt with quantised operands. The group sub-sum is accumulated from the raw codes and scaled once per group, which is what an int8 or fp8 WMMA kernel does. Scale streams are [rows, groups] or [rows]; an mxfp4 weight's u8 scale stream is read as OCP e8m0." },
     { "gemm_nt_q_bias", RAD_SCH_ARR(kRadSp_90), RAD_SCH_ARR(kRadSo_102), "gemm_nt_q with a per-column bias." },
     { "gemm_nt_q_gated", RAD_SCH_ARR(kRadSp_91), RAD_SCH_ARR(kRadSo_103), "gemm_nt_q over a [N, K] gate_up plane with gated_quant_fp8's pass in the epilogue, so the [M, N] bf16 tensor between them is never written. `N` is the WEIGHT's rows, twice the fused width; the output is [M, N/2]." },

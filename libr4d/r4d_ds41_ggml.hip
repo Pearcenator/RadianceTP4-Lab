@@ -18,7 +18,7 @@
  *         row's 32-value units (lane = unit mod 32), each unit decoded into registers and dotted
  *         with every activation row, the activation chunk staged once a block in LDS as f32. A
  *         wave butterfly closes each sum. Up to 8 activation rows a pass, 16 in two.
- *   WMMA  (above the decode bands; every block type but iq4_nl, dense and experts): gg_wm_kernel,
+ *   WMMA  (above the decode bands; every block type, dense and experts): gg_wm_kernel,
  *         RDNA4's v_wmma_f32_16x16x16_bf16 on bf16-exact unscaled grid values with each scale group's
  *         f32 scale applied once to the group's f32 partial (see its section): libref's weight
  *         values, another summation order. K whole pairs of 128-value slabs, or for q8_0 and q5_1
@@ -44,6 +44,7 @@
 #include "r4d_plugin.h"
 #include "r4d_ds41_ggml_mr.h"
 
+#include <cstdlib>
 #include <cstdint>
 #include <cstring>
 #include <type_traits>
@@ -3043,6 +3044,55 @@ __device__ __forceinline__ void gg_wm_u128(uint32_t u, uint32_t* b) {
     b[1] = __builtin_amdgcn_perm(0x43434343u, u, 0x04030402u);
 }
 
+/* IQ4_NL. Slab s is blocks 4s .. 4s + 3 (18 bytes each: f16 d, qs[16]).
+ * K step J covers 16 values of block J >> 1 (the low nibbles for even J, the high nibbles for
+ * odd J); lane half h takes qs[8h .. 8h + 7]. SPG = 2: one f16 d per 32-value block, applied
+ * once a step pair. The 16 kvalues_iq4nl entries are exact integers in bf16, so the WMMA sees
+ * the unscaled grid value and d is factored out exactly as for Q8_0 (no LDS table: the
+ * __constant__ table is read directly, bf16 bits = float bits >> 16). */
+template <> struct Wq<GG_IQ4_NL> : WqBase {
+    static constexpr int RAW = 12, SPG = 2, TB = 0;
+    __device__ static __forceinline__ int xoff(int J, int h) { return 16 * J + 8 * h; }
+    __device__ static __forceinline__ void load(const uint8_t* row, int s, int h, uint32_t* r) {
+#pragma unroll
+        for (int b = 0; b < 4; ++b) {
+            const uint8_t* blk = row + (long long)(4 * s + b) * 18;
+            r[b] = gg_u16(blk);
+            const gg_u32x2 q = *(gg_gu64a2)(const void*)(blk + 2 + 8 * h);
+            r[4 + 2 * b] = q.x;
+            r[5 + 2 * b] = q.y;
+        }
+    }
+    __device__ static __forceinline__ float scale(const uint32_t* r, int q, int) {
+        return gg_wm_fin(gg_h2f(r[q]));
+    }
+    template <int J>
+    __device__ static __forceinline__ r4d_u32x4 bfrag(const uint32_t* r, int, const Pf&, int) {
+        constexpr int B = J >> 1, HI = J & 1;
+        r4d_u32x4 b;
+#pragma unroll
+        for (int w = 0; w < 2; ++w) {
+            const uint32_t word = r[4 + 2 * B + w];
+            uint32_t pair[2];
+#pragma unroll
+            for (int pp = 0; pp < 2; ++pp) {
+                uint32_t pk = 0;
+#pragma unroll
+                for (int t = 0; t < 2; ++t) {
+                    const uint32_t by = gg_byte(word, 2 * pp + t);
+                    const uint32_t idx = HI ? (by >> 4) : (by & 0xFu);
+                    pk |= ((__float_as_uint(kGgIq4nlValues[idx]) >> 16) << (16 * t));
+                }
+                pair[pp] = pk;
+            }
+            b[2 * w] = pair[0];
+            b[2 * w + 1] = pair[1];
+        }
+        return b;
+    }
+    __device__ static __forceinline__ void table(uint8_t*) {}
+};
+
 /* Q8_0. Slab s is blocks 4s .. 4s + 3; K step J is block J >> 1, values 16 (J & 1) + 8h. The int8
  * values exact through f32 (v_cvt_f32_i32 of the sign-extended byte). */
 template <> struct Wq<GG_Q8_0> : WqBase {
@@ -4029,6 +4079,7 @@ extern "C" int r4d_gg_launch_wm_q(RadStream s, int ty, int mt, int moe, int f32o
     case GG_Q8_0: return gg_launch_wm_t<GG_Q8_0>(moe != 0, f32out != 0, s, *A, grid);
     case GG_Q6_K: return gg_launch_wm_t<GG_Q6_K>(moe != 0, f32out != 0, s, *A, grid);
     case GG_Q5_K: return gg_launch_wm_t<GG_Q5_K>(moe != 0, f32out != 0, s, *A, grid);
+    case GG_IQ4_NL: return gg_launch_wm_t<GG_IQ4_NL>(moe != 0, f32out != 0, s, *A, grid);
     default: return R4D_NO(RAD_E_DTYPE);
     }
 }
@@ -4288,6 +4339,28 @@ int gg_gemm(const RadArgs* a, RadStream s, const char* nN, const char* nK, bool 
                                           logits ? 1 : 0, (int)M, (int)N, (int)K, s, chain ? 1 : 0);
         if (wr != 1) return wr;
     }
+    /* Opt-in decode-band WMMA (RADIANCE_DS41_GGML_WM_DEC=<min M>, e.g. 16): rows at or above
+     * the threshold use gg_wm_kernel instead of the decode kernel, so DSpark verify passes
+     * (M = 6..48) take the BF16 WMMA form. Cached once: env is read at process start, never
+     * per call. Default off (unset or 0). */
+    static const int wm_dec_min = [] {
+        const char* e = std::getenv("RADIANCE_DS41_GGML_WM_DEC");
+        return e && *e ? std::atoi(e) : 0;
+    }();
+    if (!chain && wm_dec_min > 0 && M >= wm_dec_min && M <= kGgDecodeRows && x_al && ty != GG_F32 &&
+        gg_wm_k(ty, K, logits) && (N + kWmBN - 1) / kWmBN <= 65535) {
+        GgTiledArgs A{};
+        A.x = (const uint16_t*)x->data; A.x_ld = x_ld;
+        A.w = (const uint8_t*)w->data; A.wtab = nullptr; A.w_ld = w_ld; A.w_es = 0;
+        A.y = y->data; A.y_ld = y_ld;
+        A.M = (int)M; A.N = (int)N; A.K = (int)K;
+        A.x_al = x_al; A.tab_bytes = (int)tb;
+        const int mt = gg_wm_mt(ty, false, M, 0, N, K), bmw = 16 * mt;
+        const int wr = gg_launch_wm(s, ty, mt, false, logits, A,
+                                    dim3((unsigned)((M + bmw - 1) / bmw),
+                                         (unsigned)((N + kWmBN - 1) / kWmBN)));
+        if (wr == RAD_OK) return wr;
+    }
     if (M <= kGgDecodeRows) {
         /* The multi-row form (r4d_ds41_ggml_mr.hip) at the shapes its measured table names (unless
          * r4d_gg_mr_set(0) turned it off) or when pinned; it declines the rest to the stock kernel below; the
@@ -4322,8 +4395,8 @@ int gg_gemm(const RadArgs* a, RadStream s, const char* nN, const char* nK, bool 
     A.y = y->data; A.y_ld = y_ld;
     A.M = (int)M; A.N = (int)N; A.K = (int)K;
     A.x_al = x_al; A.tab_bytes = (int)tb;
-    /* The WMMA kernel (factored scales) for every block type but iq4_nl and the float form. */
-    if (x_al && ty != GG_F32 && ty != GG_IQ4_NL && gg_wm_k(ty, K, logits) && (N + kWmBN - 1) / kWmBN <= 65535) {
+    /* The WMMA kernel (factored scales) for every block type but the float form. */
+    if (x_al && ty != GG_F32 && gg_wm_k(ty, K, logits) && (N + kWmBN - 1) / kWmBN <= 65535) {
         const int mt = gg_wm_mt(ty, false, M, 0, N, K), bmw = 16 * mt;
         const long long gx = (M + bmw - 1) / bmw, gyw = (N + kWmBN - 1) / kWmBN;
         return gg_launch_wm(s, ty, mt, false, logits, A, dim3((unsigned)gx, (unsigned)gyw));
@@ -4543,9 +4616,9 @@ int gg_moe(const RadArgs* a, RadStream s, bool gemv) {
     A.n_expert = (int)ne; A.top_k = (int)top_k; A.a_sorted = a_sorted ? 1 : 0; A.AR = (int)AR;
     A.x_al = gg_al16(A_->data, x_ld) ? 1 : 0;
     A.tab_bytes = (int)tb;
-    /* The WMMA kernel for every block type but iq4_nl (DeepSeek-V4.1's I-quant experts; a llama.cpp
+    /* The WMMA kernel (DeepSeek-V4.1's I-quant experts; a llama.cpp
      * K-quant mix's q4_K, q5_K, q6_K, q5_1 and q8_0 experts): 16 MT-row tiles. */
-    if (A.x_al && ty != GG_F32 && ty != GG_IQ4_NL && gg_wm_k(ty, K, false)) {
+    if (A.x_al && ty != GG_F32 && gg_wm_k(ty, K, false)) {
         const int mt = gg_wm_mt(ty, true, T, L, N, K), bmw = 16 * mt;
         const long long gx = (T + bmw - 1) / bmw + L, gy = (N + kWmBN - 1) / kWmBN;
         if (gy > 65535 || gx > 0x7fffffffLL) return R4D_NO(RAD_E_SHAPE);

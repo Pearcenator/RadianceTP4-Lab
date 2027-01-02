@@ -189,7 +189,7 @@ struct ArInst {
     long      stage_bytes = 0;   /* VRAM bytes of my_stage (2-rank host-mailbox only) */
 #endif
     long my_scratch = 0, my_flags = 0, my_seq = 0, locpack = 0;
-    /* kind==1 (ar_rmsnorm_ihc_junction_4rank): this rank's JuncSplit workspace (HY4-1),
+    /* kind==1 (2/4-rank ar_rmsnorm_ihc_junction): this rank's JuncSplit workspace (HY4-1),
      * allocated zeroed at build, freed by ar_park, re-allocated zeroed by ar_restore. */
     long junc_split = 0;
     long junc_split_bytes = 0;
@@ -205,6 +205,7 @@ struct ArInst {
     long max_numel  = 0;      /* the declared bound the sizing was computed from     */
     long window     = 0;      /* elements an entry carries per launch (ar_window_elems) */
     int  whole      = 1;      /* its slot holds a whole message; 0: one window (ar_gates) */
+    int  wide       = 0;      /* built with the wide layout (2*world slots, world flags/block) */
     int  esize      = 2;
     int  dtype      = 0;      /* libr4d code: 0 bf16, 1 fp16, 2 fp32                 */
     int  max_blocks = 0;      /* what the flag array was sized for; a hard bound      */
@@ -527,10 +528,10 @@ constexpr long long kSlotCapBytes = 4LL << 20;
  * set serves every op with the same (rank, world, dtype, bound); see the cache below. */
 #if RAD_AR_EXTENDED
 int build(ArInst* in, long long group, int rank, int world, long long max_numel, int dtype_code,
-          int host, int whole, int row_window, int model_window) {
+          int host, int whole, int row_window, int model_window, int wide = 0) {
 #else
 int build(ArInst* in, int rank, int world, long long max_numel, int dtype_code, int host,
-          int whole, int row_window, int model_window) {
+          int whole, int row_window, int model_window, int wide = 0) {
     (void)row_window; (void)model_window;
 #endif
     if (world < 2 || world > RAD_AR_SYM(MAX_RANKS)) return RAD_E_SHAPE;
@@ -542,6 +543,7 @@ int build(ArInst* in, int rank, int world, long long max_numel, int dtype_code, 
 #endif
     in->rank = rank;
     in->world = world;
+    in->wide = wide;
     in->host = host;
     in->dtype = dtype_code;
     in->esize = RAD_AR_FN(ar_esize)(dtype_code);
@@ -552,7 +554,8 @@ int build(ArInst* in, int rank, int world, long long max_numel, int dtype_code, 
      * see. The declared bound is untouched - it is the acceptance bound, checked at every entry - and
      * a whole-message instance gets a slot that holds it, as before. my_stage and locpack scale with
      * the slot, so they shrink with it. */
-    const long long slot_cap = (!host && world == 4) ? (16LL << 20) : kSlotCapBytes;
+    const long long slot_cap = (!host && (world == 4 || (wide && world == 2))) ? (16LL << 20)
+                                   : kSlotCapBytes;
     const long long cap_numel = whole || max_numel * in->esize <= slot_cap
                                     ? max_numel : slot_cap / in->esize;
     in->slot_bytes = align16((long)cap_numel * in->esize);
@@ -560,7 +563,7 @@ int build(ArInst* in, int rank, int world, long long max_numel, int dtype_code, 
      * two-rank coded form, the weighted two-shot's shard pair), and a window read back from the
      * grown slot would carry a shard pair wider than the slot it grew to. */
     in->window = (long)cap_numel;
-    if (world == 2 && dtype_code != 2) {
+    if (world == 2 && !wide && dtype_code != 2) {
         /* WHT6 writes full padded 2048-elem (1536 B) payload chunks and places scales at
          * slot_bytes/2 (up to 4 B/group in locpack); ensure both halves fit without aliasing. */
         const long wht6_groups = ((long)cap_numel + 63L) / 64L;
@@ -574,7 +577,7 @@ int build(ArInst* in, int rank, int world, long long max_numel, int dtype_code, 
     /* A two-rank bf16 slot over P2P also holds the coded form of its largest message (the fused
      * writes' coded push, r4d_ar_oneshot_2rank_exact.hip): 16.125 bytes a 16-byte word, 1/128
      * more than the message. */
-    if (world == 2 && dtype_code == 0 && !host) {
+    if (world == 2 && !wide && dtype_code == 0 && !host) {
         const long coded = align32(RAD_AR_FN(ar_coded2_bytes)(in->slot_bytes / 16));
         if (coded > in->slot_bytes) in->slot_bytes = coded;
     }
@@ -589,7 +592,7 @@ int build(ArInst* in, int rank, int world, long long max_numel, int dtype_code, 
     /* WHT6 splits a two-rank slot at (slot_stride16 >> 1) * 16 in the fused kernels and at
      * slot_bytes / 2 in the host shims and standalone WHT6 kernels; align slot_bytes to 32 bytes
      * (even slot16) so both halves always agree and start on a 16-byte boundary. */
-    if (world == 2 && dtype_code != 2) in->slot_bytes = align32(in->slot_bytes);
+    if (world == 2 && !wide && dtype_code != 2) in->slot_bytes = align32(in->slot_bytes);
     in->slot16 = in->slot_bytes / 16;
     if (world == 8) {
         const int rc8 = ar8_settle(in, rank, world);
@@ -628,7 +631,7 @@ int build(ArInst* in, int rank, int world, long long max_numel, int dtype_code, 
 #endif
 
     int maxb = 0, nb_design = 0, max_peers = 0;
-    if (world == 2) {
+    if (world == 2 && !wide) {
         maxb = RAD_AR_FN(ar_max_blocks)();
     } else {
         RAD_AR_FN(ar_wide_dims)(&maxb, &nb_design, &max_peers);
@@ -661,21 +664,21 @@ int build(ArInst* in, int rank, int world, long long max_numel, int dtype_code, 
     /* Launch ceilings: 24 at two ranks, the library's design count at width. The compressed
      * 2-rank wire uses up to 48, set at its own call site: it moves three eighths of the bytes, so
      * it needs more blocks to saturate the link. */
-    in->nb_cap = (world == 2) ? 24 : (nb_design > 0 ? nb_design : maxb);
+    in->nb_cap = (world == 2 && !wide) ? 24 : (nb_design > 0 ? nb_design : maxb);
     if (in->nb_cap > in->max_blocks) in->nb_cap = in->max_blocks;
 
     /* Slots: one per (parity, source rank) at width; two at world 2, where there is one remote
      * writer. Flags: one word per (block, source rank) at width, one per block at world 2.
      * Sequence counters: a handshake and a parity word per block of capacity (r4d_ar_seq.h),
      * device-resident so a captured graph replays. */
-    const int  nslots     = (world == 2) ? 2 : 2 * world;
-    const long flag_words = (long)maxb * ((world == 2) ? 1 : world);
+    const int  nslots     = (world == 2 && !wide) ? 2 : 2 * world;
+    const long flag_words = (long)maxb * ((world == 2 && !wide) ? 1 : world);
     const long sc_bytes   = host ? 0L : (long)nslots * in->slot_bytes;
-    const long lp_bytes   = (in->dtype != 2 && world == 2)
+    const long lp_bytes   = (in->dtype != 2 && world == 2 && !wide)
                                 ? in->slot_bytes / 2 + in->slot_bytes / kLocpackScaleDiv + 4096
                                 : 0L;
 #if RAD_AR_EXTENDED
-    const long stg_bytes  = (host && world == 2) ? (long)nslots * in->slot_bytes : 0L;
+    const long stg_bytes  = (host && world == 2 && !wide) ? (long)nslots * in->slot_bytes : 0L;
     in->scratch_bytes = sc_bytes;
     in->locpack_bytes = lp_bytes;
     in->stage_bytes   = stg_bytes;
@@ -721,7 +724,7 @@ int build(ArInst* in, int rank, int world, long long max_numel, int dtype_code, 
         sq = RAD_AR_FN(ar_ipc_alloc)(kSeqWords(maxb) * 4, 0, nullptr, nullptr);
         in->my_seq = sq);
 #ifdef RAD_AR_JUNC_SPLIT
-    if (in->kind == 1 && world == 4) {
+    if (in->kind == 1 && (world == 4 || world == 2)) {
         in->junc_split_bytes = (long)sizeof(r4d_ihc::JuncSplit);
         RAD_AR_TRY("ar_ipc_alloc(junc_split)",
             in->junc_split = RAD_AR_FN(ar_ipc_alloc)(in->junc_split_bytes, 0, nullptr, nullptr);
@@ -737,7 +740,7 @@ int build(ArInst* in, int rank, int world, long long max_numel, int dtype_code, 
      * The wide family has no push check and reads its slots once. Host-memory slots free the same
      * VRAM over P2P, so the mirror keeps the footprint where the P2P instance has it. */
     long stg = 0;
-    if (host && world == 2) {
+    if (host && world == 2 && !wide) {
         RAD_AR_TRY("ar_ipc_alloc(stage)",
             stg = RAD_AR_FN(ar_ipc_alloc)(stg_bytes, 0, nullptr, nullptr);
             in->my_stage = stg);
@@ -847,13 +850,20 @@ struct CacheKey {
      * share its seq_ctrs/flags/scratch, or per-block counters can diverge across ranks (the
      * Dec-25 Hy4.1f hang). Default 0 keeps every existing construction generic. */
     int       kind = 0;
+    /* Wide-family layout discriminator: 1 for ar_hc_wide_init / ar_mhc_wide_init, 0 for the
+     * generic / ln inits. A wide world==2 instance is built with the wide layout (2*world
+     * slots, world flag words per block, wide block dims); a non-wide world==2 instance
+     * keeps the one-peer layout. Without this field the two collide in the cache and a
+     * wide launcher would overflow a 2-slot / 1-flag-per-block allocation. */
+    int       wide = 0;
     bool operator==(const CacheKey& o) const {
 #if RAD_AR_EXTENDED
         return group == o.group && rank == o.rank && world == o.world && dtype == o.dtype &&
-               numel == o.numel && host == o.host && whole == o.whole && kind == o.kind;
+               numel == o.numel && host == o.host && whole == o.whole && kind == o.kind &&
+               wide == o.wide;
 #else
         return rank == o.rank && world == o.world && dtype == o.dtype && numel == o.numel &&
-               host == o.host && whole == o.whole && kind == o.kind;
+               host == o.host && whole == o.whole && kind == o.kind && wide == o.wide;
 #endif
     }
 };
@@ -890,7 +900,8 @@ void free_allocs(ArInst* in) {
  * carried to build() so the census line can say which gate kept a whole-message slot. */
 /* acquire() / acquire_at_least() only run during bringup (and each live engine holds a distinct
  * tp_group), so they can never hand out a parked instance. */
-int acquire(const CacheKey& k, ArInst** out, int row_window = 0, int model_window = 0) {
+int acquire(const CacheKey& k, ArInst** out, int row_window = 0, int model_window = 0,
+            int wide = 0) {
     {
         std::lock_guard<std::mutex> lk(g_cache_mu);
         for (CacheSlot& s : g_cache)
@@ -904,10 +915,10 @@ int acquire(const CacheKey& k, ArInst** out, int row_window = 0, int model_windo
     in->kind = k.kind;
 #if RAD_AR_EXTENDED
     int rc = build(in, k.group, k.rank, k.world, k.numel, k.dtype, k.host, k.whole, row_window,
-                   model_window);
+                   model_window, k.wide ? k.wide : wide);
 #else
     int rc = build(in, k.rank, k.world, k.numel, k.dtype, k.host, k.whole, row_window,
-                   model_window);
+                   model_window, k.wide ? k.wide : wide);
 #endif
     if (rc != RAD_OK) { free_allocs(in); delete in; return rc; }
     {
@@ -925,13 +936,13 @@ int acquire_at_least(const CacheKey& k, ArInst** out, int row_window = 0, int mo
         for (CacheSlot& s : g_cache)
             if (s.key.group == k.group && s.key.rank == k.rank && s.key.world == k.world &&
                 s.key.dtype == k.dtype && s.key.host == k.host && s.key.whole == k.whole &&
-                s.key.kind == k.kind && s.key.numel >= k.numel && s.in) {
+                s.key.kind == k.kind && s.key.wide == k.wide && s.key.numel >= k.numel && s.in) {
                 ++s.refs;
                 *out = s.in;
                 return RAD_OK;
             }
     }
-    return acquire(k, out, row_window, model_window);
+    return acquire(k, out, row_window, model_window, k.wide);
 #endif
 }
 
@@ -1035,7 +1046,7 @@ extern "C" int RAD_AR_FN(rad_ar_win_host_init)(const RadParam* p, int n_p, int r
 /* The fused all-reduce + norm declares `M` (range) and `n` instead of `numel`; the bound is
  * M * n, over the same world and buffers. */
 static int ar_mn_acquire(const RadParam* p, int n_p, int rank, int world, int host, int row_window,
-                         void** out, int kind = 0) {
+                         void** out, int kind = 0, int wide = 0) {
     const long long M = pgeti_hi(p, n_p, "M", 0);
     const long long K = pgeti_hi(p, n_p, "n", 0);
     if (M <= 0 || K <= 0) return RAD_E_INVAL;
@@ -1044,10 +1055,10 @@ static int ar_mn_acquire(const RadParam* p, int n_p, int rank, int world, int ho
     const ArSlotGates g = ar_gates(p, n_p, row_window);
 #if RAD_AR_EXTENDED
     const long long group = pgeti_hi(p, n_p, "tp_group", 0);
-    int rc = acquire(CacheKey{ group, rank, world, 0 /* bf16 */, M * K, host, g.whole, kind }, &in,
+    int rc = acquire(CacheKey{ group, rank, world, 0 /* bf16 */, M * K, host, g.whole, kind, wide }, &in,
                      g.row_window, g.model_window);
 #else
-    int rc = acquire(CacheKey{ rank, world, 0 /* bf16 */, M * K, host, g.whole, kind }, &in,
+    int rc = acquire(CacheKey{ rank, world, 0 /* bf16 */, M * K, host, g.whole, kind, wide }, &in,
                      g.row_window, g.model_window);
 #endif
     if (rc != RAD_OK) return rc;
@@ -1064,7 +1075,8 @@ static int ar_ln_init(const RadParam* p, int n_p, int rank, int world, int host,
     if (ws_param != world) return RAD_E_SHAPE;
     if (world != 2) return RAD_E_SHAPE;   /* the handshake is one peer flag per block */
 
-    return ar_mn_acquire(p, n_p, rank, world, host, row_window, out);
+    const int kind = (param_present(p, n_p, "ihc_eps") && param_present(p, n_p, "tail")) ? 1 : 0;
+    return ar_mn_acquire(p, n_p, rank, world, host, row_window, out, kind);
 }
 
 #if RAD_AR_EXTENDED
@@ -1097,7 +1109,7 @@ static int ar_hc_wide_init(const RadParam* p, int n_p, int rank, int world, int 
 
     const long long ws_param = pgeti_hi(p, n_p, "world_size", world);
     if (ws_param != world) return RAD_E_SHAPE;
-    if (world != 4 && world != 6) return RAD_E_SHAPE;   /* the peer bundles: four, and six (TP6) */
+    if (world != 2 && world != 4 && world != 6) return RAD_E_SHAPE;   /* the peer bundles: two, four, and six (TP6) */
     if (pgeti_hi(p, n_p, "wire", 0) != 0) return RAD_E_UNSUPPORTED;
 
     /* Junction discriminator: ar_rmsnorm_ihc_junction_4rank is the only hc_wide_init caller whose
@@ -1105,7 +1117,7 @@ static int ar_hc_wide_init(const RadParam* p, int n_p, int rank, int world, int 
      * windowed-wide op declares either. Give it its own instance kind so it can never share
      * seq_ctrs/flags/scratch with a same-bound wide op. */
     const int kind = (param_present(p, n_p, "ihc_eps") && param_present(p, n_p, "tail")) ? 1 : 0;
-    return ar_mn_acquire(p, n_p, rank, world, host, row_window, out, kind);
+    return ar_mn_acquire(p, n_p, rank, world, host, row_window, out, kind, 1 /* wide */);
 }
 
 #if RAD_AR_EXTENDED
@@ -1140,7 +1152,7 @@ static int ar_mhc_wide_init(const RadParam* p, int n_p, int rank, int world, int
 
     const long long ws_param = pgeti_hi(p, n_p, "world_size", world);
     if (ws_param != world) return RAD_E_SHAPE;
-    if (world != 3 && world != 4 && world != 6) return RAD_E_SHAPE;
+    if (world != 2 && world != 3 && world != 4 && world != 6) return RAD_E_SHAPE;
     const long long wire = pgeti_hi(p, n_p, "wire", 0);
     if (wire != 0 && wire != 6) return RAD_E_UNSUPPORTED;
     if (wire == 6) {
@@ -1157,7 +1169,8 @@ static int ar_mhc_wide_init(const RadParam* p, int n_p, int rank, int world, int
     const long long group = pgeti_hi(p, n_p, "tp_group", 0);
     const ArSlotGates g = ar_gates(p, n_p, row_window);
     int rc = acquire_at_least(CacheKey{ group, rank, world, 0 /* bf16 */, M * K, host,
-                                        g.whole }, &in, g.row_window, g.model_window);
+                                        g.whole, 0 /* kind */, 1 /* wide */ }, &in, g.row_window,
+                              g.model_window);
     if (rc != RAD_OK) return rc;
     *out = in;
     return RAD_OK;
@@ -3142,6 +3155,24 @@ extern "C" int RAD_AR_FN(ar_mhc_pcn_hq_4rank)(
     long s_ld, long y, long y_ld, int M, int n, int hc, float eps, float wadd, float mult,
     int rank, long stream, int nblocks, int drain, int acq, int pub, long gate, long gate_ctr,
     long tail_ctr, int tail_nbt, int chain);
+extern "C" int RAD_AR_FN(ar_mhc_pcn_2rank)(long peer_scratch0, long peer_flags0, long my_scratch,
+                                       long my_flags, long seq_ctrs, long slot_stride16, long x,
+                                       long h, long hp, long post, long ptp, long comb, long cbp,
+                                       long out, long op, long pre, long pp, long pst, long xc,
+                                       long xc_ld, long w, int w_f32, long y, long y_ld, int M,
+                                       int n, int hc, float eps, float wadd, float mult, int rank,
+                                       long stream, int nblocks, int drain, int acq, int pub,
+                                       long gate, long gate_ctr, long tail_ctr, int tail_nbt,
+                                       int chain);
+extern "C" int RAD_AR_FN(ar_mhc_pcn_hq_2rank)(long peer_scratch0, long peer_flags0, long my_scratch,
+                                          long my_flags, long seq_ctrs, long slot_stride16, long x,
+                                          long h, long hp, long post, long ptp, long comb, long cbp,
+                                          long out, long op, long pre, long pp, long pst, long xc,
+                                          long xc_ld, long w, int w_f32, long q, long q_ld, long s_out,
+                                          long s_ld, long y, long y_ld, int M, int n, int hc, float eps,
+                                          float wadd, float mult, int rank, long stream, int nblocks,
+                                          int drain, int acq, int pub, long gate, long gate_ctr,
+                                          long tail_ctr, int tail_nbt, int chain);
 extern "C" int RAD_AR_FN(ar_mhc_pcn_hq_3rank)(
     long peer_scratch0, long peer_scratch1, long peer_flags0, long peer_flags1, long my_scratch,
     long my_flags, long seq_ctrs, long slot_stride16, long x, long h, long hp, long post, long ptp,
@@ -3216,7 +3247,7 @@ static int mhc_tail_nbt(const RadArgs* a, const RAD_AR_CFG_T& cfgv, const ArInst
 extern "C" int RAD_AR_FN(rad_ar_mhc_post_collapse_rmsnorm)(const RadArgs* a, RadStream s) {
     const ArInst* in = (const ArInst*)(a ? a->instance : nullptr);
     if (!in) return RAD_E_STATE;
-    if (in->world != 3 && in->world != 4 && in->world != 6) return RAD_E_SHAPE;
+    if (in->world != 2 && in->world != 3 && in->world != 4 && in->world != 6) return RAD_E_SHAPE;
     if (in->dtype != 0) return RAD_E_DTYPE;
     if (!a || a->n_t < 9 || !a->t) return RAD_E_INVAL;
 
@@ -3310,6 +3341,8 @@ extern "C" int RAD_AR_FN(rad_ar_mhc_post_collapse_rmsnorm)(const RadArgs* a, Rad
         : in->world == 3
         ? RAD_AR_FN(ar_mhc_pcn_3rank)(in->peer_scratch[0], in->peer_scratch[1], in->peer_flags[0],
                                       in->peer_flags[1], RAD_AMP_REST)
+        : in->world == 2
+        ? RAD_AR_FN(ar_mhc_pcn_2rank)(in->peer_scratch[0], in->peer_flags[0], RAD_AMP_REST)
         : RAD_AR_FN(ar_mhc_pcn_4rank)(in->peer_scratch[0], in->peer_scratch[1], in->peer_scratch[2],
                                       in->peer_flags[0], in->peer_flags[1], in->peer_flags[2],
                                       RAD_AMP_REST);
@@ -3322,7 +3355,7 @@ extern "C" int RAD_AR_FN(rad_ar_mhc_post_collapse_rmsnorm_had_quant_i8g)(const R
                                                                          RadStream s) {
     const ArInst* in = (const ArInst*)(a ? a->instance : nullptr);
     if (!in) return RAD_E_STATE;
-    if (in->world != 3 && in->world != 4) return RAD_E_SHAPE;
+    if (in->world != 2 && in->world != 3 && in->world != 4) return RAD_E_SHAPE;
     if (in->dtype != 0) return RAD_E_DTYPE;
     if (!a || a->n_t < 10 || !a->t) return RAD_E_INVAL;
 
@@ -3403,6 +3436,8 @@ extern "C" int RAD_AR_FN(rad_ar_mhc_post_collapse_rmsnorm_had_quant_i8g)(const R
     const int e = in->world == 3
         ? RAD_AR_FN(ar_mhc_pcn_hq_3rank)(in->peer_scratch[0], in->peer_scratch[1],
                                          in->peer_flags[0], in->peer_flags[1], RAD_AMPHQ_REST)
+        : in->world == 2
+        ? RAD_AR_FN(ar_mhc_pcn_hq_2rank)(in->peer_scratch[0], in->peer_flags[0], RAD_AMPHQ_REST)
         : RAD_AR_FN(ar_mhc_pcn_hq_4rank)(in->peer_scratch[0], in->peer_scratch[1],
                                          in->peer_scratch[2], in->peer_flags[0], in->peer_flags[1],
                                          in->peer_flags[2], RAD_AMPHQ_REST);
@@ -4091,6 +4126,7 @@ int RAD_AR_FN(ar_restore)(long long group) {
                     p->key.host  == s->key.host  &&
                     p->key.whole == s->key.whole &&
                     p->key.kind  == s->key.kind  &&
+                    p->key.wide  == s->key.wide  &&
                     p->key.rank  == r &&
                     p->in) {
                     peer_sc = p->in->my_scratch;

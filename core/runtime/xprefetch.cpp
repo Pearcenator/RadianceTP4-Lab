@@ -3,6 +3,8 @@
 #include "xp_state.h"
 #include "rad_internal.h"
 
+#include <cstdlib>
+
 #include <algorithm>
 #include <chrono>
 #include <cpuid.h>
@@ -176,8 +178,15 @@ void Ctx::xp_open(const uint64_t* lo, const uint64_t* hi, const uint64_t* stride
     const int64_t ring_cap = xp_ring_cap_bytes();  /* RADIANCE_XP_RING_MIB, else uncapped */
     const uint64_t slot_cap = ring_cap > 0
         ? (uint64_t)(ring_cap / ((int64_t)x->groups * x->slots)) : unit_cap;
+    const bool sdma_stage = [] {
+        const char* e = std::getenv("RADIANCE_DS41_SDMA_STAGE");
+        return e && !std::strcmp(e, "1");
+    }();
+    const uint64_t sdma_slot_max =
+        (uint64_t)(kXpSdmaStageBytes / (std::max(1, x->groups) * std::max(1, x->slots)));
     for (int i = 0; i < n && x->pools.n < kXpMaxPools; ++i) {
         if (stride[i] == 0 || stride[i] > unit_cap || stride[i] > slot_cap || hi[i] < lo[i]) continue;
+        if (sdma_stage && stride[i] > sdma_slot_max) continue;
         x->pools.lo[x->pools.n] = lo[i];
         x->pools.hi[x->pools.n] = hi[i];
         x->pools.stride[x->pools.n] = stride[i];

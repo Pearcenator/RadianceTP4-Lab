@@ -3512,7 +3512,7 @@ TEST(op_vocabulary) {
         "rmsnorm_had_quant_i8",
         "gated_had_quant_i8",
         "dequant", "dequant_w4",
-        "gemm_nt", "gemm_nt_multi", "gemm_nt_bias", "gemm_nt_q", "gemm_nt_q_bias",
+        "gemm_nt", "gemm_nt_multi", "gemm_nt_multi_bias", "gemm_nt_bias", "gemm_nt_q", "gemm_nt_q_bias",
         "grid_embed",
         /* Runtime LoRA's two halves, issued by the core beside a trunk GEMM. */
         "lora_shrink", "lora_expand", "lora_expand_mm",
@@ -16651,6 +16651,8 @@ std::vector<Geo> geometries() {
                                     .i("N2", 8).s("dtype", "f32").i("src2", 1)),
         G("gemm_nt_multi", "M", 3, a.i("M", R).i("K", 40).i("N0", 16).i("N1", 12)
                                     .s("dtype", "f32").i("src1", 1)),
+        G("gemm_nt_multi_bias", "M", 3, a.i("M", R).i("K", 40).i("N0", 16).i("N1", 12)
+                                    .s("dtype", "f32")),
         G("gemm_nt_ggml", "M", 3, a.i("M", R).i("N", 5).i("K", 64).s("type", "q8_0").s("dtype", "bf16")),
         G("gemm_nt_bias", "M", 3, a.i("M", R).i("N", 20).i("K", 40).s("dtype", "f32")),
         G("gemm_nt_q", "M", 3, a.i("M", R).i("N", 20).i("K", 256).i("group", 128).s("dtype", "fp8a8")),

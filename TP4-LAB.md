@@ -7,7 +7,7 @@
 ## Hardware Baseline
 
 - **GPUs:** 4x AMD Radeon AI PRO R9700 32 GiB (`gfx1201`, 64 CUs each, 128 GiB total VRAM)
-- **Power / Clocks:** 210 W power cap per card, stock 0 mV voltage, stock 1258/1259 MHz MCLK, PCIe Gen 4/5 x16
+- **Power / Clocks:** 210 W power cap per card (`210 W` is the hardware minimum power cap on Radeon AI PRO R9700), stock 0 mV voltage, stock 1258/1259 MHz MCLK, PCIe Gen 4/5 x16
 - **Host RAM:** 256 GiB DDR4-3200 ECC RDIMM (used for `expert_tiered` pinned host pools and DeepSeek V4.1's 103 GiB Engram n-gram page cache)
 - **Software:** ROCm 10.1.0-full (Clang 24 + `docker/llvm-vopd-pairing.patch` + `g++-14`), BetterBench v26.12.2.2
 
@@ -48,7 +48,7 @@ Always pass `--ulimit memlock=-1` to `docker run` / Podman when pinning host poo
 
 ### `gfx1201` (R9700 / RDNA 4) Platform & Kernel Advisories
 
-- **Linux kernel & AMDGPU stability:** Multi-GPU R9700 hosts pinning 80–230 GiB of coarse-grained host pools should run Linux `7.0+` (and avoid unverified early `7.3` regressions until KFD/MES queue teardown is confirmed) with `iommu=pt amdgpu.runpm=0` and `vm.compact_unevictable_allowed=0`.
+- **Linux kernel & AMDGPU stability:** Multi-GPU R9700 hosts pinning 80–230 GiB of coarse-grained host pools should run Linux `7.0+` (and avoid unverified early `7.3` regressions until KFD/MES queue teardown is confirmed) with `iommu=pt amdgpu.runpm=0` and `vm.compact_unevictable_allowed=0`. Note that `210 W` is the hardware minimum power cap on Radeon AI PRO R9700; to isolate a single suspect card at `0 mV`, cap max GFX clock (`-150` to `-200 MHz`) or test a small positive voltage offset (`+25 mV`) on that card rather than lowering wattage.
 - **`hipBLASLt` BF16 `MT128x128x32 DTVB1` bug (`ROCm/rocm-libraries#18474`):** On `gfx1201`, that specific `hipBLASLt` BF16 kernel can intermittently miscompute ~1 in 400 GEMMs. Radiance's `libr4d` native WMMA/IQR/BF16 kernels bypass `hipBLASLt` on the inference hot path, so keep custom/native `libr4d` kernels active rather than routing production workloads through unpatched `hipBLASLt` BF16 kernels.
 - **VRAM cache atomics (`global_atomic_add_f32` / seqlock caches):** On RDNA 4 (`gfx1201`), fine-grained cross-CU global atomics serialize heavily at L2. Prefer pure coalesced wave32 loads (e.g., `wave32` NF4 Engram gather without atomic VRAM cache) over software-managed atomic VRAM caches unless A/B silicon benchmarks prove a net gain.
 

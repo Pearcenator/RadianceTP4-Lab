@@ -42,6 +42,33 @@
 
 namespace hyv4flash {
 
+/* RADIANCE_HY4_QKV_GATE_FUSE=1: stack q_a, kv_a and the gate into one gemm_nt over
+ * [q_lora + (kv_lora + rope) + local v_width] rows (in that order) instead of three launches
+ * over the same xn input. Only when all three are plain bf16; the joined weight is row-sharded
+ * per part (q_a and kv_a replicated, the gate cut by this rank's heads). The stacked output
+ * needs no split copies: the q_a norm reads the q_a columns straight from it (bcol_at views,
+ * per query span), the gate is read in place by gate_view(), and only kv_a is copied (one
+ * cast) into w.row, whose many consumers keep their existing views. Net: 3 GEMMs -> 1 GEMM +
+ * 1 cast. Default 0: the three separate linears, unchanged. Read fresh, so a declare after
+ * setenv sees it. */
+inline bool qkv_gate_fuse_on() {
+    const char* v = std::getenv("RADIANCE_HY4_QKV_GATE_FUSE");
+    return v && std::strcmp(v, "1") == 0;
+}
+
+/* RADIANCE_HY4_QKV_GATE_PAIR=1 (default 0): runtime multi-weight fusion on an EXISTING
+ * pre-converted .rad container -- one gemm_nt_multi launch over the separate
+ * blk.%d.attn_q_a.weight, blk.%d.attn_kv_a.weight and (when plain bf16) the rank's slice
+ * of blk.%d.attn_gate.weight, all over the attention norm's output, into qa_out / w.row /
+ * w.gate. No weight re-conversion (no RAD_MAP_CONCAT stacking, unlike QKV_GATE_FUSE), and
+ * the gate keeps its RAD_SHARD_ROW cut. Only on full passes (no compact query spans);
+ * falls back to the three linears when any weight is not plain bf16 or gemm_nt_multi is
+ * unserved. Default OFF; read fresh, so a declare after setenv sees it. */
+inline bool qkv_gate_pair_on() {
+    const char* v = std::getenv("RADIANCE_HY4_QKV_GATE_PAIR");
+    return v && std::strcmp(v, "1") == 0;
+}
+
 /* What a step's attention does, decided once a step on the host (every layer and rank agrees). */
 struct StepPlan {
     int64_t T = 0, S = 0, D = 0, DT = 0, P = 0;
@@ -136,6 +163,22 @@ struct Attn {
     rad_buf xa = 0, ya = 0;
     rad_kvgroup kv = 0;
     Lin q_a{}, q_nope{}, q_rope{}, kv_a{}, gate{}, out{};
+    /* The fused q_a+kv_a+gate projection (qkv_gate_fused): one gemm_nt over the three stacked
+     * row parts, its output split back by op_fuse_* casts. */
+    Lin qkv_gate{};
+    bool qkv_gate_fused = false;
+    rad_buf qkv_gate_buf = 0;
+    int64_t qkv_gate_n = 0;   /* stacked width q_lora + (kv_lora + rope) + local v_width */
+    rad_op op_fuse_kv = 0;    /* the one split copy: kv_a columns into w.row */
+    rad_op op_qkv_pair = 0;   /* gemm_nt_multi over q_a+kv_a+gate (QKV_GATE_PAIR) */
+    bool qkv_pair = false;
+    /* The gate's rows [r0, r0+n): in place in the stacked buffer when fused, else w.gate. */
+    RadOperand gate_view(int64_t r0, int64_t n) const {
+        return qkv_gate_fused
+                   ? bcol_at(qkv_gate_buf, r0, qkv_gate_n,
+                             s.q_lora + s.kv_lora + a.qk_rope, a.v_width(), n)
+                   : brow_slice(w.gate, r0, n, a.v_width());
+    }
     /* q_b as one linear, where its form does not cut inside a head: block fp8 keeps a scale a 128
      * rows, a whole head's nope and rope parts, so the GEMM runs over whole heads and its output is
      * copied apart (as the draft layers do). */
@@ -267,9 +310,46 @@ struct Attn {
         qa_out = qfuse ? w.qa_raw : w.qa;
         q_a.lead = "attn_in";
         q_a.fed_codes = kv_a.fed_codes = gate.fed_codes = in_codes;   /* each takes them by its form */
-        RAD_ARCH_TRY(q_a.declare(b, nm, g, nm.f("blk.%d.attn_q_a", l), s.q_lora, s.n_embd,
-                                 RAD_SHARD_NONE, grp, { nm.ckpt("%s.q_a_proj.weight", ap) },
-                                 act(xa), qa_out));
+        /* Fused q_a+kv_a+gate: one joined weight, row parts [q_lora, L+R, local v_width].
+         * The parts shard independently (span_parts): q_a and kv_a replicated on every rank,
+         * the gate cut to this rank's heads -- the same cut the separate gate's RAD_SHARD_ROW
+         * takes. Falls back to the three linears when any part is not plain bf16, or when the
+         * gate's whole width is not world * this rank's (uneven head split). */
+        qkv_gate_fused = qkv_gate_fuse_on() && whole.v_width() == (int64_t)g.world * a.v_width();
+        if (qkv_gate_fused) {
+            const char* fused_wn = nm.f("blk.%d.attn_qkv_gate.weight", l);
+            RAD_ARCH_TRY(map_linear(b, fused_wn,
+                                    { nm.ckpt("%s.q_a_proj.weight", ap),
+                                      nm.ckpt("%s.kv_a_proj_with_mqa.weight", ap),
+                                      nm.ckpt("%s.linear_gate.weight", ap) }));
+            RadEncoding qe{}, fe{};
+            const bool have_qa = weight_enc(b, nm.f("blk.%d.attn_q_a.weight", l), &qe);
+            const bool have_fused = weight_enc(b, fused_wn, &fe);
+            qkv_gate_fused = have_fused ? is_plain_bf16(b, fused_wn)
+                                        : (!have_qa && is_plain_bf16(b, fused_wn));
+        }
+        if (qkv_gate_fused) {
+            const int64_t fused_n = s.q_lora + (L + R) + a.v_width();
+            qkv_gate_n = fused_n;
+            qkv_gate_buf = decl_b(b, nm.f("blk.%d.attn_qkv_gate", l), RAD_BF16, { T, fused_n });
+            if (!qkv_gate_buf) return RAD_E_INVAL;
+            qkv_gate.mapped = true;
+            RAD_ARCH_TRY(qkv_gate.declare(b, nm, g, nm.f("blk.%d.attn_qkv_gate", l), fused_n,
+                                          s.n_embd, RAD_SHARD_ROW, grp,
+                                          { nm.ckpt("%s.q_a_proj.weight", ap) }, act(xa),
+                                          qkv_gate_buf,
+                                          0, { s.q_lora, L + R, a.v_width() }));
+            const int64_t lo[3] = { 0, 0, (int64_t)g.rank * a.v_width() };
+            const int64_t hi[3] = { s.q_lora, L + R, (int64_t)(g.rank + 1) * a.v_width() };
+            const int64_t tot[3] = { s.q_lora, L + R, whole.v_width() };
+            RAD_ARCH_TRY(qkv_gate.span_parts(b, lo, hi, tot, 3));
+            op_fuse_kv = decl_copy(b, T, L + R, RAD_BF16, qkv_gate_buf, w.row);
+            HY4_NEED(op_fuse_kv, "cast");
+        } else {
+            RAD_ARCH_TRY(q_a.declare(b, nm, g, nm.f("blk.%d.attn_q_a", l), s.q_lora, s.n_embd,
+                                     RAD_SHARD_NONE, grp, { nm.ckpt("%s.q_a_proj.weight", ap) },
+                                     act(xa), qa_out));
+        }
         qa_gain = decl_f32(b, nm.f("blk.%d.attn_q_a_norm.weight", l),
                            nm.ckpt("%s.q_a_layernorm.weight", ap), { s.q_lora }, grp);
         if (!qa_gain) return RAD_E_INVAL;
@@ -315,9 +395,11 @@ struct Attn {
 
         /* kv_a's rows are the latent then the shared rotary key (`kv_a_proj_with_mqa`). */
         kv_a.feed = &q_a;
-        RAD_ARCH_TRY(kv_a.declare(b, nm, g, nm.f("blk.%d.attn_kv_a", l), L + R, s.n_embd,
-                                  RAD_SHARD_NONE, grp,
-                                  { nm.ckpt("%s.kv_a_proj_with_mqa.weight", ap) }, act(xa), w.row));
+        if (!qkv_gate_fused)
+            RAD_ARCH_TRY(kv_a.declare(b, nm, g, nm.f("blk.%d.attn_kv_a", l), L + R, s.n_embd,
+                                      RAD_SHARD_NONE, grp,
+                                      { nm.ckpt("%s.kv_a_proj_with_mqa.weight", ap) }, act(xa),
+                                      w.row));
         kv_gain = decl_f32(b, nm.f("blk.%d.attn_kv_a_norm.weight", l),
                            nm.ckpt("%s.kv_a_layernorm.weight", ap), { L }, grp);
         if (!kv_gain) return RAD_E_INVAL;
@@ -412,9 +494,27 @@ struct Attn {
         if (!kv_b || !sinks) return RAD_E_INVAL;
 
         gate.feed = &q_a;
-        RAD_ARCH_TRY(gate.declare(b, nm, g, nm.f("blk.%d.attn_gate", l), a.v_width(), s.n_embd,
-                                  RAD_SHARD_ROW, grp, { nm.ckpt("%s.linear_gate.weight", ap) },
-                                  act(xa), w.gate));
+        if (!qkv_gate_fused) {
+            RAD_ARCH_TRY(gate.declare(b, nm, g, nm.f("blk.%d.attn_gate", l), a.v_width(),
+                                      s.n_embd, RAD_SHARD_ROW, grp,
+                                      { nm.ckpt("%s.linear_gate.weight", ap) }, act(xa), w.gate));
+            qkv_pair = qkv_gate_pair_on() && rad_op_declared(b, "gemm_nt_multi") &&
+                       is_plain_bf16(b, nm.f("blk.%d.attn_q_a.weight", l)) &&
+                       is_plain_bf16(b, nm.f("blk.%d.attn_kv_a.weight", l)) &&
+                       is_plain_bf16(b, nm.f("blk.%d.attn_gate.weight", l)) &&
+                       q_a.w && kv_a.w && gate.w;
+            if (qkv_pair) {
+                op_qkv_pair = mk_opt(b, "gemm_nt_multi",
+                                     { RAD_RANGE("M", 1, T), RAD_INT("K", s.n_embd),
+                                       RAD_INT("N0", s.q_lora), RAD_INT("N1", L + R),
+                                       RAD_INT("N2", a.v_width()), RAD_STR("dtype", "bf16"),
+                                       RAD_INT("src0", 0), RAD_INT("src1", 0),
+                                       RAD_INT("src2", 0) },
+                                     { q_a.w, kv_a.w, gate.w }, { xa },
+                                     { qa_out, w.row, w.gate });
+                if (!op_qkv_pair) qkv_pair = false;
+            }
+        }
 
         q_a.fed_codes = kv_a.fed_codes = gate.fed_codes = nullptr;
         RAD_ARCH_TRY(t_in_norm.declare(b, nm, T, "attn_in_norm", l, RAD_BF16, s.n_embd, xa));
@@ -624,15 +724,45 @@ struct Attn {
         const bool full_codes = M < T && kv_a.fed && q_a.op_q && kv_a.q8 == q_a.q8;
         if (full_codes)
             RAD_ISSUE_N(c, q_a.op_q, T, brows(xa, T), brows(q_a.q8, T), brows(q_a.s8, T));
-        rows.spans([&](int64_t src, int64_t dst, int64_t count) {
-            q_a.step(c, act(xa), qa_out, T, src, count, dst, full_codes);
-        });
+        const bool pair = qkv_pair && !rows.ids && M == T;
+        if (qkv_gate_fused) {
+            /* One GEMM over all T rows into the stacked buffer; kv_a's columns are copied
+             * into w.row once. q_a and the gate are read in place from the stacked buffer
+             * (the norm per query span below, the gate via gate_view()). */
+            qkv_gate.step(c, act(xa), qkv_gate_buf, T);
+            RAD_ISSUE_N(c, op_fuse_kv, T,
+                        bcol_at(qkv_gate_buf, 0, qkv_gate_n, s.q_lora, L + R, T),
+                        brows(w.row, T));
+        } else if (pair) {
+            /* One gemm_nt_multi over the three separate container weights. */
+            RAD_ISSUE_N(c, op_qkv_pair, T, brows(xa, T), RAD_W(q_a.w), RAD_W(kv_a.w),
+                        RAD_W(gate.w), brows(qa_out, T), brows(w.row, T), brows(w.gate, T));
+        } else {
+            rows.spans([&](int64_t src, int64_t dst, int64_t count) {
+                q_a.step(c, act(xa), qa_out, T, src, count, dst, full_codes);
+            });
+        }
         if (M) {
-            if (qfuse)
+            if (qkv_gate_fused) {
+                rows.spans([&](int64_t src, int64_t dst, int64_t count) {
+                    if (qfuse)
+                        RAD_ISSUE_N(c, op_qa_norm, count,
+                                    bcol_at(qkv_gate_buf, src, qkv_gate_n, 0, s.q_lora, count),
+                                    RAD_NONE, RAD_W(qa_gain),
+                                    brow_slice(qcodes.q8, dst, count, s.q_lora),
+                                    brow_slice(qcodes.s8, dst, count, s.q_lora / qcodes.g8),
+                                    brow_slice(w.qa, dst, count, s.q_lora));
+                    else
+                        RAD_ISSUE_N(c, op_qa_norm, count,
+                                    bcol_at(qkv_gate_buf, src, qkv_gate_n, 0, s.q_lora, count),
+                                    RAD_W(qa_gain), brow_slice(w.qa, dst, count, s.q_lora));
+                });
+            } else if (qfuse) {
                 RAD_ISSUE_N(c, op_qa_norm, M, brows(qa_out, M), RAD_NONE, RAD_W(qa_gain),
                             brows(qcodes.q8, M), brows(qcodes.s8, M), brows(w.qa, M));
-            else
+            } else {
                 RAD_ISSUE_N(c, op_qa_norm, M, brows(qa_out, M), RAD_W(qa_gain), brows(w.qa, M));
+            }
             t_q_resid.step(c, brows(w.qa, M), M);
             if (q_one) {
                 q_b.step(c, act(w.qa), w.q_whole, M);
@@ -647,7 +777,7 @@ struct Attn {
                 q_rope.step(c, act(w.qa), w.q_rope, M);
             }
         }
-        kv_a.step(c, act(xa), w.row, T);
+        if (!qkv_gate_fused && !pair) kv_a.step(c, act(xa), w.row, T);
         const RadOperand rpos = rope_pos_of(s, batch, T);
         const int64_t half = (L + R) / 2;
         /* The row's front in one launch (byte-identical to the norm, the rotary and the store). */
@@ -691,10 +821,18 @@ struct Attn {
         }
         if (M && !fold_qrope(p, queries))
             RAD_ISSUE_N(c, op_q_rope, M, brows(w.q_rope, M), rope_pos_of(s, queries, M));
-        rows.spans([&](int64_t src, int64_t dst, int64_t count) {
-            gate.step(c, act(xa), w.gate, T, src, count, dst);
-        });
-        t_gate.step(c, brows(w.gate, M), M);
+        if (!qkv_gate_fused && !pair)
+            rows.spans([&](int64_t src, int64_t dst, int64_t count) {
+                gate.step(c, act(xa), w.gate, T, src, count, dst);
+            });
+        /* The gate tap writes its buffer from row 0: only a full (identity) pass reads the
+         * stacked gate in place; compact spans leave the debug tap to the unfused path. */
+        if (qkv_gate_fused ? !rows.ids : true)
+            t_gate.step(c, qkv_gate_fused
+                             ? bcol_at(qkv_gate_buf, 0, qkv_gate_n,
+                                       s.q_lora + L + R, a.v_width(), M)
+                             : brows(w.gate, M),
+                         M);
         return true;
     }
 
@@ -835,11 +973,11 @@ struct Attn {
             else
                 paged(c, queries, p, !p.nonabs, rows);
             if (fused_q)
-                RAD_ISSUE_N(c, op_expand_quant, T, brows(w.lat, T), RAD_W(kv_b), brows(w.gate, T),
+                RAD_ISSUE_N(c, op_expand_quant, T, brows(w.lat, T), RAD_W(kv_b), gate_view(0, T),
                             brows(out.q8, T), brows(out.s8, T));
             else if (op_expand_gate)
                 RAD_ISSUE_N(c, op_expand_gate, abs_rows, brows(w.lat, abs_rows), RAD_W(kv_b),
-                            brows(w.gate, abs_rows), brows(w.ag, abs_rows));
+                            gate_view(0, abs_rows), brows(w.ag, abs_rows));
             else
                 RAD_ISSUE_N(c, op_expand, abs_rows, brows(w.lat, abs_rows), RAD_W(kv_b),
                             brows(w.ao, abs_rows));
@@ -850,7 +988,7 @@ struct Attn {
         if (g0 < T) {
             const int64_t vw = a.v_width();
             RAD_ISSUE_N(c, op_gate, T - g0, brow_slice(w.ao, g0, T - g0, vw),
-                        brow_slice(w.gate, g0, T - g0, vw), brow_slice(w.ag, g0, T - g0, vw));
+                        gate_view(g0, T - g0), brow_slice(w.ag, g0, T - g0, vw));
         }
         out.step(c, act(w.ag), w.o, T, 0, 0, -1, fused_q);
         /* After every attention launch of this layer (core/kvstream/stage.h). */

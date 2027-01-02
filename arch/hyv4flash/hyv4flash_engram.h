@@ -47,6 +47,46 @@ inline bool engram_async_on() {
     return on;
 }
 
+/* RADIANCE_HY4_ENGRAM_KV_FUSE=1 (default 0): stack the Engram key and value projections into one
+ * gemm_nt_bias over N = hc*E + E (key rows first, then value rows) instead of two launches.
+ * Both read the same normed rows w.e, are plain bf16 [*, W] with f32 biases, and a row's dot
+ * depends only on that row, so the stacked output's key columns and value columns are bit
+ * identical to the separate GEMMs (the gate reads them as bcol_at column views of the stacked
+ * buffer). Default OFF; '1' enables when the checkpoint or freshly converted container holds
+ * stacked weights. Automatic fallback to the separate path on pre-converted containers whose
+ * blk.%d.engram_key.weight already has shape [hc*E, W], or when either weight/bias is not plain. */
+inline bool engram_kv_fuse_on() {
+    const char* v = std::getenv("RADIANCE_HY4_ENGRAM_KV_FUSE");
+    return v && std::strcmp(v, "1") == 0;
+}
+
+/* RADIANCE_HY4_ENGRAM_KV_PAIR=1 (default 0): runtime multi-weight fusion on an EXISTING
+ * pre-converted .rad container -- one gemm_nt_multi_bias launch over the separate
+ * blk.%d.engram_key.weight + .bias and blk.%d.engram_value.weight + .bias handles, both
+ * plain bf16 with f32 biases over the same normed rows w.e, into the separate w.key / w.val
+ * buffers. No weight re-conversion (no RAD_MAP_CONCAT stacking, unlike ENGRAM_KV_FUSE).
+ * Falls back to the two gemm_nt_bias launches when the op is unserved or either bias is
+ * not a single plain plane. Default OFF; read fresh, so a declare after setenv sees it. */
+inline bool engram_kv_pair_on() {
+    const char* v = std::getenv("RADIANCE_HY4_ENGRAM_KV_PAIR");
+    return v && std::strcmp(v, "1") == 0;
+}
+
+/* RADIANCE_HY4_ENGRAM_HOIST (default 0, enabled only when ==1): issue every Engram layer's
+ * host-RAM gather from the first Engram layer's step, right after the coalesced
+ * `engram_ids_multi` has written every layer's ids, instead of one gather per layer just
+ * before that layer's norm/kv/gate. Safe only on the coalesced path (all ids are ready at
+ * step start) with the async per-layer persistent `raw_l` buffers (each gather writes a
+ * distinct buffer, so no layer's gather can overwrite rows another layer still reads); the
+ * play still starts each host_async gather at the last kTapeFlush and waits for it at its
+ * recorded step, and an unrecorded pass joins the ids' host-touch events before each gather
+ * exactly as before, so no layer consumes rows before its own gather has landed. The legacy
+ * per-layer-ids path has no ready ids for later layers and keeps its serial gathers. */
+inline bool engram_hoist_on() {
+    const char* v = std::getenv("RADIANCE_HY4_ENGRAM_HOIST");
+    return v && *v && std::strcmp(v, "1") == 0;
+}
+
 /* The planes every Engram layer shares.
  *
  * The ids and the gathered rows are host-domain buffers, as rad_block_ple.h declares its own: the
@@ -62,10 +102,23 @@ inline bool engram_async_on() {
  * output depends on them; a device gather ignores them, so step() hashes them only when the
  * gather dispatches to the host domain (rad_op_domain) -- disk placement, or a locked RAM copy
  * a card cannot read zero-copy. */
+/* RADIANCE_ENGRAM_AHEAD_CHUNKS (default 2, clamped 2..4): active ahead depth; the declared
+ * buffer capacity is kAheadChunks (4), so =2 restores the legacy depth. Pure hint; no output
+ * depends on it. */
+inline int64_t engram_ahead_chunks() {
+    static const int64_t n = []() -> int64_t {
+        const char* v = std::getenv("RADIANCE_ENGRAM_AHEAD_CHUNKS");
+        if (!v || !*v) return 2;
+        const long long x = std::atoll(v);
+        return x < 2 ? 2 : x > 4 ? 4 : x;
+    }();
+    return n;
+}
+
 struct EngramWire {
-    /* The ahead queue's depth in steps: core/sched/batch.cpp's k_ahead_chunks (as kAheadChunks in
-     * rad_block_ple.h); a larger offer is clamped to the buffer. */
-    static constexpr int64_t kAheadChunks = 2;
+    /* The ahead queue's capacity in steps: core/sched/batch.cpp's k_ahead_chunks (as kAheadChunks
+     * in rad_block_ple.h); the active depth is engram_ahead_chunks(), clamped to this buffer. */
+    static constexpr int64_t kAheadChunks = 4;
     rad_buf ids = 0;      /* [T, heads] i32, host domain */
     rad_buf ahead = 0;    /* [kAheadChunks * T, heads] i32, host domain: the following prompt's ids */
     rad_buf mask = 0;     /* [T] i32 */
@@ -194,15 +247,28 @@ struct Engram {
      * liveness-shared, so an asynchronous gather landing while another layer's cast still
      * reads it would race. Persistent and host-domain, as DS41's per-layer eng_rows. */
     rad_buf raw_l = 0;
+    /* On the hist_layer (first Engram layer) only: set by its step when
+     * RADIANCE_HY4_ENGRAM_HOIST issued every layer's gather; later layers of the same step
+     * then read it (through `w.all`) and skip their own gather. Reset at the first
+     * layer's step, which is always the first Engram layer of a step. */
+    mutable bool gathers_hoisted_ = false;
     bool table_bf16 = true, table_eblock = false, roundtrip = false;
     bool hashless = false;   /* the container lacks the hash constants (an optional --add) */
     rad_weight table = 0, table_scale = 0, table_header = 0, table_exc = 0, map = 0, mult = 0,
                vsz = 0, off = 0, head_gain = 0;
     rad_weight key_w = 0, key_b = 0, key_g = 0, query_g = 0, val_w = 0, val_b = 0, val_g = 0,
                branch = 0;
+    /* The fused key+value projection (kv_fused): one [hc*E + E, W] weight, one [hc*E + E] bias,
+     * one [T, hc*E + E] output buffer, key columns [0, hc*E), value columns [hc*E, hc*E + E). */
+    rad_weight kv_w = 0, kv_b = 0;
+    rad_buf kv_buf = 0;
+    rad_op op_kv = 0;
+    bool kv_fused = false;
     rad_op op_ids = 0, op_ids_dec = 0, op_ids_multi = 0, op_ids_multi_dec = 0;
     rad_op op_gather = 0, op_quant = 0, op_dequant = 0, op_norm = 0;
     rad_op op_key = 0, op_val = 0, op_gate = 0;
+    rad_op op_kv_pair = 0;   /* gemm_nt_multi_bias over key+value (ENGRAM_KV_PAIR) */
+    bool kv_pair = false;
     rad_op op_tap_copy = 0, op_tap_m1 = 0, op_tap_mul = 0, op_tap_add = 0;
     /* engram_gate -> hc_attn.pre -> attn_norm [-> had_quant_act_i8g] in one launch. */
     rad_op op_gate_ihc_attn = 0;
@@ -232,6 +298,24 @@ struct Engram {
             RAD_ARCH_TRY(rad_decl_name_map(b, &m));
         }
         return RAD_OK;
+    }
+
+    /* Append one source to a name map_join already declared: successive RAD_MAP_CONCAT maps for
+     * one name extend it in call order, so this appends the value projection after the hc key
+     * projections (and its bias after theirs). */
+    static int map_append(RadBuilder* b, const char* declared, const char* src) {
+        RadNameMap m = map_base(declared, RAD_MAP_CONCAT);
+        m.src[m.n_src++] = src;
+        return rad_decl_name_map(b, &m);
+    }
+
+    /* A single plain plane (bf16 or f32): a bias a fused f32 bias vector can hold. No model
+     * behind the builder counts as compatible, as is_plain_bf16's. */
+    static bool plain_single_plane(RadBuilder* b, const char* name) {
+        RadEncoding e{};
+        return !weight_enc(b, name, &e) ||
+               (rad_enc_is(&e, "plain") && e.n_planes == 1 &&
+                (e.plane[0].dtype == RAD_BF16 || e.plane[0].dtype == RAD_F32));
     }
 
     /* `rows` is the layer's table height (the sum of its head moduli). */
@@ -361,19 +445,45 @@ struct Engram {
         for (const char* n : { kn, vn })
             if (!is_plain_bf16(b, n))
                 return refuse("a quantised Engram projection is not supported yet");
-        key_w = decl_w(b, kn, RAD_BF16, { s.hc * E, W }, RAD_ACCESS_PER_TOKEN, RAD_SHARD_NONE, grp);
-        key_b = decl_w(b, kb, RAD_F32, { s.hc * E }, RAD_ACCESS_PER_TOKEN, RAD_SHARD_NONE, grp);
         key_g = decl_w(b, kg, RAD_F32, { s.hc * E }, RAD_ACCESS_PER_TOKEN, RAD_SHARD_NONE, grp);
         query_g = decl_w(b, qg, RAD_F32, { s.hc * E }, RAD_ACCESS_PER_TOKEN, RAD_SHARD_NONE, grp);
         branch = decl_w(b, bs, RAD_F32, { s.hc * E }, RAD_ACCESS_PER_TOKEN, RAD_SHARD_NONE, grp);
-        val_w = decl_w(b, vn, RAD_BF16, { E, W }, RAD_ACCESS_PER_TOKEN, RAD_SHARD_NONE, grp);
-        val_b = decl_f32(b, nm.f("blk.%d.engram_value.bias", l), nm.ckpt("%s.value_proj.bias", ep),
-                         { E }, grp);
         val_g = decl_f32(b, nm.f("blk.%d.engram_value_gain.weight", l),
                          nm.ckpt("%s.unified_pre_gamma", ep), { E }, grp);
-        if (!head_gain || !key_w || !key_b || !key_g || !query_g || !branch || !val_w || !val_b ||
-            !val_g)
-            return RAD_E_INVAL;
+        /* Fuse key + value into one projection when opt-in is on, both are plain bf16 [*, W]
+         * with single-plane biases, and a pre-converted container does not already hold an
+         * unstacked blk.%d.engram_key.weight of shape [hc*E, W]. */
+        bool container_unstacked = false;
+        {
+            RadEncoding ke{};
+            int64_t kshape[RAD_MAX_RANK]{};
+            uint32_t krank = 0;
+            if (rad_weight_encoding(b, kn, &ke, kshape, &krank) == RAD_OK && krank >= 1 &&
+                kshape[0] != s.hc * E + E)
+                container_unstacked = true;
+        }
+        kv_fused = engram_kv_fuse_on() && !container_unstacked && plain_single_plane(b, kb) &&
+                   plain_single_plane(b, nm.ckpt("%s.value_proj.bias", ep));
+        if (kv_fused) {
+            RAD_ARCH_TRY(map_append(b, kn, nm.ckpt("%s.value_proj.weight", ep)));
+            RAD_ARCH_TRY(map_append(b, kb, nm.ckpt("%s.value_proj.bias", ep)));
+            kv_w = decl_w(b, kn, RAD_BF16, { s.hc * E + E, W }, RAD_ACCESS_PER_TOKEN,
+                          RAD_SHARD_NONE, grp);
+            kv_b = decl_w(b, kb, RAD_F32, { s.hc * E + E }, RAD_ACCESS_PER_TOKEN,
+                          RAD_SHARD_NONE, grp);
+            kv_buf = decl_b(b, nm.f("blk.%d.eg.kv", l), RAD_BF16, { T, s.hc * E + E });
+            if (!kv_w || !kv_b || !kv_buf) return RAD_E_INVAL;
+        } else {
+            key_w = decl_w(b, kn, RAD_BF16, { s.hc * E, W }, RAD_ACCESS_PER_TOKEN,
+                           RAD_SHARD_NONE, grp);
+            key_b = decl_w(b, kb, RAD_F32, { s.hc * E }, RAD_ACCESS_PER_TOKEN, RAD_SHARD_NONE,
+                           grp);
+            val_w = decl_w(b, vn, RAD_BF16, { E, W }, RAD_ACCESS_PER_TOKEN, RAD_SHARD_NONE, grp);
+            val_b = decl_f32(b, nm.f("blk.%d.engram_value.bias", l),
+                             nm.ckpt("%s.value_proj.bias", ep), { E }, grp);
+            if (!key_w || !key_b || !val_w || !val_b) return RAD_E_INVAL;
+        }
+        if (!head_gain || !key_g || !query_g || !branch || !val_g) return RAD_E_INVAL;
 
         const double eps = engram_eps();
         /* `advance`: the Engram layers hash through one CONV window. When coalesced (`w.multi`),
@@ -465,20 +575,43 @@ struct Engram {
                      { RAD_RANGE("M", 1, T), RAD_INT("heads", H), RAD_INT("n", HD),
                        RAD_F64("eps", eps), RAD_STR("dtype", "bf16") },
                      { head_gain }, { normed_in }, { w.e });
-        op_key = mk(b, "gemm_nt_bias",
-                    { RAD_RANGE("M", 1, T), RAD_INT("N", s.hc * E), RAD_INT("K", W),
-                      RAD_STR("dtype", "bf16") },
-                    { key_w, key_b }, { w.e }, { w.key });
-        op_val = mk(b, "gemm_nt_bias",
-                    { RAD_RANGE("M", 1, T), RAD_INT("N", E), RAD_INT("K", W),
-                      RAD_STR("dtype", "bf16") },
-                    { val_w, val_b }, { w.e }, { w.val });
+        if (kv_fused) {
+            op_kv = mk(b, "gemm_nt_bias",
+                       { RAD_RANGE("M", 1, T), RAD_INT("N", s.hc * E + E), RAD_INT("K", W),
+                         RAD_STR("dtype", "bf16") },
+                       { kv_w, kv_b }, { w.e }, { kv_buf });
+            HY4_NEED(op_kv, "gemm_nt_bias");
+        } else {
+            op_key = mk(b, "gemm_nt_bias",
+                        { RAD_RANGE("M", 1, T), RAD_INT("N", s.hc * E), RAD_INT("K", W),
+                          RAD_STR("dtype", "bf16") },
+                        { key_w, key_b }, { w.e }, { w.key });
+            op_val = mk(b, "gemm_nt_bias",
+                        { RAD_RANGE("M", 1, T), RAD_INT("N", E), RAD_INT("K", W),
+                          RAD_STR("dtype", "bf16") },
+                        { val_w, val_b }, { w.e }, { w.val });
+            HY4_NEED(op_key && op_val, "gemm_nt_bias");
+            kv_pair = engram_kv_pair_on() && rad_op_declared(b, "gemm_nt_multi_bias") &&
+                      plain_single_plane(b, kb) &&
+                      plain_single_plane(b, nm.ckpt("%s.value_proj.bias", ep));
+            if (kv_pair) {
+                op_kv_pair = mk_opt(b, "gemm_nt_multi_bias",
+                                    { RAD_RANGE("M", 1, T), RAD_INT("K", W),
+                                      RAD_INT("N0", s.hc * E), RAD_INT("N1", E),
+                                      RAD_STR("dtype", "bf16"), RAD_INT("src0", 0),
+                                      RAD_INT("src1", 0) },
+                                    { key_w, val_w, key_b, val_b }, { w.e }, { w.key, w.val });
+                if (!op_kv_pair) kv_pair = false;
+            }
+        }
         op_gate = mk(b, "engram_gate",
                      { RAD_RANGE("M", 1, T), RAD_INT("n", E), RAD_INT("hc", s.hc),
                        RAD_F64("eps", eps), RAD_STR("dtype", "bf16") },
-                     { key_g, query_g, val_g, branch }, { w.key, w.val, w.mask, h }, { h });
+                     { key_g, query_g, val_g, branch },
+                     kv_fused ? std::initializer_list<rad_buf>{ kv_buf, w.mask, h }
+                              : std::initializer_list<rad_buf>{ w.key, w.val, w.mask, h },
+                     { h });
         HY4_NEED(op_norm, "engram_norm");
-        HY4_NEED(op_key && op_val, "gemm_nt_bias");
         HY4_NEED(op_gate, "engram_gate");
 
         /* engram_out: the residual the add made, the streams after it less a copy before it. */
@@ -531,7 +664,9 @@ struct Engram {
         const rad_op raw =
             rad_decl_op_optional(b, "engram_gate_ihc_attn", ps.data(), (int)ps.size(), ws, 8);
         if (!raw) return RAD_OK;
-        std::vector<rad_buf> rd = { w.key, w.val, w.mask, h };
+        std::vector<rad_buf> rd =
+            kv_fused ? std::vector<rad_buf>{ kv_buf, w.mask, h }
+                     : std::vector<rad_buf>{ w.key, w.val, w.mask, h };
         std::vector<rad_buf> wr = { h, xn };
         if (has_post) wr.push_back(post);
         if (qc) {
@@ -570,7 +705,7 @@ struct Engram {
             for (const Engram* eg : *w.all)
                 if (rad_op_domain(c, eg->op_gather) == RAD_DOMAIN_HOST) { host = true; break; }
         }
-        return host ? std::min<int64_t>(batch->n_ahead, EngramWire::kAheadChunks * g.max_tok) : 0;
+        return host ? std::min<int64_t>(batch->n_ahead, engram_ahead_chunks() * g.max_tok) : 0;
     }
 
     /* The step's ids: the decode half with num_accepted (its window read where the last verify
@@ -656,20 +791,48 @@ struct Engram {
         const int64_t T = batch->n_tok, H = s.engram_heads;
         const int64_t A = ahead_rows(c, batch);
         const RadOperand ids_k = w.multi ? brow_slice(w.ids, (int64_t)idx * T, T, H) : brows(w.ids, T);
-        const bool want_ah = A > 0 && rad_op_domain(c, op_gather) == RAD_DOMAIN_HOST;
-        const RadOperand ah_k =
-            want_ah ? (w.multi ? brow_slice(w.ahead, (int64_t)idx * A, A, H) : brows(w.ahead, A))
-                    : RAD_NONE;
         t_ids.step(c, ids_k, T);
         /* The async gather lands in this layer's own persistent rows (raw_l); the shared
          * w.raw stays for the synchronous path. Same kernel, same bytes. */
         const rad_buf raw = raw_l ? raw_l : w.raw;
-        if (table_eblock) {
-            RAD_ISSUE_N(c, op_gather, T * H, ids_k, RAD_W(table), RAD_W(table_header),
-                        RAD_W(table_exc), brows(raw, T), ah_k);
-        } else {
-            RAD_ISSUE_N(c, op_gather, T * H, ids_k, RAD_W(table),
-                        table_bf16 ? RAD_NONE : RAD_W(table_scale), brows(raw, T), ah_k);
+        auto issue_gather = [&](const Engram* eg) {
+            const RadOperand ids_e = w.multi
+                ? brow_slice(eg->w.ids, (int64_t)eg->idx * T, T, H) : brows(eg->w.ids, T);
+            const bool want_ah = A > 0 && rad_op_domain(c, eg->op_gather) == RAD_DOMAIN_HOST;
+            const RadOperand ah_e = want_ah
+                ? (w.multi ? brow_slice(eg->w.ahead, (int64_t)eg->idx * A, A, H)
+                           : brows(eg->w.ahead, A))
+                : RAD_NONE;
+            const rad_buf raw_e = eg->raw_l ? eg->raw_l : eg->w.raw;
+            if (eg->table_eblock) {
+                RAD_ISSUE_N(c, eg->op_gather, T * H, ids_e, RAD_W(eg->table),
+                            RAD_W(eg->table_header), RAD_W(eg->table_exc), brows(raw_e, T), ah_e);
+            } else {
+                RAD_ISSUE_N(c, eg->op_gather, T * H, ids_e, RAD_W(eg->table),
+                            eg->table_bf16 ? RAD_NONE : RAD_W(eg->table_scale),
+                            brows(raw_e, T), ah_e);
+            }
+        };
+        bool hoist = engram_hoist_on() && engram_async_on() && w.multi && w.all &&
+                     !w.all->empty();
+        if (hoist)
+            for (const Engram* eg : *w.all)
+                if (!eg->raw_l || !eg->op_gather) hoist = false;
+        /* The flag lives on the hist_layer's Engram (every layer's copy of `w` is separate),
+         * so later layers look it up through `w.all` rather than reading their own copy. */
+        bool& hoisted = gathers_hoisted_;
+        if (w.all)
+            for (const Engram* eg : *w.all)
+                if (eg->layer == hist_layer) hoisted = eg->gathers_hoisted_;
+        if (hoist && layer == hist_layer) {
+            /* All ids are behind the single engram_ids_multi launch above (decode and
+             * prefill halves both issued), so every layer's gather can start now, into its
+             * own raw_l, instead of serialising behind the intervening layers. */
+            hoisted = false;
+            for (const Engram* eg : *w.all) issue_gather(eg);
+            hoisted = true;
+        } else if (!(hoist && hoisted)) {
+            issue_gather(this);
         }
         if (roundtrip) {
             RadOperand raw_op = brows(raw, T);
@@ -679,12 +842,40 @@ struct Engram {
         }
         RAD_ISSUE_N(c, op_norm, T, brows(roundtrip ? w.rt : raw, T), RAD_W(head_gain),
                     brows(w.e, T));
-        RAD_ISSUE_N(c, op_key, T, brows(w.e, T), RAD_W(key_w), RAD_W(key_b), RAD_NONE,
-                    brows(w.key, T));
-        RAD_ISSUE_N(c, op_val, T, brows(w.e, T), RAD_W(val_w), RAD_W(val_b), RAD_NONE,
-                    brows(w.val, T));
+        /* Column views of the stacked kv buffer: key [0, hc*E), value [hc*E, hc*E + E), the
+         * declared width kept as the row stride, so the gate reads the same bytes the separate
+         * GEMMs wrote. */
+        const RadOperand key_op =
+            kv_fused ? bcol_at(kv_buf, 0, s.hc * s.n_embd + s.n_embd, 0, s.hc * s.n_embd, T)
+                     : brows(w.key, T);
+        const RadOperand val_op =
+            kv_fused ? bcol_at(kv_buf, 0, s.hc * s.n_embd + s.n_embd, s.hc * s.n_embd,
+                               s.n_embd, T)
+                     : brows(w.val, T);
+        if (kv_fused) {
+            RAD_ISSUE_N(c, op_kv, T, brows(w.e, T), RAD_W(kv_w), RAD_W(kv_b), RAD_NONE,
+                        brows(kv_buf, T));
+        } else if (kv_pair) {
+            /* One launch, separate weight+bias operands straight from the container.
+             * Positional per abi/rad_op_schemas.h kRadSo_gemm_multi_bias (11 slots,
+             * required floor 8 = one past y0): 0 a0, 1 b0, 2 b1, 3 b2, 4 bias0,
+             * 5 bias1, 6 bias2, 7 y0, 8 y1, 9 y2, 10 a1. This is a two-slice
+             * (N0/N1, src0=src1=0) pair, so b2/bias2 are absent (RAD_NONE) and
+             * the trailing y2/a1 are omitted; kernels (ref/r4d/avx) index
+             * b<i> at 1+i, bias<i> at 4+i, y<i> at 7+i, a1 at 10 and stop at
+             * the first absent N<i>. Omitting the b2/bias2 slots shifted
+             * bias0..y1 one/two places left and issued 7 operands (< 8). */
+            RAD_ISSUE_N(c, op_kv_pair, T, brows(w.e, T), RAD_W(key_w), RAD_W(val_w),
+                        RAD_NONE, RAD_W(key_b), RAD_W(val_b), RAD_NONE,
+                        brows(w.key, T), brows(w.val, T));
+        } else {
+            RAD_ISSUE_N(c, op_key, T, brows(w.e, T), RAD_W(key_w), RAD_W(key_b), RAD_NONE,
+                        brows(w.key, T));
+            RAD_ISSUE_N(c, op_val, T, brows(w.e, T), RAD_W(val_w), RAD_W(val_b), RAD_NONE,
+                        brows(w.val, T));
+        }
         if (op_gate_ihc_attn) {
-            RAD_ISSUE_N(c, op_gate_ihc_attn, T, brows(w.key, T), brows(w.val, T),
+            RAD_ISSUE_N(c, op_gate_ihc_attn, T, key_op, val_op,
                         brows(w.mask, T), RAD_W(key_g), RAD_W(query_g), RAD_W(val_g),
                         RAD_W(branch), brows(h, T), RAD_W(attn_fn), RAD_W(attn_scale),
                         RAD_W(attn_base), RAD_W(attn_gain), brows(attn_xn, T),
@@ -693,7 +884,7 @@ struct Engram {
                         attn_codes.s8 ? brows(attn_codes.s8, T) : RAD_NONE);
         } else {
             if (op_tap_copy) RAD_ISSUE_N(c, op_tap_copy, T, brows(h, T), brows(w.before, T));
-            RAD_ISSUE_N(c, op_gate, T, brows(w.key, T), brows(w.val, T), brows(w.mask, T),
+            RAD_ISSUE_N(c, op_gate, T, key_op, val_op, brows(w.mask, T),
                         RAD_W(key_g), RAD_W(query_g), RAD_W(val_g), RAD_W(branch), brows(h, T));
             if (op_tap_add) {
                 RAD_ISSUE_N(c, op_tap_m1, T, brows(w.m1, T));

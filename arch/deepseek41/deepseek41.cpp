@@ -1149,8 +1149,10 @@ static void dsp_context_span(const Cfg& c, const RadBatch* batch, int64_t* r0_ou
  * has no lossy form, and its fold is the three-rank all_reduce's). A test clears ar_pcn3 for the
  * separate all-reduce at three ranks. */
 static bool ar_pcn3 = true;
+static bool ar_pcn2 = true;
 static bool ar_pcn_world(const Model& m) {
     return m.g.world == 4 || (m.g.world == 3 && ar_pcn3 && m.g.wire_exact) ||
+           (m.g.world == 2 && ar_pcn2 && m.g.wire_exact) ||
            (m.g.world == 6 && m.g.wire_exact);
 }
 
@@ -1606,9 +1608,19 @@ static bool engram_ahead_on() {
  * construction. Read at declare() onto Model::gather_ahead. */
 static bool engram_ids_ahead_on(const Model& m) { return engram_ahead_on() || m.gather_ahead; }
 
-/* core/sched/batch.cpp's k_ahead_chunks: how many chunks of the following prompt RadBatch::n_ahead
- * may name, and so how many rows of ids an ahead buffer must have room for. */
-static constexpr int64_t kAheadChunks = 2;
+/* core/sched/batch.cpp's k_ahead_chunks: capacity (4) in chunks of the following prompt
+ * RadBatch::n_ahead may name, and so how many rows of ids an ahead buffer must have room for.
+ * Active depth is RADIANCE_ENGRAM_AHEAD_CHUNKS (default 2, clamped 2..4). */
+static constexpr int64_t kAheadChunks = 4;
+static int64_t ahead_chunks() {
+    static const int64_t n = []() -> int64_t {
+        const char* v = std::getenv("RADIANCE_ENGRAM_AHEAD_CHUNKS");
+        if (!v || !*v) return 2;
+        const long long x = std::atoll(v);
+        return x < 2 ? 2 : x > 4 ? 4 : x;
+    }();
+    return n;
+}
 
 /* The mapped host gather (Ctx::gather_ahead_schedule) consumes at most min(A_tok,T)
  * tokens and only schedules a single-sequence prefill. Limit the optional Engram hash
@@ -1622,7 +1634,7 @@ static int64_t engram_ahead_rows(const Model& m, const RadBatch& batch) {
             return 0;
         return std::min<int64_t>(batch.n_ahead, T);
     }
-    return std::min<int64_t>(batch.n_ahead, kAheadChunks * T);
+    return std::min<int64_t>(batch.n_ahead, ahead_chunks() * T);
 }
 /* The split of a step's index scoring over the attention ranks, in one gather of at most 1024 rows a
  * rank: `runs` runs of `R` rows each, so that rank k's rows start at k * runs * R. Zero where the
@@ -2119,7 +2131,7 @@ static int layer(RadBuilder* b, Model& m, Layer& L, int l) {
                        RAD_DOMAIN_HOST);
         L.ids_dev = decl_b(b, nm.f("blk.%d.engram_ids_dev", l), RAD_I32, { T, H }, RAD_BUF_PERSIST,
                            RAD_DOMAIN_DEVICE);
-        /* One chunk's worth past this one, room for the two the core may name (kAheadChunks). Its
+        /* One chunk's worth past this one, room for the four the core may name (kAheadChunks). Its
          * rows are the next chunk's gather, and the walker reads them, so it lives as long as the
          * ids do and on the host side of the arena. */
         const bool ids_ahead = engram_ids_ahead_on(m);
@@ -3823,6 +3835,7 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
     }
     m.trim = step_trims;
     if (const char* s = std::getenv("RADIANCE_DS41_AR_PCN4")) m.ar_pcn4 = !std::strcmp(s, "1");
+    if (const char* s = std::getenv("RADIANCE_DS41_AR_PCN2")) ar_pcn2 = std::strcmp(s, "0") != 0;
     if (const char* s = std::getenv("RADIANCE_DS41_DEDUP_Q")) m.dedup_q = !std::strcmp(s, "1");
     if (const char* s = std::getenv("RADIANCE_DS41_QKV_MULTI")) m.qkv_multi = !std::strcmp(s, "1");
     if (const char* s = std::getenv("RADIANCE_DS41_OA_MULTI"))
@@ -4127,6 +4140,7 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
         }
     }
     for (int l = 0; l < c.n_layer; ++l) DS_TRY(layer(b, m, m.layers[(size_t)l], l));
+
     /* Next-layer expert prefetch (MoeQ::xp_next): each trunk layer predicts the next trunk
      * layer's experts at its router input. Opt-in only: xp_next is a pointer set after
      * declare, so the default graph (env unset or 0) is untouched and every hash stays
@@ -4140,6 +4154,12 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
             if (!std::strcmp(xp_env, "1"))
                 for (int l = 0; l + 1 < c.n_layer; ++l)
                     m.layers[(size_t)l].moe.xp_next = &m.layers[(size_t)(l + 1)].moe;
+
+    /* SDMA host-expert staging (RADIANCE_DS41_SDMA_STAGE=1): chain each routed layer to the
+     * next so the prefetch ring can stage the next layer's experts while this one runs. */
+    if (const char* sdma = std::getenv("RADIANCE_DS41_SDMA_STAGE"); sdma && !std::strcmp(sdma, "1"))
+        for (int l = 0; l + 1 < c.n_layer; ++l)
+            m.layers[(size_t)l].moe.xp_next = &m.layers[(size_t)(l + 1)].moe;
     {
         int routers = 0, held = 0;
         for (const Layer& L : m.layers)

@@ -1790,7 +1790,7 @@ int gather_rows(const TableFile& tf, RowCache& rc, ReadRing& rr, const avx::RowG
  * the reader finds unclaimed rows and reads them itself.
  *
  * Each id is handed over once, and only as far ahead as the cache can hold it. A call hands over
- * at most kAheadRows ids, a quarter of the cache, so a row read ahead is still there when its chunk
+ * at most ahead_rows_cap() ids (a quarter of the cache at depth 2, half at depth 4), so a row read ahead is still there when its chunk
  * gathers it. Each step's list is the previous one moved on by the chunk just gathered, so only the
  * ids past the end of the previous list are new; both ranks hand over the same list, and a repeated
  * list adds nothing. A list that does not continue the previous one (another request's prompt)
@@ -1801,8 +1801,24 @@ int gather_rows(const TableFile& tf, RowCache& rc, ReadRing& rr, const avx::RowG
  * not queue in the drive behind a prefetch's thousands. A failed read releases its claims and
  * the next call reads those rows itself. The reader is detached and never destroyed. */
 
-/* Ids of the following prompt a call hands over, at most: a quarter of the cache. */
-constexpr long long kAheadRows = (long long)(RowCache::kRows / 4);
+/* Ids of the following prompt a call hands over, at most: one eighth of the cache per ahead
+ * chunk (4096 tokens x 16 rows = kRows/8), so depth 2 fills a quarter and depth 4 half the
+ * cache, and a row read ahead is still there when its chunk gathers it. Active depth is
+ * RADIANCE_ENGRAM_AHEAD_CHUNKS (default 2, clamped 2..4). */
+long long ahead_rows_cap() {
+    static const long long cap = []() -> long long {
+        const char* v = std::getenv("RADIANCE_ENGRAM_AHEAD_CHUNKS");
+        long long depth = 2;
+        if (v && *v) {
+            depth = std::atoll(v);
+            if (depth < 2) depth = 2;
+            if (depth > 4) depth = 4;
+        }
+        return (long long)(RowCache::kRows / 8 * (uint64_t)depth);
+    }();
+    return cap;
+}
+constexpr long long kAheadRows = (long long)(RowCache::kRows / 2);
 
 /* Keys per reader job, about two ring batches: a job's claims are promises a consuming gather may
  * wait on, so it stays short. */
@@ -2104,7 +2120,7 @@ AheadReader* ahead_reader() {
 void read_ahead(const TableFile& tf, const std::shared_ptr<RowCache>& rc, const avx::RowGather& q) {
     if (!tf.file || !rc) return;
     const long long base = tf.off + (long long)(q.tab - tf.lo);
-    const long long na   = q.n_ahead < kAheadRows ? q.n_ahead : kAheadRows;
+    const long long na   = q.n_ahead < ahead_rows_cap() ? q.n_ahead : ahead_rows_cap();
     const int32_t*  w    = q.ahead;
     /* Keys before the lock; a padding id has none. */
     constexpr uint64_t kPad = ~0ull;
