@@ -1,7 +1,9 @@
 // One model: what it is and how it is doing, in four views.
+import { useState } from "react"
 import { Empty, StateBadge } from "@/components/bits"
+import { Button } from "@/components/ui/button"
 import { Tabs, TabsList, TabsTrigger } from "@/components/ui/tabs"
-import type { FleetModel } from "@/lib/api"
+import { api, type FleetModel } from "@/lib/api"
 import { fBytes, fDur } from "@/lib/format"
 import { modelScope, useScope } from "@/lib/store"
 import { hrefOf, type Tab } from "@/lib/ui"
@@ -20,6 +22,35 @@ function kindOf(c: Record<string, unknown> | undefined): [Kind, string] {
 const DOES: [string, string][] = [["chat", "Chat"], ["tools", "Tools"], ["reasoning", "Reasoning"], ["image", "Reads images"], ["video", "Reads video"], ["audio", "Reads audio"], ["embedding", "Embeddings"],
   ["image_generation", "Makes images"], ["image_edit", "Edits images"], ["audio_generation", "Makes audio"], ["video_generation", "Makes video"], ["shape_generation", "Makes meshes"]]
 
+function LoadUnload({ model }: { model: FleetModel }) {
+  const [busy, setBusy] = useState(false)
+  const [err, setErr] = useState<string | null>(null)
+  const up = model.state === "resident" || model.state === "parked"
+  const moving = model.state === "loading" || model.state === "closing" || model.state === "waiting"
+  const working = (model.in_flight ?? 0) > 0 || (model.waiting ?? 0) > 0
+  const run = async (action: "load" | "unload") => {
+    setBusy(true)
+    setErr(null)
+    try {
+      await api(`admin/models/${encodeURIComponent(model.id)}/${action}` + (action === "load" ? "?wait=0" : ""), { method: "POST" })
+    } catch (e) {
+      setErr(e instanceof Error ? e.message : String(e))
+    } finally {
+      setBusy(false)
+    }
+  }
+  return (
+    <span className="inline-flex items-center gap-2">
+      <Button className="cursor-pointer" size="sm" variant={up ? "outline" : "default"} disabled={busy || moving || working || (up && !!model.pinned)}
+        title={up && model.pinned ? "pinned; unpin it first" : working ? "requests in flight or queued" : undefined}
+        onClick={() => void run(up ? "unload" : "load")}>
+        {up ? "Unload" : "Load"}
+      </Button>
+      {err && <span className="text-xs text-bad">{err}</span>}
+    </span>
+  )
+}
+
 export function ModelPage({ id, tab, model }: { id: string; tab: Tab; model: FleetModel | undefined }) {
   const scope = useScope(modelScope(id))
   const [kind, noun] = kindOf(model?.capabilities)
@@ -35,6 +66,7 @@ export function ModelPage({ id, tab, model }: { id: string; tab: Tab; model: Fle
         <div className="flex flex-wrap items-center gap-x-3 gap-y-2">
           <h1 className="text-xl font-semibold tracking-tight">{id}</h1>
           <StateBadge state={model?.state} doing={model?.doing} />
+          {model && <LoadUnload model={model} />}
           <span className="text-sm text-muted-foreground">
             {[model?.file, where, model?.state === "resident" && model.vram_bytes_per_card ? fBytes(model.vram_bytes_per_card) + " per accelerator" : null, s?.uptime_s ? "up " + fDur(s.uptime_s) : null].filter(Boolean).join(" · ")}
           </span>

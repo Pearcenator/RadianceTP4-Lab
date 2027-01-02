@@ -2102,14 +2102,19 @@ int Scheduler::draft_ngram(SchedReq& s, int depth, int* match) const {
                               LookupGate::kLongMatch);
 }
 
-/* --draft-suffix: SuffixDecoding's chain for the sequence's committed history (suffix.h). */
+/* --draft-suffix: SuffixDecoding's chain for the sequence's committed history (suffix.h).
+ * At high sampling temperature (temp > 0.5) require a longer >=10-token match before taking
+ * a suffix chain over the neural drafter so low-confidence matches do not waste verify rows. */
 int Scheduler::suffix_propose(SchedReq& s, int32_t* out, int* match) {
     if (match) *match = -1;
     if (!s.req) return 0;
     const Request& r = *s.req;
     const TokenSeq seq = history_of(r);
+    const int min_match = r.sp.temp > 0.5f
+                              ? std::max(cfg_.draft_suffix_min_match, 10)
+                              : cfg_.draft_suffix_min_match;
     const SuffixIndex::Out o =
-        s.suffix_ix.propose(seq, r.id, cfg_.draft_suffix_min_match,
+        s.suffix_ix.propose(seq, r.id, min_match,
                             std::min({ cfg_.draft_suffix_max, (int)RAD_SCHED_MAX_SPEC,
                                        verify_rows_ - 1 }),
                             cfg_.draft_suffix_min_score, out);

@@ -225,7 +225,7 @@ public:
      * for concurrent encodes. Pieces under kSegmentCacheMin bytes are cheaper to re-encode than to
      * look up. `set_segment_cache(false)` bypasses it, for tests and rad-tokcheck to compare. */
     static constexpr size_t kSegmentCacheMin     = 64;
-    static constexpr size_t kSegmentCacheDefault = size_t(64) << 20;
+    static constexpr size_t kSegmentCacheDefault = size_t(256) << 20;
     void set_segment_cache(bool on) { use_cache_ = on; }
     struct CacheStats {
         uint64_t hits = 0, misses = 0;

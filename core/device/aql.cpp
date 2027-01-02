@@ -6779,9 +6779,13 @@ static void keep_from_khugepaged(void* p, int64_t len) {
     if (!leave) (void)::madvise(p, (size_t)len, MADV_NOHUGEPAGE);
 }
 
-void* pin_pieces(int64_t bytes, bool want_coarse = false) {
+void* pin_pieces(int64_t bytes, bool want_coarse = false, int single_dev = -1) {
     std::vector<hsa_agent_t> cards;
-    for (const Dev& d : G().dev) cards.push_back(d.agent);
+    if (single_dev >= 0 && (size_t)single_dev < G().dev.size()) {
+        cards.push_back(G().dev[(size_t)single_dev].agent);
+    } else {
+        for (const Dev& d : G().dev) cards.push_back(d.agent);
+    }
     if (!svm_in_place()) return pin_whole(bytes, cards, want_coarse);
 
     int64_t len = 0;
@@ -7000,7 +7004,20 @@ void* a_alloc(int64_t bytes, int kind) {
         return nullptr;
     }
     keep_runtime_locked();
-    void* p = pin_pieces(bytes, want_host_coarse_mapped(kind, bytes));
+    /* Per-rank large RAD_MEM_HOST_MAPPED allocations on ranks > 0 (Pools::host_ / per-rank
+     * mirrors) are only read by their owning GPU; rank 0 stays all-cards so table_share and
+     * shared_towers remain accessible from every rank. */
+    int single_dev = -1;
+    static const bool single_card_hp = [] {
+        const char* v = std::getenv("RADIANCE_SINGLE_CARD_HOST_POOL");
+        return !(v && !std::strcmp(v, "0"));
+    }();
+    if (single_card_hp && kind == RAD_MEM_HOST_MAPPED && bytes >= (128ll << 20)) {
+        int cur = -1;
+        if (hipGetDevice(&cur) == hipSuccess && cur > 0 && (size_t)cur < G().dev.size())
+            single_dev = cur;
+    }
+    void* p = pin_pieces(bytes, want_host_coarse_mapped(kind, bytes), single_dev);
     note_alloc(p, bytes, kind);
     if (p) warn_if_locked_pages_move(bytes);
     return p;

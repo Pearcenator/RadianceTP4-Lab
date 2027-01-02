@@ -14,7 +14,8 @@ npm run embed                                      # build, then rewrite core/se
 Commit the header with the source change that produced it; the test `dashboard_page` fails while
 they disagree. The page asks its own origin only: `/history` five times a second for everything it draws
 (`src/lib/store.ts`), and `/sessions`, `/graph`, `/server_info` and `/admin/control-vector` when
-the view that shows them is open. `logo/` holds the mark as standalone files.
+the view that shows them is open, and `/admin/models/<id>/load|unload` when the model page's
+Load/Unload button is pressed. `logo/` holds the mark as standalone files.
 
 - `src/lib`: what the page asks for and keeps (`api.ts`, `store.ts`), number formats, view state.
 - `src/components`: the chart, the small shared pieces, and `ui/` (shadcn components, as source).
