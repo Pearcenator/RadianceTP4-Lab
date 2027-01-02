@@ -221,23 +221,31 @@ struct Sdsa {
         const int64_t heads_all = g.n_head_all > 0 ? g.n_head_all : kHeads;
         return g.n_embd == kEmbdFlash && heads_all == kHeadsFlash;
     }
+    /* Key-only distributed mode: uses 4-way TP split_keys for >=64K decode and row_shard for
+     * prefill, keeping the score plane capped at max(64 MiB, 64 rows) without split_rows scratch.
+     * Used on Flash 422B and on Nano when context exceeds 256K (up to 512K). */
+    static bool dist_key_only(const Geom& g) {
+        return is_flash_geom(g) || g.max_ctx > 262144;
+    }
     static bool distributed_default(const Geom& g) {
         const int64_t heads_all = g.n_head_all > 0 ? g.n_head_all : kHeads;
         const bool nano = g.n_embd == kEmbd && heads_all == kHeads;
         return g.world == 4 && g.rank >= 0 && g.rank < 4 && g.wire_exact &&
                g.kv_resident <= 0 && nano &&
-               g.max_ctx == 262144 && g.max_tok >= kPrefillRows && compressed_kv_default(g);
+               (g.max_ctx == 262144 || g.max_ctx == 524288) &&
+               g.max_tok >= kPrefillRows && compressed_kv_default(g);
     }
     static int64_t plane_rows(const Geom& g) {
         const int64_t c = ((g.max_ctx + kKvBlock - 1) / kKvBlock) * kKvBlock;
         const int64_t row_bytes = std::max<int64_t>(1, c * (int64_t)sizeof(float));
         /* step() always slices scoring to at most kScoreL3Bytes (64 MiB, aligned to
          * kScoreSliceAlign rows). Capping the arena plane to max(64 MiB, 64 rows) reclaims
-         * 192 MiB/card at <=256K context while keeping the full 256 MiB plane at 1M context.
-         * Flash 422B keeps the 64 MiB cap even under RAD_NEMO_DISTRIBUTED=1 because it only
-         * uses distributed split_keys (<= 4 MiB) and row_shard (<= 64 MiB), never split_rows. */
+         * 192 MiB/card at <=256K context (and 128 MiB/card at 512K) while keeping the full
+         * 256 MiB plane at 1M context. Key-only distributed configs (Flash 422B, or Nano >256K)
+         * keep this cap because they use distributed split_keys (<= 8 MiB) and row_shard, never
+         * split_rows. */
         const char* dist = std::getenv("RAD_NEMO_DISTRIBUTED");
-        if (!is_flash_geom(g) &&
+        if (!dist_key_only(g) &&
             ((dist && !std::strcmp(dist, "1")) || ((!dist || !*dist) && distributed_default(g))))
             return std::max<int64_t>(1, kScoreMaxBytes / row_bytes);
         const int64_t cap = std::max<int64_t>(kScoreL3Bytes, kScoreSliceAlign * row_bytes);
@@ -317,21 +325,23 @@ struct Sdsa {
         const bool nano_geo = g.n_embd == kEmbd && heads_all == kHeads && idx_heads == kIdxHeads;
         const bool flash_geo = g.n_embd == kEmbdFlash && heads_all == kHeadsFlash &&
                                idx_heads == kIdxHeadsFlash;
+        const bool key_only = dist_key_only(g);
         if (w->distributed &&
             (w->striped || w->shared || g.kv_resident > 0 ||
-             (flash_geo ? g.max_tok < kPrefillRows : sc_rows != kPrefillRows))) {
+             (key_only ? g.max_tok < kPrefillRows : sc_rows != kPrefillRows))) {
             std::fprintf(stderr, "mistrallarge5: RAD_NEMO_DISTRIBUTED needs resident KV, a replicated "
                                  "index, and at least 256 batched tokens\n");
             return RAD_E_UNSUPPORTED;
         }
-        if ((w->striped && !nano_geo) || (w->distributed && !nano_geo && !flash_geo) ||
+        const bool dist_ctx_ok = g.max_ctx >= 65536 && g.max_ctx <= 524288 && (g.max_ctx % 64) == 0;
+        if ((w->striped && (!nano_geo || g.max_ctx != 262144)) ||
+            (w->distributed && ((!nano_geo && !flash_geo) || !dist_ctx_ok)) ||
             ((w->striped || w->distributed) &&
-             (g.world != 4 || g.rank < 0 || g.rank >= 4 || g.max_ctx != 262144 ||
-              !g.wire_exact))) {
+             (g.world != 4 || g.rank < 0 || g.rank >= 4 || !g.wire_exact))) {
             std::fprintf(stderr, "mistrallarge5: TP4 index shard requires Nano (n_embd %lld, "
-                                 "%lld heads, %lld idx heads); distributed requires Nano or "
-                                 "Flash 422B (%lld/%lld/%lld), exact TP4, and 262144-token "
-                                 "context\n",
+                                 "%lld heads, %lld idx heads) at 262144 ctx; distributed requires "
+                                 "Nano or Flash 422B (%lld/%lld/%lld), exact TP4, and 64K..512K "
+                                 "context (multiple of 64)\n",
                          (long long)kEmbd, (long long)kHeads, (long long)kIdxHeads,
                          (long long)kEmbdFlash, (long long)kHeadsFlash,
                          (long long)kIdxHeadsFlash);
@@ -346,7 +356,7 @@ struct Sdsa {
         if (w->distributed) {
             if (!rad_op_declared(b, "nemo_tp4_key_candidates") ||
                 !rad_op_declared(b, "nemo_tp4_key_merge")) return RAD_E_UNSUPPORTED;
-            if (!flash_geo) {
+            if (!key_only) {
                 w->row_slots = decl_b(b, nm.f("sdsa.row_slots"), RAD_I32, { kPrefillRows / 4, kTopk });
                 w->row_lengths = decl_b(b, nm.f("sdsa.row_lengths"), RAD_I32, { kPrefillRows / 4 });
                 w->row_cu = decl_b(b, nm.f("sdsa.row_cu"), RAD_I32, { g.max_seqs + 1 });
@@ -736,7 +746,7 @@ struct Sdsa {
                 if (!op_cu_iota || !op_pos_sub) return RAD_E_INVAL;
             }
         }
-        if (w.distributed && !is_flash_geom(g)) {
+        if (w.distributed && !dist_key_only(g)) {
             // A complete slice splits into 64 query rows per rank. row_part rebases
             // cu_seqlens for the local selector, even inside a multi-sequence chunk.
             constexpr int64_t R = kPrefillRows / 4;
@@ -985,7 +995,7 @@ struct Sdsa {
         return w.distributed && rows <= kDecodeRows && cols >= 65536 && cols % 64 == 0;
     }
     bool split_rows(int64_t rows, int64_t cols) const {
-        return w.distributed && !is_flash_geom(g) && rows == kPrefillRows && cols >= 16384;
+        return w.distributed && !dist_key_only(g) && rows == kPrefillRows && cols >= 16384;
     }
 
     // Only the best K candidates from each rank can be in the global top K.
@@ -1073,7 +1083,7 @@ struct Sdsa {
         const bool take_all = (live_cols <= kTopk);
         const bool use_split_keys = split_keys(T, live_cols);
         const bool row_shard = !w.striped &&
-                               (!w.distributed || (is_flash_geom(g) && !use_split_keys)) &&
+                               (!w.distributed || (dist_key_only(g) && !use_split_keys)) &&
                                op_gather_slots && op_gather_len &&
                                !take_all && T >= row_shard_min() &&
                                (S == 1 || (op_row_iota && op_cu_sub && S <= g.max_seqs));
@@ -1184,7 +1194,7 @@ struct Sdsa {
                     kScoreSliceAlign, (l3_floats / live_cols) & ~(kScoreSliceAlign - 1));
                 const int64_t pack_rows = std::min<int64_t>(T, std::min<int64_t>(cap_rows, l3_rows));
                 const int64_t single_lim = S > 1 ? std::max<int64_t>(score_rows, pack_rows) : pack_rows;
-                const bool split_prefill = w.distributed && !is_flash_geom(g) &&
+                const bool split_prefill = w.distributed && !dist_key_only(g) &&
                                            T >= kPrefillRows && live_cols >= 16384;
                 if ((w.striped && T <= score_rows) || split_keys(T, live_cols)) {
                     key_select(ctx, cb, ib, 0, T, S, praw(batch->positions, RAD_I32, T),

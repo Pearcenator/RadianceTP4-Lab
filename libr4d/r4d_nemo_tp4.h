@@ -9,7 +9,7 @@
 namespace nemo_tp4 {
 constexpr int kRanks = 4;
 constexpr int kK = 2048;
-constexpr int kCtx = 262144;
+constexpr int kCtx = 524288;
 constexpr int kPage = 16;
 constexpr int kLocalPage = kPage / kRanks;
 constexpr int kBytes = 132;
@@ -72,7 +72,7 @@ __global__ void pack(const float* scores, const int32_t* lengths, float* pairs, 
     const int i = (int)(blockIdx.x * blockDim.x + threadIdx.x);
     float* pair = pairs + (long)row * 2*kK;
     const int id = i < lengths[row] ? __float_as_int(pair[i]) : -1;
-    // IDs <= 262143 have an exact float representation, including over an F32 wire.
+    // IDs <= 524287 have an exact float representation (f32 exact up to 2^24), including over an F32 wire.
     const bool valid = id >= 0 && id < cols;
     pair[i] = valid ? float(start + step * id) : -1.0f;
     pair[i + kK] = valid ? scores[(long)row * cols + id] : 0.0f;

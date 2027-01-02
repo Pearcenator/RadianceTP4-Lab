@@ -46,6 +46,12 @@ Always pass `--ulimit memlock=-1` to `docker run` / Podman when pinning host poo
 | **Slow cold prefill (-31% to -62%) on disk Engram** | `RADIANCE_ENGRAM_ODIRECT=1` bypasses Linux's OS page cache, forcing repeated NVMe reads even on 128 GiB hosts. | Leave `RADIANCE_ENGRAM_ODIRECT` unset unless the host has almost zero spare RAM for page cache. On 128 GiB rigs running Compact (`103 GiB` NF4 Engram on `disk`), set `prefix-cache-mib: 0`, `prefill-staging: "off"`, and keep 25–35 GiB unpinned for OS page cache. |
 | **~3x slower TP4 decode and prefill across every model** | One card trained down to PCIe `x1` (riser, bifurcation, or BIOS link power saving). | Check `LnkSta:` via `lspci -d 1002: -vv` and reseat/fix the affected slot or riser until all 4 cards report `x16`. |
 
+### `gfx1201` (R9700 / RDNA 4) Platform & Kernel Advisories
+
+- **Linux kernel & AMDGPU stability:** Multi-GPU R9700 hosts pinning 80–230 GiB of coarse-grained host pools should run Linux `7.0+` (and avoid unverified early `7.3` regressions until KFD/MES queue teardown is confirmed) with `iommu=pt amdgpu.runpm=0` and `vm.compact_unevictable_allowed=0`.
+- **`hipBLASLt` BF16 `MT128x128x32 DTVB1` bug (`ROCm/rocm-libraries#18474`):** On `gfx1201`, that specific `hipBLASLt` BF16 kernel can intermittently miscompute ~1 in 400 GEMMs. Radiance's `libr4d` native WMMA/IQR/BF16 kernels bypass `hipBLASLt` on the inference hot path, so keep custom/native `libr4d` kernels active rather than routing production workloads through unpatched `hipBLASLt` BF16 kernels.
+- **VRAM cache atomics (`global_atomic_add_f32` / seqlock caches):** On RDNA 4 (`gfx1201`), fine-grained cross-CU global atomics serialize heavily at L2. Prefer pure coalesced wave32 loads (e.g., `wave32` NF4 Engram gather without atomic VRAM cache) over software-managed atomic VRAM caches unless A/B silicon benchmarks prove a net gain.
+
 ### 128 GiB vs 256 GiB Host RAM Guidance (DeepSeek V4.1 Compact 2.48 bpw)
 
 - **128 GiB host RAM:** Use `configs/ds41-v3-compact/tp4-ds41-128gib-4x512k.yaml` (or `tp4-ds41-128gib.yaml`) with `ngram-placement: disk`, `prefix-cache-mib: 0`, `prefill-staging: "off"`, `checkpoint-interval: 16384`, and `prefill-span: 1`. All routed experts still fit 100% in VRAM + pinned host RAM (zero NVMe expert spill), while leaving ~25–35 GiB of unpinned RAM so Linux page-caches hot NF4 Engram rows automatically.

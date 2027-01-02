@@ -331,9 +331,11 @@ void apply_template_defaults(const json& b, const OaiLimits& lim, ChatRenderOpti
 std::string effort_json_value(const std::string& s);
 
 /* Parse thinking and reasoning_effort fields from a request JSON body into `opt`, returning the
- * effective effort key in `effective_effort`. Shared by /v1/chat/completions and /tokenize. */
+ * effective effort key in `effective_effort` and optionally whether the request asked for
+ * thinking off in `thinking_off`. Shared by /v1/chat/completions and /tokenize. */
 int parse_thinking(const json& b, const OaiLimits& lim, ChatRenderOptions* opt,
-                   std::string* effective_effort, ApiError* err);
+                   std::string* effective_effort, ApiError* err,
+                   bool* thinking_off = nullptr);
 
 /* --reasoning-effort-map, applied to the effort chat_template_kwargs put in `opt`: a mapped word
  * replaces it, and one mapped to "none" or "minimal" is applied as that word (apply_off_effort).
