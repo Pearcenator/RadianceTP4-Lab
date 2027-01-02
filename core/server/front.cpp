@@ -330,7 +330,7 @@ void Front::add(const std::string& name, const std::vector<std::string>& aliases
                 bool required, const std::vector<std::string>& members, bool cvec_names,
                 int64_t max_model_len, bool balance, const std::string& declared_caps,
                 const LoraConfig& lora, const std::string& metadata,
-                const std::string& request_defaults) {
+                const std::string& request_defaults, const std::string& cvec_variant) {
     std::lock_guard<std::mutex> lk(mu_);
     /* A name served before (a virtual id that a reload turned into a model, or the reverse)
      * keeps its entry, and `members` restates what it is now: routing and registration land in
@@ -345,6 +345,7 @@ void Front::add(const std::string& name, const std::vector<std::string>& aliases
             p->balance = balance;
             p->spill = 0;
             p->cvec_names = cvec_names;
+            p->cvec_variant = cvec_variant;
             p->max_model_len = max_model_len;
             p->declared_caps = declared_caps;
             p->lora = lora;
@@ -361,6 +362,7 @@ void Front::add(const std::string& name, const std::vector<std::string>& aliases
     e->members = members;
     e->balance = balance;
     e->cvec_names = cvec_names;
+    e->cvec_variant = cvec_variant;
     e->max_model_len = max_model_len;
     e->declared_caps = declared_caps;
     e->lora = lora;
@@ -387,7 +389,8 @@ void Front::set_room(const std::string& name, bool room) {
 void Front::update(const std::string& name, const std::vector<std::string>& aliases,
                    int64_t wait_ms, bool required, bool cvec_names, int64_t max_model_len,
                    const std::string& declared_caps, bool reconfigured, const LoraConfig& lora,
-                   const std::string& metadata, const std::string& request_defaults) {
+                   const std::string& metadata, const std::string& request_defaults,
+                   const std::string& cvec_variant) {
     std::lock_guard<std::mutex> lk(mu_);
     for (auto& p : entries_)
         if (p->name == name && !p->removed) {
@@ -395,6 +398,7 @@ void Front::update(const std::string& name, const std::vector<std::string>& alia
             p->wait_ms = wait_ms;
             p->required = required;
             p->cvec_names = cvec_names;
+            p->cvec_variant = cvec_variant;
             p->max_model_len = max_model_len;
             p->declared_caps = declared_caps;
             p->lora = lora;
@@ -1784,9 +1788,15 @@ HttpResponse Front::models(const HttpRequest& q) {
             }
             if (!rt || rt->state != State::Open) {
                 /* A virtual card is addressed by the name asked, alias included (the open
-                 * member's rewritten answer below does the same); a plain card keeps its id. */
-                json card = {{"id", isv ? id : r->name}, {"object", "model"}, {"owned_by", "radiance"},
+                 * member's rewritten answer below does the same); a control-vector variant
+                 * addressed while cold keeps base:variant + parent; a plain card keeps its id. */
+                const bool is_cv_var = colon != std::string::npos && !isv && rt &&
+                                       !rt->cvec_variant.empty() &&
+                                       id.substr(colon + 1) == rt->cvec_variant;
+                json card = {{"id", isv ? id : (is_cv_var ? (rt->name + ":" + rt->cvec_variant) : r->name)},
+                             {"object", "model"}, {"owned_by", "radiance"},
                              {"state", state_name(rt ? shown(rt) : State::Cold)}};
+                if (is_cv_var) card["parent"] = rt->name;
                 if (rt && rt->max_model_len > 0) card["max_model_len"] = rt->max_model_len;
                 const std::string caps = isv ? pool_caps_locked(r, rt)
                                              : (rt ? rt->card_caps() : std::string());
@@ -1813,11 +1823,15 @@ HttpResponse Front::models(const HttpRequest& q) {
         const std::string proxied = colon != std::string::npos ? id.substr(colon + 1) : e->name;
         one.path = "/v1/models/" + proxied;
         HttpResponse resp = e->server->router().dispatch(std::move(one));
-        if ((isv || !metadata.empty() || !defaults.empty()) && resp.status == 200) {
+        if ((isv || colon != std::string::npos || !metadata.empty() || !defaults.empty()) && resp.status == 200) {
             /* The card stays addressed by the name that was asked, and keeps §8.5's markers
              * whether or not a member happened to be open when it was fetched. */
             json card = json::parse(resp.body, nullptr, false);
             if (!card.is_discarded() && card.is_object() && card.value("id", std::string()) == proxied) {
+                if (colon != std::string::npos && !isv) {
+                    card["id"] = e->name + ":" + proxied;
+                    card["parent"] = e->name;
+                }
                 if (isv) {
                     card["id"] = id;
                     card["virtual"] = true;
@@ -1836,7 +1850,7 @@ HttpResponse Front::models(const HttpRequest& q) {
         return resp;
     }
     struct Row { Entry* e; std::shared_ptr<void> hold; std::string name; std::vector<std::string> aliases;
-                 State st; bool virt = false; std::string routes, caps, metadata, defaults;
+                 State st; bool virt = false; std::string routes, caps, metadata, defaults, cvec_variant;
                  int64_t ctx = 0; };
     std::vector<Row> rows;
     {
@@ -1847,6 +1861,7 @@ HttpResponse Front::models(const HttpRequest& q) {
             r.ctx = p->max_model_len;
             r.metadata = p->metadata;
             r.defaults = p->request_defaults;
+            r.cvec_variant = p->cvec_variant;
             if (!p->members.empty()) {
                 /* A virtual name's card describes the member it currently routes to, with its
                  * capability limits widened across all known pool members. */
@@ -1913,13 +1928,21 @@ HttpResponse Front::models(const HttpRequest& q) {
                 show_defaults(&card, row.defaults);
             }
             data.push_back(card);
-            if (own)
+            if (own) {
                 for (const std::string& a : row.aliases) {
                     json alias = card;
                     alias["id"] = a;
                     alias["parent"] = row.name;
                     data.push_back(alias);
                 }
+                if (!row.hold && !row.cvec_variant.empty()) {
+                    json vc = {{"id", row.name + ":" + row.cvec_variant}, {"object", "model"},
+                               {"owned_by", "radiance"}, {"parent", row.name},
+                               {"state", state_name(row.st)}};
+                    if (row.ctx > 0) vc["max_model_len"] = row.ctx;
+                    data.push_back(std::move(vc));
+                }
+            }
         }
     }
     json out;

@@ -3698,17 +3698,104 @@ TEST(ds41_glp_vector_is_refused_where_the_fold_or_the_writer_has_no_kernel) {
     CHECK_OK(ok.rc);
 }
 
-/* The fold sits in the trunk only, so a GLP vector is not served beside the DSpark drafter: declare
- * refuses the pair on every rank, and the same deployment declares with the drafter and no vector. */
-TEST(ds41_glp_vector_is_refused_beside_the_dspark_drafter) {
+/* GLP works beside the DSpark drafter (exact verification on the steered trunk), skips pre-fold
+ * conn_hq quantization so steered decode/verify never feeds stale unsteered activations into
+ * layer l+1's qkv_multi, and preserves CED prefill paths on unsteered (control_vector == 0)
+ * steps. */
+TEST(ds41_glp_vector_works_beside_dspark_and_preserves_steered_conn_hq_and_stock_ced) {
+    /* 1. DSpark + GLP declares cleanly across world sizes and runs trunk passes without error. */
     for (int world : { 1, 3 })
         for (int rank = 0; rank < world; ++rank) {
             CvRun both(rank, world, { 0, 1, 1, 1 }, true, nullptr, false, true);
-            CHECK_EQ(both.rc, RAD_E_UNSUPPORTED);
-            CvRun drafter(rank, world, {}, false, nullptr, false, true);
-            CHECK_OK(drafter.rc);
+            REQUIRE_EQ(both.rc, RAD_OK);
             CHECK(deepseek41::models[(size_t)rank]->dsp.on);
+            CHECK(deepseek41::models[(size_t)rank]->cv_on != 0);
         }
+
+    /* 2. Steered i8a8h decode/verify must not issue pre-fold pcn_aq/ar_pcn_aq before cv_fold;
+     * it redoes collapse+norm+had_quant (cv_cn_q) after cv_fold while unsteered keeps pcn_aq. */
+    {
+        Ds41Meta dm(2, false, /*dspark=*/true, 4, /*engram=*/false);
+        RadBuilder b;
+        b.kv_block = 2;
+        ds41_encs(b);
+        RadEncoding i8h = rad_enc_affine(RAD_I8, RAD_BF16, 1, 128);
+        rad_enc_copy_str(i8h.transform, "fwht128");
+        b.encs.push_back({ "attn_q_a.weight", i8h });
+        b.encs.push_back({ "attn_kv.weight", i8h });
+        b.encs.push_back({ "attn_compressor_kv.weight", i8h });
+        RadBuildCtx build = ds41_ctx(RAD_BF16, 0, 1);
+        std::vector<float> dir(4 * 256, 0.0f);
+        std::vector<float> scales = { 0.0f, 1.0f, 1.0f, 0.0f };
+        RadControlVector cv{};
+        cv.dir = dir.data();
+        cv.scales = scales.data();
+        cv.n_embd = 256;
+        cv.n_layers = 4;
+        cv.rank = 1;
+        build.cvec = &cv;
+        build.max_spec = 3;
+        const int rc = deepseek41::declare(&b, &dm.meta, &build);
+        REQUIRE_EQ(rc, RAD_OK);
+        const auto& m = *deepseek41::models[0];
+        REQUIRE(m.dsp.on);
+        REQUIRE(m.fuse_conn);
+        REQUIRE(m.layers[2].cv_cn_q != 0);
+        REQUIRE(m.layers[3].cv_cn_q != 0);
+
+        auto k_off = kit(b, { 1 }, {});
+        auto k_on = kit(b, { 1 }, {});
+        k_off->b.control_vector = 0;
+        k_on->b.control_vector = 1;
+        const auto steps = run_passes(b, deepseek41::step, { k_off.get(), k_on.get() }, 0, 1);
+        REQUIRE(steps_ok(steps));
+        const auto ops_off = issued_ops(b, *steps[0]);
+        const auto ops_on = issued_ops(b, *steps[1]);
+        CHECK_EQ(count_issued(ops_off, "hc_project_mean"), 0);
+        CHECK_EQ(count_issued(ops_off, "mhc_post_collapse_rmsnorm_had_quant_i8g"), 3);
+        CHECK_EQ(count_issued(ops_on, "hc_project_mean"), 2);
+        /* Layers 1 and 2 have cv_fold active, so only layer 0->1 uses pcn_aq; layers 1->2 and
+         * 2->3 skip pre-fold pcn_aq and issue post-fold cv_cn_q immediately after hc_project_mean. */
+        CHECK_EQ(count_issued(ops_on, "mhc_post_collapse_rmsnorm_had_quant_i8g"), 1);
+        int post_fold_hq = 0;
+        for (size_t i = 1; i < ops_on.size(); ++i)
+            if (ops_on[i - 1] == "hc_project_mean" &&
+                ops_on[i] == "mhc_collapse_rmsnorm_had_quant_i8g")
+                ++post_fold_hq;
+        CHECK_EQ(post_fold_hq, 2);
+    }
+
+    /* 3. Loaded GLP vector must not disable CED on stock (control_vector == 0) prefill steps. */
+    {
+        Ds41Meta dm(2, false, /*dspark=*/false, 4, /*engram=*/false);
+        RadBuilder b;
+        b.kv_block = 2;
+        ds41_encs(b);
+        std::vector<float> dir(4 * 256, 0.0f);
+        std::vector<float> scales = { 0.0f, 1.0f, 1.0f, 0.0f };
+        RadControlVector cv{};
+        cv.dir = dir.data();
+        cv.scales = scales.data();
+        cv.n_embd = 256;
+        cv.n_layers = 4;
+        cv.rank = 1;
+        setenv("RADIANCE_DS41_CED_MODE", "lab", 1);
+        RadBuildCtx build = ds41_ctx(RAD_BF16, 0, 1);
+        build.cvec = &cv;
+        const int rc = deepseek41::declare(&b, &dm.meta, &build);
+        unsetenv("RADIANCE_DS41_CED_MODE");
+        REQUIRE_EQ(rc, RAD_OK);
+        const auto& m = *deepseek41::models[0];
+        auto k_skip = kit(b, {}, { 32 });
+        k_skip->b.n_out = 0;
+        k_skip->b.n_ahead = 1024;
+        k_skip->b.ckpt_next = -1;
+        const auto* wb = deepseek41::kv_batch(&k_skip->b, m.win);
+        k_skip->b.control_vector = 0;
+        CHECK_EQ((int)deepseek41::ced_plan(m, k_skip->b, wb).path, (int)deepseek41::CedPath::Skip);
+        k_skip->b.control_vector = 1;
+        CHECK_EQ((int)deepseek41::ced_plan(m, k_skip->b, wb).path, (int)deepseek41::CedPath::Full);
+    }
 }
 
 /* KTQuant PR #611: the fast DSA sparse indexer at > 256K and 1M context.
