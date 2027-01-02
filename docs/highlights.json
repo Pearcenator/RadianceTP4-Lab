@@ -1,8 +1,21 @@
 {
   "schema_version": 1,
-  "build_label": "Radiance v2.14.0 + TP4-Lab Overnight Waves 1-4 (02b1789, ABI 54)",
-  "updated_cst": "Jan 2, 2027 \u00b7 8:52 a.m. CST",
+  "build_label": "Radiance v2.14.0 + TP4-Lab Waves 1-4 + PRs #36/#45/#58/#60 (ABI 54)",
+  "updated_cst": "Jan 2, 2027 \u00b7 9:12 a.m. CST",
   "highlights": [
+    {
+      "date_cst": "Jan 2, 2027",
+      "category": "Engine",
+      "title": "Community PRs #36, #45, #58 & #60: Hy4.1 Wave 20-25, DS41 IQ4_NL WMMA & TP2 Fused Collectives",
+      "stats": [
+        "4 PRs merged",
+        "0 scalar violations",
+        "2-rank & Hy4.1 GPU verified",
+        "ABI 54 preserved"
+      ],
+      "summary": "Merged four silicon-verified community PRs from goodman-b: Hy4.1-Flash opt-in Wave 20-25 speedups (PR #36), DS41 GG_IQ4_NL BF16 WMMA and SDMA host-expert staging (PR #45), TP2 2-rank fused ar_mhc_post_collapse_rmsnorm and ar_gather_rmsnorm_had_quant_i8g (PR #58), and TP2 fused iHC junction ar_rmsnorm_ihc_junction_2rank (PR #60).",
+      "details": "Integrated all four rebased and review-cleaned community PRs from goodman-b while preserving RAD_ABI_VERSION 54 and keeping all default TP4 production paths lossless: (1) PR #36 adds additive gemm_nt_multi_bias schema/registry parity and opt-in Hy4.1-Flash fusions (RADIANCE_HY4_ENGRAM_HOIST, RADIANCE_HY4_ENGRAM_KV_PAIR/FUSE, RADIANCE_HY4_QKV_GATE_PAIR/FUSE, RADIANCE_ENGRAM_AHEAD_CHUNKS default 2, clamped 2..4); (2) PR #45 adds GG_IQ4_NL BF16 WMMA, guarded RADIANCE_DS41_GGML_WM_DEC (!chain), and opt-in SDMA host-expert staging with iq4_nl GPU selftest parity; (3) PR #58 adds 2-rank TP2 ar_mhc_post_collapse_rmsnorm[_had_quant_i8g] and ar_gather_rmsnorm_had_quant_i8g with ar_restore wide-key safety and full byte-identical 2-rank selftests; and (4) PR #60 adds 2-rank TP2 ar_rmsnorm_ihc_junction_2rank using per-ArInst junc_split, folded spin timeout, and scalar-cache safety. Also documented the 210 W hardware minimum power cap on Radeon AI PRO R9700 in TP4-LAB.md."
+    },
     {
       "date_cst": "Jan 2, 2027",
       "category": "Speed",
