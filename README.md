@@ -4,6 +4,13 @@
 >
 > Everything here is tuned and verified on a **4x AMD Radeon AI PRO R9700 (128 GiB VRAM, `gfx1201`, ROCm 10.1 / Clang 24, 210 W / 0 mV, 256 GiB host RAM)** setup. The goal of this repo is to test TP4 optimizations, publish reproducible configs for anyone running a similar 4x R9700 box, rebase onto each new upstream Radiance release, and upstream clean fixes back into main Radiance. Currently based on **Radiance v2.14.0** (`9de96b5f`, **ABI 54**).
 
+> [!IMPORTANT]
+> **4x R9700 TP4 Stability & Speed Preflight (check before running DeepSeek V4.1 or Mistral Flash):**
+> - **Use stock `0 mV` voltage (no undervolt).** Even small undervolts (`-30 mV` to `-70 mV`) that look fine on smaller models can trigger silent correctness drops or random-card GPU hangs (`MES REMOVE_QUEUE`) under sustained DeepSeek V4.1 TP4 load. Keep power capped at `210 W` (or stock) at **`0 mV`**.
+> - **Disable GPU runtime PM & set passthrough IOMMU at boot:** add `iommu=pt amdgpu.runpm=0` to your kernel boot parameters so cards stay `power/control = on` instead of dropping into deep idle between chats and wedging on wake.
+> - **Verify every card linked at PCIe `x16`:** a single card training at `x1` cuts TP4 decode and prefill by ~3x. Check live with `lspci -d 1002: -vv | grep -E "VGA|Display|LnkSta:"`.
+> - **Memory pinning & `ttm.pages_limit`:** pass `--ulimit memlock=-1` to Docker/Podman, disable swap (`swapoff -a`), and keep Radiance's pinned host RAM below `/sys/module/ttm/parameters/pages_limit` (default 50% of host RAM) or raise `ttm.pages_limit` at boot.
+
 <!-- RECENT-HIGHLIGHTS:START -->
 ## Recent Highlights
 
