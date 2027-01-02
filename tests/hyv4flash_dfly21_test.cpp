@@ -19,6 +19,7 @@ extern "C" int rad_op_domain(RadCtx*, rad_op) { return RAD_DOMAIN_DEVICE; }
 #include "../arch/hyv4flash/hyv4flash.cpp"
 
 #include <cmath>
+#include <cstdlib>
 #include <cstdint>
 #include <cstring>
 #include <map>
@@ -1311,7 +1312,23 @@ TEST(hyv4flash_junction_ar_rows_cap128) {
     CHECK_EQ(hyv4flash::junction_ar_rows(4, 129), 128);
     CHECK_EQ(hyv4flash::junction_ar_rows(4, 4096), 128);
     CHECK_EQ(hyv4flash::junction_ar_rows(1, 128), 0);
-    CHECK_EQ(hyv4flash::junction_ar_rows(2, 128), 0);
+    CHECK_EQ(hyv4flash::junction_ar_rows(2, 1), 1);
+    CHECK_EQ(hyv4flash::junction_ar_rows(2, 64), 64);
+    CHECK_EQ(hyv4flash::junction_ar_rows(2, 65), 65);
+    CHECK_EQ(hyv4flash::junction_ar_rows(2, 128), 128);
+    CHECK_EQ(hyv4flash::junction_ar_rows(2, 129), 128);
+    CHECK_EQ(hyv4flash::junction_ar_rows(2, 4096), 128);
+    {
+        const char* prev = std::getenv("RADIANCE_HY4_JUNCTION_TP2");
+        const bool had_prev = prev != nullptr;
+        std::string saved = had_prev ? prev : std::string();
+        ::setenv("RADIANCE_HY4_JUNCTION_TP2", "0", 1);
+        CHECK_EQ(hyv4flash::junction_ar_rows(2, 128), 0);
+        CHECK_EQ(hyv4flash::junction_ar_rows(2, 1), 0);
+        if (had_prev) ::setenv("RADIANCE_HY4_JUNCTION_TP2", saved.c_str(), 1);
+        else ::unsetenv("RADIANCE_HY4_JUNCTION_TP2");
+        CHECK_EQ(hyv4flash::junction_ar_rows(2, 128), 128);
+    }
     CHECK_EQ(hyv4flash::junction_ar_rows(3, 128), 0);
     for (int64_t max_tok : { 64, 65, 128, 129, 256 }) {
         RadBuilder b;

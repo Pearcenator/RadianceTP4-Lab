@@ -70,6 +70,44 @@ extern "C" int r4d_rad_ar_rmsnorm_ihc_junction_4rank(const RadArgs* a, RadStream
 }
 
 
+extern "C" int r4d_rad_ar_rmsnorm_ihc_junction_2rank(const RadArgs* a, RadStream s) {
+    const ArInst* in = (const ArInst*)(a ? a->instance : nullptr);
+    if (!in) return RAD_E_STATE;
+    if (in->world != 2) return RAD_E_SHAPE;
+    if (in->dtype != 0) return RAD_E_DTYPE;
+    r4d_ihc::R4dIhcJunction j;
+    const int rc = r4d_ihc_junction_args(a, &j);
+    if (rc != RAD_OK) return rc;
+    if (j.hc != 2 && j.hc != 4 && j.hc != 8) return RAD_E_UNSUPPORTED;
+    if (j.ap != (long long)j.r.n) return RAD_E_STRIDE;
+    if (j.M * (long long)j.r.n > in->max_numel) return RAD_E_SHAPE;
+    if (j.M < 1 || j.M > 128) return RAD_E_SHAPE;
+    R4dArCfg cfgv;
+    r4d_cfg_ar(a, &cfgv);
+    /* Pinned: nb depends only on M and the instance hard block bound (the launcher
+     * re-derives it). Small-n or capacity-limited instances use the whole-row path. */
+    const int maxb = std::min(in->max_blocks, (int)r4d_ar_max_blocks());
+    const bool split = in->junc_split && j.M >= 1 && j.M <= r4d_ihc::kSplitRows &&
+                       (j.r.n >> 3) >= r4d_ihc::kSplitParts &&
+                       maxb >= (int)(j.M * r4d_ihc::kSplitParts);
+    int nb;
+    if (split) nb = (int)j.M * r4d_ihc::kSplitParts;
+    else {
+        nb = (int)j.M < R4D_AR_WIDE_MAX_BLOCKS ? (int)j.M : R4D_AR_WIDE_MAX_BLOCKS;
+        if (nb > maxb) nb = maxb;
+    }
+    if (nb < 1) nb = 1;
+    const int chain = r4d_geti_or(a, "chain", 0) != 0 && j.M <= 64 ? 1 : 0;
+    const long gate = link_gate(a), early = in->host ? 0L : gate;
+    const int e = r4d_ar_ihc_junction_2rank(
+        in->peer_scratch[0], in->peer_flags[0], in->my_scratch, in->my_flags, in->my_seq,
+        in->slot16, in->max_numel, in->max_blocks, &j, (int)in->rank, (long)(uintptr_t)s, nb,
+        cfgv.drain, cfgv.acq, cfgv.pub, chain, early, early ? in->gate_ctr : 0L, in->junc_split);
+    if (e != 0) return RAD_E_SHAPE;
+    return early ? RAD_LINK_ENDED : RAD_OK;
+}
+
+
 /* ar_wres_write_read_rmsnorm: the exact two-rank all-reduce of x, then wres_write_read_rmsnorm with
  * u = the reduced x (docs/OPS.md). Operands are the junction's with x in u's place (0, inout);
  * the kernel and its rules are r4d_ar_wres.hip's. */

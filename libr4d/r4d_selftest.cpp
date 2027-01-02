@@ -37345,6 +37345,292 @@ static void ar_mhc_post_case(const Plugin& pl, const std::vector<int>& devs, con
     if (row->fini) for (ArMhcPost& a : t) if (a.inst) row->fini(a.inst);
 }
 
+/* ------------------------------------------------------------------ HY4-1: ar_rmsnorm_ihc_junction_2rank row-split (M <= 8) */
+struct ArIhcJ2Out {
+    std::vector<uint16_t> a, h, y, xn, x;
+    std::vector<float> post, cs;
+    std::vector<int8_t> cq;
+};
+struct ArIhcJ2 {
+    const RadKernelInfo* row = nullptr;
+    int rank = 0, dev = 0, group = 0;
+    int64_t M = 0, n = 0, hc = 0, rows = 0;
+    bool tail = false, add = false, chain = false;
+    void* inst = nullptr;
+    int rc_init = RAD_E_STATE;
+    std::vector<int> rc_launch;
+    // shared (read-only) host inputs
+    const std::vector<uint16_t>* w_post = nullptr;   // f32 bits stored as uint32 via separate vec
+    const std::vector<float>* w_post_f = nullptr;
+    const std::vector<float>* fn_f = nullptr;
+    const std::vector<float>* scale_f = nullptr;
+    const std::vector<float>* base_f = nullptr;
+    const std::vector<float>* w_next_f = nullptr;
+    // per-M inputs (indexed by sequence position)
+    std::vector<std::vector<uint16_t>> a_in, b_in, h_in;
+    std::vector<std::vector<float>> post_in;
+    std::vector<ArIhcJ2Out> outs;
+};
+static void ar_ihcj2_worker(ArIhcJ2* t) {
+    if (st_set_device(t->dev) != hipSuccess) { t->rc_init = RAD_E_DEVICE; return; }
+    const int64_t n = t->n;
+    std::vector<RadParam> ip = { PI("world_size", 2), PI("M", 128), PI("n", n), PI("hc", t->hc),
+                                 PI("rows", t->rows), PF("eps", 1e-6), PF("ihc_eps", 1e-6),
+                                 PF("hc_eps", 1e-6), PI("tail", t->tail ? 1 : 0),
+                                 PS("dtype", "bf16") };
+    if (t->tail && t->rows == 2 * t->hc) ip.push_back(PF("post_mag", 0.37f));
+    ip.push_back(PI("tp_group", t->group));
+    ask_ar_windows(ip);
+    t->rc_init = t->row->init(ip.data(), (int)ip.size(), t->rank, 2, &t->inst);
+    if (t->rc_init != RAD_OK) return;
+    const int64_t W = t->hc * n;
+    for (size_t mi = 0; mi < t->a_in.size(); ++mi) {
+        const int64_t M = (int64_t)t->a_in[mi].size() / n;
+        void* da = nullptr; void* db = nullptr; void* dw = nullptr; void* dpost = nullptr;
+        void* dh = nullptr; void* dfn = nullptr; void* dsc = nullptr; void* dbse = nullptr;
+        void* dwn = nullptr; void* dxn = nullptr; void* dy = nullptr; void* dx = nullptr;
+        void* dxq = nullptr; void* dxs = nullptr;
+        const size_t an = (size_t)(M * n * 2), hn = (size_t)(M * W * 2);
+        const bool codes = t->tail && n % 128 == 0;
+        bool mem = hipMalloc(&da, an) == hipSuccess && hipMalloc(&dw, (size_t)n * 4) == hipSuccess &&
+                   hipMalloc(&dpost, (size_t)(M * t->hc) * 4) == hipSuccess &&
+                   hipMalloc(&dh, hn) == hipSuccess && hipMalloc(&dy, an) == hipSuccess &&
+                   hipMalloc(&dx, an) == hipSuccess;
+        if (t->add) mem = mem && hipMalloc(&db, an) == hipSuccess;
+        if (t->tail) {
+            mem = mem && hipMalloc(&dfn, (size_t)(t->rows * W) * 4) == hipSuccess &&
+                  hipMalloc(&dsc, (size_t)(t->rows == 2 * t->hc ? 2 : 1) * 4) == hipSuccess &&
+                  hipMalloc(&dbse, (size_t)t->rows * 4) == hipSuccess &&
+                  hipMalloc(&dwn, (size_t)n * 4) == hipSuccess &&
+                  hipMalloc(&dxn, an) == hipSuccess;
+        }
+        if (codes) mem = mem && hipMalloc(&dxq, (size_t)(M * n)) == hipSuccess && hipMalloc(&dxs, (size_t)(M * (n / 128)) * 4) == hipSuccess;
+        if (!mem) { t->rc_launch.push_back(RAD_E_NOMEM); continue; }
+        st_memcpy(da, t->a_in[mi].data(), an, hipMemcpyHostToDevice);
+        if (t->add) st_memcpy(db, t->b_in[mi].data(), an, hipMemcpyHostToDevice);
+        st_memcpy(dw, t->w_post_f->data(), (size_t)n * 4, hipMemcpyHostToDevice);
+        st_memcpy(dpost, t->post_in[mi].data(), (size_t)(M * t->hc) * 4, hipMemcpyHostToDevice);
+        st_memcpy(dh, t->h_in[mi].data(), hn, hipMemcpyHostToDevice);
+        if (t->tail) {
+            st_memcpy(dfn, t->fn_f->data(), (size_t)(t->rows * W) * 4, hipMemcpyHostToDevice);
+            st_memcpy(dsc, t->scale_f->data(), (size_t)(t->rows == 2 * t->hc ? 2 : 1) * 4, hipMemcpyHostToDevice);
+            st_memcpy(dbse, t->base_f->data(), (size_t)t->rows * 4, hipMemcpyHostToDevice);
+            st_memcpy(dwn, t->w_next_f->data(), (size_t)n * 4, hipMemcpyHostToDevice);
+        }
+        std::vector<RadTensor> ts = {
+            T(da, RAD_BF16, { M, n }), t->add ? T(db, RAD_BF16, { M, n }) : T(nullptr, RAD_BF16, {}),
+            T(dw, RAD_F32, { n }), T(dpost, RAD_F32, { M, t->hc }), T(dh, RAD_BF16, { M, W }),
+            t->tail ? T(dfn, RAD_F32, { t->rows, W }) : T(nullptr, RAD_F32, {}),
+            t->tail ? T(dsc, RAD_F32, { (long)(t->rows == 2 * t->hc ? 2 : 1) }) : T(nullptr, RAD_F32, {}),
+            t->tail ? T(dbse, RAD_F32, { t->rows }) : T(nullptr, RAD_F32, {}),
+            t->tail ? T(dwn, RAD_F32, { n }) : T(nullptr, RAD_F32, {}),
+            t->tail ? T(dxn, RAD_BF16, { M, n }) : T(nullptr, RAD_BF16, {}),
+            T(dy, RAD_BF16, { M, n }), T(dx, RAD_BF16, { M, n }),
+            codes ? T(dxq, RAD_I8, { M, n }) : T(nullptr, RAD_I8, {}), codes ? T(dxs, RAD_F32, { M, n / 128 }) : T(nullptr, RAD_F32, {}) };
+        std::vector<RadParam> ps = { PI("world_size", 2), PI("M", M), PI("n", n), PI("hc", t->hc),
+                                     PI("rows", t->rows), PF("eps", 1e-6), PF("ihc_eps", 1e-6),
+                                     PF("hc_eps", 1e-6), PI("tail", t->tail ? 1 : 0), PI("chain", t->chain ? 1 : 0),
+                                     PS("dtype", "bf16") };
+        if (t->tail && t->rows == 2 * t->hc) ps.push_back(PF("post_mag", 0.37f));
+        RadArgs a = make_args(ts, ps);
+        a.instance = t->inst; a.rank = t->rank; a.world_size = 2;
+        t->rc_launch.push_back(t->row->launch(&a, nullptr));
+        st_stream_sync(nullptr);
+        ArIhcJ2Out o;
+        o.a.resize((size_t)(M * n)); o.h.resize((size_t)(M * W));
+        o.y.resize((size_t)(M * n)); o.x.resize((size_t)(M * n));
+        o.post.resize((size_t)(M * t->hc));
+        st_memcpy(o.a.data(), da, an, hipMemcpyDeviceToHost);
+        st_memcpy(o.h.data(), dh, hn, hipMemcpyDeviceToHost);
+        st_memcpy(o.y.data(), dy, an, hipMemcpyDeviceToHost);
+        st_memcpy(o.x.data(), dx, an, hipMemcpyDeviceToHost);
+        st_memcpy(o.post.data(), dpost, (size_t)(M * t->hc) * 4, hipMemcpyDeviceToHost);
+        if (t->tail) { o.xn.resize((size_t)(M * n)); st_memcpy(o.xn.data(), dxn, an, hipMemcpyDeviceToHost); }
+        if (codes) { o.cq.resize((size_t)(M * n)); o.cs.resize((size_t)(M * (n / 128))); st_memcpy(o.cq.data(), dxq, (size_t)(M * n), hipMemcpyDeviceToHost); st_memcpy(o.cs.data(), dxs, (size_t)(M * (n / 128)) * 4, hipMemcpyDeviceToHost); }
+        t->outs.push_back(std::move(o));
+        for (void* p : { da, db, dw, dpost, dh, dfn, dsc, dbse, dwn, dxn, dy, dx, dxq, dxs }) if (p) st_free(p);
+    }
+}
+struct ArIhcJ2EnvGuard {
+    bool had = false; std::string old;
+    ArIhcJ2EnvGuard() { if (const char* e = std::getenv("R4D_AR_MAX_BLOCKS")) { had = true; old = e; } setenv("R4D_AR_MAX_BLOCKS", "32", 1); }
+    ~ArIhcJ2EnvGuard() { if (had) setenv("R4D_AR_MAX_BLOCKS", old.c_str(), 1); else unsetenv("R4D_AR_MAX_BLOCKS"); }
+};
+static void ar_rmsnorm_ihc_junction_2rank_case(const Plugin& pl, const std::vector<int>& devs, int64_t n_arg = 0) {
+    const char* name = "ar_rmsnorm_ihc_junction_2rank";
+    const RadKernelInfo* row = find(pl, name);
+    const RadKernelInfo* single = find(pl, "rmsnorm_ihc_junction_bf16");
+    if (!row || !single) { ok(name, false, "row absent"); return; }
+    if ((int)devs.size() < 2) { skip(name, "needs 2 gfx1201 cards"); return; }
+    if (ar_row_needs_p2p(row) && !ar_peer_path_ok(devs, 2)) { skip(name, "no peer path"); return; }
+    ArIhcJ2EnvGuard env_guard;
+    const int64_t n = n_arg ? n_arg : 256;
+    const std::vector<int64_t> seq = n_arg ? std::vector<int64_t>{ 1, 4 } : std::vector<int64_t>{ 1, 4, 8, 16, 128, 4, 1 };
+    for (const int hc : { 4, 8 }) {
+        for (const bool tail : { false, true }) {
+            const std::vector<int64_t> rowsets = tail ? std::vector<int64_t>{ hc, 2 * hc }
+                                                       : std::vector<int64_t>{ hc };
+            for (const int64_t rows : rowsets) {
+                for (const bool add : { false, true })
+                for (const bool chain : { false, true }) {
+                    static int next_group = 91000;
+    const int group = next_group++;
+    const int64_t W = (int64_t)hc * n;
+    const bool codes = tail && n % 128 == 0;
+                    std::vector<float> w_post((size_t)n), w_next((size_t)n),
+                        fn((size_t)(rows * W)), scale(rows == 2 * hc ? 2 : 1),
+                        base((size_t)rows);
+                    for (int64_t i = 0; i < n; ++i) {
+                        w_post[(size_t)i] = 0.9f + 0.001f * (float)((i * 7) % 13);
+                        w_next[(size_t)i] = 0.8f + 0.001f * (float)((i * 11) % 17);
+                    }
+                    for (size_t i = 0; i < fn.size(); ++i)
+                        fn[i] = 0.01f * (float)(((int)i * 31 % 23) - 11);
+                    for (size_t i = 0; i < scale.size(); ++i) scale[i] = 1.1f + 0.1f * (float)i;
+                    for (size_t i = 0; i < base.size(); ++i) base[i] = 0.02f * (float)((int)i - 2);
+                    // Per-M, per-rank inputs; shared post/h inputs are the same on every rank.
+                    std::vector<std::vector<std::vector<uint16_t>>> a_in(2), b_in(2), h_in(2);
+                    std::vector<std::vector<std::vector<float>>> post_in(2);
+                    for (const int64_t M : seq) {
+                        for (int r = 0; r < 2; ++r) {
+                            std::vector<uint16_t> a((size_t)(M * n)), b((size_t)(M * n)),
+                                h((size_t)(M * W));
+                            for (int64_t i = 0; i < M * n; ++i) {
+                                a[(size_t)i] = h_to_bf16(0.03f * (float)(((i * 29 + r * 17) % 71) - 35));
+                                b[(size_t)i] = h_to_bf16(0.02f * (float)(((i * 13 + r * 7) % 53) - 26));
+                            }
+                            for (int64_t i = 0; i < M * W; ++i)
+                                h[(size_t)i] = h_to_bf16(0.01f * (float)(((i * 19) % 41) - 20));  // TP-replicated h: identical on all ranks
+                            std::vector<float> post((size_t)(M * hc));
+                            for (int64_t i = 0; i < M * hc; ++i)
+                                post[(size_t)i] = 0.05f * (float)(((i * 7) % 11) - 5);
+                            a_in[r].push_back(a); b_in[r].push_back(b); h_in[r].push_back(h);
+                            post_in[r].push_back(post);
+                        }
+                    }
+                    // Oracle: host fold ([add_bf16 ->] ascending-rank f32 sum, one rounding),
+                    // then the single-rank junction on dev 0.
+                    std::vector<ArIhcJ2Out> want;
+                    for (size_t mi = 0; mi < seq.size(); ++mi) {
+                        const int64_t M = seq[mi];
+                        std::vector<uint16_t> sum((size_t)(M * n));
+                        for (int64_t i = 0; i < M * n; ++i) {
+                            float acc = 0.0f;
+                            for (int r = 0; r < 2; ++r) {
+                                float v = h_bf16(a_in[r][mi][(size_t)i]);
+                                if (add) v = h_bf16(h_to_bf16(v + h_bf16(b_in[r][mi][(size_t)i])));
+                                acc += v;
+                            }
+                            sum[(size_t)i] = h_to_bf16(acc);
+                        }
+                        st_set_device(devs[0]);
+                        void* da = nullptr; void* dw = nullptr; void* dpost = nullptr;
+                        void* dh = nullptr; void* dfn = nullptr; void* dsc = nullptr;
+                        void* dbse = nullptr; void* dwn = nullptr; void* dxn = nullptr;
+                        void* dy = nullptr; void* dx = nullptr;
+                        void* dxq = nullptr; void* dxs = nullptr;
+                        const size_t an = (size_t)(M * n * 2), hn = (size_t)(M * W * 2);
+                        const bool codes = tail && n % 128 == 0;
+                        bool mem = hipMalloc(&da, an) == hipSuccess &&
+                                   hipMalloc(&dw, (size_t)n * 4) == hipSuccess &&
+                                   hipMalloc(&dpost, (size_t)(M * hc) * 4) == hipSuccess &&
+                                   hipMalloc(&dh, hn) == hipSuccess &&
+                                   hipMalloc(&dy, an) == hipSuccess && hipMalloc(&dx, an) == hipSuccess;
+                        if (tail) mem = mem && hipMalloc(&dfn, (size_t)(rows * W) * 4) == hipSuccess &&
+                                        hipMalloc(&dsc, (size_t)(rows == 2 * hc ? 2 : 1) * 4) == hipSuccess &&
+                                        hipMalloc(&dbse, (size_t)rows * 4) == hipSuccess &&
+                                        hipMalloc(&dwn, (size_t)n * 4) == hipSuccess &&
+                                        hipMalloc(&dxn, an) == hipSuccess;
+                        if (codes) mem = mem && hipMalloc(&dxq, (size_t)(M * n)) == hipSuccess && hipMalloc(&dxs, (size_t)(M * (n / 128)) * 4) == hipSuccess;
+                        if (!mem) { ok(name, false, "oracle alloc"); return; }
+                        st_memcpy(da, sum.data(), an, hipMemcpyHostToDevice);
+                        st_memcpy(dw, w_post.data(), (size_t)n * 4, hipMemcpyHostToDevice);
+                        st_memcpy(dpost, post_in[0][mi].data(), (size_t)(M * hc) * 4, hipMemcpyHostToDevice);
+                        st_memcpy(dh, h_in[0][mi].data(), hn, hipMemcpyHostToDevice);
+                        if (tail) {
+                            st_memcpy(dfn, fn.data(), (size_t)(rows * W) * 4, hipMemcpyHostToDevice);
+                            st_memcpy(dsc, scale.data(), (size_t)(rows == 2 * hc ? 2 : 1) * 4, hipMemcpyHostToDevice);
+                            st_memcpy(dbse, base.data(), (size_t)rows * 4, hipMemcpyHostToDevice);
+                            st_memcpy(dwn, w_next.data(), (size_t)n * 4, hipMemcpyHostToDevice);
+                        }
+                        std::vector<RadTensor> ts = {
+                            T(da, RAD_BF16, { M, n }), T(nullptr, RAD_BF16, {}),
+                            T(dw, RAD_F32, { n }), T(dpost, RAD_F32, { M, hc }),
+                            T(dh, RAD_BF16, { M, W }),
+                            tail ? T(dfn, RAD_F32, { rows, W }) : T(nullptr, RAD_F32, {}),
+                            tail ? T(dsc, RAD_F32, { (long)(rows == 2 * hc ? 2 : 1) }) : T(nullptr, RAD_F32, {}),
+                            tail ? T(dbse, RAD_F32, { rows }) : T(nullptr, RAD_F32, {}),
+                            tail ? T(dwn, RAD_F32, { n }) : T(nullptr, RAD_F32, {}),
+                            tail ? T(dxn, RAD_BF16, { M, n }) : T(nullptr, RAD_BF16, {}),
+                            T(dy, RAD_BF16, { M, n }), T(dx, RAD_BF16, { M, n }),
+                            codes ? T(dxq, RAD_I8, { M, n }) : T(nullptr, RAD_I8, {}), codes ? T(dxs, RAD_F32, { M, n / 128 }) : T(nullptr, RAD_F32, {}) };
+                        std::vector<RadParam> ps = { PI("M", M), PI("n", n), PI("hc", hc),
+                                                     PI("rows", rows), PF("eps", 1e-6),
+                                                     PF("ihc_eps", 1e-6), PF("hc_eps", 1e-6),
+                                                     PI("tail", tail ? 1 : 0), PI("chain", chain ? 1 : 0), PS("dtype", "bf16") };
+                        if (tail && rows == 2 * hc) ps.push_back(PF("post_mag", 0.37f));
+                        int rc = launch_row(single, ts, ps);
+                        st_stream_sync(nullptr);
+                        ArIhcJ2Out o;
+                        if (rc != RAD_OK) { ok(name, false, "oracle launch rc=" + std::to_string(rc)); return; }
+                        o.a.resize((size_t)(M * n)); o.h.resize((size_t)(M * W));
+                        o.y.resize((size_t)(M * n)); o.x.resize((size_t)(M * n));
+                        o.post.resize((size_t)(M * hc));
+                        st_memcpy(o.a.data(), da, an, hipMemcpyDeviceToHost);
+                        st_memcpy(o.h.data(), dh, hn, hipMemcpyDeviceToHost);
+                        st_memcpy(o.y.data(), dy, an, hipMemcpyDeviceToHost);
+                        st_memcpy(o.x.data(), dx, an, hipMemcpyDeviceToHost);
+                        st_memcpy(o.post.data(), dpost, (size_t)(M * hc) * 4, hipMemcpyDeviceToHost);
+                        if (tail) { o.xn.resize((size_t)(M * n)); st_memcpy(o.xn.data(), dxn, an, hipMemcpyDeviceToHost); }
+                        if (codes) { o.cq.resize((size_t)(M * n)); o.cs.resize((size_t)(M * (n / 128))); st_memcpy(o.cq.data(), dxq, (size_t)(M * n), hipMemcpyDeviceToHost); st_memcpy(o.cs.data(), dxs, (size_t)(M * (n / 128)) * 4, hipMemcpyDeviceToHost); }
+                        want.push_back(std::move(o));
+                        for (void* p : { da, dw, dpost, dh, dfn, dsc, dbse, dwn, dxn, dy, dx, dxq, dxs }) if (p) st_free(p);
+                    }
+                    std::vector<ArIhcJ2> t(2);
+                    std::vector<std::thread> th;
+                    for (int r = 0; r < 2; ++r) {
+                        ArIhcJ2& x = t[(size_t)r];
+                        x.row = row; x.rank = r; x.dev = devs[(size_t)r]; x.group = group; x.n = n; x.hc = hc;
+                        x.rows = rows; x.tail = tail; x.add = add; x.chain = chain;
+                        x.w_post_f = &w_post; x.fn_f = &fn; x.scale_f = &scale;
+                        x.base_f = &base; x.w_next_f = &w_next;
+                        x.a_in = a_in[r]; x.b_in = b_in[r]; x.h_in = h_in[r]; x.post_in = post_in[r];
+                        th.emplace_back(ar_ihcj2_worker, &x);
+                    }
+                    for (std::thread& x : th) x.join();
+                    st_set_device(devs[0]);
+                    const std::string at = " hc=" + std::to_string(hc) + " rows=" + std::to_string(rows) +
+                                           (tail ? " tail" : " no-tail") + " n=" + std::to_string(n) + (add ? " ADD chain=" : " no-ADD chain=") + std::to_string(chain ? 1 : 0);
+                    bool up = true; std::string rcs;
+                    for (const ArIhcJ2& x : t) { up = up && x.rc_init == RAD_OK; rcs += std::to_string(x.rc_init) + " "; }
+                    ok((std::string(name) + at + " init").c_str(), up, rcs);
+                    if (!up) { for (ArIhcJ2& x : t) if (x.inst && row->fini) row->fini(x.inst); continue; }
+                    for (size_t mi = 0; mi < want.size(); ++mi) {
+                        bool good = true; int64_t bad = 0;
+                        for (const ArIhcJ2& x : t) {
+                            if (mi >= x.rc_launch.size() || x.rc_launch[mi] != RAD_OK ||
+                                mi >= x.outs.size()) { good = false; continue; }
+                            const ArIhcJ2Out& o = x.outs[mi]; const ArIhcJ2Out& w = want[mi];
+                            bad += std::memcmp(o.a.data(), w.a.data(), o.a.size() * 2) != 0;
+                            bad += std::memcmp(o.h.data(), w.h.data(), o.h.size() * 2) != 0;
+                            bad += std::memcmp(o.y.data(), w.y.data(), o.y.size() * 2) != 0;
+                            if (tail) bad += std::memcmp(o.x.data(), w.x.data(), o.x.size() * 2) != 0;
+                            bad += std::memcmp(o.post.data(), w.post.data(), o.post.size() * 4) != 0;
+                            if (tail) bad += std::memcmp(o.xn.data(), w.xn.data(), o.xn.size() * 2) != 0;
+                            if (codes) { bad += std::memcmp(o.cq.data(), w.cq.data(), o.cq.size()) != 0; bad += std::memcmp(o.cs.data(), w.cs.data(), o.cs.size() * 4) != 0; }
+                        }
+                        ok((std::string(name) + at + " M=" + std::to_string(seq[mi]) +
+                            " byte-identical to [add_bf16 ->] all_reduce -> rmsnorm_ihc_junction").c_str(),
+                           good && bad == 0, "bad=" + std::to_string(bad));
+                    }
+                    for (ArIhcJ2& x : t) if (x.inst && row->fini) row->fini(x.inst);
+                }
+            }
+        }
+    }
+}
+
+
 /* Four-rank exact all-reduce fused with mhc_post + collapse + rmsnorm
  * (`ar_mhc_post_collapse_rmsnorm_4rank`, libr4d/r4d_ar_mhc_pcn.hip). Sweeps wide (M=1,4)
  * and two-shot tail at both THR=512 (M=6,8,16 at n=5120) and THR=1024 (M=32), checking
@@ -49765,6 +50051,12 @@ static void device_cases(const Plugin& pl, const std::vector<int>& devs) {
     if (sel("ar_mhc_post_collapse_rmsnorm_had_quant_i8g_2rank")) {
         if (!g_case) std::printf("\ncross-rank ar_mhc_post_collapse_rmsnorm_had_quant_i8g, 2\n");
         ar_mhc_pcn_case(pl, devs, "ar_mhc_post_collapse_rmsnorm_had_quant_i8g_2rank", 2, true);
+    }
+    if (sel("ar_rmsnorm_ihc_junction_2rank") || sel("ar_ihc_junction_2rank")) {
+        if (!g_case) std::printf("\ncross-rank ar_rmsnorm_ihc_junction, 2\n");
+        ar_rmsnorm_ihc_junction_2rank_case(pl, devs);
+        ar_rmsnorm_ihc_junction_2rank_case(pl, devs, 8);
+        ar_rmsnorm_ihc_junction_2rank_case(pl, devs, 16);
     }
     /* The four-rank two-shot's lane row and its host twin, plain and coded (ar_lane_forms). */
     for (const char* n : { "ar_twoshot_4rank_exact_lane", "ar_twoshot_4rank_exact_lane_host" }) {

@@ -189,7 +189,7 @@ struct ArInst {
     long      stage_bytes = 0;   /* VRAM bytes of my_stage (2-rank host-mailbox only) */
 #endif
     long my_scratch = 0, my_flags = 0, my_seq = 0, locpack = 0;
-    /* kind==1 (ar_rmsnorm_ihc_junction_4rank): this rank's JuncSplit workspace (HY4-1),
+    /* kind==1 (2/4-rank ar_rmsnorm_ihc_junction): this rank's JuncSplit workspace (HY4-1),
      * allocated zeroed at build, freed by ar_park, re-allocated zeroed by ar_restore. */
     long junc_split = 0;
     long junc_split_bytes = 0;
@@ -724,7 +724,7 @@ int build(ArInst* in, int rank, int world, long long max_numel, int dtype_code, 
         sq = RAD_AR_FN(ar_ipc_alloc)(kSeqWords(maxb) * 4, 0, nullptr, nullptr);
         in->my_seq = sq);
 #ifdef RAD_AR_JUNC_SPLIT
-    if (in->kind == 1 && world == 4) {
+    if (in->kind == 1 && (world == 4 || world == 2)) {
         in->junc_split_bytes = (long)sizeof(r4d_ihc::JuncSplit);
         RAD_AR_TRY("ar_ipc_alloc(junc_split)",
             in->junc_split = RAD_AR_FN(ar_ipc_alloc)(in->junc_split_bytes, 0, nullptr, nullptr);
@@ -1075,7 +1075,8 @@ static int ar_ln_init(const RadParam* p, int n_p, int rank, int world, int host,
     if (ws_param != world) return RAD_E_SHAPE;
     if (world != 2) return RAD_E_SHAPE;   /* the handshake is one peer flag per block */
 
-    return ar_mn_acquire(p, n_p, rank, world, host, row_window, out);
+    const int kind = (param_present(p, n_p, "ihc_eps") && param_present(p, n_p, "tail")) ? 1 : 0;
+    return ar_mn_acquire(p, n_p, rank, world, host, row_window, out, kind);
 }
 
 #if RAD_AR_EXTENDED
