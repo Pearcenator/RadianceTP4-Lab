@@ -3472,6 +3472,11 @@ static const RadConstraint cArIhcJunction4[] = {
     C_GE("hc", 2), C_LE("hc", 8), C_GE("rows", 2), C_LE("rows", 16), C_IN("dtype", "bf16"),
     C_EQ("world_size", 4), C_P2P,
 };
+static const RadConstraint cArIhcJunction2[] = {
+    C_GE("M", 1), C_LE("M", 65535), C_GE("n", 8), C_LE("n", 16384), C_DIV("n", 8),
+    C_GE("hc", 2), C_LE("hc", 8), C_GE("rows", 2), C_LE("rows", 16), C_IN("dtype", "bf16"),
+    C_EQ("world_size", 2), C_P2P,
+};
 static const RadConstraint cIhcPre[] = {
     C_GE("M", 1), C_LE("M", 65535), C_GE("n", 1), C_LE("n", 16384), C_GE("hc", 2), C_LE("hc", 8),
     C_GE("rows", 2), C_LE("rows", 16), C_IN("dtype", "bf16"),
@@ -7014,6 +7019,16 @@ ROW_DEV_NOTUNE("conv3d_ndhwc_bf16", "conv3d_ndhwc", "conv",
   RAD_DOMAIN_DEVICE, R4D_PRIO_ONLY, ROW(cArIhcJunction4), ROW(tAr), nullptr,
   r4d_rad_ar_hc_wide_init, r4d_rad_ar_fini, r4d_rad_ar_rmsnorm_ihc_junction_4rank, nullptr,
   nullptr, nullptr, r4d_shape_rmsnorm_ihc_junction, nullptr, nullptr },
+{ "ar_rmsnorm_ihc_junction_2rank", "ar_rmsnorm_ihc_junction", "norm",
+  "the two-rank exact one-shot all-reduce of a block's output and the iHC junction after it "
+  "in one kernel, on the ln family's transport; a block owns whole rows, split by whole "
+  "waves over four blocks at M <= 8",
+  "exactly 2 ranks, all peer-accessible; a unpitched; hc 2, 4 or 8; exact wire; one-shot: "
+  "decode/verify heights M <= 128 (grid capped at 64 blocks, whole rows per block)",
+  "bf16 activations, f32 gains and tables; byte-identical to [add_bf16,] all_reduce and rmsnorm_ihc_junction",
+  RAD_DOMAIN_DEVICE, R4D_PRIO_ONLY, ROW(cArIhcJunction2), ROW(tAr), nullptr,
+  r4d_rad_ar_ln_init, r4d_rad_ar_fini, r4d_rad_ar_rmsnorm_ihc_junction_2rank, nullptr,
+  nullptr, nullptr, r4d_shape_rmsnorm_ihc_junction, nullptr, nullptr },
 { "gate_mul_bf16", "gate_mul", "elem", "a * sigmoid(g) with one rounding, eight entries a thread",
   "M 1..65535, any n", "bf16",
   RAD_DOMAIN_DEVICE, R4D_PRIO_ONLY, ROW(cGateMul), NOTUNE,
@@ -7696,6 +7711,7 @@ extern "C" int rad_kernel_chain(int i) {
         "mla_row_norm_rope_store_bf16",
         "mla_expand_gate_had_quant_i8g", "mla_expand_gate_bf16", "mla_project_kv_bf16",
         "rmsnorm_ihc_junction_bf16", "ar_rmsnorm_ihc_junction_4rank",
+        "ar_rmsnorm_ihc_junction_2rank",
         "ihc_pre_bf16", "ihc_post_bf16",
         "engram_gate_ihc_attn_bf16", "engram_ids_multi_i32",
         "engram_gate_bf16", "engram_norm_bf16", "engram_ids_i32",
@@ -7826,6 +7842,7 @@ extern "C" int rad_kernel_collective(int i) {
         r4d_rad_ar_twoshot_4rank_ti8, r4d_rad_ar_gather_4rank,
         r4d_rad_ar_hc_write_4rank, r4d_rad_ar_gather_hc_write_4rank,
         r4d_rad_ar_rmsnorm_quant_i8_4rank, r4d_rad_ar_rmsnorm_ihc_junction_4rank,
+        r4d_rad_ar_rmsnorm_ihc_junction_2rank,
         r4d_rad_ar_mhc_post_collapse_rmsnorm,
         r4d_rad_ar_mhc_post_collapse_rmsnorm_had_quant_i8g,
         r4d_rad_ar_mhc_post_4rank,

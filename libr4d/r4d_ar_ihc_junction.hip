@@ -403,6 +403,138 @@ __global__ __launch_bounds__(kThreads) void ar_ihc_junction_4rank_kernel(
     if (CH::on) r4d_chain_done();
 }
 
+// ---- two ranks: the 2-rank word handshake (r4d_ar_word_handshake, r4d_ar_seq.h) with the
+// junction as epilogue, on the ln instance (r4d_rad_ar_ln_init: one peer flag per block, two
+// parity slots). The fold is arij_fold2, the standalone exact all-reduce's two-rank word.
+// M <= 8 (decode) splits each row over kSplitParts blocks by whole waves (JuncSplit, as
+// #56 does for the 4-rank form): every part block pushes and folds the whole row, then
+// arij_row_split runs its waves; the folded counter keeps a part from reading `a` while a
+// sibling part is still folding it. M > 8 keeps whole rows per block, capped at 64 blocks.
+
+/* The 2-rank push/fold, isolated so its registers die before the junction epilogue
+ * (inlined, the HC8 POST TAIL non-split form hit the 256-VGPR cap and spilled). */
+template <bool ADD>
+__device__ __forceinline__ void arij2_reduce(uint16_t* a, const uint16_t* b, uint64_t bp, int wpr,
+                                          int k0, int k1, int tid, int4* peer_base,
+                                          const int4* my_base, unsigned int* peer_flags,
+                                          unsigned int* my_flags, unsigned int sq, unsigned int slot,
+                                          int slot_stride16, int drain, unsigned int nbw) {
+    int4* const ps = peer_base + (size_t)slot * (size_t)slot_stride16;
+    const int4* const ms = my_base + (size_t)slot * (size_t)slot_stride16;
+    int4* const a4 = (int4*)a;
+    r4d_ar_word_handshake(
+        peer_flags, my_flags, nbw, slot, (unsigned)blockIdx.x, sq, drain,
+        [&](unsigned int& h) {
+            for (int k = k0 + tid; k < k1; k += kThreads) {
+                int4 v = a4[k];
+                if constexpr (ADD) {
+                    const int rr = k / wpr, q = k - rr * wpr;
+                    v = arij_add(v, b + (size_t)rr * bp + 8 * q);
+                    a4[k] = v;
+                }
+                ps[k] = v;
+                h += r4d_archk_u4(v, 4u * (unsigned)k);
+            }
+        },
+        [&](unsigned int& h) {
+            for (int k = k0 + tid; k < k1; k += kThreads)
+                h += r4d_archk_u4(ms[k], 4u * (unsigned)k);
+        });
+    for (int k = k0 + tid; k < k1; k += kThreads) a4[k] = arij_fold2(a4[k], ms[k]);
+}
+
+template <int HC, bool POST, bool TAIL, bool ADD, class CH, bool SPLIT, int LDS_ROWS = 1>
+__global__ __launch_bounds__(kThreads) void ar_ihc_junction_2rank_kernel(
+    R4D_ARIJ_ROWPARAMS, int4* __restrict__ peer_base, const int4* __restrict__ my_base,
+    unsigned int* __restrict__ peer_flags, unsigned int* __restrict__ my_flags,
+    unsigned int* __restrict__ seq_ctrs, int slot_stride16, int drain, unsigned int nbw,
+    long long* gate, unsigned int* gate_ctr, JuncSplit* __restrict__ split, int /*lds_rows*/) {
+    if (CH::on) r4d_chain_flush_scalar();
+    /* Stage the handshake pointers in LDS (as ar_ihc_junction_4rank_kernel does), so no
+     * pointer is live in VGPRs across the inline junction epilogue. */
+    __shared__ int4* s_peer_base;
+    __shared__ const int4* s_my_base;
+    __shared__ unsigned int* s_peer_flags;
+    __shared__ unsigned int* s_my_flags;
+    if (threadIdx.x == 0) {
+        s_peer_base = peer_base;
+        s_my_base = my_base;
+        s_peer_flags = peer_flags;
+        s_my_flags = my_flags;
+    }
+    __syncthreads();
+    r4d_ar_link_wake(s_peer_flags, nbw);
+    if (CH::on) r4d_chain_wait();
+    __shared__ unsigned int s_seq, s_slot;
+    const int bk = (int)blockIdx.x, tid = (int)threadIdx.x;
+    int row = -1, part = 0, r0 = 0, r1 = 0;
+    if constexpr (SPLIT) {
+        row = bk / kSplitParts;
+        part = bk % kSplitParts;
+        r0 = row; r1 = row + 1;
+    } else {
+        const int nb = (int)gridDim.x;
+        r0 = (int)(((long)bk * M) / nb); r1 = (int)(((long)(bk + 1) * M) / nb);
+    }
+    const int wpr = (int)(r.n >> 3);
+    int k0, k1;
+    if constexpr (SPLIT) {
+        /* Partition the row words disjointly across parts: sibling blocks must not
+         * race on the same a4[k]/ps[k]/ms[k] words in arij2_reduce. */
+        const int c0 = (part * wpr) / kSplitParts;
+        const int c1 = ((part + 1) * wpr) / kSplitParts;
+        k0 = row * wpr + c0;
+        k1 = row * wpr + c1;
+    } else {
+        k0 = r0 * wpr;
+        k1 = r1 * wpr;
+    }
+    R4D_DYN_LDS(uint4, jbuf);
+    __shared__ JuncLds<HC, POST> L;
+    __shared__ unsigned int s_split_parity;
+    r4d_ar_seq_take(seq_ctrs, nbw, s_seq, s_slot);
+    if constexpr (SPLIT) {
+        if (tid == 0)
+            s_split_parity = __hip_atomic_fetch_add(&split->split_ctrs[bk], 1u,
+                                                    __ATOMIC_ACQ_REL, __HIP_MEMORY_SCOPE_AGENT) & 1u;
+        __syncthreads();
+    }
+    const unsigned int sq = s_seq, slot = s_slot;
+    const long long gate_word = r4d_ar_link_word(gate, (unsigned int)tid);
+    arij2_reduce<ADD>(a, b, bp, wpr, k0, k1, tid, s_peer_base, s_my_base, s_peer_flags,
+                      s_my_flags, sq, slot, slot_stride16, drain, nbw);
+    /* The handshake has seen the peer's push land: release the link hold, as the 4-rank
+     * kernel does after its handshake, so a row answering 2 in kReleasing stays even. */
+    r4d_ar_link_landed(gate, gate_word, gate_ctr, (unsigned int)gridDim.x, (unsigned int)tid);
+    __syncthreads();
+    if constexpr (SPLIT) {
+        const int sp_par = (int)s_split_parity;
+        __threadfence();
+        __syncthreads();
+        if (tid == 0)
+            __hip_atomic_fetch_add(&split->folded[sp_par][row], 1u, __ATOMIC_ACQ_REL,
+                                   __HIP_MEMORY_SCOPE_AGENT);
+        {
+            unsigned long long z = 0, t0 = 0;
+            for (;; ++z) {
+                if (arij_load_acq_ag(&split->folded[sp_par][row]) == (unsigned int)kSplitParts)
+                    break;
+                if (r4d_ar_spin_late(z, t0)) __builtin_trap();
+                __builtin_amdgcn_s_sleep(2);
+            }
+        }
+        if (CH::on) r4d_chain_flush_scalar();
+        __syncthreads();
+        const int wlo = part * kWaves / kSplitParts, whi = (part + 1) * kWaves / kSplitParts;
+        arij_row_split<HC, POST, TAIL>(L, (uint16_t*)jbuf, a, r, row, wlo, whi, pp, hp, xnp, yp,
+                                       xp, kSplitParts, &split->part[sp_par][row][0][0],
+                                       &split->arrive[sp_par][row], &split->folded[sp_par][row]);
+    } else {
+        arij_rows<HC, POST, TAIL>(L, (uint16_t*)jbuf, a, r, r0, r1, pp, hp, xnp, yp, xp, LDS_ROWS);
+    }
+    if (CH::on) r4d_chain_done();
+}
+
 // A block count off the full-card cliff (r4d_cliff_rows): one block fewer where the grid's waves
 // would land on it. Blocks own whole rows by an even split, so the bytes do not depend on the count,
 // and every rank derives the same count from the same M.
@@ -412,6 +544,105 @@ inline int arij_off_cliff(int nb) {
 }
 
 }  // namespace
+
+// The two-rank launch: the ln instance's single peer pair, one-shot only. Pinned: nb is a
+// pure function of M alone (M <= 8: M * kSplitParts split blocks; else min(M, 64), off-cliff),
+// so both ranks launch identical grids and seq_take advances the same blocks.
+extern "C" int r4d_ar_ihc_junction_2rank(long peer_scratch, long peer_flags, long my_scratch,
+                                         long my_flags, long seq_ctrs, long slot_stride16,
+                                         long max_numel, int max_blocks, const void* jv,
+                                         int rank, long stream, int nblocks, int drain, int acq,
+                                         int pub, int chain, long gate, long gate_ctr, long split) {
+    const R4dIhcJunction& j = *(const R4dIhcJunction*)jv;
+    if (!peer_scratch || !peer_flags || !my_scratch || !my_flags || !seq_ctrs) return -1;
+    if (rank < 0 || rank > 1) return -1;
+    if (j.ap != (long long)j.r.n || !j.r.n) return -2;
+    if (j.M < 1 || j.M > 128) return -6;
+    if ((long)j.M * j.r.n / 8 > slot_stride16) return -7;
+    if (j.M * (long long)j.r.n > max_numel) return -7;
+    const int M = (int)j.M;
+    (void)nblocks; (void)acq; (void)pub;
+    const unsigned nbw = (unsigned)std::min(max_blocks, (int)r4d_ar_max_blocks());
+    if (nbw < 1) return -8;
+    const bool split_on = split != 0 && M <= kSplitRows && (j.r.n >> 3) >= kSplitParts &&
+                          nbw >= (unsigned)(M * kSplitParts);
+    int nb = split_on ? M * kSplitParts : (M < R4D_AR_WIDE_MAX_BLOCKS ? M : R4D_AR_WIDE_MAX_BLOCKS);
+    if (nb < 1) nb = 1;
+    if (!split_on) {
+        if (nb > (int)nbw) nb = (int)nbw;
+        nb = arij_off_cliff(nb);
+    }
+    if (nb > (int)nbw) return -8;
+    try {
+        const long slot_bytes = 2L * slot_stride16 * 16;
+        r4d_ar_check_extent(my_scratch, slot_bytes, "ar_rmsnorm_ihc_junction_2rank", "my_scratch");
+        r4d_ar_check_extent(peer_scratch, slot_bytes, "ar_rmsnorm_ihc_junction_2rank", "peer scratch");
+        /* r4d_ar_link_wake writes the wake word at peer_flags[3 * nbw]; both flag
+         * allocations carry it, so the extent is 3 * nbw + 1 words, not nbw. */
+        r4d_ar_check_extent(my_flags, (3L * (long)nbw + 1) * (long)sizeof(unsigned int),
+                            "ar_rmsnorm_ihc_junction_2rank", "my_flags");
+        r4d_ar_check_extent(peer_flags, (3L * (long)nbw + 1) * (long)sizeof(unsigned int),
+                            "ar_rmsnorm_ihc_junction_2rank", "peer flags");
+        r4d_ar_check_extent(seq_ctrs, 2L * nbw * (long)sizeof(unsigned int),
+                            "ar_rmsnorm_ihc_junction_2rank", "seq_ctrs");
+        if (split_on)
+            r4d_ar_check_extent(split, (long)sizeof(JuncSplit), "ar_rmsnorm_ihc_junction_2rank",
+                                "split");
+    } catch (...) {
+        return -8;
+    }
+    const bool ch = chain != 0;
+    const bool add = j.b != nullptr;
+    const int want_b = (j.hc <= 4) ? 4 : 2;
+    int lds_rows = (!split_on && j.tail && M >= nb * want_b && j.r.n <= 6144u) ? want_b : 1;
+    if (lds_rows > 1) {
+        const uint32_t budget_rows = (32768u - 2048u) / (2u * j.r.n);
+        if (budget_rows < (uint32_t)lds_rows) lds_rows = 1;  /* template LDS_ROWS must equal want_b */
+    }
+    const uint32_t lds = j.r.n * 2u * (uint32_t)lds_rows;
+#define R4D_ARIJ2_K(HC_, PO_, TA_, AD_, CH_, SP_, LR_)                                                  \
+    R4D_EMIT((RadStream)stream, (ar_ihc_junction_2rank_kernel<HC_, PO_, TA_, AD_, CH_, SP_, LR_>),      \
+             dim3((uint32_t)nb), dim3(kThreads), lds, j.a, j.b, j.r, (uint64_t)j.bp,               \
+             (uint64_t)j.pp, (uint64_t)j.hp, (uint64_t)j.xnp, (uint64_t)j.yp, (uint64_t)j.xp,       \
+             (int64_t)M, (int4*)peer_scratch, (const int4*)my_scratch, (unsigned int*)peer_flags,  \
+             (unsigned int*)my_flags, (unsigned int*)seq_ctrs, (int)slot_stride16, drain, nbw,     \
+             (long long*)gate, (unsigned int*)gate_ctr, (JuncSplit*)split, lds_rows)
+#define R4D_ARIJ2_C(HC_, PO_, TA_, AD_, SP_, LR_)                                                 \
+    (ch ? R4D_ARIJ2_K(HC_, PO_, TA_, AD_, r4dchain, SP_, LR_) : R4D_ARIJ2_K(HC_, PO_, TA_, AD_, R4dUnchained, SP_, LR_))
+#define R4D_ARIJ2_A(HC_, PO_, TA_, SP_, LR_)                                                      \
+    (add ? R4D_ARIJ2_C(HC_, PO_, TA_, true, SP_, LR_) : R4D_ARIJ2_C(HC_, PO_, TA_, false, SP_, LR_))
+#define R4D_ARIJ2_HC_S(HC_, SP_, LR_)                                                             \
+    rc = !j.tail ? R4D_ARIJ2_A(HC_, false, false, SP_, LR_)                                         \
+                 : j.post ? R4D_ARIJ2_A(HC_, true, true, SP_, LR_) : R4D_ARIJ2_A(HC_, false, true, SP_, LR_)
+    int rc;
+    if (split_on) {
+        switch (j.hc) {
+            case 2: R4D_ARIJ2_HC_S(2, true, 1); break;
+            case 4: R4D_ARIJ2_HC_S(4, true, 1); break;
+            case 8: R4D_ARIJ2_HC_S(8, true, 1); break;
+            default: return -5;
+        }
+    } else if (lds_rows > 1) {
+        switch (j.hc) {
+            case 2: R4D_ARIJ2_HC_S(2, false, 4); break;
+            case 4: R4D_ARIJ2_HC_S(4, false, 4); break;
+            case 8: R4D_ARIJ2_HC_S(8, false, 2); break;
+            default: return -5;
+        }
+    } else {
+        switch (j.hc) {
+            case 2: R4D_ARIJ2_HC_S(2, false, 1); break;
+            case 4: R4D_ARIJ2_HC_S(4, false, 1); break;
+            case 8: R4D_ARIJ2_HC_S(8, false, 1); break;
+            default: return -5;
+        }
+    }
+#undef R4D_ARIJ2_HC_S
+#undef R4D_ARIJ2_A
+#undef R4D_ARIJ2_C
+#undef R4D_ARIJ2_K
+    return rc == RAD_OK ? 0 : -4;
+}
 
 // The four-rank launch: r4d_ar_rmsnorm_quant_i8_4rank's IPC arguments and checks, one-shot only.
 extern "C" int r4d_ar_ihc_junction_4rank(long peer_scratch0, long peer_scratch1,

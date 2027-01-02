@@ -650,8 +650,16 @@ struct Trunk {
  * instance is sized for the 128*n bound, and rows above 128 keep the add + all_reduce +
  * rmsnorm_ihc_junction fallback in step()). Chaining stays at M<=64 in the entry; 65..128 run
  * the same single launch unchained. */
-enum { kjRows4 = 128 };
+enum { kjRows4 = 128, kjRows2 = 128 };
+inline bool hy4_junction_tp2_on() {
+    const char* e = std::getenv("RADIANCE_HY4_JUNCTION_TP2");
+    return !e || e[0] != '0';
+}
 inline int64_t junction_ar_rows(int world, int64_t max_tok) {
+    if (world == 2) {
+        if (!hy4_junction_tp2_on()) return 0;
+        return (int64_t)kjRows2 < max_tok ? (int64_t)kjRows2 : max_tok;
+    }
     if (world != 4) return 0;
     return (int64_t)kjRows4 < max_tok ? (int64_t)kjRows4 : max_tok;
 }
@@ -736,6 +744,9 @@ struct Junction {
         }
         return RAD_OK;
     }
+    /* FFN audit (W38-P2): Ffn::step returns before op_join when fused_tail, so the MoE
+     * join (w.routed + w.sout) reaches this op only as `b` here; the ar kernel's ADD form
+     * fuses a + b before the reduction, so no separate op_join launch is needed. */
     void step(RadCtx* c, int64_t T) const {
         const RadOperand B = b ? brows(b, T) : RAD_NONE;
         auto issue = [&](rad_op o, RadOperand bb) {

@@ -465,6 +465,11 @@ void r4d_ar_gather_hc_write_6rank(long peer_scratch0, long peer_scratch1, long p
 int  r4d_ar_gather_inv(long inv, long sorted, long T, long stream);
 void r4d_ar_wide_dims(int* max_blocks, int* nb_design, int* max_peers);
 /* ar_rmsnorm_ihc_junction's launch (r4d_ar_ihc_junction.hip): `j` points at r4d_ihc::R4dIhcJunction. */
+int  r4d_ar_ihc_junction_2rank(long peer_scratch, long peer_flags, long my_scratch,
+                               long my_flags, long seq_ctrs, long slot_stride16,
+                               long max_numel, int max_blocks, const void* j, int rank,
+                               long stream, int nblocks, int drain, int acq, int pub, int chain,
+                               long gate = 0, long gate_ctr = 0, long split = 0);
 int  r4d_ar_ihc_junction_4rank(long peer_scratch0, long peer_scratch1, long peer_scratch2,
                                long peer_flags0, long peer_flags1, long peer_flags2,
                                long my_scratch, long my_flags, long seq_ctrs, long slot_stride16,
