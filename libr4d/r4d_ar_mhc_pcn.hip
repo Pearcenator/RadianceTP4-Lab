@@ -836,6 +836,12 @@ extern "C" int r4d_ar_mhc_pcn_3rank(long peer_scratch0, long peer_scratch1, long
     const long pf[2] = { peer_flags0, peer_flags1 };
     return ar_mhc_pcn_launch<3>(ps, pf, R4D_AMP_REST_PASS);
 }
+
+extern "C" int r4d_ar_mhc_pcn_2rank(long peer_scratch0, long peer_flags0, R4D_AMP_REST_DECL) {
+    const long ps[1] = { peer_scratch0 };
+    const long pf[1] = { peer_flags0 };
+    return ar_mhc_pcn_launch<2>(ps, pf, R4D_AMP_REST_PASS);
+}
 #undef R4D_AMP_REST_PASS
 #undef R4D_AMP_REST_DECL
 
@@ -1325,6 +1331,12 @@ extern "C" int r4d_ar_mhc_pcn_hq_3rank(long peer_scratch0, long peer_scratch1, l
     const long ps[2] = { peer_scratch0, peer_scratch1 };
     const long pf[2] = { peer_flags0, peer_flags1 };
     return ar_mhc_pcn_hq_launch<3>(ps, pf, R4D_AMPHQ_REST_PASS);
+}
+
+extern "C" int r4d_ar_mhc_pcn_hq_2rank(long peer_scratch0, long peer_flags0, R4D_AMPHQ_REST_DECL) {
+    const long ps[1] = { peer_scratch0 };
+    const long pf[1] = { peer_flags0 };
+    return ar_mhc_pcn_hq_launch<2>(ps, pf, R4D_AMPHQ_REST_PASS);
 }
 #undef R4D_AMPHQ_REST_PASS
 #undef R4D_AMPHQ_REST_DECL

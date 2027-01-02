@@ -1147,8 +1147,10 @@ static void dsp_context_span(const Cfg& c, const RadBatch* batch, int64_t* r0_ou
  * has no lossy form, and its fold is the three-rank all_reduce's). A test clears ar_pcn3 for the
  * separate all-reduce at three ranks. */
 static bool ar_pcn3 = true;
+static bool ar_pcn2 = true;
 static bool ar_pcn_world(const Model& m) {
     return m.g.world == 4 || (m.g.world == 3 && ar_pcn3 && m.g.wire_exact) ||
+           (m.g.world == 2 && ar_pcn2 && m.g.wire_exact) ||
            (m.g.world == 6 && m.g.wire_exact);
 }
 
@@ -3779,6 +3781,7 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
     }
     m.trim = step_trims;
     if (const char* s = std::getenv("RADIANCE_DS41_AR_PCN4")) m.ar_pcn4 = !std::strcmp(s, "1");
+    if (const char* s = std::getenv("RADIANCE_DS41_AR_PCN2")) ar_pcn2 = std::strcmp(s, "0") != 0;
     if (const char* s = std::getenv("RADIANCE_DS41_DEDUP_Q")) m.dedup_q = !std::strcmp(s, "1");
     if (const char* s = std::getenv("RADIANCE_DS41_QKV_MULTI")) m.qkv_multi = !std::strcmp(s, "1");
     if (const char* s = std::getenv("RADIANCE_DS41_OA_MULTI"))

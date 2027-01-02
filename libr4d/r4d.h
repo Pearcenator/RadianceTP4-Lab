@@ -876,6 +876,7 @@ int  r4d_ar_rmsnorm_had_quant_i8g_4rank(long peer_scratch0, long peer_scratch1, 
                                         int rank, long stream, int nblocks, int drain, int acq,
                                         int pub, long gate, long gate_ctr, int group = 256,
                                         int chain = 0);
+int  r4d_ar_gather_rmsnorm_had_quant_i8g_2rank(long peer_scratch0, long peer_flags0, long my_scratch, long my_flags, long seq_ctrs, long slot_stride16, long ye, long ew, long sorted_or_inv, long w, long q, long s, long y, long x_out, int M, int n, int top_k, float eps, float wadd, int w_f32, int ew_f32, int ye_ld, int ew_ld, int y_ld, int x_ld, int q_ld, int s_ld, int rank, long stream, int nblocks, int drain, int acq, int pub, long gate, long gate_ctr, int chain);
 int  r4d_ar_gather_rmsnorm_had_quant_i8g_4rank(long peer_scratch0, long peer_scratch1, long peer_scratch2, long peer_flags0, long peer_flags1, long peer_flags2, long my_scratch, long my_flags, long seq_ctrs, long slot_stride16, long ye, long ew, long sorted_or_inv, long w, long q, long s, long y, long x_out, int M, int n, int top_k, float eps, float wadd, int w_f32, int ew_f32, int ye_ld, int ew_ld, int y_ld, int x_ld, int q_ld, int s_ld, int rank, long stream, int nblocks, int drain, int acq, int pub, long gate, long gate_ctr, int chain);
 int  r4d_ar_rmsnorm_post_had_quant_i8g_2rank(long peer_scratch, long my_scratch, long peer_flags,
                                              long my_flags, long seq_ctrs, long slot_stride16,
@@ -968,6 +969,23 @@ int  r4d_ar_mhc_pcn_3rank(long peer_scratch0, long peer_scratch1, long peer_flag
                           int hc, float eps, float wadd, float mult, int rank, long stream,
                           int nblocks, int drain, int acq, int pub, long gate, long gate_ctr,
                           long tail_ctr, int tail_nbt, int chain);
+// The same at two ranks (one peer): the fold is the two-rank one-shot's, ascending rank.
+int  r4d_ar_mhc_pcn_2rank(long peer_scratch0, long peer_flags0, long my_scratch, long my_flags,
+                          long seq_ctrs, long slot_stride16, long x, long h, long hp, long post,
+                          long ptp, long comb, long cbp, long out, long op, long pre, long pp,
+                          long pst, long xc, long xc_ld, long w, int w_f32, long y, long y_ld,
+                          int M, int n, int hc, float eps, float wadd, float mult, int rank,
+                          long stream, int nblocks, int drain, int acq, int pub, long gate,
+                          long gate_ctr, long tail_ctr, int tail_nbt, int chain);
+// The had_quant_i8g form at two ranks (one peer), mirroring the 3/4-rank HQ launchers.
+int  r4d_ar_mhc_pcn_hq_2rank(long peer_scratch0, long peer_flags0, long my_scratch, long my_flags,
+                             long seq_ctrs, long slot_stride16, long x, long h, long hp, long post,
+                             long ptp, long comb, long cbp, long out, long op, long pre, long pp,
+                             long pst, long xc, long xc_ld, long w, int w_f32, long q, long q_ld,
+                             long s_out, long s_ld, long y, long y_ld, int M, int n, int hc,
+                             float eps, float wadd, float mult, int rank, long stream, int nblocks,
+                             int drain, int acq, int pub, long gate, long gate_ctr, long tail_ctr,
+                             int tail_nbt, int chain);
 int r4d_ar_mhc_pcn_6rank(const long* ps, const long* pf, long my_scratch, long my_flags, long seq_ctrs,
                           long slot_stride16, long x, long h, long hp, long post, long ptp,
                           long comb, long cbp, long out, long op, long pre, long pp, long pst,
