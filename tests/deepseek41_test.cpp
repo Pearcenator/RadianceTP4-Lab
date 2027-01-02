@@ -4270,3 +4270,45 @@ TEST(ds41_text_only_with_max_enc_patches_and_tp2_replicated_kv_groups) {
         }
     }
 }
+
+/* Issue #68: rank_split() must bound padded all_gather writes against the active arena level's
+ * guaranteed index_sel / index_sel_part capacity (not the full 8192-row plan's m.sel_rows), so
+ * 4096-token CED prefill steps inside an 8192-token deployment never overrun [4096, 512] while
+ * full 4096-token prefills and decode MTP steps keep rank splitting active. */
+TEST(ds41_rank_split_respects_active_arena_level_index_sel_bounds) {
+    deepseek41::Model m(deepseek41::CedConfig{});
+    m.g.max_tok = 8192;
+    m.g.world = 4;
+    m.aw = 4;
+    m.irows = 256;
+    m.iparts = 32;
+    m.sel_rows = 8192;
+
+    int64_t rk = -1, rR = -1;
+    /* Exact Issue #68 repros: T=4096 arena level ([4096, 512]) with CED row0 > 0 where
+     * row0 + k*h*4 = 1394 + 2712 = 4106 > 4096 and 1409 + 2688 = 4097 > 4096. */
+    deepseek41::rank_split(m, 2702, 200000, &rk, &rR, 1394, 4096);
+    CHECK_EQ(rk, 0);
+    CHECK_EQ(rR, 0);
+
+    deepseek41::rank_split(m, 2687, 200000, &rk, &rR, 1409, 4096);
+    CHECK_EQ(rk, 0);
+    CHECK_EQ(rR, 0);
+
+    /* Full 4096-token prefill with row0=0 still fits [4096, 512] and stays rank-split. */
+    deepseek41::rank_split(m, 4096, 200000, &rk, &rR, 0, 4096);
+    CHECK(rk > 0);
+    CHECK(rR > 0);
+    CHECK(rk * rR <= 1024);
+    CHECK(rk * rR * m.g.world <= 4096);
+
+    /* Decode MTP step (T=5 on min arena level >= 64) keeps rank-split active. */
+    deepseek41::rank_split(m, 5, 65536, &rk, &rR, 0, 5);
+    CHECK_EQ(rk, 1);
+    CHECK_EQ(rR, 2);
+
+    /* Exact fit on a 4096-token step when padded gather stays inside 4096 rows. */
+    deepseek41::rank_split(m, 2700, 200000, &rk, &rR, 1396, 4096);
+    CHECK(rk > 0);
+    CHECK(1396 + rk * rR * m.g.world <= 4096);
+}

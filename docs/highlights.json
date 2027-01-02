@@ -1,8 +1,21 @@
 {
   "schema_version": 1,
-  "build_label": "Radiance v2.14.0 + TP4-Lab Waves 1-4 + PRs #36/#45/#58/#60 (ABI 54)",
-  "updated_cst": "Jan 2, 2027 \u00b7 9:12 a.m. CST",
+  "build_label": "Radiance v2.14.0 + TP4-Lab Waves 1-4 + PRs #36/#45/#58/#60 + #68 Fix (ABI 54)",
+  "updated_cst": "Jan 2, 2027 \u00b7 10:53 a.m. CST",
   "highlights": [
+    {
+      "date_cst": "Jan 2, 2027",
+      "category": "Stability",
+      "title": "Issue #68 Fix: Prevent index_sel Arena Overrun on 8K-Chunk DeepSeek V4.1 CED Prefills",
+      "stats": [
+        "Fixes Issue #68",
+        "Zero 4K/8K perf loss",
+        "231/231 tests",
+        "GHCR refreshed"
+      ],
+      "summary": "Fixed a bounds bug in DeepSeek V4.1 rank_split() where 4096-token CED prefill steps inside an 8192-token deployment checked padded all_gather writes against the full 8192-row plan instead of the active 4096-row arena level, and clarified PCIe link preflight wording (x8/x8/x8/x8 is fine; watch for x1 link-down).",
+      "details": "Bounded rank_split() and multi-pass split in arch/deepseek41/deepseek41.cpp against the active arena level's guaranteed index_sel_part and index_sel rows (level_lo = min(max_tok, max(step_tok, 64))), preventing all_gather from writing past [4096, 512] on 4096-token CED prefill steps while preserving full 4-rank splitting on normal 4096-token prefills and decode MTP steps. Added ds41_rank_split_respects_active_arena_level_index_sel_bounds in tests/deepseek41_test.cpp covering the exact reported geometries (1394+2712=4106 and 1409+2688=4097), updated README.md and TP4-LAB.md to clarify that x8/x8/x8/x8 PCIe bifurcation is fine and only x1 link-down drops hurt TP4, and rebuilt/pushed ghcr.io/pearcenator/radiance-tp4-lab:latest with Waves 1-4, PRs #36/#45/#58/#60, and the Issue #68 fix."
+    },
     {
       "date_cst": "Jan 2, 2027",
       "category": "Engine",

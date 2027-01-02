@@ -28,7 +28,7 @@ echo 'vm.compact_unevictable_allowed=0' | sudo tee /etc/sysctl.d/99-radiance.con
 # 3. Disable swap so host-pooled experts never fault to disk
 sudo swapoff -a
 
-# 4. Verify all 4 cards are at stock 0 mV, 210 W (210000000 uW), and full x16 PCIe width
+# 4. Verify all 4 cards are at stock 0 mV, 210 W (210000000 uW), and not trained down to PCIe x1 (x8 or x16 is fine)
 lspci -d 1002: -vv | grep -E "VGA|Display|LnkSta:"
 grep -H . /sys/class/drm/card*/device/hwmon/hwmon*/power1_cap
 ```
@@ -44,7 +44,7 @@ Always pass `--ulimit memlock=-1` to `docker run` / Podman when pinning host poo
 | **Rank-0 GPU wedge / `MES REMOVE_QUEUE` timeout / sporadic wrong GEMM output (`hipBLASLt`)** | Any undervolt (`-30 mV` to `-70 mV`), GPU runtime PM sleep (`amdgpu.runpm=1`), or pushing tiered DeepSeek V4.1 past `c=4` (e.g., uncapped `c=8`/`c=16` BetterBench sweeps). | Return all cards to **stock `0 mV`** (keep `210 W` or stock power cap), boot with `iommu=pt amdgpu.runpm=0`, and cap DeepSeek V4.1 at `max-num-seqs: 4` (`c <= 4`). If a rank-0 wedge still reproduces at `0 mV` and `c <= 4`, A/B test with `RADIANCE_AQL_CHAIN=0` first to isolate chained AQL queue scheduling. |
 | **Multi-second pauses across all 4 GPUs on 128–256 GiB hosts** | Linux default `vm.compact_unevictable_allowed=1` attempts to compact 80–230 GiB of pinned host pools when free RAM runs tight (`W device: ... vm.compact_unevictable_allowed is 1`). | Run `sudo sysctl -w vm.compact_unevictable_allowed=0` and persist it in `/etc/sysctl.d/99-radiance.conf`. |
 | **Slow cold prefill (-31% to -62%) on disk Engram** | `RADIANCE_ENGRAM_ODIRECT=1` bypasses Linux's OS page cache, forcing repeated NVMe reads even on 128 GiB hosts. | Leave `RADIANCE_ENGRAM_ODIRECT` unset unless the host has almost zero spare RAM for page cache. On 128 GiB rigs running Compact (`103 GiB` NF4 Engram on `disk`), set `prefix-cache-mib: 0`, `prefill-staging: "off"`, and keep 25–35 GiB unpinned for OS page cache. |
-| **~3x slower TP4 decode and prefill across every model** | One card trained down to PCIe `x1` (riser, bifurcation, or BIOS link power saving). | Check `LnkSta:` via `lspci -d 1002: -vv` and reseat/fix the affected slot or riser until all 4 cards report `x16`. |
+| **~3x slower TP4 decode and prefill across every model** | One card trained down to PCIe `x1` (riser, bifurcation, or BIOS link power saving). | Check `LnkSta:` via `lspci -d 1002: -vv` and reseat/fix the affected slot or riser until every card reports at least `x8` (standard `x8/x8/x8/x8` bifurcation is fine; only `x1` link-down drops hurt). |
 
 ### `gfx1201` (R9700 / RDNA 4) Platform & Kernel Advisories
 
