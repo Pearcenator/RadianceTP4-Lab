@@ -388,8 +388,12 @@ __global__ __launch_bounds__(256) void ds41_index_score_decode_mv(DsScoreArgs a)
     const int cb = __builtin_amdgcn_readfirstlane((int)blockIdx.x);
     const int seq = __builtin_amdgcn_readfirstlane((int)blockIdx.y);
     const long j = (long)cb * EPB + e;
-    const int r0 = __builtin_amdgcn_readfirstlane(a.cu[seq * a.cs]);
-    const int r1 = __builtin_amdgcn_readfirstlane(a.cu[(seq + 1) * a.cs]);
+    const long g0 = __builtin_amdgcn_readfirstlane(a.cu[seq * a.cs]);
+    const long g1 = __builtin_amdgcn_readfirstlane(a.cu[(seq + 1) * a.cs]);
+    const long lo = g0 > a.row0 ? g0 : a.row0;
+    const long hi = g1 < a.row0 + (long)a.M ? g1 : a.row0 + (long)a.M;
+    const int r0 = lo < hi ? (int)(lo - a.row0) : 0;
+    const int r1 = lo < hi ? (int)(hi - a.row0) : 0;
     const int* bt_seq = a.bt + (long)seq * a.btr;
     float* part = (float*)r4d_ds41_sparse_dyn;
     typedef const __attribute__((address_space(4))) ds_gv4u cq4;
