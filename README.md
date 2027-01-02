@@ -6,27 +6,30 @@
 
 > [!IMPORTANT]
 > **4x R9700 TP4 Stability & Speed Preflight (check before running DeepSeek V4.1 or Mistral Flash):**
-> - **Use stock `0 mV` voltage (no undervolt).** Even small undervolts (`-30 mV` to `-70 mV`) that look fine on smaller models can trigger silent correctness drops or random-card GPU hangs (`MES REMOVE_QUEUE`) under sustained DeepSeek V4.1 TP4 load. Keep power capped at `210 W` (or stock) at **`0 mV`**.
+> - **Use stock `0 mV` voltage (no undervolt).** Even small undervolts (`-30 mV` to `-70 mV`) that look fine on smaller models can trigger silent GEMM errors or random-card GPU hangs (`MES REMOVE_QUEUE`) under sustained DeepSeek V4.1 TP4 load. Keep power capped at `210 W` (or stock) at **`0 mV`**.
 > - **Disable GPU runtime PM & set passthrough IOMMU at boot:** add `iommu=pt amdgpu.runpm=0` to your kernel boot parameters so cards stay `power/control = on` instead of dropping into deep idle between chats and wedging on wake.
 > - **Verify every card linked at PCIe `x16`:** a single card training at `x1` cuts TP4 decode and prefill by ~3x. Check live with `lspci -d 1002: -vv | grep -E "VGA|Display|LnkSta:"`.
-> - **Memory pinning & swap:** pass `--ulimit memlock=-1` to Docker/Podman and disable swap (`swapoff -a`) so host-pooled experts and prefix caches stay cleanly pinned in RAM.
+> - **Memory pinning, swap & compaction:** pass `--ulimit memlock=-1` to Docker/Podman, disable swap (`swapoff -a`), and set **`sudo sysctl -w vm.compact_unevictable_allowed=0`** (persist in `/etc/sysctl.d/99-radiance.conf`) so Linux compaction does not stall all four GPUs for seconds when 80–230 GiB of host RAM is pinned.
+> - **Do not set `RADIANCE_ENGRAM_READER=hybrid` on NF4 Engram builds:** `hybrid` only supports **FP8 (`E4M3`/`E8M0`)** Engram (`fp8engram` / Flagship). On **NF4 Engram** (`nf4engram` / Compact) or mixed multi-model servers, leave `RADIANCE_ENGRAM_READER` unset (`mapped`) or `libavx` will stop startup with `RAD_E_UNSUPPORTED`.
+> - **DeepSeek V4.1 concurrency & prefix reuse:** cap concurrency at **`c=4`** (`max-num-seqs: 4`; avoid `c=8`/`c=16` runs on tiered MoE) and keep **`checkpoint-interval: 16384`** with **`prefill-span: 1`** (avoid `65536`, which leaves a 16,384-token tail-snapshot dead zone above `262,144` that looks like a 256K prefix cache limit).
+> - **Hit a hang, slow prefill, or startup error?** See **[Field Troubleshooting & Host Tuning in `TP4-LAB.md`](TP4-LAB.md#field-troubleshooting--host-tuning-lessons-from-live-tp4-rigs)**.
 
 <!-- RECENT-HIGHLIGHTS:START -->
 ## Recent Highlights
 
-_Significant engine, preset, and benchmark updates auto-synced from [`docs/highlights.json`](docs/highlights.json) onto both this README and the [interactive dashboard](https://pearcenator.github.io/RadianceTP4-Lab/) · updated Jan 1, 2027 · 3:52 p.m. CST._
+_Significant engine, preset, and benchmark updates auto-synced from [`docs/highlights.json`](docs/highlights.json) onto both this README and the [interactive dashboard](https://pearcenator.github.io/RadianceTP4-Lab/) · updated Jan 2, 2027 · 12:55 a.m. CST._
 
+- **Jan 2, 2027** (`Config`) — **TP4 Field Troubleshooting Guide & 63 Regenerated DS41 Presets (No More 256K Dead Zone)** (`16K ckpt (was 64K) · 0 mV & sysctl guard · NF4 vs FP8 Engram`): Fixed all 63 generated DeepSeek V4.1 presets from checkpoint-interval 65536 (16,384-token prefix dead zone above 262,144) to 16384 with prefill-span: 1 and gpu-headroom-mib: 96, and published a field troubleshooting guide covering 0 mV stability, vm.compact_unevictable_allowed=0, c<=4 concurrency, and NF4 vs FP8 RADIANCE_ENGRAM_READER rules.
 - **Jan 1, 2027** (`Speed`) — **DeepSeek V4.1 Wave 1–3: 4×512K context & 149.5 tok/s c=4 record** (`c=4 149.5 tok/s · Weighted 98.9 · 64K PF 5,967 · KLD +0.000002`): Doubled DeepSeek Compact and Flagship from 262K to 512K per lane across 4 lanes while pushing Compact weighted decode from 96.9 to 98.9 tok/s and cutting model load time from 87 s to 61 s, with lossless native-reference KLD verified across 149,229 positions.
 - **Jan 1, 2027** (`Tooling`) — **Dashboard v2: Native-Ref KLD badges, Speed-vs-KLD frontier, per-lane dossier & CI guards** (`KLD ≤ 0.035 gate · Per-lane c=1..8 · Zero-scroll ledger`): Upgraded the GitHub Pages dashboard and README with native-reference Mean KLD badges, a Speed-vs-KLD frontier chart, a sticky Model Dossier exposing per-lane concurrency and memory splits, a zero-scroll Run Ledger, and new CI kernel/Codeberg tooling.
 - **Dec 31, 2026** (`Engine`) — **DeepSeek prefix-cache scheduler fix cuts follow-up latency by 8x** (`2.48 s → 0.31 s · 99.7% cache hit · xhigh = 88`): Fixed five scheduler span gates that blocked DeepSeek tail snapshots and shared prompt checkpoints, dropping a 9.7K-token follow-up from 2.48 s cold to 0.31 s cached while quieting 256-step draft logs.
 - **Dec 31, 2026** (`Config`) — **Lossless runtime audit: exact BF16 KV & indexers across active presets** (`BF16 KV (non-DS) · Exact Hy4.1 indexer · tp-wire: exact`): Removed every default-on runtime approximation across active TP4 and TP2 presets, moving Mistral Flash, Mistral Nano, Hemmingway, Hy4.1, and Qwen 3.8 to lossless BF16 KV while keeping DeepSeek on native FP8 compressed latents.
 - **Dec 31, 2026** (`Models`) — **On-demand DeepSeek V4.1 Flagship + Compact exclusive picker template** (`3.19 + 2.48 bpw · Auto swap · 96 MiB headroom`): Added an opt-in single-server config that swaps DeepSeek Flagship (3.19 bpw) and Compact (2.48 bpw) on demand without restarting the container, sized dynamically from free VRAM.
-- **Dec 31, 2026** (`Engine`) — **Rebased to Radiance v2.14.0 (ABI 54) + Mistral Flash c=8 up 10.1%** (`Mistral c=8 327.9 · ROCm 10.1.0 · Issue #38 fixed`): Rebased onto upstream Radiance v2.14.0 with ROCm 10.1.0-full (dropping 22 merged PRs), fixed the prefix-cache AQL queue wedge (Issue #38), and lifted Mistral Flash v2 c=8 decode from 297.7 to 327.9 tok/s.
 <!-- RECENT-HIGHLIGHTS:END -->
 
 ## Active Production Models & Verified Configs
 
-[![RadianceTP4-Lab Production Model Decode and Prefill Benchmarks](docs/benchmarks/summary.svg?v=20270101T152826Z-887c9e73)](https://pearcenator.github.io/RadianceTP4-Lab/)
+[![RadianceTP4-Lab Production Model Decode and Prefill Benchmarks](docs/benchmarks/summary.svg?v=20270101T152826Z-445322f9)](https://pearcenator.github.io/RadianceTP4-Lab/)
 
 **[Open Interactive Benchmark Dashboard (filter by model, decode/prefill curves, and history over time)](https://pearcenator.github.io/RadianceTP4-Lab/)** · Raw ledger: [`docs/benchmarks/history.json`](docs/benchmarks/history.json)
 

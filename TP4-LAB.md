@@ -11,6 +11,46 @@
 - **Host RAM:** 256 GiB DDR4-3200 ECC RDIMM (used for `expert_tiered` pinned host pools and DeepSeek V4.1's 103 GiB Engram n-gram page cache)
 - **Software:** ROCm 10.1.0-full (Clang 24 + `docker/llvm-vopd-pairing.patch` + `g++-14`), BetterBench v26.12.2.2
 
+## Field Troubleshooting & Host Tuning (Lessons from Live TP4 Rigs)
+
+Every item below came directly from diagnosing real multi-GPU R9700 setups running `RadianceTP4-Lab`. Apply the host setup first, then check the symptom table if something misbehaves.
+
+### Recommended Linux Host Setup (128 GiB–256 GiB RAM, 4x R9700)
+
+```sh
+# 1. Kernel boot args (GRUB / systemd-boot): keep GPUs awake and IOMMU in passthrough
+#    iommu=pt amdgpu.runpm=0
+
+# 2. Prevent Linux memory compaction from freezing all 4 GPUs when 80-230 GiB is pinned
+sudo sysctl -w vm.compact_unevictable_allowed=0
+echo 'vm.compact_unevictable_allowed=0' | sudo tee /etc/sysctl.d/99-radiance.conf
+
+# 3. Disable swap so host-pooled experts never fault to disk
+sudo swapoff -a
+
+# 4. Verify all 4 cards are at stock 0 mV, 210 W (210000000 uW), and full x16 PCIe width
+lspci -d 1002: -vv | grep -E "VGA|Display|LnkSta:"
+grep -H . /sys/class/drm/card*/device/hwmon/hwmon*/power1_cap
+```
+
+Always pass `--ulimit memlock=-1` to `docker run` / Podman when pinning host pools or RAM Engram.
+
+### Common Issues & Exact Fixes
+
+| Symptom | Root Cause | Fix |
+| --- | --- | --- |
+| **`libavx: direct Engram requires an instance, i32/i64 IDs, contiguous E4M3/E8M0 planes and bf16 output`** (`RAD_E_UNSUPPORTED`) | `RADIANCE_ENGRAM_READER=hybrid` only supports **FP8 (`E4M3`/`E8M0`)** Engram (`fp8engram` / Flagship). It rejects **NF4 Engram** (`nf4engram` / Compact) in `libavx/avx_gemm.cpp`. | Unset `RADIANCE_ENGRAM_READER` (leave default `mapped`) on NF4 Engram or mixed NF4+FP8 servers. Only set `hybrid` on standalone FP8-Engram servers. |
+| **Apparent "256K prefix cache limit"** (`Reused: 262,144` on 264K–278K turns while 255K–260K turns stayed <1 s TTFT) | `checkpoint-interval: 65536`. Radiance skips tail snapshots for the first `checkpoint-interval / 4` tokens past every interval boundary (`core/sched/scheduler.cpp`), creating a **16,384-token dead zone** right above `4 x 65,536 = 262,144`. | Set `checkpoint-interval: 16384` and `prefill-span: 1` (shrinks the dead zone from 16,384 to 4,096 tokens and clears the `--prefill-span 4 does nothing` warning). Optional: add `RADIANCE_DS41_TAIL_MIN=1024` for a 1K dead zone. |
+| **Rank-0 GPU wedge / `MES REMOVE_QUEUE` timeout / sporadic wrong GEMM output (`hipBLASLt`)** | Any undervolt (`-30 mV` to `-70 mV`), GPU runtime PM sleep (`amdgpu.runpm=1`), or pushing tiered DeepSeek V4.1 past `c=4` (e.g., uncapped `c=8`/`c=16` BetterBench sweeps). | Return all cards to **stock `0 mV`** (keep `210 W` or stock power cap), boot with `iommu=pt amdgpu.runpm=0`, and cap DeepSeek V4.1 at `max-num-seqs: 4` (`c <= 4`). If a rank-0 wedge still reproduces at `0 mV` and `c <= 4`, A/B test with `RADIANCE_AQL_CHAIN=0` first to isolate chained AQL queue scheduling. |
+| **Multi-second pauses across all 4 GPUs on 128–256 GiB hosts** | Linux default `vm.compact_unevictable_allowed=1` attempts to compact 80–230 GiB of pinned host pools when free RAM runs tight (`W device: ... vm.compact_unevictable_allowed is 1`). | Run `sudo sysctl -w vm.compact_unevictable_allowed=0` and persist it in `/etc/sysctl.d/99-radiance.conf`. |
+| **Slow cold prefill (-31% to -62%) on disk Engram** | `RADIANCE_ENGRAM_ODIRECT=1` bypasses Linux's OS page cache, forcing repeated NVMe reads even on 128 GiB hosts. | Leave `RADIANCE_ENGRAM_ODIRECT` unset unless the host has almost zero spare RAM for page cache. On 128 GiB rigs running Compact (`103 GiB` NF4 Engram on `disk`), set `prefix-cache-mib: 0`, `prefill-staging: "off"`, and keep 25–35 GiB unpinned for OS page cache. |
+| **~3x slower TP4 decode and prefill across every model** | One card trained down to PCIe `x1` (riser, bifurcation, or BIOS link power saving). | Check `LnkSta:` via `lspci -d 1002: -vv` and reseat/fix the affected slot or riser until all 4 cards report `x16`. |
+
+### 128 GiB vs 256 GiB Host RAM Guidance (DeepSeek V4.1 Compact 2.48 bpw)
+
+- **128 GiB host RAM:** Use `configs/ds41-v3-compact/tp4-ds41-128gib-4x512k.yaml` (or `tp4-ds41-128gib.yaml`) with `ngram-placement: disk`, `prefix-cache-mib: 0`, `prefill-staging: "off"`, `checkpoint-interval: 16384`, and `prefill-span: 1`. All routed experts still fit 100% in VRAM + pinned host RAM (zero NVMe expert spill), while leaving ~25–35 GiB of unpinned RAM so Linux page-caches hot NF4 Engram rows automatically.
+- **256 GiB host RAM:** Use `configs/tp4-ds41-v3-compact-256gib.yaml` with `ngram-placement: ram` (pins the full 103 GiB NF4 Engram table in RAM alongside the 86 GiB expert pool) and `RADIANCE_DS41_PACK_KV=global`, `RADIANCE_HOST_COARSE_MAPPED=1`, `RADIANCE_DS41_PREFILL_PIPE=1` (leave `RADIANCE_ENGRAM_READER` unset).
+
 ## Active Production Models (`v2.14.0` + TP4-Lab Build, ABI 54)
 
 The live canonical benchmark table, SVG chart, and per-model production configs are maintained automatically from `docs/benchmarks/history.json` in [`README.md`](README.md#active-production-models--verified-configs) and the interactive dashboard at [pearcenator.github.io/RadianceTP4-Lab](https://pearcenator.github.io/RadianceTP4-Lab/). Default live model on `aibuild:11437`: **DeepSeek V4.1 Compact 2.48 bpw** ([`configs/tp4-ds41-v3-compact-256gib.yaml`](configs/tp4-ds41-v3-compact-256gib.yaml), `RADIANCE_DS41_PACK_KV=global`).

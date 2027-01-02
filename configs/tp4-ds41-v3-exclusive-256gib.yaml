@@ -24,6 +24,8 @@
 # address). Model and profile paths below are the /out layout used for the staged V3 files (matching
 # .profile.json beside each .rad); the chat template and draft-confidence file stay under /models.
 # Template only: no activation, benchmark, speed or hardware claims are made here.
+# Host preflight: stock 0 mV (no undervolt), sudo sysctl -w vm.compact_unevictable_allowed=0, iommu=pt amdgpu.runpm=0, cap load at c<=4.
+# Env note: because this mixed server includes NF4 Engram Compact, leave RADIANCE_ENGRAM_READER unset (mapped); setting =hybrid breaks Compact startup (RAD_E_UNSUPPORTED).
 
 server:
   host: 127.0.0.1

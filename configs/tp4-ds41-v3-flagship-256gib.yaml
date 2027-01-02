@@ -3,6 +3,8 @@
 # EMPIRICALLY BENCHMARKED: Jan 1 2027 (BetterBench 26.12.2.2 20-pass, 210 W cap / 0 mV, tp-wire: exact, 4 x 512K ctx, RADIANCE_DS41_PACK_KV=global, RADIANCE_HOST_COARSE_MAPPED=1, RADIANCE_DS41_PREFILL_PIPE=1, RADIANCE_ENGRAM_READER=hybrid)
 # Weighted decode 60.14 tok/s (json 70.3, math 67.1, file_edit 67.0, summarization 66.2, code 61.8), TTFT 435 ms, 64K cold prefill 4,122.7 tok/s (peak 4,144.9), c=1 55.3 (62.1/l), c=2 68.2 (38.5/l), c=4 78.8 (23.1/l); native-ref Assistant KLD 0.0126 / 96.9% Top-1.
 # Context: 524288 tok x 4 seqs (2.16 GiB KV/card at fp8, leaving 23.74 GiB/card VRAM weights + 4.95 GiB dynamic lending); n-gram Engram table (188.83 GiB FP8): disk.
+# Host preflight: stock 0 mV (no undervolt), sudo sysctl -w vm.compact_unevictable_allowed=0, iommu=pt amdgpu.runpm=0, cap load at c<=4.
+# Env note: FP8 Engram — RADIANCE_ENGRAM_READER=hybrid is supported for standalone Flagship disk Engram (leave unset on mixed NF4+FP8 servers). Optional: RADIANCE_DS41_TAIL_MIN=1024.
 
 server:
   host: 127.0.0.1

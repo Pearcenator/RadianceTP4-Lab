@@ -18,9 +18,9 @@ models:
     placement: all_vram
     embedding-placement: vram
     vision-tower-placement: ram
-    kv-cache-dtype: bf16
-    max-model-len: 524288
-    max-num-seqs: 8
+    kv-cache-dtype: fp8
+    max-model-len: 262144
+    max-num-seqs: 10
     max-num-batched-tokens: 8192
     prefill-span: 4
     prefill-span-first: "on"
@@ -50,6 +50,7 @@ models:
         draft-vocab: /models/nemochonk-draft-vocab.txt
         draft-vocab-rows: 49152
         expert-split: width
+        mtp-kv-fp8: "off"
         shortcut-overlap: "off"
         weight-prefetch: "off"
     temp: 1.0

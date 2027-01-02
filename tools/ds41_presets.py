@@ -132,29 +132,29 @@ SLACK_GIB = 1.25
 CELLS = [
     # tp, RAM, ctx,    seqs, chunk, interval
     # --- TP4 (4 x 32 GiB R9700) ---
-    (4, 256, 524288, 16, 8192, 65536),
-    (4, 192, 262144,  8, 8192, 65536),
-    (4, 128, 131072,  6, 4096, 65536),
-    (4,  96,  65536,  4, 4096, 65536),
-    (4,  64,  32768,  4, 2048, 65536),
+    (4, 256, 524288, 16, 8192, 16384),
+    (4, 192, 262144,  8, 8192, 16384),
+    (4, 128, 131072,  6, 4096, 16384),
+    (4,  96,  65536,  4, 4096, 16384),
+    (4,  64,  32768,  4, 2048, 16384),
     # --- TP3 (3 x 32 GiB R9700) ---
-    (3, 256, 262144,  8, 4096, 65536),
-    (3, 192, 131072,  6, 4096, 65536),
-    (3, 128, 131072,  4, 4096, 65536),
-    (3,  96,  65536,  4, 2048, 65536),
-    (3,  64,  32768,  2, 2048, 65536),
+    (3, 256, 262144,  8, 4096, 16384),
+    (3, 192, 131072,  6, 4096, 16384),
+    (3, 128, 131072,  4, 4096, 16384),
+    (3,  96,  65536,  4, 2048, 16384),
+    (3,  64,  32768,  2, 2048, 16384),
     # --- TP2 (2 x 32 GiB R9700) ---
-    (2, 256, 262144,  6, 4096, 65536),
-    (2, 192, 131072,  6, 4096, 65536),
-    (2, 128, 131072,  4, 4096, 65536),
-    (2,  96,  65536,  4, 2048, 65536),
-    (2,  64,  32768,  2, 2048, 65536),
+    (2, 256, 262144,  6, 4096, 16384),
+    (2, 192, 131072,  6, 4096, 16384),
+    (2, 128, 131072,  4, 4096, 16384),
+    (2,  96,  65536,  4, 2048, 16384),
+    (2,  64,  32768,  2, 2048, 16384),
     # --- TP1 (1 x 32 GiB R9700) ---
-    (1, 256, 131072,  4, 2048, 65536),
-    (1, 192, 131072,  4, 2048, 65536),
-    (1, 128,  65536,  2, 2048, 65536),
-    (1,  96,  32768,  2, 1024, 65536),
-    (1,  64,  16384,  1, 1024, 65536),
+    (1, 256, 131072,  4, 2048, 16384),
+    (1, 192, 131072,  4, 2048, 16384),
+    (1, 128,  65536,  2, 2048, 16384),
+    (1,  96,  32768,  2, 1024, 16384),
+    (1,  64,  16384,  1, 1024, 16384),
 ]
 
 #: Host RAM kept outside --host-mib for OS, driver allocations, and NVMe Engram page cache.
@@ -168,7 +168,7 @@ PREFIX_MIB_V3 = PROFILES["v3-flagship"]["prefix_mib"]
 
 #: Named specialty presets emitted alongside the 20-cell matrix.
 EXTRA_PRESETS = {
-    "tp4-ds41-128gib-4x512k": (4, 128, 524288, 4, 4096, 65536),
+    "tp4-ds41-128gib-4x512k": (4, 128, 524288, 4, 4096, 16384),
 }
 
 GIB = 1024
@@ -342,6 +342,11 @@ def header(p):
         if (prof["name"] == "v3-compact" and p["cell"] == (4, 256))
         else MEASURED.get(p["cell"])
     )
+    engram_env_note = (
+        "# Env note: NF4 Engram — leave RADIANCE_ENGRAM_READER unset (mapped); do NOT set =hybrid (FP8-only)."
+        if prof["name"] in ("v2", "v3-compact")
+        else "# Env note: FP8 Engram — RADIANCE_ENGRAM_READER=hybrid is optional for disk Engram (unset on mixed NF4+FP8 servers)."
+    )
     lines = [
         "# %d x 32 GiB Radeon AI PRO R9700; %d GiB installed host RAM." % (p["tp"], p["ram"]),
         "# %s" % prof["label"],
@@ -364,8 +369,9 @@ def header(p):
         "# %s%s." % (where[0].upper(), where[1:]),
         "# Context: %d tok x %d seqs (%.1f GiB KV/card at fp8); n-gram Engram table (%s): %s."
         % (p["ctx"], p["seqs"], p["kv_gib"], engram_str, ngram),
-        "# Leaves ~%d GiB unpinned RAM for OS + page cache. Zero manual env vars needed:" % unpinned_gib,
-        "#   PREFETCH_KB=16384, CHAIN_MAX_ROWS=64, DEC_MAP_MIN=64, ENGRAM_AHEAD, EP_BALANCE, and CONF_HEAD are default-ON (opt-out via =0).",
+        "# Leaves ~%d GiB unpinned RAM for OS + page cache. Host preflight: stock 0 mV (no undervolt), cap live load at c<=4," % unpinned_gib,
+        "#   sudo sysctl -w vm.compact_unevictable_allowed=0, iommu=pt amdgpu.runpm=0. Optional: RADIANCE_DS41_TAIL_MIN=1024.",
+        engram_env_note,
         "",
     ]
     return lines
@@ -384,7 +390,7 @@ def cell_yaml(p):
         "  port: 11438",
         "  kernels: libr4d,spechub,libavx,libgeneric,libref",
         "memory:",
-        "  gpu-memory-mib: 32256",
+        "  gpu-headroom-mib: 96",
         "  host-mib: %d          # pin budget; lower this (not host-pool-mib) on smaller RAM hosts" % host_mib,
         "models:",
         "  deepseek-v4.1-flash:",
@@ -411,14 +417,12 @@ def cell_yaml(p):
         "    max-num-seqs: %d" % p["seqs"],
         "    max-num-batched-tokens: %d" % p["chunk"],
         "    busy-prefill-chunk: %d" % p["chunk"],
+        "    prefill-interleave: auto",
         "    checkpoint-interval: %d" % p["interval"],
         "    checkpoint-policy: tip-only",
         "    checkpoint-draft-window: true",
-        "    prefill-span: 4",
+        "    prefill-span: 1",
         '    prefill-staging: "off"',
-        "    prefill-span-min: 0",
-        "    prefill-span-first: on",
-        "    prefill-span-pass: step",
         "    prefix-cache-mib: %d" % prefix_mib,
         "    prefix-cache-ttl: 0",
         "    prefix-resume: nearest",
@@ -427,7 +431,7 @@ def cell_yaml(p):
         "    draft-coupling: on",
         "    draft-verify: traversal",
         '    draft-hybrid: "off"',
-        *(['    draft-suffix: "on"'] if p["cell"] == (4, 256) else []),
+        '    draft-suffix: "on"',
         "    draft-confidence: /models/dspark-conf.bin",
         *(["    draft-max-lanes: %d" % draft_max_lanes] if p["seqs"] > draft_max_lanes else []),
         "    temp: 1.0",

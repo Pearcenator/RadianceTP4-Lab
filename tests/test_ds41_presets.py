@@ -57,13 +57,16 @@ class TestDs41Presets(unittest.TestCase):
                 self.assertTrue(no_disk, f"({tp}, {ram}) V3 Flagship should fit with zero NVMe expert spill")
 
     def test_v3_compact_profiles_unlock_tp4_128gib_zero_spill(self):
-        for name, expected_gib in (("v3-compact", 179.70), ("v3-compact-157", 157.00)):
+        for name, expected_gib, ram_at_256 in (("v3-compact", 164.43, True), ("v3-compact-157", 157.00, False)):
             prof = dp.resolve_profile(name)
             self.assertAlmostEqual(prof["expert_plane_gib"], expected_gib, places=2)
             for tp, ram, ctx, seqs, chunk, interval in dp.CELLS:
                 p = dp.plan(tp, ram, ctx, seqs, chunk, interval, profile=prof)
                 host_mib, pool_mib, prefix_mib, ngram, no_disk = dp.effective_budget(p)
-                self.assertEqual(ngram, "disk")
+                if ram_at_256 and (tp, ram) == (4, 256):
+                    self.assertEqual(ngram, "ram")
+                elif ram <= 192 or not ram_at_256:
+                    self.assertEqual(ngram, "disk")
                 self.assertGreaterEqual(p["free_mib"], 0)
                 self.assertLessEqual(host_mib + 4096, ram * dp.GIB)
                 if ram <= 192:
@@ -73,8 +76,11 @@ class TestDs41Presets(unittest.TestCase):
 
     def test_cli_v3_and_compact_generate_valid_yaml(self):
         checker = os.path.join(ROOT, "scripts", "check_radiance_yaml.py")
-        for cli_args in (["--v3", "--all"], ["--profile", "v3-compact", "--all"],
-                         ["--profile", "v3-compact-157", "--all"]):
+        for cli_args, expected_engram in (
+            (["--v3", "--all"], "ngram-placement: disk"),
+            (["--profile", "v3-compact", "--all"], "ngram-placement: ram"),
+            (["--profile", "v3-compact-157", "--all"], "ngram-placement: disk"),
+        ):
             with tempfile.TemporaryDirectory() as td:
                 rc = dp.main(cli_args + ["--out", td])
                 self.assertEqual(rc, 0)
@@ -86,9 +92,13 @@ class TestDs41Presets(unittest.TestCase):
                 # Verify tp4-256 YAML content directly.
                 with open(os.path.join(td, "tp4-ds41-256gib.yaml"), encoding="utf-8") as f:
                     txt = f.read()
-                self.assertIn("ngram-placement: disk", txt)
+                self.assertIn(expected_engram, txt)
                 self.assertIn("tp-wire: exact", txt)
                 self.assertIn("weights-disk-tier: false", txt)
+                self.assertIn("checkpoint-interval: 16384", txt)
+                self.assertIn("prefill-span: 1", txt)
+                self.assertIn("gpu-headroom-mib: 96", txt)
+                self.assertIn("vm.compact_unevictable_allowed=0", txt)
 
 
 if __name__ == "__main__":

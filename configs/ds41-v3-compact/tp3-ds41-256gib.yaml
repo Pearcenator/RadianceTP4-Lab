@@ -6,15 +6,16 @@
 # Experts per rank: 18.5 GiB VRAM, 36.4 GiB pinned host RAM, 0.0 GiB NVMe (34% / 66% / 0%).
 # The entire routed expert plane fits in VRAM + pinned host RAM (zero NVMe expert spill).
 # Context: 262144 tok x 8 seqs (4.4 GiB KV/card at fp8); n-gram Engram table (103.00 GiB nf4): disk.
-# Leaves ~126 GiB unpinned RAM for OS + page cache. Zero manual env vars needed:
-#   PREFETCH_KB=16384, CHAIN_MAX_ROWS=64, DEC_MAP_MIN=64, ENGRAM_AHEAD, EP_BALANCE, and CONF_HEAD are default-ON (opt-out via =0).
+# Leaves ~126 GiB unpinned RAM for OS + page cache. Host preflight: stock 0 mV (no undervolt), cap live load at c<=4,
+#   sudo sysctl -w vm.compact_unevictable_allowed=0, iommu=pt amdgpu.runpm=0. Optional: RADIANCE_DS41_TAIL_MIN=1024.
+# Env note: NF4 Engram — leave RADIANCE_ENGRAM_READER unset (mapped); do NOT set =hybrid (FP8-only).
 
 server:
   host: 127.0.0.1
   port: 11438
   kernels: libr4d,spechub,libavx,libgeneric,libref
 memory:
-  gpu-memory-mib: 32256
+  gpu-headroom-mib: 96
   host-mib: 133120          # pin budget; lower this (not host-pool-mib) on smaller RAM hosts
 models:
   deepseek-v4.1-flash:
@@ -41,14 +42,12 @@ models:
     max-num-seqs: 8
     max-num-batched-tokens: 4096
     busy-prefill-chunk: 4096
-    checkpoint-interval: 65536
+    prefill-interleave: auto
+    checkpoint-interval: 16384
     checkpoint-policy: tip-only
     checkpoint-draft-window: true
-    prefill-span: 4
+    prefill-span: 1
     prefill-staging: "off"
-    prefill-span-min: 0
-    prefill-span-first: on
-    prefill-span-pass: step
     prefix-cache-mib: 4096
     prefix-cache-ttl: 0
     prefix-resume: nearest
@@ -57,6 +56,7 @@ models:
     draft-coupling: on
     draft-verify: traversal
     draft-hybrid: "off"
+    draft-suffix: "on"
     draft-confidence: /models/dspark-conf.bin
     draft-max-lanes: 4
     temp: 1.0

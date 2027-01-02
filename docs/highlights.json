@@ -1,8 +1,20 @@
 {
   "schema_version": 1,
   "build_label": "Radiance v2.14.0 + TP4-Lab Wave 1+2+3 (ABI 54, DS41 4x512K + PR #65)",
-  "updated_cst": "Jan 1, 2027 \u00b7 3:52 p.m. CST",
+  "updated_cst": "Jan 2, 2027 \u00b7 12:55 a.m. CST",
   "highlights": [
+    {
+      "date_cst": "Jan 2, 2027",
+      "category": "Config",
+      "title": "TP4 Field Troubleshooting Guide & 63 Regenerated DS41 Presets (No More 256K Dead Zone)",
+      "stats": [
+        "16K ckpt (was 64K)",
+        "0 mV & sysctl guard",
+        "NF4 vs FP8 Engram"
+      ],
+      "summary": "Fixed all 63 generated DeepSeek V4.1 presets from checkpoint-interval 65536 (16,384-token prefix dead zone above 262,144) to 16384 with prefill-span: 1 and gpu-headroom-mib: 96, and published a field troubleshooting guide covering 0 mV stability, vm.compact_unevictable_allowed=0, c<=4 concurrency, and NF4 vs FP8 RADIANCE_ENGRAM_READER rules.",
+      "details": "Updated tools/ds41_presets.py and regenerated all 63 V2, V3 Compact, and V3 Flagship presets under configs/ to cut the tail-snapshot dead zone from 16,384 tokens down to 4,096 tokens (checkpoint-interval from 65536 to 16384), clear the inert --prefill-span 4 warning (prefill-span: 1, unblocking RADIANCE_DS41_TAIL_MIN), switch fixed gpu-memory-mib: 32256 to dynamic gpu-headroom-mib: 96, enable prefill-interleave: auto and draft-suffix: on across cells, and embed host/env preflight notes in every YAML header. Expanded the README.md preflight box and added a dedicated Field Troubleshooting & Host Tuning section in TP4-LAB.md covering stock 0 mV voltage, vm.compact_unevictable_allowed=0, RADIANCE_ENGRAM_READER=hybrid (FP8-only, fails on NF4 Engram), DeepSeek c<=4 concurrency limits, 128 GiB vs 256 GiB RAM tuning, and PCIe x1 link checks."
+    },
     {
       "date_cst": "Jan 1, 2027",
       "category": "Speed",
