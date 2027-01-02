@@ -2506,6 +2506,41 @@ TEST(the_deployment_s_thinking_budget_is_a_default_a_request_can_override) {
     CHECK(ranged.check_thinking_budget().find("effort 'high'") != std::string::npos);
 }
 
+TEST(thinking_off_enforces_zero_budget_without_native_off_switch_and_clamps_implicit_budgets) {
+    Fixture f;
+    f.tmpl.think_open = "{";
+    f.tmpl.think_close = "|";
+    f.tmpl.think_starts_open = false;
+
+    OaiLimits lim = f.limits();
+    lim.default_max_tokens = 24576;
+    lim.off_switch.read = true;
+    lim.off_switch.level = "low";
+    lim.default_reasoning_effort = "high";
+    lim.default_thinking_budget = 4096;
+    lim.reasoning_effort_budgets["low"]  = ThinkingTokenRange{ 0, 1024 };
+    lim.reasoning_effort_budgets["high"] = ThinkingTokenRange{ 0, 4096 };
+    lim.reasoning_effort_budgets["max"]  = ThinkingTokenRange{ 0, 8192 };
+
+    /* Thinking-off spellings enforce thinking_budget = 0 when template only falls back to "low". */
+    CHECK_EQ(chat_with(f, lim, R"("reasoning_effort":"none","max_tokens":2048)").sp.thinking_budget, 0);
+    CHECK_EQ(chat_with(f, lim, R"("reasoning_effort":"minimal","max_tokens":2048)").sp.thinking_budget, 0);
+    CHECK_EQ(chat_with(f, lim, R"("enable_thinking":false,"max_tokens":2048)").sp.thinking_budget, 0);
+    CHECK_EQ(chat_with(f, lim, R"("chat_template_kwargs":{"enable_thinking":false},"max_tokens":2048)").sp.thinking_budget, 0);
+    CHECK_EQ(chat_with(f, lim, R"("thinking":{"type":"disabled"},"max_tokens":2048)").sp.thinking_budget, 0);
+    /* Explicit thinking_budget overrides thinking_off. */
+    CHECK_EQ(chat_with(f, lim, R"("enable_thinking":false,"thinking_budget":128,"max_tokens":2048)").sp.thinking_budget, 128);
+
+    /* Implicit effort budgets leave room for the answer inside smaller max_tokens. */
+    CHECK_EQ(chat_with(f, lim, R"("reasoning_effort":"low","max_tokens":2048)").sp.thinking_budget, 1024);
+    CHECK_EQ(chat_with(f, lim, R"("reasoning_effort":"high","max_tokens":2048)").sp.thinking_budget, 1364);
+    CHECK_EQ(chat_with(f, lim, R"("reasoning_effort":"high","max_tokens":4096)").sp.thinking_budget, 2729);
+    CHECK_EQ(chat_with(f, lim, R"("reasoning_effort":"high","max_tokens":6144)").sp.thinking_budget, 4094);
+    CHECK_EQ(chat_with(f, lim, R"("reasoning_effort":"max","max_tokens":32768)").sp.thinking_budget, 8192);
+    /* Explicit per-request budget is not clamped. */
+    CHECK_EQ(chat_with(f, lim, R"("reasoning_effort":"high","thinking_budget":2000,"max_tokens":2048)").sp.thinking_budget, 2000);
+}
+
 /* ================================================================== timings */
 
 /* Where the request's time went, in llama.cpp's shape, on every path a client can take: the

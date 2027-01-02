@@ -1,8 +1,21 @@
 {
   "schema_version": 1,
-  "build_label": "Radiance v2.14.0 + TP4-Lab Overnight Wave 1-3 (ABI 54)",
-  "updated_cst": "Jan 2, 2027 \u00b7 7:56 a.m. CST",
+  "build_label": "Radiance v2.14.0 + TP4-Lab Overnight Wave 1-4 (ABI 54)",
+  "updated_cst": "Jan 2, 2027 \u00b7 8:03 a.m. CST",
   "highlights": [
+    {
+      "date_cst": "Jan 2, 2027",
+      "category": "Engine",
+      "title": "Wave 4: Thinking-Budget Safeguards, Nano 512K Distributed SDSA & Automated KLD/A-B Tooling",
+      "stats": [
+        "Nano 512K dist SDSA",
+        "Zero answer starvation",
+        "KLD/AB gate scripts",
+        "231/231 tests"
+      ],
+      "summary": "Enforced thinking_budget=0 for off-efforts on models without a native template off switch and reserved at least one-third of max_tokens for answers and tool calls, extended MistralLarge5 distributed TP4 sparse attention from 256K to 512K context, and shipped native-reference KLD and 210 W BetterBench A/B gate scripts plus gfx1201 platform advisories.",
+      "details": "Shipped Wave 4 server, MistralLarge5, and verification tooling improvements while preserving RAD_ABI_VERSION 54: (1) ported Codeberg PR #1943 in core/server/oai.{h,cpp} and tests/server_test.cpp so thinking-off requests enforce thinking_budget=0 on templates without a native off switch (NemoChonk, Muse Glimmer) and implicit effort budgets reserve min(max(max_tokens/3, 1), 2048) plus delimiters for content/tool calls; (2) raised nemo_tp4::kCtx from 262144 to 524288 in libr4d/r4d_nemo_tp4.h and added key-only distributed TP4 SDSA (split_keys >=64K decode + row_shard prefill without inflating the score plane) up to 512K context in arch/mistrallarge5/rad_block_sdsa.h with new 512K coverage in tests/mistrallarge5_test.cpp; (3) added gfx1201 hardware/driver/hipBLASLt advisories to TP4-LAB.md; and (4) added scripts/kld_regression_gate.py (enforces <=0.035 ceiling and <=+0.0005 lossless drift) and scripts/ab_betterbench.py (paired BetterBench 26.12.2.2 comparator with 210 W check). Verified on 4x R9700 (ROCm 10.1.0-full / Clang 24): 231/231 unit tests, GPU sdsa_device_test, gpu_kernel_audit, and oot_plugins (ABI 54)."
+    },
     {
       "date_cst": "Jan 2, 2027",
       "category": "Speed",

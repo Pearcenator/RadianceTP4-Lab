@@ -1368,7 +1368,7 @@ ApiError template_refusal(const ChatRenderOptions& opt, const OaiLimits& lim, in
 }
 
 int parse_thinking(const json& b, const OaiLimits& lim, ChatRenderOptions* opt,
-                   std::string* effective_effort, ApiError* err) {
+                   std::string* effective_effort, ApiError* err, bool* thinking_off) {
     auto kw = b.find("chat_template_kwargs");
     const bool has_kw = kw != b.end() && !kw->is_null();
     if (has_kw && !kw->is_object()) {
@@ -1527,6 +1527,11 @@ int parse_thinking(const json& b, const OaiLimits& lim, ChatRenderOptions* opt,
             if (v.is_string()) *effective_effort = v.get<std::string>();
             else if (v.is_number_integer()) *effective_effort = std::to_string(v.get<int64_t>());
         }
+    }
+    if (thinking_off) {
+        *thinking_off = !opt->enable_thinking ||
+                        (!effort.empty() && is_off_effort(effort) &&
+                         lim.template_off_efforts.empty());
     }
     return RAD_OK;
 }
@@ -2253,7 +2258,9 @@ static int clamp_max_tokens(size_t n_prompt, const OaiLimits& lim, const char* f
  * default applies only where the span is known. */
 static int parse_thinking_budget(const json& b, const OaiDeps& d, const OaiLimits& lim,
                                  const ChatRender& render, const std::string& effective_effort,
-                                 SamplingParams* sp, ApiError* err) {
+                                 bool thinking_off, SamplingParams* sp, bool* implicit_budget,
+                                 ApiError* err) {
+    if (implicit_budget) *implicit_budget = false;
     ReasoningSpan span;
     size_t n_close = 0, n_open = 0;
     if (!render.think_close.empty() && d.tok) {
@@ -2400,8 +2407,19 @@ static int parse_thinking_budget(const json& b, const OaiDeps& d, const OaiLimit
             min_named = "reasoning.min_tokens";
         }
     }
-    if (!named)
+    /* A model whose template has no native off switch (probe_off_switch fell back to a real
+     * reasoning level such as "low" on NemoChonk or Muse Glimmer) would otherwise keep thinking
+     * unboundedly when the caller asked for thinking off. Enforce budget 0 unless the caller
+     * explicitly sent a thinking budget. */
+    const bool no_native_off =
+        !lim.off_switch.level.empty() && !is_off_effort(lim.off_switch.level);
+    if (thinking_off && no_native_off && !named) {
+        budget = 0;
+        if (!min_named) minimum = 0;
+    } else if (!named) {
         budget = has_range ? range.max_tokens : lim.default_thinking_budget;
+        if (implicit_budget && budget > 0) *implicit_budget = true;
+    }
     if (budget > INT32_MAX) {
         *err = err_bad(named ? named : "reasoning.max_tokens",
                        "must be at most 2147483647");
@@ -2877,7 +2895,8 @@ int parse_chat_request_json(const json& b, const OaiDeps& d, const OaiLimits& li
     opt.json_schema = schema_json;
 
     std::string effective_effort;
-    RAD_TRY(parse_thinking(b, lim, &opt, &effective_effort, err));
+    bool thinking_off = false;
+    RAD_TRY(parse_thinking(b, lim, &opt, &effective_effort, err, &thinking_off));
     out->reasoning_effort = effective_effort;
     /* The request's reasoning_format overrides the deployment's (--reasoning-format), applied by
      * parse_thinking's template defaults. */
@@ -2927,7 +2946,9 @@ int parse_chat_request_json(const json& b, const OaiDeps& d, const OaiLimits& li
     out->reply_parser        = render.parser;
     out->preserved_tokens    = render.preserved_tokens;
     out->parse_tools         = out->tools_present && render.parser != nullptr;
-    RAD_TRY(parse_thinking_budget(b, d, lim, render, effective_effort, &out->sp, err));
+    bool implicit_thinking_budget = false;
+    RAD_TRY(parse_thinking_budget(b, d, lim, render, effective_effort, thinking_off, &out->sp,
+                                  &implicit_thinking_budget, err));
     /* A call quoted while thinking arms no lazy call grammar; the parser decides it later. */
     out->sp.grammar_after_reasoning = render.grammar_after_reasoning && out->sp.grammar_lazy &&
                                       out->sp.reasoning.known();
@@ -3010,6 +3031,26 @@ int parse_chat_request_json(const json& b, const OaiDeps& d, const OaiLimits& li
                            std::to_string(need) + " including a close and answer token");
             return RAD_E_INVAL;
         }
+    }
+    /* When the caller names max_tokens/max_completion_tokens without an explicit thinking budget,
+     * keep an implicit deployment budget from starving the answer: reserve at least a third of
+     * max_tokens (capped at 2048) plus the reasoning delimiters for content / tool calls. */
+    const bool req_max_tokens =
+        (b.contains("max_tokens") && !b["max_tokens"].is_null()) ||
+        (b.contains("max_completion_tokens") && !b["max_completion_tokens"].is_null());
+    if (implicit_thinking_budget && req_max_tokens && out->sp.thinking_budget > 0 &&
+        out->sp.reasoning.known() && out->max_tokens > 0) {
+        const int64_t n_close = std::max<int64_t>(out->sp.reasoning.n_close, 1);
+        const int64_t n_open  = std::max<int64_t>(out->sp.reasoning.n_open, 1);
+        int64_t overhead = n_close;
+        if (!out->sp.reasoning.starts_open && out->sp.reasoning.open >= 0) overhead += n_open;
+        if (!out->sp.reasoning.starts_open && out->sp.reasoning.frame >= 0) ++overhead;
+        const int64_t reserve =
+            std::min<int64_t>(std::max<int64_t>(out->max_tokens / 3, 1), 2048);
+        const int64_t cap = std::max<int64_t>(
+            out->sp.thinking_min_tokens,
+            std::max<int64_t>(0, out->max_tokens - reserve - overhead));
+        if (out->sp.thinking_budget > cap) out->sp.thinking_budget = (int32_t)cap;
     }
     out->prompts.push_back(std::move(p));
     return RAD_OK;

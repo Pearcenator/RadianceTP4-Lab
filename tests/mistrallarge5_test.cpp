@@ -1426,6 +1426,32 @@ TEST(mistrallarge5_supports_rotated_i6r_and_i4r_kv_cache) {
         CHECK_EQ(dist_trunk, m.s.n_sdsa);
         CHECK(m.mtp_sdsa.w.distributed);
     }
+
+    /* 4. Nano TP4 default distributed mode at 524288 (512K) ctx uses key-only split_keys + row_shard. */
+    {
+        Chonk c;
+        RadBuilder b;
+        native_encs(b);
+        RadBuildCtx ctx = build_ctx(0, 4);
+        ctx.max_ctx = 524288;
+        ctx.max_tok = 256;
+        ctx.max_spec = 3;
+        ctx.kv_dtype = RAD_F8E4M3;
+        const int rc = mistrallarge5::declare(&b, c.meta(), &ctx);
+        REQUIRE_EQ(rc, RAD_OK);
+        const auto& m = *mistrallarge5::models[0];
+        int dist_trunk = 0;
+        for (const auto& lay : m.layers)
+            if (lay.bl.mixer == '*') {
+                dist_trunk += lay.sdsa.w.distributed ? 1 : 0;
+                CHECK_EQ(lay.sdsa.w.row_slots, (rad_buf)0);
+                CHECK(lay.sdsa.op_candidates != 0);
+                CHECK(lay.sdsa.op_merge != 0);
+                CHECK(lay.sdsa.op_gather_slots != 0);
+            }
+        CHECK_EQ(dist_trunk, m.s.n_sdsa);
+        CHECK(m.mtp_sdsa.w.distributed);
+    }
 }
 
 /* The head's part of the graph is the same at a sizing declare's smaller max_tok: the ops it
