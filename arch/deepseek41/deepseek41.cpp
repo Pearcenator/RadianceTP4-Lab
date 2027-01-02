@@ -1646,16 +1646,32 @@ static int64_t engram_ahead_rows(const Model& m, const RadBatch& batch) {
  * scores them (index_runs above): a step past the decode heights keeps its runs past them. */
 static constexpr int64_t kSplitMinWork = 100000;
 static constexpr int64_t kIndexDecodeRows = 48;   /* libr4d's kWmRows */
+static int64_t arena_level_floor(int64_t step_tok, int64_t plan_max) {
+    int64_t p = 64;
+    while (p < step_tok && p < plan_max && p <= (INT64_MAX >> 1)) p <<= 1;
+    return std::min<int64_t>(plan_max, p);
+}
 static void rank_split(const Model& m, int64_t rows, int64_t live, int64_t* runs, int64_t* R,
-                       int64_t row0 = 0) {
+                       int64_t row0 = 0, int64_t step_tok = 0) {
     *runs = *R = 0;
     if (rows < 2 || rows > m.aw * 1024 || rows * live < kSplitMinWork) return;
     const int64_t k = (rows + m.aw * m.irows - 1) / (m.aw * m.irows);
     int64_t h = (rows + m.aw * k - 1) / (m.aw * k);
     if (rows > kIndexDecodeRows) h = std::max(h, std::min(m.irows, kIndexDecodeRows + 1));
-    /* The gather writes k*h*world rows at row0: under CED row0 is the chunk's global
-     * start, so the padded gather must still fit in index_sel's declared rows. */
-    if (m.aw * k > m.iparts || k * h > 1024 || row0 + k * h * m.g.world > m.sel_rows) return;
+    /* The active arena level is declared at a power-of-two level_T >= max(step_tok, 64)
+     * (Engine::probe_arena_levels clamps min_level >= 64, and level_T <= m.g.max_tok). Bound both
+     * index_sel_part and index_sel against that level's guaranteed rows so a padded gather (e.g.
+     * under CED on a 4096-token step inside an 8192-token plan) never writes past the active
+     * level's [level_T + extra, 512] buffer. */
+    int64_t part_cap = 1024;
+    int64_t sel_cap = m.sel_rows;
+    if (step_tok > 0) {
+        const int64_t plan_max = m.g.max_tok > 0 ? m.g.max_tok : m.sel_rows;
+        const int64_t level_lo = arena_level_floor(step_tok, plan_max);
+        part_cap = std::min<int64_t>(1024, (level_lo + m.aw - 1) / m.aw);
+        sel_cap = std::min<int64_t>(m.sel_rows, level_lo + (m.g.world - m.aw) * part_cap);
+    }
+    if (m.aw * k > m.iparts || k * h > part_cap || row0 + k * h * m.g.world > sel_cap) return;
     *runs = k;
     *R = h;
 }
@@ -5238,16 +5254,24 @@ static void step(RadCtx* x, const RadBatch* batch) {
             !batch->n_bidi && !batch->n_mm_rows && !batch->lora_slot &&
             !batch->control_vector && !batch->vl_mask)
             rank_split(m, N, std::min<int64_t>(g.max_ctx / r + 1, ((int64_t)batch->max_ctx_len +
-                       batch->max_q_len) / r + 1), &rk, &rR, row0);
+                       batch->max_q_len) / r + 1), &rk, &rR, row0, T);
         /* A taller step: split whole existing score runs only. Every rank makes the same
          * decision, including ranks with no attention. Keep the original
          * run height, row_part and absolute position and candidate offsets. */
         const int64_t runs = L.idx ? (N + m.irows - 1) / m.irows : 1;
         const int64_t passes = (N + m.aw * 1024 - 1) / (m.aw * 1024);
+        const int64_t split_level = arena_level_floor(T, g.max_tok);
+        const int64_t split_part_cap = std::min<int64_t>(1024, (split_level + m.aw - 1) / m.aw);
+        const int64_t split_sel_cap =
+            std::min<int64_t>(m.sel_rows, split_level + (g.world - m.aw) * split_part_cap);
+        const int64_t split_cand = (passes * m.aw > 0) ? N / (passes * m.aw) : 0;
         const bool split = !rk && L.i_join && l != c.cand && N > m.aw * 1024 &&
                            batch->phase == RAD_PHASE_PREFILL && S == 1 && !i_short &&
                            N >= 2048 && N <= 8192 && N % runs == 0 &&
-                           runs % (passes * m.aw) == 0 && !batch->n_bidi && !batch->n_mm_rows &&
+                           runs % (passes * m.aw) == 0 &&
+                           split_cand <= split_part_cap &&
+                           row0 + (passes - 1) * split_cand * m.aw + split_cand * g.world <= split_sel_cap &&
+                           !batch->n_bidi && !batch->n_mm_rows &&
                            !batch->lora_slot && !batch->control_vector && !batch->vl_mask;
         const int64_t split_part = split ? N / (passes * m.aw) : rk * rR;
         const auto gather = [&](int64_t start) {
