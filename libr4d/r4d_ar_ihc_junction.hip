@@ -385,13 +385,14 @@ __global__ __launch_bounds__(kThreads) void ar_ihc_junction_4rank_kernel(
                                    __HIP_MEMORY_SCOPE_AGENT);
         {
             unsigned long long z = 0, t0 = 0;
-            for (;;) {
+            for (;; ++z) {
                 if (arij_load_acq_ag(&split->folded[sp_par][row]) == (unsigned int)kSplitParts)
                     break;
                 if (r4d_ar_spin_late(z, t0)) __builtin_trap();
                 __builtin_amdgcn_s_sleep(2);
             }
         }
+        if (CH::on) r4d_chain_flush_scalar();
         __syncthreads();
         arij_row_split<HC, POST, TAIL>(L, (uint16_t*)jbuf, a, r, row, wlo, whi, pp, hp, xnp, yp,
                                        xp, kSplitParts, &split->part[sp_par][row][0][0],
@@ -426,11 +427,12 @@ extern "C" int r4d_ar_ihc_junction_4rank(long peer_scratch0, long peer_scratch1,
     const long pf[NPEERS] = { peer_flags0, peer_flags1, peer_flags2 };
     if (!my_scratch || !my_flags || !seq_ctrs) return -1;
     // HY4-1 split gate: RADIANCE_ARIJ4_SPLIT default 1; =0/false/off/no disables.
-    bool split_env = true;
-    if (const char* e = std::getenv("RADIANCE_ARIJ4_SPLIT")) {
-        split_env = !(std::strcmp(e, "0") == 0 || std::strcmp(e, "false") == 0 ||
-                      std::strcmp(e, "off") == 0 || std::strcmp(e, "no") == 0);
-    }
+    static const bool split_env = [] {
+        if (const char* e = std::getenv("RADIANCE_ARIJ4_SPLIT"))
+            return !(std::strcmp(e, "0") == 0 || std::strcmp(e, "false") == 0 ||
+                     std::strcmp(e, "off") == 0 || std::strcmp(e, "no") == 0);
+        return true;
+    }();
     if (rank < 0 || rank >= WS) return -1;
     if (j.ap != (long long)j.r.n || !j.r.n) return -2;
     if (j.M < 1 || j.M > 128) return -6;   /* the audited one-shot bound (see header) */

@@ -377,6 +377,9 @@ __device__ __forceinline__ void junction_row_split(JuncLds<HC, POST>& L, uint16_
                  (unsigned int)parts;
     __syncthreads();
     if (!s_last) return;
+#if defined(__GFX12__)
+    asm volatile("s_dcache_inv\n\ts_wait_kmcnt 0x0" ::: "memory");
+#endif
     if (t == 0) {
         __hip_atomic_store(arrive, 0u, __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_AGENT);
         __hip_atomic_store(folded, 0u, __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_AGENT);

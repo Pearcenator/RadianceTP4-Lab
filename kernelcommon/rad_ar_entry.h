@@ -3984,7 +3984,8 @@ long long RAD_AR_FN(ar_parked_bytes)(long long group, int dev) {
     long long total = 0;
     for (const CacheSlot& s : g_cache) {
         if (s.key.group == group && s.in && s.in->parked && (dev < 0 || s.in->dev == dev))
-            total += (long long)s.in->scratch_bytes + s.in->locpack_bytes + s.in->stage_bytes;
+            total += (long long)s.in->scratch_bytes + s.in->locpack_bytes + s.in->stage_bytes +
+                     s.in->junc_split_bytes;
     }
     return total;
 }

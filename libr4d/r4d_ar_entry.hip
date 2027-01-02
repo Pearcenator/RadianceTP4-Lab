@@ -45,11 +45,12 @@ extern "C" int r4d_rad_ar_rmsnorm_ihc_junction_4rank(const RadArgs* a, RadStream
     // HY4-1: nb is only the caller's hint; the launcher re-derives the grid (4*M on the
     // split path, off_cliff whole-row otherwise). Pass the split grid here too so the
     // two derivations agree; the launcher ignores nblocks either way.
-    bool split_env = true;
-    if (const char* e = std::getenv("RADIANCE_ARIJ4_SPLIT")) {
-        split_env = !(std::strcmp(e, "0") == 0 || std::strcmp(e, "false") == 0 ||
-                      std::strcmp(e, "off") == 0 || std::strcmp(e, "no") == 0);
-    }
+    static const bool split_env = [] {
+        if (const char* e = std::getenv("RADIANCE_ARIJ4_SPLIT"))
+            return !(std::strcmp(e, "0") == 0 || std::strcmp(e, "false") == 0 ||
+                     std::strcmp(e, "off") == 0 || std::strcmp(e, "no") == 0);
+        return true;
+    }();
     int nb;
     if (split_env && in->junc_split && j.M >= 1 && j.M <= 8 && (j.r.n >> 3) >= 4)
         nb = (int)j.M * 4;
