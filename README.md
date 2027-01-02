@@ -9,7 +9,7 @@
 > - **Use stock `0 mV` voltage (no undervolt).** Even small undervolts (`-30 mV` to `-70 mV`) that look fine on smaller models can trigger silent correctness drops or random-card GPU hangs (`MES REMOVE_QUEUE`) under sustained DeepSeek V4.1 TP4 load. Keep power capped at `210 W` (or stock) at **`0 mV`**.
 > - **Disable GPU runtime PM & set passthrough IOMMU at boot:** add `iommu=pt amdgpu.runpm=0` to your kernel boot parameters so cards stay `power/control = on` instead of dropping into deep idle between chats and wedging on wake.
 > - **Verify every card linked at PCIe `x16`:** a single card training at `x1` cuts TP4 decode and prefill by ~3x. Check live with `lspci -d 1002: -vv | grep -E "VGA|Display|LnkSta:"`.
-> - **Memory pinning & `ttm.pages_limit`:** pass `--ulimit memlock=-1` to Docker/Podman, disable swap (`swapoff -a`), and keep Radiance's pinned host RAM below `/sys/module/ttm/parameters/pages_limit` (default 50% of host RAM) or raise `ttm.pages_limit` at boot.
+> - **Memory pinning & swap:** pass `--ulimit memlock=-1` to Docker/Podman and disable swap (`swapoff -a`) so host-pooled experts and prefix caches stay cleanly pinned in RAM.
 
 <!-- RECENT-HIGHLIGHTS:START -->
 ## Recent Highlights
