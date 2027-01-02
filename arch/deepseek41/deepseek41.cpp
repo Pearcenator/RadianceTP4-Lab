@@ -377,7 +377,7 @@ struct Layer {
      * had_quant_act_i8g forms feeding both routed and shared rotated-int8 FFN inputs. */
     rad_op ar_pcn_f = 0, cn_fq = 0, pcn_fq = 0, ar_pcn_fq = 0, quant_fq = 0;
     rad_weight ffn_norm = 0;
-    rad_op mix_f = 0, col_f = 0, norm_f = 0, quant_f = 0, post_f = 0;
+    rad_op mix_f = 0, col_f = 0, norm_f = 0, quant_f = 0, post_f = 0, ar_post_f = 0;
     MoeQ moe{};
     HcProject proj{};
     /* A DSpark target layer: the hc mean of its input streams (after its Engram) into column slice
@@ -1385,10 +1385,12 @@ static int64_t keep_words(int64_t width, int64_t block) {
  * rows is one run, the unsplit op. */
 static constexpr int64_t kScorePlane = 96ll << 20;
 static constexpr int64_t kScoreRunMin = 256;
+static constexpr int64_t kScoreRunMinDeep = 128; /* > 256K ctx: keeps R >= 65 > 48 WMMA while halving m.score VRAM */
 static void index_runs(Model& m) {
     const auto& g = m.g;
     const auto& c = m.c;
-    m.irows = std::min(g.max_tok, std::max(kScoreRunMin, kScorePlane / (4 * m.cmax)));
+    const int64_t run_min = m.cmax > 262145 ? kScoreRunMinDeep : kScoreRunMin;
+    m.irows = std::min(g.max_tok, std::max(run_min, kScorePlane / (4 * m.cmax)));
     m.iparts = (g.max_tok + m.irows - 1) / m.irows;
     m.kwords = 0;
     if (c.cand >= 0 && c.cand < c.n_layer && c.cand_block > 0 && c.ratio[(size_t)c.cand] > 0)
@@ -2759,9 +2761,8 @@ static int layer(RadBuilder* b, Model& m, Layer& L, int l) {
     s.cfg.sigmoid_router = 1;
     s.cfg.router_score = "sqrtsoftplus";
     /* Fused sqrtsoftplus GEMM+topk+scatter (DS41-RTR-01; runtime vl_mask_ gate in
-     * MoeQ::pass). Opt-in: the fused ops change declare-time op hashes, so it ships
-     * behind RADIANCE_DS41_ROUTER_FUSE=1 until the hash-sensitive arch tests are
-     * re-baselined; the kernel and declare path are complete and verified. */
+     * MoeQ::pass). Opt-in via RADIANCE_DS41_ROUTER_FUSE=1 (A/B gated before re-baselining
+     * declare-time graph hashes in deepseek41_test). */
     { const char* rf = getenv("RADIANCE_DS41_ROUTER_FUSE");
       s.cfg.router_fuse = (rf && *rf && *rf != '0') ? 1 : 0; }
     s.cfg.router_w_bf16 = 1;
@@ -3157,9 +3158,8 @@ static int dsp_stage_ops(RadBuilder* b, Model& m, Layer& L, int st_idx) {
     s.cfg.sigmoid_router = 1;
     s.cfg.router_score = "sqrtsoftplus";
     /* Fused sqrtsoftplus GEMM+topk+scatter (DS41-RTR-01; runtime vl_mask_ gate in
-     * MoeQ::pass). Opt-in: the fused ops change declare-time op hashes, so it ships
-     * behind RADIANCE_DS41_ROUTER_FUSE=1 until the hash-sensitive arch tests are
-     * re-baselined; the kernel and declare path are complete and verified. */
+     * MoeQ::pass). Opt-in via RADIANCE_DS41_ROUTER_FUSE=1 (A/B gated before re-baselining
+     * declare-time graph hashes in deepseek41_test). */
     { const char* rf = getenv("RADIANCE_DS41_ROUTER_FUSE");
       s.cfg.router_fuse = (rf && *rf && *rf != '0') ? 1 : 0; }
     s.cfg.router_w_bf16 = 1;
@@ -4124,10 +4124,28 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
         const bool ti8 = !m.g.wire_exact && m.g.world == 4;
         const int64_t ar_cap = std::min<int64_t>(T, ar_pcn_cap(m));
         for (size_t i = 0; i + 1 < m.layers.size(); ++i) {
-            if (!m.layers[i + 1].ar_pcn_a) continue;
-            m.layers[i].moe.ar_out = true;
-            m.layers[i].moe.ar_out_take = ti8 ? kArOutBoth : kArOutExact;
-            m.layers[i].moe.ar_out_rows = ar_cap;
+            if (m.layers[i + 1].ar_pcn_a) {
+                m.layers[i].moe.ar_out = true;
+                m.layers[i].moe.ar_out_take = ti8 ? kArOutBoth : kArOutExact;
+                m.layers[i].moe.ar_out_rows = ar_cap;
+            } else if ((m.g.world == 3 || m.g.world == 4) &&
+                       rad_op_declared(b, "ar_mhc_post") != 0 && m.layers[i].post_f != 0) {
+                /* Engram boundary junctions (blk.0 -> blk.1, blk.13 -> blk.14): fuse FFN TP4
+                 * all-reduce directly with mhc_post when ar_pcn_a is blocked by Engram. */
+                const int64_t post_cap = std::min<int64_t>(ar_cap, m.g.world == 4 ? 64 : 32);
+                const std::vector<RadParam> arpp = {
+                    RAD_RANGE("M", 1, post_cap), RAD_INT("n", D), RAD_INT("hc", m.c.hc),
+                    RAD_INT("world_size", m.g.world), RAD_STR("dtype", "bf16"), RAD_INT("wire", 0),
+                };
+                rad_op arp = op(b, "ar_mhc_post", arpp, {},
+                                { m.act.x, m.h1, m.post, m.comb }, { m.act.x, m.h0 });
+                if (arp) {
+                    m.layers[i].ar_post_f = arp;
+                    m.layers[i].moe.ar_out = true;
+                    m.layers[i].moe.ar_out_take = kArOutExact;
+                    m.layers[i].moe.ar_out_rows = post_cap;
+                }
+            }
         }
         if (!m.layers.empty() && m.ar_pcn_fin) {
             m.layers.back().moe.ar_out = true;
@@ -5781,6 +5799,9 @@ static void step(RadCtx* x, const RadBatch* batch) {
             RAD_ISSUE_N(x, m.pcn_fin, N, rw(part, m.act.x), rw(part, m.h1), rw(part, m.post),
                         rw(part, m.comb), rw(part, m.h0), rw(part, m.pre_f), rw(part, m.xcol),
                         RAD_W(m.final_gain), rw(part, m.final_hidden));
+        else if (L.ar_post_f && hand_ar)
+            RAD_ISSUE_N(x, L.ar_post_f, N, rw(part, m.act.x), rw(part, m.h1), rw(part, m.post),
+                        rw(part, m.comb), rw(part, m.h0));
         else
             RAD_ISSUE_N(x, L.post_f, N, rw(part, m.act.x), rw(part, m.h1), rw(part, m.post),
                         rw(part, m.comb), rw(part, m.h0));

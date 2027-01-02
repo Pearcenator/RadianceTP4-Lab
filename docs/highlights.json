@@ -1,8 +1,21 @@
 {
   "schema_version": 1,
-  "build_label": "Radiance v2.14.0 + TP4-Lab Wave 1+2+3 + PRs #53/#56/#66 (ABI 54)",
-  "updated_cst": "Jan 2, 2027 \u00b7 1:40 a.m. CST",
+  "build_label": "Radiance v2.14.0 + TP4-Lab Overnight Wave 1 (ABI 54)",
+  "updated_cst": "Jan 2, 2027 \u00b7 3:35 a.m. CST",
   "highlights": [
+    {
+      "date_cst": "Jan 2, 2027",
+      "category": "Speed",
+      "title": "DS41 Wave 1 Kernel & VRAM Unlocks: 109.4 tok/s Weighted Decode (+10.5) & +1.00 GiB Expert VRAM",
+      "stats": [
+        "109.4 tok/s (+10.5)",
+        "c=4 154.8 tok/s",
+        "+1.00 GiB VRAM",
+        "KLD +0.000002"
+      ],
+      "summary": "Lifted DeepSeek V4.1 Compact weighted decode from 98.9 to 109.4 tok/s (code from 99.6 to 122.2 tok/s) and c=4 concurrency from 149.5 to 154.8 tok/s while reclaiming 1.00 GiB of expert VRAM across 4x R9700 cards at 210 W / 0 mV, with lossless native-reference KLD verified across 149,229 positions.",
+      "details": "Shipped five silicon-verified DS41 kernel and placement unlocks while preserving RAD_ABI_VERSION 54: (1) auto-gated host-tier filter (HTF) in moe_gemm_iqr when host pools are active on <=128-expert models (zero extra kernel launches on decode M=1 or 512-expert models); (2) 512-thread two-shot tail dispatch in ar_mhc_post_collapse_rmsnorm_4rank for M=33..96; (3) generalized 2D multi-sequence ds41_index_score_decode_mv (S>=1, M>S) plus dedicated 5.4 MiB BF16 verify scratch unlocking variable M=2..6 verify_scores/verify_output under RADIANCE_DS41_PACK_KV=global; (4) kScoreRunMinDeep=128 scoped strictly to >256K contexts, cutting per-card activation arena from 4.41 to 4.16 GiB (+1.00 GiB total expert VRAM across TP4); and (5) fused ar_mhc_post on Engram boundary junctions (blk.0->1 and blk.13->14). Verified on 4x R9700 (ROCm 10.1.0-full / Clang 24, 210 W / 0 mV, tp-wire: exact): 231/231 host tests, 0 scalar-cache audit violations, 4/4 expanded GPU r4d_selftest suites (M=2,4,6 BF16 verify, S=2 M=12 multi-seq decode_mv, M=48 ar_mhc_pcn), 5-pass BetterBench 26.12.2.2 (weighted 109.4 tok/s, TTFT 219 ms, c=1 95.3 / c=2 123.2 / c=4 154.8 tok/s, 2K PF 2,585.2, 64K PF 5,955.8), and full-vocab native-ref --kld-top 0 regression delta +0.000002 (0.0000pp Top-1 change)."
+    },
     {
       "date_cst": "Jan 2, 2027",
       "category": "Engine",

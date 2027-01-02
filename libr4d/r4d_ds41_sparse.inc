@@ -51,7 +51,7 @@ static const RadConstraint cDs41IndexShortSel[] = {
   "read to the bf16 cache's words, its bits in every form; the decode band on the tiled PV); f32 "
   "sinks; i32 tables, positions, selections",
   RAD_DOMAIN_DEVICE, R4D_PRIO_ONLY, ROW(cDs41AttnSparseSink), NOTUNE,
-  nullptr, nullptr, r4d_rad_ds41_attn_sparse_sink, nullptr, nullptr, nullptr,
+  nullptr, nullptr, r4d_rad_ds41_attn_sparse_sink, r4d_ds41_bf16_verify_scratch, nullptr, nullptr,
   r4d_shape_attn_sparse_sink },
 { "ds41_attn_sparse_sink_d512_packed", "attn_sparse_sink_packed", "attn",
   "DeepSeek sparse attention over a packed E4M3/UE8M0 window and optional compressed cache",

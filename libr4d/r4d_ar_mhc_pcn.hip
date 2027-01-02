@@ -1235,7 +1235,7 @@ static int ar_mhc_pcn_hq_launch(const long* ps, const long* pf, R4D_AMPHQ_REST_D
     const long sh_max = n16 / WS + (n16 % WS ? 1 : 0);
     const int base_thr = r4d_act_threads(M, n);
     const bool tail_chain_ok = !chain_ok || (WS <= 4 && hc <= 4);
-    if (tail_chain_ok && tail_nbt > 0 && tail_ctr && base_thr == 1024 && M >= 5 && M <= 96 &&
+    if (tail_chain_ok && tail_nbt > 0 && tail_ctr && base_thr >= 512 && M >= 5 && M <= 96 &&
         tail_nbt < R4D_AR_WIDE_MAX_BLOCKS && 2L * sh_max <= slot_stride16) {
         const int ep = (tail_nbt + M <= R4D_AR_WIDE_MAX_BLOCKS) ? M
                                                                  : (R4D_AR_WIDE_MAX_BLOCKS - tail_nbt);
@@ -1271,11 +1271,15 @@ static int ar_mhc_pcn_hq_launch(const long* ps, const long* pf, R4D_AMPHQ_REST_D
                 R4D_AMPTHQ_L((ar_mhc_pcn_hq_tail_kernel<WF, T, HM, WS>), T);                       \
             }                                                                                      \
         } while (0)
+#define R4D_AMPTHQ_T4(WF)                                                                          \
+        do { if (base_thr == 1024) R4D_AMPTHQ_K(WF, 1024, 4);                                      \
+             else                  R4D_AMPTHQ_K(WF, 512, 4); } while (0)
 #define R4D_AMPTHQ_W(WF)                                                                           \
-        do { if (hc <= 4) R4D_AMPTHQ_K(WF, 1024, 4); else R4D_AMPTHQ_K(WF, 512, 8); } while (0)
+        do { if (hc <= 4) R4D_AMPTHQ_T4(WF); else R4D_AMPTHQ_K(WF, 512, 8); } while (0)
         if (w_f32) R4D_AMPTHQ_W(true);
         else       R4D_AMPTHQ_W(false);
 #undef R4D_AMPTHQ_W
+#undef R4D_AMPTHQ_T4
 #undef R4D_AMPTHQ_K
 #undef R4D_AMPTHQ_L
         return hipGetLastError() == hipSuccess ? 0 : -4;

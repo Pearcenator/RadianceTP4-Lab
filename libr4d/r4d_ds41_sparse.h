@@ -11,6 +11,7 @@ int64_t r4d_rad_ds41_index_topk_scratch(const RadArgs*);
 int     r4d_rad_ds41_index_short_sel(const RadArgs*, RadStream);
 int     r4d_rad_ds41_attn_sparse_sink(const RadArgs*, RadStream);
 int64_t r4d_ds41_window_scratch(const RadArgs*);
+int64_t r4d_ds41_bf16_verify_scratch(const RadArgs*);
 
 /* r4d_ds41_sparse_shapes.inc */
 int r4d_shape_index_score(const RadParam*, int, int, RadOpdDesc*);
