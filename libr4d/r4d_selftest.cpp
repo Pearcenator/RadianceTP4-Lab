@@ -15024,6 +15024,8 @@ void ds41_fp8_kv_cases(const Plugin& pl, bool attn, bool score) {
             kvf8::score_case(pl, 64, 64, ratio);
             kvf8::score_part_case(pl, 14, 4, ratio, 2051);   /* the streamed form, a short last run */
             kvf8::score_part_case(pl, 12, 12, ratio, 16384); /* multi-seq decode_mv (S=2, 5+7 rows) */
+            kvf8::score_part_case(pl, 12, 3, ratio, 16384);  /* multi-seq decode_mv rank_split (row0=0,3,6,9, straddling seq boundary) */
+            kvf8::score_part_case(pl, 24, 6, ratio, 16384);  /* multi-seq decode_mv rank_split (c=4 scale, row0=0,6,12,18) */
             kvf8::score_part_case(pl, 7, 2, ratio, 601);     /* and the scalar one */
         }
     }
