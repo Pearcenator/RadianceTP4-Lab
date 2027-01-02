@@ -3318,6 +3318,45 @@ extern "C" int r4d_rad_gemm_nt_multi(const RadArgs* a, RadStream s) {
 }
 
 
+/* Up to three bf16 gemm_nt_bias at one M and K in one launch, over separate weight and
+ * bias operands (a0, b0..b2, bias0..bias2, y0..y2, a1); each slice runs the row a
+ * single gemm_nt_bias would select for its N at this M (bias_m64 at decode heights,
+ * the tiled bias kernel above 64 rows), so each slice's bytes are that gemm_nt_bias's. */
+extern "C" int r4d_rad_gemm_nt_multi_bias(const RadArgs* a, RadStream s) {
+    if (!a || !a->t || a->n_t < 8) return RAD_E_INVAL;
+    const int64_t K = rad_args_geti_or(a, "K", 0), M = rad_args_geti_or(a, "M", 0);
+    const char* dt = rad_args_gets(a, "dtype");
+    if (K <= 0 || M <= 0 || !dt || std::strcmp(dt, "bf16")) return RAD_E_UNSUPPORTED;
+    int64_t N[3] = { 0, 0, 0 };
+    int n = 0;
+    for (int i = 0; i < 3; ++i) {
+        const char* key = i == 0 ? "N0" : i == 1 ? "N1" : "N2";
+        N[i] = rad_args_geti_or(a, key, 0);
+        if (N[i] <= 0) break;
+        if (!rad_arg_in(a, 1 + i) || !rad_arg_in(a, 4 + i) || !rad_arg_in(a, 7 + i)) return RAD_E_INVAL;
+        ++n;
+    }
+    if (n == 0) return RAD_E_SHAPE;
+    const RadTensor* in[2] = { rad_arg_in(a, 0), rad_arg_in(a, 10) };
+    for (int i = 0; i < n; ++i) {
+        const char* key = i == 0 ? "src0" : i == 1 ? "src1" : "src2";
+        const int src = (int)rad_args_geti_or(a, key, 0);
+        if (src < 0 || src > 1 || !in[src]) return RAD_E_INVAL;
+        const int64_t rows = in[src]->rank >= 2 ? in[src]->shape[0] : M;
+        const RadTensor res{};
+        const RadTensor ts[] = { *in[src], *rad_arg_in(a, 1 + i), *rad_arg_in(a, 4 + i), res,
+                                 *rad_arg_in(a, 7 + i) };
+        const RadParam ps[] = { RAD_INT("M", rows), RAD_INT("N", N[i]), RAD_INT("K", K),
+                                RAD_STR("dtype", "bf16") };
+        RadArgs sub = *a;
+        sub.t = ts; sub.n_t = 5; sub.p = ps; sub.n_p = (int)(sizeof ps / sizeof ps[0]);
+        const int rc = rows <= 64 ? r4d_rad_gemm_bf16_nt_bias_m64(&sub, s)
+                                  : r4d_rad_gemm_nt_bias(&sub, s);
+        if (rc < 0) return rc;
+    }
+    return RAD_OK;
+}
+
 /* Hy4Flash RDNA4 constraints and tunables */
 #ifndef R4D_FP8_BLOCK
 #define R4D_FP8_BLOCK 128
@@ -5725,6 +5764,12 @@ ROW_DEV_NOTUNE("gemm_bf16_nt_multi", "gemm_nt_multi", "gemm",
     "M >= 1; K%16; N0, N1, N2 runtime; bf16",
     "bf16 A / W / C, fp32 accumulate; each slice's bytes are that gemm_nt's",
     R4D_PRIO_GEMM_SKINNY, cGemmNtMulti, r4d_rad_gemm_nt_multi, nullptr, nullptr, nullptr, nullptr),
+
+ROW_DEV_NOTUNE("gemm_bf16_nt_multi_bias", "gemm_nt_multi_bias", "gemm",
+    "up to three gemm_nt_bias over one or two activations at one M and K, one launch",
+    "M >= 1; K%16 (M <= 64) or K%8; N0, N1, N2 runtime; bf16 A / W / C, bf16 or f32 bias",
+    "bf16 A / W / C, fp32 accumulate; each slice's bytes are that gemm_nt_bias's",
+    R4D_PRIO_GEMM_SKINNY, cGemmNtMulti, r4d_rad_gemm_nt_multi_bias, nullptr, nullptr, nullptr, nullptr),
 
 /* The bf16 GEMM over a bf16x12 weight. The layout hook lays the four planes out for the kernel
  * (r4d_layout.cpp). No operand description: the weight is a stored form whose size the hook owns,

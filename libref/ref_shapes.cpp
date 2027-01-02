@@ -1496,6 +1496,28 @@ SHAPE_FN(gemm_nt_multi) {
     return o.finish("gemm_nt_multi", operand, out);
 }
 
+SHAPE_FN(gemm_nt_multi_bias) {
+    const uint32_t D = act_dt(p, n_p);
+    const int64_t M = G("M"), K = G("K"), N0 = G("N0"), N1 = G("N1"), N2 = G("N2");
+    if (M < 1 || K < 1 || N0 < 1) return RAD_E_UNSUPPORTED;
+    const int n = N1 < 1 ? 1 : N2 < 1 ? 2 : 3;
+    const int64_t S[3] = { G("src0"), G("src1"), G("src2") };
+    Opd o;
+    o.t(D, { M, K }).t(D, { N0, K });
+    if (n > 1) o.t(D, { N1, K }); else o.skip();
+    if (n > 2) o.t(D, { N2, K }); else o.skip();
+    o.f32({ N0 });
+    if (n > 1) o.f32({ N1 }); else o.skip();
+    if (n > 2) o.f32({ N2 }); else o.skip();
+    o.t(D, { M, N0 });
+    if (n > 1) o.t(D, { M, N1 }); else o.skip();
+    if (n > 2) o.t(D, { M, N2 }); else o.skip();
+    bool second = false;
+    for (int i = 0; i < n; ++i) second = second || S[i] == 1;
+    if (second) o.t(D, { M, K }); else o.skip();
+    return o.finish("gemm_nt_multi_bias", operand, out);
+}
+
 SHAPE_FN(gemm_nt_bias) {
     const uint32_t D = act_dt(p, n_p);
     const int64_t M = G("M"), N = G("N"), K = G("K");

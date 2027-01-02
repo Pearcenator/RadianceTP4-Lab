@@ -404,6 +404,8 @@ SIMPLE("avx_gemm_nt", "gemm_nt", "gemm", "C = A B^T, f32 accumulate, cache-block
 SIMPLE("avx_gemm_nt_multi", "gemm_nt_multi", "gemm",
        "up to three C = A B^T at one input, f32 accumulate", DT_FLOAT, L(gemm_nt_multi)),
 SIMPLE("avx_gemm_nt_bias", "gemm_nt_bias", "gemm", "C = A B^T + bias", DT_FLOAT, L(gemm_nt_bias)),
+SIMPLE("avx_gemm_nt_multi_bias", "gemm_nt_multi_bias", "gemm",
+       "up to three C = A B^T + bias at one input, f32 accumulate", DT_FLOAT, L(gemm_nt_multi_bias)),
 ROWL("avx_gemm_nt_q", "gemm_nt_q", "gemm", "C = A B^T with group-scaled quantised operands",
      "i8 / fp8 / float A; w4, w2, mxfp4, i8 or float B; u2 / u4 / u5 codes with an f16 scale "
      "and integer zero per group, joined; packed i8a8h trellis; f32 accumulate",

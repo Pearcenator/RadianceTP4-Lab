@@ -596,6 +596,8 @@ SIMPLE("ref_dequant_w4", "dequant_w4", "quant", "packed int4 weight to row-major
 SIMPLE("ref_gemm_nt", "gemm_nt", "gemm", "C = A B^T, f32 accumulate", DT_FLOAT, ref_gemm_nt),
 SIMPLE("ref_gemm_nt_multi", "gemm_nt_multi", "gemm",
        "up to three C = A B^T at one input, f32 accumulate", DT_FLOAT, ref_gemm_nt_multi),
+SIMPLE("ref_gemm_nt_multi_bias", "gemm_nt_multi_bias", "gemm",
+       "up to three C = A B^T + bias at one input, f32 accumulate", DT_FLOAT, ref_gemm_nt_multi_bias),
 SIMPLE("ref_gemm_nt_bias", "gemm_nt_bias", "gemm", "C = A B^T + bias", DT_FLOAT,
        ref_gemm_nt_bias),
 ROWL_GQ("ref_gemm_nt_q", "gemm_nt_q", "gemm", "C = A B^T with group-scaled quantised operands",

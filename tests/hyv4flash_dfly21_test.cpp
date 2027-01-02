@@ -1378,6 +1378,317 @@ TEST(hyv4flash_preattn_prefetch_suppresses_xp_next) {
     else unsetenv("RADIANCE_MOE_PREATTN_PREFETCH");
 }
 
+/* Engram key+value fuse: one gemm_nt_bias over N = hc*E + E (key rows then value rows),
+ * with the gate reading bcol_at column views of the stacked buffer. Exactness is by row:
+ * a stacked row's dot over K is the same computation as the separate GEMM's, so the slices
+ * are bit-identical (checked below with the double-accumulating oracle). Fallback: a
+ * quantised value projection keeps the two separate GEMMs. */
+TEST(hyv4flash_engram_kv_fuse_and_fallback) {
+    auto engram_meta = [] {
+        MetaKV mk = hy4_base_meta();
+        for (const char* p : { "", "text_config." }) {
+            mk.set((std::string(p) + "engram_max_ngram_size").c_str(), "3")
+              .set((std::string(p) + "engram_n_head_per_ngram").c_str(), "1")
+              .set((std::string(p) + "engram_n_embed_per_ngram").c_str(), "32")
+              .set((std::string(p) + "engram_pad_id").c_str(), "0")
+              .set((std::string(p) + "engram_layer_ids").c_str(), "[2]")
+              .set((std::string(p) + "engram_layer_head_vocab_sizes.2").c_str(), "[16, 16]");
+        }
+        return mk;
+    };
+    const int64_t E = kEmbd, HC = 4, W = 2 * 32;  /* heads = (3-1)*1, head_dim = 32/1 */
+    /* Fused (opt-in env=1): one stacked projection, no separate key/value weights. */
+    setenv("RADIANCE_HY4_ENGRAM_KV_FUSE", "1", 1);
+    {
+        MetaKV mk = engram_meta();
+        RadBuilder b;
+        RadBuildCtx ctx = hy4_ctx(0, 1, 5);
+        REQUIRE_EQ(hyv4flash::declare(&b, mk.meta(), &ctx), RAD_OK);
+        REQUIRE_EQ(hyv4flash::models[0]->engrams.size(), 1u);
+        const auto& eg = hyv4flash::models[0]->engrams[0];
+        CHECK(eg.kv_fused);
+        CHECK(eg.op_kv && !eg.op_key && !eg.op_val);
+        const RecWeight* kvw = find_w_local(b, "blk.1.engram_key.weight");
+        const RecWeight* kvb = find_w_local(b, "blk.1.engram_key.bias");
+        REQUIRE(kvw && kvb);
+        CHECK_EQ(kvw->d.shape[0], HC * E + E);
+        CHECK_EQ(kvw->d.shape[1], W);
+        CHECK_EQ(kvb->d.dtype, (uint32_t)RAD_F32);
+        CHECK_EQ(kvb->d.shape[0], HC * E + E);
+        CHECK(find_w_local(b, "blk.1.engram_value.weight") == nullptr);
+        const RecBuf* kv = find_buf_local(b, "blk.1.eg.kv");
+        REQUIRE(kv);
+        CHECK_EQ(kv->d.shape[1], HC * E + E);
+        const RecOp* kv_op = b.op_of(eg.op_kv);
+        REQUIRE(kv_op);
+        CHECK_EQ(std::string(kv_op->op), "gemm_nt_bias");
+        CHECK_EQ(pint(kv_op, "N"), HC * E + E);
+        CHECK_EQ(pint(kv_op, "K"), W);
+        /* The stacked weight map joins the hc key projections (map_join), then the value
+         * projection appended as a second CONCAT map for the same declared name. */
+        std::vector<std::string> joined_srcs;
+        for (const auto& mp : b.maps)
+            if (mp.declared == "blk.1.engram_key.weight" && mp.mode == RAD_MAP_CONCAT)
+                joined_srcs.insert(joined_srcs.end(), mp.src.begin(), mp.src.end());
+        CHECK_EQ(joined_srcs.size(), (size_t)HC + 1);
+        CHECK(joined_srcs.back().find("value_proj.weight") != std::string::npos);
+        /* Oracle exactness: stacked rows reproduce the separate GEMMs row for row. */
+        std::mt19937 rng(7);
+        std::normal_distribution<float> nd(0.0f, 0.25f);
+        auto gen = [&](size_t n) {
+            std::vector<float> v(n);
+            for (float& x : v) x = bf16_rne(nd(rng));
+            return v;
+        };
+        const int M = 2;
+        auto a = gen((size_t)M * W);
+        auto kw = gen((size_t)HC * E * W), vw = gen((size_t)E * W);
+        std::vector<float> stacked(kw);
+        stacked.insert(stacked.end(), vw.begin(), vw.end());
+        auto fused = matmul_nt_f32(a, M, W, stacked, HC * E + E, true);
+        auto keys = matmul_nt_f32(a, M, W, kw, HC * E, true);
+        auto vals = matmul_nt_f32(a, M, W, vw, E, true);
+        for (int m = 0; m < M; ++m) {
+            for (int64_t i = 0; i < HC * E; ++i)
+                CHECK_EQ(fused[(size_t)m * (HC * E + E) + i], keys[(size_t)m * HC * E + i]);
+            for (int64_t i = 0; i < E; ++i)
+                CHECK_EQ(fused[(size_t)m * (HC * E + E) + HC * E + i], vals[(size_t)m * E + i]);
+        }
+    }
+    /* Fallback: a multi-plane (quantised) value bias cannot join the f32 bias vector, so
+     * the separate key and value GEMMs are declared instead. */
+    {
+        MetaKV mk = engram_meta();
+        RadBuilder b;
+        b.encs.push_back({ "value_proj.bias", make_iq8r_enc() });
+        RadBuildCtx ctx = hy4_ctx(0, 1, 5);
+        REQUIRE_EQ(hyv4flash::declare(&b, mk.meta(), &ctx), RAD_OK);
+        const auto& eg = hyv4flash::models[0]->engrams[0];
+        CHECK(!eg.kv_fused);
+        CHECK(!eg.op_kv && eg.op_key && eg.op_val);
+        const RecWeight* kw = find_w_local(b, "blk.1.engram_key.weight");
+        const RecWeight* vw = find_w_local(b, "blk.1.engram_value.weight");
+        REQUIRE(kw && vw);
+        CHECK_EQ(kw->d.shape[0], HC * E);
+        CHECK_EQ(vw->d.shape[0], E);
+        CHECK_EQ(vw->d.shape[1], W);
+    }
+    unsetenv("RADIANCE_HY4_ENGRAM_KV_FUSE");
+}
+
+/* Runtime pair fusion on existing .rad containers: ENGRAM_KV_PAIR one gemm_nt_multi_bias
+ * over separate key/value weights+biases; QKV_GATE_PAIR one gemm_nt_multi over separate
+ * q_a/kv_a/gate weights. Default off keeps the separate launches. */
+TEST(hyv4flash_runtime_pair_fusion) {
+    /* Engram pair: env=1 declares op_kv_pair (gemm_nt_multi_bias, N0=hc*E, N1=E, K=W)
+     * alongside the separate key/value weights; no stacked weight, no eg.kv buffer. */
+    {
+        MetaKV mk = hy4_base_meta();
+        for (const char* pfx : { "", "text_config." }) {
+            mk.set((std::string(pfx) + "engram_max_ngram_size").c_str(), "3")
+              .set((std::string(pfx) + "engram_n_head_per_ngram").c_str(), "1")
+              .set((std::string(pfx) + "engram_n_embed_per_ngram").c_str(), "32")
+              .set((std::string(pfx) + "engram_pad_id").c_str(), "0")
+              .set((std::string(pfx) + "engram_layer_ids").c_str(), "[2]")
+              .set((std::string(pfx) + "engram_layer_head_vocab_sizes.2").c_str(), "[16, 16]");
+        }
+        const int64_t E = kEmbd, HC = 4, W = 2 * 32;
+        setenv("RADIANCE_HY4_ENGRAM_KV_PAIR", "1", 1);
+        RadBuilder b;
+        RadBuildCtx ctx = hy4_ctx(0, 1, 5);
+        REQUIRE_EQ(hyv4flash::declare(&b, mk.meta(), &ctx), RAD_OK);
+        const auto& eg = hyv4flash::models[0]->engrams[0];
+        CHECK(eg.kv_pair && eg.op_kv_pair && eg.op_key && eg.op_val && !eg.kv_fused);
+        CHECK(find_w_local(b, "blk.1.engram_key.weight") != nullptr);
+        CHECK(find_w_local(b, "blk.1.engram_value.weight") != nullptr);
+        CHECK(find_buf_local(b, "blk.1.eg.kv") == nullptr);
+        const RecOp* op = b.op_of(eg.op_kv_pair);
+        REQUIRE(op);
+        CHECK_EQ(std::string(op->op), "gemm_nt_multi_bias");
+        CHECK_EQ(pint(op, "N0"), HC * E);
+        CHECK_EQ(pint(op, "N1"), E);
+        CHECK_EQ(pint(op, "K"), W);
+        unsetenv("RADIANCE_HY4_ENGRAM_KV_PAIR");
+        RadBuilder b2;
+        RadBuildCtx ctx2 = hy4_ctx(0, 1, 5);
+        REQUIRE_EQ(hyv4flash::declare(&b2, mk.meta(), &ctx2), RAD_OK);
+        CHECK(!hyv4flash::models[0]->engrams[0].kv_pair);
+        CHECK(!hyv4flash::models[0]->engrams[0].op_kv_pair);
+    }
+    /* QKV+gate pair: env=1 declares op_qkv_pair (gemm_nt_multi, N0=32, N1=48, N2=64)
+     * over the three separate weights; env unset keeps the three linears only. */
+    const int64_t QL = 32, KV = 32 + 16, VW = 64, K = kEmbd;
+    setenv("RADIANCE_HY4_QKV_GATE_PAIR", "1", 1);
+    {
+        RadBuilder b;
+        MetaKV mk = hy4_base_meta();
+        RadBuildCtx ctx = hy4_ctx(0, 1, 5);
+        REQUIRE_EQ(hyv4flash::declare(&b, mk.meta(), &ctx), RAD_OK);
+        const auto& at = hyv4flash::models[0]->layers[0].attn;
+        CHECK(at.qkv_pair && at.op_qkv_pair && !at.qkv_gate_fused);
+        CHECK(at.q_a.op && at.kv_a.op && at.gate.op);
+        CHECK(find_w_local(b, "blk.0.attn_q_a.weight") != nullptr);
+        CHECK(find_w_local(b, "blk.0.attn_kv_a.weight") != nullptr);
+        CHECK(find_w_local(b, "blk.0.attn_gate.weight") != nullptr);
+        CHECK(find_w_local(b, "blk.0.attn_qkv_gate.weight") == nullptr);
+        const RecOp* op = b.op_of(at.op_qkv_pair);
+        REQUIRE(op);
+        CHECK_EQ(std::string(op->op), "gemm_nt_multi");
+        CHECK_EQ(pint(op, "N0"), QL);
+        CHECK_EQ(pint(op, "N1"), KV);
+        CHECK_EQ(pint(op, "N2"), VW);
+        CHECK_EQ(pint(op, "K"), K);
+    }
+    unsetenv("RADIANCE_HY4_QKV_GATE_PAIR");
+    {
+        RadBuilder b;
+        MetaKV mk = hy4_base_meta();
+        RadBuildCtx ctx = hy4_ctx(0, 1, 5);
+        REQUIRE_EQ(hyv4flash::declare(&b, mk.meta(), &ctx), RAD_OK);
+        const auto& at = hyv4flash::models[0]->layers[0].attn;
+        CHECK(!at.qkv_pair && !at.op_qkv_pair);
+    }
+}
+
+/* QKV+gate stack: env=1 joins q_a [32], kv_a [32+16] and the gate into one gemm_nt;
+ * the gate part is cut by rank (TP4 rank 1 owns gate rows [16,32) of 64), q_a/kv_a
+ * replicated. env=0 keeps the three separate linears. */
+TEST(hyv4flash_qkv_gate_fuse_tp1_tp4) {
+    const int64_t QL = 32, KV = 32 + 16, VW = 64, K = kEmbd;
+    auto declare_at = [](RadBuilder& b, int rank, int world) {
+        MetaKV mk = hy4_base_meta();
+        RadBuildCtx ctx = hy4_ctx(rank, world, 5);
+        REQUIRE_EQ(hyv4flash::declare(&b, mk.meta(), &ctx), RAD_OK);
+        REQUIRE(hyv4flash::models[0] != nullptr);
+    };
+    /* TP1, env=1: one stacked [144, K] weight, one gemm_nt, one kv cast. */
+    setenv("RADIANCE_HY4_QKV_GATE_FUSE", "1", 1);
+    {
+        RadBuilder b;
+        declare_at(b, 0, 1);
+        const auto& at = hyv4flash::models[0]->layers[0].attn;
+        CHECK(at.qkv_gate_fused);
+        CHECK(at.qkv_gate.op && at.op_fuse_kv && !at.q_a.op && !at.kv_a.op && !at.gate.op);
+        const RecWeight* w = find_w_local(b, "blk.0.attn_qkv_gate.weight");
+        REQUIRE(w);
+        CHECK_EQ(w->d.shape[0], QL + KV + VW);
+        CHECK_EQ(w->d.shape[1], K);
+        CHECK_EQ(w->n_part_spans, 3);
+        CHECK_EQ(w->part_lo[2], 0); CHECK_EQ(w->part_hi[2], VW); CHECK_EQ(w->part_total[2], VW);
+        CHECK(find_w_local(b, "blk.0.attn_q_a.weight") == nullptr);
+        CHECK(find_w_local(b, "blk.0.attn_gate.weight") == nullptr);
+        const RecBuf* buf = find_buf_local(b, "blk.0.attn_qkv_gate");
+        REQUIRE(buf);
+        CHECK_EQ(buf->d.shape[1], QL + KV + VW);
+        const RecOp* op = b.op_of(at.qkv_gate.op);
+        REQUIRE(op); CHECK_EQ(std::string(op->op), "gemm_nt");
+        const RecOp* cast = b.op_of(at.op_fuse_kv);
+        REQUIRE(cast); CHECK_EQ(std::string(cast->op), "cast");
+    }
+    /* TP4 rank 1: stacked [32+48+16, K]; q_a/kv_a replicated spans, gate span [16,32) of 64. */
+    {
+        RadBuilder b;
+        declare_at(b, 1, 4);
+        const auto& at = hyv4flash::models[0]->layers[0].attn;
+        CHECK(at.qkv_gate_fused);
+        const RecWeight* w = find_w_local(b, "blk.0.attn_qkv_gate.weight");
+        REQUIRE(w);
+        CHECK_EQ(w->d.shape[0], QL + KV + VW / 4);
+        CHECK_EQ(w->d.shape[1], K);
+        CHECK_EQ(w->n_part_spans, 3);
+        CHECK_EQ(w->part_lo[0], 0); CHECK_EQ(w->part_hi[0], QL); CHECK_EQ(w->part_total[0], QL);
+        CHECK_EQ(w->part_lo[1], 0); CHECK_EQ(w->part_hi[1], KV); CHECK_EQ(w->part_total[1], KV);
+        CHECK_EQ(w->part_lo[2], VW / 4); CHECK_EQ(w->part_hi[2], 2 * VW / 4);
+        CHECK_EQ(w->part_total[2], VW);
+    }
+    /* env=0: separate linears, no stacked weight. */
+    setenv("RADIANCE_HY4_QKV_GATE_FUSE", "0", 1);
+    {
+        RadBuilder b;
+        declare_at(b, 0, 1);
+        const auto& at = hyv4flash::models[0]->layers[0].attn;
+        CHECK(!at.qkv_gate_fused);
+        CHECK(at.q_a.op && at.kv_a.op && at.gate.op && !at.qkv_gate.op);
+        const RecWeight* qa = find_w_local(b, "blk.0.attn_q_a.weight");
+        const RecWeight* gt = find_w_local(b, "blk.0.attn_gate.weight");
+        REQUIRE(qa && gt);
+        CHECK_EQ(qa->d.shape[0], QL); CHECK_EQ(gt->d.shape[0], VW);
+        CHECK(find_w_local(b, "blk.0.attn_qkv_gate.weight") == nullptr);
+    }
+    unsetenv("RADIANCE_HY4_QKV_GATE_FUSE");
+}
+
+/* RADIANCE_HY4_ENGRAM_HOIST: with the coalesced engram_ids_multi, the first Engram layer's
+ * step issues every layer's host-RAM gather into its own persistent raw_l; each layer's
+ * norm still reads only its own raw_l. Off (default), each gather sits just before its
+ * own norm. Both runs must step cleanly (decode, multi-seq). */
+TEST(hyv4flash_engram_hoist_gathers) {
+    MetaKV mk = hy4_base_meta();
+    for (const char* p : { "", "text_config." }) {
+        mk.set((std::string(p) + "engram_max_ngram_size").c_str(), "3")
+          .set((std::string(p) + "engram_n_head_per_ngram").c_str(), "1")
+          .set((std::string(p) + "engram_n_embed_per_ngram").c_str(), "32")
+          .set((std::string(p) + "engram_pad_id").c_str(), "0")
+          .set((std::string(p) + "engram_layer_ids").c_str(), "[2, 4]")
+          .set((std::string(p) + "engram_layer_head_vocab_sizes.2").c_str(), "[16, 16]")
+          .set((std::string(p) + "engram_layer_head_vocab_sizes.4").c_str(), "[16, 16]");
+    }
+    CHECK(!hyv4flash::engram_hoist_on());
+    for (int on : { 0, 1 }) {
+        if (on) setenv("RADIANCE_HY4_ENGRAM_HOIST", "1", 1);
+        else unsetenv("RADIANCE_HY4_ENGRAM_HOIST");
+        CHECK_EQ(hyv4flash::engram_hoist_on(), on != 0);
+        RadBuilder b;
+        RadBuildCtx ctx = hy4_ctx(0, 1, 5);
+        REQUIRE_EQ(hyv4flash::declare(&b, mk.meta(), &ctx), RAD_OK);
+        const auto& model = *hyv4flash::models[0];
+        REQUIRE_EQ(model.engrams.size(), 2u);
+        CHECK(model.engrams[0].w.multi);
+        CHECK(model.engrams[0].raw_l && model.engrams[1].raw_l);
+        CHECK(model.engrams[0].raw_l != model.engrams[1].raw_l);
+        for (const auto& eg : model.engrams) {
+            const RecOp* g = b.op_of(eg.op_gather);
+            REQUIRE(g);
+            const RecParam* ha = param(g, "host_async");
+            REQUIRE(ha);
+            CHECK_EQ(ha->sval, "1");
+        }
+        auto k = kit(b, { 1, 1 }, {});
+        auto v = run_passes(b, hyv4flash::step, { k.get() }, 0, 1);
+        CHECK_PASSES(b, v);
+        const RadCtx& c = *v[0];
+        std::vector<size_t> gathers, norms;
+        for (size_t i = 0; i < c.issues.size(); ++i) {
+            const RecOp* o = b.op_of(c.issues[i].op);
+            REQUIRE(o);
+            if (o->op == "embed_lookup_q") gathers.push_back(i);
+            if (o->op == "engram_norm") norms.push_back(i);
+        }
+        REQUIRE_EQ(gathers.size(), 2u);
+        REQUIRE_EQ(norms.size(), 2u);
+        /* Each gather writes, and each norm reads, its own layer's raw_l. */
+        for (size_t j = 0; j < 2; ++j) {
+            const char* nm = j ? "blk.3.eg.rows_l" : "blk.1.eg.rows_l";
+            const rad_buf rl = buf_handle(b, nm);
+            REQUIRE(rl != 0);
+            REQUIRE(c.issues[gathers[j]].opd.size() >= 4);
+            bool wrote_rl = false;
+            for (const auto& opd : c.issues[gathers[j]].opd) {
+                if (opd.handle == rl) wrote_rl = true;
+            }
+            CHECK(wrote_rl);
+            REQUIRE(c.issues[norms[j]].opd.size() >= 1);
+            CHECK_EQ(c.issues[norms[j]].opd[0].handle, rl);
+        }
+        if (on) {
+            CHECK(gathers[1] < norms[0]);  /* both gathers before any norm */
+        } else {
+            CHECK(gathers[1] > norms[0]);  /* second gather after the first norm */
+        }
+    }
+    unsetenv("RADIANCE_HY4_ENGRAM_HOIST");
+}
+
 TEST(dfly21_invalid_config_is_refused_cleanly) {
     auto check_declined = [](const RadModelMeta* meta, int spec_depth, const char* needle) {
         RadBuilder b{};
