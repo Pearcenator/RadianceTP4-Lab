@@ -1091,10 +1091,11 @@ int Planner::assign_expert_tiered(Plan* p) {
             mu.movable = p->dynamic && mu.tier != Tier::SSD;
         }
 
-        /* On 3+ width mixed-rate MoE models (e.g. U1/U2/U3/U6), pin any 100%-VRAM-resident expert
-         * class (zero spilled units) as static VRAM weights before shadow sizing so it wastes no
-         * shadow slots and leaves the remaining two spilled classes eligible for ByteArena pooling.
-         * Classic 2-class mixes keep both classes movable so ByteArena can trade across them. */
+        /* On 3+ width mixed-rate MoE models (e.g. U2/U3/U4), keep any 100%-VRAM-resident hot
+         * expert class (zero spilled units) statically pinned in VRAM so heat/bytes normalization
+         * never demotes wide high-heat experts over PCIe, while all remaining spilled classes (>=2)
+         * share the unified ByteArena (2-frontier for 2 spilled classes, coalescing extent pool
+         * for >=3 spilled classes). */
         if (p->dynamic) {
             std::vector<int64_t> total_c(p->classes.size(), 0), spilled_c(p->classes.size(), 0);
             for (const MoveUnit& mu : p->units) {
@@ -1110,7 +1111,7 @@ int Planner::assign_expert_tiered(Plan* p) {
                 ++n_exp_classes;
                 if (spilled_c[c] > 0) ++n_spilled_classes;
             }
-            if (n_exp_classes > 2 && n_spilled_classes == 2) {
+            if (n_exp_classes > 2 && n_spilled_classes >= 2) {
                 for (MoveUnit& mu : p->units) {
                     if (mu.slab_class < 0) continue;
                     const size_t c = (size_t)mu.slab_class;
@@ -1555,7 +1556,12 @@ void Planner::finish(const Program& prog, Plan* p) {
             if (sc.n_stage > 0) stage_ok = false;
             if (sc.n_slots < sc.n_units) any_offloaded = true;
         }
-        if (n_expert_classes == 2 && stage_ok && any_offloaded) {
+        static const bool nclass_arena = [] {
+            const char* v = std::getenv("RADIANCE_NCLASS_ARENA");
+            return v && (!std::strcmp(v, "1") || !std::strcmp(v, "true"));
+        }();
+        if ((n_expert_classes == 2 || (nclass_arena && n_expert_classes >= 2)) &&
+            stage_ok && any_offloaded) {
             for (size_t c = 0; c < p->classes.size(); ++c)
                 p->classes[c].pooled = (p->classes[c].kind == 2 && has_movable[c]);
         }

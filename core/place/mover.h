@@ -141,13 +141,31 @@ public:
     void set_target(int64_t target) { set_target(0, target); }
     void set_target(int k, int64_t target) {
         Seg& g = segs_[(size_t)k];
+        const int64_t old_t = g.target;
         g.target = target < g.lo ? g.lo : (target > g.hi ? g.hi : target);
+        if (g.target == old_t) return;
         /* Nothing holds a slot at or past `live` (take() hands out only covered slots and `live`
          * never falls past a held one), so a set flag there only means the slot never existed. */
         for (int64_t s = g.live; s < g.target; ++s) held_[(size_t)s] = 0;
         if (g.target > g.live) g.live = g.target;
         else settle(g);
-        rebuild();
+        if (segs_.size() <= 16) {
+            rebuild();
+            return;
+        }
+        /* Fast O(delta) maintenance for strip-tiled N-class arenas with hundreds/thousands of
+         * segments: push newly uncovered slots on growth; on shrink, decrement n_usable_ and
+         * compact stale heap entries only when the heap has accumulated >= 2x slack. */
+        if (g.target > old_t) {
+            for (int64_t s = old_t; s < g.target; ++s)
+                if (!held_[(size_t)s]) push(s);
+        } else {
+            int64_t dropped = 0;
+            for (int64_t s = g.target; s < old_t; ++s)
+                if (!held_[(size_t)s]) ++dropped;
+            n_usable_ = std::max<int64_t>(0, n_usable_ - dropped);
+            if (free_.size() > 2 * (size_t)n_usable_ + 256) rebuild();
+        }
     }
 
     /* take(), restricted to slots >= `lo`. Free slots below `lo` stay listed; there are at most
@@ -258,9 +276,18 @@ public:
 private:
     struct Seg { int64_t lo, hi, target, live; };
     int seg_of(int64_t slot) const {
-        for (size_t k = segs_.size(); k-- > 1;)
-            if (slot >= segs_[k].lo) return (int)k;
-        return 0;
+        if (segs_.size() <= 8) {
+            for (size_t k = segs_.size(); k-- > 1;)
+                if (slot >= segs_[k].lo) return (int)k;
+            return 0;
+        }
+        size_t lo = 1, hi = segs_.size();
+        while (lo < hi) {
+            const size_t mid = lo + ((hi - lo) >> 1);
+            if (slot >= segs_[mid].lo) lo = mid + 1;
+            else hi = mid;
+        }
+        return (int)(lo - 1);
     }
     void push(int64_t s) {
         free_.push_back(s);
@@ -786,6 +813,13 @@ public:
             const bool movable = cp.slab_base != nullptr;
             if (cp.host_arena && cp.host_arena->dev && cp.host_arena->own_bytes > 0 && cp.stride > 0) {
                 const uint64_t base = (uint64_t)(uintptr_t)cp.host_arena->dev;
+                if (cp.host_arena->paged) {
+                    if (cp.arena_side == 0) {
+                        recs.push_back({ base, base + (uint64_t)cp.host_arena->own_bytes,
+                                         (uint64_t)cp.host_arena->widest, movable });
+                    }
+                    continue;
+                }
                 uint64_t rlo, rhi;
                 if (cp.arena_side == 0) {
                     rlo = base;
@@ -1023,17 +1057,73 @@ private:
      * with cross-class heat. Lent KV/arena strips are permanently registered in `lend` and
      * gated dynamically by `need <= loan[lender]` (never destroyed on recall). */
     struct ByteArena {
+        struct Extent { int64_t off = 0, len = 0; };
         char*   base = nullptr;
         int64_t own_bytes = 0;     /* budgeted VRAM owned by this arena */
         int64_t seg_bytes = 0;     /* low-waste lent-strip granularity */
-        int64_t widest = 0;        /* larger of the two class strides */
-        int64_t mid_shadow = 0;    /* shared shadow runway target (held once for both classes) */
+        int64_t widest = 0;        /* largest class stride in this arena */
+        int64_t mid_shadow = 0;    /* shared shadow runway target (held once for all classes) */
         int64_t turn_max = 0;      /* max shared turnover bytes (adaptive on top of mid_shadow) */
         int64_t turn_now = 0;      /* current shared turnover bytes */
-        int64_t used[2] = {0, 0};  /* bytes under each side's frontier */
-        int     klass[2] = {-1, -1}; /* Mover::pools_ indices of side 0 and side 1 */
+        int64_t used[2] = {0, 0};  /* 2-frontier mode: bytes under each side's frontier */
+        int     klass[2] = {-1, -1}; /* 2-frontier mode: Mover::pools_ indices of side 0 and side 1 */
+        bool    paged = false;     /* N-class coalescing extent pool (klasses.size() >= 3) */
+        int64_t free_bytes = 0;    /* paged mode: total free bytes across free_extents */
+        std::vector<int>    klasses;      /* all Mover::pools_ indices sharing this arena */
+        std::vector<Extent> free_extents; /* paged mode: sorted, coalesced free byte extents */
 
-        int64_t gap() const { return own_bytes - used[0] - used[1]; }
+        int64_t gap() const {
+            return paged ? free_bytes : (own_bytes - used[0] - used[1]);
+        }
+        int64_t largest_free() const {
+            int64_t best = 0;
+            for (const Extent& e : free_extents)
+                if (e.len > best) best = e.len;
+            return best;
+        }
+        /* Best-fit (smallest extent >= bytes, tie-break lowest offset) with optional max_off cap. */
+        int64_t alloc_extent(int64_t bytes, int64_t max_off = INT64_MAX) {
+            if (bytes <= 0) return -1;
+            size_t best = free_extents.size();
+            for (size_t i = 0; i < free_extents.size(); ++i) {
+                const Extent& e = free_extents[i];
+                if (e.len < bytes || e.off >= max_off) continue;
+                if (best == free_extents.size() || e.len < free_extents[best].len ||
+                    (e.len == free_extents[best].len && e.off < free_extents[best].off))
+                    best = i;
+            }
+            if (best == free_extents.size()) return -1;
+            const int64_t off = free_extents[best].off;
+            if (free_extents[best].len == bytes) {
+                free_extents.erase(free_extents.begin() + (ptrdiff_t)best);
+            } else {
+                free_extents[best].off += bytes;
+                free_extents[best].len -= bytes;
+            }
+            free_bytes -= bytes;
+            return off;
+        }
+        void free_extent(int64_t off, int64_t bytes) {
+            if (off < 0 || bytes <= 0) return;
+            auto it = std::lower_bound(free_extents.begin(), free_extents.end(), off,
+                                       [](const Extent& e, int64_t o) { return e.off < o; });
+            it = free_extents.insert(it, Extent{ off, bytes });
+            free_bytes += bytes;
+            if (it != free_extents.begin()) {
+                auto prev = it - 1;
+                if (prev->off + prev->len == it->off) {
+                    prev->len += it->len;
+                    it = free_extents.erase(it) - 1;
+                }
+            }
+            if (it + 1 != free_extents.end()) {
+                auto next = it + 1;
+                if (it->off + it->len == next->off) {
+                    it->len += next->len;
+                    free_extents.erase(next);
+                }
+            }
+        }
 
         struct Lend {
             char*   base = nullptr;
@@ -1104,13 +1194,68 @@ private:
      * from `base`, side 1 packs right-to-left from `base + own_bytes`, so host bytes freed by
      * promotions of one size class immediately serve demotions of the other without starvation. */
     struct HostArena {
+        struct Extent { int64_t off = 0, len = 0; };
         char*   base = nullptr;
         char*   dev = nullptr;
         int64_t own_bytes = 0;
         int64_t widest = 0;
         int64_t used[2] = {0, 0};
         int     klass[2] = {-1, -1};
-        int64_t gap() const { return own_bytes - used[0] - used[1]; }
+        bool    paged = false;
+        int64_t free_bytes = 0;
+        std::vector<int>    klasses;
+        std::vector<Extent> free_extents;
+        int64_t gap() const {
+            return paged ? free_bytes : (own_bytes - used[0] - used[1]);
+        }
+        int64_t largest_free() const {
+            int64_t best = 0;
+            for (const Extent& e : free_extents)
+                if (e.len > best) best = e.len;
+            return best;
+        }
+        int64_t alloc_extent(int64_t bytes, int64_t max_off = INT64_MAX) {
+            if (bytes <= 0) return -1;
+            size_t best = free_extents.size();
+            for (size_t i = 0; i < free_extents.size(); ++i) {
+                const Extent& e = free_extents[i];
+                if (e.len < bytes || e.off >= max_off) continue;
+                if (best == free_extents.size() || e.len < free_extents[best].len ||
+                    (e.len == free_extents[best].len && e.off < free_extents[best].off))
+                    best = i;
+            }
+            if (best == free_extents.size()) return -1;
+            const int64_t off = free_extents[best].off;
+            if (free_extents[best].len == bytes) {
+                free_extents.erase(free_extents.begin() + (ptrdiff_t)best);
+            } else {
+                free_extents[best].off += bytes;
+                free_extents[best].len -= bytes;
+            }
+            free_bytes -= bytes;
+            return off;
+        }
+        void free_extent(int64_t off, int64_t bytes) {
+            if (off < 0 || bytes <= 0) return;
+            auto it = std::lower_bound(free_extents.begin(), free_extents.end(), off,
+                                       [](const Extent& e, int64_t o) { return e.off < o; });
+            it = free_extents.insert(it, Extent{ off, bytes });
+            free_bytes += bytes;
+            if (it != free_extents.begin()) {
+                auto prev = it - 1;
+                if (prev->off + prev->len == it->off) {
+                    prev->len += it->len;
+                    it = free_extents.erase(it) - 1;
+                }
+            }
+            if (it + 1 != free_extents.end()) {
+                auto next = it + 1;
+                if (it->off + it->len == next->off) {
+                    it->len += next->len;
+                    free_extents.erase(next);
+                }
+            }
+        }
     };
 
     /* One weight class's memory. Budgeted slots sit at a fixed stride from one base in the
@@ -1127,6 +1272,8 @@ private:
         int64_t  pool_own_cap = 0;     /* host_arena slot capacity (`host_arena->own_bytes / stride`) */
         int64_t  p_own = 0;            /* current host frontier (pool segment 0 target) */
         std::vector<int64_t> strip_idx;/* per slab segment >= 1: index into arena->lend, or -1 */
+        std::vector<int64_t> own_off;  /* paged ByteArena: byte offset in arena->base for slot < own_cap, or -1 */
+        std::vector<int64_t> pool_off; /* paged HostArena: byte offset in host_arena->base/dev, or -1 */
         void*    slab_base = nullptr;
         void*    pool_base = nullptr;
         void*    pool_dev = nullptr;   /* the pinned pool as the device addresses it */
@@ -1154,6 +1301,11 @@ private:
         char* slot_ptr(int64_t slot) const {
             if (arena) {
                 if (slot < own_cap) {
+                    if (arena->paged) {
+                        const int64_t o = (slot >= 0 && (size_t)slot < own_off.size())
+                                              ? own_off[(size_t)slot] : -1;
+                        return o >= 0 ? arena->base + o : nullptr;
+                    }
                     return arena_side == 0
                                ? arena->base + slot * stride
                                : arena->base + arena->own_bytes - (slot + 1) * stride;
@@ -1169,6 +1321,11 @@ private:
         bool is_flex(int64_t slot) const { return arena ? (slot >= own_cap) : (slot >= n_fixed); }
         char* pool_ptr(int64_t slot) const {
             if (host_arena) {
+                if (host_arena->paged) {
+                    const int64_t o = (slot >= 0 && (size_t)slot < pool_off.size())
+                                          ? pool_off[(size_t)slot] : -1;
+                    return o >= 0 ? host_arena->base + o : nullptr;
+                }
                 return arena_side == 0
                            ? host_arena->base + slot * stride
                            : host_arena->base + host_arena->own_bytes - (slot + 1) * stride;
@@ -1177,6 +1334,11 @@ private:
         }
         char* pool_dev_ptr(int64_t slot) const {
             if (host_arena) {
+                if (host_arena->paged) {
+                    const int64_t o = (slot >= 0 && (size_t)slot < pool_off.size())
+                                          ? pool_off[(size_t)slot] : -1;
+                    return o >= 0 ? host_arena->dev + o : nullptr;
+                }
                 return arena_side == 0
                            ? host_arena->dev + slot * stride
                            : host_arena->dev + host_arena->own_bytes - (slot + 1) * stride;
