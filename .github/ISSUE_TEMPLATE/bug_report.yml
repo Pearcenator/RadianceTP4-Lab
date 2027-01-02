@@ -1,0 +1,72 @@
+name: Bug Report / GPU Hang
+description: Report a crash, GPU hang, startup error, or performance regression on RadianceTP4-Lab
+title: "[Bug]: "
+labels: ["bug"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Thanks for reporting! Before filing, please skim the **Field Troubleshooting & Host Tuning** section in `TP4-LAB.md` — most 4× R9700 hangs trace back to undervolting (`< 0 mV`), missing kernel flags, or `RADIANCE_ENGRAM_READER=hybrid` on NF4 Engram weights.
+        *(Note: TP4 on 4× R9700 `gfx1201` is the primary target; TP1/TP2 is community best-effort.)*
+
+  - type: input
+    id: hardware
+    attributes:
+      label: GPU, CPU & RAM Setup
+      description: Exact GPU count/model, TP degree, CPU, system RAM, and OS/kernel version.
+      placeholder: "e.g., 4x Radeon AI PRO R9700 (TP4), Threadripper PRO 5965WX, 256 GiB RAM, Ubuntu 24.04 / kernel 7.0.0-48"
+    validations:
+      required: true
+
+  - type: input
+    id: power_voltage
+    attributes:
+      label: GPU Power Cap & Voltage Offset
+      description: Undervolting (even -25 mV to -50 mV) causes MES REMOVE_QUEUE hangs and mode-1 resets under heavy prefill or multi-lane decode on 4× R9700.
+      placeholder: "e.g., 210 W cap, 0 mV (stock voltage)"
+    validations:
+      required: true
+
+  - type: input
+    id: build_version
+    attributes:
+      label: RadianceTP4-Lab Commit / Tag & ROCm Version
+      placeholder: "e.g., main@98b694de, ROCm 10.1.0-full (ghcr.io/pearcenator/radiance-tp4-lab:latest)"
+    validations:
+      required: true
+
+  - type: input
+    id: model_file
+    attributes:
+      label: Exact Model `.rad` Filename & Engram Type
+      description: Include the exact filename (e.g., `nf4engram` vs `fp8engram`). Note that `RADIANCE_ENGRAM_READER=hybrid` only works with FP8 Engram.
+      placeholder: "e.g., deepseek-v4.1-flash-compact-iqr-2.48bpw-nf4engram-v3.rad"
+    validations:
+      required: true
+
+  - type: textarea
+    id: config_and_env
+    attributes:
+      label: Config YAML & Environment Variables
+      description: Paste your active model config block and any `RADIANCE_*` environment overrides.
+      render: yaml
+    validations:
+      required: true
+
+  - type: textarea
+    id: description
+    attributes:
+      label: What Happened & How to Reproduce
+      description: Include concurrency (`c=4`, `c=8`), prompt/context length, and the exact error or hang dump / `dmesg` snippet.
+    validations:
+      required: true
+
+  - type: checkboxes
+    id: preflight
+    attributes:
+      label: Preflight Isolation Checks
+      options:
+        - label: Confirmed all GPUs are at stock `0 mV` voltage (no undervolt)
+        - label: Checked host flags (`iommu=pt amdgpu.runpm=0` and `vm.compact_unevictable_allowed=0`)
+        - label: Checked `TP4-LAB.md` Field Troubleshooting (including NF4 vs FP8 Engram reader rules)
+        - label: (If GPU hang) Tested with `RADIANCE_AQL_CHAIN=0` as an A/B check

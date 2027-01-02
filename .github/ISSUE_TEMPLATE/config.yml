@@ -1,0 +1,5 @@
+blank_issues_enabled: true
+contact_links:
+  - name: TP4 Field Troubleshooting & Host Tuning
+    url: https://github.com/Pearcenator/RadianceTP4-Lab/blob/main/TP4-LAB.md
+    about: Check 0 mV voltage, kernel flags, NF4 vs FP8 Engram reader rules, and DS41 preset tuning first.
