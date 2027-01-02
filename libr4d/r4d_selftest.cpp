@@ -25740,6 +25740,7 @@ struct GgTy { const char* name; int qk, bb; int f16_at[2]; };
 static const GgTy kGgTys[] = {
     { "q8_0", 32, 34, { 0, -1 } },  { "q5_1", 32, 24, { 0, 2 } },   { "q4_K", 256, 144, { 0, 2 } },
     { "q5_K", 256, 176, { 0, 2 } }, { "q6_K", 256, 210, { 208, -1 } },
+    { "iq4_nl", 32, 18, { 0, -1 } },
 };
 static void gg_blocks(std::vector<uint8_t>& hw, const GgTy& ty, int64_t rows, int64_t K, uint64_t seed) {
     StXorShift64 rnd(seed);
@@ -25857,8 +25858,12 @@ static const GgShape kGgCheckShapes[] = {
  *   moe-pre     the same over 160 tokens (320 sorted rows: the WMMA or the tiled kernel): the dense-pre bound;
  *   embed       embed_lookup_ggml of 37 ids (one negative, one past the table): bf16 of libref's value, exactly.
  * One GGCHECK line a (type, shape); GGVERDICT at the end. */
-static void ds_gg_check(const Plugin& pl, const char* tlist) {
+static void ds_gg_check(const Plugin& pl, const char* tlist, bool iq4_quick = false) {
     const std::string want = tlist && *tlist && std::strcmp(tlist, "all") ? tlist : "q8_0,q5_1,q4_K,q5_K,q6_K";
+    static const GgShape iq4_shapes[] = { { "c3_k1920", 520, 1920 }, { "k128", 520, 128 } };
+    const GgShape* shapes = kGgCheckShapes;
+    size_t shape_count = sizeof(kGgCheckShapes) / sizeof(kGgCheckShapes[0]);
+    if (iq4_quick) { shapes = iq4_shapes; shape_count = sizeof(iq4_shapes) / sizeof(iq4_shapes[0]); }
     int planned = 0, done = 0, failed = 0;
     std::printf("GGUF block family check against libref: probe and dense rows, decode band and prefill, experts, embedding\n");
     for (const GgTy& ty : kGgTys) {
@@ -25868,7 +25873,8 @@ static void ds_gg_check(const Plugin& pl, const char* tlist) {
         const RadKernelInfo* rl = find(pl, fmt("logits_gemm_ggml_%s_gemv", q).c_str());
         const RadKernelInfo* rm = find(pl, fmt("moe_gemm_ggml_%s_gemv", q).c_str());
         const RadKernelInfo* re = find(pl, fmt("embed_lookup_ggml_%s", q).c_str());
-        for (const GgShape& sh : kGgCheckShapes) {
+        for (size_t shape_index = 0; shape_index < shape_count; ++shape_index) {
+            const GgShape& sh = shapes[shape_index];
             if (sh.K % ty.qk) continue;
             ++planned;
             dfree_all();
@@ -26063,6 +26069,7 @@ static void ds_gg_check(const Plugin& pl, const char* tlist) {
     dfree_all();
     const bool complete = done == planned && planned > 0;
     if (!complete) ++g_fail;
+    if (iq4_quick) ok("iq4_nl_wmma_parity", complete && failed == 0, "GGCHECK iq4_nl failed");
     std::printf("GGVERDICT check: %d of %d (type, shape) ran, %d failed -> %s\n", done, planned, failed,
                 !complete ? "INCOMPLETE" : failed ? "FAIL" : "PASS");
 }
@@ -46172,6 +46179,11 @@ static void device_cases(const Plugin& pl, const std::vector<int>& devs) {
     embed_lookup_planes_vec8_case(pl);
     lora_case(pl);
     ggml_qk32_gemm_check(pl);
+    const bool iq4_dense = sel("gemm_nt_ggml_qk32_gemv");
+    const bool iq4_moe = sel("moe_gemm_ggml_qk32_gemv");
+    if ((iq4_dense && require_row(pl, "gemm_nt_ggml_qk32_gemv")) ||
+        (iq4_moe && require_row(pl, "moe_gemm_ggml_qk32_gemv")))
+        ds_gg_check(pl, "iq4_nl", true);
 
     /* --- a weight read into the cache (prefetch): it runs, and takes any stored form --- */
     if (sel("prefetch")) {

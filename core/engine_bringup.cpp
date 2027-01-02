@@ -4288,7 +4288,11 @@ int Engine::start() {
             return cfg_.tp > 1 ? kXpTp4Slots : kXpSlots;
         }();
         const int xp_groups = cfg_.tp > 1 ? kXpTp4Groups : kXpGroups;
-        if (!cfg_.deterministic && (cfg_.tp == 1 || (cfg_.tp > 1 && xp_tp4)))
+        const bool sdma_stage = [] {
+            const char* e = getenv("RADIANCE_DS41_SDMA_STAGE");
+            return e && !std::strcmp(e, "1");
+        }();
+        if (!cfg_.deterministic && (cfg_.tp == 1 || (cfg_.tp > 1 && (xp_tp4 || sdma_stage))))
             for (auto& r : ranks_) {
                 RAD_TRY(rad_dev_set(r->device));
                 uint64_t lo[kXpMaxPools], hi[kXpMaxPools], st[kXpMaxPools];

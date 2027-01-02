@@ -58,6 +58,9 @@ constexpr int kXpSigScore        = 1;
 constexpr int kXpSigLogit        = 2;
 constexpr int kXpSigSqrtSoftplus = 3;
 constexpr int kXpMaxPools   = 16;
+/* Opt-in RADIANCE_DS41_SDMA_STAGE=1: pool slots wider than this share of a 64 MiB/rank
+ * SDMA staging ring are not staged. Default: uncapped. */
+constexpr int64_t kXpSdmaStageBytes = (int64_t)64 << 20;
 constexpr int kXpParts      = 4;    /* the weights one expert's unit is made of */
 constexpr int kXpTabs       = 4;    /* up to 4 weight tables a weight may be read through (op + fused + prefetch_routed hi/lo) */
 constexpr int kXpEnts       = kXpParts * kXpTabs;   /* an expert's map entries, [part][table] */

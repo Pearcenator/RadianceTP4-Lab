@@ -4137,6 +4137,7 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
         }
     }
     for (int l = 0; l < c.n_layer; ++l) DS_TRY(layer(b, m, m.layers[(size_t)l], l));
+
     /* Next-layer expert prefetch (MoeQ::xp_next): each trunk layer predicts the next trunk
      * layer's experts at its router input. Opt-in only: xp_next is a pointer set after
      * declare, so the default graph (env unset or 0) is untouched and every hash stays
@@ -4150,6 +4151,12 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
             if (!std::strcmp(xp_env, "1"))
                 for (int l = 0; l + 1 < c.n_layer; ++l)
                     m.layers[(size_t)l].moe.xp_next = &m.layers[(size_t)(l + 1)].moe;
+
+    /* SDMA host-expert staging (RADIANCE_DS41_SDMA_STAGE=1): chain each routed layer to the
+     * next so the prefetch ring can stage the next layer's experts while this one runs. */
+    if (const char* sdma = std::getenv("RADIANCE_DS41_SDMA_STAGE"); sdma && !std::strcmp(sdma, "1"))
+        for (int l = 0; l + 1 < c.n_layer; ++l)
+            m.layers[(size_t)l].moe.xp_next = &m.layers[(size_t)(l + 1)].moe;
     {
         int routers = 0, held = 0;
         for (const Layer& L : m.layers)
