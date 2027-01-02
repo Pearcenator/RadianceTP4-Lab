@@ -20,7 +20,7 @@
 </defs>
 <rect class="bg" x="0.5" y="0.5" width="1209" height="715" rx="10" />
 <text class="title" x="28" y="34">RadianceTP4-Lab · Production Model Speeds (4x R9700, 210 W)</text>
-<text class="sub" x="28" y="56">Radiance v2.14.0 + TP4-Lab Overnight Wave 1-4 (ABI 54) · BetterBench 26.12.2.2 weighted decode &amp; 64K cold prefill</text>
+<text class="sub" x="28" y="56">Radiance v2.14.0 + TP4-Lab Overnight Waves 1-4 (02b1789, ABI 54) · BetterBench 26.12.2.2 weighted decode &amp; 64K cold prefill</text>
 <rect class="badge" x="986" y="20" width="196" height="24" rx="12" />
 <text class="badge-txt" x="1084" y="35.5" text-anchor="middle">gfx1201 · 128 GiB VRAM</text>
 <line class="grid" x1="28" y1="78" x2="1182" y2="78" />
@@ -125,12 +125,12 @@
 <text class="mmeta" x="44" y="584" clip-path="url(#model-col)">V3 Compact 2.48 bpw (0% down=u2) · RAM NF4 Engram · 4×512K fp8 KV</text>
 <text class="mmeta" x="44" y="599" clip-path="url(#model-col)">deepseek-v4.1-flash-1214-compact-iqr-2.48bpw-nf4engram-v3.rad</text>
 <rect class="track" x="396" y="566" width="312" height="16" rx="4" />
-<rect x="396" y="566" width="67.9" height="16" rx="4" fill="#e5484d" />
-<text class="val" x="718" y="578">98.9</text>
-<text class="valm" x="396" y="594">TTFT 230 ms · c4 150</text>
+<rect x="396" y="566" width="75.1" height="16" rx="4" fill="#e5484d" />
+<text class="val" x="718" y="578">109.3</text>
+<text class="valm" x="396" y="594">TTFT 223 ms · c4 156</text>
 <rect class="track" x="806" y="566" width="290" height="16" rx="4" />
-<rect x="806" y="566" width="123.3" height="16" rx="4" fill="#f59e0b" />
-<text class="val" x="1106" y="578">5,967</text>
+<rect x="806" y="566" width="122.9" height="16" rx="4" fill="#f59e0b" />
+<text class="val" x="1106" y="578">5,950</text>
 <text class="valm" x="806" y="594">@64K cold prompt</text>
 <line class="grid" x1="28" y1="610" x2="1182" y2="610" />
 <circle cx="33" cy="626" r="4" fill="#a855f7" />
@@ -146,6 +146,6 @@
 <text class="val" x="1106" y="640">4,123</text>
 <text class="valm" x="806" y="656">@64K cold prompt</text>
 <line class="grid" x1="28" y1="676" x2="1182" y2="676" />
-<text class="sub" x="28" y="700">Updated Jan 1, 2027 · 9:28 a.m. CST · Source: docs/benchmarks/history.json</text>
+<text class="sub" x="28" y="700">Updated Jan 2, 2027 · 8:37 a.m. CST · Source: docs/benchmarks/history.json</text>
 <text class="valm" x="1182" y="700" text-anchor="end">Interactive history &amp; filters: pearcenator.github.io/RadianceTP4-Lab</text>
 </svg>

@@ -1,8 +1,21 @@
 {
   "schema_version": 1,
-  "build_label": "Radiance v2.14.0 + TP4-Lab Overnight Wave 1-4 (ABI 54)",
-  "updated_cst": "Jan 2, 2027 \u00b7 8:03 a.m. CST",
+  "build_label": "Radiance v2.14.0 + TP4-Lab Overnight Waves 1-4 (02b1789, ABI 54)",
+  "updated_cst": "Jan 2, 2027 \u00b7 8:52 a.m. CST",
   "highlights": [
+    {
+      "date_cst": "Jan 2, 2027",
+      "category": "Speed",
+      "title": "Overnight Waves 1-4 Production Lock-In: 109.3 tok/s Decode (+10.4), c=4 155.5 tok/s, 67 s Load & GHCR Image",
+      "stats": [
+        "109.3 tok/s (+10.5%)",
+        "c=4 155.5 (51/lane)",
+        "Load 67 s (-27 s)",
+        "KLD +0.000000"
+      ],
+      "summary": "Shipped the full Waves 1-4 production container (ghcr.io/pearcenator/radiance-tp4-lab:latest, ROCm 10.1.0-full, ABI 54), lifting DeepSeek V4.1 Compact weighted decode from 98.9 to 109.3 tok/s across every category, c=1 from 89.5 to 98.0 tok/s, c=4 from 149.5 to 155.5 tok/s (51.0 tok/s per lane), and cutting cold load from 94.2 s to 67.0 s with zero native-reference KLD drift.",
+      "details": "Locked in the official 5-pass BetterBench 26.12.2.2 run on production ghcr.io/pearcenator/radiance-tp4-lab:latest (commit 02b17897, ROCm 10.1.0-full, 263/263 build tests + chain_scalar_audit passing) at 210 W / 0 mV, tp-wire: exact, 4x512K context. Compared to the prior v2.14.0 baseline (98.9 tok/s): every single decode category rose (file_edit 123.8 to 141.7, math 118.0 to 132.8, json 123.1 to 128.1, summarization 111.9 to 123.7, code 99.6 to 116.6, reasoning 78.3 to 82.5, prose 75.5 to 80.3, chat 77.0 to 78.7 tok/s), update p99 fell from 40.5 to 39.6 ms, TTFT p50 fell from 230.3 to 222.6 ms (113.0 ms warm multi-turn), c=1 rose from 89.5 to 98.0 tok/s (108.5 per lane), c=2 rose from 119.5 to 121.7, c=4 rose from 149.5 to 155.5 tok/s (51.0 per lane, 48/48 ok), 2K/16K/32K prefill all climbed (2,581 / 5,792 / 5,683; 64K 5,950 tok/s), cold load dropped from 94.2 s to 67.0 s, expert VRAM grew +1.00 GiB across TP4, and full-vocab native-ref --kld-top 0 verified +0.000000 KLD drift (0.0000pp Top-1 change across 149,229 positions)."
+    },
     {
       "date_cst": "Jan 2, 2027",
       "category": "Engine",
