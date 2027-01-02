@@ -1,8 +1,20 @@
 {
   "schema_version": 1,
-  "build_label": "Radiance v2.14.0 + TP4-Lab Wave 1+2+3 (ABI 54, DS41 4x512K + PR #65)",
-  "updated_cst": "Jan 2, 2027 \u00b7 12:55 a.m. CST",
+  "build_label": "Radiance v2.14.0 + TP4-Lab Wave 1+2+3 + PRs #53/#56/#66 (ABI 54)",
+  "updated_cst": "Jan 2, 2027 \u00b7 1:40 a.m. CST",
   "highlights": [
+    {
+      "date_cst": "Jan 2, 2027",
+      "category": "Engine",
+      "title": "Community PRs #66, #53 & #56: Teardown Hardening, SDSA i6r/i4r KV & Hy4.1 4-Rank Row-Split",
+      "stats": [
+        "0 scalar violations",
+        "231/231 host tests",
+        "ABI 54 preserved"
+      ],
+      "summary": "Merged three silicon-verified community PRs: hardened fleet stop/Ctx drain and AQL spare-queue trim before exit (PR #66), opt-in rotated i6r/i4r SDSA KV-cache support for MistralLarge5 (PR #53, byte-exact BF16/FP8 defaults), and 4-part row-split in TP4 ar_rmsnorm_ihc_junction_4rank lifting M<=8 occupancy from 1–8 to 4–32 CUs (PR #56).",
+      "details": "Integrated PR #66 (goodman-b: immediate engine stop signaling, bounded op != kIdle wait, final Ctx stream sync check, idempotent rad_dev_shutdown_all() AQL/SDMA spare-queue trim), PR #53 (Reed-Schimmel: opt-in rotated i6r 388 B/tok and i4r 260 B/tok KV-cache for mistrallarge5 SDSA + 4B kv_resolve + shared-mirror streaming, keeping BF16/FP8 defaults byte-exact), and PR #56 (goodman-b: per-ArInst JuncSplit 4-part row-split in ar_rmsnorm_ihc_junction_4rank for M<=8, polished with post-acquire r4d_chain_flush_scalar/s_dcache_inv, ++z spin tick, ar_parked_bytes accounting, and cached getenv). Verified on 4x R9700 (ROCm 10.1.0-full / Clang 24, ABI 54): 231/231 host unit tests, 0/5,531 chain_scalar_audit violations, 214,376/214,376 device_test checks, 0 failures in sdsa_device_test, and byte-identical ar_rmsnorm_ihc_junction_4rank across all M/hc/tail/ADD combinations."
+    },
     {
       "date_cst": "Jan 2, 2027",
       "category": "Config",
