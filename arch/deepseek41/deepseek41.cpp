@@ -1602,9 +1602,19 @@ static bool engram_ahead_on() {
  * construction. Read at declare() onto Model::gather_ahead. */
 static bool engram_ids_ahead_on(const Model& m) { return engram_ahead_on() || m.gather_ahead; }
 
-/* core/sched/batch.cpp's k_ahead_chunks: how many chunks of the following prompt RadBatch::n_ahead
- * may name, and so how many rows of ids an ahead buffer must have room for. */
-static constexpr int64_t kAheadChunks = 2;
+/* core/sched/batch.cpp's k_ahead_chunks: capacity (4) in chunks of the following prompt
+ * RadBatch::n_ahead may name, and so how many rows of ids an ahead buffer must have room for.
+ * Active depth is RADIANCE_ENGRAM_AHEAD_CHUNKS (default 2, clamped 2..4). */
+static constexpr int64_t kAheadChunks = 4;
+static int64_t ahead_chunks() {
+    static const int64_t n = []() -> int64_t {
+        const char* v = std::getenv("RADIANCE_ENGRAM_AHEAD_CHUNKS");
+        if (!v || !*v) return 2;
+        const long long x = std::atoll(v);
+        return x < 2 ? 2 : x > 4 ? 4 : x;
+    }();
+    return n;
+}
 
 /* The mapped host gather (Ctx::gather_ahead_schedule) consumes at most min(A_tok,T)
  * tokens and only schedules a single-sequence prefill. Limit the optional Engram hash
@@ -1618,7 +1628,7 @@ static int64_t engram_ahead_rows(const Model& m, const RadBatch& batch) {
             return 0;
         return std::min<int64_t>(batch.n_ahead, T);
     }
-    return std::min<int64_t>(batch.n_ahead, kAheadChunks * T);
+    return std::min<int64_t>(batch.n_ahead, ahead_chunks() * T);
 }
 /* The split of a step's index scoring over the attention ranks, in one gather of at most 1024 rows a
  * rank: `runs` runs of `R` rows each, so that rank k's rows start at k * runs * R. Zero where the
@@ -2115,7 +2125,7 @@ static int layer(RadBuilder* b, Model& m, Layer& L, int l) {
                        RAD_DOMAIN_HOST);
         L.ids_dev = decl_b(b, nm.f("blk.%d.engram_ids_dev", l), RAD_I32, { T, H }, RAD_BUF_PERSIST,
                            RAD_DOMAIN_DEVICE);
-        /* One chunk's worth past this one, room for the two the core may name (kAheadChunks). Its
+        /* One chunk's worth past this one, room for the four the core may name (kAheadChunks). Its
          * rows are the next chunk's gather, and the walker reads them, so it lives as long as the
          * ids do and on the host side of the arena. */
         const bool ids_ahead = engram_ids_ahead_on(m);

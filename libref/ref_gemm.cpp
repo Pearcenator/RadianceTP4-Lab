@@ -641,6 +641,43 @@ int ref_gemm_nt_multi(const RadArgs* a, RadStream) {
     }
     return RAD_OK;
 }
+/* Up to three gemm_nt_bias at one M, K and dtype, over separate weights and biases:
+ * operands a0, b0..b2, bias0..bias2, y0..y2, a1. Each slice is gemm_nt_impl(bias)
+ * over its own weight, bias, output and activation (a0, or a1 when src<i> is 1),
+ * with res absent, so its bytes are gemm_nt_bias's for that linear alone. */
+int ref_gemm_nt_multi_bias(const RadArgs* a, RadStream) {
+    if (!a || !a->t || a->n_t < 8) return RAD_E_INVAL;
+    const int64_t K = p_int(a, "K", 0), M = p_int(a, "M", 0);
+    const char* dtype = p_str(a, "dtype", nullptr);
+    if (K <= 0 || M <= 0 || !dtype) return RAD_E_SHAPE;
+    int64_t N[3] = { 0, 0, 0 };
+    int n = 0;
+    for (int i = 0; i < 3; ++i) {
+        const char* key = i == 0 ? "N0" : i == 1 ? "N1" : "N2";
+        N[i] = p_int(a, key, 0);
+        if (N[i] <= 0) break;
+        if (!rad_arg_in(a, 1 + i) || !rad_arg_in(a, 4 + i) || !rad_arg_in(a, 7 + i)) return RAD_E_INVAL;
+        ++n;
+    }
+    if (n == 0) return RAD_E_SHAPE;
+    const RadTensor* in[2] = { rad_arg_in(a, 0), rad_arg_in(a, 10) };
+    for (int i = 0; i < n; ++i) {
+        const char* key = i == 0 ? "src0" : i == 1 ? "src1" : "src2";
+        const int src = (int)p_int(a, key, 0);
+        if (src < 0 || src > 1 || !in[src]) return RAD_E_INVAL;
+        const RadTensor res{};
+        const RadTensor ts[] = { *in[src], *rad_arg_in(a, 1 + i), *rad_arg_in(a, 4 + i), res,
+                                 *rad_arg_in(a, 7 + i) };
+        const RadParam ps[] = { RAD_INT("M", M), RAD_INT("N", N[i]), RAD_INT("K", K),
+                                RAD_STR("dtype", dtype) };
+        RadArgs sub{};
+        sub.t = ts; sub.n_t = 5; sub.p = ps; sub.n_p = (int)(sizeof ps / sizeof ps[0]);
+        sub.rank = a->rank; sub.world_size = a->world_size;
+        const int rc = gemm_nt_impl(&sub, true, "N", "K");
+        if (rc < 0) return rc;
+    }
+    return RAD_OK;
+}
 int ref_gemm_nt_bias(const RadArgs* a, RadStream) {
     return gemm_nt_impl(a, true, "N", "K");
 }

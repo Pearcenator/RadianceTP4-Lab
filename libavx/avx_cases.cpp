@@ -535,7 +535,12 @@ std::vector<Case> build_cases() {
         add("gemm_nt_multi", { HI("M", M), HI("K", 128), HI("N0", 2048), HI("N1", 2048),
                                HS("dtype", "bf16"), HI("src0", 0), HI("src1", 1) }, 0,
             2.0 * M * (2048 + 2048) * 128);
-    /* The gated form. N is the weight's rows, so the output is N/2 = 96 wide. */
+    /* gemm_nt_multi_bias: two biased slices (Hy4 Engram key+value) over one bf16 input. */
+    for (int M : { 1, 65 })
+        add("gemm_nt_multi_bias", { HI("M", M), HI("K", 256), HI("N0", 1536), HI("N1", 512),
+                                    HS("dtype", "bf16") }, 0, 2.0 * M * (1536 + 512) * 256);
+    /* The gated form, which libref describes at fp8a8 only. N is the weight's rows, so the output
+     * is N/2 = 96 wide. */
     for (int M : { 1, 65 })
         for (const char* act : { "silu", "sigmoid" })
             add("gemm_nt_q_gated", { HI("M", M), HI("N", 192), HI("K", 256), HI("group", 128),

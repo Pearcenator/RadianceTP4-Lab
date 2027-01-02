@@ -11767,6 +11767,133 @@ static void iq8r_numeric(const Plugin& pl) {
     same("gate_had_quant_i8g group 256 is byte-identical to sigmoid + mul + had_quant_act_i8g", rc, R, H);
 }
 
+/* gemm_nt_multi_bias and gemm_nt_multi against libref: up to three bf16 GEMMs at one M and K
+ * over one or two activations, each slice with its own weight, optional bias and output. The
+ * biased row covers bf16 and f32 biases; the companion row covers the same multi-weight launch
+ * without bias. Shapes reach the M <= 64 skinny band, the M > 64 tiled band (both the 64x64 and
+ * 128x128 grid branches), two and three slices, and a second activation (src1 = 1). */
+static void gemm_nt_multi_numeric(const Plugin& pl) {
+    if (!sel("gemm_bf16_nt_multi_bias") && !sel("gemm_bf16_nt_multi")) return;
+    const RadKernelInfo* rb = require_row(pl, "gemm_bf16_nt_multi_bias");
+    const RadKernelInfo* rp = require_row(pl, "gemm_bf16_nt_multi");
+    struct Shape { int64_t M, K; int64_t N[3]; int src[3]; };
+    const Shape shapes[] = {
+        { 3, 64, { 64, 32, 16 }, { 0, 0, 0 } },
+        { 64, 128, { 128, 64, 0 }, { 0, 1, 0 } },
+        { 130, 128, { 2048, 512, 128 }, { 0, 1, 0 } },
+    };
+    struct Kind { bool bias; uint32_t bias_dt; const char* row; const char* op; const RadKernelInfo* r; };
+    const Kind kinds[] = {
+        { true, RAD_BF16, "gemm_bf16_nt_multi_bias", "gemm_nt_multi_bias", rb },
+        { true, RAD_F32, "gemm_bf16_nt_multi_bias", "gemm_nt_multi_bias", rb },
+        { false, RAD_BF16, "gemm_bf16_nt_multi", "gemm_nt_multi", rp },
+    };
+    for (const Kind& kd : kinds) {
+        if (!kd.r) continue;
+        const RadKernelInfo* ref = find_libref_row(kd.op);
+        if (!ref) { ok(kd.row, false, "libref row absent"); continue; }
+        for (const Shape& s : shapes) {
+            const int n = s.N[1] <= 0 ? 1 : (s.N[2] <= 0 ? 2 : 3);
+            const bool second = (n > 0 && s.src[0] == 1) || (n > 1 && s.src[1] == 1) ||
+                                (n > 2 && s.src[2] == 1);
+            const int nt = kd.bias ? 11 : 8;
+            std::vector<std::vector<uint16_t>> a(2, std::vector<uint16_t>((size_t)(s.M * s.K)));
+            for (int t = 0; t < 2; ++t)
+                for (size_t j = 0; j < a[t].size(); ++j)
+                    a[t][j] = h_to_bf16(0.03125f *
+                        (float)((int)(st_mix32((uint32_t)(j * 7u + 13u + 977u * (uint32_t)t)) % 65) - 32));
+            std::vector<std::vector<uint16_t>> w(3), want(3), got(3), b16(3);
+            std::vector<std::vector<float>> b32(3);
+            for (int i = 0; i < n; ++i) {
+                w[i].resize((size_t)(s.N[i] * s.K));
+                for (size_t j = 0; j < w[i].size(); ++j)
+                    w[i][j] = h_to_bf16(0.015625f *
+                        (float)((int)(st_mix32((uint32_t)(j * 11u + 101u + 131u * (uint32_t)i)) % 65) - 32));
+                b16[i].resize((size_t)s.N[i]);
+                b32[i].resize((size_t)s.N[i]);
+                for (int64_t j = 0; j < s.N[i]; ++j) {
+                    const float v = 0.125f *
+                        (float)((int)(st_mix32((uint32_t)(j * 5u + 37u + 17u * (uint32_t)i)) % 33) - 16);
+                    b16[i][(size_t)j] = h_to_bf16(v);
+                    b32[i][(size_t)j] = v;
+                }
+                want[i].assign((size_t)(s.M * s.N[i]), 0);
+                got[i].assign((size_t)(s.M * s.N[i]), 0x7e00);
+            }
+            void* da[2] = {}; void* dw[3] = {}; void* db[3] = {}; void* dy[3] = {};
+            bool good = true;
+            for (int t = 0; t < (second ? 2 : 1); ++t) {
+                da[t] = dput(a[t]);
+                good = good && da[t];
+            }
+            for (int i = 0; i < n; ++i) {
+                dw[i] = dput(w[i]);
+                db[i] = kd.bias ? (kd.bias_dt == RAD_F32 ? dput(b32[i]) : dput(b16[i])) : nullptr;
+                dy[i] = dput(got[i]);
+                good = good && dw[i] && dy[i] && (!kd.bias || db[i]);
+            }
+            if (!good) { ok(kd.row, false, "hipMalloc failed"); dfree_all(); continue; }
+            std::vector<RadTensor> ht((size_t)nt), dt((size_t)nt);
+            for (auto& t : ht) absent(t);
+            for (auto& t : dt) absent(t);
+            ht[0] = T(a[0].data(), RAD_BF16, { s.M, s.K });
+            dt[0] = T(da[0], RAD_BF16, { s.M, s.K });
+            for (int i = 0; i < n; ++i) {
+                ht[(size_t)(1 + i)] = T(w[i].data(), RAD_BF16, { s.N[i], s.K });
+                dt[(size_t)(1 + i)] = T(dw[i], RAD_BF16, { s.N[i], s.K });
+                if (kd.bias) {
+                    ht[(size_t)(4 + i)] = kd.bias_dt == RAD_F32
+                        ? T(b32[i].data(), RAD_F32, { s.N[i] })
+                        : T(b16[i].data(), RAD_BF16, { s.N[i] });
+                    dt[(size_t)(4 + i)] = T(db[i], kd.bias_dt, { s.N[i] });
+                }
+                const int yi = (kd.bias ? 7 : 4) + i;
+                ht[(size_t)yi] = T(want[i].data(), RAD_BF16, { s.M, s.N[i] });
+                dt[(size_t)yi] = T(dy[i], RAD_BF16, { s.M, s.N[i] });
+            }
+            if (second) {
+                const int ai = kd.bias ? 10 : 7;
+                ht[(size_t)ai] = T(a[1].data(), RAD_BF16, { s.M, s.K });
+                dt[(size_t)ai] = T(da[1], RAD_BF16, { s.M, s.K });
+            }
+            std::vector<RadParam> ps = { PI("M", s.M), PI("K", s.K), PS("dtype", "bf16"),
+                PI("N0", s.N[0]), PI("N1", s.N[1]), PI("N2", s.N[2]),
+                PI("src0", s.src[0]), PI("src1", s.src[1]), PI("src2", s.src[2]) };
+            RadArgs ha = make_args(ht, ps);
+            const int orc = ref->launch(&ha, nullptr);
+            const int drc = launch_sync(kd.r, dt, ps);
+            int64_t bad = 0;
+            double e2 = 0.0, r2 = 0.0;
+            std::string first;
+            if (orc == RAD_OK && drc == RAD_OK) {
+                for (int i = 0; i < n; ++i) {
+                    dget_into(dy[i], got[i]);
+                    for (size_t j = 0; j < got[i].size(); ++j) {
+                        const float g = h_bf16(got[i][j]), t = h_bf16(want[i][j]);
+                        const double d = (double)g - (double)t;
+                        e2 += d * d;
+                        r2 += (double)t * t;
+                        if (!(std::fabs(d) <= std::ldexp(std::max(std::fabs(g), std::fabs(t)), -6) + 1e-3)) {
+                            if (!bad++)
+                                first = "slice " + std::to_string(i) + " j " + std::to_string(j) + ": " +
+                                        std::to_string(g) + " vs " + std::to_string(t);
+                        }
+                    }
+                }
+            }
+            const double rel = std::sqrt(e2 / (r2 > 0 ? r2 : 1.0));
+            const std::string nm = fmt("%s M=%lld K=%lld N={%lld,%lld,%lld} src={%d,%d,%d} bias=%s",
+                kd.row, (long long)s.M, (long long)s.K, (long long)s.N[0], (long long)s.N[1],
+                (long long)s.N[2], s.src[0], s.src[1], s.src[2],
+                kd.bias ? (kd.bias_dt == RAD_F32 ? "f32" : "bf16") : "none");
+            ok(nm.c_str(), orc == RAD_OK && drc == RAD_OK && bad == 0 && rel < 4e-3,
+               fmt("orc=%d drc=%d bad=%lld rel_l2=%.2e%s%s", orc, drc, (long long)bad, rel,
+                   bad ? " first " : "", first.c_str()));
+            dfree_all();
+        }
+    }
+}
+
 /* gemm_i8a8_multi_m16 at group=256 (IQ8R): byte-identical to separate gemm_iq8r_nt_m16 launches
  * across kw=1/2/4, shared and distinct input slots, and Muse 1.5 TP4 Q/gate/K/V proportions;
  * also checks the exact fold of a small case and rejects invalid K / group values. */
@@ -47792,6 +47919,7 @@ static void device_cases(const Plugin& pl, const std::vector<int>& devs) {
         i8a8_gated_case(pl, 5, 2048, 2048, false);
         iq8r_numeric(pl);
         i8a8_multi_iq8r_case(pl);
+        gemm_nt_multi_numeric(pl);
         w8a16_numeric(pl, "gemm_w8a16_nt_m64", 5, 272, 384, RAD_F16);
         w8a16_numeric(pl, "gemm_w8a16_nt_m64", 64, 2560, 6144, RAD_F16);
         gemm_case(pl, "gemm_w4a8_nt_m64",    "w4a8",    M, N, K, RAD_I8,  1, 0, 0, N*K/2, N*(K/128)*4);

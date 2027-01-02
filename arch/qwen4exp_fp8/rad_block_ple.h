@@ -121,10 +121,11 @@ struct PleLayer {
     rad_op  op_hint_hist = 0, op_hint_round = 0, op_hint_gather = 0;
 
     int64_t hn() const { return c.hc * g.n_embd; }
-    /* The read-ahead queue's depth in steps: batch.cpp's k_ahead_chunks steps of the following
-     * prompt, whose rows the gather's reader thread prefetches. Clamped to what `b_ids` holds, so
-     * a larger offer only shortens the queue. */
-    static constexpr int64_t kAheadChunks = 2;
+    /* The read-ahead queue's capacity in steps: batch.cpp's k_ahead_chunks (4); the active
+     * depth is RADIANCE_ENGRAM_AHEAD_CHUNKS (default 2, clamped 2..4), already applied to
+     * RadBatch::n_ahead by the core. Clamped to what `b_ids` holds, so a larger offer only
+     * shortens the queue. */
+    static constexpr int64_t kAheadChunks = 4;
     /* The prompt that follows the step, bounded by what `b_ids` holds after the step's rows. */
     int64_t ahead_rows(const RadBatch* batch) const {
         const int64_t a = batch->n_ahead;
