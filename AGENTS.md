@@ -15,13 +15,16 @@ All four git remotes and APIs are pre-authenticated on this Mac (and on `aibuild
    - Remember: anonymous `curl` to `codeberg.org/StillDeadcode/radiance` returns `404`; always use `codeberg_tool.py`, `sync_upstream_prs.py`, or authenticated `git`.
 4. **Read-only upstream mirror (`upstream` — `https://git.stilldeadco.de/radiance/radiance-ro.git`):** Strictly `git ls-remote`/`git fetch`/`git clone` only (`llms.txt` anti-ban rule — never HTTP-scrape web pages or burst unauthenticated API requests).
 
-## Mandatory Open-PR Awareness Rule
+## Mandatory Open-PR & Issue Awareness & Deep Diagnosis Rule
 
-Operator rule (Dec 25, 2026): **"there's open PRs on my radiance tp4 you need to always be aware of them and diagnose and work them. this is a rule"**
+Operator rules:
+- Dec 25, 2026: **"there's open PRs on my radiance tp4 you need to always be aware of them and diagnose and work them. this is a rule"**
+- Jan 2, 2027: **"make sure to follow up on issues and make a rule that you diagnose issues from git to see if we need to make any fixes before shrugging them off"**
 
-1. At the start of any work session, before launching new optimization waves, and before every ship or release cutover, always check open PRs on **both** GitHub (`gh pr list --repo Pearcenator/RadianceTP4-Lab --state open`) and Gitea (`pearce/radiance-tp4-lab`).
+1. At the start of any work session, before launching new optimization waves, and before every ship or release cutover, always check open PRs **and** open issues on **both** GitHub (`gh pr list --repo Pearcenator/RadianceTP4-Lab --state open`, `gh issue list --repo Pearcenator/RadianceTP4-Lab --state open`) and Gitea (`pearce/radiance-tp4-lab`).
 2. Never ignore, silently duplicate, or ship past open community or collaborator PRs. Diagnose every open PR promptly: check its diff, audit for correctness/ABI/hardware safety, identify overlap or superseding PRs, and either test and land it, cherry-pick valid pieces with attribution, or explain clearly why it should be closed or revised.
-3. When closing or superseding a GitHub PR, leave a clear, respectful comment referencing the merged commit or superseding PR.
+3. **Deep source & git diagnosis before attributing any issue to hardware or waiting passively:** For every open GitHub or Gitea issue (crashes, hangs, regressions, wrong output, config failures), inspect the actual source code, kernel/scheduler/placement dispatch paths, crash/freeze traces, and `git log` / `git diff` history across the reported commit range to determine whether a real engine, kernel, scheduler, or config fix is needed **before** ever concluding it is user/hardware-side or asking the reporter to bisect blindly. If a real bug or suboptimal heuristic exists in `main`, fix and test it first, then follow up on the issue with the exact source findings and commit/image reference.
+4. When closing, fixing, or superseding a GitHub PR or issue, leave a clear, respectful comment referencing the merged commit, GHCR image refresh, or superseding PR.
 
 ## Mandatory Every-Push Dashboard, README & Highlights Rule
 

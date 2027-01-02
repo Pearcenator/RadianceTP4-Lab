@@ -1,20 +1,20 @@
 {
   "schema_version": 1,
-  "build_label": "Radiance v2.14.0 + TP4-Lab Waves 1-4 + PRs #36/#45/#58/#60 + #68 Fix (ABI 54)",
-  "updated_cst": "Jan 2, 2027 \u00b7 10:53 a.m. CST",
+  "build_label": "Radiance v2.14.0 + TP4-Lab Waves 1-4 + PRs #36/#45/#58/#60 + #68/#41 Fixes (ABI 54)",
+  "updated_cst": "Jan 2, 2027 \u00b7 11:36 a.m. CST",
   "highlights": [
     {
       "date_cst": "Jan 2, 2027",
       "category": "Stability",
-      "title": "Issue #68 Fix: Prevent index_sel Arena Overrun on 8K-Chunk DeepSeek V4.1 CED Prefills",
+      "title": "Issue #68 & #41 Fixes: 8K-Chunk CED Arena Bounds + TP2 MoE KW=2 Over-Split Guard",
       "stats": [
         "Fixes Issue #68",
-        "Zero 4K/8K perf loss",
-        "231/231 tests",
+        "TP2 KW=2 guard (#41)",
+        "Zero TP4 regression",
         "GHCR refreshed"
       ],
-      "summary": "Fixed a bounds bug in DeepSeek V4.1 rank_split() where 4096-token CED prefill steps inside an 8192-token deployment checked padded all_gather writes against the full 8192-row plan instead of the active 4096-row arena level, and clarified PCIe link preflight wording (x8/x8/x8/x8 is fine; watch for x1 link-down).",
-      "details": "Bounded rank_split() and multi-pass split in arch/deepseek41/deepseek41.cpp against the active arena level's guaranteed index_sel_part and index_sel rows (level_lo = min(max_tok, max(step_tok, 64))), preventing all_gather from writing past [4096, 512] on 4096-token CED prefill steps while preserving full 4-rank splitting on normal 4096-token prefills and decode MTP steps. Added ds41_rank_split_respects_active_arena_level_index_sel_bounds in tests/deepseek41_test.cpp covering the exact reported geometries (1394+2712=4106 and 1409+2688=4097), updated README.md and TP4-LAB.md to clarify that x8/x8/x8/x8 PCIe bifurcation is fine and only x1 link-down drops hurt TP4, and rebuilt/pushed ghcr.io/pearcenator/radiance-tp4-lab:latest with Waves 1-4, PRs #36/#45/#58/#60, and the Issue #68 fix."
+      "summary": "Fixed two community-reported engine issues: bounded DeepSeek V4.1 rank_split() against the active 4096-row arena level on 8K-chunk CED prefills (Issue #68), and gated MoE IQR KW=2 split-K to K >= 2048 and T*(N/64) <= 1024 so TP2 DeepSeek V4.1 down projections stop doubling workgroups to 7,168 with an LDS barrier per tile (Issue #41).",
+      "details": "1) Issue #68: bounded rank_split() and multi-pass split in arch/deepseek41/deepseek41.cpp against the active arena level's guaranteed index_sel_part and index_sel rows (next power of two >= 64, capped at plan max), preventing all_gather from writing past [4096, 512] on 4096-token CED prefill steps inside 8192-token plans while keeping 100% of 4K prefill and decode MTP rank-splitting, covered by ds41_rank_split_respects_active_arena_level_index_sel_bounds. 2) Issue #41: unified moe_iqr_use_kw2() across moe_iqr_decode_ny() and launch_form() in libr4d/r4d_moe_iqr.hip, requiring nkb >= 16 (K >= 2048) and T*(N/64) <= 1024 with an explicit RADIANCE_MOE_IQR_KW2=0 opt-out so TP4 DS4.1 w1 stays identical while TP2 DS4.1 w2 (K=1024, N=7168) stops doubling workgroups from 3,584 to 7,168 and paying an LDS barrier on every 8-block tile. Also clarified PCIe x8/x8/x8/x8 wording in README.md/TP4-LAB.md and codified mandatory git-backed issue diagnosis in AGENTS.md."
     },
     {
       "date_cst": "Jan 2, 2027",

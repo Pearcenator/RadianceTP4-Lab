@@ -17,9 +17,9 @@
 <!-- RECENT-HIGHLIGHTS:START -->
 ## Recent Highlights
 
-_Significant engine, preset, and benchmark updates auto-synced from [`docs/highlights.json`](docs/highlights.json) onto both this README and the [interactive dashboard](https://pearcenator.github.io/RadianceTP4-Lab/) · updated Jan 2, 2027 · 10:53 a.m. CST._
+_Significant engine, preset, and benchmark updates auto-synced from [`docs/highlights.json`](docs/highlights.json) onto both this README and the [interactive dashboard](https://pearcenator.github.io/RadianceTP4-Lab/) · updated Jan 2, 2027 · 11:36 a.m. CST._
 
-- **Jan 2, 2027** (`Stability`) — **Issue #68 Fix: Prevent index_sel Arena Overrun on 8K-Chunk DeepSeek V4.1 CED Prefills** (`Fixes Issue #68 · Zero 4K/8K perf loss · 231/231 tests · GHCR refreshed`): Fixed a bounds bug in DeepSeek V4.1 rank_split() where 4096-token CED prefill steps inside an 8192-token deployment checked padded all_gather writes against the full 8192-row plan instead of the active 4096-row arena level, and clarified PCIe link preflight wording (x8/x8/x8/x8 is fine; watch for x1 link-down).
+- **Jan 2, 2027** (`Stability`) — **Issue #68 & #41 Fixes: 8K-Chunk CED Arena Bounds + TP2 MoE KW=2 Over-Split Guard** (`Fixes Issue #68 · TP2 KW=2 guard (#41) · Zero TP4 regression · GHCR refreshed`): Fixed two community-reported engine issues: bounded DeepSeek V4.1 rank_split() against the active 4096-row arena level on 8K-chunk CED prefills (Issue #68), and gated MoE IQR KW=2 split-K to K >= 2048 and T*(N/64) <= 1024 so TP2 DeepSeek V4.1 down projections stop doubling workgroups to 7,168 with an LDS barrier per tile (Issue #41).
 - **Jan 2, 2027** (`Engine`) — **Community PRs #36, #45, #58 & #60: Hy4.1 Wave 20-25, DS41 IQ4_NL WMMA & TP2 Fused Collectives** (`4 PRs merged · 0 scalar violations · 2-rank & Hy4.1 GPU verified · ABI 54 preserved`): Merged four silicon-verified community PRs from goodman-b: Hy4.1-Flash opt-in Wave 20-25 speedups (PR #36), DS41 GG_IQ4_NL BF16 WMMA and SDMA host-expert staging (PR #45), TP2 2-rank fused ar_mhc_post_collapse_rmsnorm and ar_gather_rmsnorm_had_quant_i8g (PR #58), and TP2 fused iHC junction ar_rmsnorm_ihc_junction_2rank (PR #60).
 - **Jan 2, 2027** (`Speed`) — **Overnight Waves 1-4 Production Lock-In: 109.3 tok/s Decode (+10.4), c=4 155.5 tok/s, 67 s Load & GHCR Image** (`109.3 tok/s (+10.5%) · c=4 155.5 (51/lane) · Load 67 s (-27 s) · KLD +0.000000`): Shipped the full Waves 1-4 production container (ghcr.io/pearcenator/radiance-tp4-lab:latest, ROCm 10.1.0-full, ABI 54), lifting DeepSeek V4.1 Compact weighted decode from 98.9 to 109.3 tok/s across every category, c=1 from 89.5 to 98.0 tok/s, c=4 from 149.5 to 155.5 tok/s (51.0 tok/s per lane), and cutting cold load from 94.2 s to 67.0 s with zero native-reference KLD drift.
 - **Jan 2, 2027** (`Engine`) — **Wave 4: Thinking-Budget Safeguards, Nano 512K Distributed SDSA & Automated KLD/A-B Tooling** (`Nano 512K dist SDSA · Zero answer starvation · KLD/AB gate scripts · 231/231 tests`): Enforced thinking_budget=0 for off-efforts on models without a native template off switch and reserved at least one-third of max_tokens for answers and tool calls, extended MistralLarge5 distributed TP4 sparse attention from 256K to 512K context, and shipped native-reference KLD and 210 W BetterBench A/B gate scripts plus gfx1201 platform advisories.
@@ -29,12 +29,12 @@ _Significant engine, preset, and benchmark updates auto-synced from [`docs/highl
 
 ## Active Production Models & Verified Configs
 
-[![RadianceTP4-Lab Production Model Decode and Prefill Benchmarks](docs/benchmarks/summary.svg?v=20270102T143703Z-848da11a)](https://pearcenator.github.io/RadianceTP4-Lab/)
+[![RadianceTP4-Lab Production Model Decode and Prefill Benchmarks](docs/benchmarks/summary.svg?v=20270102T143703Z-95904e7b)](https://pearcenator.github.io/RadianceTP4-Lab/)
 
 **[Open Interactive Benchmark Dashboard (filter by model, decode/prefill curves, and history over time)](https://pearcenator.github.io/RadianceTP4-Lab/)** · Raw ledger: [`docs/benchmarks/history.json`](docs/benchmarks/history.json)
 
 <!-- BENCHMARKS-TABLE:START -->
-Measured on **Radiance v2.14.0 + TP4-Lab Waves 1-4 + PRs #36/#45/#58/#60 + #68 Fix (ABI 54)** (`BetterBench v26.12.2.2`, `210 W / 0 mV` per card, `tp-wire: exact`, PCIe 4.0 x16 root ports; auto-synced from [`docs/benchmarks/history.json`](docs/benchmarks/history.json) via [`scripts/record_benchmark.py`](scripts/record_benchmark.py) · updated Jan 2, 2027 · 8:37 a.m. CST):
+Measured on **Radiance v2.14.0 + TP4-Lab Waves 1-4 + PRs #36/#45/#58/#60 + #68/#41 Fixes (ABI 54)** (`BetterBench v26.12.2.2`, `210 W / 0 mV` per card, `tp-wire: exact`, PCIe 4.0 x16 root ports; auto-synced from [`docs/benchmarks/history.json`](docs/benchmarks/history.json) via [`scripts/record_benchmark.py`](scripts/record_benchmark.py) · updated Jan 2, 2027 · 8:37 a.m. CST):
 
 | Model | Role / Quant | Container / Weights | Native Mean KLD (Top-1) | Weighted Decode | Prefill 64K | Concurrency (c4 / c8) | Code / Reasoning | TTFT p50 | Notes / Required Env | TP4 Config |
 | --- | --- | --- | ---: | ---: | ---: | ---: | ---: | ---: | --- | --- |

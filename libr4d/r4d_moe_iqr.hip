@@ -1631,16 +1631,35 @@ static inline bool moe_iqr_wide_k(const Launch& g) {
                          : g.T < kOneWaveMinRows) ||
             (g.N / 16u) % 4u);
 }
+static inline bool moe_iqr_kw2_enabled() {
+    static const bool env = []() {
+        const char* v = std::getenv("RADIANCE_MOE_IQR_KW2");
+        return !(v && !std::strcmp(v, "0"));
+    }();
+    return env;
+}
+/* Split K across 2 waves only when K is wide enough to amortize the LDS barrier (nkb >= 16,
+ * K >= 2048) and KW=1 workgroups (T * N/64) do not already heavily oversubscribe 64 CUs.
+ * Keeps TP4 DS4.1 w1 (K=7168, N=1024, T*ny<=512) unchanged while preventing TP2 DS4.1 w2
+ * (K=1024, nkb=8, N=7168, T*ny=896..3584) from doubling workgroups to 7,168 with an LDS
+ * partial-reduction barrier on every 8-block tile. Opt-out via RADIANCE_MOE_IQR_KW2=0. */
+static inline bool moe_iqr_use_kw2(const Launch& g, bool wide_k, bool two, bool dot_wide) {
+    const uint32_t ny_kw1 = g.N / 64u;
+    return moe_iqr_kw2_enabled() && !wide_k && !two && !dot_wide &&
+           g.nkb >= 16u && g.T >= 7u && g.T < 64u &&
+           (uint64_t)g.T * ny_kw1 <= 1024u &&
+           (g.mw.end[0] == 0u || g.N >= 2048u) && (g.N % 32u) == 0u;
+}
 static inline uint32_t moe_iqr_decode_ny(const Launch& g) {
     if (g.fused) return g.fused_kind == 2u ? (g.N / 2u) / 128u : g.N / 128u;
     const bool wide_k = moe_iqr_wide_k(g);
     const bool two = !wide_k && g.nkb < 8u && g.N % (16u * 8u) == 0u &&
                      g.T >= kTwoTileMinRows && g.T <= kTwoTileMaxRows;
     const bool dot_wide = g.dot_wide && !g.map && g.nkb >= 8u && g.T >= kOneWaveMinRows;
-    const bool kw2 = !wide_k && !two && !dot_wide && g.nkb >= 8u && g.T >= 7u;
+    const bool kw2 = moe_iqr_use_kw2(g, wide_k, two, dot_wide);
     const bool rtb2 = (g.N % 32u) == 0u;
     if (dot_wide || wide_k) return g.N / (rtb2 ? 32u : 16u);
-    if (kw2) return g.N / (rtb2 ? 32u : 64u);  /* GO(2,2) when rtb2, else KW=1/RTB=4 */
+    if (kw2) return g.N / 32u;  /* GO(2,2): moe_iqr_use_kw2 already requires rtb2 */
     return g.N / (two ? 128u : 64u);
 }
 
@@ -1760,10 +1779,7 @@ int launch_form(const Launch& g, RadStream stream) {
     } else if (g.map && g.dec_map) {
         if (wide_k && rtb2)           R4D_MOEIQR_GO(4u, 2u, true, 1u, 1u);
         else if (wide_k)              R4D_MOEIQR_GO(4u, 1u, true, 1u, 1u);
-        /* Restrict KW=2 (RTB=2, 2x ny) to small T (< 64) and uniform or wide-N decode (DS41);
-         * on narrow multi-width ML5 c=4/c=8 (T >= 64) doubling ny hurts occupancy vs GO(1, 4). */
-        else if (!two && g.nkb >= 8u && g.T >= 7u && g.T < 64u &&
-                 (g.mw.end[0] == 0u || g.N >= 2048u) && rtb2)
+        else if (moe_iqr_use_kw2(g, wide_k, two, dot_wide))
                                       R4D_MOEIQR_GO(2u, 2u, true, 1u, 1u);
         else if (two)                 R4D_MOEIQR_GO(1u, 4u, true, 1u, 2u);
         else                          R4D_MOEIQR_GO(1u, 4u, true, 1u, 1u);
@@ -1778,8 +1794,7 @@ int launch_form(const Launch& g, RadStream stream) {
      * (4 * kTrBytes = 4 * 2176 B = 8704 B), but each wave's dot_run K-loop halves
      * (kb += KW) and the existing KW>1 LDS partial reduction sums 2 waves in kph
      * order. VGPRs are KW-independent (acc[NR][16], cw/mw arrays); chain form via GO. */
-    else if (!two && g.nkb >= 8u && g.T >= 7u && g.T < 64u &&
-             (g.mw.end[0] == 0u || g.N >= 2048u) && rtb2)
+    else if (moe_iqr_use_kw2(g, wide_k, two, dot_wide))
                                    R4D_MOEIQR_GO(2u, 2u, false, 1u, 1u);
     else if (!two)                 R4D_MOEIQR_GO(1u, 4u, false, 1u, 1u);
     else                           R4D_MOEIQR_GO(1u, 4u, false, 1u, 2u);
