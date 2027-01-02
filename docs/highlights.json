@@ -1,8 +1,21 @@
 {
   "schema_version": 1,
-  "build_label": "Radiance v2.14.0 + TP4-Lab Waves 1-4 + PRs #36/#45/#58/#60 + #68/#41 Fixes (ABI 54)",
-  "updated_cst": "Jan 2, 2027 \u00b7 11:46 a.m. CST",
+  "build_label": "Radiance v2.14.0 + TP4-Lab Waves 1-4 + GLP+DSpark Steering + #68/#41 Fixes (ABI 54)",
+  "updated_cst": "Jan 2, 2027 \u00b7 1:37 p.m. CST",
   "highlights": [
+    {
+      "date_cst": "Jan 2, 2027",
+      "category": "Engine",
+      "title": "DeepSeek V4.1 GLP Control Vectors with DSpark Speculative Decode, Post-Fold Quant Fix & Cold Variant Discovery",
+      "stats": [
+        "150-159 tok/s steered",
+        "164 tok/s stock (0% loss)",
+        "29-layer quant fix",
+        "Cold :variant listing"
+      ],
+      "summary": "Enabled DeepSeek V4.1 GLP v3 control vectors alongside DSpark speculative decoding while fixing three audit-found bugs: post-fold fused conn_hq quantization across layers 2..31, stock CED preservation when control-vector is off, and cold fleet /v1/models discovery for :variant IDs. Verified live on 4x R9700 with mixed stock and :uncensored batches running concurrently at zero stock speed loss.",
+      "details": "1) arch/deepseek41/deepseek41.cpp: lifted the conservative startup block refusing GLP beside DSpark (trunk verification runs exact rejection sampling against GLP-steered logits and L.tap reads post-fold m.h0; stock requests skip GLP ops with zero overhead). 2) Fixed steered conn_hq (ar_pcn_aq / pcn_aq) previously quantizing pre-fold activations before L.cv_fold without clearing conn_fed, which fed stale unsteered int8 inputs into layer l+1 qkv_multi across 29 layers at T <= 64; steered layers now skip pre-fold had_quant and fuse post-fold collapse+norm+had_quant via L.cv_cn_q. 3) Fixed ced_plan() so loading a GLP vector with control-vector: off no longer disables CED prefill acceleration on unsteered (control_vector == 0) stock requests. 4) core/server/front.{h,cpp} and core/fleet/fleet.cpp: propagated control_vector_variant to Front::Entry so GET /v1/models and GET /v1/models/<base>:<variant> expose base:<variant> consistently both when cold and when resident. Verified 265/265 host ctest passing plus live TP4 Compact 2.48 bpw A/B and concurrent mixed-batch checks (164.1 tok/s stock, 150.3-159.3 tok/s steered vs 55-62 tok/s without DSpark)."
+    },
     {
       "date_cst": "Jan 2, 2027",
       "category": "Stability",
